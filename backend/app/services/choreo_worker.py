@@ -16,7 +16,7 @@ Flow:
 import asyncio
 import logging
 import traceback
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
 from uuid import UUID
 import uuid
@@ -48,6 +48,10 @@ LEASE_HEARTBEAT_SECONDS = 30
 # Confidence is stored on a 0–100 scale across the app (see tasks.py, seed data, UI).
 # Tasks below this threshold are queued for research.
 LOW_CONFIDENCE_THRESHOLD = 50
+RESEARCH_QUEUE_REENQUEUE_COOLDOWN_SECONDS = max(
+    60,
+    int(getattr(settings, "CHOREO_RESEARCH_REENQUEUE_COOLDOWN_SECONDS", 120)),
+)
 AUTH_WALL_BLOCK_REASONS = {"waf_block", "login_wall", "policy_login_blocked", "mfa_required"}
 
 STEP_TIMEOUTS = {
@@ -3763,6 +3767,8 @@ async def _backfill_pending_tasks():
 
     LOW_CONFIDENCE_THRESHOLD = 50
 
+    events_to_emit: list[tuple[str, str]] = []
+
     async with get_async_session() as db:
         now = datetime.utcnow()
         # Step 1: Clear expired lease fields (task stays LEASED for re-pickup)
@@ -3822,8 +3828,8 @@ async def _backfill_pending_tasks():
         if promoted.rowcount:
             logger.info(f"Promoted {promoted.rowcount} legacy pending bank_transaction task(s) -> queued leased")
 
-        # Step 3: Emit Choreo events for queued tasks with deterministic idempotency.
-        # Key is scoped by task + attempt_count so restarts don't fan out duplicates.
+        # Step 3: Find queued tasks that need a fresh research enqueue.
+        # Use sequence-backed idempotency so a previous dedupe cannot strand rows.
         result = await db.execute(
             select(Task).where(
                 and_(
@@ -3841,33 +3847,26 @@ async def _backfill_pending_tasks():
         tasks = result.scalars().all()
 
         if tasks:
-            logger.info(f"Backfilling {len(tasks)} eligible tasks into Choreo")
             for task in tasks:
-                idempotency_key = f"startup:{task.id}:{task.attempt_count}"
-                try:
-                    await choreo.send(
-                        "bank_transaction.research_needed",
-                        {
-                            "task_id": str(task.id),
-                            "business_profile_id": str(task.business_profile_id),
-                            "triggered_at": datetime.utcnow().isoformat(),
-                            "backfill": True,
-                            "attempt_count": task.attempt_count,
-                        },
-                        idempotency_key=idempotency_key,
-                    )
-                except Exception as e:
-                    if _is_duplicate_enqueue_error(e):
-                        _log_duplicate_enqueue_drop(
-                            source="startup_backfill",
-                            task_id=str(task.id),
-                            idempotency_key=idempotency_key,
-                        )
-                    else:
-                        logger.warning(f"Failed to send backfill event for task {task.id}: {e}")
-            logger.info(f"Backfill complete: emitted events for {len(tasks)} tasks")
+                if _queued_task_needs_reenqueue(task.extracted_data, now):
+                    events_to_emit.append((str(task.id), str(task.business_profile_id)))
+            logger.info(
+                "Startup backfill: queued candidates=%s events_to_emit=%s cooldown_seconds=%s",
+                len(tasks),
+                len(events_to_emit),
+                RESEARCH_QUEUE_REENQUEUE_COOLDOWN_SECONDS,
+            )
         else:
             logger.info("No pending low-confidence tasks to backfill")
+
+    for task_id, business_profile_id in events_to_emit:
+        try:
+            await _emit_research_event_with_seq(
+                task_id=task_id,
+                business_profile_id=business_profile_id,
+            )
+        except Exception as e:
+            logger.warning("Startup backfill: failed to enqueue task %s: %s", task_id, e)
 
 
 async def _reset_stale_leases() -> int:
@@ -3914,7 +3913,8 @@ async def _cleanup_tick_once() -> CleanupStats:
     """Run one cleanup tick for research queue lease hygiene + promotion."""
     from sqlalchemy import update, and_, or_, func
 
-    promoted_events: list[tuple[str, str, int]] = []
+    promoted_events: list[tuple[str, str]] = []
+    reenqueue_events: list[tuple[str, str]] = []
     leases_reset = 0
     exhausted_failed = 0
     events_emitted = 0
@@ -4015,49 +4015,71 @@ async def _cleanup_tick_once() -> CleanupStats:
                     leased_at=None,
                     lease_expires_at=None,
                 )
-                .returning(Task.id, Task.business_profile_id, Task.attempt_count)
+                .returning(Task.id, Task.business_profile_id)
             )
             promoted_rows = promoted.all()
             if promoted_rows:
                 promoted_events = [
-                    (str(tid), str(bpid), int(attempt or 0))
-                    for (tid, bpid, attempt) in promoted_rows
+                    (str(tid), str(bpid))
+                    for (tid, bpid) in promoted_rows
                 ]
                 logger.info(
                     "Lease cleanup: promoted %s pending bank_transaction task(s) -> queued leased",
                     len(promoted_events),
                 )
             await db.commit()
+
+            # Recovery guardrail: queued LEASED tasks can be stranded if their last
+            # enqueue key was deduped before a worker claimed them. Periodically
+            # re-emit events using sequence-based idempotency.
+            queued_result = await db.execute(
+                select(Task.id, Task.business_profile_id, Task.extracted_data)
+                .where(
+                    and_(
+                        Task.task_type == TaskType.BANK_TRANSACTION.value,
+                        Task.status == TaskStatus.LEASED.value,
+                        Task.lease_id.is_(None),
+                        Task.confidence_score < LOW_CONFIDENCE_THRESHOLD,
+                        Task.attempt_count < Task.max_attempts,
+                        Task.deleted_at.is_(None),
+                        _task_not_marked_skip_research_clause(),
+                        ~_active_ingestion_run_exists_clause(now),
+                    )
+                )
+                .order_by(Task.attempt_count.asc(), Task.created_at.asc())
+                .limit(max(1, int(getattr(settings, "CHOREO_BATCH_SIZE", 10) or 10)))
+            )
+            queued_rows = queued_result.all()
+            for task_id, business_profile_id, extracted_data in queued_rows:
+                if _queued_task_needs_reenqueue(extracted_data, now):
+                    reenqueue_events.append((str(task_id), str(business_profile_id)))
+            if reenqueue_events:
+                logger.info(
+                    "Lease cleanup: queued_reenqueue candidates=%s due=%s cooldown_seconds=%s",
+                    len(queued_rows),
+                    len(reenqueue_events),
+                    RESEARCH_QUEUE_REENQUEUE_COOLDOWN_SECONDS,
+                )
     except Exception as e:
         logger.warning(f"Lease cleanup tick failed: {e}")
         return CleanupStats(leases_reset=leases_reset)
 
     # Send Choreo events outside the DB session so we don't hold a connection
     # while doing network I/O.
-    for task_id, business_profile_id, attempt_count in promoted_events:
-        idempotency_key = f"cleanup:{task_id}:{attempt_count}"
+    seen_pairs: set[tuple[str, str]] = set()
+    events_to_emit = promoted_events + reenqueue_events
+    for task_id, business_profile_id in events_to_emit:
+        if (task_id, business_profile_id) in seen_pairs:
+            continue
+        seen_pairs.add((task_id, business_profile_id))
         try:
-            await choreo.send(
-                "bank_transaction.research_needed",
-                {
-                    "task_id": task_id,
-                    "business_profile_id": business_profile_id,
-                    "triggered_at": datetime.utcnow().isoformat(),
-                    "promotion": True,
-                    "attempt_count": attempt_count,
-                },
-                idempotency_key=idempotency_key,
+            await _emit_research_event_with_seq(
+                task_id=task_id,
+                business_profile_id=business_profile_id,
             )
             events_emitted += 1
         except Exception as e:
-            if _is_duplicate_enqueue_error(e):
-                _log_duplicate_enqueue_drop(
-                    source="lease_cleanup",
-                    task_id=task_id,
-                    idempotency_key=idempotency_key,
-                )
-            else:
-                logger.warning(f"Lease cleanup: failed to enqueue promoted task {task_id}: {e}")
+            logger.warning(f"Lease cleanup: failed to enqueue queued task {task_id}: {e}")
 
     return CleanupStats(
         leases_reset=leases_reset,
@@ -4185,6 +4207,40 @@ def _coerce_research_enqueue_seq(raw: Any) -> int:
     if isinstance(raw, str) and raw.isdigit():
         return max(0, int(raw))
     return 0
+
+
+def _parse_iso_datetime(raw: Any) -> Optional[datetime]:
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        normalized = text.replace("Z", "+00:00")
+        parsed = datetime.fromisoformat(normalized)
+    except Exception:
+        return None
+    # Normalize to naive UTC for arithmetic with datetime.utcnow()
+    if parsed.tzinfo is not None:
+        try:
+            parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
+        except Exception:
+            parsed = parsed.replace(tzinfo=None)
+    return parsed
+
+
+def _queued_task_needs_reenqueue(
+    extracted_data: Any,
+    now: datetime,
+    *,
+    cooldown_seconds: int = RESEARCH_QUEUE_REENQUEUE_COOLDOWN_SECONDS,
+) -> bool:
+    if not isinstance(extracted_data, dict):
+        return True
+    last_enqueued_at = _parse_iso_datetime(extracted_data.get("research_last_enqueued_at"))
+    if not last_enqueued_at:
+        return True
+    return (now - last_enqueued_at).total_seconds() >= max(0, int(cooldown_seconds))
 
 
 async def _next_research_enqueue_seq(*, db, task_uuid: UUID) -> int:

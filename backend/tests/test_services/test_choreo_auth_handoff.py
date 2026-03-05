@@ -2,6 +2,7 @@ import sys
 import types
 from unittest.mock import AsyncMock
 from uuid import uuid4
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -19,6 +20,7 @@ from app.services.choreo_worker import (
     _extract_research_auth_handoff_signal,
     _is_ingestion_retryable_infra_error,
     _infer_managed_auth_provider,
+    _queued_task_needs_reenqueue,
     emit_research_event,
     choreo,
 )
@@ -167,6 +169,26 @@ def test_classify_research_probe_result_fails_closed_for_google_session_only():
     assert auth_state == "unauthenticated"
     assert needs_handoff is True
     assert blocked_reason == "login_wall"
+
+
+def test_queued_task_needs_reenqueue_when_timestamp_missing():
+    now = datetime(2026, 3, 5, 12, 0, 0)
+    assert _queued_task_needs_reenqueue({}, now, cooldown_seconds=120) is True
+
+
+def test_queued_task_needs_reenqueue_false_when_recently_enqueued():
+    now = datetime(2026, 3, 5, 12, 0, 0)
+    extracted = {
+        "research_last_enqueued_at": (now - timedelta(seconds=30)).isoformat(),
+    }
+    assert _queued_task_needs_reenqueue(extracted, now, cooldown_seconds=120) is False
+
+
+def test_queued_task_needs_reenqueue_true_when_stale_zulu_timestamp():
+    now = datetime(2026, 3, 5, 12, 0, 0)
+    stale = (now - timedelta(minutes=10)).replace(tzinfo=timezone.utc).isoformat().replace("+00:00", "Z")
+    extracted = {"research_last_enqueued_at": stale}
+    assert _queued_task_needs_reenqueue(extracted, now, cooldown_seconds=120) is True
 
 
 @pytest.mark.asyncio
