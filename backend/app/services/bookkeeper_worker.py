@@ -23,6 +23,7 @@ from sqlalchemy import select
 
 from app.core.config import settings
 from app.core.database import get_async_session
+from app.models.integration import NangoConnection
 from app.models.task import Task, TaskStatus, TaskType
 from app.services import durable_sessions as ds
 from app.services.choreo_runtime import choreo
@@ -54,6 +55,21 @@ _bk_trace_queue: asyncio.Queue = asyncio.Queue(maxsize=200)
 _bk_trace_worker_started = False
 # Per-task bookkeeper fork IDs — avoids inheriting the research fork.
 _bk_fork_ids: Dict[str, UUID] = {}
+
+
+def _bookkeeping_mode(extracted: Any) -> str:
+    if not isinstance(extracted, dict):
+        return "browser"
+    raw = str(extracted.get("bookkeeping_mode") or "").strip().lower()
+    if raw in {"api_publish", "api", "publish"}:
+        return "api_publish"
+    return "browser"
+
+
+def _to_text(value: Any) -> str:
+    if value is None:
+        return ""
+    return str(value).strip()
 
 
 def _extract_last_url(history: List[Dict[str, Any]], output: Any) -> Optional[str]:
@@ -194,11 +210,291 @@ def _classify_blocked_reason(text: str) -> str:
     return "unknown"
 
 
+def _is_non_fatal_browser_verification_error(error: Optional[str]) -> bool:
+    """Identify verification-agent failures we should treat as a soft skip.
+
+    The primary reconciliation worker already has deterministic JSON/evidence gates.
+    If the secondary verification endpoint is unavailable (service mismatch / endpoint
+    missing), we should continue to those gates instead of failing the entire run.
+    """
+    lowered = str(error or "").strip().lower()
+    if not lowered:
+        return False
+    return (
+        "verify-reconciliation is only available on the bookkeeper-browser-service" in lowered
+        or "verify-reconciliation is only available on" in lowered
+        or ("verify-reconciliation" in lowered and "returned 404" in lowered)
+        or ("verify-reconciliation" in lowered and "returned 405" in lowered)
+        or ("verify-reconciliation" in lowered and "not found" in lowered)
+    )
+
+
 def _is_explicit_xero_login_url(url: Optional[str]) -> bool:
     lowered = (url or "").strip().lower()
     if not lowered:
         return False
     return "login.xero.com" in lowered and "identity/user/login" in lowered
+
+
+def _normalize_bool(value: Any) -> Optional[bool]:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        if value == 1:
+            return True
+        if value == 0:
+            return False
+        return None
+    text = str(value).strip().lower()
+    if text in {"true", "t", "yes", "y", "1"}:
+        return True
+    if text in {"false", "f", "no", "n", "0"}:
+        return False
+    return None
+
+
+def _normalize_tx_id(value: Any) -> Optional[str]:
+    text = _to_text(value)
+    if not text:
+        return None
+    return text.upper()
+
+
+def _extract_task_transaction_id(
+    task_data: Dict[str, Any],
+    reconciliation_result: Dict[str, Any],
+) -> Optional[str]:
+    extracted = task_data.get("extracted_data")
+    extracted = extracted if isinstance(extracted, dict) else {}
+
+    candidates = (
+        extracted.get("provider_transaction_id"),
+        extracted.get("xero_transaction_id"),
+        extracted.get("bank_transaction_id"),
+        extracted.get("transaction_id"),
+        extracted.get("id"),
+        reconciliation_result.get("provider_transaction_id"),
+        reconciliation_result.get("xero_transaction_id"),
+        reconciliation_result.get("bank_transaction_id"),
+        reconciliation_result.get("transaction_id"),
+    )
+    for candidate in candidates:
+        normalized = _normalize_tx_id(candidate)
+        if normalized:
+            return normalized
+    return None
+
+
+def _extract_row_transaction_ids(row: Dict[str, Any]) -> list[str]:
+    ids: list[str] = []
+
+    def _push(value: Any) -> None:
+        normalized = _normalize_tx_id(value)
+        if normalized and normalized not in ids:
+            ids.append(normalized)
+
+    for key in (
+        "provider_transaction_id",
+        "xero_transaction_id",
+        "bank_transaction_id",
+        "transaction_id",
+        "id",
+        "bankTransactionId",
+        "BankTransactionID",
+    ):
+        _push(row.get(key))
+
+    raw = row.get("raw")
+    if isinstance(raw, dict):
+        for key in (
+            "provider_transaction_id",
+            "xero_transaction_id",
+            "bank_transaction_id",
+            "transaction_id",
+            "id",
+            "Id",
+            "bankTransactionId",
+            "BankTransactionID",
+        ):
+            _push(raw.get(key))
+
+    return ids
+
+
+def _extract_row_reconciled_flag(row: Dict[str, Any]) -> Optional[bool]:
+    for key in ("is_reconciled", "isReconciled", "IsReconciled", "reconciled"):
+        parsed = _normalize_bool(row.get(key))
+        if parsed is not None:
+            return parsed
+
+    raw = row.get("raw")
+    if isinstance(raw, dict):
+        for key in ("is_reconciled", "isReconciled", "IsReconciled", "reconciled"):
+            parsed = _normalize_bool(raw.get(key))
+            if parsed is not None:
+                return parsed
+
+    status = _to_text(row.get("status")).lower()
+    if status == "reconciled":
+        return True
+    raw = row.get("raw")
+    if isinstance(raw, dict):
+        raw_status = _to_text(raw.get("Status") or raw.get("status")).lower()
+        if raw_status == "reconciled":
+            return True
+    return None
+
+
+def _coerce_bank_transaction_rows(payload: Any) -> list[Dict[str, Any]]:
+    if isinstance(payload, list):
+        return [row for row in payload if isinstance(row, dict)]
+
+    if isinstance(payload, dict):
+        for key in ("transactions", "bank_transactions", "bankTransactions", "items", "data", "results"):
+            candidate = payload.get(key)
+            if isinstance(candidate, list):
+                return [row for row in candidate if isinstance(row, dict)]
+            if isinstance(candidate, dict):
+                for nested_key in ("transactions", "items", "data", "results"):
+                    nested = candidate.get(nested_key)
+                    if isinstance(nested, list):
+                        return [row for row in nested if isinstance(row, dict)]
+
+    return []
+
+
+def _derive_bank_tx_since(task_data: Dict[str, Any]) -> Optional[str]:
+    extracted = task_data.get("extracted_data")
+    extracted = extracted if isinstance(extracted, dict) else {}
+    raw_date = _to_text(extracted.get("transaction_date") or extracted.get("date"))
+    if not raw_date:
+        return None
+    # Accept full ISO timestamps; we only need a YYYY-MM-DD lower bound.
+    candidate = raw_date.replace("Z", "+00:00")
+    try:
+        dt = datetime.fromisoformat(candidate)
+    except ValueError:
+        try:
+            dt = datetime.fromisoformat(candidate[:10])
+        except ValueError:
+            return None
+    return (dt - timedelta(days=7)).date().isoformat()
+
+
+def _evaluate_api_reconciliation_rows(
+    target_transaction_id: str,
+    rows: list[Dict[str, Any]],
+) -> Dict[str, Any]:
+    target = _normalize_tx_id(target_transaction_id)
+    if not target:
+        return {
+            "verified": False,
+            "matched": False,
+            "reconciled": None,
+            "reason": "missing_transaction_id",
+            "matched_transaction_id": None,
+        }
+
+    matched_row: Optional[Dict[str, Any]] = None
+    matched_id: Optional[str] = None
+    for row in rows:
+        row_ids = _extract_row_transaction_ids(row)
+        if target in row_ids:
+            matched_row = row
+            matched_id = row_ids[0] if row_ids else target
+            break
+
+    if not matched_row:
+        return {
+            "verified": False,
+            "matched": False,
+            "reconciled": None,
+            "reason": "transaction_not_found",
+            "matched_transaction_id": None,
+        }
+
+    reconciled = _extract_row_reconciled_flag(matched_row)
+    if reconciled is True:
+        return {
+            "verified": True,
+            "matched": True,
+            "reconciled": True,
+            "reason": "api_is_reconciled",
+            "matched_transaction_id": matched_id,
+        }
+    if reconciled is False:
+        return {
+            "verified": False,
+            "matched": True,
+            "reconciled": False,
+            "reason": "api_not_reconciled",
+            "matched_transaction_id": matched_id,
+        }
+    return {
+        "verified": False,
+        "matched": True,
+        "reconciled": None,
+        "reason": "api_reconcile_flag_missing",
+        "matched_transaction_id": matched_id,
+    }
+
+
+async def _verify_reconciliation_via_api(
+    task_data: Dict[str, Any],
+    reconciliation_result: Dict[str, Any],
+) -> Dict[str, Any]:
+    provider = _to_text(task_data.get("provider")).lower() or "xero"
+    owner_user_id = _to_text(task_data.get("owner_user_id"))
+    business_profile_id = _to_text(task_data.get("business_profile_id"))
+    target_transaction_id = _extract_task_transaction_id(task_data, reconciliation_result)
+
+    if provider != "xero":
+        return {"available": False, "applicable": False, "verified": False, "reason": "provider_not_supported"}
+    if not business_profile_id or not owner_user_id:
+        return {"available": False, "applicable": False, "verified": False, "reason": "missing_connection_context"}
+    if not target_transaction_id:
+        return {"available": False, "applicable": False, "verified": False, "reason": "missing_transaction_id"}
+
+    try:
+        from app.services.tool_runtime.accounting_adapter import AccountingToolAdapter
+        from app.services.tool_runtime.base import ToolIntent
+
+        adapter = AccountingToolAdapter()
+        args: Dict[str, Any] = {
+            "business_profile_id": business_profile_id,
+            "provider": "xero",
+        }
+        since = _derive_bank_tx_since(task_data)
+        if since:
+            args["since"] = since
+
+        response = await adapter.execute(
+            ToolIntent(tool="accounting", operation="list_bank_transactions", args=args),
+            actor_user_id=owner_user_id,
+        )
+        rows = _coerce_bank_transaction_rows(response.get("result"))
+        verdict = _evaluate_api_reconciliation_rows(target_transaction_id, rows)
+        return {
+            "available": True,
+            "applicable": True,
+            "target_transaction_id": target_transaction_id,
+            "provider": "xero",
+            "rows_scanned": len(rows),
+            "since": since,
+            **verdict,
+        }
+    except Exception as exc:
+        return {
+            "available": False,
+            "applicable": True,
+            "verified": False,
+            "reason": "api_verification_unavailable",
+            "target_transaction_id": target_transaction_id,
+            "provider": "xero",
+            "error": str(exc)[:500],
+        }
 
 
 def _compute_context_quality(
@@ -529,35 +825,77 @@ async def bookkeep_reconciliation(ctx, step):
         # We run both completion gates first (JSON contract, then evidence) to avoid
         # "reconciled in Xero" but "pending in Console" retries.
 
-        # Step 3: Browser verification — Agent 2 (read-only, independent confirmation)
+        # Step 3: Deterministic API verification (fast-path) when Xero transaction id is available.
+        # If API verification cannot confirm, we fall back to browser/json/evidence gates.
         completion_gate = "none"
         completion_gate_reason = None
-        await _emit_trace(task_id, ds.DurableSessionEventTypes.BROWSER_EXECUTION_STARTED, {
-            "step": "verify-reconciliation-browser",
-            "agent": "bookkeeper-agent-2",
-        })
-        browser_verification = await step.run(
-            "verify-reconciliation-browser",
-            lambda: _execute_verification_step(task_data, reconciliation_result),
-        )
-        await _emit_trace(task_id, ds.DurableSessionEventTypes.BROWSER_EXECUTION_COMPLETED, {
-            "step": "verify-reconciliation-browser",
-            "agent": "bookkeeper-agent-2",
-            "verified": bool(browser_verification.get("verified")),
-            "found_transaction": bool(browser_verification.get("found_transaction")),
-        })
-        if browser_verification.get("verified"):
-            completion_gate = "browser_verification"
-            completion_gate_reason = "browser_agent_confirmed_reconciled"
-            reconciliation_result.setdefault("reconciled", True)
-            reconciliation_result.setdefault("success", True)
-            await _emit_trace(task_id, ds.DurableSessionEventTypes.RECONCILIATION_GATE_PASSED, {
-                "gate": "browser_verification",
-                "found_transaction": browser_verification.get("found_transaction"),
+        api_verify_enabled = bool(getattr(settings, "BOOKKEEPER_API_RECONCILIATION_VERIFY_ENABLED", True))
+        api_verification: Dict[str, Any] = {"verified": False, "reason": "disabled"}
+        if api_verify_enabled:
+            await _emit_trace(task_id, ds.DurableSessionEventTypes.STEP_STARTED, {
+                "step": "verify-reconciliation-api",
             })
+            api_verification = await step.run(
+                "verify-reconciliation-api",
+                lambda: _verify_reconciliation_via_api(task_data, reconciliation_result),
+            )
+            await _emit_trace(task_id, ds.DurableSessionEventTypes.STEP_COMPLETED, {
+                "step": "verify-reconciliation-api",
+                "verified": bool(api_verification.get("verified")),
+                "reason": api_verification.get("reason"),
+                "available": bool(api_verification.get("available")),
+                "applicable": bool(api_verification.get("applicable")),
+                "target_transaction_id": api_verification.get("target_transaction_id"),
+                "matched_transaction_id": api_verification.get("matched_transaction_id"),
+            })
+            if api_verification.get("verified"):
+                completion_gate = "api"
+                completion_gate_reason = str(api_verification.get("reason") or "api_is_reconciled")
+                reconciliation_result.setdefault("reconciled", True)
+                reconciliation_result.setdefault("success", True)
+                reconciliation_result["api_verification"] = {
+                    "provider": api_verification.get("provider"),
+                    "target_transaction_id": api_verification.get("target_transaction_id"),
+                    "matched_transaction_id": api_verification.get("matched_transaction_id"),
+                    "rows_scanned": api_verification.get("rows_scanned"),
+                    "reason": api_verification.get("reason"),
+                }
+                await _emit_trace(task_id, ds.DurableSessionEventTypes.RECONCILIATION_GATE_PASSED, {
+                    "gate": "api_reconciliation_status",
+                    "reason": api_verification.get("reason"),
+                    "target_transaction_id": api_verification.get("target_transaction_id"),
+                    "matched_transaction_id": api_verification.get("matched_transaction_id"),
+                })
+
+        # Step 3b: Browser verification — Agent 2 (read-only, independent confirmation).
+        # Only needed when API verification did not already pass.
+        if completion_gate not in {"api"}:
+            await _emit_trace(task_id, ds.DurableSessionEventTypes.BROWSER_EXECUTION_STARTED, {
+                "step": "verify-reconciliation-browser",
+                "agent": "bookkeeper-agent-2",
+            })
+            browser_verification = await step.run(
+                "verify-reconciliation-browser",
+                lambda: _execute_verification_step(task_data, reconciliation_result),
+            )
+            await _emit_trace(task_id, ds.DurableSessionEventTypes.BROWSER_EXECUTION_COMPLETED, {
+                "step": "verify-reconciliation-browser",
+                "agent": "bookkeeper-agent-2",
+                "verified": bool(browser_verification.get("verified")),
+                "found_transaction": bool(browser_verification.get("found_transaction")),
+            })
+            if browser_verification.get("verified"):
+                completion_gate = "browser_verification"
+                completion_gate_reason = "browser_agent_confirmed_reconciled"
+                reconciliation_result.setdefault("reconciled", True)
+                reconciliation_result.setdefault("success", True)
+                await _emit_trace(task_id, ds.DurableSessionEventTypes.RECONCILIATION_GATE_PASSED, {
+                    "gate": "browser_verification",
+                    "found_transaction": browser_verification.get("found_transaction"),
+                })
 
         # Step 4: Verify reconciliation entry (primary JSON contract gate — runs if Agent 2 did not confirm)
-        if completion_gate not in {"browser_verification"}:
+        if completion_gate not in {"browser_verification", "api"}:
             verification = await step.run(
                 "verify-reconciliation",
                 lambda: _verify_reconciliation(task_data, reconciliation_result),
@@ -594,7 +932,7 @@ async def bookkeep_reconciliation(ctx, step):
                 "steps_completed": step.get_completed_steps(),
             }
 
-        if completion_gate not in {"browser_verification"} and verification.get("verified"):
+        if completion_gate not in {"browser_verification", "api"} and verification.get("verified"):
             completion_gate = "json"
             completion_gate_reason = "json_contract_verified"
             await _emit_trace(
@@ -607,7 +945,7 @@ async def bookkeep_reconciliation(ctx, step):
                     "final_url": (reconciliation_result.get("evidence") or {}).get("final_url") if isinstance(reconciliation_result.get("evidence"), dict) else None,
                 },
             )
-        elif completion_gate not in {"browser_verification", "json"}:
+        elif completion_gate not in {"browser_verification", "json", "api"}:
             # Step 4b: Evidence-based approval fallback (deterministic, no LLM)
             evidence_verification = await step.run(
                 "verify-reconciliation-evidence",
@@ -644,7 +982,7 @@ async def bookkeep_reconciliation(ctx, step):
 
         # If both gates failed and we have an error, propagate it now so Choreo retries
         # (or we escalate after max attempts).
-        if completion_gate not in {"browser_verification", "json", "evidence"} and reconciliation_result.get("error"):
+        if completion_gate not in {"api", "browser_verification", "json", "evidence"} and reconciliation_result.get("error"):
             raise RuntimeError(f"Bank reconciliation failed: {reconciliation_result['error']}")
 
         # Step 5: Capture recording
@@ -654,7 +992,7 @@ async def bookkeep_reconciliation(ctx, step):
         )
 
         # Step 6: Complete or fail task
-        if completion_gate in {"browser_verification", "json", "evidence"}:
+        if completion_gate in {"api", "browser_verification", "json", "evidence"}:
             completion_payload = dict(reconciliation_result) if isinstance(reconciliation_result, dict) else {}
             completion_payload.pop("_storage_state", None)
             completion_payload["completion_gate"] = completion_gate
@@ -853,6 +1191,27 @@ async def _load_bookkeeper_task(task_id: str) -> Optional[Dict[str, Any]]:
                 logger.debug(f"Task {task_id} not found or not eligible for leasing")
                 return None
 
+            extracted_for_mode = dict(task.extracted_data) if isinstance(task.extracted_data, dict) else {}
+            if _bookkeeping_mode(extracted_for_mode) == "api_publish":
+                logger.info("Task %s is in api_publish mode; skipping browser bookkeeping worker", task_id)
+                return None
+
+            provider = _to_text(extracted_for_mode.get("provider")).lower() or None
+            owner_user_id = (
+                _to_text(extracted_for_mode.get("source_connection_user_id"))
+                or _to_text(extracted_for_mode.get("source_connection_owner_user_id"))
+                or None
+            )
+            if task.source_connection_id:
+                try:
+                    source_conn = await db.get(NangoConnection, task.source_connection_id)
+                    if source_conn:
+                        provider = _to_text(source_conn.provider).lower() or provider
+                        if source_conn.connected_by:
+                            owner_user_id = str(source_conn.connected_by)
+                except Exception as exc:
+                    logger.debug("Task %s: failed to resolve source connection context: %s", task_id, exc)
+
             # Create new lease
             new_lease_id = uuid.uuid4()
             lease_expires = now + timedelta(seconds=LEASE_DURATION_SECONDS)
@@ -871,8 +1230,12 @@ async def _load_bookkeeper_task(task_id: str) -> Optional[Dict[str, Any]]:
             return {
                 "id": str(task.id),
                 "business_profile_id": str(task.business_profile_id),
+                "source_connection_id": str(task.source_connection_id) if task.source_connection_id else None,
+                "provider": provider,
+                "owner_user_id": owner_user_id,
                 "extracted_data": task.extracted_data or {},
                 "attempt_count": task.attempt_count,
+                "max_attempts": task.max_attempts,
             }
         except Exception as e:
             logger.error(f"Error in _load_bookkeeper_task for {task_id}: {e}")
@@ -1979,8 +2342,14 @@ async def _mark_task_manual_review_required(task_id: str, *, reason: str, detail
             if k in details
         }
         existing["bookkeeper_error"] = reason[:500]
+        reason_lower = str(reason or "").lower()
+        blocked_reason = (
+            "account_code_mismatch"
+            if "account code mismatch" in reason_lower
+            else "verification_unconfirmed"
+        )
         existing["bookkeeper_error_meta"] = {
-            "blocked_reason": "account_code_mismatch",
+            "blocked_reason": blocked_reason,
             "attempt_count": task.attempt_count,
             "retryable": False,
             "captured_at": datetime.utcnow().isoformat(),
@@ -2011,6 +2380,92 @@ def _summarize_evidence(evidence: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _infer_history_already_reconciled(
+    task_data: Dict[str, Any],
+    result: Dict[str, Any],
+) -> Dict[str, Any] | None:
+    """Strict deterministic fallback when structured evidence is missing."""
+    history = result.get("history")
+    if not isinstance(history, list) or not history:
+        return None
+
+    descriptions = [
+        str(step.get("description") or "")
+        for step in history
+        if isinstance(step, dict) and str(step.get("description") or "").strip()
+    ]
+    if not descriptions:
+        return None
+    latest_desc = descriptions[-1].lower()
+    # Ignore verbose browser state dumps appended to some history lines.
+    if "<browser_state>" in latest_desc:
+        latest_desc = latest_desc.split("<browser_state>", 1)[0]
+
+    has_reconciled_statement = (
+        ("already reconciled" in latest_desc and ("found" in latest_desc or "verdict: success" in latest_desc))
+        or "already listed as reconciled" in latest_desc
+        or "it is indeed already done" in latest_desc
+    )
+    if not has_reconciled_statement:
+        return None
+
+    negative_markers = (
+        "not reconciled",
+        "unable to reconcile",
+        "failed to reconcile",
+        "could not reconcile",
+        "could not find transaction",
+        "transaction not found",
+        "reconciliation failed",
+    )
+    if any(marker in latest_desc for marker in negative_markers):
+        return None
+
+    page_signal = "reconciled transactions page" in latest_desc or "reconciled transactions" in latest_desc
+    final_url = _extract_last_url(history, result.get("evidence")) or None
+    if isinstance(final_url, str):
+        # Guard against malformed URL fields that include serialized step text.
+        normalized_url = final_url.replace("\\n", "\n").splitlines()[0].strip()
+        final_url = normalized_url.split(" ", 1)[0]
+    url_ok = bool(final_url and "go.xero.com" in final_url)
+    if not (page_signal or url_ok):
+        return None
+
+    extracted = task_data.get("extracted_data")
+    extracted = extracted if isinstance(extracted, dict) else {}
+    expected_vendor = str(
+        extracted.get("contact_name")
+        or extracted.get("vendor_name")
+        or extracted.get("vendor")
+        or extracted.get("payee")
+        or ""
+    ).strip().lower()
+    vendor_ok = True
+    if expected_vendor:
+        vendor_ok = expected_vendor in latest_desc
+
+    expected_amount_raw = extracted.get("amount")
+    amount_ok = True
+    if expected_amount_raw is not None:
+        try:
+            expected_amount = float(expected_amount_raw)
+            amount_token = f"{expected_amount:.2f}"
+            amount_ok = amount_token in latest_desc.replace(",", "")
+        except (TypeError, ValueError):
+            amount_ok = True
+
+    if not (vendor_ok and amount_ok):
+        return None
+
+    return {
+        "verified": True,
+        "reason": "history_already_reconciled",
+        "amount_ok": amount_ok,
+        "vendor_ok": vendor_ok,
+        "final_url": final_url,
+    }
+
+
 async def _verify_reconciliation_evidence(task_data: Dict[str, Any], result: Dict[str, Any]) -> Dict[str, Any]:
     """Evidence-based approval fallback (deterministic, no LLM).
 
@@ -2022,8 +2477,21 @@ async def _verify_reconciliation_evidence(task_data: Dict[str, Any], result: Dic
     line disappears / reconcile counter decreases) without navigating to a reconciled list.
     """
     evidence = result.get("evidence")
-    if not isinstance(evidence, dict):
-        return {"verified": False, "reason": "missing_evidence", "amount_ok": False, "vendor_ok": False, "final_url": None}
+    history_fallback = _infer_history_already_reconciled(task_data, result)
+    if history_fallback:
+        return history_fallback
+    if not isinstance(evidence, dict) or not evidence:
+        final_url = _extract_last_url(
+            result.get("history") if isinstance(result.get("history"), list) else [],
+            evidence,
+        )
+        return {
+            "verified": False,
+            "reason": "missing_evidence",
+            "amount_ok": False,
+            "vendor_ok": False,
+            "final_url": final_url,
+        }
 
     expected_amount_raw = (task_data.get("extracted_data") or {}).get("amount")
     expected_amount = None
@@ -2172,7 +2640,7 @@ async def _complete_task(task_id: str, result: Dict[str, Any], recording: Dict[s
             existing_data.pop(k, None)
         # Deterministic completion gate diagnostics (json vs evidence).
         completion_gate = str(result.get("completion_gate") or "").strip().lower() or "json"
-        if completion_gate not in {"browser_verification", "json", "evidence"}:
+        if completion_gate not in {"api", "browser_verification", "json", "evidence"}:
             completion_gate = "json"
         existing_data["bookkeeper_completion_gate"] = completion_gate
         if result.get("completion_gate_reason"):
@@ -2572,7 +3040,21 @@ async def _execute_verification_step(
         raise RuntimeError(f"Verification agent failed for task {task_id}: {exc}") from exc
 
     if result.get("error") and not result.get("verified"):
-        raise RuntimeError(f"Verification agent error for task {task_id}: {result['error']}")
+        error = str(result.get("error") or "")
+        if _is_non_fatal_browser_verification_error(error):
+            logger.warning(
+                "Task %s: browser verification unavailable (%s); falling back to JSON/evidence gates",
+                task_id,
+                error[:300],
+            )
+            return {
+                "verified": False,
+                "found_transaction": None,
+                "skipped": True,
+                "non_fatal_error": True,
+                "error": error,
+            }
+        raise RuntimeError(f"Verification agent error for task {task_id}: {error}")
 
     return result
 
@@ -2982,10 +3464,43 @@ async def emit_bookkeeping_event(
     by Choreo and the task will appear "stuck" in BOOKKEEPING.
     """
     try:
+        mode_extracted: dict[str, Any] = {}
+        if db is not None:
+            try:
+                task = await db.get(Task, UUID(str(task_id)))
+                if task and isinstance(task.extracted_data, dict):
+                    mode_extracted = dict(task.extracted_data)
+            except Exception:
+                mode_extracted = {}
+        else:
+            try:
+                async with get_async_session() as _db:
+                    task = await _db.get(Task, UUID(str(task_id)))
+                    if task and isinstance(task.extracted_data, dict):
+                        mode_extracted = dict(task.extracted_data)
+            except Exception:
+                mode_extracted = {}
+
+        if _bookkeeping_mode(mode_extracted) == "api_publish":
+            from app.services.accounting_publish_worker import emit_accounting_publish_event
+
+            if enqueue_seq is None:
+                raw_publish_seq = mode_extracted.get("accounting_publish_enqueue_seq")
+                if isinstance(raw_publish_seq, int):
+                    enqueue_seq = raw_publish_seq
+                elif isinstance(raw_publish_seq, str) and raw_publish_seq.isdigit():
+                    enqueue_seq = int(raw_publish_seq)
+            await emit_accounting_publish_event(
+                task_id=task_id,
+                business_profile_id=business_profile_id,
+                enqueue_seq=int(enqueue_seq or 0),
+                db=db,
+            )
+            logger.info("Routed bookkeeping event to accounting publish task %s", task_id)
+            return
+
         if enqueue_seq is None and db is not None:
             try:
-                from uuid import UUID
-
                 task = await db.get(Task, UUID(str(task_id)))
                 extracted = (task.extracted_data or {}) if task else {}
                 if isinstance(extracted, dict):

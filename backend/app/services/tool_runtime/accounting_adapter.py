@@ -5,6 +5,7 @@ from typing import Any, Dict
 import httpx
 
 from app.core.config import settings
+from app.services.tool_endpoint_resolver import resolve_tool_base_url
 
 from .base import ToolAdapter, ToolIntent, ToolRuntimeCapabilityError
 
@@ -21,7 +22,8 @@ class AccountingToolAdapter(ToolAdapter):
         return {"X-Internal-API-Key": api_key}
 
     def _base_url(self) -> str:
-        return str(getattr(settings, "ACCOUNTINGCLI_URL", "") or "").strip().rstrip("/")
+        raw = str(getattr(settings, "ACCOUNTINGCLI_URL", "") or "").strip()
+        return resolve_tool_base_url(raw).rstrip("/")
 
     async def _post(self, path: str, *, body: Dict[str, Any], params: Dict[str, Any] | None = None) -> Dict[str, Any]:
         base = self._base_url()
@@ -34,7 +36,11 @@ class AccountingToolAdapter(ToolAdapter):
                 params=params,
                 json=body,
             )
-            response.raise_for_status()
+            if response.is_error:
+                detail = (response.text or "").strip()
+                raise ToolRuntimeCapabilityError(
+                    f"Accounting API POST {path} failed ({response.status_code}): {detail[:600]}"
+                )
             payload = response.json()
             return payload if isinstance(payload, dict) else {"result": payload}
 
@@ -48,7 +54,11 @@ class AccountingToolAdapter(ToolAdapter):
                 headers=self._headers(),
                 params=params,
             )
-            response.raise_for_status()
+            if response.is_error:
+                detail = (response.text or "").strip()
+                raise ToolRuntimeCapabilityError(
+                    f"Accounting API GET {path} failed ({response.status_code}): {detail[:600]}"
+                )
             payload = response.json()
             return payload if isinstance(payload, dict) else {"result": payload}
 
@@ -104,6 +114,25 @@ class AccountingToolAdapter(ToolAdapter):
             if since:
                 params["since"] = since
             result = await self._get("/internal/data/invoices", params=params)
+            return {"operation": operation, "provider": provider, "result": result}
+
+        if operation == "publish_invoice":
+            business_profile_id = str(args.get("business_profile_id") or "").strip()
+            provider = str(args.get("provider") or "").strip().lower()
+            payload = args.get("payload")
+            idempotency_key = str(args.get("idempotency_key") or "").strip() or None
+            if not business_profile_id or not provider:
+                raise ToolRuntimeCapabilityError("publish_invoice requires business_profile_id and provider.")
+            if not isinstance(payload, dict) or not payload:
+                raise ToolRuntimeCapabilityError("publish_invoice requires a non-empty payload object.")
+            body: Dict[str, Any] = {
+                "business_profile_id": business_profile_id,
+                "user_id": actor_user_id,
+                "payload": payload,
+            }
+            if idempotency_key:
+                body["idempotency_key"] = idempotency_key
+            result = await self._post(f"/internal/publish/{provider}", body=body)
             return {"operation": operation, "provider": provider, "result": result}
 
         raise ToolRuntimeCapabilityError(

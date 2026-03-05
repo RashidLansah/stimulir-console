@@ -1,7 +1,12 @@
 import pytest
 
 from app.services.bookkeeper_browser_agent import BookkeeperBrowserAgent
-from app.services.bookkeeper_worker import _verify_reconciliation, _verify_reconciliation_evidence
+from app.services import bookkeeper_worker as bw
+from app.services.bookkeeper_worker import (
+    _evaluate_api_reconciliation_rows,
+    _verify_reconciliation,
+    _verify_reconciliation_evidence,
+)
 
 
 @pytest.mark.asyncio
@@ -41,6 +46,49 @@ async def test_evidence_gate_rejects_on_amount_mismatch():
 
 
 @pytest.mark.asyncio
+async def test_evidence_gate_approves_when_history_explicitly_reports_already_reconciled():
+    task_data = {"extracted_data": {"amount": 18.56, "contact_name": "Supabase"}}
+    result = {
+        "history": [
+            {
+                "description": "navigated to reconciled transactions page",
+                "url": "https://go.xero.com/app/!abc/bank-rec/reconciled-transactions",
+            },
+            {
+                "description": (
+                    "Found the Supabase transaction is already reconciled. "
+                    "Amount: 18.56. Verdict: Success."
+                ),
+                "url": "https://go.xero.com/app/!abc/bank-rec/reconciled-transactions",
+            },
+        ],
+        "evidence": {},
+    }
+    out = await _verify_reconciliation_evidence(task_data, result)
+    assert out["verified"] is True
+    assert out["reason"] == "history_already_reconciled"
+    assert out["amount_ok"] is True
+    assert out["vendor_ok"] is True
+
+
+@pytest.mark.asyncio
+async def test_evidence_gate_does_not_infer_from_tentative_history_only():
+    task_data = {"extracted_data": {"amount": 18.56, "contact_name": "Supabase"}}
+    result = {
+        "history": [
+            {
+                "description": "Need to check if transaction is already reconciled",
+                "url": "https://go.xero.com/app/!abc/bank-rec/reconciled-transactions",
+            }
+        ],
+        "evidence": {},
+    }
+    out = await _verify_reconciliation_evidence(task_data, result)
+    assert out["verified"] is False
+    assert out["reason"] == "missing_evidence"
+
+
+@pytest.mark.asyncio
 async def test_verify_reconciliation_allows_inferred_method_without_vendor_fields():
     task_data = {"extracted_data": {"amount": 18.56}}
     result = {
@@ -50,6 +98,37 @@ async def test_verify_reconciliation_allows_inferred_method_without_vendor_field
     }
     out = await _verify_reconciliation(task_data, result)
     assert out["verified"] is True
+
+
+def test_api_reconciliation_rows_detect_reconciled_transaction():
+    out = _evaluate_api_reconciliation_rows(
+        "TX-123",
+        [
+            {
+                "provider_transaction_id": "tx-123",
+                "is_reconciled": True,
+            }
+        ],
+    )
+    assert out["verified"] is True
+    assert out["matched"] is True
+    assert out["reason"] == "api_is_reconciled"
+
+
+def test_api_reconciliation_rows_detect_not_reconciled_transaction():
+    out = _evaluate_api_reconciliation_rows(
+        "TX-123",
+        [
+            {
+                "id": "TX-123",
+                "raw": {"IsReconciled": False},
+            }
+        ],
+    )
+    assert out["verified"] is False
+    assert out["matched"] is True
+    assert out["reconciled"] is False
+    assert out["reason"] == "api_not_reconciled"
 
 
 def test_success_true_never_sets_policy_login_blocked():
@@ -64,3 +143,49 @@ def test_success_true_never_sets_policy_login_blocked():
     )
     assert formatted["success"] is True
     assert formatted.get("blocked_reason") is None
+
+
+@pytest.mark.asyncio
+async def test_verification_step_treats_endpoint_mismatch_as_non_fatal(monkeypatch):
+    async def _fake_verify_reconciliation(**kwargs):
+        return {
+            "verified": False,
+            "found_transaction": None,
+            "error": 'Browser service returned 400: {"detail":"verify-reconciliation is only available on the bookkeeper-browser-service"}',
+        }
+
+    monkeypatch.setattr(
+        "app.services.bookkeeper_browser_agent.bookkeeper_browser_agent.verify_reconciliation",
+        _fake_verify_reconciliation,
+    )
+
+    task_data = {
+        "id": "task-1",
+        "extracted_data": {"contact_name": "Acme", "amount": "49.99", "currency": "GBP"},
+    }
+    out = await bw._execute_verification_step(task_data, {"_storage_state": {"cookies": [], "origins": []}})
+    assert out["verified"] is False
+    assert out["skipped"] is True
+    assert out["non_fatal_error"] is True
+
+
+@pytest.mark.asyncio
+async def test_verification_step_raises_for_other_verification_errors(monkeypatch):
+    async def _fake_verify_reconciliation(**kwargs):
+        return {
+            "verified": False,
+            "found_transaction": None,
+            "error": "Browser service returned 500: internal failure",
+        }
+
+    monkeypatch.setattr(
+        "app.services.bookkeeper_browser_agent.bookkeeper_browser_agent.verify_reconciliation",
+        _fake_verify_reconciliation,
+    )
+
+    task_data = {
+        "id": "task-2",
+        "extracted_data": {"contact_name": "Acme", "amount": "49.99", "currency": "GBP"},
+    }
+    with pytest.raises(RuntimeError):
+        await bw._execute_verification_step(task_data, {"_storage_state": {"cookies": [], "origins": []}})

@@ -105,6 +105,13 @@ _TAX_CODE_TEXT_PATTERN = re.compile(
     r"\b(?:tax|vat)\s*(?:code|type)\s*[:=#-]?\s*([A-Z0-9][A-Z0-9_-]{1,24})\b",
     re.IGNORECASE,
 )
+_DUE_DATE_TEXT_PATTERNS = (
+    re.compile(
+        r"\b(?:due\s*date|payment\s*due|due\s*on|due)\s*[:=#-]?\s*"
+        r"([A-Za-z]{3,9}\s+\d{1,2},?\s+\d{4}|\d{4}-\d{2}-\d{2}|\d{1,2}[/-]\d{1,2}[/-]\d{2,4})",
+        re.IGNORECASE,
+    ),
+)
 _VAT_NUMBER_TEXT_PATTERNS = (
     re.compile(
         r"\b(?:VAT|GST|Tax)\s*(?:Number|No|#)\s*[:=#-]?\s*([A-Z]{2}[A-Z0-9]{6,14}|[A-Z0-9][A-Z0-9-]{6,24})\b",
@@ -419,6 +426,51 @@ def _extract_vat_number_from_text(raw_text: str) -> str | None:
     return None
 
 
+def _parse_due_date_token(raw_value: str) -> str | None:
+    candidate = _to_text(raw_value)
+    if not candidate:
+        return None
+    cleaned = candidate.replace(",", " ").strip()
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    for fmt in (
+        "%Y-%m-%d",
+        "%d/%m/%Y",
+        "%m/%d/%Y",
+        "%d-%m-%Y",
+        "%m-%d-%Y",
+        "%d/%m/%y",
+        "%m/%d/%y",
+        "%d-%m-%y",
+        "%m-%d-%y",
+        "%b %d %Y",
+        "%B %d %Y",
+        "%d %b %Y",
+        "%d %B %Y",
+    ):
+        try:
+            return datetime.strptime(cleaned, fmt).date().isoformat()
+        except Exception:
+            continue
+    parsed = _parse_date_like(cleaned)
+    if parsed:
+        return parsed.date().isoformat()
+    return None
+
+
+def _extract_due_date_from_text(raw_text: str) -> str | None:
+    text = _to_text(raw_text)
+    if not text:
+        return None
+    for pattern in _DUE_DATE_TEXT_PATTERNS:
+        match = pattern.search(text)
+        if not match:
+            continue
+        parsed = _parse_due_date_token(match.group(1))
+        if parsed:
+            return parsed
+    return None
+
+
 def _build_mail_invoice_details_candidate(
     *,
     extracted: dict[str, Any],
@@ -471,17 +523,94 @@ def _build_mail_invoice_details_candidate(
         "amount_found": selected_amount,
         "currency": expected_currency,
         "vendor_name": vendor_name,
+        "due_on": (
+            _extract_due_date_from_text(raw_text)
+            or _to_text(extracted.get("due_on") or extracted.get("due_date"))
+            or None
+        ),
+        "category": _to_text(extracted.get("category")) or None,
+        "category_name": (
+            _to_text(extracted.get("category_name"))
+            or _to_text(extracted.get("account_name"))
+            or _to_text(extracted.get("account_category_name"))
+            or None
+        ),
         "account_code": _to_text(extracted.get("account_code")) or None,
         "account_name": _to_text(extracted.get("account_name")) or None,
-        "tax": extracted.get("tax") if extracted.get("tax") is not None else _extract_tax_amount_from_text(raw_text),
-        "tax_code": _to_text(extracted.get("tax_code")) or _extract_tax_code_from_text(raw_text) or None,
-        "vat_number": _to_text(extracted.get("vat_number")) or _extract_vat_number_from_text(raw_text) or None,
+        # Mail candidates should not rehydrate stale tax fields from older runs.
+        "tax": _extract_tax_amount_from_text(raw_text),
+        "tax_code": _extract_tax_code_from_text(raw_text) or None,
+        "vat_number": _extract_vat_number_from_text(raw_text) or None,
         "attachments": attachment_names,
         "source": "mail_match",
     }
     if not details.get("amount_found"):
         details.pop("amount_found", None)
     return {k: v for k, v in details.items() if v not in (None, "", [])}
+
+
+_MAIL_CANDIDATE_RESET_KEYS: set[str] = {
+    "account_code",
+    "account_category",
+    "account_name",
+    "category",
+    "category_name",
+    "account_category_name",
+    "tax",
+    "tax_code",
+    "tax_type",
+    "sales_tax_name",
+    "tax_rate",
+    "vat_number",
+    "line_items",
+    "lineItems",
+    "LineItems",
+    "description",
+}
+
+_MAIL_CANDIDATE_REPLACE_KEYS: set[str] = _MAIL_CANDIDATE_RESET_KEYS | {
+    "invoice_number",
+    "invoice_id",
+    "reference",
+    "vendor_name",
+    "contact_name",
+    "supplier_name",
+    "payee",
+    "amount",
+    "amount_found",
+    "currency",
+    "due_on",
+    "due_date",
+    "email_subject",
+    "email_date",
+    "attachments",
+    "source",
+}
+
+
+def _merge_invoice_details_with_mail_candidate(
+    existing_details: dict[str, Any] | None,
+    candidate: dict[str, Any],
+) -> dict[str, Any]:
+    merged = dict(existing_details) if isinstance(existing_details, dict) else {}
+    if not isinstance(candidate, dict):
+        return merged
+
+    # Drop non-authoritative fields when the mail candidate did not provide them.
+    # This prevents stale values from previous runs from leaking into remapping.
+    for key in _MAIL_CANDIDATE_RESET_KEYS:
+        if key not in candidate:
+            merged.pop(key, None)
+
+    for key, value in candidate.items():
+        if value in (None, "", []):
+            continue
+        if key in _MAIL_CANDIDATE_REPLACE_KEYS:
+            merged[key] = value
+            continue
+        if key not in merged or _to_text(merged.get(key)) == "":
+            merged[key] = value
+    return merged
 
 
 def _mail_invoice_candidate_score(relevance: dict[str, Any], details: dict[str, Any]) -> int:
@@ -1310,6 +1439,77 @@ def _resolve_tax_rate_for_code(tax_code: str | None, tax_codes: list[dict[str, A
     return None
 
 
+def _is_expense_friendly_tax_code(entry: dict[str, Any]) -> bool:
+    code = _to_text(entry.get("code")).upper()
+    name = _to_text(entry.get("name")).upper()
+    token = f"{code} {name}"
+    if "OUTPUT" in token or "SALES" in token:
+        return False
+    return True
+
+
+def _pick_tax_code_from_catalog(
+    *,
+    tax_codes: list[dict[str, Any]],
+    tax_value: float | None,
+    amount_value: float | None,
+) -> str | None:
+    if not tax_codes:
+        return None
+
+    implied_rate: float | None = None
+    if tax_value is not None and amount_value is not None and abs(amount_value) > 0.01:
+        implied_rate = round(abs(tax_value) / abs(amount_value) * 100.0, 4)
+
+    def _score(entry: dict[str, Any]) -> float:
+        code = _to_text(entry.get("code")).upper()
+        name = _to_text(entry.get("name")).upper()
+        token = f"{code} {name}"
+        rate = _parse_percent_value(entry.get("rate"))
+
+        score = 0.0
+        if _is_expense_friendly_tax_code(entry):
+            score += 2.0
+        if "INPUT" in token:
+            score += 1.0
+        if "NONE" in token or "NO VAT" in token or "EXEMPT" in token:
+            score += 1.0
+        if "OUTPUT" in token or "SALES" in token:
+            score -= 2.5
+
+        if implied_rate is not None and rate is not None:
+            score -= abs(rate - implied_rate) / 20.0
+            if abs(rate - implied_rate) <= 0.25:
+                score += 3.0
+            elif abs(rate - implied_rate) <= 1.0:
+                score += 1.5
+        elif tax_value is None or abs(tax_value) <= 0.0001:
+            if rate is not None and abs(rate) <= 0.01:
+                score += 2.0
+            if "NONE" in token or "ZERO" in token or "EXEMPT" in token:
+                score += 1.0
+
+        return score
+
+    ranked = sorted(
+        (
+            (_score(entry), _to_text(entry.get("code")), entry)
+            for entry in tax_codes
+            if _to_text(entry.get("code"))
+        ),
+        key=lambda item: item[0],
+        reverse=True,
+    )
+    if not ranked:
+        return None
+    best_score, best_code, _ = ranked[0]
+    if implied_rate is not None and best_score < 0.5:
+        return None
+    if implied_rate is None and best_score < 0.0:
+        return None
+    return best_code or None
+
+
 def _extract_invoice_contact_name(row: dict[str, Any]) -> str | None:
     for key in ("contact_name", "contactName", "supplier_name", "vendor_name"):
         val = _to_text(row.get(key))
@@ -1776,6 +1976,7 @@ def _apply_invoice_fields_to_extracted_data(
         else []
     )
     line_items = line_items_value if isinstance(line_items_value, list) else []
+    line_items_from_invoice = bool(line_items)
     if not line_items:
         fallback_line_items_value = (
             extracted.get("line_items")
@@ -1820,6 +2021,16 @@ def _apply_invoice_fields_to_extracted_data(
     if not account_code:
         account_code = _find_account_code_from_catalog(
             _to_text(
+                extracted.get("category")
+                or extracted.get("category_name")
+                or extracted.get("account_name")
+                or extracted.get("account_category_name")
+            ),
+            account_catalog,
+        )
+    if not account_code:
+        account_code = _find_account_code_from_catalog(
+            _to_text(
                 invoice_details.get("category")
                 or invoice_details.get("category_name")
                 or invoice_details.get("account_name")
@@ -1846,11 +2057,20 @@ def _apply_invoice_fields_to_extracted_data(
         or invoice_details.get("general_ledger_name")
         or invoice_details.get("ledger_account_name")
     )
-    if not account_name and account_code:
-        account_name = _find_account_name_from_catalog(
+    if account_code:
+        mapped_account_name = _find_account_name_from_catalog(
             account_code,
             account_catalog,
         ) or ""
+        if mapped_account_name:
+            account_name = mapped_account_name
+    if not account_name:
+        account_name = _to_text(
+            extracted.get("account_name")
+            or extracted.get("account_category_name")
+            or extracted.get("category_name")
+            or extracted.get("category")
+        )
     category_name = _to_text(
         invoice_details.get("category")
         or invoice_details.get("category_name")
@@ -1889,8 +2109,19 @@ def _apply_invoice_fields_to_extracted_data(
     if not tax_code:
         tax_code = _extract_tax_code(
             invoice_details,
-            line_items,
+            line_items if line_items_from_invoice else [],
             tax_catalog,
+        ) or ""
+    if not tax_code:
+        candidate_amount = _parse_amount_value(
+            invoice_details.get("amount")
+            or invoice_details.get("amount_found")
+            or extracted.get("amount")
+        )
+        tax_code = _pick_tax_code_from_catalog(
+            tax_codes=tax_catalog,
+            tax_value=parsed_tax,
+            amount_value=candidate_amount,
         ) or ""
     if tax_code:
         extracted["tax_code"] = tax_code
@@ -3551,6 +3782,7 @@ async def run_ingestion_for_task(db: AsyncSession, *, task_id: str, business_pro
         best_mail_invoice_candidate: dict[str, Any] | None = None
         best_mail_invoice_score = -1
         non_relevant_attachments: list[dict[str, Any]] = []
+        non_relevant_messages: list[dict[str, Any]] = []
 
         for round_idx in range(_MAX_PLANNER_RETRY_ROUNDS):
             planner_round = await _build_mail_query_plan(
@@ -3760,6 +3992,17 @@ async def run_ingestion_for_task(db: AsyncSession, *, task_id: str, business_pro
                 provider_message_id = _to_text(match.get("provider_message_id")) or None
                 attachments = match_assessment["attachments"]
                 if not match_assessment["relevant"]:
+                    non_relevant_messages.append(
+                        {
+                            "provider": provider_name,
+                            "provider_message_id": provider_message_id,
+                            "match": match,
+                            "invoice_like": bool(match_assessment.get("invoice_like")),
+                            "vendor_match": bool(match_assessment.get("vendor_match")),
+                            "has_pdf_attachment": bool(match_assessment.get("has_pdf_attachment")),
+                            "has_any_attachment": bool(match_assessment.get("has_any_attachment")),
+                        }
+                    )
                     for att in attachments:
                         if not isinstance(att, dict):
                             continue
@@ -3842,17 +4085,16 @@ async def run_ingestion_for_task(db: AsyncSession, *, task_id: str, business_pro
             }
 
         if best_mail_invoice_candidate:
-            current_invoice_details = extracted.get("invoice_details")
-            if not isinstance(current_invoice_details, dict):
-                current_invoice_details = {}
-            merged_invoice_details = dict(current_invoice_details)
-            for key, value in best_mail_invoice_candidate.items():
-                if value in (None, "", []):
-                    continue
-                if key not in merged_invoice_details or _to_text(merged_invoice_details.get(key)) == "":
-                    merged_invoice_details[key] = value
+            merged_invoice_details = _merge_invoice_details_with_mail_candidate(
+                extracted.get("invoice_details")
+                if isinstance(extracted.get("invoice_details"), dict)
+                else None,
+                best_mail_invoice_candidate,
+            )
             if merged_invoice_details:
                 extracted["invoice_details"] = merged_invoice_details
+            else:
+                extracted.pop("invoice_details", None)
 
             # Re-run accounting invoice matching with enriched invoice details
             # (invoice number/vendor discovered from mail) so tax/account mapping
@@ -3944,6 +4186,53 @@ async def run_ingestion_for_task(db: AsyncSession, *, task_id: str, business_pro
                 evidence_doc_ids.extend(fallback_doc_ids)
                 result_meta["mail"]["fallback_evidence_doc_ids"] = fallback_doc_ids
                 result_meta["mail"]["fallback_evidence_count"] = len(fallback_doc_ids)
+
+            # For email-invoice cases with no useful attachment, preserve rendered
+            # email message evidence so manual review always has source context.
+            def _fallback_message_priority(item: dict[str, Any]) -> int:
+                score = 0
+                if bool(item.get("invoice_like")):
+                    score += 3
+                if bool(item.get("vendor_match")):
+                    score += 2
+                if not bool(item.get("has_any_attachment")):
+                    score += 2
+                if bool(item.get("has_pdf_attachment")):
+                    score += 1
+                return score
+
+            selected_messages = sorted(
+                non_relevant_messages,
+                key=_fallback_message_priority,
+                reverse=True,
+            )[:2]
+            fallback_message_doc_ids: list[str] = []
+            seen_message_keys: set[str] = set()
+            for candidate in selected_messages:
+                match = candidate.get("match")
+                if not isinstance(match, dict):
+                    continue
+                provider_name = _to_text(candidate.get("provider")) or "mail"
+                provider_message_id = _to_text(candidate.get("provider_message_id")) or None
+                dedupe_key = f"{provider_name}:{provider_message_id or _to_text(match.get('subject'))}"
+                if dedupe_key in seen_message_keys:
+                    continue
+                seen_message_keys.add(dedupe_key)
+                doc_id = await _ensure_mail_message_document(
+                    db,
+                    task=task,
+                    provider=provider_name,
+                    provider_message_id=provider_message_id,
+                    match=match,
+                    document_kind="mail_evidence_email",
+                )
+                if doc_id:
+                    fallback_message_doc_ids.append(str(doc_id))
+
+            if fallback_message_doc_ids:
+                evidence_doc_ids.extend(fallback_message_doc_ids)
+                result_meta["mail"]["fallback_email_evidence_doc_ids"] = fallback_message_doc_ids
+                result_meta["mail"]["fallback_email_evidence_count"] = len(fallback_message_doc_ids)
 
         deduped_ids = []
         seen = set()

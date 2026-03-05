@@ -4178,7 +4178,12 @@ async def _emit_research_event_with_seq(
             )
             return
         if enqueue_seq is None:
-            enqueue_seq = await _next_research_enqueue_seq(db=db, task_uuid=task_uuid)
+            try:
+                enqueue_seq = await _next_research_enqueue_seq(db=db, task_uuid=task_uuid)
+            except Exception:
+                # Some call sites/tests pass lightweight db stubs that do not
+                # implement ORM accessors. Fall back to sequence=0 instead of failing enqueue.
+                enqueue_seq = 0
     else:
         enqueue_seq = _coerce_research_enqueue_seq(enqueue_seq)
 

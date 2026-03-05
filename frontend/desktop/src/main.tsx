@@ -8,6 +8,7 @@ import { BusinessProfiles } from './pages/BusinessProfiles'
 import { AdminDashboard } from './pages/AdminDashboard'
 import { SignupStatus } from './pages/SignupStatus'
 import { SignupBusinessDetails } from './pages/SignupBusinessDetails'
+import { SignupPlanSelection } from './pages/SignupPlanSelection'
 import { ContextStudio } from './pages/ContextStudio'
 import { Login } from './pages/Login'
 import { AuthCallback } from './pages/AuthCallback'
@@ -76,6 +77,10 @@ const routes = [
       {
         path: "/signup/details",
         element: <RequireAuth><SignupBusinessDetails /></RequireAuth>,
+      },
+      {
+        path: "/signup/plan",
+        element: <RequireAuth><SignupPlanSelection /></RequireAuth>,
       },
       {
         path: "/auth/callback",

@@ -338,6 +338,53 @@ def test_tool_accounting_authorize_url_proxies(monkeypatch):
     app.dependency_overrides.clear()
 
 
+def test_tool_accounting_publish_proxies(monkeypatch):
+    from app.api.v1 import tool_accounting
+
+    monkeypatch.setattr(tool_accounting.settings, "ACCOUNTINGCLI_URL", "http://accountingcli:8000")
+    monkeypatch.setattr(tool_accounting.settings, "ACCOUNTINGCLI_INTERNAL_API_KEY", "acc-key")
+    monkeypatch.setattr(tool_accounting, "check_business_access", AsyncMock(return_value=None))
+    monkeypatch.setattr(tool_accounting, "_assert_accounting_provider_access", AsyncMock(return_value=None))
+
+    expected = [("POST", "http://accountingcli:8000/internal/publish/xero")]
+    responses = {
+        ("POST", "http://accountingcli:8000/internal/publish/xero"): (
+            {"published": True, "provider_record_id": "inv-123"},
+            200,
+        )
+    }
+
+    def _fake_ctor(*args, **kwargs):
+        return _FakeAsyncClient(expected=expected.copy(), responses=responses.copy())
+
+    monkeypatch.setattr(httpx, "AsyncClient", _fake_ctor)
+
+    async def _fake_db():
+        yield object()
+
+    app = FastAPI()
+    app.dependency_overrides[deps.get_current_user] = _fake_user
+    app.dependency_overrides[tool_accounting.get_db] = _fake_db
+    app.include_router(tool_accounting.router, prefix="/api/v1/tool-accounting")
+
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/v1/tool-accounting/publish/xero",
+            headers={"Authorization": "Bearer test"},
+            json={
+                "business_profile_id": TEST_BP_ID,
+                "payload": {"vendor": "Acme Ltd", "amount": 18.56, "currency": "GBP"},
+                "idempotency_key": "task:123",
+            },
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["published"] is True
+        assert body["provider_record_id"] == "inv-123"
+
+    app.dependency_overrides.clear()
+
+
 def test_tool_doc_create_job_proxies(monkeypatch):
     from app.api.v1 import tool_doc
 

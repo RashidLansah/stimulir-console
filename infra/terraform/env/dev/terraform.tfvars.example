@@ -20,8 +20,8 @@ image_tag = "latest"
 choreo_image = ""
 # Optional overrides for tool-service images (full image URI)
 mailcli_api_image           = "ghcr.io/tosi-n/mailcli:v0.1.7"
-accountingcli_api_image     = "ghcr.io/tosi-n/accountingcli:v0.1.3"
-accountingcli_worker_image  = "ghcr.io/tosi-n/accountingcli:v0.1.3-worker"
+accountingcli_api_image     = "ghcr.io/tosi-n/accountingcli:v0.1.4"
+accountingcli_worker_image  = "ghcr.io/tosi-n/accountingcli:v0.1.4-worker"
 doccli_api_image            = "ghcr.io/tosi-n/doccli:v0.1.2"
 doccli_worker_image         = "ghcr.io/tosi-n/doccli:v0.1.2-worker"
 

@@ -13,7 +13,7 @@
 
 FROM ghcr.io/tosi-n/agent-ping:0.1.0 AS agent_ping_runtime
 FROM ghcr.io/tosi-n/mailcli:v0.1.9 AS mailcli_runtime
-FROM ghcr.io/tosi-n/accountingcli:v0.1.3 AS accountingcli_runtime
+FROM ghcr.io/tosi-n/accountingcli:v0.1.4 AS accountingcli_runtime
 
 FROM python:3.11-slim
 

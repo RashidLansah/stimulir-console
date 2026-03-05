@@ -169,6 +169,22 @@ def _enforce_prompt_guardrails(step_name: str, rendered_prompt: str, variables: 
 {credential_section}
 """
 
+    deterministic_hint = ""
+    if step_name == "bank_reconciliation":
+        deterministic_hint = """
+
+== RECONCILIATION COMPLETION CONTRACT (MANDATORY) ==
+- Goal: reconcile exactly one target statement line, then stop.
+- If the target line already shows reconciled/completed state, return success with `reconciled=true` and reason `already_reconciled`.
+- After clicking OK/Reconcile on the target line, do not continue broad exploratory browsing.
+- Return structured output fields when available:
+  - `reconciled` (boolean)
+  - `provider_transaction_id` (string; transaction ID / reference if visible)
+  - `verification_method` (one of: "line_disappeared", "ui_reconciled_badge", "reconciled_list", "already_reconciled")
+  - `amount_reconciled` and `currency` (if visible)
+- Use reconciled-list navigation only as fallback evidence when immediate line-level confirmation is not available.
+"""
+
     resume_hint = ""
     if step_name == "bank_reconciliation":
         resume_url = (variables.get("resume_last_url") or "").strip()
@@ -182,7 +198,7 @@ def _enforce_prompt_guardrails(step_name: str, rendered_prompt: str, variables: 
 - First check if the line is already reconciled before re-reconciling.
 """
 
-    return f"{rendered_prompt.rstrip()}{guardrails}{resume_hint}\n"
+    return f"{rendered_prompt.rstrip()}{guardrails}{deterministic_hint}{resume_hint}\n"
 
 
 def _get_default_prompt(step_name: str) -> str:
@@ -227,6 +243,7 @@ def get_verification_prompt(*, vendor: str, amount: str, currency: str = "GBP") 
 
     The agent must navigate to Xero's reconciled transactions list and confirm
     the specific transaction appears. No modifications to Xero data are allowed.
+    This prompt is intended as fallback verification when API verification is unavailable.
     """
     return (
         f"Navigate to Xero → Accounting → Bank Accounts → [the bank account] → Reconciled transactions.\n\n"

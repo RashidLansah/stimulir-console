@@ -274,7 +274,7 @@ const SCENARIO_TEXT: Record<string, string> = {
   active: 'Current Plan',
   renew: 'Renew',
   upgrade: 'Upgrade',
-  new: 'Enable',
+  new: 'Enable Plan',
   downgrade: 'Downgrade',
   cancel: 'Cancel Plan',
 };
@@ -282,7 +282,13 @@ const SCENARIO_TEXT: Record<string, string> = {
 export const getPricingButtonText = (product: BillingProduct): string => {
   const { scenario, properties } = product;
   const { is_one_off, updateable, has_trial } = properties ?? {};
+  const productId = String(product.id || '').trim().toLowerCase();
+  const scenarioValue = String(scenario || '').trim().toLowerCase();
 
+  if (productId === 'free') {
+    if (scenarioValue === 'active' || scenarioValue === 'scheduled') return 'Current Plan';
+    if (scenarioValue === 'new' || !scenarioValue) return 'Start Free';
+  }
   if (has_trial) return 'Start Trial';
   if (scenario === 'active' && updateable) return 'Update';
   if (scenario === 'new' && is_one_off) return 'Purchase';

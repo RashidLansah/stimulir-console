@@ -149,6 +149,11 @@ function firstLineItemDescription(input: unknown): string {
   return descriptions.length > 0 ? descriptions[0] : '';
 }
 
+function firstLineItemDescriptionFromRecord(record: Record<string, any> | null | undefined): string {
+  if (!record || typeof record !== 'object') return '';
+  return firstLineItemDescription(record.line_items ?? record.lineItems ?? record.LineItems);
+}
+
 function getInvoiceDetailCandidates(extracted: Record<string, any>): Array<Record<string, any>> {
   const candidates: Array<Record<string, any>> = [];
   const pushRecord = (value: unknown) => {
@@ -772,9 +777,11 @@ function buildDraftFromTask(task: Task): TaskEditableDraft {
   const extracted = (task.extractedData || {}) as Record<string, any>;
   const invoiceDetailCandidates = getInvoiceDetailCandidates(extracted);
   const candidateLineItemDescription = invoiceDetailCandidates
-    .map((candidate) => firstLineItemDescription(candidate.line_items))
+    .map((candidate) => firstLineItemDescriptionFromRecord(candidate))
     .find((value) => value.length > 0) || '';
-  const extractedLineItemDescription = firstLineItemDescription(extracted.line_items);
+  const extractedLineItemDescription = firstLineItemDescription(
+    extracted.line_items ?? extracted.lineItems ?? extracted.LineItems,
+  );
   const workspace = getTaskDetailsWorkspace(task);
   const rawLead = workspace === 'growth-lead' ? getGrowthLeadRaw(task) : null;
   const leadName = typeof rawLead?.name === 'string' ? rawLead.name : '';
@@ -2443,7 +2450,12 @@ export function TaskDetailPanel({
                     'vatno',
                     'taxnumber',
                   ]);
-              const nonCoreEntries = extractedEntries.filter(([key]) => !coreFields.has(normalizeExtractedKey(String(key))));
+              const nonCoreEntries = extractedEntries.filter(([key]) => {
+                const normalized = normalizeExtractedKey(String(key));
+                if (coreFields.has(normalized)) return false;
+                if (normalized.startsWith('lineitems') || normalized.startsWith('lineitem')) return false;
+                return true;
+              });
 
               return (
                 <div>

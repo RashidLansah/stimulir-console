@@ -1,7 +1,7 @@
 import { useEffect } from 'react';
 import { Navigate } from 'react-router-dom';
 import { CheckCircle2, Mail, RefreshCw, ShieldCheck } from 'lucide-react';
-import { useAuth } from '@/lib/auth/auth-context';
+import { hasCompletedPlanOnboarding, useAuth } from '@/lib/auth/auth-context';
 
 export function SignupStatus() {
   const {
@@ -30,7 +30,7 @@ export function SignupStatus() {
   }
 
   if (user.signup_status === 'approved') {
-    return <Navigate to="/ops/finance" replace />;
+    return <Navigate to={hasCompletedPlanOnboarding(user) ? "/ops/finance" : "/signup/plan"} replace />;
   }
 
   const status = user.signup_status ?? 'pending_approval';

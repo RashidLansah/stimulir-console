@@ -518,6 +518,7 @@ async def test_resume_clears_stale_needs_context_reason(monkeypatch):
             "auth_blocked": True,
             "reauth_required": True,
         },
+        tags=["needs_reauth", "auto_matched"],
         lease_id=uuid4(),
         leased_by="bookkeeper-worker",
         leased_at=datetime.utcnow(),
@@ -532,6 +533,7 @@ async def test_resume_clears_stale_needs_context_reason(monkeypatch):
     assert task.extracted_data["auth_state"] == "authenticated"
     assert "needs_context_reason" not in task.extracted_data
     assert "blocked_reason" not in task.extracted_data
+    assert task.tags == ["auto_matched"]
 
 
 @pytest.mark.asyncio

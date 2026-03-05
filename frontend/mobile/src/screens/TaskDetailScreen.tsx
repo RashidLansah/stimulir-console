@@ -342,6 +342,11 @@ function firstLineItemDescription(input: unknown): string {
   return descriptions.length > 0 ? descriptions[0] : '';
 }
 
+function firstLineItemDescriptionFromRecord(record: Record<string, any> | null | undefined): string {
+  if (!record || typeof record !== 'object') return '';
+  return firstLineItemDescription(record.line_items ?? record.lineItems ?? record.LineItems);
+}
+
 function getInvoiceDetailCandidates(extracted: Record<string, any>): Array<Record<string, any>> {
   const candidates: Array<Record<string, any>> = [];
   const pushRecord = (value: unknown) => {
@@ -937,9 +942,11 @@ function buildEditFormFromTask(task: Task): TaskEditFormState {
   const extracted = (task.extracted_data || {}) as Record<string, any>;
   const invoiceDetailCandidates = getInvoiceDetailCandidates(extracted);
   const candidateLineItemDescription = invoiceDetailCandidates
-    .map((candidate) => firstLineItemDescription(candidate.line_items))
+    .map((candidate) => firstLineItemDescriptionFromRecord(candidate))
     .find((value) => value.length > 0) || '';
-  const extractedLineItemDescription = firstLineItemDescription(extracted.line_items);
+  const extractedLineItemDescription = firstLineItemDescription(
+    extracted.line_items ?? extracted.lineItems ?? extracted.LineItems,
+  );
   const workspace = getTaskDetailsWorkspace(task);
   const rawLead = workspace === 'growth-lead' ? getGrowthLeadRaw(task) : null;
   const leadName = typeof rawLead?.name === 'string' ? rawLead.name : '';

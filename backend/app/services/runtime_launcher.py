@@ -137,8 +137,13 @@ async def start_runtime_tasks(app_role: str) -> RuntimeTasks:
 
     if run_research:
         if settings.CHOREO_ENABLED:
-            from app.services.choreo_worker import start_choreo_worker, start_lease_cleanup_worker
+            if getattr(settings, "BOOKKEEPER_ENABLED", False):
+                # Ensure bookkeeper decorators are loaded when sharing the Choreo loop
+                # under worker-research role.
+                from app.services import accounting_publish_worker  # noqa: F401
+                from app.services import bookkeeper_worker  # noqa: F401
             from app.services.bookkeeper_worker import start_bookkeeper_lease_watchdog
+            from app.services.choreo_worker import start_choreo_worker, start_lease_cleanup_worker
 
             if not getattr(settings, "WORKER_RUNTIME_DURABLE_ENABLED", False):
                 tasks.lease_cleanup_task = asyncio.create_task(start_lease_cleanup_worker())
@@ -161,6 +166,7 @@ async def start_runtime_tasks(app_role: str) -> RuntimeTasks:
     if run_bookkeeper and getattr(settings, "BOOKKEEPER_ENABLED", False):
         if settings.CHOREO_ENABLED:
             from app.services import bookkeeper_worker  # noqa: F401
+            from app.services import accounting_publish_worker  # noqa: F401
             from app.services.choreo_worker import start_choreo_worker, start_lease_cleanup_worker
             from app.services.bookkeeper_worker import start_bookkeeper_lease_watchdog
 

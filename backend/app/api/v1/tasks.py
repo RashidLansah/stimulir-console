@@ -8,6 +8,7 @@ from app.api import deps, rbac
 # from app.api.websocket import broadcast_task_created, broadcast_task_updated, broadcast_task_deleted
 from sqlalchemy import or_, cast, String
 from app.models.task import Task, TaskStatus, TaskType, SourceStatus
+from app.models.integration import NangoConnection
 from app.models.user import ProfileMember
 from pydantic import BaseModel, field_validator
 from typing import List, Optional, Any
@@ -71,6 +72,20 @@ def _parse_uuid_safe(value: Any) -> UUID | None:
         return UUID(str(value))
     except Exception:
         return None
+
+
+def _provider_uses_tool_source(provider: str) -> bool:
+    provider_key = str(provider or "").strip().lower()
+    if provider_key == "xero":
+        source = str(getattr(settings, "ACCOUNTING_XERO_SOURCE", "tool") or "tool").strip().lower()
+        return source in {"tool", "tool_accounting", "accountingcli"}
+    if provider_key == "quickbooks":
+        source = str(getattr(settings, "ACCOUNTING_PROVIDER_QUICKBOOKS_SOURCE", "tool") or "tool").strip().lower()
+        return source in {"tool", "tool_accounting", "accountingcli"}
+    if provider_key == "free_agent":
+        source = str(getattr(settings, "ACCOUNTING_PROVIDER_FREE_AGENT_SOURCE", "tool") or "tool").strip().lower()
+        return source in {"tool", "tool_accounting", "accountingcli"}
+    return False
 
 
 def task_to_dict(task: Task) -> dict:
@@ -631,6 +646,26 @@ async def update_task(
             # detects the change on Column(JSON) and persists it on commit.
             _base_extracted = dict(db_task.extracted_data) if isinstance(db_task.extracted_data, dict) else {}
 
+            bookkeeping_mode = "browser"
+            provider_name = str(_base_extracted.get("provider") or "").strip().lower() or None
+            source_connection_owner_user_id: Optional[str] = None
+            if (
+                bool(getattr(settings, "ACCOUNTING_PUBLISH_ON_APPROVAL_ENABLED", True))
+                and db_task.task_type == TaskType.RECONCILIATION.value
+                and db_task.source_connection_id
+            ):
+                source_conn = await db.get(NangoConnection, db_task.source_connection_id)
+                if source_conn:
+                    provider_name = str(source_conn.provider or provider_name or "").strip().lower() or None
+                    if source_conn.connected_by:
+                        source_connection_owner_user_id = str(source_conn.connected_by)
+                if (
+                    provider_name
+                    and source_connection_owner_user_id
+                    and _provider_uses_tool_source(provider_name)
+                ):
+                    bookkeeping_mode = "api_publish"
+
             # Preserve original task type/status for recovery on permanent failure
             if not _base_extracted.get("original_task_type"):
                 _base_extracted["original_task_type"] = db_task.task_type
@@ -638,21 +673,58 @@ async def update_task(
                 _base_extracted["original_status"] = db_task.status
 
             # Increment enqueue sequence so each approval emits a unique Choreo idempotency key
-            raw_seq = _base_extracted.get("bookkeeping_enqueue_seq")
+            seq_key = (
+                "accounting_publish_enqueue_seq"
+                if bookkeeping_mode == "api_publish"
+                else "bookkeeping_enqueue_seq"
+            )
+            raw_seq = _base_extracted.get(seq_key)
             seq = 0
             if isinstance(raw_seq, int):
                 seq = raw_seq
             elif isinstance(raw_seq, str) and raw_seq.isdigit():
                 seq = int(raw_seq)
             seq += 1
-            _base_extracted["bookkeeping_enqueue_seq"] = seq
+            _base_extracted[seq_key] = seq
+            _base_extracted["bookkeeping_mode"] = bookkeeping_mode
+            if bookkeeping_mode == "api_publish":
+                _base_extracted["bookkeeping_enqueue_seq"] = seq
+                if provider_name:
+                    _base_extracted["provider"] = provider_name
+                if source_connection_owner_user_id:
+                    _base_extracted["source_connection_user_id"] = source_connection_owner_user_id
+                    _base_extracted["source_connection_owner_user_id"] = source_connection_owner_user_id
+                publish_meta = dict(_base_extracted.get("accounting_publish") or {})
+                publish_meta.update(
+                    {
+                        "status": "queued",
+                        "mode": "api_publish",
+                        "provider": provider_name,
+                        "last_queued_at": datetime.utcnow().isoformat(),
+                        "attempt_count": 0,
+                    }
+                )
+                _base_extracted["accounting_publish"] = publish_meta
 
             # Full reassignment — SQLAlchemy detects this as a change and persists on commit
             db_task.extracted_data = _base_extracted
             # Transition task to bookkeeping
-            target_max_attempts = int(getattr(settings, "BOOKKEEPER_TASK_MAX_ATTEMPTS", 6) or 6)
+            target_max_attempts = int(
+                getattr(
+                    settings,
+                    "ACCOUNTING_PUBLISH_TASK_MAX_ATTEMPTS" if bookkeeping_mode == "api_publish" else "BOOKKEEPER_TASK_MAX_ATTEMPTS",
+                    6,
+                )
+                or 6
+            )
             db_task.task_type = TaskType.BOOKKEEPING.value
             db_task.status = TaskStatus.BOOKKEEPING.value
+            # Retry budget isolation:
+            # entering bookkeeping must not inherit attempts consumed by previous
+            # workers (research/ingestion/manual cycles). API publish and browser
+            # bookkeeping each manage their own lifecycle from a fresh counter.
+            db_task.attempt_count = 0
+            db_task.last_attempt_at = None
             db_task.max_attempts = max(int(db_task.max_attempts or 0), target_max_attempts)
             await db.commit()
             await db.refresh(db_task)
@@ -662,7 +734,7 @@ async def update_task(
             await emit_bookkeeping_event(
                 task_id=str(db_task.id),
                 business_profile_id=str(db_task.business_profile_id) if db_task.business_profile_id else None,
-                enqueue_seq=int(db_task.extracted_data.get("bookkeeping_enqueue_seq") or 0) if isinstance(db_task.extracted_data, dict) else 0,
+                enqueue_seq=int(db_task.extracted_data.get(seq_key) or 0) if isinstance(db_task.extracted_data, dict) else 0,
                 db=db,
             )
             # Commit outbox row so the dispatcher can deliver the event.
@@ -859,14 +931,19 @@ async def release_task_lease(
         raise HTTPException(status_code=400, detail="Only bookkeeping tasks can be released")
 
     extracted = task.extracted_data if isinstance(task.extracted_data, dict) else {}
-    raw_seq = extracted.get("bookkeeping_enqueue_seq")
+    bookkeeping_mode = str(extracted.get("bookkeeping_mode") or "").strip().lower()
+    seq_key = "accounting_publish_enqueue_seq" if bookkeeping_mode == "api_publish" else "bookkeeping_enqueue_seq"
+    raw_seq = extracted.get(seq_key)
     seq = 0
     if isinstance(raw_seq, int):
         seq = raw_seq
     elif isinstance(raw_seq, str) and raw_seq.isdigit():
         seq = int(raw_seq)
     seq += 1
-    extracted["bookkeeping_enqueue_seq"] = seq
+    extracted[seq_key] = seq
+    if seq_key != "bookkeeping_enqueue_seq":
+        # Keep legacy sequence present for UI/debug continuity.
+        extracted["bookkeeping_enqueue_seq"] = seq
     extracted["bookkeeper_manual_release_at"] = datetime.utcnow().isoformat()
 
     # Clear lease + reset to runnable bookkeeping.

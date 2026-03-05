@@ -322,6 +322,10 @@ async def _resume_task_from_takeover(task: Task, db: AsyncSession) -> Optional[d
     """
     now_iso = datetime.utcnow().isoformat()
     existing = dict(task.extracted_data) if isinstance(task.extracted_data, dict) else {}
+    raw_tags = list(getattr(task, "tags", None) or [])
+    filtered_tags = [tag for tag in raw_tags if str(tag).strip().lower() != "needs_reauth"]
+    if filtered_tags != raw_tags:
+        task.tags = filtered_tags
 
     # Auth-wall takeover should not consume a bookkeeping attempt. We currently bump attempt_count
     # during leasing inside the bookkeeper worker; when that run terminates into takeover, the

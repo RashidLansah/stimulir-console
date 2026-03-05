@@ -215,6 +215,97 @@ def test_build_mail_invoice_details_candidate_extracts_tax_fields_from_email_bod
     assert details["vat_number"] == "GB123456789"
 
 
+def test_build_mail_invoice_details_candidate_does_not_reuse_stale_tax_fields_when_email_has_none():
+    extracted = {
+        "vendor_name": "Acme Ltd",
+        "amount": "120.00",
+        "currency": "GBP",
+        "tax": 20.0,
+        "tax_code": "OUTPUT2",
+        "vat_number": "GB123456789",
+    }
+    match = {
+        "provider_message_id": "m-no-tax",
+        "subject": "Invoice INV-120 from Acme",
+        "snippet": "Please find your invoice",
+        "body_text": "Invoice number INV-120. Amount GBP 120.00.",
+        "attachments": [],
+    }
+    relevance = finance_ingestion._mail_match_relevance(
+        extracted=extracted,
+        provider="gmail",
+        match=match,
+    )
+
+    details = _build_mail_invoice_details_candidate(
+        extracted=extracted,
+        match=match,
+        relevance=relevance,
+    )
+
+    assert "tax" not in details
+    assert "tax_code" not in details
+    assert "vat_number" not in details
+
+
+def test_merge_invoice_details_with_mail_candidate_clears_stale_non_authoritative_fields():
+    existing = {
+        "invoice_number": "OLD-0001",
+        "tax": 12.5,
+        "tax_code": "OUTPUT",
+        "vat_number": "GB000000",
+        "account_code": "463",
+        "category": "Software",
+        "source": "accounting_sync",
+    }
+    candidate = {
+        "invoice_number": "NEW-123",
+        "vendor_name": "Supabase",
+        "amount_found": 25.0,
+        "currency": "USD",
+        "source": "mail_match",
+    }
+
+    merged = finance_ingestion._merge_invoice_details_with_mail_candidate(existing, candidate)
+
+    assert merged["invoice_number"] == "NEW-123"
+    assert merged["vendor_name"] == "Supabase"
+    assert merged["source"] == "mail_match"
+    assert "tax" not in merged
+    assert "tax_code" not in merged
+    assert "vat_number" not in merged
+    assert "account_code" not in merged
+    assert "category" not in merged
+
+
+def test_build_mail_invoice_details_candidate_extracts_due_on_from_email_body():
+    extracted = {
+        "vendor_name": "Acme Ltd",
+        "amount": "120.00",
+        "currency": "GBP",
+    }
+    match = {
+        "provider_message_id": "m-due",
+        "subject": "Invoice INV-120 from Acme",
+        "snippet": "Please find your invoice",
+        "body_text": "Invoice number INV-120. Due date: Dec 28, 2025.",
+        "attachments": [],
+    }
+    relevance = finance_ingestion._mail_match_relevance(
+        extracted=extracted,
+        provider="gmail",
+        match=match,
+    )
+
+    details = _build_mail_invoice_details_candidate(
+        extracted=extracted,
+        match=match,
+        relevance=relevance,
+    )
+
+    assert details["due_on"] == "2025-12-28"
+
+
 def test_build_mail_invoice_details_candidate_extracts_gst_number_from_email_text():
     extracted = {
         "vendor_name": "Supabase Pte. Ltd.",
@@ -892,11 +983,41 @@ def test_apply_invoice_fields_to_extracted_data_uses_root_line_items_when_invoic
 
     assert extracted["invoice_number"] == "2317-3913-2530"
     assert extracted["account_code"] == "463"
-    assert extracted["tax_code"] == "OUTPUT"
+    assert "tax_code" not in extracted
     assert extracted["category"] == "IT Software and Consumables"
     assert extracted["account_name"] == "IT Software and Consumables"
     assert extracted["description"] == "Claude.ai Max plan subscription"
     assert extracted["vendor"] == "Anthropic, PBC"
+
+
+def test_apply_invoice_fields_prefers_expense_tax_code_when_invoice_tax_missing():
+    extracted = {
+        "amount": "49.99",
+        "line_items": [
+            {
+                "description": "LinkedIn Premium Business subscription",
+                "amount": 49.99,
+                "tax_type": "OUTPUT",
+            }
+        ],
+        "ingestion_result_meta": {
+            "accounting": {
+                "tax_code_catalog": [
+                    {"code": "OUTPUT", "name": "Output VAT", "rate": 20.0},
+                    {"code": "NONE", "name": "No VAT", "rate": 0.0},
+                ],
+            }
+        },
+    }
+    invoice_details = {
+        "invoice_number": "INV-49",
+        "vendor_name": "Apple",
+    }
+
+    finance_ingestion._apply_invoice_fields_to_extracted_data(extracted, invoice_details)
+
+    assert extracted["invoice_number"] == "INV-49"
+    assert extracted["tax_code"] == "NONE"
 
 
 def test_extract_invoice_details_uses_accounting_invoice_context_when_explicit_invoice_missing():

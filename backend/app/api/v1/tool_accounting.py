@@ -17,6 +17,7 @@ from app.core.database import get_db
 from app.models.business_settings import BusinessSettings
 from app.models.integration import PlatformIntegrationSetting
 from app.models.user import User
+from app.services.tool_endpoint_resolver import resolve_tool_base_url
 
 router = APIRouter()
 
@@ -33,8 +34,16 @@ def _internal_headers() -> dict[str, str]:
     return {"X-Internal-API-Key": settings.ACCOUNTINGCLI_INTERNAL_API_KEY}
 
 
+def _accountingcli_base_url() -> str:
+    raw = str(settings.ACCOUNTINGCLI_URL or "").strip()
+    base = resolve_tool_base_url(raw)
+    if not base:
+        raise HTTPException(status_code=500, detail="ACCOUNTINGCLI_URL not configured")
+    return base.rstrip("/")
+
+
 async def _accountingcli_post(path: str, *, json_body: dict[str, Any], params: dict[str, Any] | None = None) -> dict[str, Any]:
-    base = settings.ACCOUNTINGCLI_URL.rstrip("/")
+    base = _accountingcli_base_url()
     async with httpx.AsyncClient(timeout=120.0) as client:
         resp = await client.post(
             f"{base}{path}",
@@ -47,7 +56,7 @@ async def _accountingcli_post(path: str, *, json_body: dict[str, Any], params: d
 
 
 async def _accountingcli_get(path: str, *, params: dict[str, Any] | None = None) -> Any:
-    base = settings.ACCOUNTINGCLI_URL.rstrip("/")
+    base = _accountingcli_base_url()
     async with httpx.AsyncClient(timeout=120.0) as client:
         resp = await client.get(
             f"{base}{path}",
@@ -283,4 +292,31 @@ async def list_invoices(
     return await _accountingcli_get(
         "/internal/data/invoices",
         params=params,
+    )
+
+
+@router.post("/publish/{provider}")
+async def publish_invoice(
+    provider: str,
+    payload: dict[str, Any],
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+):
+    business_uuid = _parse_business_profile_uuid(payload.get("business_profile_id"))
+    publish_payload = payload.get("payload")
+    idempotency_key = payload.get("idempotency_key")
+    await check_business_access(db, business_uuid, current_user["id"])
+    await _assert_accounting_provider_access(db, provider, business_uuid, current_user)
+    if not isinstance(publish_payload, dict) or not publish_payload:
+        raise HTTPException(status_code=422, detail="payload must include non-empty 'payload' object")
+    body: dict[str, Any] = {
+        "business_profile_id": str(business_uuid),
+        "user_id": str(current_user["id"]),
+        "payload": publish_payload,
+    }
+    if idempotency_key:
+        body["idempotency_key"] = str(idempotency_key)
+    return await _accountingcli_post(
+        f"/internal/publish/{provider}",
+        json_body=body,
     )

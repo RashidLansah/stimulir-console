@@ -75,6 +75,18 @@ class Settings(BaseSettings):
     ACCOUNTING_XERO_SOURCE: str = "tool"
     ACCOUNTING_PROVIDER_QUICKBOOKS_SOURCE: str = "tool"
     ACCOUNTING_PROVIDER_FREE_AGENT_SOURCE: str = "tool"
+    # Publish approved reconciliation tasks via accounting provider APIs.
+    # Browser bookkeeper remains available as independent fallback lane.
+    ACCOUNTING_PUBLISH_ON_APPROVAL_ENABLED: bool = True
+    # When API publish succeeds, continue with browser reconciliation to complete the legacy flow.
+    ACCOUNTING_PUBLISH_CHAIN_BROWSER_RECONCILIATION: bool = True
+    # If publish endpoint is unavailable at runtime (404), fall back to browser reconciliation.
+    ACCOUNTING_PUBLISH_FALLBACK_TO_BROWSER_ON_ENDPOINT_404: bool = True
+    # If provider/API auth is degraded (token refresh, 5xx, auth scope), fall back to browser reconciliation.
+    ACCOUNTING_PUBLISH_FALLBACK_TO_BROWSER_ON_UPSTREAM_ERROR: bool = True
+    ACCOUNTING_PUBLISH_CHOREO_TIMEOUT_SECONDS: int = 300
+    ACCOUNTING_PUBLISH_CHOREO_CONCURRENCY: int = 10
+    ACCOUNTING_PUBLISH_TASK_MAX_ATTEMPTS: int = 6
 
     # Alert Configuration
     ALERT_STALE_DATA_THRESHOLD_HOURS: int = 24
@@ -350,6 +362,8 @@ class Settings(BaseSettings):
     # but "timed out in Console" inconsistencies.
     BOOKKEEPER_BROWSER_EXECUTE_TIMEOUT_SECONDS: int = 1800  # 30 minutes
     BOOKKEEPER_VERIFY_TIMEOUT_SECONDS: int = 120  # 2 minutes for read-only verification
+    # Deterministic fast-path: after browser reconciliation action, confirm status via API.
+    BOOKKEEPER_API_RECONCILIATION_VERIFY_ENABLED: bool = True
     BOOKKEEPER_CHOREO_TIMEOUT_SECONDS: int = 2100  # 35 minutes (buffer for verification + recording)
     BOOKKEEPER_CHOREO_FUNCTION: str = "bookkeep-reconciliation"
     # Xero credentials are optional in session-first mode and only used by legacy login flows.

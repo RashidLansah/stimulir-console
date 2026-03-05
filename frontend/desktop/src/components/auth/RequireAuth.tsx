@@ -1,5 +1,5 @@
 import { type ReactNode } from 'react';
-import { useAuth } from '@/lib/auth/auth-context';
+import { hasCompletedPlanOnboarding, useAuth } from '@/lib/auth/auth-context';
 import { Navigate, useLocation } from 'react-router-dom';
 import { storeReturnToLocation } from '@/lib/navigation/continuity';
 
@@ -26,6 +26,10 @@ export function RequireAuth({ children }: { children: ReactNode }) {
 
   const pendingOrRejected =
     user.signup_status === 'pending_approval' || user.signup_status === 'rejected';
+  const needsPlanSelection =
+    user.signup_status === 'approved' &&
+    Boolean(user.signup_requested_at) &&
+    !hasCompletedPlanOnboarding(user);
 
   if (!isSynced && user.signup_status === null && user.signup_status !== 'approved') {
     return (
@@ -45,6 +49,10 @@ export function RequireAuth({ children }: { children: ReactNode }) {
     location.pathname !== '/signup/details'
   ) {
     return <Navigate to="/signup/status" state={{ from: location }} replace />;
+  }
+
+  if (needsPlanSelection && location.pathname !== '/signup/plan') {
+    return <Navigate to="/signup/plan" state={{ from: location }} replace />;
   }
 
   return children;

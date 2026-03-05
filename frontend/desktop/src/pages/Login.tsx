@@ -13,7 +13,7 @@ export function Login() {
   const [magicLinkSent, setMagicLinkSent] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [success, setSuccess] = useState<string | null>(null);
+  const [signupEmailSentTo, setSignupEmailSentTo] = useState<string | null>(null);
   const [signupBusinessName, setSignupBusinessName] = useState('');
   const [signupIndustry, setSignupIndustry] = useState('');
   const [signupJobRole, setSignupJobRole] = useState('');
@@ -81,19 +81,19 @@ export function Login() {
     e.preventDefault();
     setIsLoading(true);
     setError(null);
-    setSuccess(null);
+    setSignupEmailSentTo(null);
 
       try {
         if (isSignUp) {
+        const trimmedEmail = email.trim();
         await signUpWithPassword(
-          email.trim(),
+          trimmedEmail,
           password,
           signupBusinessName.trim(),
           signupIndustry.trim(),
           signupJobRole.trim(),
         );
-        setSuccess('Account created! Please check your email to verify your account.');
-        // Don't navigate immediately - user needs to verify email
+        setSignupEmailSentTo(trimmedEmail);
       } else {
         await signInWithPassword(email.trim(), password);
         clearReturnTo();
@@ -137,7 +137,7 @@ export function Login() {
   };
 
   return (
-    <div className="min-h-screen bg-secondary/30 flex items-center justify-center p-4">
+    <div className="min-h-screen bg-background flex items-center justify-center p-4">
       <div className="bg-card border border-border rounded-xl shadow-lg w-full max-w-md p-8">
         <div className="flex flex-col items-center mb-8">
             <img
@@ -157,13 +157,43 @@ export function Login() {
           </div>
         )}
 
-        {success && (
-          <div className="bg-green-50 dark:bg-green-950/30 text-green-700 dark:text-green-300 text-sm p-3 rounded-lg mb-6 border border-green-200 dark:border-green-900">
-            {success}
+        {signupEmailSentTo ? (
+          <div className="text-center space-y-4">
+            <div className="w-12 h-12 bg-[#c9a07a]/15 rounded-full flex items-center justify-center mx-auto">
+              <Mail className="w-6 h-6 text-[#8b6841]" />
+            </div>
+            <h3 className="text-lg font-medium">Verify your email</h3>
+            <p className="text-muted-foreground">
+              We sent a verification email to <span className="font-medium text-foreground">{signupEmailSentTo}</span>.
+              Open that email and verify your account to continue.
+            </p>
+            <div className="rounded-lg border border-[#c9a07a]/35 bg-[#fff8dd] px-4 py-3 text-left text-xs text-muted-foreground">
+              After verification, sign in and your signup request will move to admin approval.
+            </div>
+            <div className="space-y-2">
+              <button
+                onClick={() => {
+                  setSignupEmailSentTo(null);
+                  setIsSignUp(false);
+                  setIsMagicLink(false);
+                  setError(null);
+                }}
+                className="text-primary text-sm hover:underline"
+              >
+                Back to sign in
+              </button>
+              <button
+                onClick={() => {
+                  setSignupEmailSentTo(null);
+                  setError(null);
+                }}
+                className="block w-full text-muted-foreground text-sm hover:text-foreground"
+              >
+                Use a different email
+              </button>
+            </div>
           </div>
-        )}
-
-        {magicLinkSent ? (
+        ) : magicLinkSent ? (
           <div className="text-center space-y-4">
             <div className="w-12 h-12 bg-green-100 rounded-full flex items-center justify-center mx-auto">
               <Mail className="w-6 h-6 text-green-600" />
@@ -233,7 +263,7 @@ export function Login() {
                   type="email"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
-                  className="w-full px-4 py-2.5 bg-secondary/50 border border-border rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/50 transition-all"
+                  className="w-full px-4 py-2.5 bg-background border border-border rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/50 transition-all"
                   placeholder="name@company.com"
                   required
                 />
@@ -248,7 +278,7 @@ export function Login() {
                     type="password"
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
-                    className="w-full px-4 py-2.5 bg-secondary/50 border border-border rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/50 transition-all"
+                    className="w-full px-4 py-2.5 bg-background border border-border rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/50 transition-all"
                     placeholder="••••••••"
                     required
                     minLength={6}
@@ -271,7 +301,7 @@ export function Login() {
                       type="text"
                       value={signupBusinessName}
                       onChange={(e) => setSignupBusinessName(e.target.value)}
-                      className="w-full px-4 py-2.5 bg-secondary/50 border border-border rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/50 transition-all"
+                      className="w-full px-4 py-2.5 bg-background border border-border rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/50 transition-all"
                       placeholder="Acme, Inc."
                       required={isSignUp}
                     />
@@ -286,7 +316,7 @@ export function Login() {
                       value={signupIndustry}
                       onChange={(e) => setSignupIndustry(e.target.value)}
                       list="signup-industry-options"
-                      className="w-full px-4 py-2.5 bg-secondary/50 border border-border rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/50 transition-all"
+                      className="w-full px-4 py-2.5 bg-background border border-border rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/50 transition-all"
                       placeholder="SaaS, Agency, E-commerce"
                       required={isSignUp}
                     />
@@ -306,7 +336,7 @@ export function Login() {
                       value={signupJobRole}
                       onChange={(e) => setSignupJobRole(e.target.value)}
                       list="signup-role-options"
-                      className="w-full px-4 py-2.5 bg-secondary/50 border border-border rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/50 transition-all"
+                      className="w-full px-4 py-2.5 bg-background border border-border rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/50 transition-all"
                       placeholder="Founder / Operator"
                       required={isSignUp}
                     />
@@ -344,7 +374,7 @@ export function Login() {
                 onClick={() => {
                   setIsMagicLink(!isMagicLink);
                   setError(null);
-                  setSuccess(null);
+                  setSignupEmailSentTo(null);
                   setSignupBusinessName('');
                   setSignupIndustry('');
                   setSignupJobRole('');
@@ -360,7 +390,7 @@ export function Login() {
                   onClick={() => {
                     setIsSignUp(!isSignUp);
                     setError(null);
-                    setSuccess(null);
+                    setSignupEmailSentTo(null);
                     setSignupBusinessName('');
                     setSignupIndustry('');
                     setSignupJobRole('');

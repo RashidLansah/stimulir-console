@@ -47,6 +47,7 @@ from app.models.business_settings import BusinessSettings
 from app.models.user import ProfileMember, User, UserRole
 from app.services.audit_mode import resolve_audit_mode_for_new_task
 from app.services.nango import nango_service, NangoError
+from app.services.tool_endpoint_resolver import resolve_tool_base_url
 from app.api.v1.webhooks import create_tasks_from_bank_transactions
 
 logger = logging.getLogger(__name__)
@@ -129,8 +130,16 @@ def _accountingcli_headers() -> dict[str, str]:
     return {"X-Internal-API-Key": settings.ACCOUNTINGCLI_INTERNAL_API_KEY}
 
 
+def _accountingcli_base_url() -> str:
+    raw = str(settings.ACCOUNTINGCLI_URL or "").strip()
+    base = resolve_tool_base_url(raw)
+    if not base:
+        raise HTTPException(status_code=500, detail="ACCOUNTINGCLI_URL not configured")
+    return base.rstrip("/")
+
+
 async def _accountingcli_post(path: str, *, json_body: dict[str, Any], params: dict[str, Any] | None = None) -> dict[str, Any]:
-    base = settings.ACCOUNTINGCLI_URL.rstrip("/")
+    base = _accountingcli_base_url()
     async with httpx.AsyncClient(timeout=120.0) as client:
         resp = await client.post(f"{base}{path}", headers=_accountingcli_headers(), params=params, json=json_body)
         resp.raise_for_status()
@@ -138,7 +147,7 @@ async def _accountingcli_post(path: str, *, json_body: dict[str, Any], params: d
 
 
 async def _accountingcli_get(path: str, *, params: dict[str, Any] | None = None) -> Any:
-    base = settings.ACCOUNTINGCLI_URL.rstrip("/")
+    base = _accountingcli_base_url()
     async with httpx.AsyncClient(timeout=120.0) as client:
         resp = await client.get(f"{base}{path}", headers=_accountingcli_headers(), params=params)
         resp.raise_for_status()

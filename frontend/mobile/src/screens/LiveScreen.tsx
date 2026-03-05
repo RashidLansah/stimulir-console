@@ -2395,8 +2395,9 @@ export function LiveScreen() {
         animationType="fade"
         onRequestClose={closeExperimentModal}
       >
-        <Pressable style={styles.modalBackdrop} onPress={closeExperimentModal}>
-          <Pressable style={[styles.modalCard, styles.experimentModalCard]} onPress={() => undefined}>
+        <View style={styles.modalRoot}>
+          <View style={styles.modalBackdropDismiss} />
+          <View style={[styles.modalCard, styles.experimentModalCard]}>
             <View style={styles.modalHeader}>
               <Text style={styles.modalTitle}>{isEditingExperiment ? 'Edit Experiment' : 'Create New Experiment'}</Text>
               <TouchableOpacity style={styles.modalCloseButton} onPress={closeExperimentModal}>
@@ -2725,8 +2726,8 @@ export function LiveScreen() {
                 </Text>
               </TouchableOpacity>
             </View>
-          </Pressable>
-        </Pressable>
+          </View>
+        </View>
       </Modal>
 
       <Modal
@@ -2735,8 +2736,9 @@ export function LiveScreen() {
         animationType="fade"
         onRequestClose={closeExperimentResults}
       >
-        <Pressable style={styles.modalBackdrop} onPress={closeExperimentResults}>
-          <Pressable style={[styles.modalCard, styles.resultsModalCard]} onPress={() => undefined}>
+        <View style={styles.modalRoot}>
+          <View style={styles.modalBackdropDismiss} />
+          <View style={[styles.modalCard, styles.resultsModalCard]}>
             <View style={styles.modalHeader}>
               <Text style={styles.modalTitle} numberOfLines={1}>
                 {resultsExperiment?.name || 'Experiment Results'}
@@ -2745,7 +2747,7 @@ export function LiveScreen() {
                 <Icon name="x" size={16} color={colors.mutedForeground} />
               </TouchableOpacity>
             </View>
-            <View style={styles.modalBody}>
+            <View style={[styles.modalBody, styles.resultsModalBody]}>
               {selectedExperimentModalData ? (
                 <Text style={styles.resultsHypothesis} numberOfLines={3}>
                   {selectedExperimentModalData.hypothesis}
@@ -3101,13 +3103,14 @@ export function LiveScreen() {
                 <Text style={styles.modalSecondaryText}>Close</Text>
               </TouchableOpacity>
             </View>
-          </Pressable>
-        </Pressable>
+          </View>
+        </View>
       </Modal>
 
       <Modal visible={projectModalOpen} transparent animationType="fade" onRequestClose={() => setProjectModalOpen(false)}>
-        <Pressable style={styles.modalBackdrop} onPress={() => setProjectModalOpen(false)}>
-          <Pressable style={styles.modalCard} onPress={() => undefined}>
+        <View style={styles.modalRoot}>
+          <Pressable style={styles.modalBackdropDismiss} onPress={() => setProjectModalOpen(false)} />
+          <View style={styles.modalCard}>
             <View style={styles.modalHeader}>
               <Text style={styles.modalTitle}>Create Project</Text>
               <TouchableOpacity style={styles.modalCloseButton} onPress={() => setProjectModalOpen(false)}>
@@ -3145,13 +3148,14 @@ export function LiveScreen() {
                 <Text style={styles.modalPrimaryText}>{creatingProject ? 'Creating…' : 'Create'}</Text>
               </TouchableOpacity>
             </View>
-          </Pressable>
-        </Pressable>
+          </View>
+        </View>
       </Modal>
 
       <Modal visible={topicModalOpen} transparent animationType="fade" onRequestClose={() => setTopicModalOpen(false)}>
-        <Pressable style={styles.modalBackdrop} onPress={() => setTopicModalOpen(false)}>
-          <Pressable style={styles.modalCard} onPress={() => undefined}>
+        <View style={styles.modalRoot}>
+          <Pressable style={styles.modalBackdropDismiss} onPress={() => setTopicModalOpen(false)} />
+          <View style={styles.modalCard}>
             <View style={styles.modalHeader}>
               <Text style={styles.modalTitle}>Add Topic</Text>
               <TouchableOpacity style={styles.modalCloseButton} onPress={() => setTopicModalOpen(false)}>
@@ -3208,8 +3212,8 @@ export function LiveScreen() {
                 <Text style={styles.modalPrimaryText}>{creatingTopic ? 'Adding…' : 'Add Topic'}</Text>
               </TouchableOpacity>
             </View>
-          </Pressable>
-        </Pressable>
+          </View>
+        </View>
       </Modal>
     </SafeAreaView>
   );
@@ -4192,12 +4196,15 @@ const styles = StyleSheet.create({
   },
   playbookActionText: { ...typography.caption, color: colors.foreground, fontWeight: '700' },
 
-  modalBackdrop: {
+  modalRoot: {
     flex: 1,
-    backgroundColor: 'transparent',
     alignItems: 'center',
     justifyContent: 'center',
     padding: spacing.md,
+  },
+  modalBackdropDismiss: {
+    ...StyleSheet.absoluteFillObject,
+    backgroundColor: 'transparent',
   },
   modalCard: {
     width: '100%',
@@ -4210,9 +4217,11 @@ const styles = StyleSheet.create({
   },
   resultsModalCard: {
     maxHeight: '90%',
+    minHeight: '72%',
   },
   experimentModalCard: {
-    maxHeight: '90%',
+    maxHeight: '92%',
+    minHeight: '80%',
   },
   modalHeader: {
     minHeight: 52,
@@ -4245,12 +4254,13 @@ const styles = StyleSheet.create({
     gap: spacing.sm,
   },
   experimentFormScroll: {
-    maxHeight: 560,
+    flex: 1,
   },
   experimentFormScrollContent: {
     paddingHorizontal: spacing.md,
     paddingVertical: spacing.md,
     gap: spacing.sm,
+    paddingBottom: spacing.lg,
   },
   modalTwoColumnRow: {
     flexDirection: 'row',
@@ -4406,13 +4416,15 @@ const styles = StyleSheet.create({
     lineHeight: 18,
   },
   resultsLoadingWrap: {
+    flex: 1,
     minHeight: 72,
     alignItems: 'center',
     justifyContent: 'center',
     gap: spacing.xs,
   },
   resultsScroll: {
-    maxHeight: 420,
+    flex: 1,
+    minHeight: 220,
   },
   resultsScrollContent: {
     gap: spacing.sm,
@@ -4421,6 +4433,7 @@ const styles = StyleSheet.create({
   resultsTabsScroll: {
     maxHeight: 42,
     marginBottom: spacing.xs,
+    flexGrow: 0,
   },
   resultsTabsContent: {
     gap: spacing.xs,
@@ -4637,5 +4650,8 @@ const styles = StyleSheet.create({
   resultsErrorText: {
     ...typography.caption,
     color: '#b91c1c',
+  },
+  resultsModalBody: {
+    flex: 1,
   },
 });
