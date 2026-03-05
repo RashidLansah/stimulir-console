@@ -1209,6 +1209,10 @@ interface TaskDetailPanelProps {
   onRequestContext?: (task: Task) => void;
   onDelete?: (taskId: string) => void;
   onCancelContextRequest?: (taskId: string) => void;
+  onOpenGrowthLeadPanel?: (
+    leadId: string,
+    initialTab?: 'details' | 'activity' | 'notes' | 'artifacts'
+  ) => void;
   variant?: 'panel' | 'screen';
   headerActions?: React.ReactNode;
 }
@@ -1339,6 +1343,7 @@ export function TaskDetailPanel({
   onSaveDetails,
   editCapabilities,
   onDelete,
+  onOpenGrowthLeadPanel,
   variant = 'panel',
   headerActions,
 }: TaskDetailPanelProps) {
@@ -2374,13 +2379,24 @@ export function TaskDetailPanel({
                   <h4 className="text-sm font-semibold uppercase tracking-wider text-muted-foreground">
                     Lead Details
                   </h4>
-                  <button
-                    type="button"
-                    onClick={() => setIsGrowthLeadExpanded((prev) => !prev)}
-                    className="rounded-md border border-border bg-card px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:bg-secondary/70"
-                  >
-                    {isGrowthLeadExpanded ? 'Collapse Lead' : 'Expand Lead'}
-                  </button>
+                  <div className="flex items-center gap-2">
+                    {growthLeadId && onOpenGrowthLeadPanel ? (
+                      <button
+                        type="button"
+                        onClick={() => onOpenGrowthLeadPanel(growthLeadId, 'details')}
+                        className="rounded-md border border-border bg-card px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:bg-secondary/70"
+                      >
+                        Open Full Lead Pane
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      onClick={() => setIsGrowthLeadExpanded((prev) => !prev)}
+                      className="rounded-md border border-border bg-card px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:bg-secondary/70"
+                    >
+                      {isGrowthLeadExpanded ? 'Collapse Lead' : 'Expand Lead'}
+                    </button>
+                  </div>
                 </div>
                 {isEditingDetails ? (
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">

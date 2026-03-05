@@ -2,6 +2,7 @@ import React, { useEffect, useState, useCallback, useRef, useMemo } from 'react'
 import { SwipeArea } from '@/components/tasks/SwipeArea';
 import { Task, TaskCard } from '@/components/tasks/TaskCard';
 import { TaskDetailPanel, type TaskEditCapabilities, type TaskEditableDraft } from '@/components/tasks/TaskDetailPanel';
+import { LeadSidePanel } from '@/components/growth/LeadSidePanel';
 import { TaskValidationChatBar } from '@/components/tasks/TaskValidationChatBar';
 import { TaskFilters, TaskFiltersState } from '@/components/tasks/TaskFilters';
 import { SessionReplayViewer, BrowserSession } from '@/components/replay/SessionReplayViewer';
@@ -92,6 +93,7 @@ type KanbanStatus = 'pending' | 'needs_context' | 'approved' | 'rejected' | 'lea
 type BoardLane = KanbanStatus | GrowthPipelineLane;
 type OpsDomain = 'finance' | 'engineering' | 'growth';
 type ContextDomain = 'finance_ops' | 'engineering_ops' | 'growth_ops';
+type GrowthLeadPanelTab = 'details' | 'activity' | 'notes' | 'artifacts';
 const FINANCE_DEFAULT_LIST_STATUSES = new Set(['pending', 'approved', 'rejected', 'needs_context']);
 
 interface KanbanLaneConfig {
@@ -689,6 +691,8 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
   const [selectedTask, setSelectedTask] = useState<Task | null>(null);
   const [isPanelOpen, setIsPanelOpen] = useState(false);
   const [isNarrowViewport, setIsNarrowViewport] = useState(false);
+  const [selectedGrowthLeadId, setSelectedGrowthLeadId] = useState<string | null>(null);
+  const [selectedGrowthLeadTab, setSelectedGrowthLeadTab] = useState<GrowthLeadPanelTab>('details');
   const [isFiltersOpen, setIsFiltersOpen] = useState(false);
   const [showReplay, setShowReplay] = useState(false);
   const [isValidationChatOpen, setIsValidationChatOpen] = useState(false);
@@ -806,6 +810,8 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
     setSelectedTaskIds(new Set());
     setLastSelectedTaskId(null);
     setFocusedTaskId(null);
+    setSelectedGrowthLeadId(null);
+    setSelectedGrowthLeadTab('details');
   }, [opsDomain, activeProfile?.id]);
 
   useEffect(() => {
@@ -2643,6 +2649,11 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
                   setSelectedTask(task);
                   setIsValidationChatOpen(true);
                 }}
+                onOpenGrowthLeadPanel={(leadId, initialTab = 'details') => {
+                  setSelectedGrowthLeadId(leadId);
+                  setSelectedGrowthLeadTab(initialTab);
+                  setIsPanelOpen(false);
+                }}
                 onDelete={handleDeleteTask}
                 onCancelContextRequest={async (taskId) => {
                   // Move task back to leased status when context request is cancelled
@@ -2707,6 +2718,11 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
                     setIsValidationChatOpen(true);
                     setIsPanelOpen(false);
                   }}
+                  onOpenGrowthLeadPanel={(leadId, initialTab = 'details') => {
+                    setSelectedGrowthLeadId(leadId);
+                    setSelectedGrowthLeadTab(initialTab);
+                    setIsPanelOpen(false);
+                  }}
                   onDelete={handleDeleteTask}
                   onCancelContextRequest={async (taskId) => {
                     const task = allTasks.find(t => t.id === taskId);
@@ -2763,6 +2779,13 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
           />
         )}
       </AnimatePresence>
+
+      <LeadSidePanel
+        leadId={selectedGrowthLeadId}
+        isOpen={Boolean(selectedGrowthLeadId)}
+        initialTab={selectedGrowthLeadTab}
+        onClose={() => setSelectedGrowthLeadId(null)}
+      />
 
       {/* Worker Status Popover */}
       <WorkerStatusPopover

@@ -171,6 +171,24 @@ def _resolve_mail_owner_user_id(*, extracted: dict[str, Any]) -> str | None:
         if isinstance(owner_node, dict):
             candidates.append(owner_node.get("id"))
 
+    accounting_context = extracted.get("accounting_context")
+    if isinstance(accounting_context, dict):
+        candidates.extend(
+            [
+                accounting_context.get("source_connection_user_id"),
+                accounting_context.get("source_connection_owner_user_id"),
+            ]
+        )
+        accounting_trace = accounting_context.get("trace")
+        if isinstance(accounting_trace, dict):
+            candidates.extend(
+                [
+                    accounting_trace.get("source_connection_user_id"),
+                    accounting_trace.get("source_connection_owner_user_id"),
+                    accounting_trace.get("owner_user_id"),
+                ]
+            )
+
     for candidate in candidates:
         normalized = _normalize_optional_uuid(candidate)
         if normalized:
@@ -3924,6 +3942,29 @@ async def run_ingestion_for_task(db: AsyncSession, *, task_id: str, business_pro
         planner_error: dict[str, Any] | None = None
         seen_planned_queries: set[str] = set()
         mail_owner_user_id = _resolve_mail_owner_user_id(extracted=extracted)
+        if not mail_owner_user_id and task.source_connection_id:
+            try:
+                source_conn_res = await db.execute(
+                    select(NangoConnection).where(
+                        NangoConnection.id == task.source_connection_id,
+                        NangoConnection.business_profile_id == UUID(str(business_profile_id)),
+                        NangoConnection.status == ConnectionStatus.ACTIVE.value,
+                        NangoConnection.enabled.is_(True),
+                    )
+                )
+                source_conn = source_conn_res.scalar_one_or_none()
+                if source_conn and source_conn.connected_by:
+                    mail_owner_user_id = str(source_conn.connected_by)
+                    extracted["mail_owner_user_id"] = mail_owner_user_id
+                    extracted.setdefault("source_connection_user_id", mail_owner_user_id)
+                    extracted.setdefault("source_connection_owner_user_id", mail_owner_user_id)
+            except Exception as exc:
+                logger.warning(
+                    "Failed resolving mail owner from source connection task=%s source_connection_id=%s error=%s",
+                    task.id,
+                    task.source_connection_id,
+                    exc,
+                )
         result_meta["mail"]["owner_user_id"] = mail_owner_user_id
         if not mail_owner_user_id:
             result_meta["mail"]["auth_scope_status"] = "owner_user_unresolved"

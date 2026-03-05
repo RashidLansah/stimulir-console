@@ -297,6 +297,34 @@ describe('TaskDetailPanel detail editing', () => {
     expect(screen.getByRole('button', { name: /collapse lead/i })).toBeTruthy();
   });
 
+  it('opens full lead side pane from growth lead details', () => {
+    const handleOpenLeadPane = vi.fn();
+
+    render(
+      <TaskDetailPanel
+        task={makeTask({
+          id: 'growth-lead:lead-123',
+          type: 'growth_lead',
+          extractedData: {
+            domain: 'growth_ops',
+            growth_entity_type: 'lead',
+            growth_entity_id: 'lead-123',
+            raw: {
+              name: 'Ada Lovelace',
+              company_name: 'Analytical Engines',
+              title: 'CTO',
+            },
+          },
+        })}
+        onClose={() => {}}
+        onOpenGrowthLeadPanel={handleOpenLeadPane}
+      />
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /open full lead pane/i }));
+    expect(handleOpenLeadPane).toHaveBeenCalledWith('lead-123', 'details');
+  });
+
   it('hides finance amount/currency fields for engineering edits', () => {
     const engineeringCapabilities: TaskEditCapabilities = {
       amount: { editable: false, reason: 'Not used for engineering tasks.' },

@@ -11,6 +11,7 @@ from app.services.finance_ingestion import (
     _extract_invoice_details,
     _build_ingestion_decision,
     _match_accounting_invoice_rows,
+    _resolve_mail_owner_user_id,
     _summarize_mail_provider_matches,
 )
 
@@ -38,6 +39,19 @@ class _FakeDb:
 class _FakeConnection:
     def __init__(self, connection_id: str):
         self.connection_id = connection_id
+
+
+def test_resolve_mail_owner_user_id_uses_accounting_context_trace_fallback():
+    owner_user_id = str(uuid4())
+    extracted = {
+        "accounting_context": {
+            "trace": {
+                "source_connection_user_id": owner_user_id,
+            }
+        }
+    }
+
+    assert _resolve_mail_owner_user_id(extracted=extracted) == owner_user_id
 
 
 def test_mail_summary_counts_url_attachments_and_detects_fx_signal():
