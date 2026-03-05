@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 from typing import Any, Dict, Optional
 from uuid import UUID
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, desc, or_, select
 
 from app.core.config import settings
 from app.core.database import get_async_session
@@ -55,9 +55,22 @@ def _desired_linear_state_key(task_status: str) -> Optional[str]:
     return None
 
 
+def _normalize_optional_uuid(value: object) -> Optional[UUID]:
+    if value is None:
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    try:
+        return UUID(raw)
+    except Exception:
+        return None
+
+
 async def _process_linear_event(db, outbox: OpsOutboxEvent) -> None:
     payload = outbox.payload or {}
     business_profile_id = payload.get("business_profile_id")
+    owner_user_id = _normalize_optional_uuid(payload.get("owner_user_id"))
     issue_id = payload.get("linear_issue_id")
     new_status = payload.get("new_status")
     comment_body = payload.get("comment")
@@ -67,17 +80,28 @@ async def _process_linear_event(db, outbox: OpsOutboxEvent) -> None:
     if not has_configured_key():
         raise ValueError("INTEGRATION_ENCRYPTION_KEY not configured")
 
-    cfg_result = await db.execute(
-        select(EngineeringIntegrationConfig).where(
+    query = (
+        select(EngineeringIntegrationConfig)
+        .where(
             EngineeringIntegrationConfig.business_profile_id == UUID(str(business_profile_id)),
             EngineeringIntegrationConfig.provider == "linear_mcp",
             EngineeringIntegrationConfig.enabled.is_(True),
             EngineeringIntegrationConfig.token_encrypted.is_not(None),
         )
+        .order_by(desc(EngineeringIntegrationConfig.updated_at))
     )
-    cfg = cfg_result.scalar_one_or_none()
-    if not cfg:
+    if owner_user_id is not None:
+        query = query.where(EngineeringIntegrationConfig.owner_user_id == owner_user_id)
+
+    cfg_result = await db.execute(query)
+    configs = cfg_result.scalars().all()
+    if not configs:
         raise ValueError("Linear integration not configured/enabled for business")
+    if owner_user_id is None and len(configs) > 1:
+        raise ValueError(
+            "Ambiguous linear integration owner for outbox event; owner_user_id is required"
+        )
+    cfg = configs[0]
 
     token = decrypt_secret(cfg.token_encrypted)
     config = cfg.config or {}

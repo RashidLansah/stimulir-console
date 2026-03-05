@@ -22,6 +22,40 @@ def _is_engineering_linear_task(task: Task) -> bool:
     return "engineering_ops" in tag_set and "linear" in str((task.extracted_data or {}).get("domain") or "").lower()
 
 
+def _normalize_optional_uuid(value: object) -> Optional[str]:
+    if value is None:
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    try:
+        return str(UUID(raw))
+    except Exception:
+        return None
+
+
+def _extract_owner_user_id(task: Task, link: EngineeringOpsLink) -> Optional[str]:
+    extracted = task.extracted_data if isinstance(task.extracted_data, dict) else {}
+    candidates = [
+        extracted.get("owner_user_id"),
+        extracted.get("source_connection_user_id"),
+        extracted.get("source_connection_owner_user_id"),
+    ]
+
+    linear_meta = extracted.get("linear")
+    if isinstance(linear_meta, dict):
+        candidates.append(linear_meta.get("owner_user_id"))
+
+    metadata = link.link_metadata if isinstance(link.link_metadata, dict) else {}
+    candidates.append(metadata.get("owner_user_id"))
+
+    for candidate in candidates:
+        normalized = _normalize_optional_uuid(candidate)
+        if normalized:
+            return normalized
+    return None
+
+
 async def enqueue_linear_sync_for_task_status_change(
     db: AsyncSession,
     *,
@@ -72,6 +106,7 @@ async def enqueue_linear_sync_for_task_status_change(
         ("leased", "failed"): "❌ Stimulir: Developer worker failed after max attempts. Manual intervention required.",
     }
     comment = _COMMENT_TEMPLATES.get((prev, new_status)) or f"Stimulir Console: task status changed from '{prev}' to '{new_status}'."
+    owner_user_id = _extract_owner_user_id(task, link)
 
     await enqueue_ops_outbox_event(
         db,
@@ -87,5 +122,6 @@ async def enqueue_linear_sync_for_task_status_change(
             "new_status": new_status,
             "label_keys": label_keys,
             "comment": comment,
+            "owner_user_id": owner_user_id,
         },
     )

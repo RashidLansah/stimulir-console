@@ -617,15 +617,6 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
                         {executionDetail.graduation_reason.replace('_', ' ')}
                       </span>
                     )}
-                    {executionDetail?.status === 'approved' && executionDetail?.completion_gate && executionDetail.completion_gate !== 'none' && (
-                      <span className="text-[10px] px-2 py-0.5 rounded bg-emerald-100 text-emerald-700 font-medium">
-                        {executionDetail.completion_gate === 'evidence'
-                          ? 'Finalized (Evidence)'
-                          : executionDetail.completion_gate === 'browser_verification'
-                            ? 'Finalized (Browser)'
-                            : 'Finalized (JSON)'}
-                      </span>
-                    )}
                   </div>
                 </div>
               </div>

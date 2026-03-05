@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { cn } from "@/lib/utils"
-import { Clock, TrendingUp, TrendingDown, Minus, Trash2, Unplug, Play, Globe, Cpu, Tag, Terminal, ExternalLink } from 'lucide-react';
+import { Clock, TrendingUp, TrendingDown, Minus, Trash2, Play, Globe, Cpu, Tag, Terminal, ExternalLink } from 'lucide-react';
 import { LiveSessionModal } from './LiveSessionModal';
 import { ExecutorBadge } from './ExecutorBadge';
 import { deriveGrowthInsightSummary, deriveTaskPriority, formatCurrency, getConfidenceColor, getTypeColor, getTypeIcon, growthActionPillClasses, priorityPillClasses, type GrowthRecommendedAction, type TaskType } from './task-card-utils';
@@ -84,7 +84,6 @@ export function TaskCard({ task, className, style, onDelete, showDeleteButton = 
     : null;
   const confidenceColors = getConfidenceColor(confidenceValue);
   const typeColor = getTypeColor(task.type);
-  const isSourceDisconnected = task.sourceStatus === 'disconnected' || task.sourceStatus === 'expired';
   const isBrowserMode = task.executionMode === 'browser';
   const isExecuting = task.isExecuting || task.status === 'leased';
   const extracted = task.extractedData || {};
@@ -155,22 +154,11 @@ export function TaskCard({ task, className, style, onDelete, showDeleteButton = 
         className={cn(
           "relative flex h-full max-h-full w-full max-w-md flex-col overflow-hidden rounded-xl border-2 bg-card shadow-lg",
           confidenceColors.border,
-          isSourceDisconnected && "opacity-75",
           isExecuting && "ring-2 ring-primary/35 ring-offset-2",
           className
         )}
         style={style}
       >
-        {/* Source Disconnected Indicator */}
-        {isSourceDisconnected && (
-          <div className="absolute top-2 right-2 z-10">
-            <div className="flex items-center gap-1 px-2 py-1 bg-amber-100 text-amber-700 rounded-full text-xs font-medium">
-              <Unplug className="w-3 h-3" />
-              <span>Source {task.sourceStatus}</span>
-            </div>
-          </div>
-        )}
-
         {/* Header */}
         <div className="px-4 pt-4 pb-3 border-b border-border/50 [@media(max-height:700px)]:px-3 [@media(max-height:700px)]:pt-3 [@media(max-height:700px)]:pb-2">
           {/* Row 1: Type badge + Time (consistent across all cards) */}
@@ -186,7 +174,7 @@ export function TaskCard({ task, className, style, onDelete, showDeleteButton = 
           </div>
           
           {/* Row 2: Executing status + Live/Timeline button (only when executing) */}
-          {isExecuting && !isSourceDisconnected && (
+          {isExecuting && (
             <div className="flex items-center justify-between gap-2 mt-2">
               <div className="flex items-center gap-1.5">
                 <div className="flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium animate-pulse bg-accent text-foreground border border-primary/20">

@@ -25,6 +25,7 @@ import type { OpsDomain } from '../lib/ops-domain';
 import type { RootStackParamList } from '../navigation/types';
 import type {
   AuditVideoEntry,
+  GrowthArtifact,
   GrowthSignalInsight,
   Task,
   TaskExecutionDetail,
@@ -38,6 +39,7 @@ import {
   getBankStatementJob,
   startBrowserContextTakeover,
   dismissGrowthSignal,
+  fetchGrowthArtifacts,
   fetchTaskExecutionDetail,
   fetchTaskById,
   getGrowthLead,
@@ -250,6 +252,177 @@ function formatFieldValue(value: unknown): string {
     return json.length > 120 ? `${json.slice(0, 117)}...` : json;
   } catch {
     return String(value);
+  }
+}
+
+type GrowthSourceSignalSnapshot = {
+  id?: string;
+  author?: string;
+  platform?: string;
+  title?: string;
+  content?: string;
+  sourceUrl?: string;
+  authorProfileUrl?: string;
+  authorTitle?: string;
+  authorCompany?: string;
+  painPoints?: string[];
+};
+
+function nonEmptyText(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function toGrowthSourceSignalSnapshot(value: unknown): GrowthSourceSignalSnapshot | null {
+  let payload: unknown = value;
+  if (typeof payload === 'string') {
+    const trimmed = payload.trim();
+    if (!trimmed) return null;
+    try {
+      payload = JSON.parse(trimmed);
+    } catch {
+      return null;
+    }
+  }
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
+  const row = payload as Record<string, unknown>;
+  const painPoints = Array.isArray(row.pain_points)
+    ? row.pain_points
+        .map((item) => (typeof item === 'string' ? item.trim() : ''))
+        .filter(Boolean)
+    : undefined;
+  const snapshot: GrowthSourceSignalSnapshot = {
+    id: nonEmptyText(row.id) || undefined,
+    author: nonEmptyText(row.author) || undefined,
+    platform: nonEmptyText(row.platform) || nonEmptyText(row.source) || undefined,
+    title: nonEmptyText(row.title) || undefined,
+    content: nonEmptyText(row.content) || undefined,
+    sourceUrl: nonEmptyText(row.source_url) || nonEmptyText(row.url) || undefined,
+    authorProfileUrl: nonEmptyText(row.author_profile_url) || undefined,
+    authorTitle: nonEmptyText(row.author_title) || undefined,
+    authorCompany: nonEmptyText(row.author_company) || undefined,
+    painPoints,
+  };
+  const hasAnyContent = Object.values(snapshot).some((entry) => {
+    if (Array.isArray(entry)) return entry.length > 0;
+    return typeof entry === 'string' && entry.length > 0;
+  });
+  return hasAnyContent ? snapshot : null;
+}
+
+function formatGrowthEnrichmentValue(value: unknown): string {
+  if (value === null || value === undefined) return '—';
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+      try {
+        return JSON.stringify(JSON.parse(trimmed), null, 2);
+      } catch {
+        return value;
+      }
+    }
+    return value;
+  }
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  if (typeof value === 'object' && value !== null && 'raw_output' in (value as Record<string, unknown>)) {
+    const rawOutput = (value as Record<string, unknown>).raw_output;
+    if (typeof rawOutput === 'string' && rawOutput.trim()) return rawOutput;
+  }
+  if (Array.isArray(value)) {
+    if (value.length === 0) return '[]';
+    const primitive = value.every((item) => item === null || ['string', 'number', 'boolean'].includes(typeof item));
+    if (primitive) {
+      return value.map((item) => (item === null ? 'null' : String(item))).join(', ');
+    }
+  }
+  try {
+    return JSON.stringify(value, null, 2);
+  } catch {
+    return formatFieldValue(value);
+  }
+}
+
+const GROWTH_ARTIFACT_TYPE_LABELS: Record<string, string> = {
+  cold_email: 'Cold Email',
+  linkedin_message: 'LinkedIn Message',
+  linkedin_sequence: 'LinkedIn Sequence',
+  email_sequence: 'Email Sequence',
+  demo_script: 'Discovery Call Script',
+  discovery_call: 'Discovery Call Script',
+  one_pager: 'One Pager',
+  battlecard: 'Battlecard',
+  objection_handler: 'Objection Handler',
+  case_study: 'Case Study',
+  blog_post: 'Blog Post',
+  roi_calculator: 'ROI Calculator',
+  landing_page: 'Landing Page',
+};
+
+function formatGrowthArtifactTypeLabel(type: unknown): string {
+  const normalized = String(type || '').trim().toLowerCase();
+  if (!normalized) return 'Artifact';
+  const label = GROWTH_ARTIFACT_TYPE_LABELS[normalized];
+  if (label) return label;
+  return normalized.replace(/[_-]+/g, ' ').replace(/\b\w/g, (char) => char.toUpperCase());
+}
+
+function formatGrowthArtifactStatusLabel(status: unknown): string {
+  const normalized = String(status || '').trim().toLowerCase();
+  if (!normalized) return 'Draft';
+  return normalized.replace(/[_-]+/g, ' ').replace(/\b\w/g, (char) => char.toUpperCase());
+}
+
+function growthArtifactPreviewFromContent(content: unknown, artifactType: unknown): string {
+  const candidateType = String(artifactType || '').trim().toLowerCase();
+  let payload: unknown = content;
+  if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+    const nested = (payload as Record<string, unknown>).content;
+    if (nested !== null && nested !== undefined) payload = nested;
+  }
+
+  if (typeof payload === 'string') {
+    const trimmed = payload.trim();
+    return trimmed.length > 180 ? `${trimmed.slice(0, 177)}...` : trimmed;
+  }
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return '';
+
+  const row = payload as Record<string, unknown>;
+
+  if ((candidateType === 'cold_email' || candidateType === 'email_sequence') && Array.isArray(row.emails) && row.emails.length > 0) {
+    const firstSubject = typeof row.emails[0] === 'object' && row.emails[0]
+      ? String((row.emails[0] as Record<string, unknown>).subject || '').trim()
+      : '';
+    const count = row.emails.length;
+    if (firstSubject) return `${count} email${count === 1 ? '' : 's'} - "${firstSubject}"`;
+    return `${count} email${count === 1 ? '' : 's'}`;
+  }
+
+  if ((candidateType === 'linkedin_message' || candidateType === 'linkedin_sequence') && Array.isArray(row.messages) && row.messages.length > 0) {
+    const count = row.messages.length;
+    return `${count} LinkedIn message${count === 1 ? '' : 's'}`;
+  }
+
+  if ((candidateType === 'demo_script' || candidateType === 'discovery_call') && Array.isArray(row.sections) && row.sections.length > 0) {
+    const count = row.sections.length;
+    return `${count} call section${count === 1 ? '' : 's'}`;
+  }
+
+  const textCandidateKeys = ['title', 'headline', 'subject', 'summary', 'quick_summary', 'problem_statement', 'message', 'hook'];
+  for (const key of textCandidateKeys) {
+    const value = row[key];
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      if (trimmed) return trimmed.length > 180 ? `${trimmed.slice(0, 177)}...` : trimmed;
+    }
+  }
+
+  try {
+    const fallback = JSON.stringify(payload);
+    if (!fallback) return '';
+    return fallback.length > 180 ? `${fallback.slice(0, 177)}...` : fallback;
+  } catch {
+    return '';
   }
 }
 
@@ -1408,6 +1581,9 @@ export function TaskDetailScreen() {
   const [growthInsightError, setGrowthInsightError] = useState<string | null>(null);
   const [growthInsightExpanded, setGrowthInsightExpanded] = useState(false);
   const [growthPostExpanded, setGrowthPostExpanded] = useState(false);
+  const [growthLeadArtifacts, setGrowthLeadArtifacts] = useState<GrowthArtifact[]>([]);
+  const [growthLeadArtifactsLoading, setGrowthLeadArtifactsLoading] = useState(false);
+  const [growthLeadArtifactsError, setGrowthLeadArtifactsError] = useState<string | null>(null);
   const askInputRef = useRef<TextInput | null>(null);
 
   const toolItems = useMemo(() => buildToolItems(activeDomain, toolQuery), [activeDomain, toolQuery]);
@@ -1487,6 +1663,9 @@ export function TaskDetailScreen() {
     setTakeoverMessage(null);
     setTakeoverError(null);
     setGrowthPostExpanded(false);
+    setGrowthLeadArtifacts([]);
+    setGrowthLeadArtifactsError(null);
+    setGrowthLeadArtifactsLoading(false);
   }, [entity.id]);
 
   const taskWorkspace: TaskDetailsWorkspace = task ? getTaskDetailsWorkspace(task) : 'finance';
@@ -1893,6 +2072,97 @@ export function TaskDetailScreen() {
     extracted.comments_count ??
     extractedRaw?.num_comments ??
     (growthComments.length > 0 ? growthComments.length : null);
+  const growthLeadId = (() => {
+    if (taskWorkspace !== 'growth-lead') return null;
+    if (entity.kind === 'growth-lead' && entity.id) return entity.id;
+    const fromGrowthEntity =
+      String(extracted.growth_entity_type || '').toLowerCase().trim() === 'lead'
+        ? extracted.growth_entity_id
+        : null;
+    const candidates = [
+      fromGrowthEntity,
+      extracted.lead_id,
+      extractedRaw?.lead_id,
+      (extractedRaw && typeof extractedRaw.id !== 'undefined') ? extractedRaw.id : null,
+    ];
+    for (const candidate of candidates) {
+      const value = String(candidate || '').trim();
+      if (value) return value;
+    }
+    const rawTaskId = String(task?.id || '').trim();
+    const leadPrefixes = ['growth-lead:', 'growth_lead:'];
+    const normalizedTaskId = rawTaskId.toLowerCase();
+    for (const prefix of leadPrefixes) {
+      if (normalizedTaskId.startsWith(prefix)) {
+        const value = rawTaskId.slice(prefix.length).trim();
+        if (value) return value;
+      }
+    }
+    if (String(task?.task_type || '').toLowerCase().trim() === 'growth_lead' && rawTaskId && !rawTaskId.includes(':')) {
+      return rawTaskId;
+    }
+    return null;
+  })();
+  const growthLeadRaw = taskWorkspace === 'growth-lead' && extractedRaw ? extractedRaw : null;
+  const growthLeadEnrichment = (() => {
+    if (taskWorkspace !== 'growth-lead') return null;
+    const fromRaw = growthLeadRaw?.enrichment_data;
+    if (fromRaw && typeof fromRaw === 'object' && !Array.isArray(fromRaw)) {
+      return fromRaw as Record<string, unknown>;
+    }
+    const fromExtracted = extracted.enrichment_data;
+    if (fromExtracted && typeof fromExtracted === 'object' && !Array.isArray(fromExtracted)) {
+      return fromExtracted as Record<string, unknown>;
+    }
+    return null;
+  })();
+  const growthLeadSourceSignalSnapshot = toGrowthSourceSignalSnapshot(
+    growthLeadEnrichment?.source_signal ??
+      growthLeadRaw?.source_signal ??
+      extracted.source_signal
+  );
+  const growthLeadEnrichmentEntries = growthLeadEnrichment
+    ? Object.entries(growthLeadEnrichment).filter(([key]) => String(key).toLowerCase() !== 'source_signal')
+    : [];
+  const sortedGrowthLeadArtifacts = [...growthLeadArtifacts].sort((a, b) => {
+    const aTime = new Date(a.created_at || 0).getTime();
+    const bTime = new Date(b.created_at || 0).getTime();
+    return bTime - aTime;
+  });
+  useEffect(() => {
+    let cancelled = false;
+
+    if (taskWorkspace !== 'growth-lead' || !growthLeadId) {
+      setGrowthLeadArtifacts([]);
+      setGrowthLeadArtifactsError(null);
+      setGrowthLeadArtifactsLoading(false);
+      return;
+    }
+
+    setGrowthLeadArtifactsLoading(true);
+    setGrowthLeadArtifactsError(null);
+    void fetchGrowthArtifacts({ leadId: growthLeadId })
+      .then((rows) => {
+        if (cancelled) return;
+        setGrowthLeadArtifacts(Array.isArray(rows) ? rows : []);
+      })
+      .catch((error) => {
+        if (cancelled) return;
+        const message =
+          error && typeof error === 'object' && 'message' in error
+            ? String((error as any).message)
+            : 'Failed to load lead artifacts.';
+        setGrowthLeadArtifacts([]);
+        setGrowthLeadArtifactsError(message);
+      })
+      .finally(() => {
+        if (!cancelled) setGrowthLeadArtifactsLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [growthLeadId, task?.id, taskWorkspace]);
   const insightActionTone = insightActionColors(growthInsight?.recommended_action || '');
   const insightIntentScore = Math.max(
     0,
@@ -2610,6 +2880,149 @@ export function TaskDetailScreen() {
                       <Text style={styles.growthCommentText}>{comment.text}</Text>
                     </View>
                   ))}
+                </View>
+              ) : null}
+            </View>
+          ) : null}
+
+          {taskWorkspace === 'growth-lead' && growthLeadSourceSignalSnapshot ? (
+            <View style={styles.growthSignalContextCard}>
+              <Text style={styles.sectionLabel}>SOURCE SIGNAL</Text>
+              <View style={styles.growthLeadSignalMetaRow}>
+                {growthLeadSourceSignalSnapshot.platform ? (
+                  <View style={styles.growthLeadSignalPlatformPill}>
+                    <Text style={styles.growthLeadSignalPlatformText}>
+                      {growthLeadSourceSignalSnapshot.platform.replace(/_/g, ' ')}
+                    </Text>
+                  </View>
+                ) : null}
+                {growthLeadSourceSignalSnapshot.author ? (
+                  <Text style={styles.growthLeadSignalAuthorText}>by {growthLeadSourceSignalSnapshot.author}</Text>
+                ) : null}
+              </View>
+
+              {growthLeadSourceSignalSnapshot.title ? (
+                <Text style={styles.growthLeadSignalTitleText}>{growthLeadSourceSignalSnapshot.title}</Text>
+              ) : null}
+
+              {growthLeadSourceSignalSnapshot.content ? (
+                <Text style={styles.growthLeadSignalBodyText} numberOfLines={4}>
+                  {growthLeadSourceSignalSnapshot.content}
+                </Text>
+              ) : null}
+
+              {(growthLeadSourceSignalSnapshot.authorTitle || growthLeadSourceSignalSnapshot.authorCompany) ? (
+                <View style={styles.growthLeadSignalChipRow}>
+                  {growthLeadSourceSignalSnapshot.authorTitle ? (
+                    <View style={styles.growthLeadSignalInfoChip}>
+                      <Text style={styles.growthLeadSignalInfoChipText}>{growthLeadSourceSignalSnapshot.authorTitle}</Text>
+                    </View>
+                  ) : null}
+                  {growthLeadSourceSignalSnapshot.authorCompany ? (
+                    <View style={styles.growthLeadSignalInfoChip}>
+                      <Text style={styles.growthLeadSignalInfoChipText}>{growthLeadSourceSignalSnapshot.authorCompany}</Text>
+                    </View>
+                  ) : null}
+                </View>
+              ) : null}
+
+              {growthLeadSourceSignalSnapshot.painPoints && growthLeadSourceSignalSnapshot.painPoints.length > 0 ? (
+                <View style={styles.growthLeadSignalChipRow}>
+                  {growthLeadSourceSignalSnapshot.painPoints.slice(0, 4).map((point, index) => (
+                    <View key={`lead-signal-pain-${index}`} style={styles.growthLeadSignalPainChip}>
+                      <Text style={styles.growthLeadSignalPainChipText}>{point}</Text>
+                    </View>
+                  ))}
+                </View>
+              ) : null}
+
+              {growthLeadSourceSignalSnapshot.sourceUrl ? (
+                <TouchableOpacity
+                  style={styles.growthPostLink}
+                  onPress={() => void openExternalUrl(growthLeadSourceSignalSnapshot.sourceUrl || '', 'Cannot open source signal URL')}
+                >
+                  <Icon name="link" size={14} color={colors.primary} />
+                  <Text style={styles.growthPostLinkText} numberOfLines={1}>View original post</Text>
+                </TouchableOpacity>
+              ) : null}
+
+              {growthLeadSourceSignalSnapshot.authorProfileUrl ? (
+                <TouchableOpacity
+                  style={styles.growthPostLink}
+                  onPress={() =>
+                    void openExternalUrl(growthLeadSourceSignalSnapshot.authorProfileUrl || '', 'Cannot open author profile URL')
+                  }
+                >
+                  <Icon name="building-2" size={14} color={colors.primary} />
+                  <Text style={styles.growthPostLinkText} numberOfLines={1}>View author profile</Text>
+                </TouchableOpacity>
+              ) : null}
+            </View>
+          ) : null}
+
+          {taskWorkspace === 'growth-lead' && growthLeadEnrichmentEntries.length > 0 ? (
+            <View style={styles.growthLeadEnrichmentCard}>
+              <Text style={styles.sectionLabel}>ENRICHED DATA</Text>
+              <View style={styles.growthLeadEnrichmentList}>
+                {growthLeadEnrichmentEntries.map(([key, value]) => (
+                  <View key={key} style={styles.growthLeadEnrichmentItem}>
+                    <Text style={styles.growthLeadEnrichmentKey}>
+                      {String(key).replace(/[_-]+/g, ' ').toUpperCase()}
+                    </Text>
+                    <Text style={styles.growthLeadEnrichmentValue}>
+                      {formatGrowthEnrichmentValue(value)}
+                    </Text>
+                  </View>
+                ))}
+              </View>
+            </View>
+          ) : null}
+
+          {taskWorkspace === 'growth-lead' && growthLeadId ? (
+            <View style={styles.growthLeadArtifactsCard}>
+              <View style={styles.growthLeadArtifactsHeader}>
+                <Text style={styles.sectionLabel}>ARTIFACTS</Text>
+                <Text style={styles.growthLeadArtifactsCountText}>
+                  {growthLeadArtifactsLoading
+                    ? 'Loading...'
+                    : `${sortedGrowthLeadArtifacts.length} item${sortedGrowthLeadArtifacts.length === 1 ? '' : 's'}`}
+                </Text>
+              </View>
+              {growthLeadArtifactsError ? (
+                <Text style={styles.growthLeadArtifactsErrorText}>{growthLeadArtifactsError}</Text>
+              ) : null}
+              {!growthLeadArtifactsLoading && !growthLeadArtifactsError && sortedGrowthLeadArtifacts.length === 0 ? (
+                <Text style={styles.growthLeadArtifactsEmptyText}>No artifacts generated for this lead yet.</Text>
+              ) : null}
+              {sortedGrowthLeadArtifacts.length > 0 ? (
+                <View style={styles.growthLeadArtifactsList}>
+                  {sortedGrowthLeadArtifacts.map((artifact) => {
+                    const preview = growthArtifactPreviewFromContent(artifact.content, artifact.artifact_type);
+                    const createdAt = artifact.created_at ? formatDateTime(artifact.created_at) : '';
+                    return (
+                      <View key={artifact.id} style={styles.growthLeadArtifactItem}>
+                        <View style={styles.growthLeadArtifactTopRow}>
+                          <Text style={styles.growthLeadArtifactName} numberOfLines={1}>
+                            {String(artifact.name || 'Untitled artifact')}
+                          </Text>
+                          <View style={styles.growthLeadArtifactStatusPill}>
+                            <Text style={styles.growthLeadArtifactStatusText}>
+                              {formatGrowthArtifactStatusLabel(artifact.status)}
+                            </Text>
+                          </View>
+                        </View>
+                        <Text style={styles.growthLeadArtifactMetaText}>
+                          {formatGrowthArtifactTypeLabel(artifact.artifact_type)}
+                          {createdAt ? ` · ${createdAt}` : ''}
+                        </Text>
+                        {preview ? (
+                          <Text style={styles.growthLeadArtifactPreviewText} numberOfLines={2}>
+                            {preview}
+                          </Text>
+                        ) : null}
+                      </View>
+                    );
+                  })}
                 </View>
               ) : null}
             </View>
@@ -3708,6 +4121,207 @@ const styles = StyleSheet.create({
     paddingHorizontal: spacing.md,
     paddingVertical: spacing.md,
     gap: spacing.sm,
+  },
+  growthLeadSignalMetaRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: spacing.xs,
+  },
+  growthLeadSignalPlatformPill: {
+    borderRadius: radii.pill,
+    borderWidth: 1,
+    borderColor: colors.primary,
+    backgroundColor: colors.warningSoft,
+    minHeight: 22,
+    paddingHorizontal: spacing.xs,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  growthLeadSignalPlatformText: {
+    ...typography.caption,
+    color: colors.primary,
+    fontWeight: '700',
+    fontSize: 11,
+    lineHeight: 14,
+    textTransform: 'capitalize',
+  },
+  growthLeadSignalAuthorText: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    fontSize: 12,
+    lineHeight: 16,
+  },
+  growthLeadSignalTitleText: {
+    ...typography.bodyStrong,
+    color: colors.foreground,
+    fontSize: 14,
+    lineHeight: 20,
+  },
+  growthLeadSignalBodyText: {
+    ...typography.body,
+    color: colors.mutedForeground,
+    fontSize: 13,
+    lineHeight: 19,
+  },
+  growthLeadSignalChipRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: spacing.xs,
+  },
+  growthLeadSignalInfoChip: {
+    borderRadius: radii.pill,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.secondary,
+    minHeight: 22,
+    paddingHorizontal: spacing.xs,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  growthLeadSignalInfoChipText: {
+    ...typography.caption,
+    color: colors.foreground,
+    fontSize: 11,
+    lineHeight: 14,
+  },
+  growthLeadSignalPainChip: {
+    borderRadius: radii.pill,
+    borderWidth: 1,
+    borderColor: colors.warningBorder,
+    backgroundColor: colors.warningSoft,
+    minHeight: 20,
+    paddingHorizontal: spacing.xs,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  growthLeadSignalPainChipText: {
+    ...typography.caption,
+    color: colors.warning,
+    fontSize: 11,
+    lineHeight: 14,
+  },
+  growthLeadEnrichmentCard: {
+    borderRadius: radii.lg,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.md,
+    gap: spacing.sm,
+  },
+  growthLeadEnrichmentList: {
+    gap: spacing.xs,
+  },
+  growthLeadEnrichmentItem: {
+    borderRadius: radii.sm,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.secondary,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: spacing.xs,
+    gap: 4,
+  },
+  growthLeadEnrichmentKey: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    fontSize: 11,
+    lineHeight: 14,
+    fontWeight: '700',
+    letterSpacing: 0.5,
+  },
+  growthLeadEnrichmentValue: {
+    ...typography.caption,
+    color: colors.foreground,
+    fontSize: 12,
+    lineHeight: 16,
+  },
+  growthLeadArtifactsCard: {
+    borderRadius: radii.lg,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.md,
+    gap: spacing.sm,
+  },
+  growthLeadArtifactsHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+  },
+  growthLeadArtifactsCountText: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    fontSize: 11,
+    lineHeight: 14,
+  },
+  growthLeadArtifactsErrorText: {
+    ...typography.caption,
+    color: colors.reject,
+    fontSize: 12,
+    lineHeight: 16,
+  },
+  growthLeadArtifactsEmptyText: {
+    ...typography.body,
+    color: colors.mutedForeground,
+    fontSize: 13,
+    lineHeight: 18,
+  },
+  growthLeadArtifactsList: {
+    gap: spacing.xs,
+  },
+  growthLeadArtifactItem: {
+    borderRadius: radii.sm,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.secondary,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: spacing.xs,
+    gap: 4,
+  },
+  growthLeadArtifactTopRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.xs,
+  },
+  growthLeadArtifactName: {
+    ...typography.bodyStrong,
+    color: colors.foreground,
+    fontSize: 14,
+    lineHeight: 18,
+    flex: 1,
+  },
+  growthLeadArtifactStatusPill: {
+    borderRadius: radii.pill,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    minHeight: 20,
+    paddingHorizontal: spacing.xs,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  growthLeadArtifactStatusText: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    fontSize: 11,
+    lineHeight: 14,
+    fontWeight: '700',
+  },
+  growthLeadArtifactMetaText: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    fontSize: 11,
+    lineHeight: 14,
+  },
+  growthLeadArtifactPreviewText: {
+    ...typography.caption,
+    color: colors.foreground,
+    fontSize: 12,
+    lineHeight: 16,
   },
   growthPostLink: {
     minHeight: 30,

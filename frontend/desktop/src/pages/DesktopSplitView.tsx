@@ -16,6 +16,7 @@ import { useAuth } from '@/lib/auth/auth-context';
 import { useBusiness } from '@/lib/business-context';
 import { useScopeStore } from '@/lib/stores/scope-store';
 import { cn } from '@/lib/utils';
+import { traceLoad } from '@/lib/debug/load-trace';
 import {
   Check,
   X,
@@ -708,7 +709,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
   const kanbanPanRef = useRef({ startX: 0, startScrollLeft: 0 });
 
   const { session } = useAuth();
-  const { activeProfile } = useBusiness();
+  const { activeProfile, loading: businessLoading } = useBusiness();
   const continuityStateKey = useMemo(
     () => desktopUiStateKey(opsDomain, activeProfile?.id),
     [opsDomain, activeProfile?.id]
@@ -794,6 +795,10 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
 
   useEffect(() => {
     // Prevent cross-ops visual bleed while the next scoped fetch is loading.
+    traceLoad('desktop.state.reset', {
+      opsDomain,
+      activeProfileId: activeProfile?.id || null,
+    });
     setLoading(true);
     setTasks([]);
     setAllTasks([]);
@@ -802,6 +807,15 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
     setLastSelectedTaskId(null);
     setFocusedTaskId(null);
   }, [opsDomain, activeProfile?.id]);
+
+  useEffect(() => {
+    traceLoad(loading ? 'ui.loader.tasks.show' : 'ui.loader.tasks.hide', {
+      opsDomain,
+      activeProfileId: activeProfile?.id || null,
+      allTaskCount: allTasks.length,
+      visibleTaskCount: tasks.length,
+    });
+  }, [activeProfile?.id, allTasks.length, loading, opsDomain, tasks.length]);
 
   const laneCounts = useMemo(() => {
     const counts: Record<KanbanStatus, number> = {
@@ -994,7 +1008,28 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
     [activeProfile?.id, addToast, opsDomain]
   );
 
-  const fetchTasks = useCallback(async (isManualRefresh = false): Promise<Task[]> => {
+  const fetchTasks = useCallback(async (isManualRefresh = false, reason = 'unknown'): Promise<Task[]> => {
+    traceLoad('desktop.tasks.fetch.start', {
+      reason,
+      isManualRefresh,
+      opsDomain,
+      businessLoading,
+      activeProfileId: activeProfile?.id || null,
+    });
+    if (businessLoading) {
+      traceLoad('desktop.tasks.fetch.skip', { reason, cause: 'business_loading' });
+      if (isManualRefresh) setIsRefreshing(false);
+      return [];
+    }
+    if (!activeProfile?.id) {
+      traceLoad('desktop.tasks.fetch.skip', { reason, cause: 'missing_active_profile' });
+      setAllTasks([]);
+      setTasks([]);
+      setLoading(false);
+      if (isManualRefresh) setIsRefreshing(false);
+      return [];
+    }
+
     if (isManualRefresh) setIsRefreshing(true);
     try {
       if (opsDomain === 'growth') {
@@ -1027,6 +1062,11 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
         const growthTasks = buildGrowthBoardCards(signals || [], leads || []).map(mapGrowthBoardCardToTask);
         const mappedGrowthTasks = filterTasksByMonth(growthTasks, monthScope);
         setAllTasks(mappedGrowthTasks);
+        traceLoad('desktop.tasks.fetch.success', {
+          reason,
+          source: 'growth',
+          count: mappedGrowthTasks.length,
+        });
         return mappedGrowthTasks;
       }
 
@@ -1038,8 +1078,11 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
         const collected: any[] = [];
         let offset = 0;
         while (true) {
-          const params: Record<string, any> = { skip: offset, limit: pageSize };
-          if (activeProfile?.id) params.business_profile_id = activeProfile.id;
+          const params: Record<string, any> = {
+            skip: offset,
+            limit: pageSize,
+            business_profile_id: activeProfile.id,
+          };
           const response = await apiClient.get('/api/v1/tasks/', { params });
           const page = response.data || [];
           collected.push(...page);
@@ -1059,16 +1102,26 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
           ? filterTasksByMonth(sortedTasks, monthScope)
           : sortedTasks;
       setAllTasks(mappedTasks);
+      traceLoad('desktop.tasks.fetch.success', {
+        reason,
+        source: 'tasks',
+        count: mappedTasks.length,
+      });
       return mappedTasks;
     } catch (error) {
       console.error("Failed to fetch tasks:", error);
       addToast("Failed to fetch tasks", "error");
+      traceLoad('desktop.tasks.fetch.error', {
+        reason,
+        message: error instanceof Error ? error.message : String(error),
+      });
       return [];
     } finally {
       setLoading(false);
       setIsRefreshing(false);
+      traceLoad('desktop.tasks.fetch.end', { reason });
     }
-  }, [activeProfile, addToast, monthScope, opsDomain]);
+  }, [activeProfile?.id, addToast, monthScope, opsDomain, businessLoading]);
 
 
 
@@ -1285,14 +1338,14 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
   }, [tasks, allTasks.length, viewMode, isValidationChatOpen, selectedTask, opsDomain]);
 
   useEffect(() => {
-    if (!session) return;
+    if (!session || businessLoading || !activeProfile?.id) return;
 
     let interval: ReturnType<typeof setInterval> | null = null;
 
     const startPolling = () => {
       if (interval) return;
       interval = setInterval(() => {
-        fetchTasks();
+        void fetchTasks(false, 'poll.interval');
       }, 30000);
     };
 
@@ -1309,7 +1362,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
         const now = Date.now();
         if (now - lastVisibleFetchAtRef.current > VISIBILITY_RESUME_REFRESH_MS) {
           lastVisibleFetchAtRef.current = now;
-          fetchTasks();
+          void fetchTasks(false, 'visibility.resume');
         }
         startPolling();
       } else {
@@ -1326,11 +1379,12 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
       stopPolling();
       document.removeEventListener('visibilitychange', handleVisibility);
     };
-  }, [session, activeProfile?.id, fetchTasks]);
+  }, [session, activeProfile?.id, fetchTasks, businessLoading]);
 
   useEffect(() => {
-    fetchTasks(true);
-  }, [monthScope.month, monthScope.year, fetchTasks]);
+    if (businessLoading || !activeProfile?.id) return;
+    void fetchTasks(true, 'scope.month-change');
+  }, [monthScope.month, monthScope.year, fetchTasks, activeProfile?.id, businessLoading]);
 
   useEffect(() => {
     setSelectedTaskIds(new Set());
@@ -1635,7 +1689,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
         }
         await signalsApi.update(entityId, updatePayload as any);
 
-        const refreshed = await fetchTasks(true);
+        const refreshed = await fetchTasks(true, 'growth.save-signal');
         const refreshedSelection = refreshed.find((item) => item.id === task.id);
         if (refreshedSelection) {
           setSelectedTask(refreshedSelection);
@@ -1667,7 +1721,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
           await leadsApi.updateStage(entityId, { stage: nextStage as any });
         }
 
-        const refreshed = await fetchTasks(true);
+        const refreshed = await fetchTasks(true, 'growth.save-lead');
         const refreshedSelection = refreshed.find((item) => item.id === task.id);
         if (refreshedSelection) {
           setSelectedTask(refreshedSelection);
@@ -1764,7 +1818,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
             addToast(`Moved to ${nextLane}`, 'success', 2000);
           }
         }
-        await fetchTasks(true);
+        await fetchTasks(true, 'growth.lane-drop');
       } catch (error) {
         console.error('Failed to move growth pipeline lane:', error);
         addToast('Failed to update lane', 'error');
@@ -2013,7 +2067,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
           await handleLaneDrop(task, 'lost');
         }
       }
-      await fetchTasks(true);
+      await fetchTasks(true, 'growth.bulk-reject');
       if (selectedTaskIds.size > 0) setSelectedTaskIds(new Set());
       return;
     }
@@ -2190,7 +2244,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
             />
 
             <button
-              onClick={() => fetchTasks(true)}
+              onClick={() => void fetchTasks(true, 'ui.header-refresh')}
               disabled={isRefreshing}
               className="p-1.5 sm:p-2 rounded-xl border border-border bg-card hover:bg-secondary/60 transition-colors disabled:opacity-50 flex-shrink-0"
               title="Refresh tasks"
@@ -2248,7 +2302,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
                       : 'No pending/context tasks to verify.'}
                   </p>
                   <button
-                    onClick={() => fetchTasks(true)}
+                    onClick={() => void fetchTasks(true, 'ui.empty-refresh')}
                     disabled={isRefreshing}
                     className="mt-6 px-6 py-2 bg-primary text-primary-foreground rounded-lg hover:opacity-90 transition-opacity disabled:opacity-50 flex items-center gap-2"
                   >

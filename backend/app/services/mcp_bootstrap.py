@@ -59,6 +59,7 @@ async def bootstrap_engineering_ops_mcp_files(
     *,
     business_profile_id: UUID,
     sandbox_session_id: str,
+    owner_user_id: Optional[UUID] = None,
 ) -> None:
     """
     Write /workspace/.stimulir/mcp.json into a sandbox session, scoped to the enabled
@@ -70,9 +71,13 @@ async def bootstrap_engineering_ops_mcp_files(
         logger.warning("Skipping MCP bootstrap: INTEGRATION_ENCRYPTION_KEY not configured")
         return
 
-    result = await db.execute(
-        select(EngineeringIntegrationConfig).where(EngineeringIntegrationConfig.business_profile_id == business_profile_id)
+    query = select(EngineeringIntegrationConfig).where(
+        EngineeringIntegrationConfig.business_profile_id == business_profile_id
     )
+    if owner_user_id is not None:
+        query = query.where(EngineeringIntegrationConfig.owner_user_id == owner_user_id)
+
+    result = await db.execute(query)
     rows = result.scalars().all()
     enabled = []
     for r in rows:
@@ -180,6 +185,7 @@ async def get_repo_for_linear_team(
     *,
     business_profile_id: UUID,
     linear_team_id: str,
+    owner_user_id: Optional[UUID] = None,
 ) -> Optional[Dict[str, Any]]:
     """
     Return the matching repo entry from github_mcp config.repos for a Linear team.
@@ -187,13 +193,15 @@ async def get_repo_for_linear_team(
     The config.repos list looks like:
         [{ "linear_team_id": "<uuid>", "owner": "org", "name": "repo", "clone_path": "/workspace/repo" }]
     """
-    result = await db.execute(
-        select(EngineeringIntegrationConfig).where(
-            EngineeringIntegrationConfig.business_profile_id == business_profile_id,
-            EngineeringIntegrationConfig.provider == "github_mcp",
-            EngineeringIntegrationConfig.enabled.is_(True),
-        )
+    query = select(EngineeringIntegrationConfig).where(
+        EngineeringIntegrationConfig.business_profile_id == business_profile_id,
+        EngineeringIntegrationConfig.provider == "github_mcp",
+        EngineeringIntegrationConfig.enabled.is_(True),
     )
+    if owner_user_id is not None:
+        query = query.where(EngineeringIntegrationConfig.owner_user_id == owner_user_id)
+
+    result = await db.execute(query)
     row = result.scalar_one_or_none()
     if not row or not isinstance(row.config, dict):
         return None

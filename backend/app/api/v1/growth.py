@@ -151,8 +151,78 @@ def normalize_people_filters(values: Optional[List[str]], *, default_all: bool =
     return cleaned
 
 
+def _to_iso_now() -> str:
+    return datetime.utcnow().isoformat()
+
+
+def _activity_timestamp_value(entry: Dict[str, Any]) -> float:
+    raw = str(entry.get("timestamp") or "").strip()
+    if not raw:
+        return 0.0
+    try:
+        return datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return 0.0
+
+
+def normalize_lead_activity_log(raw_activity: Any) -> List[Dict[str, Any]]:
+    if not isinstance(raw_activity, list):
+        return []
+
+    normalized: List[Dict[str, Any]] = []
+    for item in raw_activity:
+        if not isinstance(item, dict):
+            continue
+        action = str(item.get("action") or item.get("event") or "updated").strip() or "updated"
+        timestamp = str(item.get("timestamp") or "").strip() or _to_iso_now()
+        row: Dict[str, Any] = {
+            "action": action,
+            "timestamp": timestamp,
+        }
+        for key in ("by", "user_id", "notes", "details", "from", "to"):
+            value = item.get(key)
+            if value is not None:
+                row[key] = value
+        normalized.append(row)
+
+    normalized.sort(key=_activity_timestamp_value, reverse=True)
+    return normalized
+
+
+def append_lead_activity(
+    db_lead: GrowthLead,
+    *,
+    action: str,
+    by: Optional[str] = None,
+    notes: Optional[str] = None,
+    details: Optional[Dict[str, Any]] = None,
+    from_stage: Optional[str] = None,
+    to_stage: Optional[str] = None,
+) -> None:
+    existing = list(db_lead.activity_log or []) if isinstance(db_lead.activity_log, list) else []
+    entry: Dict[str, Any] = {
+        "action": action,
+        "timestamp": _to_iso_now(),
+    }
+    if by:
+        entry["by"] = by
+    if notes:
+        entry["notes"] = notes
+    if details is not None:
+        entry["details"] = details
+    if from_stage:
+        entry["from"] = from_stage
+    if to_stage:
+        entry["to"] = to_stage
+    existing.append(entry)
+    # Keep activity log bounded to avoid unbounded JSON growth.
+    db_lead.activity_log = existing[-200:]
+
+
 def build_lead_response(db_lead, icp_name: Optional[str] = None) -> dict:
     """Build a properly formatted lead response with defaults for list/dict fields."""
+    activity_log = normalize_lead_activity_log(db_lead.activity_log)
+    last_activity_at = activity_log[0].get("timestamp") if activity_log else None
     return {
         "id": db_lead.id,
         "email": db_lead.email,
@@ -173,6 +243,8 @@ def build_lead_response(db_lead, icp_name: Optional[str] = None) -> dict:
         "last_contacted_at": db_lead.last_contacted_at,
         "next_action": db_lead.next_action,
         "next_action_at": db_lead.next_action_at,
+        "activity_log": activity_log,
+        "last_activity_at": last_activity_at,
         "notes": db_lead.notes,
         "tags": db_lead.tags or [],
         "created_at": db_lead.created_at,
@@ -471,6 +543,8 @@ class LeadResponse(BaseModel):
     last_contacted_at: Optional[datetime] = None
     next_action: Optional[str] = None
     next_action_at: Optional[datetime] = None
+    activity_log: List[dict] = []
+    last_activity_at: Optional[datetime] = None
     notes: Optional[str] = None
     tags: List[str] = []
     created_at: datetime
@@ -3096,6 +3170,12 @@ async def create_lead(
     lead_dict['job_title'] = lead.title or lead.job_title
 
     db_lead = GrowthLead(**lead_dict)
+    append_lead_activity(
+        db_lead,
+        action="lead_created",
+        by=current_user.get("email", "unknown"),
+        notes="Lead created",
+    )
     db.add(db_lead)
     await db.commit()
     await db.refresh(db_lead)
@@ -3115,8 +3195,21 @@ async def update_lead(
     if not db_lead:
         raise HTTPException(status_code=404, detail="Lead not found")
 
-    for field, value in lead.model_dump(exclude_unset=True).items():
-        setattr(db_lead, field, value)
+    updates = lead.model_dump(exclude_unset=True)
+    changed_fields: List[str] = []
+    for field, value in updates.items():
+        if getattr(db_lead, field, None) != value:
+            setattr(db_lead, field, value)
+            changed_fields.append(field)
+
+    if changed_fields:
+        append_lead_activity(
+            db_lead,
+            action="lead_updated",
+            by=current_user.get("email", "unknown"),
+            notes="Lead details updated",
+            details={"changed_fields": changed_fields},
+        )
 
     db_lead.updated_at = datetime.utcnow()
     await db.commit()
@@ -3141,16 +3234,14 @@ async def update_lead_stage(
     db_lead.stage = stage_update.stage
     db_lead.updated_at = datetime.utcnow()
 
-    # Log activity
-    activity = {
-        "action": "stage_change",
-        "from": old_stage,
-        "to": stage_update.stage,
-        "timestamp": datetime.utcnow().isoformat(),
-        "by": current_user.get("email", "unknown"),
-        "notes": stage_update.notes,
-    }
-    db_lead.activity_log = (db_lead.activity_log or []) + [activity]
+    append_lead_activity(
+        db_lead,
+        action="stage_change",
+        by=current_user.get("email", "unknown"),
+        notes=stage_update.notes,
+        from_stage=old_stage,
+        to_stage=stage_update.stage,
+    )
 
     # Update timestamps based on stage
     if stage_update.stage == PipelineStage.CONVERTED.value:
@@ -3186,6 +3277,13 @@ async def assign_lead(
         "assigned_by": assignment.assigned_by,
     }
     db_lead.assignment_history = (db_lead.assignment_history or []) + [history_entry]
+    append_lead_activity(
+        db_lead,
+        action="assignees_updated",
+        by=assignment.assigned_by or current_user.get("email", "unknown"),
+        notes="Assignees updated",
+        details={"assigned_to": assignment.assigned_to},
+    )
 
     await db.commit()
     await db.refresh(db_lead)
@@ -3207,6 +3305,12 @@ async def enrich_lead(
 
     # Update status
     db_lead.enrichment_status = "in_progress"
+    append_lead_activity(
+        db_lead,
+        action="enrichment_started",
+        by=current_user.get("email", "unknown"),
+        notes="Lead enrichment started",
+    )
     await db.commit()
 
     from app.services.growth_worker_executor import create_lead_enrichment_task, start_growth_worker
@@ -3544,11 +3648,30 @@ async def create_artifact(
     current_user: dict = Depends(superadmin_only),
 ):
     """Create a new artifact manually."""
+    lead: Optional[GrowthLead] = None
     db_artifact = GrowthArtifact(**artifact.model_dump())
     db_artifact.created_by = current_user.get("email")
     db.add(db_artifact)
     await db.commit()
     await db.refresh(db_artifact)
+
+    if db_artifact.lead_id:
+        lead_result = await db.execute(select(GrowthLead).where(GrowthLead.id == db_artifact.lead_id))
+        lead = lead_result.scalar_one_or_none()
+
+    if lead:
+        append_lead_activity(
+            lead,
+            action="artifact_generated",
+            by=current_user.get("email", "unknown"),
+            notes="Artifact generated",
+            details={
+                "artifact_id": str(db_artifact.id),
+                "artifact_type": db_artifact.artifact_type,
+                "artifact_name": db_artifact.name,
+            },
+        )
+        await db.commit()
 
     # Build response with lead/ICP names
     response = {
@@ -3572,7 +3695,9 @@ async def create_artifact(
         "updated_at": db_artifact.updated_at,
     }
 
-    if db_artifact.lead_id:
+    if lead:
+        response["lead_name"] = lead.name
+    elif db_artifact.lead_id:
         lead_result = await db.execute(select(GrowthLead).where(GrowthLead.id == db_artifact.lead_id))
         lead = lead_result.scalar_one_or_none()
         if lead:
@@ -3708,6 +3833,20 @@ async def generate_artifact(
     await db.commit()
     await db.refresh(db_artifact)
 
+    if lead:
+        append_lead_activity(
+            lead,
+            action="artifact_generated",
+            by=current_user.get("email", "unknown"),
+            notes="Artifact generated",
+            details={
+                "artifact_id": str(db_artifact.id),
+                "artifact_type": db_artifact.artifact_type,
+                "artifact_name": db_artifact.name,
+            },
+        )
+        await db.commit()
+
     # Build response with lead/ICP names
     response = {
         "id": db_artifact.id,
@@ -3746,8 +3885,28 @@ async def update_artifact(
     if not db_artifact:
         raise HTTPException(status_code=404, detail="Artifact not found")
 
+    updated_fields: List[str] = []
     for field, value in artifact.model_dump(exclude_unset=True).items():
-        setattr(db_artifact, field, value)
+        if getattr(db_artifact, field, None) != value:
+            setattr(db_artifact, field, value)
+            updated_fields.append(field)
+
+    if db_artifact.lead_id and updated_fields:
+        lead_result = await db.execute(select(GrowthLead).where(GrowthLead.id == db_artifact.lead_id))
+        lead = lead_result.scalar_one_or_none()
+        if lead:
+            append_lead_activity(
+                lead,
+                action="artifact_updated",
+                by=current_user.get("email", "unknown"),
+                notes="Artifact updated",
+                details={
+                    "artifact_id": str(db_artifact.id),
+                    "artifact_type": db_artifact.artifact_type,
+                    "artifact_name": db_artifact.name,
+                    "changed_fields": updated_fields,
+                },
+            )
 
     db_artifact.updated_at = datetime.utcnow()
     await db.commit()
@@ -3775,6 +3934,22 @@ async def publish_artifact(
     db_artifact.notion_page_id = notion_page_id
     db_artifact.published_at = datetime.utcnow()
     db_artifact.status = ArtifactStatus.PUBLISHED.value
+    if db_artifact.lead_id:
+        lead_result = await db.execute(select(GrowthLead).where(GrowthLead.id == db_artifact.lead_id))
+        lead = lead_result.scalar_one_or_none()
+        if lead:
+            append_lead_activity(
+                lead,
+                action="artifact_published",
+                by=current_user.get("email", "unknown"),
+                notes="Artifact published",
+                details={
+                    "artifact_id": str(db_artifact.id),
+                    "artifact_type": db_artifact.artifact_type,
+                    "artifact_name": db_artifact.name,
+                    "notion_page_id": notion_page_id,
+                },
+            )
     await db.commit()
 
     return {"success": True, "notion_page_id": notion_page_id}
@@ -3791,6 +3966,22 @@ async def delete_artifact(
     db_artifact = result.scalar_one_or_none()
     if not db_artifact:
         raise HTTPException(status_code=404, detail="Artifact not found")
+
+    if db_artifact.lead_id:
+        lead_result = await db.execute(select(GrowthLead).where(GrowthLead.id == db_artifact.lead_id))
+        lead = lead_result.scalar_one_or_none()
+        if lead:
+            append_lead_activity(
+                lead,
+                action="artifact_deleted",
+                by=current_user.get("email", "unknown"),
+                notes="Artifact deleted",
+                details={
+                    "artifact_id": str(db_artifact.id),
+                    "artifact_type": db_artifact.artifact_type,
+                    "artifact_name": db_artifact.name,
+                },
+            )
 
     await db.delete(db_artifact)
     await db.commit()
@@ -3871,16 +4062,14 @@ async def bulk_move_leads(
         old_stage = lead.stage
         lead.stage = target_stage
         lead.updated_at = datetime.utcnow()
-
-        activity = {
-            "action": "stage_change",
-            "from": old_stage,
-            "to": target_stage,
-            "timestamp": datetime.utcnow().isoformat(),
-            "by": current_user.get("email", "unknown"),
-            "notes": "Bulk move",
-        }
-        lead.activity_log = (lead.activity_log or []) + [activity]
+        append_lead_activity(
+            lead,
+            action="stage_change",
+            by=current_user.get("email", "unknown"),
+            notes="Bulk move",
+            from_stage=old_stage,
+            to_stage=target_stage,
+        )
 
     await db.commit()
     return {"success": True, "moved": len(leads)}

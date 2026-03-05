@@ -38,7 +38,7 @@ describe('TaskDetailPanel bookkeeper finalized actions', () => {
       />
     );
 
-    expect(screen.getByText('Finalized (JSON)')).toBeTruthy();
+    expect(screen.queryByText(/Finalized \(/i)).toBeNull();
     expect(screen.queryByText('Actions')).toBeNull();
     expect(screen.queryByText('Re-queue for Review')).toBeNull();
   });
@@ -268,6 +268,33 @@ describe('TaskDetailPanel detail editing', () => {
     expect((screen.getByLabelText('Lead Notes') as HTMLTextAreaElement).disabled).toBe(false);
     expect(screen.queryByLabelText('Amount')).toBeNull();
     expect(screen.queryByLabelText('Currency')).toBeNull();
+  });
+
+  it('shows inline expand lead action for growth lead tasks', () => {
+    render(
+      <TaskDetailPanel
+        task={makeTask({
+          id: 'growth-lead:lead-123',
+          type: 'growth_lead',
+          extractedData: {
+            domain: 'growth_ops',
+            growth_entity_type: 'lead',
+            growth_entity_id: 'lead-123',
+            raw: {
+              name: 'Ada Lovelace',
+              company_name: 'Analytical Engines',
+              title: 'CTO',
+            },
+          },
+        })}
+        onClose={() => {}}
+      />
+    );
+
+    const expandLeadButton = screen.getByRole('button', { name: /expand lead/i });
+    expect(expandLeadButton).toBeTruthy();
+    fireEvent.click(expandLeadButton);
+    expect(screen.getByRole('button', { name: /collapse lead/i })).toBeTruthy();
   });
 
   it('hides finance amount/currency fields for engineering edits', () => {

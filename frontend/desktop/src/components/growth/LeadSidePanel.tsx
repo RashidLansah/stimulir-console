@@ -76,7 +76,7 @@ const ARTIFACT_TYPES: { value: ArtifactType; label: string; description: string 
   { value: 'cold_email', label: 'Cold Email', description: 'Personalized outreach email' },
   { value: 'linkedin_message', label: 'LinkedIn Message', description: 'Connection request or InMail' },
   { value: 'email_sequence', label: 'Email Sequence', description: 'Multi-touch email campaign' },
-  { value: 'demo_script', label: 'Demo Script', description: 'Customized product demo outline' },
+  { value: 'demo_script', label: 'Discovery Call Script', description: 'Question flow for discovery and qualification' },
   { value: 'one_pager', label: 'One Pager', description: 'Tailored value proposition summary' },
   { value: 'battlecard', label: 'Battlecard', description: 'Competitive positioning for this lead' },
   { value: 'objection_handler', label: 'Objection Handler', description: 'Responses to likely objections' },
@@ -90,6 +90,144 @@ const ARTIFACT_STATUS_CONFIG: { value: ArtifactStatus; label: string; color: str
   { value: 'published', label: 'Published', color: 'bg-green-500', icon: <Check className="w-3 h-3" /> },
   { value: 'archived', label: 'Archived', color: 'bg-gray-400', icon: <Archive className="w-3 h-3" /> },
 ];
+
+interface SourceSignalSnapshot {
+  id?: string;
+  author?: string;
+  platform?: string;
+  title?: string;
+  content?: string;
+  source_url?: string;
+  author_profile_url?: string;
+  author_title?: string;
+  author_company?: string;
+  pain_points?: string[];
+}
+
+interface LeadActivityEntry {
+  action: string;
+  timestamp: string;
+  by?: string;
+  user_id?: string;
+  notes?: string;
+  details?: Record<string, unknown> | unknown;
+  from?: string;
+  to?: string;
+}
+
+const formatActivityActionLabel = (action: unknown): string => {
+  const normalized = String(action || '').trim().toLowerCase();
+  if (!normalized) return 'Activity';
+  const labels: Record<string, string> = {
+    auto_created: 'Lead Auto-Created',
+    lead_created: 'Lead Created',
+    lead_updated: 'Lead Updated',
+    stage_change: 'Stage Changed',
+    stage_changed: 'Stage Changed',
+    assignees_updated: 'Assignees Updated',
+    enrichment_started: 'Enrichment Started',
+    enrichment_completed: 'Enrichment Completed',
+    enrichment_failed: 'Enrichment Failed',
+    artifact_generated: 'Artifact Generated',
+    artifact_updated: 'Artifact Updated',
+    artifact_published: 'Artifact Published',
+    artifact_deleted: 'Artifact Deleted',
+  };
+  return labels[normalized] || normalized.replace(/[_-]+/g, ' ').replace(/\b\w/g, (char) => char.toUpperCase());
+};
+
+const toActivityTimestamp = (value: unknown): number => {
+  const raw = String(value || '').trim();
+  if (!raw) return 0;
+  const parsed = Date.parse(raw);
+  return Number.isFinite(parsed) ? parsed : 0;
+};
+
+const formatActivityTimestamp = (value: unknown): string => {
+  const ts = toActivityTimestamp(value);
+  if (!ts) return 'Unknown time';
+  return new Date(ts).toLocaleString();
+};
+
+const formatActivityLines = (entry: LeadActivityEntry): string[] => {
+  const lines: string[] = [];
+
+  const fromStage = String(entry.from || '').trim();
+  const toStage = String(entry.to || '').trim();
+  if (fromStage || toStage) {
+    lines.push(`Stage: ${fromStage || 'unknown'} -> ${toStage || 'unknown'}`);
+  }
+
+  const details = entry.details;
+  if (details && typeof details === 'object' && !Array.isArray(details)) {
+    const detailsRecord = details as Record<string, unknown>;
+    const changedFields = Array.isArray(detailsRecord.changed_fields)
+      ? detailsRecord.changed_fields.map((field) => String(field)).filter(Boolean)
+      : [];
+    if (changedFields.length > 0) {
+      lines.push(`Changed: ${changedFields.join(', ')}`);
+    }
+    const assignedTo = Array.isArray(detailsRecord.assigned_to)
+      ? detailsRecord.assigned_to.map((assignee) => String(assignee)).filter(Boolean)
+      : [];
+    if (assignedTo.length > 0) {
+      lines.push(`Assigned: ${assignedTo.join(', ')}`);
+    }
+    const artifactName = String(detailsRecord.artifact_name || '').trim();
+    const artifactType = String(detailsRecord.artifact_type || '').trim();
+    if (artifactName || artifactType) {
+      lines.push(`Artifact: ${artifactName || artifactType}`);
+    }
+  }
+
+  const notes = String(entry.notes || '').trim();
+  if (notes) lines.push(notes);
+
+  return lines;
+};
+
+const asNonEmptyString = (value: unknown): string | null => {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+};
+
+const toSourceSignalSnapshot = (value: unknown): SourceSignalSnapshot | null => {
+  let payload: unknown = value;
+  if (typeof payload === 'string') {
+    const trimmed = payload.trim();
+    if (!trimmed) return null;
+    try {
+      payload = JSON.parse(trimmed);
+    } catch {
+      return null;
+    }
+  }
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
+  const record = payload as Record<string, unknown>;
+  const painPoints = Array.isArray(record.pain_points)
+    ? record.pain_points
+        .map((item) => (typeof item === 'string' ? item.trim() : ''))
+        .filter(Boolean)
+    : undefined;
+  const snapshot: SourceSignalSnapshot = {
+    id: asNonEmptyString(record.id) || undefined,
+    author: asNonEmptyString(record.author) || undefined,
+    platform: asNonEmptyString(record.platform) || asNonEmptyString(record.source) || undefined,
+    title: asNonEmptyString(record.title) || undefined,
+    content: asNonEmptyString(record.content) || undefined,
+    source_url: asNonEmptyString(record.source_url) || asNonEmptyString(record.url) || undefined,
+    author_profile_url: asNonEmptyString(record.author_profile_url) || undefined,
+    author_title: asNonEmptyString(record.author_title) || undefined,
+    author_company: asNonEmptyString(record.author_company) || undefined,
+    pain_points: painPoints,
+  };
+  const hasContent = Object.values(snapshot).some((entry) => {
+    if (Array.isArray(entry)) return entry.length > 0;
+    return typeof entry === 'string' && entry.length > 0;
+  });
+  return hasContent ? snapshot : null;
+};
 
 export function LeadSidePanel({
   leadId,
@@ -129,6 +267,12 @@ export function LeadSidePanel({
   // Source signal state
   const [sourceSignal, setSourceSignal] = useState<DemandSignal | null>(null);
   const [loadingSourceSignal, setLoadingSourceSignal] = useState(false);
+  const sourceSignalSnapshot = toSourceSignalSnapshot(lead?.enrichment_data?.source_signal);
+  const sourceSignalId = (() => {
+    const leadSignalId = asNonEmptyString(lead?.source_signal_id);
+    if (leadSignalId) return leadSignalId;
+    return sourceSignalSnapshot?.id || null;
+  })();
   
   // Generate artifact form
   const [generateForm, setGenerateForm] = useState({
@@ -161,16 +305,14 @@ export function LeadSidePanel({
     }
   }, [leadId, isOpen]);
 
-  // Fetch source signal when lead has one
-  // Source signal ID can be in lead.source_signal_id or lead.enrichment_data.source_signal.id
+  // Fetch source signal when lead has one.
   useEffect(() => {
-    const sourceSignalId = lead?.source_signal_id || lead?.enrichment_data?.source_signal?.id;
     if (sourceSignalId && isOpen) {
       fetchSourceSignal(sourceSignalId);
     } else {
       setSourceSignal(null);
     }
-  }, [lead?.source_signal_id, lead?.enrichment_data?.source_signal?.id, isOpen]);
+  }, [sourceSignalId, isOpen]);
 
   // Update active tab when initialTab prop changes
   useEffect(() => {
@@ -419,6 +561,54 @@ export function LeadSidePanel({
     return 'text-gray-600 bg-gray-100 dark:bg-gray-900/30';
   };
 
+  // Render enrichment values without collapsing objects to "[object Object]".
+  const formatEnrichmentValue = (value: unknown): string => {
+    if (value === null || value === undefined) return '—';
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+        try {
+          return JSON.stringify(JSON.parse(trimmed), null, 2);
+        } catch {
+          return value;
+        }
+      }
+      return value;
+    }
+    if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+
+    if (typeof value === 'object' && value !== null && 'raw_output' in (value as Record<string, unknown>)) {
+      const raw = (value as Record<string, unknown>).raw_output;
+      if (typeof raw === 'string') {
+        const trimmed = raw.trim();
+        if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+          try {
+            return JSON.stringify(JSON.parse(trimmed), null, 2);
+          } catch {
+            return raw;
+          }
+        }
+        return raw;
+      }
+    }
+
+    if (Array.isArray(value)) {
+      if (!value.length) return '[]';
+      const primitiveItems = value.every(
+        (item) => item === null || ['string', 'number', 'boolean'].includes(typeof item)
+      );
+      if (primitiveItems) {
+        return value.map((item) => (item === null ? 'null' : String(item))).join(', ');
+      }
+    }
+
+    try {
+      return JSON.stringify(value, null, 2);
+    } catch {
+      return String(value);
+    }
+  };
+
   // Generate artifact for this lead
   const handleGenerateArtifact = async () => {
     if (!lead) return;
@@ -566,6 +756,59 @@ export function LeadSidePanel({
       const count = innerContent.messages.length;
       return `${count} message${count > 1 ? 's' : ''}`;
     }
+    if (artifactType === 'linkedin_message' || artifactType === 'linkedin_sequence') {
+      const followupCount = Array.isArray(innerContent?.followups) ? innerContent.followups.length : 0;
+      if (innerContent?.connection_request?.message || followupCount > 0) {
+        const total = (innerContent?.connection_request?.message ? 1 : 0) + followupCount;
+        return `${total} message${total === 1 ? '' : 's'}`;
+      }
+    }
+
+    if (artifactType === 'demo_script' || artifactType === 'discovery_call') {
+      if (Array.isArray(innerContent?.sections) && innerContent.sections.length > 0) {
+        return `${innerContent.sections.length} call section${innerContent.sections.length === 1 ? '' : 's'}`;
+      }
+      if (Array.isArray(innerContent?.discovery) && innerContent.discovery.length > 0) {
+        return `${innerContent.discovery.length} discovery question${innerContent.discovery.length === 1 ? '' : 's'}`;
+      }
+      if (innerContent?.title) {
+        return String(innerContent.title);
+      }
+    }
+
+    if (artifactType === 'one_pager') {
+      if (innerContent?.headline) return String(innerContent.headline);
+      if (innerContent?.problem_statement) return String(innerContent.problem_statement).substring(0, 80);
+    }
+
+    if (artifactType === 'case_study') {
+      if (innerContent?.title) return String(innerContent.title);
+      if (innerContent?.customer?.company) return `Customer: ${String(innerContent.customer.company)}`;
+    }
+
+    if (artifactType === 'battlecard' || artifactType === 'objection_handler') {
+      if (innerContent?.quick_summary) return String(innerContent.quick_summary).substring(0, 80);
+      if (Array.isArray(innerContent?.objection_handling)) {
+        return `${innerContent.objection_handling.length} objection response${innerContent.objection_handling.length === 1 ? '' : 's'}`;
+      }
+    }
+
+    if (artifactType === 'blog_post') {
+      if (innerContent?.title) return String(innerContent.title);
+      if (innerContent?.meta_description) return String(innerContent.meta_description).substring(0, 80);
+    }
+
+    if (artifactType === 'roi_calculator') {
+      if (innerContent?.calculator_name) return String(innerContent.calculator_name);
+      if (Array.isArray(innerContent?.input_variables)) {
+        return `${innerContent.input_variables.length} input variable${innerContent.input_variables.length === 1 ? '' : 's'}`;
+      }
+    }
+
+    if (artifactType === 'landing_page') {
+      if (innerContent?.headline) return String(innerContent.headline);
+      if (innerContent?.title) return String(innerContent.title);
+    }
     
     return '';
   };
@@ -588,6 +831,41 @@ export function LeadSidePanel({
   }, [showStageDropdown, showStatusDropdown]);
 
   if (!isOpen) return null;
+
+  const enrichmentEntries = lead?.enrichment_data
+    ? Object.entries(lead.enrichment_data).filter(([key]) => key.toLowerCase() !== 'source_signal')
+    : [];
+  const shouldShowSourceSignal = Boolean(sourceSignalId || sourceSignalSnapshot || sourceSignal);
+  const sourceSignalPreview = sourceSignal
+    ? {
+        platform: sourceSignal.source,
+        author: sourceSignal.author,
+        title: sourceSignal.title,
+        content: sourceSignal.content,
+        authorTitle: sourceSignal.author_title,
+        authorCompany: sourceSignal.author_company,
+        painPoints: sourceSignal.pain_points,
+        sourceUrl: sourceSignal.source_url,
+        authorProfileUrl: sourceSignal.author_profile_url,
+      }
+    : sourceSignalSnapshot
+    ? {
+        platform: sourceSignalSnapshot.platform,
+        author: sourceSignalSnapshot.author,
+        title: sourceSignalSnapshot.title,
+        content: sourceSignalSnapshot.content,
+        authorTitle: sourceSignalSnapshot.author_title,
+        authorCompany: sourceSignalSnapshot.author_company,
+        painPoints: sourceSignalSnapshot.pain_points,
+        sourceUrl: sourceSignalSnapshot.source_url,
+        authorProfileUrl: sourceSignalSnapshot.author_profile_url,
+      }
+    : null;
+  const activityItems: LeadActivityEntry[] = Array.isArray(lead?.activity_log)
+    ? [...(lead?.activity_log || [])]
+        .filter((item): item is LeadActivityEntry => Boolean(item && typeof item === 'object'))
+        .sort((a, b) => toActivityTimestamp(b.timestamp) - toActivityTimestamp(a.timestamp))
+    : [];
 
   return (
     <>
@@ -914,16 +1192,20 @@ export function LeadSidePanel({
                   </div>
 
                   {/* Enrichment Data */}
-                  {lead.enrichment_data && Object.keys(lead.enrichment_data).length > 0 && (
+                  {enrichmentEntries.length > 0 && (
                     <div className="space-y-2">
                       <h4 className="text-sm font-semibold text-muted-foreground uppercase tracking-wide">
                         Enriched Data
                       </h4>
-                      <div className="p-3 bg-secondary/50 rounded-lg text-sm space-y-1">
-                        {Object.entries(lead.enrichment_data).map(([key, value]) => (
-                          <div key={key} className="flex justify-between">
-                            <span className="text-muted-foreground">{key}:</span>
-                            <span>{String(value)}</span>
+                      <div className="p-3 bg-secondary/50 rounded-lg text-sm space-y-2">
+                        {enrichmentEntries.map(([key, value]) => (
+                          <div key={key} className="rounded-md border border-border/50 bg-background/60 p-2">
+                            <div className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
+                              {key}
+                            </div>
+                            <pre className="mt-1 whitespace-pre-wrap break-words font-sans text-sm text-foreground">
+                              {formatEnrichmentValue(value)}
+                            </pre>
                           </div>
                         ))}
                       </div>
@@ -931,7 +1213,7 @@ export function LeadSidePanel({
                   )}
 
                   {/* Source Signal - Shows the original signal this lead came from */}
-                  {(lead.source_signal_id || lead.enrichment_data?.source_signal?.id) && (
+                  {shouldShowSourceSignal && (
                     <div className="space-y-2">
                       <h4 className="text-sm font-semibold text-muted-foreground uppercase tracking-wide">
                         Source Signal
@@ -941,52 +1223,52 @@ export function LeadSidePanel({
                           <RefreshCw className="w-4 h-4 animate-spin" />
                           Loading signal...
                         </div>
-                      ) : sourceSignal ? (
+                      ) : sourceSignalPreview ? (
                         <div className="p-3 bg-card border border-border rounded-lg space-y-2">
                           {/* Platform & Author */}
                           <div className="flex items-center gap-2">
                             <span className="px-2 py-0.5 bg-primary/10 text-primary rounded text-xs font-medium capitalize">
-                              {sourceSignal.source}
+                              {sourceSignalPreview.platform}
                             </span>
-                            {sourceSignal.author && (
+                            {sourceSignalPreview.author && (
                               <span className="text-sm text-muted-foreground">
-                                by {sourceSignal.author}
+                                by {sourceSignalPreview.author}
                               </span>
                             )}
                           </div>
                           
                           {/* Title */}
-                          {sourceSignal.title && (
-                            <p className="text-sm font-medium line-clamp-2">{sourceSignal.title}</p>
+                          {sourceSignalPreview.title && (
+                            <p className="text-sm font-medium line-clamp-2">{sourceSignalPreview.title}</p>
                           )}
                           
                           {/* Content snippet */}
-                          {sourceSignal.content && (
+                          {sourceSignalPreview.content && (
                             <p className="text-xs text-muted-foreground line-clamp-3">
-                              {sourceSignal.content}
+                              {sourceSignalPreview.content}
                             </p>
                           )}
                           
                           {/* Author profile info if available */}
-                          {(sourceSignal.author_title || sourceSignal.author_company) && (
+                          {(sourceSignalPreview.authorTitle || sourceSignalPreview.authorCompany) && (
                             <div className="flex flex-wrap gap-2 text-xs">
-                              {sourceSignal.author_title && (
+                              {sourceSignalPreview.authorTitle && (
                                 <span className="px-2 py-0.5 bg-blue-500/10 text-blue-600 dark:text-blue-400 rounded">
-                                  {sourceSignal.author_title}
+                                  {sourceSignalPreview.authorTitle}
                                 </span>
                               )}
-                              {sourceSignal.author_company && (
+                              {sourceSignalPreview.authorCompany && (
                                 <span className="px-2 py-0.5 bg-purple-500/10 text-purple-600 dark:text-purple-400 rounded">
-                                  {sourceSignal.author_company}
+                                  {sourceSignalPreview.authorCompany}
                                 </span>
                               )}
                             </div>
                           )}
                           
                           {/* Pain points if captured */}
-                          {sourceSignal.pain_points && sourceSignal.pain_points.length > 0 && (
+                          {sourceSignalPreview.painPoints && sourceSignalPreview.painPoints.length > 0 && (
                             <div className="flex flex-wrap gap-1">
-                              {sourceSignal.pain_points.slice(0, 3).map((point, i) => (
+                              {sourceSignalPreview.painPoints.slice(0, 3).map((point, i) => (
                                 <span key={i} className="px-1.5 py-0.5 bg-amber-500/10 text-amber-600 dark:text-amber-400 rounded text-xs">
                                   {point}
                                 </span>
@@ -995,15 +1277,27 @@ export function LeadSidePanel({
                           )}
                           
                           {/* Link to source */}
-                          {sourceSignal.source_url && (
+                          {sourceSignalPreview.sourceUrl && (
                             <a
-                              href={sourceSignal.source_url}
+                              href={sourceSignalPreview.sourceUrl}
                               target="_blank"
                               rel="noopener noreferrer"
                               className="flex items-center gap-1 text-xs text-primary hover:underline"
                             >
                               <ExternalLink className="w-3 h-3" />
                               View original post
+                            </a>
+                          )}
+
+                          {sourceSignalPreview.authorProfileUrl && (
+                            <a
+                              href={sourceSignalPreview.authorProfileUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="flex items-center gap-1 text-xs text-primary hover:underline"
+                            >
+                              <ExternalLink className="w-3 h-3" />
+                              View author profile
                             </a>
                           )}
                         </div>
@@ -1143,26 +1437,31 @@ export function LeadSidePanel({
 
               {activeTab === 'activity' && (
                 <div className="p-4">
-                  {lead.activity_log && lead.activity_log.length > 0 ? (
+                  {activityItems.length > 0 ? (
                     <div className="space-y-4">
-                      {lead.activity_log.map((activity, index) => (
+                      {activityItems.map((activity, index) => {
+                        const lines = formatActivityLines(activity);
+                        const actor = String(activity.by || activity.user_id || '').trim();
+                        return (
                         <div key={index} className="flex gap-3">
                           <div className="w-8 h-8 rounded-full bg-secondary flex items-center justify-center flex-shrink-0">
                             <Clock className="w-4 h-4 text-muted-foreground" />
                           </div>
                           <div className="flex-1">
-                            <p className="text-sm font-medium">{activity.action}</p>
-                            <p className="text-xs text-muted-foreground">
-                              {new Date(activity.timestamp).toLocaleString()}
-                            </p>
-                            {activity.details && (
-                              <p className="text-sm text-muted-foreground mt-1">
-                                {JSON.stringify(activity.details)}
+                            <p className="text-sm font-medium">{formatActivityActionLabel(activity.action)}</p>
+                            <p className="text-xs text-muted-foreground">{formatActivityTimestamp(activity.timestamp)}</p>
+                            {actor ? (
+                              <p className="text-xs text-muted-foreground mt-1">By {actor}</p>
+                            ) : null}
+                            {lines.map((line, lineIndex) => (
+                              <p key={`${index}-line-${lineIndex}`} className="text-sm text-muted-foreground mt-1">
+                                {line}
                               </p>
-                            )}
+                            ))}
                           </div>
                         </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   ) : (
                     <div className="text-center py-8 text-muted-foreground">

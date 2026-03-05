@@ -33,12 +33,14 @@ export type PipelineStage =
 export type ArtifactType =
   | 'cold_email'
   | 'linkedin_message'
+  | 'linkedin_sequence'
   | 'blog_post'
   | 'case_study'
   | 'one_pager'
   | 'battlecard'
   | 'roi_calculator'
   | 'demo_script'
+  | 'discovery_call'
   | 'email_sequence'
   | 'landing_page'
   | 'objection_handler';

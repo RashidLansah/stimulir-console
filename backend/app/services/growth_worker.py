@@ -1024,6 +1024,7 @@ async def generate_artifact_content(
         "cold_email": ArtifactType.EMAIL_SEQUENCE.value,
         "linkedin_message": ArtifactType.LINKEDIN_SEQUENCE.value,
         "linkedin_outreach": ArtifactType.LINKEDIN_SEQUENCE.value,
+        "discovery_call": ArtifactType.DEMO_SCRIPT.value,
         "battlecard": ArtifactType.OBJECTION_HANDLER.value,
         "case_study": ArtifactType.CASE_STUDY.value,
         "one_pager": ArtifactType.ONE_PAGER.value,
@@ -1082,7 +1083,7 @@ async def generate_artifact_content(
 
     # Check if LLM is available
     llm_client = get_growth_llm()
-    if not llm_client.api_key:
+    if not llm_client.is_configured():
         logger.error("LLM not configured for growth artifact generation")
         if trace:
             await trace.log_error("LLM not configured")

@@ -4,6 +4,8 @@ import { DesktopSplitView } from '@/pages/DesktopSplitView';
 import { useIsMobile } from '@/lib/hooks/useIsMobile';
 import { MobileOpsShell, type OpsDomain } from './MobileOpsShell';
 import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
+import { useBusiness } from '@/lib/business-context';
+import { traceLoad } from '@/lib/debug/load-trace';
 
 type RouteRoot = 'ops' | 'mobile';
 type ShellMode = 'responsive' | 'mobile';
@@ -36,22 +38,71 @@ export function ResponsiveOpsRoute({
   const isMobile = useIsMobile();
   const location = useLocation();
   const navigate = useNavigate();
+  const { activeProfile, loading: businessLoading } = useBusiness();
   const {
+    data: aiAccessData,
+    error: aiAccessError,
     loading: aiAccessLoading,
     isWorkspaceAccessible,
     defaultWorkspace,
     availableWorkspaceDomains,
   } = useBusinessAiAccess();
 
-  const hasAnyAccessibleWorkspace = availableWorkspaceDomains.length > 0;
+  const hasAccessData = Boolean(aiAccessData);
+  const hasAnyAccessibleWorkspace = hasAccessData ? availableWorkspaceDomains.length > 0 : true;
   const requestedDomain = extractDomainFromPath(location.pathname) || opsDomain;
-  const requestedAccessible = isWorkspaceAccessible(requestedDomain);
-  const fallbackDomain: OpsDomain = defaultWorkspace || 'finance';
+  const requestedAccessible = hasAccessData ? isWorkspaceAccessible(requestedDomain) : true;
+  const fallbackDomain: OpsDomain = hasAccessData ? (defaultWorkspace || 'finance') : requestedDomain;
   const effectiveDomain: OpsDomain = requestedAccessible ? requestedDomain : fallbackDomain;
   const shouldRenderMobileShell = shellMode === 'mobile' || isMobile;
+  const activeProfileId = String(activeProfile?.id || '').trim();
+  const aiAccessMatchesProfile = Boolean(
+    activeProfileId &&
+      aiAccessData?.business_profile_id &&
+      String(aiAccessData.business_profile_id) === activeProfileId
+  );
+  const waitingForAiAccessHydration = Boolean(activeProfileId) && !aiAccessMatchesProfile && !aiAccessError;
+  const showWorkspaceLoader = businessLoading || aiAccessLoading || waitingForAiAccessHydration;
+
+  useEffect(() => {
+    traceLoad('route.guard.state', {
+      pathname: `${location.pathname}${location.search || ''}`,
+      opsDomain,
+      requestedDomain,
+      effectiveDomain,
+      businessLoading,
+      aiAccessLoading,
+      hasAccessData,
+      waitingForAiAccessHydration,
+      activeProfileId: activeProfileId || null,
+      aiAccessBusinessProfileId: aiAccessData?.business_profile_id || null,
+    });
+  }, [
+    activeProfileId,
+    aiAccessData?.business_profile_id,
+    aiAccessLoading,
+    businessLoading,
+    effectiveDomain,
+    hasAccessData,
+    location.pathname,
+    location.search,
+    opsDomain,
+    requestedDomain,
+    waitingForAiAccessHydration,
+  ]);
+
+  useEffect(() => {
+    traceLoad(showWorkspaceLoader ? 'ui.loader.workspace.show' : 'ui.loader.workspace.hide', {
+      pathname: `${location.pathname}${location.search || ''}`,
+      businessLoading,
+      aiAccessLoading,
+      waitingForAiAccessHydration,
+    });
+  }, [aiAccessLoading, businessLoading, location.pathname, location.search, showWorkspaceLoader, waitingForAiAccessHydration]);
 
   useEffect(() => {
     if (aiAccessLoading) return;
+    if (!hasAccessData) return;
 
     if (!hasAnyAccessibleWorkspace) {
       return;
@@ -61,6 +112,11 @@ export function ResponsiveOpsRoute({
       const targetPath = replaceDomainInPath(location.pathname, fallbackDomain, routeRoot);
       const next = `${targetPath}${location.search || ''}`;
       if (`${location.pathname}${location.search || ''}` !== next) {
+        traceLoad('route.guard.redirect.domain_fallback', {
+          from: `${location.pathname}${location.search || ''}`,
+          to: next,
+          fallbackDomain,
+        });
         navigate(next, { replace: true });
       }
       return;
@@ -77,6 +133,10 @@ export function ResponsiveOpsRoute({
         location.pathname.startsWith(`${base}/more`) ||
         location.pathname.startsWith(`${base}/task/`)
       ) {
+        traceLoad('route.guard.redirect.desktop_base', {
+          from: location.pathname,
+          to: base,
+        });
         navigate(base, { replace: true });
       }
     }
@@ -84,6 +144,7 @@ export function ResponsiveOpsRoute({
     aiAccessLoading,
     effectiveDomain,
     fallbackDomain,
+    hasAccessData,
     hasAnyAccessibleWorkspace,
     location.pathname,
     location.search,
@@ -93,7 +154,7 @@ export function ResponsiveOpsRoute({
     shouldRenderMobileShell,
   ]);
 
-  if (aiAccessLoading) {
+  if (showWorkspaceLoader) {
     return (
       <div
         className="relative h-full w-full bg-background"
@@ -108,7 +169,7 @@ export function ResponsiveOpsRoute({
     );
   }
 
-  if (!hasAnyAccessibleWorkspace) {
+  if (hasAccessData && !hasAnyAccessibleWorkspace) {
     return (
       <div className="flex h-full items-center justify-center px-6 text-center text-sm text-muted-foreground">
         All workspaces are disabled for this business profile. Contact your superadmin.

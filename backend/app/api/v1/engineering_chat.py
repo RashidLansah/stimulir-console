@@ -350,11 +350,13 @@ async def _bootstrap_mcp_files(
     *,
     business_profile_id: UUID,
     sandbox_session_id: str,
+    owner_user_id: UUID,
 ) -> None:
     await bootstrap_engineering_ops_mcp_files(
         db,
         business_profile_id=business_profile_id,
         sandbox_session_id=sandbox_session_id,
+        owner_user_id=owner_user_id,
     )
 
 
@@ -781,7 +783,12 @@ async def _engineering_chat_stream_impl(
         sandbox_session_id = upstream_id
 
     if created:
-        await _bootstrap_mcp_files(db, business_profile_id=business_profile_id, sandbox_session_id=sandbox_session_id)
+        await _bootstrap_mcp_files(
+            db,
+            business_profile_id=business_profile_id,
+            sandbox_session_id=sandbox_session_id,
+            owner_user_id=user_id,
+        )
 
     assembled_system = await _build_engineering_assembled_prompt(
         db,

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import apiClient from '@/lib/api/client';
 import { useBusiness } from '@/lib/business-context';
+import { traceLoad } from '@/lib/debug/load-trace';
 
 export type OpsWorkspace = 'finance' | 'engineering' | 'growth';
 export type AiAccessScope = 'workspace' | 'worker' | 'feature';
@@ -137,31 +138,51 @@ export function useBusinessAiAccess(options?: { businessProfileId?: string | nul
 
   useEffect(() => {
     if (!enabled || !businessProfileId) {
+      traceLoad('ai_access.cache.skip', { enabled, businessProfileId: businessProfileId || null });
       return;
     }
     const cached = readCachedAccess(businessProfileId);
     if (!cached) {
+      traceLoad('ai_access.cache.miss', { businessProfileId });
       return;
     }
     dataRef.current = cached;
     setData(cached);
     setLoading(false);
     setError(null);
+    traceLoad('ai_access.cache.hit', {
+      businessProfileId,
+      defaultWorkspace: cached.default_workspace,
+      available: cached.available_workspaces,
+    });
   }, [businessProfileId, enabled]);
 
   const fetchAccess = useCallback(
     async (opts?: { background?: boolean }) => {
+      traceLoad('ai_access.fetch.start', {
+        businessProfileId: businessProfileId || null,
+        enabled,
+        backgroundRequested: Boolean(opts?.background),
+      });
       if (!enabled || !businessProfileId) {
         dataRef.current = null;
         setData(null);
         setLoading(false);
         setError(null);
         lastProfileIdRef.current = null;
+        traceLoad('ai_access.fetch.skip', {
+          reason: !enabled ? 'disabled' : 'missing_business_profile_id',
+          businessProfileId: businessProfileId || null,
+        });
         return;
       }
 
       const profileChanged = lastProfileIdRef.current !== businessProfileId;
       if (profileChanged) {
+        traceLoad('ai_access.profile.changed', {
+          previousBusinessProfileId: lastProfileIdRef.current,
+          businessProfileId,
+        });
         lastProfileIdRef.current = businessProfileId;
         const cached = readCachedAccess(businessProfileId);
         if (cached) {
@@ -169,9 +190,14 @@ export function useBusinessAiAccess(options?: { businessProfileId?: string | nul
           setData(cached);
           setLoading(false);
           setError(null);
+          traceLoad('ai_access.profile.cached', {
+            businessProfileId,
+            defaultWorkspace: cached.default_workspace,
+          });
         } else {
           dataRef.current = null;
           setData(null);
+          traceLoad('ai_access.profile.cache_empty', { businessProfileId });
         }
       }
 
@@ -179,6 +205,12 @@ export function useBusinessAiAccess(options?: { businessProfileId?: string | nul
         !profileChanged &&
         dataRef.current?.business_profile_id === businessProfileId;
       const runInBackground = Boolean(opts?.background && hasProfileData);
+      traceLoad('ai_access.fetch.mode', {
+        businessProfileId,
+        profileChanged,
+        hasProfileData,
+        runInBackground,
+      });
       if (!runInBackground) {
         setLoading(true);
       }
@@ -189,6 +221,10 @@ export function useBusinessAiAccess(options?: { businessProfileId?: string | nul
         : null;
 
       try {
+        traceLoad('ai_access.request.start', {
+          businessProfileId,
+          runInBackground,
+        });
         const response = await apiClient.get(
           `/api/v1/business-settings/${businessProfileId}/ai-access`,
           controller ? { signal: controller.signal } : undefined
@@ -198,11 +234,27 @@ export function useBusinessAiAccess(options?: { businessProfileId?: string | nul
         setData(normalized);
         writeCachedAccess(businessProfileId, normalized);
         setError(null);
+        traceLoad('ai_access.request.success', {
+          businessProfileId,
+          defaultWorkspace: normalized.default_workspace,
+          available: normalized.available_workspaces,
+        });
       } catch (err: any) {
         if (err?.code === 'ERR_CANCELED') {
           setError('Loading workspace settings timed out. Retrying in background.');
+          traceLoad('ai_access.request.error', {
+            businessProfileId,
+            code: 'ERR_CANCELED',
+            message: 'Loading workspace settings timed out. Retrying in background.',
+          });
         } else {
-          setError(String(err?.response?.data?.detail || err?.message || 'Failed to load AI access'));
+          const message = String(err?.response?.data?.detail || err?.message || 'Failed to load AI access');
+          setError(message);
+          traceLoad('ai_access.request.error', {
+            businessProfileId,
+            code: String(err?.code || ''),
+            message,
+          });
         }
       } finally {
         if (timeoutId) {
@@ -212,20 +264,33 @@ export function useBusinessAiAccess(options?: { businessProfileId?: string | nul
           setLoading(false);
         }
         lastFetchAtRef.current = Date.now();
+        traceLoad('ai_access.fetch.end', {
+          businessProfileId,
+          runInBackground,
+        });
       }
     },
     [businessProfileId, enabled]
   );
 
   useEffect(() => {
+    traceLoad('ai_access.fetch.initial_effect', {
+      businessProfileId: businessProfileId || null,
+    });
     void fetchAccess({ background: true });
   }, [fetchAccess]);
 
   useEffect(() => {
     const handleFocus = () => {
       if (Date.now() - lastFetchAtRef.current < FOCUS_REFRESH_MIN_INTERVAL_MS) {
+        traceLoad('ai_access.focus.skip_interval', {
+          businessProfileId: businessProfileId || null,
+        });
         return;
       }
+      traceLoad('ai_access.focus.refresh', {
+        businessProfileId: businessProfileId || null,
+      });
       void fetchAccess({ background: true });
     };
     window.addEventListener('focus', handleFocus);

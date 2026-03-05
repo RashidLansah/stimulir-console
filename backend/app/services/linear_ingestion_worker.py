@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 from uuid import UUID
 
-from sqlalchemy import and_, select
+from sqlalchemy import and_, desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -79,6 +79,38 @@ def _choose_pm(issue: Dict[str, Any]) -> Dict[str, Optional[str]]:
     if isinstance(creator, dict) and creator.get("id"):
         return {"pm_id": str(creator.get("id")), "pm_name": str(creator.get("name") or "") or None}
     return {"pm_id": None, "pm_name": None}
+
+
+def _normalize_optional_uuid_text(value: object) -> Optional[str]:
+    if value is None:
+        return None
+    if isinstance(value, UUID):
+        return str(value)
+    raw = str(value).strip()
+    if not raw:
+        return None
+    try:
+        return str(UUID(raw))
+    except Exception:
+        return None
+
+
+def _with_owner_context(extracted: Dict[str, Any], owner_user_id: Optional[object]) -> Dict[str, Any]:
+    owner_text = _normalize_optional_uuid_text(owner_user_id)
+    if not owner_text:
+        return extracted
+    out = dict(extracted)
+    out["owner_user_id"] = str(out.get("owner_user_id") or owner_text)
+    out["source_connection_user_id"] = str(out.get("source_connection_user_id") or owner_text)
+    out["source_connection_owner_user_id"] = str(out.get("source_connection_owner_user_id") or owner_text)
+
+    linear_payload = out.get("linear")
+    if isinstance(linear_payload, dict):
+        linear_copy = dict(linear_payload)
+        linear_copy["owner_user_id"] = str(linear_copy.get("owner_user_id") or owner_text)
+        out["linear"] = linear_copy
+
+    return out
 
 
 async def _get_or_create_sync_state(db: AsyncSession, business_profile_id: UUID) -> LinearSyncState:
@@ -204,6 +236,7 @@ async def _ensure_task_for_issue(
     *,
     business_profile_id: UUID,
     issue: LinearIssue,
+    owner_user_id: Optional[UUID] = None,
 ) -> None:
     # Default filter: ignore terminal/skip states.
     st = _norm_state_type(issue.state_type)
@@ -258,6 +291,7 @@ async def _ensure_task_for_issue(
             "created_at": issue.created_at_remote.isoformat() if issue.created_at_remote else None,
         },
     }
+    extracted = _with_owner_context(extracted, owner_user_id)
 
     status = _task_status_for_linear_state(issue.state_type or "")
     tags = ["engineering_ops"]
@@ -291,6 +325,7 @@ async def _ensure_task_for_issue(
             external_id=issue.linear_issue_id,
             external_url=issue.url,
             external_updated_at=issue.updated_at_remote,
+            link_metadata={"owner_user_id": str(owner_user_id)} if owner_user_id else {},
         )
         db.add(link)
         await db.flush()
@@ -322,6 +357,11 @@ async def _ensure_task_for_issue(
             if t not in existing_tags:
                 existing_tags.append(t)
         task.tags = existing_tags
+
+    if owner_user_id:
+        metadata = dict(link.link_metadata) if isinstance(link.link_metadata, dict) else {}
+        metadata["owner_user_id"] = str(metadata.get("owner_user_id") or str(owner_user_id))
+        link.link_metadata = metadata
 
     link.external_url = issue.url
     link.external_updated_at = issue.updated_at_remote
@@ -408,6 +448,7 @@ async def sync_linear_for_business(
     business_profile_id: UUID,
     token: str,
     team_ids: Optional[List[str]] = None,
+    owner_user_id: Optional[UUID] = None,
 ) -> int:
     state = await _get_or_create_sync_state(db, business_profile_id)
     watermark = state.watermark_updated_at or (datetime.utcnow() - timedelta(days=7))
@@ -450,7 +491,12 @@ async def sync_linear_for_business(
                 continue
 
             row = await _upsert_issue(db, business_profile_id=business_profile_id, issue=item)
-            await _ensure_task_for_issue(db, business_profile_id=business_profile_id, issue=row)
+            await _ensure_task_for_issue(
+                db,
+                business_profile_id=business_profile_id,
+                issue=row,
+                owner_user_id=owner_user_id,
+            )
             total += 1
             if row.updated_at_remote:
                 if not max_seen or row.updated_at_remote > max_seen:
@@ -478,15 +524,30 @@ async def run_once() -> None:
 
     async with get_async_session() as db:
         result = await db.execute(
-            select(EngineeringIntegrationConfig).where(
+            select(EngineeringIntegrationConfig)
+            .where(
                 and_(
                     EngineeringIntegrationConfig.provider == "linear_mcp",
                     EngineeringIntegrationConfig.enabled.is_(True),
                     EngineeringIntegrationConfig.token_encrypted.is_not(None),
                 )
             )
+            .order_by(desc(EngineeringIntegrationConfig.updated_at))
         )
-        configs = result.scalars().all()
+        all_configs = result.scalars().all()
+        configs = []
+        seen_business_ids: set[UUID] = set()
+        for cfg in all_configs:
+            if cfg.business_profile_id in seen_business_ids:
+                continue
+            seen_business_ids.add(cfg.business_profile_id)
+            configs.append(cfg)
+        skipped = max(0, len(all_configs) - len(configs))
+        if skipped:
+            logger.warning(
+                "Linear ingestion found %s additional owner-scoped configs; using most recently updated per business",
+                skipped,
+            )
         for cfg in configs:
             try:
                 token = decrypt_secret(cfg.token_encrypted or "")
@@ -494,7 +555,13 @@ async def run_once() -> None:
                 raw_team_ids = (cfg.config or {}).get("team_ids")
                 if isinstance(raw_team_ids, list):
                     team_ids = [str(x) for x in raw_team_ids if str(x).strip()]
-                count = await sync_linear_for_business(db, business_profile_id=cfg.business_profile_id, token=token, team_ids=team_ids)
+                count = await sync_linear_for_business(
+                    db,
+                    business_profile_id=cfg.business_profile_id,
+                    token=token,
+                    team_ids=team_ids,
+                    owner_user_id=cfg.owner_user_id,
+                )
                 logger.info("Linear ingestion synced %s issues for business %s", count, cfg.business_profile_id)
             except Exception as exc:
                 logger.error("Linear ingestion failed for business %s: %s", cfg.business_profile_id, exc, exc_info=True)

@@ -448,6 +448,8 @@ async def send_artifact_email(
             "/internal/mail/send",
             json_body={
                 "business_profile_id": str(payload.business_profile_id),
+                "user_id": str(current_user["id"]),
+                "ownership_scope": MAIL_SCOPE_USER,
                 "to_email": to_email,
                 "subject": subject,
                 "text": text_body or artifact_title,
@@ -713,12 +715,14 @@ async def _create_tasks_for_attachments(
     business_profile_id: str,
     provider: str,
     attachments: list[dict[str, Any]],
+    owner_user_id: Optional[str] = None,
 ) -> int:
     created = 0
     try:
         bp_uuid = UUID(business_profile_id)
     except Exception:
         bp_uuid = None  # type: ignore[assignment]
+    normalized_owner_user_id = _normalize_optional_uuid(owner_user_id)
     audit_mode_preference = await resolve_audit_mode_for_new_task(db, bp_uuid, "finance")
 
     for a in attachments:
@@ -739,6 +743,15 @@ async def _create_tasks_for_attachments(
                 "filename": filename,
                 "content_type": a.get("content_type"),
                 "message_id": a.get("message_id"),
+                **(
+                    {
+                        "mail_owner_user_id": normalized_owner_user_id,
+                        "source_connection_user_id": normalized_owner_user_id,
+                        "source_connection_owner_user_id": normalized_owner_user_id,
+                    }
+                    if normalized_owner_user_id
+                    else {}
+                ),
             },
         )
         db.add(t)
@@ -755,8 +768,15 @@ async def gmail_webhook(request: Request, db: AsyncSession = Depends(get_db)):
     out = await _mailcli_post("/internal/webhooks/gmail", json_body=payload)
     attachments = out.get("attachments") or []
     bp_id = out.get("business_profile_id")
+    owner_user_id = _extract_mail_owner_user_id(out)
     if bp_id and attachments:
-        await _create_tasks_for_attachments(db, str(bp_id), "gmail", list(attachments))
+        await _create_tasks_for_attachments(
+            db,
+            str(bp_id),
+            "gmail",
+            list(attachments),
+            owner_user_id=owner_user_id,
+        )
     return {"status": "ok"}
 
 
@@ -779,8 +799,15 @@ async def outlook_webhook(request: Request, db: AsyncSession = Depends(get_db)):
         params={"bpId": bp_id, "userId": user_id},
     )
     attachments = out.get("attachments") or []
+    owner_user_id = _normalize_optional_uuid(user_id) or _extract_mail_owner_user_id(out)
     if bp_id and attachments:
-        await _create_tasks_for_attachments(db, str(bp_id), "outlook", list(attachments))
+        await _create_tasks_for_attachments(
+            db,
+            str(bp_id),
+            "outlook",
+            list(attachments),
+            owner_user_id=owner_user_id,
+        )
     return {"status": "ok"}
 
 
@@ -810,6 +837,13 @@ async def email_forwarding_ses_webhook(request: Request, db: AsyncSession = Depe
     out = await _mailcli_post("/internal/webhooks/email-forwarding-ses", json_body=payload)
     attachments = out.get("attachments") or []
     bp_id = out.get("business_profile_id")
+    owner_user_id = _extract_mail_owner_user_id(out)
     if bp_id and attachments:
-        await _create_tasks_for_attachments(db, str(bp_id), "email_forwarding_ses", list(attachments))
+        await _create_tasks_for_attachments(
+            db,
+            str(bp_id),
+            "email_forwarding_ses",
+            list(attachments),
+            owner_user_id=owner_user_id,
+        )
     return {"status": "ok"}

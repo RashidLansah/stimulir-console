@@ -548,6 +548,56 @@ def _extract_ingestion_auth_handoff_signal(
     return False, None, None
 
 
+def _is_ingestion_retryable_infra_error(ingestion_result: Dict[str, Any]) -> bool:
+    if not isinstance(ingestion_result, dict):
+        return False
+
+    status = str(ingestion_result.get("status") or "").strip().lower()
+    if status in {"infra_error", "transient_error"}:
+        return True
+
+    result_meta = ingestion_result.get("result_meta")
+    if not isinstance(result_meta, dict):
+        return False
+    mail_meta = result_meta.get("mail")
+    if not isinstance(mail_meta, dict):
+        return False
+    providers = mail_meta.get("providers")
+    if not isinstance(providers, dict):
+        return False
+
+    for provider_meta in providers.values():
+        if not isinstance(provider_meta, dict):
+            continue
+        provider_status = str(provider_meta.get("status") or "").strip().lower()
+        if provider_status in {"infra_error", "transient_error"}:
+            return True
+        query_attempts = provider_meta.get("query_attempts")
+        if not isinstance(query_attempts, list):
+            continue
+        for attempt in query_attempts:
+            if not isinstance(attempt, dict):
+                continue
+            attempt_status = str(attempt.get("status") or "").strip().lower()
+            if attempt_status in {"infra_error", "transient_error"}:
+                return True
+            error_text = str(attempt.get("error") or "").strip().lower()
+            if any(
+                token in error_text
+                for token in (
+                    "502 bad gateway",
+                    "503 service unavailable",
+                    "504 gateway timeout",
+                    "timed out",
+                    "timeout",
+                    "connection refused",
+                    "temporarily unavailable",
+                )
+            ):
+                return True
+    return False
+
+
 def _extract_research_auth_handoff_signal(
     research_result: Dict[str, Any],
 ) -> tuple[bool, Optional[str], Optional[str]]:
@@ -964,6 +1014,23 @@ async def research_bank_transaction(ctx, step):
             task_data["extracted_data"] = ingestion_result["task_extracted_data"]
             task_data["amount"] = (task_data["extracted_data"] or {}).get("amount", task_data.get("amount"))
             task_data["category"] = (task_data["extracted_data"] or {}).get("category", task_data.get("category"))
+
+        if _is_ingestion_retryable_infra_error(ingestion_result):
+            infra_reason = str(
+                decision_meta.get("decision_reason")
+                or ingestion_result.get("error")
+                or "mail_search_unavailable"
+            ).strip()
+            logger.warning(
+                "Task %s: ingestion transient infra failure detected (status=%s, reason=%s) — retrying choreo run",
+                task_id,
+                ingestion_result.get("status"),
+                infra_reason,
+            )
+            raise RuntimeError(
+                f"Task {task_id}: ingestion transient infra failure ({infra_reason[:200]})"
+            )
+
         await _emit_trace(task_id, ds.DurableSessionEventTypes.STEP_COMPLETED, {
             "step_name": "ingestion",
             "description": "Ingestion completed",

@@ -99,6 +99,18 @@ export interface GrowthLead {
   deal_value?: number | null;
   icp_score?: number | null;
   enrichment_data?: Record<string, unknown> | null;
+  activity_log?: Array<{
+    action?: string | null;
+    event?: string | null;
+    timestamp?: string | null;
+    by?: string | null;
+    user_id?: string | null;
+    notes?: string | null;
+    details?: Record<string, unknown> | string | null;
+    from?: string | null;
+    to?: string | null;
+  }> | null;
+  last_activity_at?: string | null;
   created_at?: string | null;
   updated_at?: string | null;
   converted_at?: string | null;
@@ -146,11 +158,13 @@ export interface GrowthArtifact {
   name: string;
   artifact_type?: string | null;
   description?: string | null;
+  content?: Record<string, unknown> | string | null;
   status?: string | null;
   lead_id?: string | null;
   lead_name?: string | null;
   icp_id?: string | null;
   icp_name?: string | null;
+  metrics?: Record<string, unknown> | null;
   created_at?: string | null;
   updated_at?: string | null;
 }

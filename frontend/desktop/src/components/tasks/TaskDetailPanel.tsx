@@ -24,7 +24,6 @@ import {
   Check,
   RotateCcw,
   Trash2,
-  Unplug,
   Video,
   AlertCircle,
   Layers,
@@ -32,10 +31,12 @@ import {
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { useAuth } from '@/lib/auth/auth-context';
+import { artifactsApi } from '@/lib/api/growth';
 import { VideoReplayViewer } from '../replay/VideoReplayViewer';
 import { BookkeeperFlowDiagram } from './BookkeeperFlowDiagram';
 import { ExecutionTimeline } from './ExecutionTimeline';
 import { InsightsPanel } from '../growth/InsightsPanel';
+import type { GrowthArtifact } from '@/lib/types/growth';
 import { completeBrowserContextTakeover, startBrowserContextTakeover } from '@/lib/api/browser-context';
 import { createDocumentAccessUrl, type DocumentAccessUrlResponse } from '@/lib/api/documents';
 import { getBankStatementJob } from '@/lib/api/bank-statements';
@@ -50,6 +51,190 @@ const formatExtractedValue = (value: any) => {
     return json.length > 160 ? `${json.slice(0, 157)}…` : json;
   } catch {
     return String(value);
+  }
+};
+
+interface GrowthSourceSignalSnapshot {
+  id?: string;
+  author?: string;
+  platform?: string;
+  title?: string;
+  content?: string;
+  sourceUrl?: string;
+  authorProfileUrl?: string;
+  authorTitle?: string;
+  authorCompany?: string;
+  painPoints?: string[];
+}
+
+const asNonEmptyString = (value: unknown): string | null => {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+};
+
+const toGrowthSourceSignalSnapshot = (value: unknown): GrowthSourceSignalSnapshot | null => {
+  let payload: unknown = value;
+  if (typeof payload === 'string') {
+    const trimmed = payload.trim();
+    if (!trimmed) return null;
+    try {
+      payload = JSON.parse(trimmed);
+    } catch {
+      return null;
+    }
+  }
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
+  const record = payload as Record<string, unknown>;
+  const painPoints = Array.isArray(record.pain_points)
+    ? record.pain_points
+        .map((item) => (typeof item === 'string' ? item.trim() : ''))
+        .filter(Boolean)
+    : undefined;
+  const snapshot: GrowthSourceSignalSnapshot = {
+    id: asNonEmptyString(record.id) || undefined,
+    author: asNonEmptyString(record.author) || undefined,
+    platform: asNonEmptyString(record.platform) || asNonEmptyString(record.source) || undefined,
+    title: asNonEmptyString(record.title) || undefined,
+    content: asNonEmptyString(record.content) || undefined,
+    sourceUrl: asNonEmptyString(record.source_url) || asNonEmptyString(record.url) || undefined,
+    authorProfileUrl: asNonEmptyString(record.author_profile_url) || undefined,
+    authorTitle: asNonEmptyString(record.author_title) || undefined,
+    authorCompany: asNonEmptyString(record.author_company) || undefined,
+    painPoints,
+  };
+  const hasAnyContent = Object.values(snapshot).some((entry) => {
+    if (Array.isArray(entry)) return entry.length > 0;
+    return typeof entry === 'string' && entry.length > 0;
+  });
+  return hasAnyContent ? snapshot : null;
+};
+
+const formatGrowthEnrichmentValue = (value: unknown): string => {
+  if (value === null || value === undefined) return '—';
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+      try {
+        return JSON.stringify(JSON.parse(trimmed), null, 2);
+      } catch {
+        return value;
+      }
+    }
+    return value;
+  }
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+
+  if (typeof value === 'object' && value !== null && 'raw_output' in (value as Record<string, unknown>)) {
+    const rawOutput = (value as Record<string, unknown>).raw_output;
+    if (typeof rawOutput === 'string' && rawOutput.trim()) return rawOutput;
+  }
+
+  if (Array.isArray(value)) {
+    if (value.length === 0) return '[]';
+    const primitiveItems = value.every(
+      (item) => item === null || ['string', 'number', 'boolean'].includes(typeof item)
+    );
+    if (primitiveItems) {
+      return value.map((item) => (item === null ? 'null' : String(item))).join(', ');
+    }
+  }
+
+  try {
+    return JSON.stringify(value, null, 2);
+  } catch {
+    return formatExtractedValue(value);
+  }
+};
+
+const GROWTH_ARTIFACT_TYPE_LABELS: Record<string, string> = {
+  cold_email: 'Cold Email',
+  linkedin_message: 'LinkedIn Message',
+  linkedin_sequence: 'LinkedIn Sequence',
+  email_sequence: 'Email Sequence',
+  demo_script: 'Discovery Call Script',
+  discovery_call: 'Discovery Call Script',
+  one_pager: 'One Pager',
+  battlecard: 'Battlecard',
+  objection_handler: 'Objection Handler',
+  case_study: 'Case Study',
+  blog_post: 'Blog Post',
+  roi_calculator: 'ROI Calculator',
+  landing_page: 'Landing Page',
+};
+
+const formatGrowthArtifactTypeLabel = (type: unknown): string => {
+  const normalized = String(type || '').trim().toLowerCase();
+  if (!normalized) return 'Artifact';
+  const label = GROWTH_ARTIFACT_TYPE_LABELS[normalized];
+  if (label) return label;
+  return normalized.replace(/[_-]+/g, ' ').replace(/\b\w/g, (char) => char.toUpperCase());
+};
+
+const formatGrowthArtifactStatusLabel = (status: unknown): string => {
+  const normalized = String(status || '').trim().toLowerCase();
+  if (!normalized) return 'Draft';
+  return normalized.replace(/[_-]+/g, ' ').replace(/\b\w/g, (char) => char.toUpperCase());
+};
+
+const growthArtifactStatusTone = (status: unknown): string => {
+  const normalized = String(status || '').trim().toLowerCase();
+  if (normalized === 'published') return 'bg-green-500/10 text-green-700';
+  if (normalized === 'review') return 'bg-amber-500/10 text-amber-700';
+  if (normalized === 'archived') return 'bg-secondary text-muted-foreground';
+  return 'bg-secondary text-muted-foreground';
+};
+
+const growthArtifactPreviewFromContent = (content: unknown, artifactType: unknown): string => {
+  const candidateType = String(artifactType || '').trim().toLowerCase();
+  let payload: unknown = content;
+  if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+    const nested = (payload as Record<string, unknown>).content;
+    if (nested !== null && nested !== undefined) payload = nested;
+  }
+
+  if (typeof payload === 'string') {
+    const trimmed = payload.trim();
+    return trimmed.length > 180 ? `${trimmed.slice(0, 177)}...` : trimmed;
+  }
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return '';
+
+  const row = payload as Record<string, unknown>;
+
+  if ((candidateType === 'cold_email' || candidateType === 'email_sequence') && Array.isArray(row.emails) && row.emails.length > 0) {
+    const firstSubject = typeof row.emails[0] === 'object' && row.emails[0]
+      ? String((row.emails[0] as Record<string, unknown>).subject || '').trim()
+      : '';
+    const count = row.emails.length;
+    if (firstSubject) return `${count} email${count === 1 ? '' : 's'} - "${firstSubject}"`;
+    return `${count} email${count === 1 ? '' : 's'}`;
+  }
+
+  if ((candidateType === 'linkedin_message' || candidateType === 'linkedin_sequence') && Array.isArray(row.messages) && row.messages.length > 0) {
+    const count = row.messages.length;
+    return `${count} LinkedIn message${count === 1 ? '' : 's'}`;
+  }
+
+  if ((candidateType === 'demo_script' || candidateType === 'discovery_call') && Array.isArray(row.sections) && row.sections.length > 0) {
+    const count = row.sections.length;
+    return `${count} call section${count === 1 ? '' : 's'}`;
+  }
+
+  const textCandidateKeys = ['title', 'headline', 'subject', 'summary', 'quick_summary', 'problem_statement', 'message', 'hook'];
+  for (const key of textCandidateKeys) {
+    const value = row[key];
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      if (trimmed) return trimmed.length > 180 ? `${trimmed.slice(0, 177)}...` : trimmed;
+    }
+  }
+
+  try {
+    const fallback = JSON.stringify(payload);
+    if (!fallback) return '';
+    return fallback.length > 180 ? `${fallback.slice(0, 177)}...` : fallback;
+  } catch {
+    return '';
   }
 };
 
@@ -773,6 +958,42 @@ function getGrowthLeadRaw(task: Task): Record<string, any> | null {
   return raw as Record<string, any>;
 }
 
+function getGrowthLeadId(task: Task): string | null {
+  const extracted = (task.extractedData || {}) as Record<string, any>;
+  const entityType = String(extracted.growth_entity_type || '').toLowerCase().trim();
+  const taskType = String(task.type || '').toLowerCase().trim();
+  const rawTaskId = String(task.id || '').trim();
+
+  const fromGrowthEntity = entityType === 'lead' ? extracted.growth_entity_id : null;
+  const rawLead = getGrowthLeadRaw(task);
+  const candidates = [
+    fromGrowthEntity,
+    extracted.lead_id,
+    rawLead?.id,
+    extracted.raw?.lead_id,
+  ];
+
+  for (const candidate of candidates) {
+    const value = String(candidate || '').trim();
+    if (value) return value;
+  }
+
+  const normalizedTaskId = rawTaskId.toLowerCase();
+  const leadPrefixes = ['growth-lead:', 'growth_lead:'];
+  for (const prefix of leadPrefixes) {
+    if (normalizedTaskId.startsWith(prefix)) {
+      const value = rawTaskId.slice(prefix.length).trim();
+      if (value) return value;
+    }
+  }
+
+  if (taskType === 'growth_lead' && rawTaskId && !rawTaskId.includes(':')) {
+    return rawTaskId;
+  }
+
+  return null;
+}
+
 function buildDraftFromTask(task: Task): TaskEditableDraft {
   const extracted = (task.extractedData || {}) as Record<string, any>;
   const invoiceDetailCandidates = getInvoiceDetailCandidates(extracted);
@@ -1141,6 +1362,10 @@ export function TaskDetailPanel({
   const [pdfPreviewUrls, setPdfPreviewUrls] = useState<Record<string, string>>({});
   const [expandedAttachmentId, setExpandedAttachmentId] = useState<string | null>(null);
   const [growthPostExpanded, setGrowthPostExpanded] = useState(false);
+  const [isGrowthLeadExpanded, setIsGrowthLeadExpanded] = useState(false);
+  const [growthLeadArtifacts, setGrowthLeadArtifacts] = useState<GrowthArtifact[]>([]);
+  const [growthLeadArtifactsLoading, setGrowthLeadArtifactsLoading] = useState(false);
+  const [growthLeadArtifactsError, setGrowthLeadArtifactsError] = useState<string | null>(null);
 
   useEffect(() => {
     // Reset managed-auth UI when switching tasks.
@@ -1150,6 +1375,10 @@ export function TaskDetailPanel({
 
   useEffect(() => {
     setGrowthPostExpanded(false);
+    setIsGrowthLeadExpanded(false);
+    setGrowthLeadArtifacts([]);
+    setGrowthLeadArtifactsError(null);
+    setGrowthLeadArtifactsLoading(false);
   }, [task?.id]);
   useEffect(() => {
     setExpandedAttachmentId(null);
@@ -1247,8 +1476,74 @@ export function TaskDetailPanel({
     }
     return null;
   })();
+  const growthLeadId = task ? getGrowthLeadId(task) : null;
+  const growthLeadRaw = isGrowthLeadTask && task ? getGrowthLeadRaw(task) : null;
+  const growthLeadEnrichment = (() => {
+    if (!isGrowthLeadTask) return null;
+    const fromRaw = growthLeadRaw?.enrichment_data;
+    if (fromRaw && typeof fromRaw === 'object' && !Array.isArray(fromRaw)) {
+      return fromRaw as Record<string, unknown>;
+    }
+    const fromExtracted = extracted.enrichment_data;
+    if (fromExtracted && typeof fromExtracted === 'object' && !Array.isArray(fromExtracted)) {
+      return fromExtracted as Record<string, unknown>;
+    }
+    return null;
+  })();
+  const growthLeadSourceSignalSnapshot = toGrowthSourceSignalSnapshot(
+    growthLeadEnrichment?.source_signal ??
+      growthLeadRaw?.source_signal ??
+      extracted.source_signal
+  );
+  const growthLeadEnrichmentEntries = growthLeadEnrichment
+    ? Object.entries(growthLeadEnrichment).filter(([key]) => key.toLowerCase() !== 'source_signal')
+    : [];
+  const sortedGrowthLeadArtifacts = [...growthLeadArtifacts].sort((a, b) => {
+    const aTime = new Date(a.created_at || 0).getTime();
+    const bTime = new Date(b.created_at || 0).getTime();
+    return bTime - aTime;
+  });
   const shouldFetchExecutionDetail =
     Boolean(task) && !String(task?.id || '').includes(':');
+
+  useEffect(() => {
+    let cancelled = false;
+
+    if (!session?.access_token || !isGrowthLeadTask || !growthLeadId) {
+      setGrowthLeadArtifacts([]);
+      setGrowthLeadArtifactsError(null);
+      setGrowthLeadArtifactsLoading(false);
+      return;
+    }
+    if (!isGrowthLeadExpanded) {
+      return;
+    }
+
+    setGrowthLeadArtifactsLoading(true);
+    setGrowthLeadArtifactsError(null);
+    void artifactsApi
+      .listForLead(growthLeadId)
+      .then((rows) => {
+        if (cancelled) return;
+        setGrowthLeadArtifacts(Array.isArray(rows) ? rows : []);
+      })
+      .catch((error) => {
+        if (cancelled) return;
+        const message =
+          error && typeof error === 'object' && 'message' in error
+            ? String((error as any).message)
+            : 'Failed to load lead artifacts.';
+        setGrowthLeadArtifacts([]);
+        setGrowthLeadArtifactsError(message);
+      })
+      .finally(() => {
+        if (!cancelled) setGrowthLeadArtifactsLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [growthLeadId, isGrowthLeadExpanded, isGrowthLeadTask, session?.access_token, task?.id]);
 
   useEffect(() => {
     let cancelled = false;
@@ -1495,9 +1790,6 @@ export function TaskDetailPanel({
   const isBookkeeperFinalized =
     task?.status === 'approved' &&
     Boolean((task?.extractedData as Record<string, unknown> | undefined)?.bookkeeper_success);
-  const bookkeeperGate =
-    (executionDetail?.completion_gate as any) ||
-    String((task?.extractedData as any)?.bookkeeper_completion_gate || '');
   const detailsFieldCapabilities = EDITABLE_DETAIL_FIELDS.reduce((acc, field) => {
     acc[field] = getFieldCapability(editCapabilities, field);
     return acc;
@@ -1675,13 +1967,6 @@ export function TaskDetailPanel({
             ) : null}
 
             <div className="flex items-center gap-2">
-              {/* Source Disconnected Indicator */}
-              {(task.sourceStatus === 'disconnected' || task.sourceStatus === 'expired') && (
-                <div className="flex items-center gap-1 px-2 py-1 bg-amber-100 text-amber-700 rounded-full text-xs font-medium">
-                  <Unplug className="w-3 h-3" />
-                  <span>Source {task.sourceStatus}</span>
-                </div>
-              )}
               {/* Delete Button */}
               {onDelete && (
                 <button
@@ -1782,15 +2067,6 @@ export function TaskDetailPanel({
                 <span className={cn("px-2 py-1 rounded-full text-xs font-medium capitalize", getStatusColor(task.status))}>
                   {task.status.replace('_', ' ')}
                 </span>
-                {isBookkeeperFinalized && (
-                  <span className="px-2 py-1 rounded-full text-xs font-medium bg-emerald-100 text-emerald-700">
-                    {String(bookkeeperGate).toLowerCase() === 'evidence'
-                      ? 'Finalized (Evidence)'
-                      : String(bookkeeperGate).toLowerCase() === 'browser_verification'
-                        ? 'Finalized (Browser)'
-                        : 'Finalized (JSON)'}
-                  </span>
-                )}
                 <span className="flex items-center gap-1">
                   <Clock className="w-4 h-4" />
                   {formatDate(task.createdAt)}
@@ -2094,9 +2370,18 @@ export function TaskDetailPanel({
 
             {isGrowthLeadTask && detailForm && (
               <div className="space-y-3 rounded-xl border border-border bg-secondary/20 p-4">
-                <h4 className="text-sm font-semibold uppercase tracking-wider text-muted-foreground">
-                  Lead Details
-                </h4>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h4 className="text-sm font-semibold uppercase tracking-wider text-muted-foreground">
+                    Lead Details
+                  </h4>
+                  <button
+                    type="button"
+                    onClick={() => setIsGrowthLeadExpanded((prev) => !prev)}
+                    className="rounded-md border border-border bg-card px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:bg-secondary/70"
+                  >
+                    {isGrowthLeadExpanded ? 'Collapse Lead' : 'Expand Lead'}
+                  </button>
+                </div>
                 {isEditingDetails ? (
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                     <label className="space-y-1">
@@ -2234,6 +2519,153 @@ export function TaskDetailPanel({
                       </span>
                     </div>
                   </div>
+                )}
+                {isGrowthLeadExpanded && growthLeadSourceSignalSnapshot && (
+                  <div className="rounded-lg border border-border bg-card p-3 space-y-2">
+                    <p className="text-xs font-medium uppercase tracking-wider text-muted-foreground">Source Signal</p>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {growthLeadSourceSignalSnapshot.platform ? (
+                        <span className="px-2 py-0.5 bg-primary/10 text-primary rounded text-xs font-medium capitalize">
+                          {growthLeadSourceSignalSnapshot.platform}
+                        </span>
+                      ) : null}
+                      {growthLeadSourceSignalSnapshot.author ? (
+                        <span className="text-sm text-muted-foreground">
+                          by {growthLeadSourceSignalSnapshot.author}
+                        </span>
+                      ) : null}
+                    </div>
+                    {growthLeadSourceSignalSnapshot.title ? (
+                      <p className="text-sm font-medium text-foreground">{growthLeadSourceSignalSnapshot.title}</p>
+                    ) : null}
+                    {growthLeadSourceSignalSnapshot.content ? (
+                      <p className="text-sm text-muted-foreground whitespace-pre-wrap line-clamp-4">
+                        {growthLeadSourceSignalSnapshot.content}
+                      </p>
+                    ) : null}
+                    <div className="flex flex-wrap items-center gap-2">
+                      {growthLeadSourceSignalSnapshot.authorTitle ? (
+                        <span className="px-2 py-0.5 bg-blue-500/10 text-blue-600 rounded text-xs">
+                          {growthLeadSourceSignalSnapshot.authorTitle}
+                        </span>
+                      ) : null}
+                      {growthLeadSourceSignalSnapshot.authorCompany ? (
+                        <span className="px-2 py-0.5 bg-purple-500/10 text-purple-600 rounded text-xs">
+                          {growthLeadSourceSignalSnapshot.authorCompany}
+                        </span>
+                      ) : null}
+                    </div>
+                    {growthLeadSourceSignalSnapshot.painPoints && growthLeadSourceSignalSnapshot.painPoints.length > 0 ? (
+                      <div className="flex flex-wrap gap-1">
+                        {growthLeadSourceSignalSnapshot.painPoints.slice(0, 4).map((point, index) => (
+                          <span
+                            key={`lead-signal-pain-${index}`}
+                            className="px-1.5 py-0.5 bg-amber-500/10 text-amber-600 rounded text-xs"
+                          >
+                            {point}
+                          </span>
+                        ))}
+                      </div>
+                    ) : null}
+                    <div className="flex flex-wrap items-center gap-3">
+                      {growthLeadSourceSignalSnapshot.sourceUrl ? (
+                        <a
+                          href={growthLeadSourceSignalSnapshot.sourceUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1 text-xs text-primary hover:underline"
+                        >
+                          <Link2 className="h-3.5 w-3.5" />
+                          View original post
+                        </a>
+                      ) : null}
+                      {growthLeadSourceSignalSnapshot.authorProfileUrl ? (
+                        <a
+                          href={growthLeadSourceSignalSnapshot.authorProfileUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1 text-xs text-primary hover:underline"
+                        >
+                          <User className="h-3.5 w-3.5" />
+                          View author profile
+                        </a>
+                      ) : null}
+                    </div>
+                  </div>
+                )}
+                {isGrowthLeadExpanded && growthLeadEnrichmentEntries.length > 0 && (
+                  <div className="rounded-lg border border-border bg-card p-3 space-y-2">
+                    <p className="text-xs font-medium uppercase tracking-wider text-muted-foreground">Enriched Data</p>
+                    <div className="max-h-72 space-y-2 overflow-y-auto pr-1">
+                      {growthLeadEnrichmentEntries.map(([key, value]) => (
+                        <div key={key} className="rounded-md border border-border/50 bg-secondary/20 p-2">
+                          <p className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+                            {String(key).replace(/[_-]+/g, ' ')}
+                          </p>
+                          <pre className="mt-1 whitespace-pre-wrap break-words font-sans text-sm text-foreground">
+                            {formatGrowthEnrichmentValue(value)}
+                          </pre>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+                {isGrowthLeadExpanded && growthLeadId && (
+                  <div className="rounded-lg border border-border bg-card p-3 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <p className="text-xs font-medium uppercase tracking-wider text-muted-foreground">Artifacts</p>
+                      <span className="text-[11px] text-muted-foreground">
+                        {growthLeadArtifactsLoading
+                          ? 'Loading...'
+                          : `${sortedGrowthLeadArtifacts.length} item${sortedGrowthLeadArtifacts.length === 1 ? '' : 's'}`}
+                      </span>
+                    </div>
+                    {growthLeadArtifactsError ? (
+                      <p className="text-xs text-red-600">{growthLeadArtifactsError}</p>
+                    ) : null}
+                    {!growthLeadArtifactsLoading && !growthLeadArtifactsError && sortedGrowthLeadArtifacts.length === 0 ? (
+                      <p className="text-sm text-muted-foreground">No artifacts generated for this lead yet.</p>
+                    ) : null}
+                    {sortedGrowthLeadArtifacts.length > 0 ? (
+                      <div className="max-h-72 space-y-2 overflow-y-auto pr-1">
+                        {sortedGrowthLeadArtifacts.map((artifact) => {
+                          const preview = growthArtifactPreviewFromContent(artifact.content, artifact.artifact_type);
+                          const createdAt = artifact.created_at
+                            ? new Date(artifact.created_at).toLocaleDateString()
+                            : '';
+                          return (
+                            <div key={artifact.id} className="rounded-md border border-border/50 bg-secondary/20 p-2">
+                              <div className="flex items-start justify-between gap-2">
+                                <p className="min-w-0 truncate text-sm font-medium text-foreground">
+                                  {artifact.name || 'Untitled artifact'}
+                                </p>
+                                <span
+                                  className={cn(
+                                    'shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium capitalize',
+                                    growthArtifactStatusTone(artifact.status)
+                                  )}
+                                >
+                                  {formatGrowthArtifactStatusLabel(artifact.status)}
+                                </span>
+                              </div>
+                              <p className="mt-0.5 text-xs text-muted-foreground">
+                                {formatGrowthArtifactTypeLabel(artifact.artifact_type)}
+                                {createdAt ? ` · ${createdAt}` : ''}
+                              </p>
+                              {preview ? (
+                                <p className="mt-1 line-clamp-2 text-xs text-muted-foreground">{preview}</p>
+                              ) : null}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : null}
+                  </div>
+                )}
+                {isGrowthLeadExpanded && !growthLeadId && (
+                  <p className="text-xs text-muted-foreground">
+                    Artifact list is unavailable because no lead ID was found on this task.
+                  </p>
                 )}
               </div>
             )}

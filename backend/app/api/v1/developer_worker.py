@@ -181,6 +181,7 @@ async def create_session(
                             db,
                             business_profile_id=business_profile_id,
                             sandbox_session_id=sandbox_session_id,
+                            owner_user_id=UUID(user_id),
                         )
                 except Exception:
                     pass
@@ -378,6 +379,7 @@ async def dispatch_task(
         raise HTTPException(status_code=404, detail="EngineeringOps is disabled")
 
     user_id = str(current_user["id"])
+    user_uuid = UUID(user_id)
 
     # 1. Load and validate task
     task_result = await db.execute(select(Task).where(Task.id == request.task_id))
@@ -421,6 +423,7 @@ async def dispatch_task(
                 db,
                 business_profile_id=request.business_profile_id,
                 linear_team_id=linear_team_id,
+                owner_user_id=user_uuid,
             )
         except Exception as exc:
             logger.warning("dispatch_task: repo lookup failed for team %s: %s", linear_team_id, exc)
@@ -495,6 +498,7 @@ async def dispatch_task(
                 db,
                 business_profile_id=request.business_profile_id,
                 sandbox_session_id=sandbox_session_id,
+                owner_user_id=user_uuid,
             )
         except Exception as exc:
             logger.warning("dispatch_task: MCP bootstrap failed for session %s: %s", sandbox_session_id, exc)

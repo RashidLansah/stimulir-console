@@ -36,7 +36,7 @@ const ARTIFACT_TYPES: { value: ArtifactType; label: string; icon: React.Componen
   { value: 'one_pager', label: 'One-Pager', icon: FileText },
   { value: 'battlecard', label: 'Battlecard', icon: Presentation },
   { value: 'roi_calculator', label: 'ROI Calculator', icon: Calculator },
-  { value: 'demo_script', label: 'Demo Script', icon: Presentation },
+  { value: 'demo_script', label: 'Discovery Call Script', icon: BookOpen },
 ];
 
 export function ArtifactFactory() {
@@ -247,6 +247,58 @@ export function ArtifactFactory() {
       const firstMsg = innerContent.messages[0];
       const preview = firstMsg.message?.substring(0, 80) || '';
       return `${innerContent.messages.length} message${innerContent.messages.length > 1 ? 's' : ''} - ${preview}...`;
+    }
+    if (artifactType === 'linkedin_message' || artifactType === 'linkedin_sequence') {
+      const followupCount = Array.isArray(innerContent?.followups) ? innerContent.followups.length : 0;
+      if (innerContent?.connection_request?.message || followupCount > 0) {
+        const total = (innerContent?.connection_request?.message ? 1 : 0) + followupCount;
+        const preview = innerContent?.connection_request?.message || innerContent?.followups?.[0]?.message || '';
+        return `${total} message${total === 1 ? '' : 's'} - ${String(preview).substring(0, 80)}...`;
+      }
+    }
+
+    if (artifactType === 'demo_script' || artifactType === 'discovery_call') {
+      if (Array.isArray(innerContent?.sections) && innerContent.sections.length > 0) {
+        return `${innerContent.sections.length} call section${innerContent.sections.length === 1 ? '' : 's'}`;
+      }
+      if (Array.isArray(innerContent?.discovery) && innerContent.discovery.length > 0) {
+        return `${innerContent.discovery.length} discovery question${innerContent.discovery.length === 1 ? '' : 's'}`;
+      }
+      if (innerContent?.title) return String(innerContent.title);
+    }
+
+    if (artifactType === 'one_pager') {
+      if (innerContent?.headline) return String(innerContent.headline);
+      if (innerContent?.problem_statement) return String(innerContent.problem_statement).substring(0, 120);
+    }
+
+    if (artifactType === 'case_study') {
+      if (innerContent?.title) return String(innerContent.title);
+      if (innerContent?.customer?.company) return `Customer: ${String(innerContent.customer.company)}`;
+    }
+
+    if (artifactType === 'battlecard' || artifactType === 'objection_handler') {
+      if (innerContent?.quick_summary) return String(innerContent.quick_summary).substring(0, 120);
+      if (Array.isArray(innerContent?.objection_handling)) {
+        return `${innerContent.objection_handling.length} objection response${innerContent.objection_handling.length === 1 ? '' : 's'}`;
+      }
+    }
+
+    if (artifactType === 'blog_post') {
+      if (innerContent?.title) return String(innerContent.title);
+      if (innerContent?.meta_description) return String(innerContent.meta_description).substring(0, 120);
+    }
+
+    if (artifactType === 'roi_calculator') {
+      if (innerContent?.calculator_name) return String(innerContent.calculator_name);
+      if (Array.isArray(innerContent?.input_variables)) {
+        return `${innerContent.input_variables.length} input variable${innerContent.input_variables.length === 1 ? '' : 's'}`;
+      }
+    }
+
+    if (artifactType === 'landing_page') {
+      if (innerContent?.headline) return String(innerContent.headline);
+      if (innerContent?.title) return String(innerContent.title);
     }
 
     // For string content

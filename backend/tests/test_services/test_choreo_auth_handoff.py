@@ -17,6 +17,7 @@ from app.services.choreo_worker import (
     _classify_auth_failure_reason,
     _extract_ingestion_auth_handoff_signal,
     _extract_research_auth_handoff_signal,
+    _is_ingestion_retryable_infra_error,
     _infer_managed_auth_provider,
     emit_research_event,
     choreo,
@@ -82,6 +83,48 @@ def test_extract_ingestion_auth_handoff_signal_detects_gmail_auth_failure():
     assert needs_handoff is True
     assert blocked_reason == "login_wall"
     assert "401" in (reason or "")
+
+
+def test_is_ingestion_retryable_infra_error_detects_top_level_status():
+    ingestion_result = {"status": "infra_error"}
+    assert _is_ingestion_retryable_infra_error(ingestion_result) is True
+
+
+def test_is_ingestion_retryable_infra_error_detects_query_attempt_502():
+    ingestion_result = {
+        "result_meta": {
+            "mail": {
+                "providers": {
+                    "gmail": {
+                        "status": "ok",
+                        "query_attempts": [
+                            {"status": "error", "error": "Server error 502 Bad Gateway"},
+                        ],
+                    }
+                }
+            }
+        }
+    }
+    assert _is_ingestion_retryable_infra_error(ingestion_result) is True
+
+
+def test_is_ingestion_retryable_infra_error_ignores_clean_no_match():
+    ingestion_result = {
+        "status": "no_match",
+        "result_meta": {
+            "mail": {
+                "providers": {
+                    "gmail": {
+                        "status": "ok",
+                        "query_attempts": [
+                            {"status": "ok", "error": None},
+                        ],
+                    }
+                }
+            }
+        },
+    }
+    assert _is_ingestion_retryable_infra_error(ingestion_result) is False
 
 
 def test_extract_research_auth_handoff_signal_detects_auth_wall_from_success_output():

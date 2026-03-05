@@ -1,5 +1,7 @@
 import pytest
+import httpx
 from uuid import uuid4
+from unittest.mock import AsyncMock
 
 from app.services import finance_ingestion
 from app.services.finance_ingestion import (
@@ -1165,3 +1167,150 @@ def test_ingestion_decision_skips_research_when_accounting_invoice_is_matched():
     assert decision["invoice_extracted"] is True
     assert decision["skip_research"] is True
     assert decision["confidence_score"] >= 0.75
+
+
+@pytest.mark.asyncio
+async def test_mail_search_retries_transient_502_then_succeeds(monkeypatch):
+    request = httpx.Request("POST", "http://mailcli/internal/mail/search")
+    responses = [
+        httpx.Response(502, request=request, text="bad gateway"),
+        httpx.Response(
+            200,
+            request=request,
+            json={"provider": "gmail", "status": "ok", "matches": [{"provider_message_id": "m-1"}]},
+        ),
+    ]
+
+    class _FakeClient:
+        def __init__(self, shared_responses):
+            self._shared = shared_responses
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, *_args, **_kwargs):
+            return self._shared.pop(0)
+
+    fake_sleep = AsyncMock()
+    monkeypatch.setattr(finance_ingestion.settings, "MAILCLI_URL", "http://mailcli:8001")
+    monkeypatch.setattr(finance_ingestion, "resolve_tool_base_url", lambda _v: "http://mailcli")
+    monkeypatch.setattr(finance_ingestion.httpx, "AsyncClient", lambda *args, **kwargs: _FakeClient(responses))
+    monkeypatch.setattr(finance_ingestion.asyncio, "sleep", fake_sleep)
+
+    result = await finance_ingestion._mail_search(
+        business_profile_id=str(uuid4()),
+        owner_user_id=str(uuid4()),
+        provider="gmail",
+        query="Supabase invoice after:2025/12/25 before:2025/12/31",
+        from_ts=1766620800,
+        to_ts=1767225599,
+    )
+
+    assert result["status"] == "ok"
+    assert len(result.get("matches") or []) == 1
+    fake_sleep.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_mail_search_returns_infra_error_after_retry_exhausted(monkeypatch):
+    request = httpx.Request("POST", "http://mailcli/internal/mail/search")
+    responses = [
+        httpx.Response(502, request=request, text="bad gateway"),
+        httpx.Response(502, request=request, text="bad gateway"),
+        httpx.Response(502, request=request, text="bad gateway"),
+    ]
+
+    class _FakeClient:
+        def __init__(self, shared_responses):
+            self._shared = shared_responses
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, *_args, **_kwargs):
+            return self._shared.pop(0)
+
+    fake_sleep = AsyncMock()
+    monkeypatch.setattr(finance_ingestion.settings, "MAILCLI_URL", "http://mailcli:8001")
+    monkeypatch.setattr(finance_ingestion, "resolve_tool_base_url", lambda _v: "http://mailcli")
+    monkeypatch.setattr(finance_ingestion.httpx, "AsyncClient", lambda *args, **kwargs: _FakeClient(responses))
+    monkeypatch.setattr(finance_ingestion.asyncio, "sleep", fake_sleep)
+
+    result = await finance_ingestion._mail_search(
+        business_profile_id=str(uuid4()),
+        owner_user_id=str(uuid4()),
+        provider="gmail",
+        query="Anthropic invoice after:2025/12/22 before:2025/12/28",
+        from_ts=1766361600,
+        to_ts=1766966399,
+    )
+
+    assert result["status"] == "infra_error"
+    assert result["blocked_reason"] == "mail_search_unavailable"
+    assert result["retry_attempts"] == 3
+    assert len(result.get("matches") or []) == 0
+    assert fake_sleep.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_mail_search_fails_closed_without_owner_user_id(monkeypatch):
+    monkeypatch.setattr(finance_ingestion.settings, "MAILCLI_URL", "http://mailcli:8001")
+    monkeypatch.setattr(finance_ingestion, "resolve_tool_base_url", lambda _v: "http://mailcli")
+
+    result = await finance_ingestion._mail_search(
+        business_profile_id=str(uuid4()),
+        owner_user_id=None,
+        provider="gmail",
+        query="invoice",
+        from_ts=None,
+        to_ts=None,
+    )
+
+    assert result["status"] == "forbidden"
+    assert result["blocked_reason"] == "owner_user_required"
+    assert len(result.get("matches") or []) == 0
+
+
+def test_ingestion_decision_marks_mail_infra_error_as_retryable_signal():
+    result_meta = {
+        "mail": {
+            "providers": {
+                "gmail": {
+                    "status": "infra_error",
+                    "matches": 0,
+                    "attachments": 0,
+                    "relevant_matches": 0,
+                    "relevant_attachments": 0,
+                    "amount_exact_matches": 0,
+                    "amount_near_matches": 0,
+                    "candidate_amounts": [],
+                    "fx_instances": [],
+                    "query_attempts": [
+                        {
+                            "status": "infra_error",
+                            "error": "HTTP/1.1 502 Bad Gateway",
+                        }
+                    ],
+                }
+            }
+        },
+        "accounting": {"matched": False},
+        "doccli": {"found": False},
+    }
+
+    decision = _build_ingestion_decision(
+        extracted={"amount": "90.00", "currency": "GBP"},
+        result_meta=result_meta,
+        evidence_doc_ids=[],
+    )
+
+    assert decision["mail_infra_error"] is True
+    assert "mail_infra_error" in decision["decision_reason"]
+    assert decision["invoice_found"] is False
+    assert "ingestion_retryable_error" in decision["aggregated_result"]["suggested_tags"]

@@ -8,7 +8,8 @@ Workflow:
 2) /actions/propose -> LLM returns a structured proposal (no side effects)
 3) /actions/execute -> execute after explicit confirmation
 
-Token source of truth: EngineeringIntegrationConfig(provider="notion_mcp") scoped to business_profile_id.
+Token source of truth: EngineeringIntegrationConfig(provider="notion_mcp") scoped to
+business_profile_id + owner_user_id.
 """
 
 from __future__ import annotations
@@ -244,14 +245,24 @@ async def _get_notion_integration(
     db: AsyncSession,
     *,
     business_profile_id: UUID,
+    owner_user_id: UUID,
 ) -> Optional[EngineeringIntegrationConfig]:
     result = await db.execute(
         select(EngineeringIntegrationConfig).where(
             EngineeringIntegrationConfig.business_profile_id == business_profile_id,
             EngineeringIntegrationConfig.provider == "notion_mcp",
+            EngineeringIntegrationConfig.owner_user_id == owner_user_id,
         )
     )
     return result.scalar_one_or_none()
+
+
+def _current_user_uuid(current_user: dict) -> UUID:
+    raw = str(current_user.get("id") or "").strip()
+    try:
+        return UUID(raw)
+    except Exception as exc:
+        raise HTTPException(status_code=401, detail="Invalid authenticated user id") from exc
 
 
 def _decrypted_token(cfg: EngineeringIntegrationConfig) -> str:
@@ -268,8 +279,13 @@ async def notion_capabilities(
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user),
 ):
+    owner_user_id = _current_user_uuid(current_user)
     await check_business_access(db, business_profile_id, current_user["id"])
-    cfg = await _get_notion_integration(db, business_profile_id=business_profile_id)
+    cfg = await _get_notion_integration(
+        db,
+        business_profile_id=business_profile_id,
+        owner_user_id=owner_user_id,
+    )
     if not cfg:
         return CapabilitiesOut(connected=False, enabled=False, has_token=False, defaults_by_domain={})
     defaults = _get_defaults_by_domain(cfg)
@@ -287,9 +303,14 @@ async def search_destinations(
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user),
 ):
+    owner_user_id = _current_user_uuid(current_user)
     await check_business_access(db, payload.business_profile_id, current_user["id"])
 
-    cfg = await _get_notion_integration(db, business_profile_id=payload.business_profile_id)
+    cfg = await _get_notion_integration(
+        db,
+        business_profile_id=payload.business_profile_id,
+        owner_user_id=owner_user_id,
+    )
     if not cfg or not cfg.enabled:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Notion is not connected")
     try:
@@ -350,9 +371,14 @@ async def set_default_destination(
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user),
 ):
+    owner_user_id = _current_user_uuid(current_user)
     await check_business_access(db, payload.business_profile_id, current_user["id"])
 
-    cfg = await _get_notion_integration(db, business_profile_id=payload.business_profile_id)
+    cfg = await _get_notion_integration(
+        db,
+        business_profile_id=payload.business_profile_id,
+        owner_user_id=owner_user_id,
+    )
     if not cfg:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Notion integration not configured")
 
@@ -389,9 +415,14 @@ async def propose_action(
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user),
 ):
+    owner_user_id = _current_user_uuid(current_user)
     await check_business_access(db, payload.business_profile_id, current_user["id"])
 
-    cfg = await _get_notion_integration(db, business_profile_id=payload.business_profile_id)
+    cfg = await _get_notion_integration(
+        db,
+        business_profile_id=payload.business_profile_id,
+        owner_user_id=owner_user_id,
+    )
     if not cfg or not cfg.enabled:
         return ProposeOut(success=False, error="Notion is not connected")
 
@@ -842,11 +873,16 @@ async def execute_action(
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user),
 ):
+    owner_user_id = _current_user_uuid(current_user)
     await check_business_access(db, payload.business_profile_id, current_user["id"])
     if not payload.confirmed:
         return ExecuteOut(success=False, error="Confirmation required")
 
-    cfg = await _get_notion_integration(db, business_profile_id=payload.business_profile_id)
+    cfg = await _get_notion_integration(
+        db,
+        business_profile_id=payload.business_profile_id,
+        owner_user_id=owner_user_id,
+    )
     if not cfg or not cfg.enabled:
         return ExecuteOut(success=False, error="Notion is not connected")
     try:
@@ -938,6 +974,7 @@ async def publish_artifact(
     current_user: dict = Depends(deps.get_current_user),
 ):
     """Deterministically publish a chat artifact to the configured Notion destination."""
+    owner_user_id = _current_user_uuid(current_user)
     await check_business_access(db, payload.business_profile_id, current_user["id"])
     can_publish_notion = await is_business_ai_feature_accessible(
         db,
@@ -951,7 +988,11 @@ async def publish_artifact(
             error="Artifact publish to Notion is disabled for this workspace",
         )
 
-    cfg = await _get_notion_integration(db, business_profile_id=payload.business_profile_id)
+    cfg = await _get_notion_integration(
+        db,
+        business_profile_id=payload.business_profile_id,
+        owner_user_id=owner_user_id,
+    )
     if not cfg or not cfg.enabled:
         return PublishArtifactOut(success=False, error="Notion is not connected")
 

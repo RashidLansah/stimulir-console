@@ -67,6 +67,8 @@ _PLANNER_PROMPT_KEY = "finance_ingestion_mail_query_planner"
 _PLANNER_PROMPT_LABEL = "production"
 _MAX_PLANNED_QUERIES = 4
 _MAX_PLANNER_RETRY_ROUNDS = 3
+_MAIL_SEARCH_MAX_ATTEMPTS = 3
+_MAIL_SEARCH_RETRY_BASE_SECONDS = 0.75
 _ACCOUNTING_INVOICE_MATCH_THRESHOLD = 0.55
 _ACCOUNT_CODE_ENDPOINT_CANDIDATES = (
     "/internal/data/account-codes",
@@ -135,6 +137,45 @@ def _to_float(value: Any) -> float | None:
 
 def _to_text(value: Any) -> str:
     return str(value or "").strip()
+
+
+def _normalize_optional_uuid(value: Any) -> str | None:
+    raw = _to_text(value)
+    if not raw:
+        return None
+    try:
+        return str(UUID(raw))
+    except Exception:
+        return None
+
+
+def _resolve_mail_owner_user_id(*, extracted: dict[str, Any]) -> str | None:
+    candidates: list[Any] = [
+        extracted.get("mail_owner_user_id"),
+        extracted.get("source_connection_user_id"),
+        extracted.get("source_connection_owner_user_id"),
+        extracted.get("owner_user_id"),
+        extracted.get("user_id"),
+        extracted.get("created_by_user_id"),
+        extracted.get("requested_by_user_id"),
+    ]
+    mail_meta = extracted.get("mail")
+    if isinstance(mail_meta, dict):
+        candidates.extend(
+            [
+                mail_meta.get("owner_user_id"),
+                mail_meta.get("user_id"),
+            ]
+        )
+        owner_node = mail_meta.get("owner")
+        if isinstance(owner_node, dict):
+            candidates.append(owner_node.get("id"))
+
+    for candidate in candidates:
+        normalized = _normalize_optional_uuid(candidate)
+        if normalized:
+            return normalized
+    return None
 
 
 def _infer_content_type(filename: str, storage_key: str, url: str, declared: str) -> str:
@@ -2437,6 +2478,7 @@ def _build_ingestion_decision(
     total_attachments = 0
     amount_exact_matches = 0
     amount_near_matches = 0
+    mail_infra_error = False
     fx_instances: list[dict[str, Any]] = []
     candidate_amounts: list[float] = []
     fx_seen: set[str] = set()
@@ -2465,6 +2507,30 @@ def _build_ingestion_decision(
             amount_near_matches += int(data.get("amount_near_matches") or 0)
         except Exception:
             pass
+        status_value = _to_text(data.get("status")).lower()
+        if status_value in {"infra_error", "transient_error"}:
+            mail_infra_error = True
+        attempts = data.get("query_attempts")
+        if isinstance(attempts, list):
+            for attempt in attempts:
+                if not isinstance(attempt, dict):
+                    continue
+                attempt_status = _to_text(attempt.get("status")).lower()
+                if attempt_status in {"infra_error", "transient_error"}:
+                    mail_infra_error = True
+                    continue
+                error_text = _to_text(attempt.get("error")).lower()
+                if any(
+                    token in error_text
+                    for token in (
+                        "502 bad gateway",
+                        "503 service unavailable",
+                        "504 gateway timeout",
+                        "connection refused",
+                        "timed out",
+                    )
+                ):
+                    mail_infra_error = True
         raw_candidate_amounts = data.get("candidate_amounts")
         if isinstance(raw_candidate_amounts, list):
             for amount in raw_candidate_amounts:
@@ -2540,6 +2606,8 @@ def _build_ingestion_decision(
         confidence += 0.04
     if fx_instances:
         confidence += 0.03
+    if mail_infra_error:
+        confidence = min(confidence, 0.15)
     if len(evidence_doc_ids) >= 3:
         confidence += 0.05
     confidence = round(min(confidence, 0.98), 2)
@@ -2575,6 +2643,8 @@ def _build_ingestion_decision(
         reason_bits.append("amount_near")
     if fx_instances:
         reason_bits.append("fx_signal")
+    if mail_infra_error:
+        reason_bits.append("mail_infra_error")
     decision_reason = ",".join(reason_bits) if reason_bits else "no_evidence"
 
     if invoice_extracted and (has_invoice_details or amount_exact_matches > 0):
@@ -2598,6 +2668,8 @@ def _build_ingestion_decision(
         tags.append("context_found")
     if not invoice_found:
         tags.append("needs_context")
+    if mail_infra_error:
+        tags.append("ingestion_retryable_error")
 
     aggregated_result = {
         "overall_confidence": confidence,
@@ -2613,6 +2685,7 @@ def _build_ingestion_decision(
         "match_reason": decision_reason,
         "candidate_amounts": deduped_candidate_amounts[:5],
         "fx_instances": fx_instances[:5],
+        "mail_infra_error": mail_infra_error,
         "source": "ingestion_agent",
     }
 
@@ -2626,6 +2699,7 @@ def _build_ingestion_decision(
         "mail_attachments": total_attachments,
         "candidate_amounts": deduped_candidate_amounts[:5],
         "fx_instances": fx_instances[:5],
+        "mail_infra_error": mail_infra_error,
         "aggregated_result": aggregated_result,
     }
 
@@ -3013,6 +3087,7 @@ async def _doccli_job_metadata(job_id: str) -> dict[str, Any] | None:
 async def _mail_search(
     *,
     business_profile_id: str,
+    owner_user_id: str | None,
     provider: str,
     query: str,
     from_ts: int | None,
@@ -3023,65 +3098,143 @@ async def _mail_search(
     base = resolve_tool_base_url(settings.MAILCLI_URL)
     if not base:
         return {"provider": provider, "status": "skipped", "matches": []}
+    normalized_owner_user_id = _normalize_optional_uuid(owner_user_id)
+    if not normalized_owner_user_id:
+        return {
+            "provider": provider,
+            "status": "forbidden",
+            "blocked_reason": "owner_user_required",
+            "error": "mail owner user id required",
+            "matches": [],
+        }
     body = {
         "business_profile_id": business_profile_id,
+        "user_id": normalized_owner_user_id,
+        "ownership_scope": "user",
         "provider": provider,
         "query": query,
         "from_ts": from_ts,
         "to_ts": to_ts,
         "max_results": 15,
     }
-    try:
-        async with httpx.AsyncClient(timeout=120.0) as client:
-            resp = await client.post(
-                f"{base}/internal/mail/search",
-                headers=_mail_headers(),
-                json=body,
-            )
-        if resp.status_code == 404:
-            return {"provider": provider, "status": "unsupported", "matches": []}
-        if resp.status_code in {401, 403}:
-            return {
-                "provider": provider,
-                "status": "needs_reauth",
-                "blocked_reason": "login_wall",
-                "error": (resp.text or f"http_{resp.status_code}")[:500],
-                "matches": [],
-            }
-        resp.raise_for_status()
-        payload = resp.json()
-        if not isinstance(payload, dict):
-            return {"provider": provider, "status": "invalid_response", "matches": []}
-        return payload
-    except Exception as exc:
-        logger.warning("Mail ingestion search failed provider=%s error=%s", provider, exc)
-        error_text = str(exc)
-        lowered = error_text.lower()
-        auth_failure = any(
+
+    def _is_transient_mail_error(exc: Exception) -> bool:
+        if isinstance(exc, (httpx.TimeoutException, httpx.ConnectError, httpx.NetworkError)):
+            return True
+        if isinstance(exc, httpx.HTTPStatusError):
+            status_code = int(getattr(getattr(exc, "response", None), "status_code", 0) or 0)
+            if status_code == 429 or 500 <= status_code <= 599:
+                return True
+        lowered = str(exc).lower()
+        return any(
             token in lowered
             for token in (
-                "401",
-                "403",
-                "unauthorized",
-                "forbidden",
-                "auth",
-                "authentication",
-                "login",
-                "sign in",
-                "session expired",
-                "invalid_grant",
-                "token expired",
+                "502 bad gateway",
+                "503 service unavailable",
+                "504 gateway timeout",
+                "timed out",
+                "timeout",
+                "connection refused",
+                "connection reset",
+                "temporarily unavailable",
             )
         )
-        if auth_failure:
+
+    last_error: str | None = None
+    for attempt in range(1, _MAIL_SEARCH_MAX_ATTEMPTS + 1):
+        try:
+            async with httpx.AsyncClient(timeout=120.0) as client:
+                resp = await client.post(
+                    f"{base}/internal/mail/search",
+                    headers=_mail_headers(),
+                    json=body,
+                )
+            if resp.status_code == 404:
+                return {"provider": provider, "status": "unsupported", "matches": []}
+            if resp.status_code in {401, 403}:
+                return {
+                    "provider": provider,
+                    "status": "needs_reauth",
+                    "blocked_reason": "login_wall",
+                    "error": (resp.text or f"http_{resp.status_code}")[:500],
+                    "matches": [],
+                }
+            resp.raise_for_status()
+            payload = resp.json()
+            if not isinstance(payload, dict):
+                return {"provider": provider, "status": "invalid_response", "matches": []}
+            payload.setdefault("provider", provider)
+            payload.setdefault("status", "ok")
+            payload.setdefault("matches", [])
+            return payload
+        except Exception as exc:
+            last_error = str(exc)
+            logger.warning(
+                "Mail ingestion search failed provider=%s attempt=%s/%s error=%s",
+                provider,
+                attempt,
+                _MAIL_SEARCH_MAX_ATTEMPTS,
+                exc,
+            )
+            lowered = last_error.lower()
+            auth_failure = any(
+                token in lowered
+                for token in (
+                    "401",
+                    "403",
+                    "unauthorized",
+                    "forbidden",
+                    "auth",
+                    "authentication",
+                    "login",
+                    "sign in",
+                    "session expired",
+                    "invalid_grant",
+                    "token expired",
+                )
+            )
+            if auth_failure:
+                return {
+                    "provider": provider,
+                    "status": "needs_reauth",
+                    "blocked_reason": "login_wall",
+                    "error": last_error[:500],
+                    "matches": [],
+                    "retry_attempts": attempt,
+                }
+
+            transient = _is_transient_mail_error(exc)
+            if transient and attempt < _MAIL_SEARCH_MAX_ATTEMPTS:
+                backoff = _MAIL_SEARCH_RETRY_BASE_SECONDS * (2 ** (attempt - 1))
+                await asyncio.sleep(backoff)
+                continue
+
+            if transient:
+                return {
+                    "provider": provider,
+                    "status": "infra_error",
+                    "blocked_reason": "mail_search_unavailable",
+                    "error": (last_error or "mail_search_infra_error")[:500],
+                    "matches": [],
+                    "retry_attempts": attempt,
+                }
+
             return {
                 "provider": provider,
-                "status": "needs_reauth",
-                "blocked_reason": "login_wall",
-                "error": error_text[:500],
+                "status": "error",
+                "error": (last_error or "mail_search_error")[:500],
                 "matches": [],
+                "retry_attempts": attempt,
             }
-        return {"provider": provider, "status": "error", "error": error_text[:500], "matches": []}
+
+    return {
+        "provider": provider,
+        "status": "infra_error",
+        "blocked_reason": "mail_search_unavailable",
+        "error": (last_error or "mail_search_retry_exhausted")[:500],
+        "matches": [],
+        "retry_attempts": _MAIL_SEARCH_MAX_ATTEMPTS,
+    }
 
 
 async def _accounting_data_get(
@@ -3770,6 +3923,10 @@ async def run_ingestion_for_task(db: AsyncSession, *, task_id: str, business_pro
         planner_meta: dict[str, Any] = {}
         planner_error: dict[str, Any] | None = None
         seen_planned_queries: set[str] = set()
+        mail_owner_user_id = _resolve_mail_owner_user_id(extracted=extracted)
+        result_meta["mail"]["owner_user_id"] = mail_owner_user_id
+        if not mail_owner_user_id:
+            result_meta["mail"]["auth_scope_status"] = "owner_user_unresolved"
         provider_state: dict[str, dict[str, Any]] = {
             provider_name: {
                 "merged_matches": [],
@@ -3853,6 +4010,7 @@ async def run_ingestion_for_task(db: AsyncSession, *, task_id: str, business_pro
                 *[
                     _mail_search(
                         business_profile_id=business_profile_id,
+                        owner_user_id=mail_owner_user_id,
                         provider=provider_name,
                         query=query_text,
                         from_ts=step_from_ts,
@@ -4274,10 +4432,16 @@ async def run_ingestion_for_task(db: AsyncSession, *, task_id: str, business_pro
             "mail_attachments": decision["mail_attachments"],
             "candidate_amounts": decision.get("candidate_amounts") or [],
             "fx_instances": decision.get("fx_instances") or [],
+            "mail_infra_error": bool(decision.get("mail_infra_error")),
             "aggregated_result": decision["aggregated_result"],
         }
 
         status = "completed" if (decision["invoice_found"] or result_meta["accounting"]["matched"]) else "no_match"
+        if (
+            status == "no_match"
+            and bool(decision.get("mail_infra_error"))
+        ):
+            status = "infra_error"
         extracted["ingestion_status"] = status
         extracted["ingestion_run_id"] = str(run.id)
         extracted["evidence_doc_ids"] = evidence_doc_ids
@@ -4289,6 +4453,7 @@ async def run_ingestion_for_task(db: AsyncSession, *, task_id: str, business_pro
         extracted["ingestion_decision_reason"] = decision["decision_reason"]
         extracted["ingestion_candidate_amounts"] = decision.get("candidate_amounts") or []
         extracted["ingestion_fx_instances"] = decision.get("fx_instances") or []
+        extracted["ingestion_mail_infra_error"] = bool(decision.get("mail_infra_error"))
         extracted["ingestion_aggregated_result"] = decision["aggregated_result"]
 
         task.extracted_data = extracted
@@ -4310,6 +4475,7 @@ async def run_ingestion_for_task(db: AsyncSession, *, task_id: str, business_pro
             "skip_research": decision["skip_research"],
             "invoice_found": decision["invoice_found"],
             "invoice_extracted": decision["invoice_extracted"],
+            "mail_infra_error": bool(decision.get("mail_infra_error")),
             "aggregated_result": decision["aggregated_result"],
         }
     except Exception as exc:

@@ -556,6 +556,55 @@ def test_tool_mail_artifact_send_proxies_to_mailcli(monkeypatch):
     app.dependency_overrides.clear()
 
 
+def test_tool_mail_artifact_send_forwards_user_scoped_identity(monkeypatch):
+    from app.api.v1 import tool_mail
+
+    monkeypatch.setattr(tool_mail, "check_business_access", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        tool_mail,
+        "is_business_ai_feature_accessible",
+        AsyncMock(return_value=True),
+    )
+    captured: dict[str, Any] = {}
+
+    async def _fake_mailcli_post(path: str, *, json_body: dict[str, Any], params: dict[str, Any] | None = None):
+        captured["path"] = path
+        captured["json_body"] = dict(json_body)
+        captured["params"] = params
+        return {"provider": "gmail", "status": "sent", "provider_message_id": "msg-123"}
+
+    monkeypatch.setattr(tool_mail, "_mailcli_post", _fake_mailcli_post)
+
+    async def _fake_db():
+        yield object()
+
+    app = FastAPI()
+    app.dependency_overrides[deps.get_current_user] = _fake_user
+    app.dependency_overrides[tool_mail.get_db] = _fake_db
+    app.include_router(tool_mail.router, prefix="/api/v1/tool-mail")
+
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/v1/tool-mail/artifacts/send",
+            headers={"Authorization": "Bearer test"},
+            json={
+                "business_profile_id": "11111111-1111-1111-1111-111111111111",
+                "to_email": "recipient@example.com",
+                "subject": "Artifact",
+                "artifact_title": "Daily summary",
+                "artifact_type": "text/markdown",
+                "artifact_content": "# Heading\nBody",
+            },
+        )
+        assert resp.status_code == 200
+        assert resp.json()["success"] is True
+
+    assert captured["path"] == "/internal/mail/send"
+    assert captured["json_body"]["user_id"] == TEST_USER_ID
+    assert captured["json_body"]["ownership_scope"] == "user"
+    app.dependency_overrides.clear()
+
+
 def test_tool_mail_artifact_send_returns_not_connected_error_code(monkeypatch):
     from app.api.v1 import tool_mail
 
