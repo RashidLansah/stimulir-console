@@ -114,7 +114,7 @@ export function AnalysisConfigPanel({ projectId, className }: AnalysisConfigPane
     <div className={cn("border border-border rounded-lg overflow-hidden", className)}>
       {/* Header */}
       <div
-        className="flex items-center justify-between p-3 bg-secondary/30 cursor-pointer hover:bg-secondary/50 transition-colors"
+        className="flex items-center justify-between p-3 bg-card border border-border rounded-lg cursor-pointer hover:bg-secondary/60 transition-colors"
         onClick={() => setExpanded(!expanded)}
       >
         <div className="flex items-center gap-2">
@@ -192,7 +192,7 @@ export function AnalysisConfigPanel({ projectId, className }: AnalysisConfigPane
               </div>
 
               {/* Playbook toggle */}
-              <div className="flex items-center justify-between p-3 bg-secondary/30 rounded-lg">
+              <div className="flex items-center justify-between p-3 bg-card border border-border rounded-lg">
                 <div className="flex items-center gap-2">
                   <BookOpen className="w-4 h-4 text-muted-foreground" />
                   <div>

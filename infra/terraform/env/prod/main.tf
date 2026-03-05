@@ -164,15 +164,17 @@ locals {
       health_check_grace_period_seconds = 180
       target_group_arn                  = module.alb.api_target_group_arn
       environment = merge(local.runtime_env_base, {
-        APP_ROLE = "api"
+        # Match local startup topology (single process hosts API + worker loops).
+        APP_ROLE = "all"
       })
       secrets = {
         EXA_API_KEY       = "${try(module.secrets_manager.secret_arns["backend/growth"], "")}:EXA_API_KEY::"
         AUTUMN_SECRET_KEY = "${try(module.secrets_manager.secret_arns["backend/billing"], "")}:AUTUMN_SECRET_KEY::"
       }
       autoscaling = {
-        min_capacity       = 1
-        max_capacity       = 3
+        min_capacity = 1
+        # Keep one API task when APP_ROLE=all to avoid duplicate background loops.
+        max_capacity       = 1
         cpu_target         = 55
         memory_target      = 70
         scale_in_cooldown  = 120
@@ -929,7 +931,7 @@ module "secrets_manager" {
       ACCOUNTINGCLI_TOKEN_ENCRYPTION_KEY = "REPLACE_ME_BASE64_32_BYTE_FERNET_KEY"
       XERO_CLIENT_ID                     = "REPLACE_ME"
       XERO_CLIENT_SECRET                 = "REPLACE_ME"
-      XERO_SCOPE                         = "offline_access"
+      XERO_SCOPE                         = "openid profile email offline_access accounting.transactions accounting.transactions.read accounting.settings accounting.settings.read accounting.contacts accounting.contacts.read accounting.attachments accounting.attachments.read"
       XERO_AUTHORIZATION_URL             = "https://login.xero.com/identity/connect/authorize"
       XERO_TOKEN_URL                     = "https://identity.xero.com/connect/token"
       XERO_REVOKE_TOKEN_URL              = "https://identity.xero.com/connect/revocation"

@@ -134,6 +134,38 @@ def _render_prompt_template(template: str, variables: Dict[str, Any]) -> str:
     return result
 
 
+def _enforce_research_prompt_guardrails(step_name: str, rendered_prompt: str) -> str:
+    """Append deterministic auth-wall handling guardrails for Google research steps.
+
+    Research runs against Gmail/Calendar in session-only mode and must never let the
+    browser agent attempt credential entry. This guardrail layer prevents prompt
+    drift in PromptManager from re-introducing login attempts.
+    """
+    guarded_steps = {"gmail_invoice_search", "gmail_context_search", "calendar_event_search"}
+    if step_name not in guarded_steps:
+        return rendered_prompt
+
+    marker = "AUTHENTICATION GUARDRAILS (MANDATORY)"
+    if marker in rendered_prompt:
+        return rendered_prompt
+
+    guardrails = (
+        "<auth_guardrails>\n"
+        "AUTHENTICATION GUARDRAILS (MANDATORY):\n"
+        "- This is a session-only Google Gmail/Calendar run.\n"
+        "- NEVER attempt to sign in, choose account, type email/password, type MFA/OTP, or submit auth forms.\n"
+        "- NEVER ask the user for credentials inside agent output.\n"
+        "- If any auth wall/challenge appears (accounts.google.com, account chooser, verify it's you, 2FA), stop immediately.\n"
+        "- Return auth handoff fields in the outer JSON contract:\n"
+        '  "needs_reauth": true\n'
+        '  "blocked_reason": "login_wall"\n'
+        '  "reason": "auth_wall_detected"\n'
+        "</auth_guardrails>"
+    )
+
+    return f"{rendered_prompt.rstrip()}\n\n{guardrails}\n"
+
+
 def format_date_range(transaction_date: str, days_before: int = 14, days_after: int = 3) -> tuple:
     """Calculate date range for searching around a transaction date."""
     try:
@@ -268,6 +300,7 @@ async def get_research_prompts_async(
     # 1. Always search Gmail for invoices
     gmail_invoice_prompt = await _get_gmail_invoice_search_async(db)
     gmail_invoice_prompt = _render_prompt_template(gmail_invoice_prompt, substitutions)
+    gmail_invoice_prompt = _enforce_research_prompt_guardrails("gmail_invoice_search", gmail_invoice_prompt)
     prompts.append(ResearchPrompt(
         name="gmail_invoice_search",
         description=f"Search Gmail for invoice/receipt from {vendor_name}",
@@ -282,6 +315,7 @@ async def get_research_prompts_async(
         if amount_float > 100:
             gmail_context_prompt = await _get_gmail_context_search_async(db)
             gmail_context_prompt = _render_prompt_template(gmail_context_prompt, substitutions)
+            gmail_context_prompt = _enforce_research_prompt_guardrails("gmail_context_search", gmail_context_prompt)
             prompts.append(ResearchPrompt(
                 name="gmail_context_search",
                 description=f"Search Gmail for context about {vendor_name} expense",
@@ -297,6 +331,7 @@ async def get_research_prompts_async(
     if any(cat in category.lower() for cat in travel_categories):
         calendar_prompt = await _get_calendar_event_search_async(db)
         calendar_prompt = _render_prompt_template(calendar_prompt, substitutions)
+        calendar_prompt = _enforce_research_prompt_guardrails("calendar_event_search", calendar_prompt)
         prompts.append(ResearchPrompt(
             name="calendar_event_search",
             description=f"Search Calendar for events related to {vendor_name}",
@@ -377,6 +412,7 @@ def get_research_prompts(task_data: Dict[str, Any]) -> List[ResearchPrompt]:
     # 1. Always search Gmail for invoices
     gmail_invoice_prompt = _get_gmail_invoice_search()
     gmail_invoice_prompt = _render_prompt_template(gmail_invoice_prompt, substitutions)
+    gmail_invoice_prompt = _enforce_research_prompt_guardrails("gmail_invoice_search", gmail_invoice_prompt)
     prompts.append(ResearchPrompt(
         name="gmail_invoice_search",
         description=f"Search Gmail for invoice/receipt from {vendor_name}",
@@ -391,6 +427,7 @@ def get_research_prompts(task_data: Dict[str, Any]) -> List[ResearchPrompt]:
         if amount_float > 100:
             gmail_context_prompt = _get_gmail_context_search()
             gmail_context_prompt = _render_prompt_template(gmail_context_prompt, substitutions)
+            gmail_context_prompt = _enforce_research_prompt_guardrails("gmail_context_search", gmail_context_prompt)
             prompts.append(ResearchPrompt(
                 name="gmail_context_search",
                 description=f"Search Gmail for context about {vendor_name} expense",
@@ -406,6 +443,7 @@ def get_research_prompts(task_data: Dict[str, Any]) -> List[ResearchPrompt]:
     if any(cat in category.lower() for cat in travel_categories):
         calendar_prompt = _get_calendar_event_search()
         calendar_prompt = _render_prompt_template(calendar_prompt, substitutions)
+        calendar_prompt = _enforce_research_prompt_guardrails("calendar_event_search", calendar_prompt)
         prompts.append(ResearchPrompt(
             name="calendar_event_search",
             description=f"Search Calendar for events related to {vendor_name}",
@@ -623,6 +661,22 @@ def _normalize_step_keys(data: Any) -> Any:
         "eventfound": "event_found",
         "amountfound": "amount_found",
         "invoicenumber": "invoice_number",
+        "invoiceid": "invoice_id",
+        "dueon": "due_on",
+        "duedate": "due_date",
+        "accountcode": "account_code",
+        "accountname": "account_name",
+        "accountcategory": "account_category",
+        "accountcategoryname": "account_category_name",
+        "categoryname": "category_name",
+        "taxcode": "tax_code",
+        "taxtype": "tax_type",
+        "vatnumber": "vat_number",
+        "vatno": "vat_no",
+        "taxnumber": "tax_number",
+        "vendorname": "vendor_name",
+        "contactname": "contact_name",
+        "suppliername": "supplier_name",
         "emailsubject": "email_subject",
         "emailfrom": "email_from",
         "emaildate": "email_date",

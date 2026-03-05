@@ -24,6 +24,7 @@ import {
   billingCancel,
   billingCheckout,
   connectIntegration,
+  completeIntegrationCallback,
   createBusinessProfile,
   disconnectMailOAuth,
   disconnectIntegration,
@@ -129,6 +130,9 @@ type MailProvider = 'gmail' | 'outlook';
 interface MailOAuthStatus {
   status: string;
   connected_email?: string | null;
+  owner_user_id?: string | null;
+  owner_email?: string | null;
+  ownership_scope?: 'user' | 'business' | string;
 }
 
 interface PlatformProviderToggleState {
@@ -1463,8 +1467,8 @@ function BusinessProfileEditorModal({
   const [connectingIntegration, setConnectingIntegration] = useState(false);
   const [connectingMailProvider, setConnectingMailProvider] = useState<MailProvider | null>(null);
   const [mailStatuses, setMailStatuses] = useState<Record<MailProvider, MailOAuthStatus>>({
-    gmail: { status: 'not_connected', connected_email: null },
-    outlook: { status: 'not_connected', connected_email: null },
+    gmail: { status: 'not_connected', connected_email: null, owner_user_id: null, owner_email: null, ownership_scope: 'user' },
+    outlook: { status: 'not_connected', connected_email: null, owner_user_id: null, owner_email: null, ownership_scope: 'user' },
   });
   const [syncingLinear, setSyncingLinear] = useState(false);
   const [loadingMcpIntegrations, setLoadingMcpIntegrations] = useState(false);
@@ -1549,8 +1553,8 @@ function BusinessProfileEditorModal({
     setConnectingIntegration(false);
     setConnectingMailProvider(null);
     setMailStatuses({
-      gmail: { status: 'not_connected', connected_email: null },
-      outlook: { status: 'not_connected', connected_email: null },
+      gmail: { status: 'not_connected', connected_email: null, owner_user_id: null, owner_email: null, ownership_scope: 'user' },
+      outlook: { status: 'not_connected', connected_email: null, owner_user_id: null, owner_email: null, ownership_scope: 'user' },
     });
     setSyncingLinear(false);
     setLoadingMcpIntegrations(false);
@@ -1605,15 +1609,10 @@ function BusinessProfileEditorModal({
     }
   }, [activeTab, isCreating, profile?.id, stats, user?.email, user?.id, visible]);
 
-  const loadIntegrationData = async () => {
-    if (!profile?.id) return;
+  const loadIntegrationData = async (): Promise<IntegrationConnection[]> => {
+    if (!profile?.id) return [];
     if (fixturesEnabled) {
-      setIntegrationProviders([
-        { key: 'xero', display_name: 'Xero', logo: '', available: true, scopes: [], source: 'nango' },
-        { key: 'quickbooks', display_name: 'QuickBooks', logo: '', available: false, scopes: [], source: 'nango' },
-        { key: 'free_agent', display_name: 'FreeAgent', logo: '', available: false, scopes: [], source: 'nango' },
-      ]);
-      setAccountingIntegrations([
+      const fixtureRows: IntegrationConnection[] = [
         {
           id: 'fixture-integration-xero',
           business_profile_id: profile.id,
@@ -1629,8 +1628,14 @@ function BusinessProfileEditorModal({
           owner_user_id: 'fixture-user',
           ownership_scope: 'user',
         },
+      ];
+      setIntegrationProviders([
+        { key: 'xero', display_name: 'Xero', logo: '', available: true, scopes: [], source: 'nango' },
+        { key: 'quickbooks', display_name: 'QuickBooks', logo: '', available: false, scopes: [], source: 'nango' },
+        { key: 'free_agent', display_name: 'FreeAgent', logo: '', available: false, scopes: [], source: 'nango' },
       ]);
-      return;
+      setAccountingIntegrations(fixtureRows);
+      return fixtureRows;
     }
 
     setLoadingIntegrations(true);
@@ -1656,17 +1661,20 @@ function BusinessProfileEditorModal({
       } else {
         setPlatformProviderToggles({});
       }
-      setAccountingIntegrations((integrations || []) as IntegrationConnection[]);
+      const nextRows = (integrations || []) as IntegrationConnection[];
+      setAccountingIntegrations(nextRows);
+      return nextRows;
     } catch (error: any) {
       const message = typeof error?.message === 'string' ? error.message : 'Unable to load integrations';
       Alert.alert('Unable to load integrations', message);
+      return [];
     } finally {
       setLoadingIntegrations(false);
     }
   };
 
-  const loadMcpIntegrationData = async () => {
-    if (!profile?.id || !isOverlord || fixturesEnabled) return;
+  const loadMcpIntegrationData = async (): Promise<Record<McpProvider, EngineeringIntegrationConfig> | null> => {
+    if (!profile?.id || !isOverlord || fixturesEnabled) return null;
     setLoadingMcpIntegrations(true);
     try {
       const rows = await fetchEngineeringIntegrations(profile.id);
@@ -1703,42 +1711,55 @@ function BusinessProfileEditorModal({
         next[row.provider] = row;
       }
       setMcpIntegrations(next);
+      return next;
     } catch (error: any) {
       const message = typeof error?.message === 'string' ? error.message : 'Unable to load MCP integrations';
       Alert.alert('Unable to load MCP integrations', message);
+      return null;
     } finally {
       setLoadingMcpIntegrations(false);
     }
   };
 
-  const loadMailIntegrationData = async () => {
+  const loadMailIntegrationData = async (): Promise<Record<MailProvider, MailOAuthStatus>> => {
+    const emptyStatuses: Record<MailProvider, MailOAuthStatus> = {
+      gmail: { status: 'not_connected', connected_email: null, owner_user_id: null, owner_email: null, ownership_scope: 'user' },
+      outlook: { status: 'not_connected', connected_email: null, owner_user_id: null, owner_email: null, ownership_scope: 'user' },
+    };
     if (!profile?.id || fixturesEnabled) {
-      setMailStatuses({
-        gmail: { status: 'not_connected', connected_email: null },
-        outlook: { status: 'not_connected', connected_email: null },
-      });
-      return;
+      setMailStatuses(emptyStatuses);
+      return emptyStatuses;
     }
     try {
-      const [gmail, outlook] = await Promise.all([
+      const [gmail, outlook] = await Promise.allSettled([
         fetchMailOAuthStatus({ provider: 'gmail', businessProfileId: profile.id }),
         fetchMailOAuthStatus({ provider: 'outlook', businessProfileId: profile.id }),
       ]);
-      setMailStatuses({
-        gmail: {
-          status: String(gmail?.status || 'not_connected'),
-          connected_email: gmail?.connected_email ?? null,
-        },
-        outlook: {
-          status: String(outlook?.status || 'not_connected'),
-          connected_email: outlook?.connected_email ?? null,
-        },
-      });
+      const toMailStatus = (result: PromiseSettledResult<any>): MailOAuthStatus => {
+        if (result.status === 'fulfilled') {
+          return {
+            status: String(result.value?.status || 'not_connected'),
+            connected_email: result.value?.connected_email ?? null,
+            owner_user_id: result.value?.owner_user_id ?? null,
+            owner_email: result.value?.owner_email ?? null,
+            ownership_scope: result.value?.ownership_scope ?? 'user',
+          };
+        }
+        const code = Number((result as PromiseRejectedResult).reason?.status || 0);
+        if (code === 403) {
+          return { status: 'disabled', connected_email: null, owner_user_id: null, owner_email: null, ownership_scope: 'user' };
+        }
+        return { status: 'not_connected', connected_email: null, owner_user_id: null, owner_email: null, ownership_scope: 'user' };
+      };
+      const nextStatuses: Record<MailProvider, MailOAuthStatus> = {
+        gmail: toMailStatus(gmail),
+        outlook: toMailStatus(outlook),
+      };
+      setMailStatuses(nextStatuses);
+      return nextStatuses;
     } catch (error) {
-      setMailStatuses({
-        gmail: { status: 'not_connected', connected_email: null },
-        outlook: { status: 'not_connected', connected_email: null },
-      });
+      setMailStatuses(emptyStatuses);
+      return emptyStatuses;
     }
   };
 
@@ -1813,6 +1834,32 @@ function BusinessProfileEditorModal({
     return { label: 'Not Connected', dotColor: colors.mutedForeground };
   };
 
+  const isMailConnectedForCurrentUser = (mailStatus: MailOAuthStatus | null | undefined): boolean => {
+    if (!mailStatus) return false;
+    if (mailStatus.status !== 'connected') return false;
+    if ((mailStatus.ownership_scope || 'user') !== 'user') return false;
+    const ownerUserId = String(mailStatus.owner_user_id || '').trim();
+    const ownerEmail = String(mailStatus.owner_email || '').trim().toLowerCase();
+    const connectedEmail = String(mailStatus.connected_email || '').trim().toLowerCase();
+    const currentUserEmail = String(user?.email || '').trim().toLowerCase();
+    if (!ownerUserId) return true;
+    const currentUserId = String(user?.id || '').trim();
+    const idMatches = Boolean(currentUserId && ownerUserId === currentUserId);
+    const emailMatches = Boolean(
+      currentUserEmail &&
+      ((ownerEmail && ownerEmail === currentUserEmail) ||
+        (connectedEmail && connectedEmail === currentUserEmail))
+    );
+    return idMatches || emailMatches;
+  };
+
+  const isMcpConnectedRow = (row?: EngineeringIntegrationConfig | null): boolean => {
+    if (!row) return false;
+    if (!row.has_token && !(row.config as any)?.installation_id) return false;
+    if (row.last_error) return false;
+    return true;
+  };
+
   const connectAccountingProvider = async (provider: IntegrationProvider) => {
     if (!profile?.id) return;
     if (fixturesEnabled) {
@@ -1822,17 +1869,36 @@ function BusinessProfileEditorModal({
 
     setConnectingIntegration(true);
     try {
+      const callbackParams = new URLSearchParams({
+        source: 'mobile_manage_profiles',
+        business_profile_id: profile.id,
+        provider: provider.key,
+      });
       const result = await connectIntegration({
         provider: provider.key,
         businessProfileId: profile.id,
-        redirectUri: 'https://console.stimulir.com/integrations/callback',
+        redirectUri: `https://console.stimulir.com/integrations/callback?${callbackParams.toString()}`,
       });
       await openInAppAuthUrl(result.auth_url);
-      Alert.alert(
-        'Continue after OAuth',
-        'After completing provider OAuth in the browser, return here and tap Verify.'
-      );
-      await loadIntegrationData();
+      try {
+        await completeIntegrationCallback({
+          provider: provider.key,
+          businessProfileId: profile.id,
+          connectionId: result.connection_id,
+        });
+      } catch {
+        // OAuth callback may still be propagating; we refresh state below.
+      }
+      const rows = await loadIntegrationData();
+      const connected = rows.find((row) => row.provider === provider.key && row.status !== 'disconnected');
+      if (connected) {
+        Alert.alert('Connected', `${provider.display_name} connected. Status refreshed.`);
+      } else {
+        Alert.alert(
+          'OAuth complete',
+          `${provider.display_name} OAuth finished. Status refreshed; if still pending, tap Verify.`
+        );
+      }
     } catch (error: any) {
       const message = typeof error?.message === 'string' ? error.message : 'Failed to start connection';
       Alert.alert('Connect failed', message);
@@ -1850,10 +1916,15 @@ function BusinessProfileEditorModal({
 
     setConnectingMailProvider(provider);
     try {
+      const callbackParams = new URLSearchParams({
+        source: 'mobile_manage_profiles',
+        business_profile_id: profile.id,
+        provider,
+      });
       const result = await startMailOAuth({
         provider,
         businessProfileId: profile.id,
-        referrerUrl: 'https://console.stimulir.com/profiles',
+        referrerUrl: `https://console.stimulir.com/integrations/callback?${callbackParams.toString()}`,
       });
       const authUrl = (result as any)?.authorization_url || (result as any)?.auth_url;
       if (!authUrl) {
@@ -1861,10 +1932,15 @@ function BusinessProfileEditorModal({
         return;
       }
       await openInAppAuthUrl(String(authUrl));
-      Alert.alert(
-        'Continue after OAuth',
-        `Complete ${MAIL_PROVIDER_META[provider].label} OAuth in the browser, then return to the app.`
-      );
+      const statuses = await loadMailIntegrationData();
+      if (isMailConnectedForCurrentUser(statuses[provider])) {
+        Alert.alert('Connected', `${MAIL_PROVIDER_META[provider].label} connected. Status refreshed.`);
+      } else {
+        Alert.alert(
+          'OAuth complete',
+          `${MAIL_PROVIDER_META[provider].label} OAuth finished. Status refreshed and awaiting connection confirmation.`
+        );
+      }
     } catch (error: any) {
       const message = typeof error?.message === 'string' ? error.message : 'Failed to start connection';
       Alert.alert('Connect failed', message);
@@ -1878,7 +1954,7 @@ function BusinessProfileEditorModal({
     if (fixturesEnabled) {
       setMailStatuses((prev) => ({
         ...prev,
-        [provider]: { status: 'not_connected', connected_email: null },
+        [provider]: { status: 'not_connected', connected_email: null, owner_user_id: null, owner_email: null, ownership_scope: 'user' },
       }));
       return;
     }
@@ -1982,10 +2058,9 @@ function BusinessProfileEditorModal({
   };
 
   const mcpStatusLabel = (row?: EngineeringIntegrationConfig | null) => {
-    if (!row) return 'Not connected';
-    if (!row.has_token && !(row.config as any)?.installation_id) return 'Not connected';
-    if (row.last_error) return 'Error';
-    return 'Connected';
+    if (isMcpConnectedRow(row)) return 'Connected';
+    if (row?.last_error) return 'Error';
+    return 'Not connected';
   };
 
   const validateMcpProvider = async (provider: McpProvider) => {
@@ -2023,7 +2098,12 @@ function BusinessProfileEditorModal({
     try {
       const start = await startEngineeringOAuth({ businessProfileId: profile.id, provider });
       await openInAppAuthUrl(start.auth_url);
-      Alert.alert('Continue after OAuth', 'After OAuth completes, return here and tap Verify.');
+      const rows = await loadMcpIntegrationData();
+      if (isMcpConnectedRow(rows?.[provider])) {
+        Alert.alert('Connected', 'Integration connected. Status refreshed.');
+      } else {
+        Alert.alert('OAuth complete', 'Returned to the app. Status refreshed; tap Verify if still pending.');
+      }
     } catch (error: any) {
       const message = typeof error?.message === 'string' ? error.message : 'Failed to start OAuth';
       Alert.alert('Connect failed', message);
@@ -2374,6 +2454,7 @@ function BusinessProfileEditorModal({
                         const isNango = (provider.source || 'nango') === 'nango';
                         const canConnect = Boolean(provider.available && !providerIntegration);
                         const canSync = Boolean(providerIntegration?.status === 'active');
+                        const ownerEmail = String(providerIntegration?.owner_email || '').trim();
 
                         return (
                           <View
@@ -2402,6 +2483,11 @@ function BusinessProfileEditorModal({
                                 <Text style={styles.integrationProviderBlurb}>
                                   {ACCOUNTING_PROVIDER_META[provider.key]?.blurb || 'Accounting integration'}
                                 </Text>
+                                {ownerEmail ? (
+                                  <Text style={styles.integrationSubtleText} numberOfLines={1}>
+                                    Connected by {ownerEmail}
+                                  </Text>
+                                ) : null}
                                 {providerIntegration?.tenant_name ? (
                                   <Text style={styles.integrationSubtleText} numberOfLines={1}>
                                     {providerIntegration.tenant_name}
@@ -2512,8 +2598,30 @@ function BusinessProfileEditorModal({
                       const providerToggle = platformProviderToggles[providerKey];
                       const isPreview = providerToggle?.is_preview ?? meta.preview;
                       const providerEnabled = providerToggle?.enabled ?? (providerKey === 'gmail');
-                      const mailStatus = mailStatuses[providerKey] || { status: 'not_connected', connected_email: null };
-                      const isConnected = providerEnabled && mailStatus.status === 'connected';
+                      const mailStatus = mailStatuses[providerKey] || {
+                        status: 'not_connected',
+                        connected_email: null,
+                        owner_user_id: null,
+                        ownership_scope: 'user',
+                      };
+                      const ownerUserId = String(mailStatus.owner_user_id || '').trim();
+                      const ownerEmail = String(mailStatus.owner_email || '').trim().toLowerCase();
+                      const connectedEmail = String(mailStatus.connected_email || '').trim().toLowerCase();
+                      const currentUserId = String(user?.id || '').trim();
+                      const currentUserEmail = String(user?.email || '').trim().toLowerCase();
+                      const ownerMatchesCurrentUser = ownerUserId
+                        ? Boolean(
+                            (currentUserId && ownerUserId === currentUserId) ||
+                            (currentUserEmail &&
+                              ((ownerEmail && ownerEmail === currentUserEmail) ||
+                                (connectedEmail && connectedEmail === currentUserEmail)))
+                          )
+                        : true;
+                      const isConnected =
+                        providerEnabled &&
+                        mailStatus.status === 'connected' &&
+                        (mailStatus.ownership_scope || 'user') === 'user' &&
+                        ownerMatchesCurrentUser;
                       const isConnectingMail = connectingMailProvider === providerKey;
                       return (
                         <View
@@ -2557,7 +2665,7 @@ function BusinessProfileEditorModal({
                             <IntegrationChip label="source: mailcli" />
                             <IntegrationChip label={!providerEnabled ? 'Disabled' : isConnected ? 'Connected' : 'Not connected'} />
                           </View>
-                          {!isPreview && mailStatus.connected_email ? (
+                          {!isPreview && isConnected && mailStatus.connected_email ? (
                             <View style={styles.integrationMetaRow}>
                               <Icon name="clock" size={12} color={colors.mutedForeground} />
                               <Text style={styles.integrationMetaText}>{mailStatus.connected_email}</Text>

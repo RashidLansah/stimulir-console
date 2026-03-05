@@ -20,9 +20,11 @@ from app.services import durable_sessions as ds
 from app.services.continuation import build_continuation_context
 from app.services.audit_mode import infer_task_audit_domain, resolve_audit_mode_for_new_task
 from app.services.autumn import AutumnError, autumn_service
+from app.services.confidence_scale import normalize_confidence_to_percent
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
+_MISSING = object()
 
 
 def _collect_evidence_document_ids(extracted: Any) -> set[str]:
@@ -150,6 +152,11 @@ class TaskDetailsUpdate(BaseModel):
     category: Optional[str] = None
     date: Optional[str] = None
     description: Optional[str] = None
+    invoice_number: Optional[str] = None
+    due_on: Optional[str] = None
+    tax: Optional[Any] = None
+    tax_code: Optional[str] = None
+    vat_number: Optional[str] = None
 
     @field_validator('amount')
     @classmethod
@@ -203,6 +210,134 @@ def _normalize_optional_string(value: Optional[str]) -> Optional[str]:
     if trimmed == "":
         return None
     return trimmed
+
+
+def _set_or_clear_string_aliases(
+    extracted: dict[str, Any],
+    value: Optional[str],
+    keys: tuple[str, ...],
+) -> None:
+    if value is None:
+        for key in keys:
+            extracted.pop(key, None)
+        return
+    for key in keys:
+        extracted[key] = value
+
+
+def _set_or_clear_json_aliases(
+    extracted: dict[str, Any],
+    value: Any,
+    keys: tuple[str, ...],
+) -> None:
+    if value is None:
+        for key in keys:
+            extracted.pop(key, None)
+        return
+    for key in keys:
+        extracted[key] = value
+
+
+def _apply_invoice_container_overrides(
+    extracted: dict[str, Any],
+    *,
+    vendor: Any = _MISSING,
+    category: Any = _MISSING,
+    date: Any = _MISSING,
+    description: Any = _MISSING,
+    invoice_number: Any = _MISSING,
+    due_on: Any = _MISSING,
+    tax_value: Any = _MISSING,
+    tax_code: Any = _MISSING,
+    vat_number: Any = _MISSING,
+) -> None:
+    for key in ("invoice_details", "matched_invoice", "accounting_invoice_context"):
+        node = extracted.get(key)
+        if not isinstance(node, dict):
+            continue
+
+        updated = dict(node)
+        if vendor is not _MISSING:
+            if vendor is None:
+                for alias in ("vendor_name", "contact_name", "supplier_name", "payee"):
+                    updated.pop(alias, None)
+            else:
+                updated["vendor_name"] = vendor
+                updated["contact_name"] = vendor
+
+        if category is not _MISSING:
+            if category is None:
+                for alias in ("category", "category_name", "account_name", "account_category_name"):
+                    updated.pop(alias, None)
+            else:
+                updated["category"] = category
+                updated["category_name"] = category
+                updated["account_name"] = category
+                updated["account_category_name"] = category
+
+        if date is not _MISSING:
+            if date is None:
+                for alias in ("date", "invoice_date", "dated_on"):
+                    updated.pop(alias, None)
+            else:
+                updated["date"] = date
+                updated["invoice_date"] = date
+
+        if description is not _MISSING:
+            if description is None:
+                updated.pop("description", None)
+                line_items = updated.get("line_items")
+                if isinstance(line_items, list):
+                    for item in line_items:
+                        if isinstance(item, dict):
+                            item.pop("description", None)
+            else:
+                updated["description"] = description
+                line_items = updated.get("line_items")
+                if isinstance(line_items, list) and line_items:
+                    first = line_items[0]
+                    if isinstance(first, dict):
+                        first["description"] = description
+
+        if invoice_number is not _MISSING:
+            if invoice_number is None:
+                for alias in ("invoice_number", "invoice_id"):
+                    updated.pop(alias, None)
+            else:
+                updated["invoice_number"] = invoice_number
+
+        if due_on is not _MISSING:
+            if due_on is None:
+                for alias in ("due_on", "due_date"):
+                    updated.pop(alias, None)
+            else:
+                updated["due_on"] = due_on
+                updated["due_date"] = due_on
+
+        if tax_value is not _MISSING:
+            if tax_value is None:
+                updated.pop("tax", None)
+            else:
+                updated["tax"] = tax_value
+
+        if tax_code is not _MISSING:
+            if tax_code is None:
+                for alias in ("tax_code", "tax_type"):
+                    updated.pop(alias, None)
+            else:
+                updated["tax_code"] = tax_code
+                updated["tax_type"] = tax_code
+
+        if vat_number is not _MISSING:
+            if vat_number is None:
+                for alias in ("vat_number", "vat_no", "tax_number"):
+                    updated.pop(alias, None)
+            else:
+                updated["vat_number"] = vat_number
+                updated["vat_no"] = vat_number
+                updated["tax_number"] = vat_number
+
+        extracted[key] = updated
 
 
 def _raise_autumn_http_error(exc: AutumnError) -> None:
@@ -387,7 +522,7 @@ async def update_task(
 
     # Update confidence score if provided
     if confidence_score is not None:
-        db_task.confidence_score = confidence_score
+        db_task.confidence_score = normalize_confidence_to_percent(confidence_score)
 
     # Merge browser execution data into extracted_data
     if browser_execution:
@@ -582,16 +717,107 @@ async def patch_task_details(
         else:
             extracted["amount"] = amount_value
 
-    for field in ("currency", "vendor", "category", "date", "description"):
-        if field not in update_data:
-            continue
-        normalized = _normalize_optional_string(update_data.get(field))
-        if field == "currency" and normalized is not None:
-            normalized = normalized.upper()
-        if normalized is None:
-            extracted.pop(field, None)
+    currency = None
+    if "currency" in update_data:
+        currency = _normalize_optional_string(update_data.get("currency"))
+        if currency is not None:
+            currency = currency.upper()
+        _set_or_clear_string_aliases(extracted, currency, ("currency", "currency_code", "currencyCode"))
+
+    vendor = None
+    if "vendor" in update_data:
+        vendor = _normalize_optional_string(update_data.get("vendor"))
+        _set_or_clear_string_aliases(
+            extracted,
+            vendor,
+            ("vendor", "vendor_name", "contact_name", "supplier_name", "payee"),
+        )
+
+    category = None
+    if "category" in update_data:
+        category = _normalize_optional_string(update_data.get("category"))
+        _set_or_clear_string_aliases(
+            extracted,
+            category,
+            ("category", "category_name", "account_name", "account_category_name", "suggested_account"),
+        )
+
+    date_value = None
+    if "date" in update_data:
+        date_value = _normalize_optional_string(update_data.get("date"))
+        _set_or_clear_string_aliases(extracted, date_value, ("date", "invoice_date", "dated_on"))
+
+    description = None
+    if "description" in update_data:
+        description = _normalize_optional_string(update_data.get("description"))
+        if description is None:
+            extracted.pop("description", None)
         else:
-            extracted[field] = normalized
+            extracted["description"] = description
+        line_items = extracted.get("line_items")
+        if isinstance(line_items, list) and line_items:
+            first = line_items[0]
+            if isinstance(first, dict):
+                if description is None:
+                    first.pop("description", None)
+                else:
+                    first["description"] = description
+
+    invoice_number = None
+    if "invoice_number" in update_data:
+        invoice_number = _normalize_optional_string(update_data.get("invoice_number"))
+        _set_or_clear_string_aliases(extracted, invoice_number, ("invoice_number", "invoice_id"))
+
+    due_on = None
+    if "due_on" in update_data:
+        due_on = _normalize_optional_string(update_data.get("due_on"))
+        _set_or_clear_string_aliases(extracted, due_on, ("due_on", "due_date"))
+
+    tax_code = None
+    if "tax_code" in update_data:
+        tax_code = _normalize_optional_string(update_data.get("tax_code"))
+        _set_or_clear_string_aliases(extracted, tax_code, ("tax_code", "tax_type"))
+
+    vat_number = None
+    if "vat_number" in update_data:
+        vat_number = _normalize_optional_string(update_data.get("vat_number"))
+        _set_or_clear_string_aliases(extracted, vat_number, ("vat_number", "vat_no", "tax_number"))
+
+    tax_value = None
+    if "tax" in update_data:
+        raw_tax = update_data.get("tax")
+        if raw_tax is None:
+            tax_value = None
+        elif isinstance(raw_tax, (int, float)):
+            if not math.isfinite(float(raw_tax)):
+                raise HTTPException(status_code=422, detail="tax must be a finite number when numeric")
+            tax_value = float(raw_tax)
+        else:
+            normalized_tax = _normalize_optional_string(str(raw_tax))
+            if normalized_tax is None:
+                tax_value = None
+            else:
+                try:
+                    parsed_tax = float(normalized_tax)
+                    if not math.isfinite(parsed_tax):
+                        raise ValueError("non-finite tax")
+                    tax_value = parsed_tax
+                except ValueError:
+                    tax_value = normalized_tax
+        _set_or_clear_json_aliases(extracted, tax_value, ("tax",))
+
+    _apply_invoice_container_overrides(
+        extracted,
+        vendor=vendor if "vendor" in update_data else _MISSING,
+        category=category if "category" in update_data else _MISSING,
+        date=date_value if "date" in update_data else _MISSING,
+        description=description if "description" in update_data else _MISSING,
+        invoice_number=invoice_number if "invoice_number" in update_data else _MISSING,
+        due_on=due_on if "due_on" in update_data else _MISSING,
+        tax_value=tax_value if "tax" in update_data else _MISSING,
+        tax_code=tax_code if "tax_code" in update_data else _MISSING,
+        vat_number=vat_number if "vat_number" in update_data else _MISSING,
+    )
 
     db_task.extracted_data = extracted
 
@@ -757,6 +983,7 @@ async def delete_task(
 
     docs_deleted = 0
     docs_unlinked = 0
+    orphan_docs_deleted = 0
     doc_ids_from_tasks: set[UUID] = set()
     for task in tasks_to_delete:
         for raw_doc_id in _collect_evidence_document_ids(task.extracted_data):
@@ -816,6 +1043,41 @@ async def delete_task(
                 doc.task_id = None
                 docs_unlinked += 1
 
+    # Sweep historical orphan finance docs for this business profile
+    # (task_id is null and no active task references the doc id).
+    if db_task.business_profile_id:
+        orphan_docs_res = await db.execute(
+            select(FinanceDocument).where(
+                FinanceDocument.business_profile_id == db_task.business_profile_id,
+                FinanceDocument.task_id.is_(None),
+            )
+        )
+        orphan_docs = orphan_docs_res.scalars().all()
+        for doc in orphan_docs:
+            doc_id_text = str(doc.id)
+            active_ref_res = await db.execute(
+                select(Task.id)
+                .where(
+                    Task.deleted_at.is_(None),
+                    cast(Task.extracted_data, String).contains(doc_id_text),
+                )
+                .limit(1)
+            )
+            if active_ref_res.scalar_one_or_none() is not None:
+                continue
+
+            deleted = await supabase_storage_service.delete_object(bucket=doc.bucket, key=doc.storage_key)
+            if deleted:
+                await db.delete(doc)
+                orphan_docs_deleted += 1
+            else:
+                logger.warning(
+                    "Failed to delete orphan finance document object: doc_id=%s bucket=%s key=%s",
+                    doc_id_text,
+                    doc.bucket,
+                    doc.storage_key,
+                )
+
     if hard_delete:
         # Permanently delete all tasks
         for task in tasks_to_delete:
@@ -830,6 +1092,7 @@ async def delete_task(
             "tool_artifacts_deleted": tool_artifacts_deleted,
             "documents_deleted": docs_deleted,
             "documents_unlinked": docs_unlinked,
+            "orphan_documents_deleted": orphan_docs_deleted,
             "cascade_deleted": cascade_deleted,
             "total_deleted": len(tasks_to_delete)
         }
@@ -853,6 +1116,7 @@ async def delete_task(
             "tool_artifacts_deleted": tool_artifacts_deleted,
             "documents_deleted": docs_deleted,
             "documents_unlinked": docs_unlinked,
+            "orphan_documents_deleted": orphan_docs_deleted,
             "cascade_deleted": cascade_deleted,
             "total_deleted": len(tasks_to_delete)
         }

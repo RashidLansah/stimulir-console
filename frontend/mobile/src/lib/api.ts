@@ -12,6 +12,8 @@ import type {
   GrowthLead,
   GrowthPlaybook,
   GrowthExperiment,
+  GrowthArtifact,
+  GrowthPersona,
   GrowthProject,
   GrowthSignal,
   GrowthSignalInsight,
@@ -456,6 +458,11 @@ export async function updateTaskDetails(params: {
   category?: string | null;
   date?: string | null;
   description?: string | null;
+  invoice_number?: string | null;
+  due_on?: string | null;
+  tax?: number | null;
+  tax_code?: string | null;
+  vat_number?: string | null;
 }): Promise<Task> {
   const payload: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(params)) {
@@ -539,6 +546,88 @@ export async function fetchGrowthExperiments(params?: {
   if (params?.businessProfileId) qs.set('business_profile_id', params.businessProfileId);
   const suffix = qs.toString() ? `?${qs.toString()}` : '';
   return authFetch(`/api/v1/growth/experiments${suffix}`);
+}
+
+export async function fetchGrowthArtifacts(params?: {
+  leadId?: string;
+  icpId?: string;
+  playbookId?: string;
+  status?: string;
+  artifactType?: string;
+  businessProfileId?: string;
+}): Promise<GrowthArtifact[]> {
+  const qs = new URLSearchParams();
+  if (params?.leadId) qs.set('lead_id', params.leadId);
+  if (params?.icpId) qs.set('icp_id', params.icpId);
+  if (params?.playbookId) qs.set('playbook_id', params.playbookId);
+  if (params?.status) qs.set('status', params.status);
+  if (params?.artifactType) qs.set('artifact_type', params.artifactType);
+  if (params?.businessProfileId) qs.set('business_profile_id', params.businessProfileId);
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  return authFetch(`/api/v1/growth/artifacts${suffix}`);
+}
+
+export async function fetchGrowthPersonas(params?: {
+  includeDefaults?: boolean;
+  businessProfileId?: string;
+}): Promise<GrowthPersona[]> {
+  const qs = new URLSearchParams({
+    include_defaults: String(params?.includeDefaults ?? true),
+  });
+  if (params?.businessProfileId) qs.set('business_profile_id', params.businessProfileId);
+  return authFetch(`/api/v1/growth/personas?${qs.toString()}`);
+}
+
+export async function createGrowthExperiment(payload: Record<string, unknown>): Promise<GrowthExperiment> {
+  return authFetch('/api/v1/growth/experiments', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function generateGrowthExperimentSociety(payload: {
+  name: string;
+  description?: string;
+  hypothesis?: string;
+  artifact_ids?: string[];
+  persona_ids?: string[];
+  platforms?: string[];
+  regions?: string[];
+}): Promise<{
+  persona_distribution: Record<string, number>;
+  platform_weights: Record<string, number>;
+  society_node_count?: number;
+}> {
+  return authFetch('/api/v1/growth/experiments/generate-society', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function updateGrowthExperiment(
+  experimentId: string,
+  payload: Record<string, unknown>
+): Promise<GrowthExperiment> {
+  return authFetch(`/api/v1/growth/experiments/${encodeURIComponent(experimentId)}`, {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function runGrowthExperiment(params: {
+  experimentId: string;
+  businessProfileId?: string;
+}): Promise<{ success: boolean; message: string; task_id?: string }> {
+  const qs = new URLSearchParams();
+  if (params.businessProfileId) qs.set('business_profile_id', params.businessProfileId);
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  return authFetch(`/api/v1/growth/experiments/${encodeURIComponent(params.experimentId)}/run${suffix}`, {
+    method: 'POST',
+  });
+}
+
+export async function fetchGrowthExperimentResults(experimentId: string): Promise<Record<string, unknown>> {
+  return authFetch(`/api/v1/growth/experiments/${encodeURIComponent(experimentId)}/results`);
 }
 
 export async function fetchGrowthPlaybooks(params?: {
@@ -872,6 +961,23 @@ export async function connectIntegration(params: {
   });
 }
 
+export async function completeIntegrationCallback(params: {
+  provider: string;
+  businessProfileId: string;
+  connectionId?: string;
+}): Promise<{ message: string; integration?: IntegrationConnection }> {
+  const qs = new URLSearchParams({
+    provider: params.provider,
+    business_profile_id: params.businessProfileId,
+  });
+  if (params.connectionId) {
+    qs.set('connection_id', params.connectionId);
+  }
+  return authFetch(`/api/v1/integrations/callback?${qs.toString()}`, {
+    method: 'POST',
+  });
+}
+
 export async function startMailOAuth(params: {
   provider: 'gmail' | 'outlook';
   businessProfileId: string;
@@ -889,7 +995,13 @@ export async function startMailOAuth(params: {
 export async function fetchMailOAuthStatus(params: {
   provider: 'gmail' | 'outlook';
   businessProfileId: string;
-}): Promise<{ status: string; connected_email?: string | null }> {
+}): Promise<{
+  status: string;
+  connected_email?: string | null;
+  owner_user_id?: string | null;
+  owner_email?: string | null;
+  ownership_scope?: 'user' | 'business' | string;
+}> {
   const qs = new URLSearchParams({
     business_profile_id: params.businessProfileId,
   });

@@ -182,6 +182,124 @@ def test_tool_mail_authorize_url_proxies(monkeypatch):
     app.dependency_overrides.clear()
 
 
+def test_tool_mail_oauth_status_returns_connected_for_current_user_owner(monkeypatch):
+    from app.api.v1 import tool_mail
+
+    monkeypatch.setattr(tool_mail, "check_business_access", AsyncMock(return_value=None))
+    monkeypatch.setattr(tool_mail, "_assert_mail_provider_access", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        tool_mail,
+        "_mailcli_get",
+        AsyncMock(
+            return_value={
+                "status": "connected",
+                "connected_email": "owner@example.com",
+                "owner_user_id": TEST_USER_ID,
+                "owner_email": "owner@example.com",
+                "ownership_scope": "user",
+            }
+        ),
+    )
+
+    app = FastAPI()
+    app.dependency_overrides[deps.get_current_user] = _fake_user
+    app.include_router(tool_mail.router, prefix="/api/v1/tool-mail")
+
+    with TestClient(app) as client:
+        resp = client.get(
+            "/api/v1/tool-mail/oauth/gmail/status",
+            headers={"Authorization": "Bearer test"},
+            params={"business_profile_id": TEST_BP_ID},
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["status"] == "connected"
+        assert body["connected_email"] == "owner@example.com"
+        assert body["owner_user_id"] == TEST_USER_ID
+        assert body["ownership_scope"] == "user"
+
+    app.dependency_overrides.clear()
+
+
+def test_tool_mail_oauth_status_falls_back_to_current_user_when_owner_missing_and_probe_leaks(monkeypatch):
+    from app.api.v1 import tool_mail
+
+    monkeypatch.setattr(tool_mail, "check_business_access", AsyncMock(return_value=None))
+    monkeypatch.setattr(tool_mail, "_assert_mail_provider_access", AsyncMock(return_value=None))
+    mailcli_get = AsyncMock(
+        side_effect=[
+            {
+                "status": "connected",
+                "connected_email": "shared@example.com",
+            },
+            {
+                "status": "connected",
+                "connected_email": "shared@example.com",
+            },
+        ]
+    )
+    monkeypatch.setattr(tool_mail, "_mailcli_get", mailcli_get)
+
+    app = FastAPI()
+    app.dependency_overrides[deps.get_current_user] = _fake_user
+    app.include_router(tool_mail.router, prefix="/api/v1/tool-mail")
+
+    with TestClient(app) as client:
+        resp = client.get(
+            "/api/v1/tool-mail/oauth/gmail/status",
+            headers={"Authorization": "Bearer test"},
+            params={"business_profile_id": TEST_BP_ID},
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["status"] == "connected"
+        assert body["connected_email"] == "shared@example.com"
+        assert body["owner_user_id"] == TEST_USER_ID
+        assert body["ownership_scope"] == "user"
+        assert mailcli_get.await_count == 2
+
+    app.dependency_overrides.clear()
+
+
+def test_tool_mail_oauth_status_treats_connected_without_owner_as_user_when_probe_clean(monkeypatch):
+    from app.api.v1 import tool_mail
+
+    monkeypatch.setattr(tool_mail, "check_business_access", AsyncMock(return_value=None))
+    monkeypatch.setattr(tool_mail, "_assert_mail_provider_access", AsyncMock(return_value=None))
+    mailcli_get = AsyncMock(
+        side_effect=[
+            {
+                "status": "connected",
+                "connected_email": "mine@example.com",
+            },
+            {
+                "status": "not_connected",
+            },
+        ]
+    )
+    monkeypatch.setattr(tool_mail, "_mailcli_get", mailcli_get)
+
+    app = FastAPI()
+    app.dependency_overrides[deps.get_current_user] = _fake_user
+    app.include_router(tool_mail.router, prefix="/api/v1/tool-mail")
+
+    with TestClient(app) as client:
+        resp = client.get(
+            "/api/v1/tool-mail/oauth/gmail/status",
+            headers={"Authorization": "Bearer test"},
+            params={"business_profile_id": TEST_BP_ID},
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["status"] == "connected"
+        assert body["connected_email"] == "mine@example.com"
+        assert body["owner_user_id"] == TEST_USER_ID
+        assert body["ownership_scope"] == "user"
+        assert mailcli_get.await_count == 2
+
+    app.dependency_overrides.clear()
+
+
 def test_tool_accounting_authorize_url_proxies(monkeypatch):
     from app.api.v1 import tool_accounting
 

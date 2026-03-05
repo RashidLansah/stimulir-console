@@ -81,6 +81,11 @@ def _detect_google_blocked_reason(final_url: str | None, page_html: str | None) 
     url = (final_url or "").lower()
     html = (page_html or "").lower()
 
+    # Google often shows this when automation/browser fingerprint is blocked.
+    # This is not a credential typo and should not be surfaced as invalid credentials.
+    if "this browser or app may not be secure" in html:
+        return "waf_block"
+
     if "accounts.google.com" in url:
         if (
             "/challenge/" in url
@@ -264,15 +269,30 @@ async def _create_google_session(business_profile_id: str, cookies: Optional[lis
     pw = await _get_playwright()
     browser = await pw.chromium.launch(
         headless=False,
+        ignore_default_args=["--enable-automation"],
         args=[
             "--no-sandbox",
             "--disable-setuid-sandbox",
             "--disable-dev-shm-usage",
             "--disable-gpu",
-            "--window-size=1280,800",
+            "--window-size=1920,1080",
+            "--start-maximized",
+            "--disable-blink-features=AutomationControlled",
         ],
     )
-    context = await browser.new_context(viewport={"width": 1280, "height": 800})
+    context = await browser.new_context(
+        viewport=None,
+        locale="en-GB",
+        timezone_id="Europe/London",
+        user_agent=(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/133.0.0.0 Safari/537.36"
+        ),
+    )
+    await context.add_init_script(
+        "Object.defineProperty(navigator, 'webdriver', { get: () => undefined });"
+    )
     if cookies:
         try:
             await context.add_cookies(cookies)
@@ -1303,15 +1323,21 @@ def _render_takeover_page_google(session_id: str) -> str:
       .actions { display:flex; gap: 8px; flex-wrap: wrap; }
       .btn { border: 1px solid rgba(15,23,42,0.14); background: #fff; border-radius: 10px; padding: 9px 12px; cursor: pointer; font-weight: 600; }
       .btn.primary { border-color: rgba(201,160,122,0.45); background: rgba(201,160,122,0.14); }
-      .main { flex: 1; display: grid; grid-template-columns: 360px 1fr; gap: 12px; padding: 12px; }
+      .main { flex: 1; display: flex; flex-direction: column; gap: 10px; padding: 10px; min-height: 0; }
       .card { border: 1px solid rgba(15,23,42,0.12); border-radius: 12px; overflow: hidden; background: #fff; }
       .card .hd { padding: 10px 12px; border-bottom: 1px solid rgba(15,23,42,0.10); font-weight: 700; }
       .card .bd { padding: 12px; font-size: 13px; color: #111827; }
-      .status { margin-top: 10px; font-size: 12px; color: #6b7280; }
-      iframe { width: 100%; height: calc(100vh - 108px); border: 0; background: #0b1220; }
+      .guide .hd { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+      .guide-toggle { padding: 6px 10px; border-radius: 8px; font-size: 12px; }
+      .guide-status { padding: 10px 12px; border-top: 1px solid rgba(15,23,42,0.10); background: rgba(15,23,42,0.02); }
+      .guide.collapsed .bd { display: none; }
+      .guide.collapsed .guide-status { border-top: 0; }
+      .remote { flex: 1; display: flex; flex-direction: column; min-height: 0; }
+      .status { font-size: 12px; color: #6b7280; }
+      .guide-status .status + .status { margin-top: 4px; }
+      iframe { width: 100%; flex: 1; min-height: 420px; border: 0; background: #0b1220; }
       @media (max-width: 980px) {
-        .main { grid-template-columns: 1fr; }
-        iframe { height: 65vh; }
+        iframe { min-height: 58vh; }
       }
     </style>
   </head>
@@ -1328,17 +1354,23 @@ def _render_takeover_page_google(session_id: str) -> str:
         </div>
       </div>
       <div class="main">
-        <div class="card">
-          <div class="hd">Takeover steps</div>
-          <div class="bd">
+        <div class="card guide collapsed" id="guideCard">
+          <div class="hd">
+            <span>Manual Google login (recommended)</span>
+            <button class="btn guide-toggle" id="btnGuideToggle" type="button" aria-expanded="false">Show steps</button>
+          </div>
+          <div class="bd" id="guideBody">
             1. Sign in to your Google account in the remote browser.<br/>
             2. Open Gmail/Calendar to confirm the authenticated session.<br/>
             3. Click <strong>Snapshot session</strong>.<br/>
             4. Return to Stimulir and click <strong>Resume Automation</strong>.
+          </div>
+          <div class="guide-status">
+            <div class="status">Assisted credential fill is disabled for Google to reduce anti-bot challenges.</div>
             <div class="status" id="status">Status: loading…</div>
           </div>
         </div>
-        <div class="card">
+        <div class="card remote">
           <div class="hd">Remote browser</div>
           <iframe id="vncFrame"></iframe>
         </div>
@@ -1349,8 +1381,17 @@ def _render_takeover_page_google(session_id: str) -> str:
       const NOVNC_PORT = __NOVNC_PORT__;
       const statusEl = document.getElementById('status');
       const vnc = document.getElementById('vncFrame');
+      const guideCard = document.getElementById('guideCard');
+      const guideToggleBtn = document.getElementById('btnGuideToggle');
       const baseHost = window.location.hostname;
       let statusTimer = null;
+
+      function setGuideCollapsed(collapsed) {
+        if (!guideCard || !guideToggleBtn) return;
+        guideCard.classList.toggle('collapsed', collapsed);
+        guideToggleBtn.textContent = collapsed ? 'Show steps' : 'Hide steps';
+        guideToggleBtn.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+      }
 
       function stopPolling() {
         if (statusTimer) {
@@ -1428,6 +1469,13 @@ def _render_takeover_page_google(session_id: str) -> str:
 
       document.getElementById('btnRefresh').addEventListener('click', refreshStatus);
       document.getElementById('btnDone').addEventListener('click', complete);
+      if (guideToggleBtn && guideCard) {
+        guideToggleBtn.addEventListener('click', () => {
+          const collapsed = guideCard.classList.contains('collapsed');
+          setGuideCollapsed(!collapsed);
+        });
+      }
+      setGuideCollapsed(true);
       ensureRemoteOpen();
       refreshStatus();
       statusTimer = setInterval(refreshStatus, 5000);
@@ -1473,6 +1521,8 @@ async def session_view(session_id: str) -> str:
     if not sess:
         raise HTTPException(status_code=404, detail="session not found")
     await _ensure_not_expired(sess)
+    if sess.provider == "google":
+        return _render_takeover_page_google(session_id)
     return _render_takeover_page_v2(session_id, sess.provider)
 
 
@@ -1568,6 +1618,8 @@ async def assisted_login(session_id: str, req: AssistedLoginRequest) -> Assisted
         except Exception:
             pass
 
+        target_email = (req.email or "").strip().lower()
+
         pass_loc = sess.page.locator("input[type='password'], input[name='Passwd'], input[name*='password' i]").first
         password_ready = False
         try:
@@ -1575,6 +1627,33 @@ async def assisted_login(session_id: str, req: AssistedLoginRequest) -> Assisted
             password_ready = True
         except Exception:
             password_ready = False
+
+        # If Google has pre-selected a different account, entering the right password for
+        # the wrong account looks exactly like "invalid credentials". Force identifier flow.
+        if password_ready and target_email:
+            page_text = ""
+            try:
+                page_text = (await sess.page.inner_text("body") or "").lower()
+            except Exception:
+                page_text = ""
+            if target_email not in page_text:
+                switched_to_identifier = False
+                try:
+                    await sess.page.get_by_text(re.compile(r"(use another account|not you\\?)", re.I)).first.click(timeout=4_000)
+                    switched_to_identifier = True
+                except Exception:
+                    switched_to_identifier = False
+
+                if switched_to_identifier:
+                    password_ready = False
+                else:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=(
+                            "Google account chooser appears to be on a different account. "
+                            "Use 'Back to Google' in remote browser and choose 'Use another account', then retry."
+                        ),
+                    )
 
         if not password_ready:
             email_loc = sess.page.locator("input[type='email'], input[name='identifier'], input#identifierId").first

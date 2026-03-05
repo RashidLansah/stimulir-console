@@ -585,6 +585,9 @@ export function WorkerStatusPopover({
     const handlePointerDown = (event: MouseEvent | TouchEvent) => {
       const target = event.target as Node | null;
       if (!target) return;
+      if (target instanceof Element && target.closest('[data-sim-results-overlay="true"]')) {
+        return;
+      }
       if (panelRef.current && !panelRef.current.contains(target)) {
         onClose();
       }
@@ -1979,7 +1982,7 @@ export function FullscreenLiveModal({ isOpen, onClose }: FullscreenLiveModalProp
   );
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center backdrop-blur-sm bg-black/60">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-transparent">
       <div
         ref={modalRef}
         className="relative w-full max-w-5xl mx-4 bg-card rounded-2xl shadow-2xl border border-border overflow-hidden"

@@ -18,6 +18,83 @@ cleanup() {
 }
 trap cleanup EXIT
 
+hydrate_runtime_secrets_from_aws() {
+    if [ "${EXECUTION_ENGINE_ENABLE_AWS_SECRET_HYDRATION:-true}" != "true" ]; then
+        return 0
+    fi
+
+    if [ -z "${AWS_SECRETS_MANAGER_SECRET_IDS:-}" ]; then
+        return 0
+    fi
+
+    local runtime_env_file="/tmp/execution_engine_runtime_secrets.env"
+    if ! python3 > "$runtime_env_file" <<'PY'
+import json
+import os
+import shlex
+import sys
+
+import boto3
+
+region = os.getenv("AWS_REGION", "eu-west-2")
+raw_ids = os.getenv("AWS_SECRETS_MANAGER_SECRET_IDS", "")
+secret_ids = [s.strip() for s in raw_ids.split(",") if s.strip()]
+if not secret_ids:
+    raise SystemExit(0)
+
+client = boto3.client("secretsmanager", region_name=region)
+merged = {}
+for secret_id in secret_ids:
+    try:
+        payload = (client.get_secret_value(SecretId=secret_id).get("SecretString") or "").strip()
+    except Exception:
+        continue
+
+    if not payload or payload == "None":
+        continue
+
+    parsed = {}
+    try:
+        obj = json.loads(payload)
+        if isinstance(obj, dict):
+            parsed = {str(k): "" if v is None else str(v) for k, v in obj.items()}
+    except json.JSONDecodeError:
+        for raw_line in payload.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            parsed[key.strip()] = value.strip().strip("\"'")
+
+    merged.update(parsed)
+
+for key, value in merged.items():
+    if not key:
+        continue
+    if value is None:
+        continue
+    value = str(value)
+    if not value.strip():
+        continue
+    print(f"{key}={shlex.quote(value)}")
+PY
+    then
+        echo "WARN: failed to hydrate runtime secrets from AWS Secrets Manager"
+        return 0
+    fi
+
+    if [ -s "$runtime_env_file" ]; then
+        set -a
+        # shellcheck disable=SC1090
+        source "$runtime_env_file"
+        set +a
+        echo "INFO: loaded runtime secrets from AWS Secrets Manager for embedded tools"
+    fi
+}
+
+# Ensure embedded tool OAuth/client credentials are available after restarts.
+hydrate_runtime_secrets_from_aws
+
 # Start Xvfb (virtual framebuffer) in background
 Xvfb :99 -screen 0 1920x1080x24 -ac +extension GLX +render -noreset &
 XVFB_PID=$!

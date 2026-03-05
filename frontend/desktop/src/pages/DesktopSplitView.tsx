@@ -428,6 +428,11 @@ function buildTaskEditCapabilities(task: Task): TaskEditCapabilities {
       currency: { editable: false, reason: financeFieldReason },
       category: { editable: false, reason: financeFieldReason },
       date: { editable: false, reason: financeFieldReason },
+      invoiceNumber: { editable: false, reason: financeFieldReason },
+      dueOn: { editable: false, reason: financeFieldReason },
+      tax: { editable: false, reason: financeFieldReason },
+      taxCode: { editable: false, reason: financeFieldReason },
+      vatNumber: { editable: false, reason: financeFieldReason },
       leadName: { editable: true },
       leadCompany: { editable: true },
       leadTitle: { editable: true },
@@ -455,6 +460,11 @@ function buildTaskEditCapabilities(task: Task): TaskEditCapabilities {
       currency: { editable: false, reason: readOnlyReason },
       category: { editable: false, reason: readOnlyReason },
       date: { editable: false, reason: readOnlyReason },
+      invoiceNumber: { editable: false, reason: readOnlyReason },
+      dueOn: { editable: false, reason: readOnlyReason },
+      tax: { editable: false, reason: readOnlyReason },
+      taxCode: { editable: false, reason: readOnlyReason },
+      vatNumber: { editable: false, reason: readOnlyReason },
       leadName: { editable: false, reason: readOnlyReason },
       leadCompany: { editable: false, reason: readOnlyReason },
       leadTitle: { editable: false, reason: readOnlyReason },
@@ -475,6 +485,11 @@ function buildTaskEditCapabilities(task: Task): TaskEditCapabilities {
     category: { editable: false, reason: readOnlyReason },
     date: { editable: false, reason: readOnlyReason },
     description: { editable: false, reason: readOnlyReason },
+    invoiceNumber: { editable: false, reason: readOnlyReason },
+    dueOn: { editable: false, reason: readOnlyReason },
+    tax: { editable: false, reason: readOnlyReason },
+    taxCode: { editable: false, reason: readOnlyReason },
+    vatNumber: { editable: false, reason: readOnlyReason },
     leadName: { editable: false, reason: readOnlyReason },
     leadCompany: { editable: false, reason: readOnlyReason },
     leadTitle: { editable: false, reason: readOnlyReason },
@@ -511,6 +526,7 @@ async function fetchTaskById(taskId: string, accessToken: string, activeProfileI
 const getKanbanStatus = (task: Task): KanbanStatus | null => {
   if (task.status === 'failed') return 'failed';
   if (task.status === 'leased') return 'leased';
+  if (task.status === 'completed' || task.status === 'booked') return null;
 
   const needsContextTag = task.tags?.includes('needs_context');
   const needsReauthTag = task.tags?.includes('needs_reauth');
@@ -1677,6 +1693,11 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
     if (!isEngineeringTask(task)) {
       payload.amount = draft.amount;
       payload.currency = draft.currency;
+      payload.invoice_number = draft.invoiceNumber;
+      payload.due_on = draft.dueOn;
+      payload.tax = draft.tax;
+      payload.tax_code = draft.taxCode;
+      payload.vat_number = draft.vatNumber;
     }
     const response = await apiClient.patch(`/api/v1/tasks/${task.id}/details`, payload);
 
@@ -2610,7 +2631,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
                 initial={{ opacity: 0 }}
                 animate={{ opacity: 1 }}
                 exit={{ opacity: 0 }}
-                className="fixed inset-0 z-40 bg-black/20"
+                className="fixed inset-0 z-40 bg-transparent"
                 onClick={() => setIsPanelOpen(false)}
               />
               <motion.div

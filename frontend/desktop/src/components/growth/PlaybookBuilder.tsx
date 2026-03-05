@@ -460,7 +460,7 @@ export function PlaybookBuilder({ onSelectPlaybook, compact = false }: PlaybookB
 
       {/* Generate with AI Modal */}
       {showGenerateModal && (
-        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+        <div className="fixed inset-0 z-50 bg-transparent flex items-center justify-center p-4">
           <div className="bg-card border border-border rounded-xl p-5 sm:p-6 w-full max-w-lg max-h-[90vh] overflow-y-auto">
             <div className="flex items-center gap-3 mb-4">
               <div className="p-2 bg-gradient-to-r from-purple-500/20 to-blue-500/20 rounded-lg">
@@ -593,7 +593,7 @@ export function PlaybookBuilder({ onSelectPlaybook, compact = false }: PlaybookB
 
       {/* Playbook Detail Panel */}
       {selectedPlaybook && (
-        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+        <div className="fixed inset-0 z-50 bg-transparent flex items-center justify-center p-4">
           <div className="bg-card border border-border rounded-xl w-full max-w-4xl max-h-[90vh] overflow-hidden flex flex-col">
             {/* Header */}
             <div className="flex items-start justify-between gap-3 p-4 border-b border-border">

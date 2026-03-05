@@ -72,7 +72,7 @@ class Settings(BaseSettings):
     # Accounting provider routing:
     # - nango: use Nango integration flow
     # - tool: use internal accountingcli flow
-    ACCOUNTING_XERO_SOURCE: str = "nango"
+    ACCOUNTING_XERO_SOURCE: str = "tool"
     ACCOUNTING_PROVIDER_QUICKBOOKS_SOURCE: str = "tool"
     ACCOUNTING_PROVIDER_FREE_AGENT_SOURCE: str = "tool"
 

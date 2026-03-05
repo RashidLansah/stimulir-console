@@ -119,6 +119,7 @@ function matchesOpsDomain(task: Task, opsDomain: OpsDomain): boolean {
 function getKanbanStatus(task: Task): 'pending' | 'needs_context' | 'approved' | 'rejected' | 'leased' | 'failed' | null {
   if (task.status === 'failed') return 'failed';
   if (task.status === 'leased') return 'leased';
+  if (task.status === 'completed' || task.status === 'booked') return null;
 
   const needsContextTag = task.tags?.includes('needs_context');
   const needsReauthTag = task.tags?.includes('needs_reauth');

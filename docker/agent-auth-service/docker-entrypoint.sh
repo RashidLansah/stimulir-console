@@ -15,6 +15,13 @@ cleanup() {
 trap cleanup EXIT
 
 # Virtual display (headed Chromium runs against this display)
+# Defensive cleanup for stale lock files after abrupt container restarts.
+if [ -f /tmp/.X99-lock ]; then
+  rm -f /tmp/.X99-lock
+fi
+if [ -S /tmp/.X11-unix/X99 ]; then
+  rm -f /tmp/.X11-unix/X99
+fi
 Xvfb :99 -screen 0 1920x1080x24 -ac +extension GLX +render -noreset &
 XVFB_PID=$!
 export DISPLAY=:99

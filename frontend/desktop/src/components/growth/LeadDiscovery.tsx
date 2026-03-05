@@ -406,7 +406,7 @@ export function LeadDiscovery({ onSelectLead, compact = false }: LeadDiscoveryPr
 
         {/* ICP Form */}
         {showICPForm && (
-          <div className="mb-4 p-4 bg-secondary/30 rounded-lg space-y-3">
+          <div className="mb-4 p-4 bg-card border border-border rounded-lg space-y-3">
             <input
               type="text"
               placeholder="ICP Name (e.g., Enterprise CFO)"
@@ -531,7 +531,7 @@ export function LeadDiscovery({ onSelectLead, compact = false }: LeadDiscoveryPr
 
       {/* Lead Form Modal */}
       {showLeadForm && (
-        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+        <div className="fixed inset-0 z-50 bg-transparent flex items-center justify-center p-4">
           <div className="bg-card border border-border rounded-xl p-6 w-full max-w-md">
             <h3 className="text-lg font-semibold mb-4">Add New Lead</h3>
             <div className="space-y-3">
@@ -683,7 +683,7 @@ export function LeadDiscovery({ onSelectLead, compact = false }: LeadDiscoveryPr
       {showAIGenerateModal && (
         <>
           <div
-            className="fixed inset-0 bg-black/50 z-50"
+            className="fixed inset-0 bg-transparent z-50"
             onClick={() => setShowAIGenerateModal(false)}
           />
           <div className="fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-full max-w-lg bg-card border border-border rounded-xl shadow-2xl z-50 p-6">
@@ -797,7 +797,7 @@ export function LeadDiscovery({ onSelectLead, compact = false }: LeadDiscoveryPr
       {editingICP && (
         <>
           <div
-            className="fixed inset-0 bg-black/50 z-50"
+            className="fixed inset-0 bg-transparent z-50"
             onClick={() => setEditingICP(null)}
           />
           <div className="fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-full max-w-lg bg-card border border-border rounded-xl shadow-2xl z-50 p-6 max-h-[90vh] overflow-y-auto">

@@ -1,13 +1,41 @@
 import pytest
+from uuid import uuid4
 
 from app.services import finance_ingestion
 from app.services.finance_ingestion import (
+    _build_mail_invoice_details_candidate,
     _extract_bucket_key_from_storage_url,
     _extract_date_hints_from_query_text,
+    _extract_invoice_details,
     _build_ingestion_decision,
     _match_accounting_invoice_rows,
     _summarize_mail_provider_matches,
 )
+
+
+class _ScalarResult:
+    def __init__(self, value):
+        self._value = value
+
+    def scalar_one_or_none(self):
+        return self._value
+
+
+class _FakeDb:
+    def __init__(self, values):
+        self._values = list(values)
+        self.calls = 0
+
+    async def execute(self, _query):
+        idx = self.calls
+        self.calls += 1
+        value = self._values[idx] if idx < len(self._values) else None
+        return _ScalarResult(value)
+
+
+class _FakeConnection:
+    def __init__(self, connection_id: str):
+        self.connection_id = connection_id
 
 
 def test_mail_summary_counts_url_attachments_and_detects_fx_signal():
@@ -44,6 +72,307 @@ def test_mail_summary_counts_url_attachments_and_detects_fx_signal():
     assert summary["fx_instances"][0]["expected_currency"] == "GBP"
     assert summary["fx_instances"][0]["observed_currency"] == "USD"
     assert 18.56 in summary["candidate_amounts"]
+
+
+def test_build_mail_invoice_details_candidate_extracts_invoice_number_from_attachment_filename():
+    extracted = {
+        "vendor_name": "Anthropic, PBC",
+        "amount": "90.00",
+        "currency": "GBP",
+    }
+    match = {
+        "provider_message_id": "m-1",
+        "subject": "Your receipt from Anthropic, PBC #2317-3913-2530",
+        "snippet": "Thanks for your payment",
+        "received_at": "1766625952000",
+        "attachments": [
+            {
+                "filename": "Invoice-NOWKFMFY-0007.pdf",
+                "content_type": "application/pdf",
+            }
+        ],
+    }
+    relevance = finance_ingestion._mail_match_relevance(
+        extracted=extracted,
+        provider="gmail",
+        match=match,
+    )
+
+    details = _build_mail_invoice_details_candidate(
+        extracted=extracted,
+        match=match,
+        relevance=relevance,
+    )
+
+    assert details["invoice_number"] == "NOWKFMFY-0007"
+    assert details["vendor_name"] == "Anthropic, PBC"
+    assert details["currency"] == "GBP"
+    assert details["amount_found"] == 90.0
+    assert isinstance(details.get("attachments"), list)
+
+
+def test_mail_summary_uses_email_body_for_amount_and_relevance_without_attachment():
+    extracted = {
+        "vendor_name": "Apple",
+        "amount": "49.99",
+        "currency": "GBP",
+    }
+    matches = [
+        {
+            "provider_message_id": "m-body-1",
+            "subject": "Invoice for Apple LinkedIn Premium",
+            "snippet": "Your Apple invoice is available",
+            "body_text": "Invoice amount GBP 49.99. Invoice number APL-INV-4999.",
+            "attachments": [],
+        }
+    ]
+
+    summary = _summarize_mail_provider_matches(
+        extracted=extracted,
+        provider="gmail",
+        matches=matches,
+    )
+
+    assert summary["matches"] == 1
+    assert summary["attachments"] == 0
+    assert summary["relevant_matches"] == 1
+    assert summary["relevant_attachments"] == 0
+    assert 49.99 in summary["candidate_amounts"]
+
+
+def test_mail_summary_allows_body_only_vendor_invoice_when_amount_not_present_in_text():
+    extracted = {
+        "vendor_name": "Apple",
+        "amount": "49.99",
+        "currency": "GBP",
+    }
+    matches = [
+        {
+            "provider_message_id": "m-body-2",
+            "subject": "Apple invoice for LinkedIn Premium",
+            "snippet": "Invoice generated and ready to view online.",
+            "attachments": [],
+        }
+    ]
+
+    summary = _summarize_mail_provider_matches(
+        extracted=extracted,
+        provider="gmail",
+        matches=matches,
+    )
+
+    assert summary["matches"] == 1
+    assert summary["attachments"] == 0
+    assert summary["relevant_matches"] == 1
+    assert summary["relevant_attachments"] == 0
+
+
+def test_mail_message_evidence_pdf_renders_valid_pdf_header():
+    pdf = finance_ingestion._mail_message_evidence_pdf(
+        {
+            "provider_message_id": "m-pdf",
+            "subject": "Invoice for Apple",
+            "snippet": "Invoice amount GBP 49.99",
+            "body_text": "Invoice number APL-INV-4999",
+        },
+        provider="gmail",
+        provider_message_id="m-pdf",
+    )
+    assert isinstance(pdf, bytes)
+    assert pdf.startswith(b"%PDF-")
+
+
+def test_build_mail_invoice_details_candidate_extracts_tax_fields_from_email_body():
+    extracted = {
+        "vendor_name": "Acme Ltd",
+        "amount": "120.00",
+        "currency": "GBP",
+    }
+    match = {
+        "provider_message_id": "m-tax",
+        "subject": "Invoice INV-120 from Acme",
+        "snippet": "Please find your invoice",
+        "body_text": (
+            "Invoice number INV-120. VAT Number: GB123456789. "
+            "Tax code: OUTPUT2. Tax amount GBP 20.00."
+        ),
+        "attachments": [],
+    }
+    relevance = finance_ingestion._mail_match_relevance(
+        extracted=extracted,
+        provider="gmail",
+        match=match,
+    )
+
+    details = _build_mail_invoice_details_candidate(
+        extracted=extracted,
+        match=match,
+        relevance=relevance,
+    )
+
+    assert details["tax"] == 20.0
+    assert details["tax_code"] == "OUTPUT2"
+    assert details["vat_number"] == "GB123456789"
+
+
+def test_build_mail_invoice_details_candidate_extracts_gst_number_from_email_text():
+    extracted = {
+        "vendor_name": "Supabase Pte. Ltd.",
+        "amount": "25.00",
+        "currency": "USD",
+    }
+    match = {
+        "provider_message_id": "m-gst",
+        "subject": "New invoice from Supabase Pte. Ltd. (#MZDVRE-00014)",
+        "snippet": (
+            "Invoice from Supabase Pte. Ltd.: $25.00 due Dec 28, 2025. "
+            "Memo: All prices are GST inclusive Singapore GST No: 202005760H"
+        ),
+        "attachments": [],
+    }
+    relevance = finance_ingestion._mail_match_relevance(
+        extracted=extracted,
+        provider="gmail",
+        match=match,
+    )
+
+    details = _build_mail_invoice_details_candidate(
+        extracted=extracted,
+        match=match,
+        relevance=relevance,
+    )
+
+    assert details["vat_number"] == "202005760H"
+
+
+def test_apply_accounting_context_sets_trace_statuses_in_result_meta():
+    extracted: dict[str, object] = {}
+    result_meta = {"accounting": {"provider": "xero", "matched": False, "invoice_matched": False}}
+    ctx = {
+        "provider": "xero",
+        "matched": False,
+        "invoice_matched": False,
+        "account_code_catalog_count": 0,
+        "tax_code_catalog_count": 0,
+        "account_code_catalog_source": None,
+        "tax_code_catalog_source": None,
+        "account_code_catalog_error": None,
+        "tax_code_catalog_error": None,
+        "trace": {
+            "account_code_catalog": "catalog_unavailable",
+            "tax_code_catalog": "catalog_empty",
+            "invoice": "invoice_empty",
+            "invoice_count": 0,
+            "invoice_error": None,
+        },
+    }
+
+    finance_ingestion._apply_accounting_context(
+        extracted=extracted,
+        result_meta=result_meta,
+        ctx=ctx,
+        evidence_doc_ids=[],
+    )
+
+    accounting_meta = result_meta["accounting"]
+    assert accounting_meta["account_code_catalog_status"] == "catalog_unavailable"
+    assert accounting_meta["tax_code_catalog_status"] == "catalog_empty"
+    assert accounting_meta["invoice_status"] == "invoice_empty"
+    assert accounting_meta["trace"]["invoice_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_resolve_active_nango_connection_uses_preferred_connection_when_available():
+    preferred_id = str(uuid4())
+    db = _FakeDb([_FakeConnection(preferred_id)])
+
+    result = await finance_ingestion._resolve_active_nango_connection_id(
+        db,
+        business_profile_id=str(uuid4()),
+        provider="xero",
+        preferred_connection_uuid=uuid4(),
+    )
+
+    assert result == preferred_id
+    assert db.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_resolve_active_nango_connection_skips_tool_accounting_id_without_fallback():
+    db = _FakeDb([_FakeConnection("tool_accounting:xero"), _FakeConnection("nango-live-123")])
+
+    result = await finance_ingestion._resolve_active_nango_connection_id(
+        db,
+        business_profile_id=str(uuid4()),
+        provider="xero",
+        preferred_connection_uuid=uuid4(),
+    )
+
+    assert result is None
+    assert db.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_nango_xero_rows_records_auth_state_when_xero_returns_authentication_unsuccessful(monkeypatch):
+    class _FakeNangoService:
+        async def get_xero_accounts(self, connection_id: str):
+            raise RuntimeError("403 Forbidden AuthenticationUnsuccessful")
+
+        async def get_xero_tax_rates(self, connection_id: str):
+            raise RuntimeError("403 Forbidden AuthenticationUnsuccessful")
+
+        async def get_xero_invoices(self, connection_id: str, page: int = 1):
+            raise RuntimeError("403 Forbidden AuthenticationUnsuccessful")
+
+        async def get_xero_authorized_tenants(self, connection_id: str):
+            return {
+                "configured_tenant_id": "tenant-123",
+                "tenants": [],
+            }
+
+    monkeypatch.setattr(finance_ingestion, "nango_service", _FakeNangoService())
+
+    account_rows, tax_rows, invoice_rows, diagnostics = await finance_ingestion._nango_xero_rows(
+        connection_id="nango-connection-1"
+    )
+
+    assert account_rows == []
+    assert tax_rows == []
+    assert invoice_rows == []
+    assert diagnostics["auth_state"] == "no_authorized_tenants"
+    assert diagnostics["configured_tenant_id"] == "tenant-123"
+    assert diagnostics["authorized_tenants_count"] == 0
+
+
+def test_normalize_account_code_catalog_handles_xero_pascal_case_fields():
+    rows = [
+        {
+            "Code": "400",
+            "Name": "Sales",
+            "Type": "REVENUE",
+            "AccountID": "acc-400",
+        }
+    ]
+    normalized = finance_ingestion._normalize_account_code_catalog(rows)
+    assert len(normalized) == 1
+    assert normalized[0]["code"] == "400"
+    assert normalized[0]["name"] == "Sales"
+
+
+def test_normalize_tax_code_catalog_handles_xero_pascal_case_fields():
+    rows = [
+        {
+            "TaxType": "OUTPUT2",
+            "Name": "20% VAT on Income",
+            "DisplayTaxRate": "20.0",
+            "TaxTypeID": "tax-output2",
+        }
+    ]
+    normalized = finance_ingestion._normalize_tax_code_catalog(rows)
+    assert len(normalized) == 1
+    assert normalized[0]["code"] == "OUTPUT2"
+    assert normalized[0]["name"] == "20% VAT on Income"
+    assert normalized[0]["rate"] == 20.0
 
 
 def test_ingestion_decision_skips_research_when_invoice_attachment_and_amount_match_present():
@@ -118,9 +447,41 @@ def test_ingestion_decision_marks_currency_adjusted_match_when_fx_candidates_exi
 
     assert decision["invoice_found"] is True
     assert decision["invoice_extracted"] is True
+    assert decision["skip_research"] is True
+    assert decision["confidence_score"] >= 0.6
     assert decision["aggregated_result"]["match_quality"] == "currency_adjusted"
     assert "currency_adjusted_match" in decision["aggregated_result"]["suggested_tags"]
     assert len(decision["fx_instances"]) == 1
+
+
+def test_ingestion_decision_does_not_skip_research_for_near_only_signal():
+    result_meta = {
+        "mail": {
+            "providers": {
+                "gmail": {
+                    "matches": 1,
+                    "attachments": 1,
+                    "relevant_matches": 1,
+                    "relevant_attachments": 1,
+                    "amount_exact_matches": 0,
+                    "amount_near_matches": 1,
+                    "candidate_amounts": [120.0],
+                    "fx_instances": [],
+                }
+            }
+        },
+        "accounting": {"matched": False},
+        "doccli": {"found": False},
+    }
+    decision = _build_ingestion_decision(
+        extracted={"amount": "100.00", "currency": "USD"},
+        result_meta=result_meta,
+        evidence_doc_ids=[],
+    )
+
+    assert decision["invoice_found"] is True
+    assert decision["invoice_extracted"] is True
+    assert decision["skip_research"] is False
 
 
 def test_mail_summary_drops_unrelated_attachment_only_matches():
@@ -213,6 +574,35 @@ def test_mail_summary_excludes_invoice_like_pdf_without_corroboration_when_amoun
     assert summary["attachments"] == 1
     assert summary["relevant_matches"] == 0
     assert summary["relevant_attachments"] == 0
+    assert summary["amount_exact_matches"] == 0
+    assert summary["amount_near_matches"] == 0
+
+
+def test_mail_summary_keeps_vendor_invoice_pdf_when_amount_not_present_in_email_text():
+    extracted = {
+        "vendor_name": "Anthropic, PBC",
+        "amount": "90.00",
+        "currency": "GBP",
+    }
+    matches = [
+        {
+            "provider_message_id": "m-1",
+            "subject": "Your receipt from Anthropic, PBC #2317-3913-2530",
+            "snippet": "Your receipt from Anthropic, PBC",
+            "attachments": [{"filename": "Invoice-NOWKFMFY-0007.pdf"}],
+        }
+    ]
+
+    summary = _summarize_mail_provider_matches(
+        extracted=extracted,
+        provider="gmail",
+        matches=matches,
+    )
+
+    assert summary["matches"] == 1
+    assert summary["attachments"] == 1
+    assert summary["relevant_matches"] == 1
+    assert summary["relevant_attachments"] == 1
     assert summary["amount_exact_matches"] == 0
     assert summary["amount_near_matches"] == 0
 
@@ -362,8 +752,17 @@ def test_accounting_invoice_match_prefers_reference_amount_vendor_alignment():
             "Total": 18.56,
             "CurrencyCode": "USD",
             "Date": "2025-12-27",
+            "DueDate": "2025-12-30",
+            "TotalTax": 3.12,
             "Status": "AUTHORISED",
-            "Contact": {"Name": "Supabase, Inc."},
+            "Contact": {"Name": "Supabase, Inc.", "TaxNumber": "VAT-GB-12345"},
+            "LineItems": [
+                {
+                    "Description": "Supabase Pro Plan",
+                    "AccountCode": "400",
+                    "TaxAmount": 3.12,
+                }
+            ],
         },
         {
             "InvoiceID": "inv-b",
@@ -392,8 +791,196 @@ def test_accounting_invoice_match_prefers_reference_amount_vendor_alignment():
     assert match["matched"] is True
     assert match["best_match"]["invoice_id"] == "inv-a"
     assert match["best_match"]["invoice_number"] == "MZDVRE-00014"
+    assert match["best_match"]["category"] == "400"
+    assert match["best_match"]["tax"] == 3.12
+    assert match["best_match"]["due_on"] == "2025-12-30"
+    assert match["best_match"]["vat_number"] == "VAT-GB-12345"
     assert match["best_match"]["match_score"] >= 0.55
     assert "reference_match" in (match["best_match"]["match_reasons"] or [])
+
+
+def test_apply_invoice_fields_to_extracted_data_projects_required_sync_fields():
+    extracted = {
+        "reference": "MZDVRE-00014",
+        "amount": "18.56",
+        "currency": "USD",
+    }
+    invoice_details = {
+        "invoice_number": "MZDVRE-00014",
+        "due_on": "2025-12-30",
+        "account_code": "400",
+        "account_name": "Software subscriptions",
+        "tax": 3.12,
+        "vat_number": "VAT-GB-12345",
+        "vendor_name": "Supabase",
+        "line_items": [{"description": "Supabase Pro Plan"}],
+    }
+
+    finance_ingestion._apply_invoice_fields_to_extracted_data(extracted, invoice_details)
+
+    assert extracted["invoice_number"] == "MZDVRE-00014"
+    assert extracted["due_on"] == "2025-12-30"
+    assert extracted["account_code"] == "400"
+    assert extracted["category"] == "Software subscriptions"
+    assert extracted["account_name"] == "Software subscriptions"
+    assert extracted["tax"] == 3.12
+    assert extracted["vat_number"] == "VAT-GB-12345"
+    assert extracted["vendor"] == "Supabase"
+    assert extracted["vendor_name"] == "Supabase"
+    assert isinstance(extracted["line_items"], list)
+
+
+def test_apply_invoice_fields_to_extracted_data_accepts_camel_case_invoice_fields():
+    extracted = {
+        "reference": "MZDVRE-00014",
+        "amount": "18.56",
+        "currency": "USD",
+    }
+    invoice_details = {
+        "invoiceNumber": "MZDVRE-00014",
+        "dueOn": "2025-12-30",
+        "accountCode": "400",
+        "accountName": "Software subscriptions",
+        "taxCode": "OUTPUT2",
+        "vatNumber": "VAT-GB-12345",
+        "vendorName": "Supabase",
+        "lineItems": [{"description": "Supabase Pro Plan"}],
+    }
+
+    finance_ingestion._apply_invoice_fields_to_extracted_data(extracted, invoice_details)
+
+    assert extracted["invoice_number"] == "MZDVRE-00014"
+    assert extracted["due_on"] == "2025-12-30"
+    assert extracted["account_code"] == "400"
+    assert extracted["category"] == "Software subscriptions"
+    assert extracted["account_name"] == "Software subscriptions"
+    assert extracted["tax_code"] == "OUTPUT2"
+    assert extracted["vat_number"] == "VAT-GB-12345"
+    assert extracted["vendor"] == "Supabase"
+    assert extracted["vendor_name"] == "Supabase"
+    assert isinstance(extracted["line_items"], list)
+
+
+def test_apply_invoice_fields_to_extracted_data_uses_root_line_items_when_invoice_line_items_missing():
+    extracted = {
+        "category": "Software",
+        "line_items": [
+            {
+                "description": "Claude.ai Max plan subscription",
+                "amount": 90.0,
+                "account_code": "463",
+                "tax_type": "OUTPUT",
+            }
+        ],
+        "ingestion_result_meta": {
+            "accounting": {
+                "account_code_catalog": [
+                    {"code": "463", "name": "IT Software and Consumables"}
+                ],
+                "tax_code_catalog": [
+                    {"code": "OUTPUT", "name": "Output VAT"}
+                ],
+            }
+        },
+    }
+    invoice_details = {
+        "invoice_number": "2317-3913-2530",
+        "vendor_name": "Anthropic, PBC",
+    }
+
+    finance_ingestion._apply_invoice_fields_to_extracted_data(extracted, invoice_details)
+
+    assert extracted["invoice_number"] == "2317-3913-2530"
+    assert extracted["account_code"] == "463"
+    assert extracted["tax_code"] == "OUTPUT"
+    assert extracted["category"] == "IT Software and Consumables"
+    assert extracted["account_name"] == "IT Software and Consumables"
+    assert extracted["description"] == "Claude.ai Max plan subscription"
+    assert extracted["vendor"] == "Anthropic, PBC"
+
+
+def test_extract_invoice_details_uses_accounting_invoice_context_when_explicit_invoice_missing():
+    extracted = {
+        "accounting_invoice_context": {
+            "invoice_number": "MZDVRE-00014",
+            "due_on": "2025-12-30",
+            "tax": 3.12,
+            "tax_code": "OUTPUT2",
+            "vat_number": "VAT-GB-12345",
+            "vendor_name": "Supabase",
+            "line_items": [{"description": "Supabase Pro Plan"}],
+        }
+    }
+
+    details = _extract_invoice_details(extracted)
+
+    assert details is not None
+    assert details["invoice_number"] == "MZDVRE-00014"
+    assert details["due_on"] == "2025-12-30"
+    assert details["tax_code"] == "OUTPUT2"
+    assert details["vat_number"] == "VAT-GB-12345"
+
+
+def test_extract_invoice_details_builds_from_flattened_line_items_when_description_missing():
+    extracted = {
+        "invoice_number": "MZDVRE-00014",
+        "line_items": [{"description": "Claude.ai Max plan subscription"}],
+        "tax": 3.12,
+    }
+
+    details = _extract_invoice_details(extracted)
+
+    assert details is not None
+    assert details["invoice_number"] == "MZDVRE-00014"
+    assert details["tax"] == 3.12
+    assert details["description"] == "Claude.ai Max plan subscription"
+
+
+def test_accounting_invoice_match_uses_catalogs_for_account_and_tax_selection():
+    rows = [
+        {
+            "InvoiceID": "inv-a",
+            "InvoiceNumber": "MZDVRE-00015",
+            "Total": 25.00,
+            "CurrencyCode": "USD",
+            "Date": "2025-12-29",
+            "Status": "AUTHORISED",
+            "LineItems": [
+                {
+                    "Description": "Supabase Pro Plan",
+                    "Category": "Software subscriptions",
+                    "TaxType": "OUTPUT2",
+                }
+            ],
+        }
+    ]
+    account_codes = [
+        {"code": "400", "name": "Software subscriptions", "platform_record_id": "acc-400"}
+    ]
+    tax_codes = [
+        {"code": "OUTPUT2", "name": "Output VAT 20%", "rate": 20.0, "platform_record_id": "tax-20"}
+    ]
+    extracted = {
+        "reference": "MZDVRE-00015",
+        "amount": "25.00",
+        "currency": "USD",
+        "date": "2025-12-29",
+        "vendor_name": "Supabase",
+    }
+
+    match = _match_accounting_invoice_rows(
+        rows=rows,
+        extracted=extracted,
+        provider="xero",
+        account_codes=account_codes,
+        tax_codes=tax_codes,
+    )
+
+    assert match["matched"] is True
+    assert match["best_match"]["category"] == "Software subscriptions"
+    assert match["best_match"]["account_name"] == "Software subscriptions"
+    assert match["best_match"]["tax_code"] == "OUTPUT2"
+    assert match["best_match"]["tax_rate"] == 20.0
 
 
 def test_extract_bucket_key_from_supabase_storage_public_url():

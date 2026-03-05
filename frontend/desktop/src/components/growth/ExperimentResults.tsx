@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { cn } from '@/lib/utils';
 import {
   X,
@@ -17,7 +17,7 @@ import {
   Target,
   AlertTriangle,
 } from 'lucide-react';
-import type { GrowthExperiment, ExperimentResults as ExperimentResultsType } from '@/lib/types/growth';
+import type { GrowthExperiment } from '@/lib/types/growth';
 
 interface ExperimentResultsProps {
   experiment: GrowthExperiment;
@@ -43,11 +43,17 @@ interface AggregateResults {
 
 interface PlatformResults {
   [platform: string]: {
+    aggregate?: {
+      engagement_rate?: number;
+      click_rate?: number;
+      average_score?: number;
+    };
     engagement_rate?: number;
     click_rate?: number;
     average_score?: number;
     count?: number;
     total?: number;
+    agent_count?: number;
   };
 }
 
@@ -166,9 +172,31 @@ export function ExperimentResults({ experiment, onClose }: ExperimentResultsProp
     setHoverPos({ x: event.clientX - rect.left, y: event.clientY - rect.top });
   };
 
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' || event.key === 'Esc') {
+        onClose();
+      }
+    };
+    document.addEventListener('keydown', handleKeyDown);
+    return () => document.removeEventListener('keydown', handleKeyDown);
+  }, [onClose]);
+
   return (
-    <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center p-4">
-      <div className="bg-card border border-border rounded-xl w-full max-w-4xl max-h-[90vh] overflow-hidden flex flex-col">
+    <div
+      data-sim-results-overlay="true"
+      className="fixed inset-0 z-50 bg-transparent flex items-center justify-center p-4"
+      onMouseDown={(event) => {
+        event.stopPropagation();
+        if (event.target === event.currentTarget) {
+          onClose();
+        }
+      }}
+    >
+      <div
+        className="bg-card border border-border rounded-xl shadow-2xl w-full max-w-4xl max-h-[90vh] overflow-hidden flex flex-col"
+        onMouseDown={(event) => event.stopPropagation()}
+      >
         {/* Header */}
         <div className="flex items-center justify-between p-6 border-b border-border">
           <div>
@@ -203,7 +231,7 @@ export function ExperimentResults({ experiment, onClose }: ExperimentResultsProp
                 "flex items-center gap-2 px-4 py-3 text-sm font-medium border-b-2 -mb-px transition-colors",
                 activeTab === tab.id
                   ? "border-primary text-primary"
-                  : "border-transparent text-muted-foreground hover:text-foreground"
+                  : "border-transparent text-foreground/75 hover:text-foreground"
               )}
             >
               <tab.icon className="w-4 h-4" />
@@ -274,7 +302,7 @@ export function ExperimentResults({ experiment, onClose }: ExperimentResultsProp
               
               {/* Insights */}
               {insights.length > 0 && (
-                <div className="bg-secondary/30 rounded-xl p-4">
+                <div className="bg-card border border-border rounded-xl p-4">
                   <button
                     onClick={() => setExpandedInsights(!expandedInsights)}
                     className="flex items-center justify-between w-full"
@@ -294,8 +322,8 @@ export function ExperimentResults({ experiment, onClose }: ExperimentResultsProp
                     <ul className="mt-4 space-y-3">
                       {insights.map((insight, i) => (
                         <li key={i} className="flex items-start gap-3 text-sm">
-                          <div className="p-1 bg-amber-100 dark:bg-amber-900/30 rounded mt-0.5">
-                            <Sparkles className="w-3 h-3 text-amber-600 dark:text-amber-400" />
+                          <div className="p-1 bg-card border border-amber-300/70 dark:border-amber-700/70 rounded mt-0.5">
+                            <Sparkles className="w-3 h-3 text-amber-700 dark:text-amber-300" />
                           </div>
                           <span>{insight}</span>
                         </li>
@@ -307,7 +335,7 @@ export function ExperimentResults({ experiment, onClose }: ExperimentResultsProp
               
               {/* Top Objections */}
               {aggregate.top_objections && aggregate.top_objections.length > 0 && (
-                <div className="bg-red-50 dark:bg-red-950/20 rounded-xl p-4">
+                <div className="bg-card border border-red-200 dark:border-red-900/50 rounded-xl p-4">
                   <div className="flex items-center gap-2 mb-3">
                     <AlertTriangle className="w-5 h-5 text-red-500" />
                     <h3 className="font-semibold">Top Objections</h3>
@@ -315,8 +343,8 @@ export function ExperimentResults({ experiment, onClose }: ExperimentResultsProp
                   <div className="space-y-2">
                     {aggregate.top_objections.slice(0, 5).map((obj, i) => (
                       <div key={i} className="flex items-center justify-between text-sm">
-                        <span className="text-red-700 dark:text-red-300">"{obj.text}"</span>
-                        <span className="text-muted-foreground">{obj.count}x</span>
+                        <span className="text-foreground">"{obj.text}"</span>
+                        <span className="text-foreground/80 font-medium">{obj.count}x</span>
                       </div>
                     ))}
                   </div>
@@ -325,7 +353,7 @@ export function ExperimentResults({ experiment, onClose }: ExperimentResultsProp
               
               {/* Resonant Elements */}
               {aggregate.resonant_elements && aggregate.resonant_elements.length > 0 && (
-                <div className="bg-green-50 dark:bg-green-950/20 rounded-xl p-4">
+                <div className="bg-card border border-green-200 dark:border-green-900/50 rounded-xl p-4">
                   <div className="flex items-center gap-2 mb-3">
                     <ThumbsUp className="w-5 h-5 text-green-500" />
                     <h3 className="font-semibold">What Resonated</h3>
@@ -334,7 +362,7 @@ export function ExperimentResults({ experiment, onClose }: ExperimentResultsProp
                     {aggregate.resonant_elements.slice(0, 8).map((el, i) => (
                       <span
                         key={i}
-                        className="px-3 py-1.5 bg-green-100 dark:bg-green-900/30 text-green-700 dark:text-green-300 rounded-full text-sm"
+                        className="px-3 py-1.5 bg-card border border-green-300/70 dark:border-green-800/70 text-foreground rounded-full text-sm"
                       >
                         {el.text} ({el.count})
                       </span>
@@ -350,28 +378,34 @@ export function ExperimentResults({ experiment, onClose }: ExperimentResultsProp
             <div className="space-y-4">
               {Object.keys(byPlatform).length > 0 ? (
                 Object.entries(byPlatform).map(([platform, data]) => (
-                  <div key={platform} className="bg-secondary/30 rounded-xl p-4">
-                    <div className="flex items-center justify-between mb-4">
-                      <h3 className="font-semibold capitalize">{platform}</h3>
-                      <span className="text-sm text-muted-foreground">
-                        {data.count || data.total} simulations
-                      </span>
-                    </div>
-                    <div className="grid grid-cols-3 gap-4">
-                      <div className="text-center">
-                        <div className="text-2xl font-bold">{formatPercent(data.engagement_rate)}</div>
-                        <div className="text-xs text-muted-foreground">Engagement</div>
+                  (() => {
+                    const metrics = data.aggregate || data;
+                    const simulationCount = data.count || data.total || data.agent_count;
+                    return (
+                      <div key={platform} className="bg-card border border-border rounded-xl p-4">
+                        <div className="flex items-center justify-between mb-4">
+                          <h3 className="font-semibold capitalize">{platform}</h3>
+                          <span className="text-sm text-muted-foreground">
+                            {simulationCount || 0} simulations
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-3 gap-4">
+                          <div className="text-center">
+                            <div className="text-2xl font-bold">{formatPercent(metrics.engagement_rate)}</div>
+                            <div className="text-xs text-muted-foreground">Engagement</div>
+                          </div>
+                          <div className="text-center">
+                            <div className="text-2xl font-bold">{formatPercent(metrics.click_rate)}</div>
+                            <div className="text-xs text-muted-foreground">Clicks</div>
+                          </div>
+                          <div className="text-center">
+                            <div className="text-2xl font-bold">{formatScore(metrics.average_score)}</div>
+                            <div className="text-xs text-muted-foreground">Avg Score</div>
+                          </div>
+                        </div>
                       </div>
-                      <div className="text-center">
-                        <div className="text-2xl font-bold">{formatPercent(data.click_rate)}</div>
-                        <div className="text-xs text-muted-foreground">Clicks</div>
-                      </div>
-                      <div className="text-center">
-                        <div className="text-2xl font-bold">{formatScore(data.average_score)}</div>
-                        <div className="text-xs text-muted-foreground">Avg Score</div>
-                      </div>
-                    </div>
-                  </div>
+                    );
+                  })()
                 ))
               ) : (
                 <div className="text-center py-12 text-muted-foreground">
@@ -386,7 +420,7 @@ export function ExperimentResults({ experiment, onClose }: ExperimentResultsProp
             <div className="space-y-4">
               {Object.keys(byRegion).length > 0 ? (
                 Object.entries(byRegion).map(([region, data]) => (
-                  <div key={region} className="bg-secondary/30 rounded-xl p-4">
+                  <div key={region} className="bg-card border border-border rounded-xl p-4">
                     <div className="flex items-center justify-between mb-4">
                       <h3 className="font-semibold capitalize">{region.replace('_', ' ')}</h3>
                       <span className="text-sm text-muted-foreground">
@@ -418,7 +452,7 @@ export function ExperimentResults({ experiment, onClose }: ExperimentResultsProp
             <div className="space-y-4">
               {Object.keys(byPersonaType).length > 0 ? (
                 Object.entries(byPersonaType).map(([personaType, data]) => (
-                  <div key={personaType} className="bg-secondary/30 rounded-xl p-4">
+                  <div key={personaType} className="bg-card border border-border rounded-xl p-4">
                     <div className="flex items-center justify-between mb-4">
                       <h3 className="font-semibold uppercase">{personaType}</h3>
                       <span className="text-sm text-muted-foreground">
@@ -440,7 +474,7 @@ export function ExperimentResults({ experiment, onClose }: ExperimentResultsProp
                         <div className="text-xs text-muted-foreground mb-2">Top Objections:</div>
                         <div className="flex flex-wrap gap-2">
                           {data.top_objections.slice(0, 3).map((obj, i) => (
-                            <span key={i} className="text-xs px-2 py-1 bg-red-100 dark:bg-red-900/30 text-red-700 dark:text-red-300 rounded">
+                            <span key={i} className="text-xs px-2 py-1 bg-card text-foreground border border-red-300/70 dark:border-red-800/70 rounded">
                               {obj.text}
                             </span>
                           ))}
@@ -539,16 +573,16 @@ export function ExperimentResults({ experiment, onClose }: ExperimentResultsProp
 
                 return (
                   <>
-                    <div className="bg-secondary/20 rounded-xl p-4 border border-border">
+                    <div className="bg-card rounded-xl p-4 border border-border">
                       <div className="flex items-center justify-between mb-4">
                         <div>
-                          <div className="text-sm font-semibold">Artificial Society Graph</div>
+                          <div className="text-sm font-semibold">Society Graph</div>
                           <div className="text-xs text-muted-foreground">{nodes.length} personas • {edges.length} links</div>
                         </div>
                         <div className="text-sm font-semibold">Impact {impact}</div>
                       </div>
                       <div
-                        className="relative w-full aspect-[16/9] bg-black/60 rounded-lg overflow-hidden"
+                        className="relative w-full aspect-[16/9] bg-card border border-border rounded-lg overflow-hidden"
                         onWheel={handleZoom}
                         onMouseDown={handlePanStart}
                         onMouseMove={(event) => {
@@ -610,21 +644,21 @@ export function ExperimentResults({ experiment, onClose }: ExperimentResultsProp
                         </svg>
                         {hoveredNode && (
                           <div
-                            className="absolute bg-black/80 text-white text-xs rounded-md px-3 py-2 border border-white/10"
+                            className="absolute bg-card text-foreground text-xs rounded-md px-3 py-2 border border-border shadow-lg"
                             style={{
                               left: Math.min(hoverPos.x + 12, 260),
                               top: Math.max(hoverPos.y - 8, 8),
                             }}
                           >
                             <div className="font-semibold capitalize">{(hoveredNode.persona_type || 'persona').replace('_', ' ')}</div>
-                            <div className="text-white/70">Attention: {hoveredNode.attention_state}</div>
+                            <div className="text-muted-foreground">Attention: {hoveredNode.attention_state}</div>
                           </div>
                         )}
                       </div>
                     </div>
 
                     <div className="space-y-4">
-                      <div className="bg-secondary/30 rounded-xl p-4">
+                      <div className="bg-card border border-border rounded-xl p-4">
                         <div className="text-sm font-semibold mb-3">Attention Mix</div>
                         {['full', 'partial', 'ignore'].map((key) => (
                           <div key={key} className="flex items-center gap-3 mb-2">
@@ -643,7 +677,7 @@ export function ExperimentResults({ experiment, onClose }: ExperimentResultsProp
                         ))}
                       </div>
 
-                      <div className="bg-secondary/30 rounded-xl p-4">
+                      <div className="bg-card border border-border rounded-xl p-4">
                         <div className="text-sm font-semibold mb-3">Lead Outcomes</div>
                         {leadOutcomes.length > 0 ? (
                           <div className="space-y-3">
@@ -663,7 +697,7 @@ export function ExperimentResults({ experiment, onClose }: ExperimentResultsProp
                         )}
                       </div>
 
-                      <div className="bg-secondary/30 rounded-xl p-4">
+                      <div className="bg-card border border-border rounded-xl p-4">
                         <div className="text-sm font-semibold mb-3">Persona Mix</div>
                         {society.persona_distribution ? (
                           <div className="space-y-2">
@@ -685,7 +719,7 @@ export function ExperimentResults({ experiment, onClose }: ExperimentResultsProp
                         )}
                       </div>
 
-                      <div className="bg-secondary/30 rounded-xl p-4">
+                      <div className="bg-card border border-border rounded-xl p-4">
                         <div className="text-sm font-semibold mb-3">Platform Scan</div>
                         {society.platform_scan_snapshot ? (
                           <div className="space-y-2 text-xs text-muted-foreground">
@@ -761,9 +795,9 @@ interface MetricCardProps {
 
 function MetricCard({ label, value, icon, trend, className }: MetricCardProps) {
   return (
-    <div className="bg-secondary/30 rounded-xl p-4">
+    <div className="bg-card border border-border rounded-xl p-4">
       <div className="flex items-center justify-between mb-2">
-        <span className="text-muted-foreground">{icon}</span>
+        <span className="text-foreground/75">{icon}</span>
         {trend && (
           trend === 'up' ? (
             <TrendingUp className="w-4 h-4 text-green-500" />
@@ -773,7 +807,7 @@ function MetricCard({ label, value, icon, trend, className }: MetricCardProps) {
         )}
       </div>
       <div className={cn("text-2xl font-bold", className)}>{value}</div>
-      <div className="text-xs text-muted-foreground">{label}</div>
+      <div className="text-xs text-foreground/75">{label}</div>
     </div>
   );
 }

@@ -17,28 +17,37 @@ import {
 } from 'react-native';
 
 import {
+  createGrowthExperiment,
   createGrowthProject,
   createGrowthTopic,
   fetchAllTasks,
+  fetchGrowthArtifacts,
   fetchBookkeeperWorkerStatus,
   fetchIngestionWorkerStatus,
   fetchGrowthLeadsPage,
   fetchGrowthExperiments,
+  fetchGrowthExperimentResults,
+  fetchGrowthPersonas,
   fetchGrowthPlaybooks,
   fetchGrowthProjects,
   fetchGrowthSignalsPage,
   fetchGrowthTopics,
   fetchGrowthWorkerActivity,
   fetchResearchWorkerStatus,
+  generateGrowthExperimentSociety,
+  runGrowthExperiment,
   runGrowthRadar,
+  updateGrowthExperiment,
   type BookkeeperWorkerStatus,
   type GrowthWorkerActivity,
   type IngestionWorkerStatus,
   type ResearchWorkerStatus,
 } from '../lib/api';
 import type {
+  GrowthArtifact,
   GrowthExperiment,
   GrowthLead,
+  GrowthPersona,
   GrowthPlaybook,
   GrowthProject,
   GrowthSignal,
@@ -73,6 +82,31 @@ type GrowthTopicPlatform =
   | 'substack';
 
 type StatTone = 'amber' | 'neutral' | 'green' | 'red' | 'blue' | 'purple';
+type ExperimentSimulationMode = 'manual' | 'scheduled';
+type ExperimentPlatform = 'linkedin' | 'twitter_x' | 'reddit' | 'hackernews' | 'instagram';
+type ExperimentRegion = 'us_west' | 'us_east' | 'uk' | 'eu_west' | 'apac';
+type ExperimentResultsTab = 'overview' | 'platforms' | 'regions' | 'personas' | 'performance' | 'society' | 'interviews';
+
+type ExperimentFormState = {
+  name: string;
+  description: string;
+  hypothesis: string;
+  artifactIds: string[];
+  personaIds: string[];
+  platforms: ExperimentPlatform[];
+  regions: ExperimentRegion[];
+  numPersonas: number;
+  rounds: number;
+  simulationMode: ExperimentSimulationMode;
+  scheduleCron: string;
+  scheduleIntervalMinutes: number;
+  platformScanEnabled: boolean;
+  platformScanMode: 'signals_db' | 'browser';
+  platformScanLookbackDays: number;
+  societyNodeCount: number;
+  personaDistribution: Record<string, number>;
+  platformWeights: Record<string, number>;
+};
 
 type EngineeringSnapshot = {
   backlog: number;
@@ -132,6 +166,53 @@ const GROWTH_PLATFORM_OPTIONS: Array<{ value: GrowthTopicPlatform; label: string
   { value: 'substack', label: 'Substack' },
 ];
 
+const EXPERIMENT_PLATFORM_OPTIONS: Array<{ id: ExperimentPlatform; label: string; icon: string }> = [
+  { id: 'linkedin', label: 'LinkedIn', icon: '💼' },
+  { id: 'twitter_x', label: 'Twitter/X', icon: '☁️' },
+  { id: 'reddit', label: 'Reddit', icon: '🔴' },
+  { id: 'hackernews', label: 'Hacker News', icon: '🟠' },
+  { id: 'instagram', label: 'Instagram', icon: '📸' },
+];
+
+const EXPERIMENT_REGION_OPTIONS: Array<{ id: ExperimentRegion; label: string }> = [
+  { id: 'us_west', label: 'US West' },
+  { id: 'us_east', label: 'US East' },
+  { id: 'uk', label: 'UK' },
+  { id: 'eu_west', label: 'EU West' },
+  { id: 'apac', label: 'APAC' },
+];
+
+const EXPERIMENT_RESULTS_TABS: Array<{ id: ExperimentResultsTab; label: string; icon: 'layers' | 'globe' | 'radio' | 'building-2' | 'trending-up' | 'zap' | 'message-square' }> = [
+  { id: 'overview', label: 'Overview', icon: 'layers' },
+  { id: 'platforms', label: 'Platforms', icon: 'globe' },
+  { id: 'regions', label: 'Regions', icon: 'radio' },
+  { id: 'personas', label: 'Personas', icon: 'building-2' },
+  { id: 'performance', label: 'Performance', icon: 'trending-up' },
+  { id: 'society', label: 'Society', icon: 'zap' },
+  { id: 'interviews', label: 'Interviews', icon: 'message-square' },
+];
+
+const DEFAULT_EXPERIMENT_FORM: ExperimentFormState = {
+  name: '',
+  description: '',
+  hypothesis: '',
+  artifactIds: [],
+  personaIds: [],
+  platforms: ['linkedin', 'twitter_x', 'reddit', 'hackernews', 'instagram'],
+  regions: ['us_west', 'us_east'],
+  numPersonas: 50,
+  rounds: 5,
+  simulationMode: 'manual',
+  scheduleCron: '',
+  scheduleIntervalMinutes: 0,
+  platformScanEnabled: true,
+  platformScanMode: 'browser',
+  platformScanLookbackDays: 30,
+  societyNodeCount: 120,
+  personaDistribution: {},
+  platformWeights: {},
+};
+
 function formatAgo(ts?: string | null) {
   if (!ts) return 'No heartbeat';
   const now = Date.now();
@@ -166,6 +247,85 @@ function formatTitleCase(value?: string | null) {
     .filter(Boolean)
     .map((chunk) => chunk.charAt(0).toUpperCase() + chunk.slice(1))
     .join(' ');
+}
+
+function formatPercent(value?: number | null) {
+  if (typeof value !== 'number' || Number.isNaN(value)) return '—';
+  return `${(value * 100).toFixed(1)}%`;
+}
+
+function formatScore(value?: number | null) {
+  if (typeof value !== 'number' || Number.isNaN(value)) return '—';
+  return value.toFixed(1);
+}
+
+function getApiErrorMessage(err: any, fallback: string) {
+  const detail = err?.response?.data?.detail;
+  if (typeof detail === 'string' && detail.trim()) return detail.trim();
+  if (Array.isArray(detail) && detail.length > 0) {
+    const joined = detail
+      .map((item) => {
+        if (typeof item === 'string') return item;
+        if (item && typeof item === 'object') return String(item.msg || item.message || JSON.stringify(item));
+        return String(item);
+      })
+      .filter(Boolean)
+      .join(' | ');
+    if (joined) return joined;
+  }
+  const message = err?.response?.data?.message || err?.message;
+  if (typeof message === 'string' && message.trim()) return message.trim();
+  return fallback;
+}
+
+function toExperimentFormState(experiment: GrowthExperiment): ExperimentFormState {
+  const config = (experiment.config || {}) as Record<string, any>;
+  const experimentAny = experiment as unknown as { artifact_ids?: unknown[]; persona_ids?: unknown[] };
+  const schedule = (config.schedule && typeof config.schedule === 'object') ? config.schedule : null;
+  const platforms = Array.isArray(config.platforms)
+    ? config.platforms.filter((value: unknown): value is ExperimentPlatform =>
+        EXPERIMENT_PLATFORM_OPTIONS.some((option) => option.id === value)
+      )
+    : [];
+  const regions = Array.isArray(config.regions)
+    ? config.regions.filter((value: unknown): value is ExperimentRegion =>
+        EXPERIMENT_REGION_OPTIONS.some((option) => option.id === value)
+      )
+    : [];
+
+  return {
+    name: String(experiment.name || ''),
+    description: String(experiment.description || ''),
+    hypothesis: String(experiment.hypothesis || ''),
+    artifactIds: Array.isArray(experimentAny.artifact_ids)
+      ? experimentAny.artifact_ids.map((id: unknown) => String(id))
+      : [],
+    personaIds: Array.isArray(experimentAny.persona_ids)
+      ? experimentAny.persona_ids.map((id: unknown) => String(id))
+      : [],
+    platforms: platforms.length > 0 ? platforms : [...DEFAULT_EXPERIMENT_FORM.platforms],
+    regions: regions.length > 0 ? regions : [...DEFAULT_EXPERIMENT_FORM.regions],
+    numPersonas: Number(config.num_personas || DEFAULT_EXPERIMENT_FORM.numPersonas),
+    rounds: Number(config.rounds || DEFAULT_EXPERIMENT_FORM.rounds),
+    simulationMode: config.simulation_mode === 'scheduled' ? 'scheduled' : 'manual',
+    scheduleCron: String(schedule?.cron || ''),
+    scheduleIntervalMinutes: Number(schedule?.interval_minutes || 0),
+    platformScanEnabled:
+      typeof config.platform_scan_enabled === 'boolean'
+        ? config.platform_scan_enabled
+        : DEFAULT_EXPERIMENT_FORM.platformScanEnabled,
+    platformScanMode: config.platform_scan_mode === 'signals_db' ? 'signals_db' : 'browser',
+    platformScanLookbackDays: Number(config.platform_scan_lookback_days || DEFAULT_EXPERIMENT_FORM.platformScanLookbackDays),
+    societyNodeCount: Number(config.society_node_count || DEFAULT_EXPERIMENT_FORM.societyNodeCount),
+    personaDistribution:
+      config.persona_distribution && typeof config.persona_distribution === 'object'
+        ? (config.persona_distribution as Record<string, number>)
+        : {},
+    platformWeights:
+      config.platform_weights && typeof config.platform_weights === 'object'
+        ? (config.platform_weights as Record<string, number>)
+        : {},
+  };
 }
 
 function mapEngineeringSnapshot(tasks: Task[]): EngineeringSnapshot {
@@ -350,6 +510,8 @@ export function LiveScreen() {
   const [engineeringTasks, setEngineeringTasks] = useState<Task[]>([]);
   const [growthSignals, setGrowthSignals] = useState<GrowthSignal[]>([]);
   const [growthLeads, setGrowthLeads] = useState<GrowthLead[]>([]);
+  const [growthArtifacts, setGrowthArtifacts] = useState<GrowthArtifact[]>([]);
+  const [growthPersonas, setGrowthPersonas] = useState<GrowthPersona[]>([]);
   const [growthExperiments, setGrowthExperiments] = useState<GrowthExperiment[]>([]);
   const [growthPlaybooks, setGrowthPlaybooks] = useState<GrowthPlaybook[]>([]);
   const [growthProjects, setGrowthProjects] = useState<GrowthProject[]>([]);
@@ -361,6 +523,17 @@ export function LiveScreen() {
   const [creatingTopic, setCreatingTopic] = useState(false);
   const [creatingProject, setCreatingProject] = useState(false);
   const [runningRadar, setRunningRadar] = useState(false);
+  const [runningExperimentId, setRunningExperimentId] = useState<string | null>(null);
+  const [experimentModalOpen, setExperimentModalOpen] = useState(false);
+  const [editingExperimentId, setEditingExperimentId] = useState<string | null>(null);
+  const [savingExperiment, setSavingExperiment] = useState(false);
+  const [generatingExperimentSociety, setGeneratingExperimentSociety] = useState(false);
+  const [experimentForm, setExperimentForm] = useState<ExperimentFormState>(DEFAULT_EXPERIMENT_FORM);
+  const [resultsExperiment, setResultsExperiment] = useState<GrowthExperiment | null>(null);
+  const [resultsTab, setResultsTab] = useState<ExperimentResultsTab>('overview');
+  const [resultsPayload, setResultsPayload] = useState<Record<string, unknown> | null>(null);
+  const [resultsLoading, setResultsLoading] = useState(false);
+  const [resultsError, setResultsError] = useState<string | null>(null);
   const [newProjectName, setNewProjectName] = useState('');
   const [newProjectDescription, setNewProjectDescription] = useState('');
   const [newTopicName, setNewTopicName] = useState('');
@@ -464,6 +637,30 @@ export function LiveScreen() {
             deal_value: 6400,
           },
         ]);
+        setGrowthArtifacts([
+          {
+            id: 'fixture-artifact-1',
+            name: 'Tosin Dairo - cold_email',
+            artifact_type: 'cold_email',
+            status: 'active',
+          },
+          {
+            id: 'fixture-artifact-2',
+            name: 'Neil Woodfield - cold_email',
+            artifact_type: 'cold_email',
+            status: 'active',
+          },
+        ]);
+        setGrowthPersonas([
+          { id: 'fixture-persona-1', name: 'Tom - Bookkeeper at Agency', persona_type: 'bookkeeper', region: 'us_west' },
+          { id: 'fixture-persona-2', name: 'Linda - Head of Accounting', persona_type: 'head_of_accounting', region: 'us_east' },
+          { id: 'fixture-persona-3', name: 'Rachel - Non-Technical Founder', persona_type: 'founder', region: 'uk' },
+          { id: 'fixture-persona-4', name: 'Alex - Technical Founder', persona_type: 'founder', region: 'eu_west' },
+          { id: 'fixture-persona-5', name: 'Jennifer - VP Finance at Tech Company', persona_type: 'vp_finance', region: 'us_west' },
+          { id: 'fixture-persona-6', name: 'James - CFO at E-commerce Company', persona_type: 'cfo', region: 'us_east' },
+          { id: 'fixture-persona-7', name: 'Michael - CFO at Fintech Startup', persona_type: 'cfo', region: 'uk' },
+          { id: 'fixture-persona-8', name: 'Sarah - CFO at Mid-Market SaaS', persona_type: 'cfo', region: 'apac' },
+        ]);
         setGrowthExperiments([
           {
             id: 'fixture-exp-1',
@@ -513,6 +710,8 @@ export function LiveScreen() {
       } else {
         setGrowthSignals([]);
         setGrowthLeads([]);
+        setGrowthArtifacts([]);
+        setGrowthPersonas([]);
         setGrowthExperiments([]);
         setGrowthPlaybooks([]);
         setGrowthProjects([]);
@@ -531,6 +730,8 @@ export function LiveScreen() {
         setEngineeringTasks([]);
         setGrowthSignals([]);
         setGrowthLeads([]);
+        setGrowthArtifacts([]);
+        setGrowthPersonas([]);
         setGrowthExperiments([]);
         setGrowthPlaybooks([]);
         setGrowthProjects([]);
@@ -540,10 +741,12 @@ export function LiveScreen() {
         return;
       }
 
-      const [activity, signals, leads, projects, experiments, activePlaybooksRows, archivedPlaybookRows] = await Promise.all([
+      const [activity, signals, leads, artifacts, personas, projects, experiments, activePlaybooksRows, archivedPlaybookRows] = await Promise.all([
         fetchGrowthWorkerActivity({ businessProfileId: selectedProfileId }),
         fetchGrowthSignalsPage({ stage: 'signal', limit: 30, offset: 0, businessProfileId: selectedProfileId }),
         fetchGrowthLeadsPage({ limit: 30, offset: 0, businessProfileId: selectedProfileId }),
+        fetchGrowthArtifacts({ businessProfileId: selectedProfileId }).catch(() => []),
+        fetchGrowthPersonas({ includeDefaults: true, businessProfileId: selectedProfileId }).catch(() => []),
         fetchGrowthProjects({ activeOnly: true, businessProfileId: selectedProfileId }),
         fetchGrowthExperiments({ businessProfileId: selectedProfileId }).catch(() => []),
         fetchGrowthPlaybooks({ status: 'active', businessProfileId: selectedProfileId }).catch(() => []),
@@ -554,6 +757,8 @@ export function LiveScreen() {
       setGrowth(activity);
       setGrowthSignals(scopedSignals);
       setGrowthLeads(scopedLeads);
+      setGrowthArtifacts(artifacts || []);
+      setGrowthPersonas(personas || []);
       setGrowthExperiments(experiments || []);
       setGrowthPlaybooks([...(activePlaybooksRows || []), ...(archivedPlaybookRows || [])]);
       const nextProjects = projects || [];
@@ -582,6 +787,8 @@ export function LiveScreen() {
         setEngineeringTasks([]);
         setGrowthSignals([]);
         setGrowthLeads([]);
+        setGrowthArtifacts([]);
+        setGrowthPersonas([]);
         setGrowthExperiments([]);
         setGrowthPlaybooks([]);
         setGrowthProjects([]);
@@ -599,6 +806,8 @@ export function LiveScreen() {
       setGrowth(null);
       setGrowthSignals([]);
       setGrowthLeads([]);
+      setGrowthArtifacts([]);
+      setGrowthPersonas([]);
       setGrowthExperiments([]);
       setGrowthPlaybooks([]);
       setGrowthProjects([]);
@@ -615,6 +824,8 @@ export function LiveScreen() {
       setEngineeringTasks([]);
       setGrowthSignals([]);
       setGrowthLeads([]);
+      setGrowthArtifacts([]);
+      setGrowthPersonas([]);
       setGrowthExperiments([]);
       setGrowthPlaybooks([]);
       setGrowthProjects([]);
@@ -662,6 +873,8 @@ export function LiveScreen() {
     setGrowth(null);
     setGrowthSignals([]);
     setGrowthLeads([]);
+    setGrowthArtifacts([]);
+    setGrowthPersonas([]);
     setGrowthExperiments([]);
     setGrowthPlaybooks([]);
     setEngineeringTasks([]);
@@ -725,6 +938,352 @@ export function LiveScreen() {
     [growthProjects, selectedGrowthProjectId]
   );
 
+  const selectedExperimentModalData = useMemo(() => {
+    if (!resultsExperiment) return null;
+
+    const response = (resultsPayload || {}) as Record<string, any>;
+    const results = (
+      (response.results && typeof response.results === 'object' ? response.results : null)
+      || (resultsExperiment.results && typeof resultsExperiment.results === 'object' ? resultsExperiment.results : null)
+      || {}
+    ) as Record<string, any>;
+    const rawResults = (
+      (response.raw_results && typeof response.raw_results === 'object' ? response.raw_results : null)
+      || ((resultsExperiment as any).raw_results && typeof (resultsExperiment as any).raw_results === 'object'
+        ? (resultsExperiment as any).raw_results
+        : null)
+      || {}
+    ) as Record<string, any>;
+    const aggregate = (
+      (rawResults.aggregate && typeof rawResults.aggregate === 'object' ? rawResults.aggregate : null)
+      || (results.aggregate && typeof results.aggregate === 'object' ? results.aggregate : null)
+      || results
+      || {}
+    ) as Record<string, any>;
+
+    const total =
+      Number(results.total) ||
+      Number(results.total_interactions) ||
+      Number(aggregate.total_reactions) ||
+      Number(aggregate.total_simulations) ||
+      0;
+    const positive =
+      Number(results.positive) ||
+      Number(results.positive_responses) ||
+      (typeof aggregate.like_rate === 'number' ? Math.round(aggregate.like_rate * total) : 0);
+    const negative =
+      Number(results.negative) ||
+      Number(results.negative_responses) ||
+      (typeof aggregate.dislike_rate === 'number' ? Math.round(aggregate.dislike_rate * total) : 0);
+    const confidenceRaw =
+      Number(results.confidence) ||
+      Number(results.confidence_score) ||
+      Number(aggregate.average_score) ||
+      0;
+    const confidencePct = Math.round((confidenceRaw > 1 ? confidenceRaw / 10 : confidenceRaw) * 100);
+
+    const insights = Array.isArray(rawResults.insights)
+      ? rawResults.insights.map((value: unknown) => String(value)).filter(Boolean)
+      : Array.isArray(results.insights)
+        ? results.insights.map((value: unknown) => String(value)).filter(Boolean)
+        : Array.isArray(results.key_insights)
+          ? results.key_insights.map((value: unknown) => String(value)).filter(Boolean)
+          : [];
+    const interviews = Array.isArray(rawResults.interview_responses)
+      ? rawResults.interview_responses
+          .filter((item: unknown) => item && typeof item === 'object')
+          .map((item: any) => ({
+            personaType: String(item.persona_type || ''),
+            personaName: String(item.persona_name || ''),
+            platform: String(item.platform || ''),
+            region: String(item.region || ''),
+            response: String(item.response || ''),
+          }))
+      : [];
+    const topObjectionsData = Array.isArray(aggregate.top_objections)
+      ? aggregate.top_objections
+      : [];
+    const topObjections = topObjectionsData
+      .map((item: any) => {
+        if (!item || typeof item !== 'object') return null;
+        const text = String(item.text || '').trim();
+        if (!text) return null;
+        const count = Number(item.count || 0);
+        return { text, count };
+      })
+      .filter(Boolean) as Array<{ text: string; count: number }>;
+    const topObjectionLabels = topObjections
+      .map((item) => (item.count > 0 ? `${item.text} (${item.count}x)` : item.text))
+      .filter(Boolean);
+    const resonantElements = Array.isArray(aggregate.resonant_elements)
+      ? aggregate.resonant_elements
+          .map((item: any) => {
+            if (!item || typeof item !== 'object') return null;
+            const text = String(item.text || '').trim();
+            if (!text) return null;
+            const count = Number(item.count || 0);
+            return { text, count };
+          })
+          .filter(Boolean) as Array<{ text: string; count: number }>
+      : [];
+
+    const config = (resultsExperiment.config || {}) as Record<string, any>;
+    const platforms = Array.isArray(config.platforms) ? config.platforms.length : 0;
+    const regions = Array.isArray(config.regions) ? config.regions.length : 0;
+    const rounds = Number(config.rounds || 0);
+    const personas = Number(config.num_personas || 0);
+    const mode = String(config.simulation_mode || 'manual');
+    const status = String(response.status || resultsExperiment.status || 'draft');
+    const hypothesis = resultsExperiment.hypothesis || resultsExperiment.description || 'No hypothesis provided';
+    const byPlatform = (
+      (rawResults.by_platform && typeof rawResults.by_platform === 'object' ? rawResults.by_platform : null)
+      || (results.by_platform && typeof results.by_platform === 'object' ? results.by_platform : null)
+      || {}
+    ) as Record<string, any>;
+    const byRegion = (
+      (rawResults.by_region && typeof rawResults.by_region === 'object' ? rawResults.by_region : null)
+      || (results.by_region && typeof results.by_region === 'object' ? results.by_region : null)
+      || {}
+    ) as Record<string, any>;
+    const byPersonaType = (
+      (rawResults.by_persona_type && typeof rawResults.by_persona_type === 'object' ? rawResults.by_persona_type : null)
+      || (results.by_persona_type && typeof results.by_persona_type === 'object' ? results.by_persona_type : null)
+      || {}
+    ) as Record<string, any>;
+    const artifactScores = (rawResults.artifact_scores && typeof rawResults.artifact_scores === 'object'
+      ? rawResults.artifact_scores
+      : {}) as Record<string, any>;
+    const playbookScores = (rawResults.playbook_scores && typeof rawResults.playbook_scores === 'object'
+      ? rawResults.playbook_scores
+      : {}) as Record<string, any>;
+    const societySnapshot = (
+      (rawResults.society_snapshot && typeof rawResults.society_snapshot === 'object' ? rawResults.society_snapshot : null)
+      || (results.society_snapshot && typeof results.society_snapshot === 'object' ? results.society_snapshot : null)
+      || {}
+    ) as Record<string, any>;
+    const leadOutcomes = Array.isArray(rawResults.lead_outcomes)
+      ? rawResults.lead_outcomes
+      : Array.isArray(results.lead_outcomes)
+        ? results.lead_outcomes
+        : [];
+
+    return {
+      status,
+      total,
+      positive,
+      negative,
+      confidencePct,
+      insights,
+      topObjections: topObjectionLabels,
+      topObjectionItems: topObjections,
+      resonantElements,
+      rounds,
+      personas,
+      platforms,
+      regions,
+      mode,
+      hypothesis,
+      aggregate,
+      byPlatform,
+      byRegion,
+      byPersonaType,
+      interviews,
+      artifactScores,
+      playbookScores,
+      societySnapshot,
+      leadOutcomes,
+    };
+  }, [resultsExperiment, resultsPayload]);
+
+  const selectedExperimentArtifactCount = experimentForm.artifactIds.length;
+
+  const isEditingExperiment = Boolean(editingExperimentId);
+
+  const openCreateExperimentModal = useCallback(() => {
+    setEditingExperimentId(null);
+    setExperimentForm({
+      ...DEFAULT_EXPERIMENT_FORM,
+      artifactIds: [],
+      personaIds: [],
+      platforms: [...DEFAULT_EXPERIMENT_FORM.platforms],
+      regions: [...DEFAULT_EXPERIMENT_FORM.regions],
+      personaDistribution: {},
+      platformWeights: {},
+    });
+    setExperimentModalOpen(true);
+  }, []);
+
+  const openEditExperimentModal = useCallback((experiment: GrowthExperiment) => {
+    setEditingExperimentId(experiment.id);
+    setExperimentForm(toExperimentFormState(experiment));
+    setExperimentModalOpen(true);
+  }, []);
+
+  const closeExperimentModal = useCallback(() => {
+    setExperimentModalOpen(false);
+    setEditingExperimentId(null);
+    setSavingExperiment(false);
+    setGeneratingExperimentSociety(false);
+    setExperimentForm({
+      ...DEFAULT_EXPERIMENT_FORM,
+      artifactIds: [],
+      personaIds: [],
+      platforms: [...DEFAULT_EXPERIMENT_FORM.platforms],
+      regions: [...DEFAULT_EXPERIMENT_FORM.regions],
+      personaDistribution: {},
+      platformWeights: {},
+    });
+  }, []);
+
+  const toggleExperimentArtifact = useCallback((artifactId: string) => {
+    setExperimentForm((prev) => ({
+      ...prev,
+      artifactIds: prev.artifactIds.includes(artifactId)
+        ? prev.artifactIds.filter((id) => id !== artifactId)
+        : [...prev.artifactIds, artifactId],
+    }));
+  }, []);
+
+  const toggleExperimentPersona = useCallback((personaId: string) => {
+    setExperimentForm((prev) => ({
+      ...prev,
+      personaIds: prev.personaIds.includes(personaId)
+        ? prev.personaIds.filter((id) => id !== personaId)
+        : [...prev.personaIds, personaId],
+    }));
+  }, []);
+
+  const toggleExperimentPlatform = useCallback((platform: ExperimentPlatform) => {
+    setExperimentForm((prev) => ({
+      ...prev,
+      platforms: prev.platforms.includes(platform)
+        ? prev.platforms.filter((value) => value !== platform)
+        : [...prev.platforms, platform],
+    }));
+  }, []);
+
+  const toggleExperimentRegion = useCallback((region: ExperimentRegion) => {
+    setExperimentForm((prev) => ({
+      ...prev,
+      regions: prev.regions.includes(region)
+        ? prev.regions.filter((value) => value !== region)
+        : [...prev.regions, region],
+    }));
+  }, []);
+
+  const generateExperimentSociety = useCallback(async () => {
+    const name = experimentForm.name.trim();
+    if (!name) {
+      Alert.alert('Name required', 'Add an experiment name before generating society.');
+      return;
+    }
+    setGeneratingExperimentSociety(true);
+    try {
+      const generated = await generateGrowthExperimentSociety({
+        name,
+        description: experimentForm.description.trim() || undefined,
+        hypothesis: experimentForm.hypothesis.trim() || undefined,
+        artifact_ids: experimentForm.artifactIds,
+        persona_ids: experimentForm.personaIds,
+        platforms: experimentForm.platforms,
+        regions: experimentForm.regions,
+      });
+      setExperimentForm((prev) => ({
+        ...prev,
+        societyNodeCount:
+          typeof generated.society_node_count === 'number' && generated.society_node_count > 0
+            ? generated.society_node_count
+            : prev.societyNodeCount,
+        personaDistribution:
+          generated.persona_distribution && typeof generated.persona_distribution === 'object'
+            ? generated.persona_distribution
+            : prev.personaDistribution,
+        platformWeights:
+          generated.platform_weights && typeof generated.platform_weights === 'object'
+            ? generated.platform_weights
+            : prev.platformWeights,
+      }));
+      Alert.alert('Society generated', 'Persona mix and platform weights were updated.');
+    } catch (err: any) {
+      Alert.alert('Generate Society failed', getApiErrorMessage(err, 'Unable to generate society profile'));
+    } finally {
+      setGeneratingExperimentSociety(false);
+    }
+  }, [experimentForm]);
+
+  const saveExperiment = useCallback(async () => {
+    const name = experimentForm.name.trim();
+    const hypothesis = experimentForm.hypothesis.trim();
+
+    if (!name || !hypothesis) {
+      Alert.alert('Missing fields', 'Experiment name and hypothesis are required.');
+      return;
+    }
+    if (experimentForm.artifactIds.length === 0) {
+      Alert.alert('Artifacts required', 'Select at least one artifact to simulate.');
+      return;
+    }
+    if (experimentForm.platforms.length === 0) {
+      Alert.alert('Platforms required', 'Select at least one platform.');
+      return;
+    }
+    if (experimentForm.regions.length === 0) {
+      Alert.alert('Regions required', 'Select at least one region.');
+      return;
+    }
+
+    setSavingExperiment(true);
+    try {
+      const schedule =
+        experimentForm.simulationMode === 'scheduled'
+          ? {
+              cron: experimentForm.scheduleCron.trim() || undefined,
+              interval_minutes: experimentForm.scheduleIntervalMinutes > 0 ? experimentForm.scheduleIntervalMinutes : undefined,
+            }
+          : null;
+
+      const config = {
+        num_personas: Math.max(1, experimentForm.numPersonas),
+        rounds: Math.max(1, experimentForm.rounds),
+        platforms: experimentForm.platforms,
+        regions: experimentForm.regions,
+        simulation_mode: experimentForm.simulationMode,
+        schedule,
+        platform_scan_enabled: experimentForm.platformScanEnabled,
+        platform_scan_mode: experimentForm.platformScanMode,
+        platform_scan_lookback_days: Math.max(1, experimentForm.platformScanLookbackDays),
+        society_node_count: Math.max(20, experimentForm.societyNodeCount),
+        persona_distribution: experimentForm.personaDistribution,
+        platform_weights: experimentForm.platformWeights,
+      };
+
+      const payload = {
+        name,
+        description: experimentForm.description.trim() || undefined,
+        hypothesis,
+        artifact_ids: experimentForm.artifactIds,
+        persona_ids: experimentForm.personaIds,
+        config,
+      };
+
+      if (editingExperimentId) {
+        await updateGrowthExperiment(editingExperimentId, payload);
+      } else {
+        await createGrowthExperiment(payload);
+      }
+
+      closeExperimentModal();
+      await onRefresh();
+    } catch (err: any) {
+      Alert.alert(
+        editingExperimentId ? 'Update Experiment failed' : 'Create Experiment failed',
+        getApiErrorMessage(err, editingExperimentId ? 'Unable to update experiment' : 'Unable to create experiment')
+      );
+    } finally {
+      setSavingExperiment(false);
+    }
+  }, [closeExperimentModal, editingExperimentId, experimentForm, onRefresh]);
+
   const filteredGrowthTopics = useMemo(() => {
     const needle = topicSearchQuery.trim().toLowerCase();
     if (!needle) return growthTopics;
@@ -753,6 +1312,51 @@ export function LiveScreen() {
       setRunningRadar(false);
     }
   }, [growthTopics, onRefresh, selectedProfileId]);
+
+  const runExperimentNow = useCallback(async (experimentId: string) => {
+    if (!selectedProfileId) {
+      Alert.alert('Select a business profile', 'Choose a business profile before running an experiment.');
+      return;
+    }
+    setRunningExperimentId(experimentId);
+    try {
+      await runGrowthExperiment({
+        experimentId,
+        businessProfileId: selectedProfileId,
+      });
+      await onRefresh();
+    } catch (err: any) {
+      const message = typeof err?.message === 'string' ? err.message : 'Unable to run experiment';
+      Alert.alert('Run Experiment failed', message);
+    } finally {
+      setRunningExperimentId((current) => (current === experimentId ? null : current));
+    }
+  }, [onRefresh, selectedProfileId]);
+
+  const openExperimentResults = useCallback(async (experiment: GrowthExperiment) => {
+    setResultsExperiment(experiment);
+    setResultsTab('overview');
+    setResultsPayload(null);
+    setResultsError(null);
+    setResultsLoading(true);
+    try {
+      const payload = await fetchGrowthExperimentResults(experiment.id);
+      setResultsPayload(payload);
+    } catch (err: any) {
+      const message = typeof err?.message === 'string' ? err.message : 'Unable to load experiment results';
+      setResultsError(message);
+    } finally {
+      setResultsLoading(false);
+    }
+  }, []);
+
+  const closeExperimentResults = useCallback(() => {
+    setResultsExperiment(null);
+    setResultsTab('overview');
+    setResultsPayload(null);
+    setResultsError(null);
+    setResultsLoading(false);
+  }, []);
 
   const createProject = useCallback(async () => {
     const name = newProjectName.trim();
@@ -1470,7 +2074,10 @@ export function LiveScreen() {
                   <Text style={styles.growthPanelTitle}>Experiment Lab</Text>
                   <Text style={styles.growthPanelSub}>Run multi-agent simulations to test messaging</Text>
 
-                  <TouchableOpacity style={styles.darkButton}>
+                  <TouchableOpacity
+                    style={styles.darkButton}
+                    onPress={openCreateExperimentModal}
+                  >
                     <Icon name="plus" size={14} color={colors.primaryForeground} />
                     <Text style={styles.darkButtonText}>New Experiment</Text>
                   </TouchableOpacity>
@@ -1501,22 +2108,70 @@ export function LiveScreen() {
                           : styles.neutralBadgeText;
                       const config = experiment.config || {};
                       const results = experiment.results || {};
+                      const aggregate = (results as Record<string, any>).aggregate || {};
 
                       const personas = Number(config.num_personas || 0);
                       const platforms = Array.isArray(config.platforms) ? config.platforms.length : 0;
                       const regions = Array.isArray(config.regions) ? config.regions.length : 0;
                       const rounds = Number(config.rounds || 0);
-                      const positive = Number(results.positive || 0);
-                      const negative = Number(results.negative || 0);
-                      const total = Number(results.total || 0);
-                      const confidence = Number(results.confidence || 0);
+                      const total =
+                        Number((results as Record<string, any>).total) ||
+                        Number((results as Record<string, any>).total_interactions) ||
+                        Number(aggregate.total_reactions) ||
+                        Number(aggregate.total_simulations) ||
+                        0;
+                      const positive =
+                        Number((results as Record<string, any>).positive) ||
+                        Number((results as Record<string, any>).positive_responses) ||
+                        (typeof aggregate.like_rate === 'number' ? Math.round(aggregate.like_rate * total) : 0);
+                      const negative =
+                        Number((results as Record<string, any>).negative) ||
+                        Number((results as Record<string, any>).negative_responses) ||
+                        (typeof aggregate.dislike_rate === 'number' ? Math.round(aggregate.dislike_rate * total) : 0);
+                      const confidenceRaw =
+                        Number((results as Record<string, any>).confidence) ||
+                        Number((results as Record<string, any>).confidence_score) ||
+                        Number(aggregate.average_score) ||
+                        0;
+                      const confidence = confidenceRaw > 1 ? confidenceRaw / 10 : confidenceRaw;
+
+                      const experimentIsRunning = status === 'running' || runningExperimentId === experiment.id;
 
                       return (
                         <View key={experiment.id} style={styles.experimentCard}>
                           <View style={styles.experimentHeader}>
-                            <Text style={styles.experimentTitle}>{experiment.name}</Text>
-                            <View style={badgeStyle}>
-                              <Text style={badgeTextStyle}>{statusLabel}</Text>
+                            <View style={styles.experimentTitleWrap}>
+                              <Text
+                                style={styles.experimentTitle}
+                                numberOfLines={1}
+                                ellipsizeMode="tail"
+                              >
+                                {experiment.name || 'Untitled Experiment'}
+                              </Text>
+                            </View>
+                            <View style={styles.experimentHeaderActions}>
+                              <View style={badgeStyle}>
+                                <Text style={badgeTextStyle}>{statusLabel}</Text>
+                              </View>
+                              {status !== 'running' ? (
+                                <>
+                                  <TouchableOpacity
+                                    style={styles.experimentEditButton}
+                                    onPress={() => openEditExperimentModal(experiment)}
+                                  >
+                                    <Text style={styles.experimentEditButtonText}>Edit</Text>
+                                  </TouchableOpacity>
+                                  <TouchableOpacity
+                                    style={[styles.experimentRunButton, experimentIsRunning && styles.experimentRunButtonDisabled]}
+                                    onPress={() => void runExperimentNow(experiment.id)}
+                                    disabled={experimentIsRunning}
+                                  >
+                                    <Text style={styles.experimentRunButtonText}>
+                                      {experimentIsRunning ? 'Running...' : 'Run'}
+                                    </Text>
+                                  </TouchableOpacity>
+                                </>
+                              ) : null}
                             </View>
                           </View>
                           <Text style={styles.experimentDesc}>
@@ -1538,9 +2193,9 @@ export function LiveScreen() {
                             <Text style={styles.experimentFooterText}>
                               {rounds > 0 ? `${rounds} rounds` : 'No rounds configured'}
                             </Text>
-                            <Text style={styles.experimentFooterAction}>
-                              Created {formatDateShort(experiment.created_at)}
-                            </Text>
+                            <TouchableOpacity onPress={() => void openExperimentResults(experiment)}>
+                              <Text style={styles.experimentFooterAction}>View Results</Text>
+                            </TouchableOpacity>
                           </View>
                         </View>
                       );
@@ -1733,6 +2388,722 @@ export function LiveScreen() {
           )}
         </>
       ) : null}
+
+      <Modal
+        visible={experimentModalOpen}
+        transparent
+        animationType="fade"
+        onRequestClose={closeExperimentModal}
+      >
+        <Pressable style={styles.modalBackdrop} onPress={closeExperimentModal}>
+          <Pressable style={[styles.modalCard, styles.experimentModalCard]} onPress={() => undefined}>
+            <View style={styles.modalHeader}>
+              <Text style={styles.modalTitle}>{isEditingExperiment ? 'Edit Experiment' : 'Create New Experiment'}</Text>
+              <TouchableOpacity style={styles.modalCloseButton} onPress={closeExperimentModal}>
+                <Icon name="x" size={16} color={colors.mutedForeground} />
+              </TouchableOpacity>
+            </View>
+            <ScrollView
+              style={styles.experimentFormScroll}
+              contentContainerStyle={styles.experimentFormScrollContent}
+              showsVerticalScrollIndicator={false}
+            >
+              <Text style={styles.modalFieldLabel}>Experiment Name *</Text>
+              <TextInput
+                value={experimentForm.name}
+                onChangeText={(value) => setExperimentForm((prev) => ({ ...prev, name: value }))}
+                placeholder="Pain-point messaging test - Feb 2026"
+                placeholderTextColor={colors.mutedForeground}
+                style={styles.modalInput}
+              />
+
+              <Text style={styles.modalFieldLabel}>Description</Text>
+              <TextInput
+                value={experimentForm.description}
+                onChangeText={(value) => setExperimentForm((prev) => ({ ...prev, description: value }))}
+                placeholder="Optional context for this experiment"
+                placeholderTextColor={colors.mutedForeground}
+                style={[styles.modalInput, styles.modalInputMultiline]}
+                multiline
+              />
+
+              <Text style={styles.modalFieldLabel}>Hypothesis *</Text>
+              <TextInput
+                value={experimentForm.hypothesis}
+                onChangeText={(value) => setExperimentForm((prev) => ({ ...prev, hypothesis: value }))}
+                placeholder="Pain-point messaging will generate 2x more responses"
+                placeholderTextColor={colors.mutedForeground}
+                style={[styles.modalInput, styles.modalInputMultiline]}
+                multiline
+              />
+
+              <View style={styles.modalTwoColumnRow}>
+                <View style={styles.modalFieldColumn}>
+                  <Text style={styles.modalFieldLabel}>Simulation Mode</Text>
+                  <View style={styles.modalChipWrap}>
+                    <TouchableOpacity
+                      style={[styles.modalChip, experimentForm.simulationMode === 'manual' && styles.modalChipActive]}
+                      onPress={() => setExperimentForm((prev) => ({ ...prev, simulationMode: 'manual' }))}
+                    >
+                      <Text style={[styles.modalChipText, experimentForm.simulationMode === 'manual' && styles.modalChipTextActive]}>
+                        Manual
+                      </Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity
+                      style={[styles.modalChip, experimentForm.simulationMode === 'scheduled' && styles.modalChipActive]}
+                      onPress={() => setExperimentForm((prev) => ({ ...prev, simulationMode: 'scheduled' }))}
+                    >
+                      <Text style={[styles.modalChipText, experimentForm.simulationMode === 'scheduled' && styles.modalChipTextActive]}>
+                        Scheduled
+                      </Text>
+                    </TouchableOpacity>
+                  </View>
+                </View>
+                <View style={styles.modalFieldColumn}>
+                  <Text style={styles.modalFieldLabel}>Schedule</Text>
+                  <View style={styles.modalScheduleInputs}>
+                    <TextInput
+                      value={experimentForm.scheduleCron}
+                      onChangeText={(value) => setExperimentForm((prev) => ({ ...prev, scheduleCron: value }))}
+                      placeholder="Cron (e.g. 0 9 * * 1)"
+                      placeholderTextColor={colors.mutedForeground}
+                      editable={experimentForm.simulationMode === 'scheduled'}
+                      style={[styles.modalInput, styles.modalInputSmall, experimentForm.simulationMode !== 'scheduled' && styles.modalInputDisabled]}
+                    />
+                    <TextInput
+                      value={experimentForm.scheduleIntervalMinutes > 0 ? String(experimentForm.scheduleIntervalMinutes) : ''}
+                      onChangeText={(value) =>
+                        setExperimentForm((prev) => ({
+                          ...prev,
+                          scheduleIntervalMinutes: Number(value.replace(/[^0-9]/g, '')) || 0,
+                        }))
+                      }
+                      placeholder="Interval (min)"
+                      placeholderTextColor={colors.mutedForeground}
+                      keyboardType="number-pad"
+                      editable={experimentForm.simulationMode === 'scheduled'}
+                      style={[styles.modalInput, styles.modalInputSmall, experimentForm.simulationMode !== 'scheduled' && styles.modalInputDisabled]}
+                    />
+                  </View>
+                  <Text style={styles.modalHintText}>Use cron or interval minutes for scheduled runs.</Text>
+                </View>
+              </View>
+
+              <View style={styles.modalTwoColumnRow}>
+                <View style={styles.modalFieldColumn}>
+                  <Text style={styles.modalFieldLabel}>Platform Scan</Text>
+                  <View style={styles.modalChipWrap}>
+                    <TouchableOpacity
+                      style={[styles.modalChip, experimentForm.platformScanEnabled && styles.modalChipActive]}
+                      onPress={() => setExperimentForm((prev) => ({ ...prev, platformScanEnabled: true }))}
+                    >
+                      <Text style={[styles.modalChipText, experimentForm.platformScanEnabled && styles.modalChipTextActive]}>
+                        Enabled
+                      </Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity
+                      style={[styles.modalChip, !experimentForm.platformScanEnabled && styles.modalChipActive]}
+                      onPress={() => setExperimentForm((prev) => ({ ...prev, platformScanEnabled: false }))}
+                    >
+                      <Text style={[styles.modalChipText, !experimentForm.platformScanEnabled && styles.modalChipTextActive]}>
+                        Disabled
+                      </Text>
+                    </TouchableOpacity>
+                  </View>
+                  <View style={styles.modalChipWrap}>
+                    <TouchableOpacity
+                      style={[
+                        styles.modalChip,
+                        experimentForm.platformScanMode === 'signals_db' && experimentForm.platformScanEnabled && styles.modalChipActive,
+                        !experimentForm.platformScanEnabled && styles.modalChipDisabled,
+                      ]}
+                      onPress={() => setExperimentForm((prev) => ({ ...prev, platformScanMode: 'signals_db' }))}
+                      disabled={!experimentForm.platformScanEnabled}
+                    >
+                      <Text
+                        style={[
+                          styles.modalChipText,
+                          experimentForm.platformScanMode === 'signals_db' && experimentForm.platformScanEnabled && styles.modalChipTextActive,
+                        ]}
+                      >
+                        Signals DB
+                      </Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity
+                      style={[
+                        styles.modalChip,
+                        experimentForm.platformScanMode === 'browser' && experimentForm.platformScanEnabled && styles.modalChipActive,
+                        !experimentForm.platformScanEnabled && styles.modalChipDisabled,
+                      ]}
+                      onPress={() => setExperimentForm((prev) => ({ ...prev, platformScanMode: 'browser' }))}
+                      disabled={!experimentForm.platformScanEnabled}
+                    >
+                      <Text
+                        style={[
+                          styles.modalChipText,
+                          experimentForm.platformScanMode === 'browser' && experimentForm.platformScanEnabled && styles.modalChipTextActive,
+                        ]}
+                      >
+                        Browser Scan
+                      </Text>
+                    </TouchableOpacity>
+                    <TextInput
+                      value={String(experimentForm.platformScanLookbackDays)}
+                      onChangeText={(value) =>
+                        setExperimentForm((prev) => ({
+                          ...prev,
+                          platformScanLookbackDays: Number(value.replace(/[^0-9]/g, '')) || 30,
+                        }))
+                      }
+                      placeholder="30"
+                      placeholderTextColor={colors.mutedForeground}
+                      keyboardType="number-pad"
+                      editable={experimentForm.platformScanEnabled && experimentForm.platformScanMode === 'signals_db'}
+                      style={[
+                        styles.modalInput,
+                        styles.modalInputLookback,
+                        (!experimentForm.platformScanEnabled || experimentForm.platformScanMode !== 'signals_db') && styles.modalInputDisabled,
+                      ]}
+                    />
+                  </View>
+                  <Text style={styles.modalHintText}>Use signals data or run a live browser scan.</Text>
+                </View>
+                <View style={styles.modalFieldColumn}>
+                  <Text style={styles.modalFieldLabel}>Society Size</Text>
+                  <TextInput
+                    value={String(experimentForm.societyNodeCount)}
+                    onChangeText={(value) =>
+                      setExperimentForm((prev) => ({
+                        ...prev,
+                        societyNodeCount: Number(value.replace(/[^0-9]/g, '')) || 120,
+                      }))
+                    }
+                    placeholder="120"
+                    placeholderTextColor={colors.mutedForeground}
+                    keyboardType="number-pad"
+                    style={[styles.modalInput, styles.modalInputCompactNumber]}
+                  />
+                  <Text style={styles.modalHintText}>Nodes shown in society visualization.</Text>
+                </View>
+              </View>
+
+              <Text style={styles.modalFieldLabel}>Society Builder</Text>
+              <View style={styles.modalBuilderRow}>
+                <TouchableOpacity
+                  style={[styles.darkButton, generatingExperimentSociety && styles.darkButtonDisabled]}
+                  onPress={() => void generateExperimentSociety()}
+                  disabled={generatingExperimentSociety}
+                >
+                  <Text style={styles.darkButtonText}>
+                    {generatingExperimentSociety ? 'Generating…' : 'Generate with AI'}
+                  </Text>
+                </TouchableOpacity>
+                <Text style={styles.modalBuilderHint}>
+                  Uses selected growth data to infer persona and platform weights.
+                </Text>
+              </View>
+
+              <Text style={styles.modalFieldLabel}>Artifacts to Simulate *</Text>
+              <View style={styles.modalChipWrap}>
+                {growthArtifacts.map((artifact) => {
+                  const active = experimentForm.artifactIds.includes(artifact.id);
+                  return (
+                    <TouchableOpacity
+                      key={artifact.id}
+                      style={[styles.modalChip, active && styles.modalChipActive]}
+                      onPress={() => toggleExperimentArtifact(artifact.id)}
+                    >
+                      <Text style={[styles.modalChipText, active && styles.modalChipTextActive]}>{artifact.name}</Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+              {growthArtifacts.length === 0 ? (
+                <Text style={styles.modalHintText}>No artifacts available yet.</Text>
+              ) : (
+                <Text style={styles.modalHintText}>
+                  Selected {selectedExperimentArtifactCount} artifact{selectedExperimentArtifactCount === 1 ? '' : 's'}.
+                </Text>
+              )}
+
+              <Text style={styles.modalFieldLabel}>Personas to Simulate</Text>
+              <View style={styles.modalChipWrap}>
+                {growthPersonas.map((persona) => {
+                  const active = experimentForm.personaIds.includes(persona.id);
+                  return (
+                    <TouchableOpacity
+                      key={persona.id}
+                      style={[styles.modalChip, active && styles.modalChipActive]}
+                      onPress={() => toggleExperimentPersona(persona.id)}
+                    >
+                      <Text style={[styles.modalChipText, active && styles.modalChipTextActive]}>{persona.name}</Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+              {growthPersonas.length === 0 ? <Text style={styles.modalHintText}>No personas available. Create some first.</Text> : null}
+
+              <Text style={styles.modalFieldLabel}>Platforms</Text>
+              <View style={styles.modalChipWrap}>
+                {EXPERIMENT_PLATFORM_OPTIONS.map((platform) => {
+                  const active = experimentForm.platforms.includes(platform.id);
+                  return (
+                    <TouchableOpacity
+                      key={platform.id}
+                      style={[styles.modalChip, active && styles.modalChipActive]}
+                      onPress={() => toggleExperimentPlatform(platform.id)}
+                    >
+                      <Text style={[styles.modalChipText, active && styles.modalChipTextActive]}>
+                        {platform.icon} {platform.label}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+
+              <Text style={styles.modalFieldLabel}>Regions</Text>
+              <View style={styles.modalChipWrap}>
+                {EXPERIMENT_REGION_OPTIONS.map((region) => {
+                  const active = experimentForm.regions.includes(region.id);
+                  return (
+                    <TouchableOpacity
+                      key={region.id}
+                      style={[styles.modalChip, active && styles.modalChipActive]}
+                      onPress={() => toggleExperimentRegion(region.id)}
+                    >
+                      <Text style={[styles.modalChipText, active && styles.modalChipTextActive]}>{region.label}</Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+
+              <Text style={styles.modalFieldLabel}>Simulated Personas</Text>
+              <TextInput
+                value={String(experimentForm.numPersonas)}
+                onChangeText={(value) =>
+                  setExperimentForm((prev) => ({
+                    ...prev,
+                    numPersonas: Number(value.replace(/[^0-9]/g, '')) || 50,
+                  }))
+                }
+                placeholder="50"
+                placeholderTextColor={colors.mutedForeground}
+                keyboardType="number-pad"
+                style={[styles.modalInput, styles.modalInputCompactNumber]}
+              />
+
+              <Text style={styles.modalFieldLabel}>Simulation Rounds</Text>
+              <TextInput
+                value={String(experimentForm.rounds)}
+                onChangeText={(value) =>
+                  setExperimentForm((prev) => ({
+                    ...prev,
+                    rounds: Number(value.replace(/[^0-9]/g, '')) || 5,
+                  }))
+                }
+                placeholder="5"
+                placeholderTextColor={colors.mutedForeground}
+                keyboardType="number-pad"
+                style={[styles.modalInput, styles.modalInputCompactNumber]}
+              />
+            </ScrollView>
+            <View style={styles.modalFooter}>
+              <TouchableOpacity style={styles.modalSecondaryButton} onPress={closeExperimentModal}>
+                <Text style={styles.modalSecondaryText}>Cancel</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[
+                  styles.modalPrimaryButton,
+                  (savingExperiment || selectedExperimentArtifactCount === 0 || !experimentForm.name.trim() || !experimentForm.hypothesis.trim()) &&
+                    styles.modalPrimaryButtonDisabled,
+                ]}
+                onPress={() => void saveExperiment()}
+                disabled={savingExperiment || selectedExperimentArtifactCount === 0 || !experimentForm.name.trim() || !experimentForm.hypothesis.trim()}
+              >
+                <Text style={styles.modalPrimaryText}>
+                  {savingExperiment ? 'Saving…' : isEditingExperiment ? 'Save Changes' : 'Create Experiment'}
+                </Text>
+              </TouchableOpacity>
+            </View>
+          </Pressable>
+        </Pressable>
+      </Modal>
+
+      <Modal
+        visible={Boolean(resultsExperiment)}
+        transparent
+        animationType="fade"
+        onRequestClose={closeExperimentResults}
+      >
+        <Pressable style={styles.modalBackdrop} onPress={closeExperimentResults}>
+          <Pressable style={[styles.modalCard, styles.resultsModalCard]} onPress={() => undefined}>
+            <View style={styles.modalHeader}>
+              <Text style={styles.modalTitle} numberOfLines={1}>
+                {resultsExperiment?.name || 'Experiment Results'}
+              </Text>
+              <TouchableOpacity style={styles.modalCloseButton} onPress={closeExperimentResults}>
+                <Icon name="x" size={16} color={colors.mutedForeground} />
+              </TouchableOpacity>
+            </View>
+            <View style={styles.modalBody}>
+              {selectedExperimentModalData ? (
+                <Text style={styles.resultsHypothesis} numberOfLines={3}>
+                  {selectedExperimentModalData.hypothesis}
+                </Text>
+              ) : null}
+
+              {resultsLoading ? (
+                <View style={styles.resultsLoadingWrap}>
+                  <ActivityIndicator color={colors.primary} />
+                  <Text style={styles.resultsEmptyText}>Loading results…</Text>
+                </View>
+              ) : resultsError ? (
+                <Text style={styles.resultsErrorText}>{resultsError}</Text>
+              ) : selectedExperimentModalData ? (
+                <>
+                  <ScrollView
+                    horizontal
+                    style={styles.resultsTabsScroll}
+                    contentContainerStyle={styles.resultsTabsContent}
+                    showsHorizontalScrollIndicator={false}
+                  >
+                    {EXPERIMENT_RESULTS_TABS.map((tab) => {
+                      const active = resultsTab === tab.id;
+                      return (
+                        <TouchableOpacity
+                          key={tab.id}
+                          style={[styles.resultsTabPill, active && styles.resultsTabPillActive]}
+                          onPress={() => setResultsTab(tab.id)}
+                        >
+                          <Icon
+                            name={tab.icon}
+                            size={13}
+                            color={active ? colors.foreground : colors.mutedForeground}
+                          />
+                          <Text style={[styles.resultsTabText, active && styles.resultsTabTextActive]}>{tab.label}</Text>
+                        </TouchableOpacity>
+                      );
+                    })}
+                  </ScrollView>
+
+                  <ScrollView
+                    style={styles.resultsScroll}
+                    contentContainerStyle={styles.resultsScrollContent}
+                    showsVerticalScrollIndicator={false}
+                  >
+                    <View style={styles.resultsMetaRow}>
+                      <Text style={styles.resultsMetaText}>{formatTitleCase(selectedExperimentModalData.status)}</Text>
+                      <Text style={styles.resultsMetaText}>{selectedExperimentModalData.personas} personas</Text>
+                      <Text style={styles.resultsMetaText}>{selectedExperimentModalData.platforms} platforms</Text>
+                      <Text style={styles.resultsMetaText}>{selectedExperimentModalData.regions} regions</Text>
+                    </View>
+                    <View style={styles.resultsMetaRow}>
+                      <Text style={styles.resultsMetaText}>{selectedExperimentModalData.rounds} rounds</Text>
+                      <Text style={styles.resultsMetaText}>{selectedExperimentModalData.mode}</Text>
+                      <Text style={styles.resultsMetaText}>Created {formatDateShort(resultsExperiment?.created_at)}</Text>
+                    </View>
+
+                    {resultsTab === 'overview' ? (
+                      <>
+                        <View style={styles.resultsMetricGrid}>
+                          <View style={styles.resultsMetricCard}>
+                            <Text style={styles.resultsMetricLabel}>Engagement Rate</Text>
+                            <Text style={styles.resultsMetricValue}>{formatPercent(selectedExperimentModalData.aggregate.engagement_rate)}</Text>
+                          </View>
+                          <View style={styles.resultsMetricCard}>
+                            <Text style={styles.resultsMetricLabel}>Like Rate</Text>
+                            <Text style={styles.resultsMetricValue}>
+                              {formatPercent(selectedExperimentModalData.aggregate.like_rate ?? selectedExperimentModalData.aggregate.open_rate)}
+                            </Text>
+                          </View>
+                          <View style={styles.resultsMetricCard}>
+                            <Text style={styles.resultsMetricLabel}>Dislike/Ignore Rate</Text>
+                            <Text style={styles.resultsMetricValue}>
+                              {formatPercent(selectedExperimentModalData.aggregate.dislike_rate ?? selectedExperimentModalData.aggregate.ignore_rate)}
+                            </Text>
+                          </View>
+                          <View style={styles.resultsMetricCard}>
+                            <Text style={styles.resultsMetricLabel}>Net Sentiment</Text>
+                            <Text style={styles.resultsMetricValue}>
+                              {formatScore(selectedExperimentModalData.aggregate.net_sentiment ?? selectedExperimentModalData.aggregate.average_score)}
+                            </Text>
+                          </View>
+                          <View style={styles.resultsMetricCard}>
+                            <Text style={styles.resultsMetricLabel}>Total Simulations</Text>
+                            <Text style={styles.resultsMetricValue}>{selectedExperimentModalData.total}</Text>
+                          </View>
+                          <View style={styles.resultsMetricCard}>
+                            <Text style={styles.resultsMetricLabel}>Comment/Reply Rate</Text>
+                            <Text style={styles.resultsMetricValue}>
+                              {formatPercent(selectedExperimentModalData.aggregate.comment_rate ?? selectedExperimentModalData.aggregate.reply_rate)}
+                            </Text>
+                          </View>
+                          <View style={styles.resultsMetricCard}>
+                            <Text style={styles.resultsMetricLabel}>Click Rate</Text>
+                            <Text style={styles.resultsMetricValue}>{formatPercent(selectedExperimentModalData.aggregate.click_rate)}</Text>
+                          </View>
+                          <View style={styles.resultsMetricCard}>
+                            <Text style={styles.resultsMetricLabel}>Avg Score</Text>
+                            <Text style={styles.resultsMetricValue}>{formatScore(selectedExperimentModalData.aggregate.average_score)}</Text>
+                          </View>
+                        </View>
+
+                        <View style={styles.resultsSection}>
+                          <Text style={styles.resultsSectionTitle}>Key Insights</Text>
+                          {selectedExperimentModalData.insights.length > 0 ? (
+                            selectedExperimentModalData.insights.slice(0, 8).map((insight, index) => (
+                              <Text key={`${index}:${insight}`} style={styles.resultsListItem}>
+                                - {insight}
+                              </Text>
+                            ))
+                          ) : (
+                            <Text style={styles.resultsEmptyText}>No insights available yet.</Text>
+                          )}
+                        </View>
+
+                        <View style={styles.resultsSection}>
+                          <Text style={styles.resultsSectionTitle}>Top Objections</Text>
+                          {selectedExperimentModalData.topObjections.length > 0 ? (
+                            selectedExperimentModalData.topObjections.slice(0, 8).map((objection, index) => (
+                              <Text key={`${index}:${objection}`} style={styles.resultsListItem}>
+                                - {objection}
+                              </Text>
+                            ))
+                          ) : (
+                            <Text style={styles.resultsEmptyText}>No objections captured yet.</Text>
+                          )}
+                        </View>
+
+                        <View style={styles.resultsSection}>
+                          <Text style={styles.resultsSectionTitle}>What Resonated</Text>
+                          {selectedExperimentModalData.resonantElements.length > 0 ? (
+                            <View style={styles.resultsBadgeWrap}>
+                              {selectedExperimentModalData.resonantElements.slice(0, 10).map((item, index) => (
+                                <View key={`${index}:${item.text}`} style={styles.resultsSuccessBadge}>
+                                  <Text style={styles.resultsSuccessBadgeText}>
+                                    {item.text} {item.count > 0 ? `(${item.count})` : ''}
+                                  </Text>
+                                </View>
+                              ))}
+                            </View>
+                          ) : (
+                            <Text style={styles.resultsEmptyText}>No resonant elements captured yet.</Text>
+                          )}
+                        </View>
+                      </>
+                    ) : null}
+
+                    {resultsTab === 'platforms' ? (
+                      <View style={styles.resultsSection}>
+                        {Object.keys(selectedExperimentModalData.byPlatform).length > 0 ? (
+                          Object.entries(selectedExperimentModalData.byPlatform).map(([platform, data]) => {
+                            const row = (data && typeof data === 'object' ? data : {}) as Record<string, any>;
+                            const metrics = (row.aggregate && typeof row.aggregate === 'object' ? row.aggregate : row) as Record<string, any>;
+                            const count = Number(row.count || row.total || row.agent_count || 0);
+                            return (
+                              <View key={platform} style={styles.resultsBreakdownCard}>
+                                <View style={styles.resultsBreakdownHead}>
+                                  <Text style={styles.resultsBreakdownTitle}>{formatTitleCase(platform)}</Text>
+                                  <Text style={styles.resultsMetaText}>{count} simulations</Text>
+                                </View>
+                                <View style={styles.resultsBreakdownGrid}>
+                                  <Text style={styles.resultsListItem}>Engagement: {formatPercent(metrics.engagement_rate)}</Text>
+                                  <Text style={styles.resultsListItem}>Clicks: {formatPercent(metrics.click_rate)}</Text>
+                                  <Text style={styles.resultsListItem}>Avg Score: {formatScore(metrics.average_score)}</Text>
+                                </View>
+                              </View>
+                            );
+                          })
+                        ) : (
+                          <Text style={styles.resultsEmptyText}>No platform breakdown available.</Text>
+                        )}
+                      </View>
+                    ) : null}
+
+                    {resultsTab === 'regions' ? (
+                      <View style={styles.resultsSection}>
+                        {Object.keys(selectedExperimentModalData.byRegion).length > 0 ? (
+                          Object.entries(selectedExperimentModalData.byRegion).map(([region, data]) => {
+                            const row = (data && typeof data === 'object' ? data : {}) as Record<string, any>;
+                            const count = Number(row.count || 0);
+                            return (
+                              <View key={region} style={styles.resultsBreakdownCard}>
+                                <View style={styles.resultsBreakdownHead}>
+                                  <Text style={styles.resultsBreakdownTitle}>{formatTitleCase(region)}</Text>
+                                  <Text style={styles.resultsMetaText}>{count} simulations</Text>
+                                </View>
+                                <View style={styles.resultsBreakdownGrid}>
+                                  <Text style={styles.resultsListItem}>Engagement: {formatPercent(row.engagement_rate)}</Text>
+                                  <Text style={styles.resultsListItem}>Avg Score: {formatScore(row.average_score)}</Text>
+                                </View>
+                              </View>
+                            );
+                          })
+                        ) : (
+                          <Text style={styles.resultsEmptyText}>No regional breakdown available.</Text>
+                        )}
+                      </View>
+                    ) : null}
+
+                    {resultsTab === 'personas' ? (
+                      <View style={styles.resultsSection}>
+                        {Object.keys(selectedExperimentModalData.byPersonaType).length > 0 ? (
+                          Object.entries(selectedExperimentModalData.byPersonaType).map(([personaType, data]) => {
+                            const row = (data && typeof data === 'object' ? data : {}) as Record<string, any>;
+                            const count = Number(row.count || 0);
+                            const objections = Array.isArray(row.top_objections) ? row.top_objections : [];
+                            return (
+                              <View key={personaType} style={styles.resultsBreakdownCard}>
+                                <View style={styles.resultsBreakdownHead}>
+                                  <Text style={styles.resultsBreakdownTitle}>{formatTitleCase(personaType)}</Text>
+                                  <Text style={styles.resultsMetaText}>{count} simulations</Text>
+                                </View>
+                                <View style={styles.resultsBreakdownGrid}>
+                                  <Text style={styles.resultsListItem}>Engagement: {formatPercent(row.engagement_rate)}</Text>
+                                  <Text style={styles.resultsListItem}>Avg Score: {formatScore(row.average_score)}</Text>
+                                </View>
+                                {objections.length > 0 ? (
+                                  <View style={styles.resultsBadgeWrap}>
+                                    {objections.slice(0, 4).map((item: any, index: number) => {
+                                      const text = String(item?.text || '').trim();
+                                      if (!text) return null;
+                                      return (
+                                        <View key={`${index}:${text}`} style={styles.resultsWarningBadge}>
+                                          <Text style={styles.resultsWarningBadgeText}>{text}</Text>
+                                        </View>
+                                      );
+                                    })}
+                                  </View>
+                                ) : null}
+                              </View>
+                            );
+                          })
+                        ) : (
+                          <Text style={styles.resultsEmptyText}>No persona breakdown available.</Text>
+                        )}
+                      </View>
+                    ) : null}
+
+                    {resultsTab === 'performance' ? (
+                      <View style={styles.resultsSection}>
+                        <Text style={styles.resultsSectionTitle}>Artifact Performance</Text>
+                        {Object.values(selectedExperimentModalData.artifactScores).length > 0 ? (
+                          Object.values(selectedExperimentModalData.artifactScores).map((item: any, index: number) => {
+                            const score = Number(item?.score || 0);
+                            return (
+                              <View key={String(item?.artifact_id || item?.artifact_name || index)} style={styles.resultsScoreRow}>
+                                <View style={styles.resultsScoreBody}>
+                                  <Text style={styles.resultsScoreTitle}>{String(item?.artifact_name || 'Untitled artifact')}</Text>
+                                  <Text style={styles.resultsMetaText}>{String(item?.artifact_type || 'artifact')}</Text>
+                                </View>
+                                <View style={styles.resultsProgressTrack}>
+                                  <View style={[styles.resultsProgressFill, { width: `${Math.min(Math.max(score, 0), 100)}%` }]} />
+                                </View>
+                                <Text style={styles.resultsScoreValue}>{Number.isFinite(score) ? score.toFixed(1) : '—'}</Text>
+                              </View>
+                            );
+                          })
+                        ) : (
+                          <Text style={styles.resultsEmptyText}>No artifact scores yet.</Text>
+                        )}
+
+                        <Text style={styles.resultsSectionTitle}>Playbook Performance</Text>
+                        {Object.values(selectedExperimentModalData.playbookScores).length > 0 ? (
+                          Object.values(selectedExperimentModalData.playbookScores).map((item: any, index: number) => {
+                            const score = Number(item?.score || 0);
+                            return (
+                              <View key={String(item?.playbook_id || item?.playbook_name || index)} style={styles.resultsScoreRow}>
+                                <View style={styles.resultsScoreBody}>
+                                  <Text style={styles.resultsScoreTitle}>{String(item?.playbook_name || item?.playbook_id || 'Playbook')}</Text>
+                                  <Text style={styles.resultsMetaText}>{Number(item?.count || 0)} artifacts</Text>
+                                </View>
+                                <View style={styles.resultsProgressTrack}>
+                                  <View style={[styles.resultsProgressFillSecondary, { width: `${Math.min(Math.max(score, 0), 100)}%` }]} />
+                                </View>
+                                <Text style={styles.resultsScoreValue}>{Number.isFinite(score) ? score.toFixed(1) : '—'}</Text>
+                              </View>
+                            );
+                          })
+                        ) : (
+                          <Text style={styles.resultsEmptyText}>No playbook scores yet.</Text>
+                        )}
+                      </View>
+                    ) : null}
+
+                    {resultsTab === 'society' ? (
+                      <View style={styles.resultsSection}>
+                        <Text style={styles.resultsSectionTitle}>Society Graph</Text>
+                        <Text style={styles.resultsListItem}>
+                          Nodes: {Array.isArray(selectedExperimentModalData.societySnapshot.nodes) ? selectedExperimentModalData.societySnapshot.nodes.length : 0}
+                          {' · '}
+                          Links: {Array.isArray(selectedExperimentModalData.societySnapshot.edges) ? selectedExperimentModalData.societySnapshot.edges.length : 0}
+                        </Text>
+                        <Text style={styles.resultsListItem}>
+                          Impact Score: {formatScore(Number(selectedExperimentModalData.societySnapshot.impact_score ?? NaN))}
+                        </Text>
+
+                        {selectedExperimentModalData.societySnapshot.attention ? (
+                          <View style={styles.resultsAttentionWrap}>
+                            {(['full', 'partial', 'ignore'] as const).map((key) => {
+                              const value = Number(selectedExperimentModalData.societySnapshot.attention?.[key] || 0);
+                              return (
+                                <View key={key} style={styles.resultsAttentionRow}>
+                                  <Text style={styles.resultsAttentionLabel}>{formatTitleCase(key)}</Text>
+                                  <View style={styles.resultsAttentionTrack}>
+                                    <View style={[styles.resultsAttentionFill, { width: `${Math.max(0, Math.min(value * 100, 100))}%` }]} />
+                                  </View>
+                                  <Text style={styles.resultsAttentionValue}>{Math.round(value * 100)}%</Text>
+                                </View>
+                              );
+                            })}
+                          </View>
+                        ) : null}
+
+                        {selectedExperimentModalData.leadOutcomes.length > 0 ? (
+                          <View style={styles.resultsBreakdownCard}>
+                            <Text style={styles.resultsSectionTitle}>Lead Outcomes</Text>
+                            {selectedExperimentModalData.leadOutcomes.slice(0, 6).map((lead: any, index: number) => (
+                              <Text key={`${index}:${String(lead?.lead_id || lead?.lead_name || index)}`} style={styles.resultsListItem}>
+                                {String(lead?.lead_name || 'Lead')} · Reply {Math.round(Number(lead?.reply_probability || 0) * 100)}% · Convert {Math.round(Number(lead?.conversion_probability || 0) * 100)}%
+                              </Text>
+                            ))}
+                          </View>
+                        ) : null}
+                      </View>
+                    ) : null}
+
+                    {resultsTab === 'interviews' ? (
+                      <View style={styles.resultsSection}>
+                        {selectedExperimentModalData.interviews.length > 0 ? (
+                          selectedExperimentModalData.interviews.map((interview, index) => (
+                            <View key={`${index}:${interview.response}`} style={styles.resultsBreakdownCard}>
+                              <Text style={styles.resultsMetaText}>
+                                {[interview.personaType, interview.platform, interview.region, interview.personaName]
+                                  .filter(Boolean)
+                                  .join(' · ')}
+                              </Text>
+                              <Text style={styles.resultsListItem}>{interview.response || 'No interview response text.'}</Text>
+                            </View>
+                          ))
+                        ) : (
+                          <Text style={styles.resultsEmptyText}>No interview responses available.</Text>
+                        )}
+                      </View>
+                    ) : null}
+                  </ScrollView>
+                </>
+              ) : (
+                <Text style={styles.resultsEmptyText}>No results available.</Text>
+              )}
+            </View>
+            <View style={styles.modalFooter}>
+              <TouchableOpacity style={styles.modalSecondaryButton} onPress={closeExperimentResults}>
+                <Text style={styles.modalSecondaryText}>Close</Text>
+              </TouchableOpacity>
+            </View>
+          </Pressable>
+        </Pressable>
+      </Modal>
 
       <Modal visible={projectModalOpen} transparent animationType="fade" onRequestClose={() => setProjectModalOpen(false)}>
         <Pressable style={styles.modalBackdrop} onPress={() => setProjectModalOpen(false)}>
@@ -2519,7 +3890,53 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: spacing.sm,
   },
-  experimentTitle: { ...typography.bodyStrong, color: colors.foreground },
+  experimentTitleWrap: {
+    flex: 1,
+    minWidth: 0,
+  },
+  experimentHeaderActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs,
+    flexShrink: 0,
+  },
+  experimentTitle: {
+    ...typography.bodyStrong,
+    color: colors.foreground,
+    flexShrink: 1,
+  },
+  experimentRunButton: {
+    marginLeft: 'auto',
+    minHeight: 24,
+    paddingHorizontal: spacing.sm,
+    borderRadius: radii.pill,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.primary,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  experimentRunButtonDisabled: {
+    opacity: 0.6,
+  },
+  experimentRunButtonText: {
+    ...typography.caption,
+    color: colors.primaryForeground,
+  },
+  experimentEditButton: {
+    minHeight: 24,
+    paddingHorizontal: spacing.sm,
+    borderRadius: radii.pill,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  experimentEditButtonText: {
+    ...typography.caption,
+    color: colors.foreground,
+  },
   failedBadge: {
     minHeight: 20,
     borderRadius: radii.pill,
@@ -2777,7 +4194,7 @@ const styles = StyleSheet.create({
 
   modalBackdrop: {
     flex: 1,
-    backgroundColor: colors.overlay,
+    backgroundColor: 'transparent',
     alignItems: 'center',
     justifyContent: 'center',
     padding: spacing.md,
@@ -2790,6 +4207,12 @@ const styles = StyleSheet.create({
     borderColor: colors.border,
     backgroundColor: colors.card,
     overflow: 'hidden',
+  },
+  resultsModalCard: {
+    maxHeight: '90%',
+  },
+  experimentModalCard: {
+    maxHeight: '90%',
   },
   modalHeader: {
     minHeight: 52,
@@ -2821,6 +4244,24 @@ const styles = StyleSheet.create({
     paddingVertical: spacing.md,
     gap: spacing.sm,
   },
+  experimentFormScroll: {
+    maxHeight: 560,
+  },
+  experimentFormScrollContent: {
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.md,
+    gap: spacing.sm,
+  },
+  modalTwoColumnRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: spacing.sm,
+  },
+  modalFieldColumn: {
+    flex: 1,
+    minWidth: 0,
+    gap: spacing.xs,
+  },
   modalFieldLabel: {
     ...typography.caption,
     color: colors.mutedForeground,
@@ -2842,11 +4283,32 @@ const styles = StyleSheet.create({
     textAlignVertical: 'top',
     paddingTop: spacing.sm,
   },
+  modalInputSmall: {
+    flex: 1,
+    minHeight: 36,
+  },
+  modalInputLookback: {
+    minWidth: 56,
+    minHeight: 34,
+    paddingHorizontal: spacing.xs,
+    textAlign: 'center',
+  },
+  modalInputCompactNumber: {
+    width: 84,
+    minHeight: 36,
+  },
+  modalInputDisabled: {
+    opacity: 0.55,
+  },
   modalStaticText: {
     ...typography.bodyStrong,
     color: colors.foreground,
     fontSize: 13,
     lineHeight: 18,
+  },
+  modalScheduleInputs: {
+    flexDirection: 'row',
+    gap: spacing.xs,
   },
   modalChipWrap: {
     flexDirection: 'row',
@@ -2867,6 +4329,9 @@ const styles = StyleSheet.create({
     borderColor: colors.foreground,
     backgroundColor: colors.secondary,
   },
+  modalChipDisabled: {
+    opacity: 0.45,
+  },
   modalChipText: {
     ...typography.caption,
     color: colors.mutedForeground,
@@ -2874,6 +4339,22 @@ const styles = StyleSheet.create({
   modalChipTextActive: {
     color: colors.foreground,
     fontWeight: '700',
+  },
+  modalHintText: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    fontWeight: '500',
+    fontSize: 11,
+    lineHeight: 16,
+  },
+  modalBuilderRow: {
+    gap: spacing.xs,
+  },
+  modalBuilderHint: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    fontSize: 11,
+    lineHeight: 16,
   },
   modalFooter: {
     borderTopWidth: 1,
@@ -2917,5 +4398,244 @@ const styles = StyleSheet.create({
     color: colors.primaryForeground,
     fontSize: 13,
     lineHeight: 18,
+  },
+  resultsHypothesis: {
+    ...typography.body,
+    color: colors.foreground,
+    fontSize: 13,
+    lineHeight: 18,
+  },
+  resultsLoadingWrap: {
+    minHeight: 72,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: spacing.xs,
+  },
+  resultsScroll: {
+    maxHeight: 420,
+  },
+  resultsScrollContent: {
+    gap: spacing.sm,
+    paddingBottom: spacing.xs,
+  },
+  resultsTabsScroll: {
+    maxHeight: 42,
+    marginBottom: spacing.xs,
+  },
+  resultsTabsContent: {
+    gap: spacing.xs,
+    paddingBottom: spacing.xs,
+  },
+  resultsTabPill: {
+    minHeight: 30,
+    borderRadius: radii.pill,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    paddingHorizontal: spacing.sm,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs,
+  },
+  resultsTabPillActive: {
+    borderColor: colors.foreground,
+    backgroundColor: colors.secondary,
+  },
+  resultsTabText: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+  },
+  resultsTabTextActive: {
+    color: colors.foreground,
+    fontWeight: '700',
+  },
+  resultsMetaRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: spacing.xs,
+  },
+  resultsMetaText: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+  },
+  resultsMetricGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: spacing.xs,
+  },
+  resultsMetricCard: {
+    width: '48%',
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: radii.sm,
+    backgroundColor: colors.background,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: spacing.xs,
+    gap: 2,
+  },
+  resultsMetricLabel: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+  },
+  resultsMetricValue: {
+    ...typography.bodyStrong,
+    color: colors.foreground,
+    fontSize: 16,
+    lineHeight: 22,
+  },
+  resultsSection: {
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: radii.sm,
+    backgroundColor: colors.background,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: spacing.xs,
+    gap: spacing.xs,
+  },
+  resultsSectionTitle: {
+    ...typography.bodyStrong,
+    color: colors.foreground,
+    fontSize: 13,
+    lineHeight: 18,
+  },
+  resultsBadgeWrap: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: spacing.xs,
+  },
+  resultsSuccessBadge: {
+    borderWidth: 1,
+    borderColor: '#86efac',
+    backgroundColor: '#dcfce7',
+    borderRadius: radii.pill,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: 3,
+  },
+  resultsSuccessBadgeText: {
+    ...typography.caption,
+    color: '#166534',
+    fontSize: 11,
+    lineHeight: 15,
+  },
+  resultsWarningBadge: {
+    borderWidth: 1,
+    borderColor: '#fca5a5',
+    backgroundColor: '#fef2f2',
+    borderRadius: radii.pill,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: 3,
+  },
+  resultsWarningBadgeText: {
+    ...typography.caption,
+    color: '#991b1b',
+    fontSize: 11,
+    lineHeight: 15,
+  },
+  resultsBreakdownCard: {
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: radii.sm,
+    backgroundColor: colors.card,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: spacing.xs,
+    gap: spacing.xs,
+  },
+  resultsBreakdownHead: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+  },
+  resultsBreakdownTitle: {
+    ...typography.bodyStrong,
+    color: colors.foreground,
+    fontSize: 13,
+    lineHeight: 18,
+  },
+  resultsBreakdownGrid: {
+    gap: spacing.xs,
+  },
+  resultsScoreRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs,
+  },
+  resultsScoreBody: {
+    flex: 1,
+    minWidth: 0,
+  },
+  resultsScoreTitle: {
+    ...typography.caption,
+    color: colors.foreground,
+    fontSize: 12,
+    lineHeight: 16,
+  },
+  resultsProgressTrack: {
+    width: 76,
+    height: 6,
+    borderRadius: radii.pill,
+    backgroundColor: colors.secondary,
+    overflow: 'hidden',
+  },
+  resultsProgressFill: {
+    height: '100%',
+    borderRadius: radii.pill,
+    backgroundColor: colors.primary,
+  },
+  resultsProgressFillSecondary: {
+    height: '100%',
+    borderRadius: radii.pill,
+    backgroundColor: '#3b82f6',
+  },
+  resultsScoreValue: {
+    ...typography.caption,
+    color: colors.foreground,
+    minWidth: 34,
+    textAlign: 'right',
+  },
+  resultsAttentionWrap: {
+    gap: spacing.xs,
+  },
+  resultsAttentionRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs,
+  },
+  resultsAttentionLabel: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    width: 52,
+  },
+  resultsAttentionTrack: {
+    flex: 1,
+    height: 6,
+    borderRadius: radii.pill,
+    backgroundColor: colors.secondary,
+    overflow: 'hidden',
+  },
+  resultsAttentionFill: {
+    height: '100%',
+    borderRadius: radii.pill,
+    backgroundColor: colors.primary,
+  },
+  resultsAttentionValue: {
+    ...typography.caption,
+    color: colors.foreground,
+    width: 34,
+    textAlign: 'right',
+  },
+  resultsListItem: {
+    ...typography.caption,
+    color: colors.foreground,
+    fontSize: 12,
+    lineHeight: 17,
+  },
+  resultsEmptyText: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+  },
+  resultsErrorText: {
+    ...typography.caption,
+    color: '#b91c1c',
   },
 });

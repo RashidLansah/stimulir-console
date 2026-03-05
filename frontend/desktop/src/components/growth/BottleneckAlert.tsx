@@ -119,7 +119,7 @@ export function BottleneckAlert({
         {onDismiss && (
           <button
             onClick={() => onDismiss(id)}
-            className="p-1 hover:bg-black/5 dark:hover:bg-white/5 rounded transition-colors"
+            className="p-1 hover:bg-secondary rounded transition-colors"
           >
             <X className="w-4 h-4 text-muted-foreground" />
           </button>

@@ -39,6 +39,7 @@ from app.services.research_prompts import (
     get_all_required_domains,
 )
 from app.services.graduation import graduate_to_reconciliation
+from app.services.confidence_scale import normalize_confidence_to_percent
 from app.api.v1.notifications import notify_profile_members
 from app.services import durable_sessions as ds
 
@@ -1869,7 +1870,7 @@ class WorkerExecutor:
 
         # Normal flow: Return to PENDING for human review
         task.status = TaskStatus.PENDING.value
-        task.confidence_score = new_confidence
+        task.confidence_score = normalize_confidence_to_percent(new_confidence)
 
         await db.commit()
 

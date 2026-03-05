@@ -159,7 +159,7 @@ export function AppDialogProvider({ children }: { children: ReactNode }) {
         <button
           type="button"
           aria-label="Dismiss dialog"
-          className="absolute inset-0 bg-black/35 backdrop-blur-sm z-0"
+          className="absolute inset-0 bg-transparent z-0"
           onClick={handleCancel}
         />
         <div className="relative z-10 w-[min(90vw,28rem)] rounded-xl border border-[hsl(var(--chat-border,30_10%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] shadow-[var(--chat-shadow-lg)]">

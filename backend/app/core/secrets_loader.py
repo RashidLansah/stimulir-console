@@ -79,6 +79,7 @@ def preload_secrets_into_env() -> None:
         return
 
     region = os.getenv("AWS_REGION", "eu-west-2")
+    override_existing = _is_true(os.getenv("AWS_SECRETS_MANAGER_OVERRIDE_EXISTING", "true"))
 
     try:
         import boto3
@@ -106,9 +107,20 @@ def preload_secrets_into_env() -> None:
             continue
 
         loaded_count = 0
+        skipped_count = 0
         for key, value in parsed.items():
-            if key and _is_unset(os.getenv(key)):
+            if not key:
+                continue
+            if override_existing or _is_unset(os.getenv(key)):
                 os.environ[key] = value
                 loaded_count += 1
+            else:
+                skipped_count += 1
 
-        logger.info("Loaded %s settings from Secrets Manager secret %s", loaded_count, secret_id)
+        logger.info(
+            "Loaded %s settings from Secrets Manager secret %s (skipped=%s, override_existing=%s)",
+            loaded_count,
+            secret_id,
+            skipped_count,
+            override_existing,
+        )

@@ -51,14 +51,14 @@ export function ManagedAuthPopover({ isOpen, viewerUrl, onClose, title }: Props)
   if (!isOpen || !viewerUrl) return null;
 
   return createPortal(
-    <div className="fixed inset-0 z-[1185] grid place-items-center p-1.5 sm:p-4" role="dialog" aria-modal="true">
+    <div className="fixed inset-0 z-[1185] grid place-items-center p-1 sm:p-3" role="dialog" aria-modal="true">
       <button
         type="button"
         aria-label="Dismiss managed auth popover"
         className="absolute inset-0 bg-black/35 backdrop-blur-sm"
         onClick={onClose}
       />
-      <div className="relative z-10 flex h-[calc(100dvh-0.75rem)] w-full max-w-[60rem] flex-col overflow-hidden rounded-xl border border-[hsl(var(--chat-border,30_10%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] shadow-[var(--chat-shadow-lg)] sm:h-[min(88dvh,44rem)] sm:w-[min(96vw,60rem)] sm:rounded-2xl">
+      <div className="relative z-10 flex h-[calc(100dvh-0.5rem)] w-full max-w-[90rem] flex-col overflow-hidden rounded-xl border border-[hsl(var(--chat-border,30_10%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] shadow-[var(--chat-shadow-lg)] sm:h-[min(95dvh,56rem)] sm:w-[min(98vw,90rem)] sm:rounded-2xl">
         <div className="flex flex-col gap-2 border-b border-[hsl(var(--chat-border,30_10%_90%))] px-3 py-3 sm:flex-row sm:items-center sm:justify-between sm:px-4">
           <div className="flex items-center gap-2 min-w-0">
             <div className="h-2.5 w-2.5 rounded-full bg-[hsl(var(--chat-accent,28_41%_63%))] shadow-[0_0_0_4px_hsl(var(--chat-accent-soft,28_30%_95%))]" />

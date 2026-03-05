@@ -593,7 +593,7 @@ export function LeadSidePanel({
     <>
       {/* Backdrop */}
       <div
-        className="fixed inset-0 bg-black/30 z-40 transition-opacity"
+        className="fixed inset-0 bg-transparent z-40 transition-opacity"
         onClick={onClose}
       />
 
@@ -937,12 +937,12 @@ export function LeadSidePanel({
                         Source Signal
                       </h4>
                       {loadingSourceSignal ? (
-                        <div className="p-3 bg-secondary/30 rounded-lg flex items-center gap-2 text-sm text-muted-foreground">
+                        <div className="p-3 bg-card border border-border rounded-lg flex items-center gap-2 text-sm text-muted-foreground">
                           <RefreshCw className="w-4 h-4 animate-spin" />
                           Loading signal...
                         </div>
                       ) : sourceSignal ? (
-                        <div className="p-3 bg-secondary/30 rounded-lg space-y-2">
+                        <div className="p-3 bg-card border border-border rounded-lg space-y-2">
                           {/* Platform & Author */}
                           <div className="flex items-center gap-2">
                             <span className="px-2 py-0.5 bg-primary/10 text-primary rounded text-xs font-medium capitalize">
@@ -1418,7 +1418,7 @@ export function LeadSidePanel({
                           <div
                             key={artifact.id}
                             onClick={() => setSelectedArtifact(artifact)}
-                            className="p-3 bg-secondary/30 hover:bg-secondary/50 rounded-lg cursor-pointer transition-colors group"
+                            className="p-3 bg-card border border-border hover:bg-secondary/60 rounded-lg cursor-pointer transition-colors group"
                           >
                             <div className="flex items-start justify-between">
                               <div className="flex-1 min-w-0">
@@ -1477,7 +1477,7 @@ export function LeadSidePanel({
       {showGenerateModal && lead && (
         <>
           <div
-            className="fixed inset-0 bg-black/50 z-50"
+            className="fixed inset-0 bg-transparent z-50"
             onClick={() => setShowGenerateModal(false)}
           />
           <div className="fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-full max-w-md bg-card border border-border rounded-xl shadow-2xl z-50 p-6">

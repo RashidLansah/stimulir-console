@@ -1197,8 +1197,11 @@ class GrowthWorkerExecutor:
             "success": "error" not in result,
         })
 
+        error_message = result.get("error") if isinstance(result, dict) else None
+
         return {
-            "success": "error" not in result,
+            "success": not bool(error_message),
+            "error": error_message,
             "result": result,
         }
 
@@ -1206,6 +1209,7 @@ class GrowthWorkerExecutor:
         """Mark a task as completed."""
         task.status = GrowthTaskStatus.COMPLETED.value
         task.completed_at = datetime.utcnow()
+        task.last_error = None
         existing_result = dict(task.result or {})
         merged_result = dict(existing_result)
         incoming = dict(result or {})

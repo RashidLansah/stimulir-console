@@ -47,6 +47,7 @@ import { AgentInputForm } from '@/components/context/AgentInputForm';
 import { useAppDialog } from '@/components/ui/app-dialog';
 import { formatNotionTargetScope, notionToolsApi, type NotionTarget, type OpsDomainTag } from '@/lib/api/notion-tools';
 import { toolMailApi } from '@/lib/api/tool-mail';
+import { storeReturnTo } from '@/lib/navigation/continuity';
 import {
   createBankStatementJob,
   ingestBankStatementJob,
@@ -1637,6 +1638,8 @@ export function ContextStudio({
               if (!oauthUrl) {
                 throw new Error('Unable to start Gmail OAuth flow');
               }
+              const returnTo = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+              storeReturnTo(returnTo);
               window.location.assign(oauthUrl);
               return false;
             }

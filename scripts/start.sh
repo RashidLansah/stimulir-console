@@ -399,6 +399,30 @@ load_env() {
     source "$PROJECT_ROOT/backend/.env"
     set +a
 
+    if is_true "${USE_AWS_SECRETS_MANAGER:-false}" && command -v aws > /dev/null 2>&1; then
+        if [ -z "${AWS_ACCESS_KEY_ID:-}" ]; then
+            local aws_access_key_id
+            aws_access_key_id="$(aws configure get aws_access_key_id 2>/dev/null || true)"
+            if [ -n "$aws_access_key_id" ]; then
+                export AWS_ACCESS_KEY_ID="$aws_access_key_id"
+            fi
+        fi
+        if [ -z "${AWS_SECRET_ACCESS_KEY:-}" ]; then
+            local aws_secret_access_key
+            aws_secret_access_key="$(aws configure get aws_secret_access_key 2>/dev/null || true)"
+            if [ -n "$aws_secret_access_key" ]; then
+                export AWS_SECRET_ACCESS_KEY="$aws_secret_access_key"
+            fi
+        fi
+        if [ -z "${AWS_SESSION_TOKEN:-}" ]; then
+            local aws_session_token
+            aws_session_token="$(aws configure get aws_session_token 2>/dev/null || true)"
+            if [ -n "$aws_session_token" ]; then
+                export AWS_SESSION_TOKEN="$aws_session_token"
+            fi
+        fi
+    fi
+
     hydrate_secrets_from_aws
     normalize_supabase_pooler_database_url
 
@@ -432,7 +456,8 @@ load_env() {
         log_info "Defaulting MAILCLI_DATABASE_URL from DATABASE_URL"
     fi
 
-    export ACCOUNTING_XERO_SOURCE="${ACCOUNTING_XERO_SOURCE:-nango}"
+    # Keep local restarts aligned with accountingcli-first routing.
+    export ACCOUNTING_XERO_SOURCE="${ACCOUNTING_XERO_SOURCE:-tool}"
     export ACCOUNTING_PROVIDER_QUICKBOOKS_SOURCE="${ACCOUNTING_PROVIDER_QUICKBOOKS_SOURCE:-tool}"
     export ACCOUNTING_PROVIDER_FREE_AGENT_SOURCE="${ACCOUNTING_PROVIDER_FREE_AGENT_SOURCE:-tool}"
     export ACCOUNTING_ENABLE_SAGE="${ACCOUNTING_ENABLE_SAGE:-false}"

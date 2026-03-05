@@ -10,7 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
-from sqlalchemy import and_, or_, func
+from sqlalchemy import and_, or_, func, cast, String
 from app.core.database import get_db, get_async_session
 from app.core.config import settings
 from app.api import deps, rbac
@@ -32,6 +32,7 @@ import logging
 from app.services import durable_sessions as ds
 from app.services.research_prompts import get_research_prompts_async, aggregate_research_results
 from app.services.graduation import graduate_to_reconciliation
+from app.services.confidence_scale import normalize_confidence_to_percent
 from app.services.audit_mode import (
     infer_task_audit_domain,
     normalize_audit_mode,
@@ -46,11 +47,32 @@ LEASE_DURATION_SECONDS = 90  # 90 seconds lease duration
 # Confidence is stored on a 0–100 scale across the app (see tasks.py, seed data, UI).
 # Tasks below this threshold are queued for research.
 LOW_CONFIDENCE_THRESHOLD = 50
+INGESTION_RUNNING_STALE_SECONDS = 600
 
 
 def _role_includes(app_role: str, role: str) -> bool:
     normalized = (app_role or "all").strip().lower()
     return normalized == "all" or normalized == role
+
+
+def _active_ingestion_task_ids_subquery(business_profile_id: UUID, now: Optional[datetime] = None):
+    cutoff = (now or datetime.utcnow()) - timedelta(seconds=INGESTION_RUNNING_STALE_SECONDS)
+    return select(IngestionRun.task_id).where(
+        and_(
+            IngestionRun.business_profile_id == business_profile_id,
+            IngestionRun.status == "running",
+            or_(
+                IngestionRun.started_at.is_(None),
+                IngestionRun.started_at >= cutoff,
+            ),
+        )
+    )
+
+
+def _task_not_marked_skip_research_clause():
+    raw_text = cast(Task.extracted_data["ingestion_skip_research"], String)
+    normalized = func.lower(func.replace(func.coalesce(raw_text, "false"), '"', ""))
+    return normalized != "true"
 
 
 async def _probe_http_health(base_url: str, *, timeout_seconds: float = 2.0) -> tuple[bool, Optional[str]]:
@@ -510,7 +532,7 @@ async def complete_task(
 
     # Return to PENDING for human review - NOT completed (unless we graduate below).
     task.status = TaskStatus.PENDING.value
-    task.confidence_score = request.new_confidence
+    task.confidence_score = normalize_confidence_to_percent(request.new_confidence)
 
     # Clear lease fields
     task.lease_id = None
@@ -874,6 +896,8 @@ async def get_worker_status(
     if not role:
         raise HTTPException(status_code=403, detail="Not a member of this business profile")
 
+    active_ingestion_ids = _active_ingestion_task_ids_subquery(business_profile_id)
+
     # Count queued tasks (low-confidence bank_transaction pending tasks)
     queued_result = await db.execute(
         select(func.count(Task.id)).where(
@@ -884,7 +908,9 @@ async def get_worker_status(
                 Task.confidence_score < LOW_CONFIDENCE_THRESHOLD,
                 Task.attempt_count < Task.max_attempts,
                 Task.source_status == SourceStatus.ACTIVE.value,
-                Task.deleted_at.is_(None)
+                Task.deleted_at.is_(None),
+                _task_not_marked_skip_research_clause(),
+                Task.id.not_in(active_ingestion_ids),
             )
         )
     )
@@ -897,7 +923,9 @@ async def get_worker_status(
                 Task.business_profile_id == business_profile_id,
                 Task.task_type == TaskType.BANK_TRANSACTION.value,
                 Task.status == TaskStatus.LEASED.value,
-                Task.deleted_at.is_(None)
+                Task.deleted_at.is_(None),
+                _task_not_marked_skip_research_clause(),
+                Task.id.not_in(active_ingestion_ids),
             )
         )
     )
@@ -912,7 +940,9 @@ async def get_worker_status(
                 Task.status == TaskStatus.PENDING.value,
                 Task.attempt_count < Task.max_attempts,
                 Task.source_status == SourceStatus.ACTIVE.value,
-                Task.deleted_at.is_(None)
+                Task.deleted_at.is_(None),
+                _task_not_marked_skip_research_clause(),
+                Task.id.not_in(active_ingestion_ids),
             )
         )
     )
@@ -995,9 +1025,11 @@ async def get_worker_status(
                 Task.business_profile_id == business_profile_id,
                 Task.task_type == TaskType.BANK_TRANSACTION.value,
                 Task.status == TaskStatus.LEASED.value,
-                Task.deleted_at.is_(None)
+                Task.deleted_at.is_(None),
+                _task_not_marked_skip_research_clause(),
+                Task.id.not_in(active_ingestion_ids),
             )
-        ).limit(1)
+        ).order_by(Task.leased_at.desc()).limit(1)
     )
     leased_task = leased_task_result.scalar_one_or_none()
     if leased_task:
@@ -1024,7 +1056,9 @@ async def get_worker_status(
                 Task.confidence_score < LOW_CONFIDENCE_THRESHOLD,
                 Task.attempt_count < Task.max_attempts,
                 Task.source_status == SourceStatus.ACTIVE.value,
-                Task.deleted_at.is_(None)
+                Task.deleted_at.is_(None),
+                _task_not_marked_skip_research_clause(),
+                Task.id.not_in(active_ingestion_ids),
             )
         ).order_by(Task.created_at.asc()).limit(5)
     )
@@ -3047,6 +3081,8 @@ async def reset_task(
 
 async def get_status_data(db: AsyncSession, business_profile_id: UUID) -> dict:
     """Helper function to get current worker status data."""
+    active_ingestion_ids = _active_ingestion_task_ids_subquery(business_profile_id)
+
     # Count queued tasks
     queued_result = await db.execute(
         select(func.count(Task.id)).where(
@@ -3057,7 +3093,9 @@ async def get_status_data(db: AsyncSession, business_profile_id: UUID) -> dict:
                 Task.confidence_score < LOW_CONFIDENCE_THRESHOLD,
                 Task.attempt_count < Task.max_attempts,
                 Task.source_status == SourceStatus.ACTIVE.value,
-                Task.deleted_at.is_(None)
+                Task.deleted_at.is_(None),
+                _task_not_marked_skip_research_clause(),
+                Task.id.not_in(active_ingestion_ids),
             )
         )
     )
@@ -3070,7 +3108,9 @@ async def get_status_data(db: AsyncSession, business_profile_id: UUID) -> dict:
                 Task.business_profile_id == business_profile_id,
                 Task.task_type == TaskType.BANK_TRANSACTION.value,
                 Task.status == TaskStatus.LEASED.value,
-                Task.deleted_at.is_(None)
+                Task.deleted_at.is_(None),
+                _task_not_marked_skip_research_clause(),
+                Task.id.not_in(active_ingestion_ids),
             )
         )
     )
@@ -3111,9 +3151,11 @@ async def get_status_data(db: AsyncSession, business_profile_id: UUID) -> dict:
                 Task.business_profile_id == business_profile_id,
                 Task.task_type == TaskType.BANK_TRANSACTION.value,
                 Task.status == TaskStatus.LEASED.value,
-                Task.deleted_at.is_(None)
+                Task.deleted_at.is_(None),
+                _task_not_marked_skip_research_clause(),
+                Task.id.not_in(active_ingestion_ids),
             )
-        ).limit(1)
+        ).order_by(Task.leased_at.desc()).limit(1)
     )
     leased_task = leased_task_result.scalar_one_or_none()
     if leased_task:

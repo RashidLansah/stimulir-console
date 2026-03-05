@@ -270,10 +270,22 @@ class ExperimentSimulator:
         Run a full simulation experiment.
         """
         config = experiment.config or {}
-        num_personas = config.get("num_personas", 50)
-        rounds = config.get("rounds", 5)
-        regions = [r for r in config.get("regions", ["us_west"])]
-        platforms = [p for p in config.get("platforms", ["linkedin"])]
+
+        def _coerce_positive_int(value: Any, default: int) -> int:
+            try:
+                parsed = int(value)
+            except (TypeError, ValueError):
+                return default
+            return max(1, parsed)
+
+        num_personas = _coerce_positive_int(config.get("num_personas"), 50)
+        rounds = _coerce_positive_int(config.get("rounds"), 5)
+        regions = [r for r in (config.get("regions") or ["us_west"]) if r]
+        platforms = [p for p in (config.get("platforms") or ["linkedin"]) if p]
+        if not regions:
+            regions = ["us_west"]
+        if not platforms:
+            platforms = ["linkedin"]
         
         logger.info(f"Running simulation: {num_personas} personas, {rounds} rounds, "
                    f"{len(regions)} regions, {len(platforms)} platforms")
@@ -285,6 +297,12 @@ class ExperimentSimulator:
             "by_region": {r: {} for r in regions},
             "by_persona_type": {},
             "insights": [],
+            "raw_reactions": [],
+            "interview_responses": [],
+            "artifact_scores": {},
+            "playbook_scores": {},
+            "society_snapshot": {},
+            "lead_outcomes": [],
         }
         
         # Generate persona pool
@@ -313,6 +331,25 @@ class ExperimentSimulator:
         results["by_region"] = self._aggregate_by_region(results["rounds"], regions)
         results["by_persona_type"] = self._aggregate_by_persona_type(results["rounds"])
         results["insights"] = self._generate_insights(results)
+        results["raw_reactions"] = [
+            reaction
+            for round_result in results["rounds"]
+            for reaction in round_result.get("reactions", [])
+        ]
+        results["interview_responses"] = self._build_interview_responses(results["raw_reactions"])
+        results["artifact_scores"] = self._score_artifacts(results["raw_reactions"], artifacts)
+        results["playbook_scores"] = self._score_playbooks(artifacts, results["artifact_scores"])
+
+        try:
+            from app.services.society_simulation import build_society_snapshot
+
+            results["society_snapshot"] = build_society_snapshot(
+                experiment=experiment,
+                personas=personas,
+                aggregate=results["aggregate"],
+            )
+        except Exception as exc:
+            logger.warning("Failed to build fallback society snapshot: %s", exc)
         
         return results
     
@@ -323,6 +360,9 @@ class ExperimentSimulator:
         config: Dict,
     ) -> List[Dict]:
         """Generate a pool of personas for simulation."""
+        if not base_personas:
+            raise ValueError("No personas available for simulation")
+
         pool = []
         distribution = config.get("persona_distribution", {})
         
@@ -563,6 +603,7 @@ class ExperimentSimulator:
                 total = len(reactions)
                 results[platform] = {
                     "total": total,
+                    "count": total,
                     "open_rate": sum(1 for r in reactions if r.get("would_open")) / total,
                     "engagement_rate": sum(1 for r in reactions if r.get("would_engage")) / total,
                     "click_rate": sum(1 for r in reactions if r.get("would_click")) / total,
@@ -588,6 +629,7 @@ class ExperimentSimulator:
                 total = len(reactions)
                 results[region] = {
                     "total": total,
+                    "count": total,
                     "open_rate": sum(1 for r in reactions if r.get("would_open")) / total,
                     "engagement_rate": sum(1 for r in reactions if r.get("would_engage")) / total,
                     "average_score": sum(r.get("overall_score", 0) for r in reactions) / total,
@@ -622,6 +664,7 @@ class ExperimentSimulator:
                 
                 results[ptype] = {
                     "total": total,
+                    "count": total,
                     "engagement_rate": sum(1 for r in reactions if r.get("would_engage")) / total,
                     "average_score": sum(r.get("overall_score", 0) for r in reactions) / total,
                     "top_objections": self._count_frequencies(all_obj)[:5],
@@ -637,6 +680,143 @@ class ExperimentSimulator:
         
         sorted_items = sorted(counts.items(), key=lambda x: x[1], reverse=True)
         return [{"text": text, "count": count} for text, count in sorted_items]
+
+    def _build_interview_responses(
+        self,
+        reactions: List[Dict[str, Any]],
+        limit: int = 24,
+    ) -> List[Dict[str, Any]]:
+        """Synthesize interview-style responses from deterministic reaction data."""
+        if not reactions:
+            return []
+
+        interviews: List[Dict[str, Any]] = []
+        seen_keys = set()
+        ranked = sorted(reactions, key=lambda reaction: reaction.get("overall_score", 0), reverse=True)
+
+        for reaction in ranked:
+            key = (
+                reaction.get("persona_id"),
+                reaction.get("artifact_id"),
+                reaction.get("platform"),
+                reaction.get("region"),
+            )
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+
+            objections = reaction.get("objections") or []
+            resonant_elements = reaction.get("resonant_elements") or []
+            would_engage = bool(reaction.get("would_engage"))
+
+            if would_engage:
+                opening = "This message feels relevant and worth exploring."
+            else:
+                opening = "This message does not yet feel compelling for my current priorities."
+
+            details: List[str] = []
+            if resonant_elements:
+                details.append(f"What resonated: {resonant_elements[0]}.")
+            if objections:
+                details.append(f"Main concern: {objections[0]}.")
+            if reaction.get("would_click"):
+                details.append("I would click through for more detail.")
+            if reaction.get("would_reply"):
+                details.append("I would likely reply if the next step is clear.")
+
+            response = " ".join([opening, *details]).strip()
+
+            interviews.append({
+                "persona_type": reaction.get("persona_type"),
+                "persona_name": reaction.get("persona_name"),
+                "region": reaction.get("region"),
+                "platform": reaction.get("platform"),
+                "response": response,
+            })
+
+            if len(interviews) >= limit:
+                break
+
+        return interviews
+
+    def _score_artifacts(
+        self,
+        reactions: List[Dict[str, Any]],
+        artifacts: List[GrowthArtifact],
+    ) -> Dict[str, Any]:
+        scores: Dict[str, Any] = {}
+        if not artifacts:
+            return scores
+
+        reactions_by_artifact: Dict[str, List[Dict[str, Any]]] = {}
+        for reaction in reactions:
+            artifact_id = reaction.get("artifact_id")
+            if not artifact_id:
+                continue
+            reactions_by_artifact.setdefault(str(artifact_id), []).append(reaction)
+
+        for artifact in artifacts:
+            artifact_id = str(artifact.id)
+            artifact_reactions = reactions_by_artifact.get(artifact_id, [])
+            total = len(artifact_reactions)
+            engagement_rate = (
+                sum(1 for reaction in artifact_reactions if reaction.get("would_engage")) / total
+                if total
+                else 0.0
+            )
+            avg_score = (
+                sum(reaction.get("overall_score", 0.0) for reaction in artifact_reactions) / total
+                if total
+                else 0.0
+            )
+
+            # Keep the score on a 0-100 scale for existing progress bar usage in UI.
+            normalized_score = round(
+                max(0.0, min(100.0, ((avg_score / 10.0) * 70.0) + (engagement_rate * 30.0))),
+                1,
+            )
+
+            scores[artifact_id] = {
+                "artifact_id": artifact_id,
+                "artifact_name": artifact.name,
+                "artifact_type": artifact.artifact_type,
+                "score": normalized_score,
+                "engagement_rate": round(engagement_rate, 4),
+                "average_score": round(avg_score, 2),
+                "simulations": total,
+            }
+
+        return scores
+
+    def _score_playbooks(
+        self,
+        artifacts: List[GrowthArtifact],
+        artifact_scores: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        playbook_scores: Dict[str, Any] = {}
+
+        for artifact in artifacts:
+            if not artifact.playbook_id:
+                continue
+
+            playbook_id = str(artifact.playbook_id)
+            artifact_score = artifact_scores.get(str(artifact.id), {}).get("score", 0.0)
+
+            if playbook_id not in playbook_scores:
+                playbook_scores[playbook_id] = {
+                    "playbook_id": playbook_id,
+                    "score": 0.0,
+                    "count": 0,
+                }
+
+            playbook_scores[playbook_id]["score"] += artifact_score
+            playbook_scores[playbook_id]["count"] += 1
+
+        for value in playbook_scores.values():
+            count = max(int(value.get("count", 0)), 1)
+            value["score"] = round(value.get("score", 0.0) / count, 1)
+
+        return playbook_scores
     
     def _generate_insights(self, results: Dict[str, Any]) -> List[str]:
         """Generate actionable insights from simulation results."""

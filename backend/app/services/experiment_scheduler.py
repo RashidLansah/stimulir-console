@@ -8,7 +8,7 @@ from sqlalchemy.future import select
 
 from app.core.database import get_async_session
 from app.models.growth import GrowthExperiment, ExperimentStatus
-from app.services.growth_worker_executor import create_experiment_task
+from app.services.growth_worker_executor import create_experiment_task, start_growth_worker
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +55,15 @@ class ExperimentScheduler:
                 if not due:
                     continue
 
+                try:
+                    await create_experiment_task(experiment.id)
+                except Exception as exc:
+                    logger.error(
+                        "Failed to queue scheduled experiment run",
+                        extra={"experiment_id": str(experiment.id), "error": str(exc)},
+                    )
+                    continue
+
                 config["last_run_at"] = now.isoformat()
                 experiment.config = config
                 experiment.status = ExperimentStatus.RUNNING.value
@@ -62,7 +71,13 @@ class ExperimentScheduler:
                 experiment.progress = 0.0
                 await db.commit()
 
-                await create_experiment_task(experiment.id)
+                try:
+                    await start_growth_worker()
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to start growth worker for scheduled run",
+                        extra={"experiment_id": str(experiment.id), "error": str(exc)},
+                    )
                 logger.info("Scheduled experiment run", extra={"experiment_id": str(experiment.id)})
 
     def _is_due(self, schedule: dict, last_run_at: datetime, now: datetime) -> bool:

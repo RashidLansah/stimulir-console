@@ -60,10 +60,9 @@ class NangoService:
             "available": True,
             "scopes": [
                 "offline_access",
-                "openid",
-                "accounting.transactions.read",
-                "accounting.contacts.read",
-                "accounting.settings.read",
+                "accounting.transactions",
+                "accounting.contacts",
+                "accounting.settings",
             ]
         },
         "quickbooks": {
@@ -439,6 +438,57 @@ class NangoService:
                     status_code=e.response.status_code
                 )
 
+    async def get_xero_authorized_tenants(self, connection_id: str) -> Dict[str, Any]:
+        """
+        Fetch the authorized Xero tenants for the current access token.
+
+        Xero exposes this via GET https://api.xero.com/connections.
+        An empty list means the token is valid but no tenant is authorized.
+        """
+        creds = await self.get_xero_credentials(connection_id)
+        access_token = creds.get("access_token")
+        configured_tenant_id = creds.get("tenant_id")
+
+        if not access_token:
+            raise NangoError("Missing access token for Xero connection")
+
+        headers = {
+            "Authorization": f"Bearer {access_token}",
+            "Accept": "application/json",
+        }
+
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            try:
+                response = await client.get(
+                    "https://api.xero.com/connections",
+                    headers=headers,
+                )
+                response.raise_for_status()
+                payload = response.json()
+                rows: list[dict[str, Any]] = []
+                if isinstance(payload, list):
+                    rows = [item for item in payload if isinstance(item, dict)]
+                elif isinstance(payload, dict):
+                    nested = payload.get("connections") or payload.get("items") or []
+                    if isinstance(nested, list):
+                        rows = [item for item in nested if isinstance(item, dict)]
+                return {
+                    "configured_tenant_id": configured_tenant_id,
+                    "tenants": rows,
+                }
+
+            except httpx.HTTPStatusError as e:
+                logger.error(
+                    "Xero /connections error: %s - %s",
+                    e.response.status_code,
+                    e.response.text,
+                )
+                raise NangoError(
+                    "Failed to fetch Xero tenants",
+                    status_code=e.response.status_code,
+                    details={"endpoint": "/connections", "response": e.response.text},
+                )
+
     async def xero_direct_request(
         self,
         method: str,
@@ -524,12 +574,37 @@ class NangoService:
         Returns:
             Bank accounts data from Xero
         """
+        return await self.get_xero_accounts(connection_id=connection_id, where='Type=="BANK"')
+
+    async def get_xero_accounts(
+        self,
+        connection_id: str,
+        where: Optional[str] = None,
+        page: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """
+        Fetch chart of accounts from Xero.
+
+        Args:
+            connection_id: Nango connection ID
+            where: Optional Xero where clause
+            page: Optional page number
+
+        Returns:
+            Accounts data from Xero
+        """
+        params: Dict[str, Any] = {}
+        if where:
+            params["where"] = where
+        if page is not None:
+            params["page"] = page
+
         return await self.proxy_request(
             method="GET",
             endpoint="/api.xro/2.0/Accounts",
             provider="xero",
             connection_id=connection_id,
-            params={"where": "Type==\"BANK\""}
+            params=params or None,
         )
 
     async def get_xero_invoices(
@@ -582,6 +657,23 @@ class NangoService:
             provider="xero",
             connection_id=connection_id,
             params={"page": page}
+        )
+
+    async def get_xero_tax_rates(self, connection_id: str) -> Dict[str, Any]:
+        """
+        Fetch tax rates from Xero.
+
+        Args:
+            connection_id: Nango connection ID
+
+        Returns:
+            Tax rates data from Xero
+        """
+        return await self.proxy_request(
+            method="GET",
+            endpoint="/api.xro/2.0/TaxRates",
+            provider="xero",
+            connection_id=connection_id,
         )
 
     async def get_xero_organisation(self, connection_id: str) -> Dict[str, Any]:

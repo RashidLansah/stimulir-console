@@ -34,6 +34,13 @@ MAIL_PROVIDER_DEFAULTS: dict[str, dict[str, bool]] = {
     "outlook": {"enabled": False, "superadmin_only": False},
 }
 FEATURE_ARTIFACT_PUBLISH_EMAIL = "artifact_publish_email"
+MAIL_CONNECTED_STATUSES = {"connected", "active"}
+MAIL_SCOPE_USER = "user"
+MAIL_SCOPE_BUSINESS = "business"
+MAIL_SCOPE_PROBE_USER_IDS = (
+    "00000000-0000-0000-0000-000000000000",
+    "ffffffff-ffff-ffff-ffff-ffffffffffff",
+)
 
 
 class ArtifactEmailSendIn(BaseModel):
@@ -213,6 +220,84 @@ async def _is_user_superadmin(db: AsyncSession, user_id: str) -> bool:
     return bool(result.scalar_one_or_none())
 
 
+def _normalize_mail_status(raw_status: Any) -> str:
+    status = str(raw_status or "").strip().lower()
+    if status in MAIL_CONNECTED_STATUSES:
+        return "connected"
+    if not status:
+        return "not_connected"
+    return status
+
+
+def _normalize_mail_scope(raw_scope: Any) -> str:
+    scope = str(raw_scope or "").strip().lower()
+    if scope == MAIL_SCOPE_BUSINESS:
+        return MAIL_SCOPE_BUSINESS
+    return MAIL_SCOPE_USER
+
+
+def _normalize_optional_uuid(raw_value: Any) -> Optional[str]:
+    if raw_value is None:
+        return None
+    value = str(raw_value).strip()
+    if not value:
+        return None
+    try:
+        return str(UUID(value))
+    except Exception:
+        return None
+
+
+def _extract_mail_owner_user_id(payload: dict[str, Any]) -> Optional[str]:
+    direct = _normalize_optional_uuid(payload.get("owner_user_id"))
+    if direct:
+        return direct
+    connected_by = _normalize_optional_uuid(payload.get("connected_by"))
+    if connected_by:
+        return connected_by
+    nested_owner = payload.get("owner")
+    if isinstance(nested_owner, dict):
+        nested_id = _normalize_optional_uuid(nested_owner.get("id"))
+        if nested_id:
+            return nested_id
+    return None
+
+
+async def _mail_status_leaks_cross_user_connection(
+    *,
+    provider: str,
+    business_profile_id: str,
+    current_user_id: Optional[str],
+) -> bool:
+    probe_user_id = next((v for v in MAIL_SCOPE_PROBE_USER_IDS if v != (current_user_id or "")), MAIL_SCOPE_PROBE_USER_IDS[0])
+    try:
+        probe_status = await _mailcli_get(
+            f"/internal/oauth/{provider}/status",
+            params={
+                "business_profile_id": business_profile_id,
+                "user_id": probe_user_id,
+            },
+        )
+    except HTTPException as exc:
+        if int(exc.status_code) in {400, 401, 403, 404, 422}:
+            return False
+        logger.warning(
+            "Mail ownership probe failed closed provider=%s business_profile_id=%s status=%s",
+            provider,
+            business_profile_id,
+            exc.status_code,
+        )
+        return True
+    except Exception:
+        logger.warning(
+            "Mail ownership probe failed closed provider=%s business_profile_id=%s",
+            provider,
+            business_profile_id,
+        )
+        return True
+    return _normalize_mail_status(probe_status.get("status")) == "connected"
+
+
 async def _assert_mail_provider_access(
     db: AsyncSession,
     provider: str,
@@ -275,6 +360,7 @@ async def gmail_authorize_url(
         json_body={
             "business_profile_id": business_profile_id,
             "user_id": current_user["id"],
+            "ownership_scope": MAIL_SCOPE_USER,
             "referrer_url": referrer_url,
         },
     )
@@ -303,6 +389,7 @@ async def outlook_authorize_url(
         json_body={
             "business_profile_id": business_profile_id,
             "user_id": current_user["id"],
+            "ownership_scope": MAIL_SCOPE_USER,
             "referrer_url": referrer_url,
         },
     )
@@ -416,11 +503,145 @@ async def oauth_status(
         params={
             "business_profile_id": business_profile_id,
             "user_id": str(current_user["id"]),
+            "ownership_scope": MAIL_SCOPE_USER,
         },
     )
+    normalized_status = _normalize_mail_status(out.get("status"))
+    current_user_id = _normalize_optional_uuid(current_user.get("id"))
+    owner_user_id = _extract_mail_owner_user_id(out)
+    owner_email = out.get("owner_email")
+    ownership_scope = _normalize_mail_scope(out.get("ownership_scope"))
+    connected_email = out.get("connected_email")
+    caller_email = str(current_user.get("email") or "").strip().lower() or None
+
+    if normalized_status != "connected":
+        # Backward compatibility: some mailcli builds persist a shared/business-scoped
+        # connection while user-scoped status reports not_connected. Probe without
+        # explicit ownership scope and only adopt when ownership can be safely inferred.
+        try:
+            legacy_out = await _mailcli_get(
+                f"/internal/oauth/{provider}/status",
+                params={
+                    "business_profile_id": business_profile_id,
+                    "user_id": str(current_user["id"]),
+                },
+            )
+            legacy_status = _normalize_mail_status(legacy_out.get("status"))
+            if legacy_status == "connected":
+                legacy_owner_user_id = _extract_mail_owner_user_id(legacy_out)
+                legacy_connected_email = legacy_out.get("connected_email")
+                legacy_owner_email = legacy_out.get("owner_email")
+                legacy_connected_email_norm = (
+                    str(legacy_connected_email or "").strip().lower() or None
+                )
+                legacy_owner_email_norm = (
+                    str(legacy_owner_email or "").strip().lower() or None
+                )
+                if legacy_owner_user_id:
+                    if current_user_id and legacy_owner_user_id != current_user_id:
+                        logger.warning(
+                            "Blocked cross-user legacy mail status provider=%s business_profile_id=%s owner_user_id=%s current_user_id=%s",
+                            provider,
+                            business_profile_id,
+                            legacy_owner_user_id,
+                            current_user_id,
+                        )
+                    else:
+                        normalized_status = "connected"
+                        owner_user_id = current_user_id or legacy_owner_user_id
+                        owner_email = legacy_owner_email or caller_email
+                        ownership_scope = MAIL_SCOPE_USER
+                        connected_email = legacy_connected_email
+                        logger.info(
+                            "Recovered legacy mail status provider=%s business_profile_id=%s current_user_id=%s",
+                            provider,
+                            business_profile_id,
+                            current_user_id,
+                        )
+                elif caller_email and (
+                    legacy_connected_email_norm == caller_email
+                    or legacy_owner_email_norm == caller_email
+                ):
+                    normalized_status = "connected"
+                    owner_user_id = current_user_id
+                    owner_email = caller_email
+                    ownership_scope = MAIL_SCOPE_USER
+                    connected_email = legacy_connected_email or caller_email
+                    logger.info(
+                        "Recovered legacy ownerless mail status by email provider=%s business_profile_id=%s current_user_id=%s",
+                        provider,
+                        business_profile_id,
+                        current_user_id,
+                    )
+        except Exception:
+            logger.debug(
+                "Legacy mail status probe failed provider=%s business_profile_id=%s",
+                provider,
+                business_profile_id,
+            )
+
+    if normalized_status == "connected":
+        if owner_user_id:
+            if current_user_id and owner_user_id != current_user_id:
+                logger.warning(
+                    "Blocked cross-user mail status provider=%s business_profile_id=%s owner_user_id=%s current_user_id=%s",
+                    provider,
+                    business_profile_id,
+                    owner_user_id,
+                    current_user_id,
+                )
+                return {
+                    "status": "not_connected",
+                    "connected_email": None,
+                    "owner_user_id": owner_user_id,
+                    "owner_email": owner_email,
+                    "ownership_scope": MAIL_SCOPE_USER,
+                }
+            ownership_scope = MAIL_SCOPE_USER
+        else:
+            leaked = await _mail_status_leaks_cross_user_connection(
+                provider=provider,
+                business_profile_id=business_profile_id,
+                current_user_id=current_user_id,
+            )
+            if leaked:
+                # mailcli can return connected without owner metadata in some builds.
+                # Keep UI/status usable for the authenticated user by binding ownership
+                # to the caller when owner_user_id is absent.
+                if current_user_id:
+                    logger.warning(
+                        "Mail status fallback-to-current-user provider=%s business_profile_id=%s current_user_id=%s",
+                        provider,
+                        business_profile_id,
+                        current_user_id,
+                    )
+                    owner_user_id = current_user_id
+                    if not owner_email:
+                        owner_email = current_user.get("email")
+                    ownership_scope = MAIL_SCOPE_USER
+                else:
+                    logger.warning(
+                        "Blocked business-scoped mail status provider=%s business_profile_id=%s current_user_id=%s",
+                        provider,
+                        business_profile_id,
+                        current_user_id,
+                    )
+                    return {
+                        "status": "not_connected",
+                        "connected_email": None,
+                        "owner_user_id": None,
+                        "owner_email": None,
+                        "ownership_scope": MAIL_SCOPE_USER,
+                    }
+            owner_user_id = current_user_id
+            ownership_scope = MAIL_SCOPE_USER
+
     return {
-        "status": str(out.get("status") or "not_connected"),
-        "connected_email": out.get("connected_email"),
+        "status": normalized_status,
+        "connected_email": connected_email if normalized_status == "connected" else None,
+        "owner_user_id": owner_user_id,
+        "owner_email": owner_email,
+        "ownership_scope": ownership_scope,
     }
 
 
@@ -447,6 +668,7 @@ async def oauth_disconnect(
         json_body={
             "business_profile_id": business_profile_id,
             "user_id": current_user["id"],
+            "ownership_scope": MAIL_SCOPE_USER,
         },
     )
     return {"disconnected": bool(out.get("disconnected", True))}

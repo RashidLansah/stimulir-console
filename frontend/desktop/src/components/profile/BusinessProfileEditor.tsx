@@ -29,6 +29,7 @@ import {
 import { motion, AnimatePresence } from 'framer-motion';
 import { PROVIDER_ICONS, Integration, Provider } from '@/lib/types/integration';
 import { getToolsIntendedForOpsDomain, type IntendedToolTag, type OpsDomain } from '@/lib/context-studio/intended-tools';
+import { storeReturnTo } from '@/lib/navigation/continuity';
 import {
   OAUTH_EVENT_KEY,
   isFreshOAuthEvent,
@@ -51,6 +52,9 @@ interface AuditSettingsPayload {
 interface MailOAuthStatus {
   status: string;
   connected_email?: string | null;
+  owner_user_id?: string | null;
+  owner_email?: string | null;
+  ownership_scope?: 'user' | 'business' | string;
 }
 
 interface McpConfig {
@@ -206,6 +210,7 @@ export function BusinessProfileEditor({
   const accountingFlowKey = profile?.id
     ? `stimulir:profile_editor_accounting_oauth:v1:${profile.id}`
     : null;
+  const ACCOUNTING_FLOW_STALE_MS = 2 * 60 * 1000;
 
   const clearMailOAuthPolling = useCallback(() => {
     if (mailStatusPollIntervalRef.current) {
@@ -282,11 +287,10 @@ export function BusinessProfileEditor({
       if (!raw) return;
       const parsed = JSON.parse(raw) as { started_at?: string };
       const ts = Date.parse(String(parsed.started_at || ''));
-      if (!Number.isFinite(ts) || Date.now() - ts > 15 * 60 * 1000) {
+      if (!Number.isFinite(ts) || Date.now() - ts > ACCOUNTING_FLOW_STALE_MS) {
         localStorage.removeItem(accountingFlowKey);
         return;
       }
-      setConnecting(true);
       if (!isCreating) {
         setActiveTab('integrations');
         onTabChange?.('integrations');
@@ -294,7 +298,7 @@ export function BusinessProfileEditor({
     } catch {
       // ignore
     }
-  }, [accountingFlowKey, isCreating, onTabChange]);
+  }, [ACCOUNTING_FLOW_STALE_MS, accountingFlowKey, isCreating, onTabChange]);
 
   const [formData, setFormData] = useState({
     name: profile?.name || '',
@@ -436,6 +440,8 @@ export function BusinessProfileEditor({
     if (!profile) return;
     setConnectingMcpProvider(provider);
     try {
+      const returnTo = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+      storeReturnTo(returnTo);
       const res = await apiClient.post(`/api/v1/engineering-oauth/${profile.id}/${provider}/start`);
       const auth_url = res.data?.auth_url as string | undefined;
       if (!auth_url) {
@@ -445,8 +451,7 @@ export function BusinessProfileEditor({
       }
       const oauthWindow = window.open(auth_url, '_blank', 'popup=yes,width=600,height=800');
       if (!oauthWindow) {
-        addToast('Popup blocked. Please allow popups and retry.', 'error');
-        setConnectingMcpProvider(null);
+        window.location.assign(auth_url);
         return;
       }
       clearMcpOAuthPolling();
@@ -503,32 +508,53 @@ export function BusinessProfileEditor({
     if (!profile) return;
     setLoadingIntegration(true);
     try {
-      const [providersRes, integrationsRes, platformProviderRes] = await Promise.all([
+      const [providersRes, integrationsRes, platformProviderRes] = await Promise.allSettled([
         apiClient.get('/api/v1/integrations/providers'),
         apiClient.get('/api/v1/integrations', { params: { business_profile_id: profile.id, scope: 'mine' } }),
         isOverlord
           ? apiClient.get('/api/v1/admin/integrations/providers')
           : Promise.resolve({ data: [] }),
       ]);
-      setProviders(providersRes.data);
+
+      if (providersRes.status === 'fulfilled') {
+        setProviders(providersRes.value.data || []);
+      } else {
+        console.error('Failed to fetch integration providers:', providersRes.reason);
+      }
+
+      if (integrationsRes.status === 'fulfilled') {
+        setAccountingIntegrations((integrationsRes.value.data || []) as Integration[]);
+      } else {
+        console.error('Failed to fetch integrations list:', integrationsRes.reason);
+        setAccountingIntegrations([]);
+      }
+
       if (isOverlord) {
-        const next: Record<string, PlatformProviderToggleState> = {};
-        for (const row of platformProviderRes.data || []) {
-          const provider = String(row?.provider || '').trim();
-          if (!provider) continue;
-          next[provider] = {
-            provider,
-            enabled: Boolean(row?.enabled),
-            is_preview: Boolean(row?.is_preview),
-            superadmin_only: Boolean(row?.superadmin_only),
-          };
+        if (platformProviderRes.status === 'fulfilled') {
+          const next: Record<string, PlatformProviderToggleState> = {};
+          for (const row of platformProviderRes.value.data || []) {
+            const provider = String(row?.provider || '').trim();
+            if (!provider) continue;
+            next[provider] = {
+              provider,
+              enabled: Boolean(row?.enabled),
+              is_preview: Boolean(row?.is_preview),
+              superadmin_only: Boolean(row?.superadmin_only),
+            };
+          }
+          setPlatformProviderToggles(next);
+        } else {
+          console.error('Failed to fetch platform provider toggles:', platformProviderRes.reason);
+          setPlatformProviderToggles({});
         }
-        setPlatformProviderToggles(next);
       } else {
         setPlatformProviderToggles({});
       }
-      setAccountingIntegrations((integrationsRes.data || []) as Integration[]);
+    } catch (error) {
+      console.error('Failed to fetch integration data:', error);
+    }
 
+    try {
       const [gmailRes, outlookRes] = await Promise.allSettled([
         apiClient.get('/api/v1/tool-mail/oauth/gmail/status', { params: { business_profile_id: profile.id } }),
         apiClient.get('/api/v1/tool-mail/oauth/outlook/status', { params: { business_profile_id: profile.id } }),
@@ -539,14 +565,17 @@ export function BusinessProfileEditor({
           return {
             status: String(result.value?.data?.status || 'not_connected'),
             connected_email: result.value?.data?.connected_email ?? null,
+            owner_user_id: result.value?.data?.owner_user_id ?? null,
+            owner_email: result.value?.data?.owner_email ?? null,
+            ownership_scope: result.value?.data?.ownership_scope ?? 'user',
           };
         }
         const code = Number(result.reason?.response?.status || 0);
         if (code === 403) {
           // Preview/disabled providers return 403 in some environments.
-          return { status: 'disabled', connected_email: null };
+          return { status: 'disabled', connected_email: null, owner_user_id: null, owner_email: null, ownership_scope: 'user' };
         }
-        return { status: 'not_connected', connected_email: null };
+        return { status: 'not_connected', connected_email: null, owner_user_id: null, owner_email: null, ownership_scope: 'user' };
       };
 
       if (gmailRes.status === 'rejected' && Number(gmailRes.reason?.response?.status || 0) !== 403) {
@@ -561,7 +590,11 @@ export function BusinessProfileEditor({
         outlook: toMailStatus(outlookRes),
       });
     } catch (error) {
-      console.error('Failed to fetch integration data:', error);
+      console.error('Failed to fetch mail OAuth statuses:', error);
+      setMailStatuses({
+        gmail: { status: 'not_connected', connected_email: null, owner_user_id: null, owner_email: null, ownership_scope: 'user' },
+        outlook: { status: 'not_connected', connected_email: null, owner_user_id: null, owner_email: null, ownership_scope: 'user' },
+      });
     } finally {
       setLoadingIntegration(false);
     }
@@ -662,6 +695,7 @@ export function BusinessProfileEditor({
           addToast(`Connected to ${provider.display_name}!`, 'success');
           clearAccountingFlow();
         } else {
+          clearAccountingFlow();
           addToast(`Connected! Refresh to see integration.`, 'success');
         }
       } catch (error: any) {
@@ -678,9 +712,11 @@ export function BusinessProfileEditor({
             addToast(`Connected to ${provider.display_name}!`, 'success');
             clearAccountingFlow();
           } else {
+            clearAccountingFlow();
             addToast(error.response?.data?.detail || 'Connection may have failed. Please try again.', 'error');
           }
         } catch (e) {
+          clearAccountingFlow();
           addToast('Failed to verify connection', 'error');
         }
       }
@@ -689,6 +725,7 @@ export function BusinessProfileEditor({
 
     try {
       const returnTo = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+      storeReturnTo(returnTo);
       const callbackParams = new URLSearchParams({
         source: 'business_profile_editor',
         business_profile_id: profile.id,
@@ -707,6 +744,10 @@ export function BusinessProfileEditor({
 
       // Open OAuth window
       const oauthWindow = window.open(auth_url, '_blank', 'width=600,height=700');
+      if (!oauthWindow) {
+        window.location.assign(auth_url);
+        return;
+      }
 
       // Poll for connection completion (in case webhook creates it)
       pollInterval = setInterval(async () => {
@@ -722,7 +763,7 @@ export function BusinessProfileEditor({
           if (connected) {
             hasCompleted = true;
             cleanup();
-            oauthWindow?.close();
+            oauthWindow.close();
             setAccountingIntegrations(nextRows);
             addToast(`Connected to ${provider.display_name}!`, 'success');
             clearAccountingFlow();
@@ -819,6 +860,8 @@ export function BusinessProfileEditor({
     if (!profile) return;
     setConnectingMailProvider(provider);
     try {
+      const returnTo = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+      storeReturnTo(returnTo);
       const res = await apiClient.post(`/api/v1/tool-mail/oauth/${provider}/authorize-url`, {
         business_profile_id: profile.id,
         referrer_url: window.location.href,
@@ -831,8 +874,7 @@ export function BusinessProfileEditor({
       }
       const oauthWindow = window.open(authUrl, '_blank', 'popup=yes,width=600,height=800');
       if (!oauthWindow) {
-        addToast('Popup blocked. Please allow popups and retry.', 'error');
-        setConnectingMailProvider(null);
+        window.location.assign(authUrl);
         return;
       }
       clearMailOAuthPolling();
@@ -858,7 +900,20 @@ export function BusinessProfileEditor({
             params: { business_profile_id: profile.id },
           });
           const nextStatus = String(statusRes.data?.status || 'not_connected');
-          if (nextStatus === 'connected') {
+          const ownerUserId = statusRes.data?.owner_user_id ? String(statusRes.data.owner_user_id) : null;
+          const ownerEmail = statusRes.data?.owner_email ? String(statusRes.data.owner_email).trim().toLowerCase() : null;
+          const connectedEmail = statusRes.data?.connected_email ? String(statusRes.data.connected_email).trim().toLowerCase() : null;
+          const ownershipScope = String(statusRes.data?.ownership_scope || 'user').toLowerCase();
+          const currentUserId = String(user?.id || '').trim();
+          const currentUserEmail = String(user?.email || '').trim().toLowerCase();
+          const idMatches = Boolean(ownerUserId && currentUserId && ownerUserId === currentUserId);
+          const emailMatches = Boolean(
+            currentUserEmail &&
+            ((ownerEmail && ownerEmail === currentUserEmail) ||
+              (connectedEmail && connectedEmail === currentUserEmail))
+          );
+          const isOwnedByCurrentUser = ownerUserId ? (idMatches || emailMatches) : true;
+          if (nextStatus === 'connected' && ownershipScope === 'user' && isOwnedByCurrentUser) {
             await settleMailFlow({ connected: true });
           }
         } catch (statusError: any) {
@@ -983,6 +1038,13 @@ export function BusinessProfileEditor({
         clearMailOAuthPolling();
         setConnectingMailProvider(null);
         setConnecting(false);
+        if (accountingFlowKey) {
+          try {
+            localStorage.removeItem(accountingFlowKey);
+          } catch {
+            // ignore
+          }
+        }
         addToast(String(payload.error || 'OAuth authorization failed.'), 'error');
         return;
       }
@@ -1492,6 +1554,7 @@ export function BusinessProfileEditor({
                         const connectedAt = providerIntegration?.connected_at;
                         const lastSyncAt = providerIntegration?.last_sync_at;
                         const tenantName = providerIntegration?.tenant_name;
+                        const ownerEmail = String(providerIntegration?.owner_email || '').trim();
                         const errorMessage = providerIntegration?.error_message;
 
                         return (
@@ -1545,6 +1608,11 @@ export function BusinessProfileEditor({
                                     <p className="text-xs text-muted-foreground">
                                       {ACCOUNTING_PROVIDER_META[provider.key]?.blurb || 'Accounting integration'}
                                     </p>
+                                    {ownerEmail ? (
+                                      <p className="text-xs text-muted-foreground mt-1 truncate">
+                                        Connected by {ownerEmail}
+                                      </p>
+                                    ) : null}
                                     {tenantName ? (
                                       <p className="text-xs text-muted-foreground mt-1 truncate">
                                         {tenantName}
@@ -1669,8 +1737,25 @@ export function BusinessProfileEditor({
                       const superadminOnly = providerToggle?.superadmin_only ?? false;
                       const providerEnabled = providerToggle?.enabled ?? (provider === 'gmail');
                       const providerAccessible = providerEnabled && (!superadminOnly || isOverlord);
-                      const mailStatus = mailStatuses[provider] || { status: 'not_connected', connected_email: null };
-                      const isConnected = providerAccessible && mailStatus.status === 'connected';
+                      const mailStatus = mailStatuses[provider] || { status: 'not_connected', connected_email: null, owner_user_id: null, ownership_scope: 'user' };
+                      const currentUserId = String(user?.id || '').trim();
+                      const currentUserEmail = String(user?.email || '').trim().toLowerCase();
+                      const ownerUserId = String(mailStatus.owner_user_id || '').trim();
+                      const ownerEmail = String(mailStatus.owner_email || '').trim().toLowerCase();
+                      const connectedEmail = String(mailStatus.connected_email || '').trim().toLowerCase();
+                      const mailOwnerMatchesCurrentUser = ownerUserId
+                        ? Boolean(
+                            (currentUserId && ownerUserId === currentUserId) ||
+                            (currentUserEmail &&
+                              ((ownerEmail && ownerEmail === currentUserEmail) ||
+                                (connectedEmail && connectedEmail === currentUserEmail)))
+                          )
+                        : true;
+                      const isConnected =
+                        providerAccessible &&
+                        mailStatus.status === 'connected' &&
+                        (mailStatus.ownership_scope || 'user') === 'user' &&
+                        mailOwnerMatchesCurrentUser;
                       const isConnectingMail = connectingMailProvider === provider;
                       return (
                         <div
@@ -1734,7 +1819,7 @@ export function BusinessProfileEditor({
                                           : 'Not connected'}
                                   </span>
                                 )}
-                                {!isPreview && mailStatus.connected_email ? (
+                                {!isPreview && isConnected && mailStatus.connected_email ? (
                                   <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
                                     <Clock className="h-3 w-3" />
                                     {mailStatus.connected_email}

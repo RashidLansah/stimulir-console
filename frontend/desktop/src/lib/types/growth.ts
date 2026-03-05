@@ -583,6 +583,7 @@ export interface PersonaCreate {
 export interface PersonaUpdate extends Partial<PersonaCreate> {}
 
 export interface ExperimentConfig {
+  num_personas?: number;
   rounds: number;
   personas_per_round?: number;
   platforms: SocialPlatform[];
@@ -656,6 +657,7 @@ export interface GrowthExperiment {
   status: ExperimentStatus;
   progress?: number;
   results?: ExperimentResults;
+  raw_results?: Record<string, any>;
   error_message?: string;
   started_at?: string;
   completed_at?: string;

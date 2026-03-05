@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import sqlite3
+import sys
 import tempfile
 from datetime import datetime
 from pathlib import Path
@@ -57,7 +58,13 @@ try:
     logger.info("OASIS library loaded successfully")
 except ImportError as e:
     OASIS_AVAILABLE = False
-    logger.warning(f"OASIS library not available: {e}. Using fallback simulation.")
+    logger.warning(
+        "OASIS library not available: %s. Python=%s. "
+        "Install optional deps from requirements-oasis.txt (supports Python < 3.12). "
+        "Using fallback simulation.",
+        e,
+        sys.version.split()[0],
+    )
     def TextPrompt(text: str) -> str:
         return text
     class UserInfo:  # type: ignore
@@ -368,10 +375,22 @@ class OASISSimulator:
         Returns aggregated results with engagement metrics, objections, and insights.
         """
         config = experiment.config or {}
-        num_personas = config.get("num_personas", 50)
-        rounds = config.get("rounds", 5)
-        platforms = config.get("platforms", ["linkedin"])
-        regions = config.get("regions", ["us_west"])
+
+        def _coerce_positive_int(value: Any, default: int) -> int:
+            try:
+                parsed = int(value)
+            except (TypeError, ValueError):
+                return default
+            return max(1, parsed)
+
+        num_personas = _coerce_positive_int(config.get("num_personas"), 50)
+        rounds = _coerce_positive_int(config.get("rounds"), 5)
+        platforms = [p for p in (config.get("platforms") or ["linkedin"]) if p]
+        regions = [r for r in (config.get("regions") or ["us_west"]) if r]
+        if not platforms:
+            platforms = ["linkedin"]
+        if not regions:
+            regions = ["us_west"]
         
         logger.info(f"Starting OASIS simulation: {num_personas} personas, {rounds} rounds")
         
@@ -409,23 +428,23 @@ class OASISSimulator:
             results["by_platform"][platform] = platform_results
             results["raw_reactions"].extend(platform_results.get("reactions", []))
             results["interview_responses"].extend(platform_results.get("interviews", []))
-        
-        # Aggregate results
-            results["aggregate"] = self._aggregate_results(results["raw_reactions"])
-            results["by_region"] = self._aggregate_by_region(results["raw_reactions"], regions)
-            results["by_persona_type"] = self._aggregate_by_persona_type(results["raw_reactions"])
-            results["insights"] = self._generate_insights(results)
-            results["artifact_scores"] = self._score_artifacts(results["by_platform"], artifacts)
-            results["playbook_scores"] = self._score_playbooks(artifacts, results["artifact_scores"])
 
-            from app.services.society_simulation import build_society_snapshot
-            results["society_snapshot"] = build_society_snapshot(
-                experiment=experiment,
-                personas=personas,
-                aggregate=results["aggregate"],
-            )
-            
-            return results
+        # Aggregate results across all selected platforms.
+        results["aggregate"] = self._aggregate_results(results["raw_reactions"])
+        results["by_region"] = self._aggregate_by_region(results["raw_reactions"], regions)
+        results["by_persona_type"] = self._aggregate_by_persona_type(results["raw_reactions"])
+        results["insights"] = self._generate_insights(results)
+        results["artifact_scores"] = self._score_artifacts(results["by_platform"], artifacts)
+        results["playbook_scores"] = self._score_playbooks(artifacts, results["artifact_scores"])
+
+        from app.services.society_simulation import build_society_snapshot
+        results["society_snapshot"] = build_society_snapshot(
+            experiment=experiment,
+            personas=personas,
+            aggregate=results["aggregate"],
+        )
+
+        return results
 
     
     async def _run_platform_simulation(
@@ -554,11 +573,13 @@ class OASISSimulator:
             
             # Extract results from database
             reactions, interviews = self._extract_simulation_results(agent_graph)
+            aggregate = self._aggregate_results(reactions)
             
             return {
                 "platform": platform,
                 "reactions": reactions,
                 "interviews": interviews,
+                "aggregate": aggregate,
                 "agent_count": agent_id,
             }
             
@@ -959,6 +980,14 @@ async def run_oasis_experiment(experiment_id: UUID) -> Dict[str, Any]:
                     "persona_ids": [str(p.id) for p in personas],
                     "persona_types": [p.persona_type for p in personas],
                 })
+
+            if not personas:
+                experiment.status = ExperimentStatus.FAILED.value
+                experiment.results = {"error": "No personas found"}
+                await session.commit()
+                await trace.log_error("No personas found for experiment")
+                await trace.complete(success=False, error="No personas found")
+                return {"error": "No personas found"}
             
             # Run OASIS simulation
             await trace.log_info("Starting OASIS simulation", {

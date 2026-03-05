@@ -970,8 +970,13 @@ export const experimentsApi = {
     await apiClient.delete(`${GROWTH_BASE}/experiments/${id}`);
   },
 
-  run: async (id: string): Promise<{ success: boolean; message: string }> => {
-    const res = await apiClient.post(`${GROWTH_BASE}/experiments/${id}/run`);
+  run: async (
+    id: string,
+    options?: { businessProfileId?: string }
+  ): Promise<{ success: boolean; message: string }> => {
+    const res = await apiClient.post(`${GROWTH_BASE}/experiments/${id}/run`, null, {
+      params: options?.businessProfileId ? { business_profile_id: options.businessProfileId } : undefined,
+    });
     return res.data;
   },
 
@@ -981,6 +986,8 @@ export const experimentsApi = {
     results?: ExperimentResults;
     raw_results?: Record<string, any>;
     error_message?: string;
+    started_at?: string;
+    completed_at?: string;
   }> => {
     const res = await apiClient.get(`${GROWTH_BASE}/experiments/${id}/results`);
     return res.data;

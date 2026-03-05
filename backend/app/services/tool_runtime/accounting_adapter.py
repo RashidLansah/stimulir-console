@@ -80,7 +80,11 @@ class AccountingToolAdapter(ToolAdapter):
             since = str(args.get("since") or "").strip()
             if not business_profile_id or not provider:
                 raise ToolRuntimeCapabilityError("list_bank_transactions requires business_profile_id and provider.")
-            params: Dict[str, Any] = {"business_profile_id": business_profile_id, "provider": provider}
+            params: Dict[str, Any] = {
+                "business_profile_id": business_profile_id,
+                "provider": provider,
+                "user_id": actor_user_id,
+            }
             if since:
                 params["since"] = since
             result = await self._get("/internal/data/bank-transactions", params=params)
@@ -92,7 +96,11 @@ class AccountingToolAdapter(ToolAdapter):
             since = str(args.get("since") or "").strip()
             if not business_profile_id or not provider:
                 raise ToolRuntimeCapabilityError("list_invoices requires business_profile_id and provider.")
-            params = {"business_profile_id": business_profile_id, "provider": provider}
+            params = {
+                "business_profile_id": business_profile_id,
+                "provider": provider,
+                "user_id": actor_user_id,
+            }
             if since:
                 params["since"] = since
             result = await self._get("/internal/data/invoices", params=params)

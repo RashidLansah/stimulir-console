@@ -367,7 +367,14 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
       }
       await fetchExecutionDetail();
     } catch (err) {
-      setError(err instanceof Error ? err.message : `Takeover ${action} failed`);
+      const responseDetail =
+        err && typeof err === 'object'
+          ? (err as any)?.response?.data?.detail || (err as any)?.response?.data?.message
+          : null;
+      setError(
+        (responseDetail ? String(responseDetail) : null) ||
+          (err instanceof Error ? err.message : `Takeover ${action} failed`)
+      );
       setTakeoverMessage(null);
     } finally {
       setTakeoverLoading(false);

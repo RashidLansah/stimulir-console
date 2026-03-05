@@ -72,6 +72,7 @@ async def test_takeover_start_sets_waiting_state(monkeypatch):
     db.commit = AsyncMock()
 
     monkeypatch.setattr(browser_context.rbac, "get_user_role_in_profile", AsyncMock(return_value="admin"))
+    monkeypatch.setattr(browser_context.settings, "AGENT_AUTH_SERVICE_URL", "")
 
     response = await browser_context.start_takeover(request_id, db=db, current_user={"id": str(uuid4())})
 
@@ -86,6 +87,7 @@ async def test_takeover_start_sets_waiting_state(monkeypatch):
 async def test_takeover_start_idempotent(monkeypatch):
     request_id = uuid4()
     existing_session_id = str(uuid4())
+    existing_agent_auth_session_id = str(uuid4())
     context_request = SimpleNamespace(
         id=request_id,
         business_profile_id=uuid4(),
@@ -93,7 +95,11 @@ async def test_takeover_start_idempotent(monkeypatch):
         status=BrowserContextRequestStatus.NEEDS_REAUTH.value,
         expires_at=datetime.utcnow() + timedelta(minutes=5),
         decline_reason="manual_takeover_in_progress",
-        context_metadata={"takeover_session_id": existing_session_id},
+        context_metadata={
+            "takeover_session_id": existing_session_id,
+            "agent_auth_session_id": existing_agent_auth_session_id,
+            "managed_auth_provider": "xero",
+        },
     )
 
     db = AsyncMock()
@@ -101,12 +107,34 @@ async def test_takeover_start_idempotent(monkeypatch):
     db.get = AsyncMock(return_value=None)
     db.commit = AsyncMock()
 
+    class _StatusResponse:
+        status_code = 200
+
+        def json(self):
+            return {"provider": "xero"}
+
+    class _FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def get(self, _url):
+            return _StatusResponse()
+
     monkeypatch.setattr(browser_context.rbac, "get_user_role_in_profile", AsyncMock(return_value="admin"))
+    monkeypatch.setattr(browser_context.settings, "AGENT_AUTH_SERVICE_URL", "http://agent-auth-service:8888")
+    monkeypatch.setattr(browser_context.httpx, "AsyncClient", _FakeAsyncClient)
 
     response = await browser_context.start_takeover(request_id, db=db, current_user={"id": str(uuid4())})
 
     assert response.status == BrowserContextRequestStatus.NEEDS_REAUTH.value
     assert response.takeover_session_id == existing_session_id
+    assert response.agent_auth_session_id == existing_agent_auth_session_id
     db.commit.assert_not_called()
 
 
@@ -383,6 +411,98 @@ async def test_takeover_complete_persists_google_storage_state_for_research(monk
 
 
 @pytest.mark.asyncio
+async def test_takeover_complete_google_probe_failure_soft_fails_and_resumes(monkeypatch):
+    request_id = uuid4()
+    context_request = SimpleNamespace(
+        id=request_id,
+        business_profile_id=uuid4(),
+        task_id=uuid4(),
+        status=BrowserContextRequestStatus.NEEDS_REAUTH.value,
+        expires_at=datetime.utcnow() + timedelta(minutes=5),
+        provided_at=None,
+        decline_reason="manual_takeover_in_progress",
+        context_metadata={},
+        encrypted_context={},
+        domains=[".google.com", "mail.google.com"],
+    )
+    task = SimpleNamespace(
+        id=context_request.task_id,
+        extracted_data={"agent_auth_session_id": "sess-google-soft-fail"},
+        status="needs_context",
+        task_type="bank_transaction",
+        business_profile_id=context_request.business_profile_id,
+        lease_id=None,
+        leased_by=None,
+        leased_at=None,
+        lease_expires_at=None,
+    )
+
+    class _FakeHttpResponse:
+        def __init__(self, payload):
+            self._payload = payload
+            self.content = b"{}"
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self._payload
+
+    class _FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, url, json=None):
+            if url.endswith("/sessions/sess-google-soft-fail/complete"):
+                return _FakeHttpResponse(
+                    {
+                        "authenticated": True,
+                        "storage_state": {
+                            "cookies": [{"name": "sid", "value": "1", "domain": ".google.com", "path": "/"}],
+                            "origins": [{"origin": "https://mail.google.com", "localStorage": []}],
+                        },
+                    }
+                )
+            if url.endswith("/probe-auth"):
+                raise RuntimeError("HTTP 400 Unsupported provider")
+            raise AssertionError(f"Unexpected URL: {url}")
+
+    db = AsyncMock()
+    db.execute = AsyncMock(side_effect=[_ScalarResult(context_request), _ScalarResult(None)])
+    db.get = AsyncMock(return_value=task)
+    db.commit = AsyncMock()
+    db.add = lambda _obj: None
+
+    monkeypatch.setattr(browser_context.rbac, "get_user_role_in_profile", AsyncMock(return_value="admin"))
+    monkeypatch.setattr(browser_context, "_emit_task_durable_event", AsyncMock(return_value=None))
+    monkeypatch.setattr(browser_context, "_resume_task_from_takeover", AsyncMock(return_value=None))
+    monkeypatch.setattr(browser_context, "_has_fresh_stored_context", AsyncMock(return_value=False))
+    monkeypatch.setattr(browser_context.settings, "AGENT_AUTH_SERVICE_URL", "http://agent-auth-service:8888")
+    monkeypatch.setattr(browser_context.settings, "RESEARCH_BROWSER_SERVICE_URL", "http://research-browser-service:8888")
+    monkeypatch.setattr(browser_context.httpx, "AsyncClient", _FakeAsyncClient)
+
+    response = await browser_context.complete_takeover(
+        request_id,
+        browser_context.TakeoverCompleteRequest(context_metadata={}),
+        db=db,
+        current_user={"id": str(uuid4())},
+    )
+
+    assert response.resumed is True
+    assert context_request.status == BrowserContextRequestStatus.PROVIDED.value
+    assert context_request.context_metadata.get("context_refreshed") is True
+    assert context_request.context_metadata.get("probe_gate_soft_fail") is True
+    assert "Unsupported provider" in (context_request.context_metadata.get("probe_gate_error") or "")
+    assert task.extracted_data.get("research_auth_handoff_source") == "storage_state"
+
+
+@pytest.mark.asyncio
 async def test_resume_clears_stale_needs_context_reason(monkeypatch):
     task = SimpleNamespace(
         id=uuid4(),
@@ -412,6 +532,38 @@ async def test_resume_clears_stale_needs_context_reason(monkeypatch):
     assert task.extracted_data["auth_state"] == "authenticated"
     assert "needs_context_reason" not in task.extracted_data
     assert "blocked_reason" not in task.extracted_data
+
+
+@pytest.mark.asyncio
+async def test_resume_research_takeover_increments_enqueue_seq(monkeypatch):
+    task = SimpleNamespace(
+        id=uuid4(),
+        task_type="bank_transaction",
+        status="needs_context",
+        business_profile_id=uuid4(),
+        attempt_count=1,
+        max_attempts=3,
+        extracted_data={
+            "reauth_handoff_required": True,
+            "research_enqueue_seq": 2,
+            "blocked_reason": "login_wall",
+        },
+        lease_id=uuid4(),
+        leased_by="choreo-worker",
+        leased_at=datetime.utcnow(),
+        lease_expires_at=datetime.utcnow() + timedelta(minutes=5),
+    )
+
+    monkeypatch.setattr(browser_context.settings, "CHOREO_ENABLED", True)
+    event = await browser_context._resume_task_from_takeover(task, db=AsyncMock())
+
+    assert task.status == "leased"
+    assert task.extracted_data["reauth_handoff_required"] is False
+    assert task.extracted_data["auth_state"] == "authenticated"
+    assert task.extracted_data["research_enqueue_seq"] == 3
+    assert event is not None
+    assert event["kind"] == "research"
+    assert event["enqueue_seq"] == 3
 
 
 def test_worker_execution_includes_additive_auth_fields():

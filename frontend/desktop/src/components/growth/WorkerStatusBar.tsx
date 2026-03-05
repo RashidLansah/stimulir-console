@@ -73,7 +73,7 @@ export function WorkerStatusBar({ isRunning }: WorkerStatusBarProps) {
   }
 
   return (
-    <div className="flex items-center gap-4 px-4 py-2 bg-secondary/30 border border-border rounded-lg">
+    <div className="flex items-center gap-4 px-4 py-2 bg-card border border-border rounded-lg">
       {/* Browser Workers Status */}
       <div className="flex items-center gap-2">
         <Bot className="w-4 h-4 text-muted-foreground" />

@@ -730,6 +730,7 @@ class ExperimentResponse(BaseModel):
     status: str
     progress: float
     results: dict
+    raw_results: Optional[dict] = None
     started_at: Optional[datetime]
     completed_at: Optional[datetime]
     created_at: datetime
@@ -4107,14 +4108,19 @@ async def create_experiment(
 ):
     """Create a new experiment."""
     user_email = current_user.get("email")
-    db_experiment = GrowthExperiment(
-        **experiment.model_dump(),
-        created_by=user_email,
-    )
-    db.add(db_experiment)
-    await db.commit()
-    await db.refresh(db_experiment)
-    return db_experiment
+    try:
+        db_experiment = GrowthExperiment(
+            **experiment.model_dump(mode="json"),
+            created_by=user_email,
+        )
+        db.add(db_experiment)
+        await db.commit()
+        await db.refresh(db_experiment)
+        return db_experiment
+    except Exception as exc:
+        await db.rollback()
+        logger.exception("Failed to create experiment")
+        raise HTTPException(status_code=500, detail=f"Failed to create experiment: {exc}") from exc
 
 
 @router.put("/experiments/{experiment_id}", response_model=ExperimentResponse)
@@ -4130,14 +4136,31 @@ async def update_experiment(
     if not db_experiment:
         raise HTTPException(status_code=404, detail="Experiment not found")
 
-    if db_experiment.status != ExperimentStatus.DRAFT.value:
-        raise HTTPException(status_code=400, detail="Can only update draft experiments")
+    if db_experiment.status == ExperimentStatus.RUNNING.value:
+        raise HTTPException(status_code=400, detail="Cannot edit an experiment while it is running")
 
-    for field, value in experiment.model_dump(exclude_unset=True).items():
-        setattr(db_experiment, field, value)
+    updates = experiment.model_dump(exclude_unset=True, mode="json")
+    if not updates:
+        raise HTTPException(status_code=400, detail="No changes provided")
+    try:
+        for field, value in updates.items():
+            setattr(db_experiment, field, value)
 
-    db_experiment.updated_at = datetime.utcnow()
-    await db.commit()
+        # Existing runs become stale after edits. Reset to draft and clear prior output.
+        db_experiment.status = ExperimentStatus.DRAFT.value
+        db_experiment.progress = 0.0
+        db_experiment.started_at = None
+        db_experiment.completed_at = None
+        db_experiment.results = {}
+        db_experiment.raw_results = {}
+
+        db_experiment.updated_at = datetime.utcnow()
+        await db.commit()
+    except Exception as exc:
+        await db.rollback()
+        logger.exception("Failed to update experiment %s", experiment_id)
+        raise HTTPException(status_code=500, detail=f"Failed to update experiment: {exc}") from exc
+
     await db.refresh(db_experiment)
     return db_experiment
 
@@ -4155,17 +4178,26 @@ async def run_experiment(
     if not db_experiment:
         raise HTTPException(status_code=404, detail="Experiment not found")
 
-    if db_experiment.status != ExperimentStatus.DRAFT.value:
-        raise HTTPException(status_code=400, detail="Experiment already started")
-
-    # Update status
-    db_experiment.status = ExperimentStatus.RUNNING.value
-    db_experiment.started_at = datetime.utcnow()
-    await db.commit()
+    if db_experiment.status == ExperimentStatus.RUNNING.value:
+        raise HTTPException(status_code=400, detail="Experiment is already running")
 
     from app.services.growth_worker_executor import create_experiment_task, start_growth_worker
 
-    task_id = await create_experiment_task(experiment_id, priority=0, business_profile_id=business_profile_id)
+    try:
+        task_id = await create_experiment_task(
+            experiment_id,
+            priority=0,
+            business_profile_id=business_profile_id,
+        )
+    except Exception as exc:
+        logger.error("Failed to queue experiment task %s: %s", experiment_id, exc)
+        raise HTTPException(status_code=500, detail="Failed to queue experiment run") from exc
+
+    # Mark running only after enqueue succeeds.
+    db_experiment.status = ExperimentStatus.RUNNING.value
+    db_experiment.started_at = datetime.utcnow()
+    db_experiment.progress = 0.0
+    await db.commit()
     try:
         await start_growth_worker()
     except Exception as e:

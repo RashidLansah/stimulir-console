@@ -13,7 +13,7 @@
 
 FROM ghcr.io/tosi-n/agent-ping:0.1.0 AS agent_ping_runtime
 FROM ghcr.io/tosi-n/mailcli:v0.1.9 AS mailcli_runtime
-FROM ghcr.io/tosi-n/accountingcli:v0.1.2 AS accountingcli_runtime
+FROM ghcr.io/tosi-n/accountingcli:v0.1.3 AS accountingcli_runtime
 
 FROM python:3.11-slim
 
@@ -77,6 +77,46 @@ COPY --from=agent_ping_runtime /usr/local/bin/agent-ping /usr/local/bin/agent-pi
 # without requiring extra containers.
 COPY --from=mailcli_runtime /app /opt/tools/mailcli
 COPY --from=accountingcli_runtime /app /opt/tools/accountingcli
+
+# Patch embedded accountingcli OAuth-state expiry check for SQLite naive datetimes.
+RUN python3 - <<'PY'
+from pathlib import Path
+
+path = Path("/opt/tools/accountingcli/app/main.py")
+source = path.read_text(encoding="utf-8")
+old = "    if row.expires_at < dt.datetime.now(dt.UTC):\n"
+new = (
+    "    expires_at = row.expires_at\n"
+    "    if isinstance(expires_at, dt.datetime) and expires_at.tzinfo is None:\n"
+    "        expires_at = expires_at.replace(tzinfo=dt.UTC)\n"
+    "    if expires_at < dt.datetime.now(dt.UTC):\n"
+)
+if old not in source:
+    raise SystemExit("Unable to patch embedded accountingcli OAuth state datetime check")
+source = source.replace(old, new, 1)
+
+if "import httpx\n" not in source:
+    marker = "from uuid import UUID\n\n"
+    if marker not in source:
+        raise SystemExit("Unable to patch embedded accountingcli imports for httpx")
+    source = source.replace(marker, "from uuid import UUID\n\nimport httpx\n\n", 1)
+
+token_line = '        token = await exchange_code(provider, bits["code"])\n'
+token_block = (
+    "        try:\n"
+    "            token = await exchange_code(provider, bits[\"code\"])\n"
+    "        except httpx.HTTPStatusError as exc:\n"
+    "            response = exc.response\n"
+    "            detail = response.text if response is not None else str(exc)\n"
+    "            status_code = response.status_code if response is not None else 502\n"
+    "            raise HTTPException(status_code=status_code, detail=f\"OAuth token exchange failed: {detail}\") from exc\n"
+)
+if token_line not in source:
+    raise SystemExit("Unable to patch embedded accountingcli token exchange error handling")
+source = source.replace(token_line, token_block, 1)
+
+path.write_text(source, encoding="utf-8")
+PY
 
 # Install dependencies used by embedded tool APIs.
 RUN pip install --no-cache-dir \

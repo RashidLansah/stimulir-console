@@ -60,7 +60,12 @@ PROVIDER_DEFS: dict[str, dict[str, Any]] = {
     "xero": {
         "display_name": "Xero",
         "logo": "/assets/integrations/xero.svg",
-        "scopes": ["offline_access", "openid", "accounting.transactions.read"],
+        "scopes": [
+            "offline_access",
+            "accounting.transactions",
+            "accounting.settings",
+            "accounting.contacts",
+        ],
         "is_preview": False,
     },
     "quickbooks": {
@@ -111,9 +116,11 @@ def _tool_accounting_available() -> bool:
 
 
 def _connection_source(connection: NangoConnection) -> str:
+    # Source is encoded by connection_id prefix for persisted rows.
+    # Do not derive from current provider routing config; routing can change over time.
     if (connection.connection_id or "").startswith("tool_accounting:"):
         return "tool_accounting"
-    return _provider_source(connection.provider)
+    return "nango"
 
 
 def _accountingcli_headers() -> dict[str, str]:
@@ -897,10 +904,22 @@ async def handle_oauth_callback(
     )
     existing_active = existing_active_result.scalar_one_or_none()
     if existing_active:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=f"You already have an active {provider} integration for this business.",
+        existing_source = _connection_source(existing_active)
+        if existing_source == source:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"You already have an active {provider} integration for this business.",
+            )
+
+        # Source switch migration: retire stale active row from the previous source
+        # so the user can reconnect on the newly selected source in one pass.
+        existing_active.status = ConnectionStatus.DISCONNECTED.value
+        existing_active.disconnected_at = datetime.utcnow()
+        existing_active.disconnected_by = user_uuid
+        existing_active.error_message = (
+            f"disconnected_due_to_source_switch:{existing_source}->{source}"
         )
+        db.add(existing_active)
 
     if source == "tool_accounting":
         if not _tool_accounting_available():

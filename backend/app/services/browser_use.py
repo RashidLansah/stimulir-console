@@ -90,6 +90,8 @@ IMPORTANT:
 - Be specific about what you need and why
 - Use clear, user-friendly labels and descriptions
 - After receiving input, continue your task without re-requesting the same information
+- If the task instructions explicitly state session-only managed auth / do-not-login, do NOT request credentials.
+- In that case, follow the task's auth-failure output contract instead of needs_input.
 """
 
 

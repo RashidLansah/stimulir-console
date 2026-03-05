@@ -55,9 +55,26 @@ def _make_task(status: str = "pending") -> Task:
             "amount": 10.25,
             "currency": "GBP",
             "vendor": "Old vendor",
+            "vendor_name": "Old vendor",
+            "contact_name": "Old vendor",
             "category": "Office",
+            "account_code": "200",
             "date": "2026-02-20",
             "description": "Old description",
+            "invoice_number": "OLD-INV-001",
+            "due_on": "2026-03-01",
+            "tax": 1.2,
+            "tax_code": "OLDTAX",
+            "vat_number": "OLD-VAT",
+            "invoice_details": {
+                "vendor_name": "Old vendor",
+                "account_code": "200",
+                "invoice_number": "OLD-INV-001",
+                "due_on": "2026-03-01",
+                "tax": 1.2,
+                "tax_code": "OLDTAX",
+                "vat_number": "OLD-VAT",
+            },
             "other": "keep-me",
         },
         business_profile_id=uuid4(),
@@ -160,6 +177,11 @@ class TestPatchTaskDetailsEndpoint:
                         "category": "  Travel ",
                         "date": " 2026-03-01 ",
                         "description": " Updated description ",
+                        "invoice_number": " INV-2026-009 ",
+                        "due_on": " 2026-03-15 ",
+                        "tax": " 8.75 ",
+                        "tax_code": " VAT20 ",
+                        "vat_number": " GB123456789 ",
                     },
                 )
 
@@ -171,9 +193,25 @@ class TestPatchTaskDetailsEndpoint:
         assert body["extracted_data"]["amount"] == 42.5
         assert body["extracted_data"]["currency"] == "USD"
         assert body["extracted_data"]["vendor"] == "New vendor"
+        assert body["extracted_data"]["vendor_name"] == "New vendor"
+        assert body["extracted_data"]["contact_name"] == "New vendor"
         assert body["extracted_data"]["category"] == "Travel"
+        assert body["extracted_data"]["account_code"] == "200"
         assert body["extracted_data"]["date"] == "2026-03-01"
         assert body["extracted_data"]["description"] == "Updated description"
+        assert body["extracted_data"]["invoice_number"] == "INV-2026-009"
+        assert body["extracted_data"]["due_on"] == "2026-03-15"
+        assert body["extracted_data"]["tax"] == 8.75
+        assert body["extracted_data"]["tax_code"] == "VAT20"
+        assert body["extracted_data"]["vat_number"] == "GB123456789"
+        assert body["extracted_data"]["invoice_details"]["vendor_name"] == "New vendor"
+        assert body["extracted_data"]["invoice_details"]["account_code"] == "200"
+        assert body["extracted_data"]["invoice_details"]["account_name"] == "Travel"
+        assert body["extracted_data"]["invoice_details"]["invoice_number"] == "INV-2026-009"
+        assert body["extracted_data"]["invoice_details"]["due_on"] == "2026-03-15"
+        assert body["extracted_data"]["invoice_details"]["tax"] == 8.75
+        assert body["extracted_data"]["invoice_details"]["tax_code"] == "VAT20"
+        assert body["extracted_data"]["invoice_details"]["vat_number"] == "GB123456789"
         assert body["extracted_data"]["other"] == "keep-me"
 
     def test_empty_strings_and_null_clear_extracted_fields(self):
@@ -197,6 +235,11 @@ class TestPatchTaskDetailsEndpoint:
                         "category": "   ",
                         "date": "",
                         "description": "  ",
+                        "invoice_number": " ",
+                        "due_on": "",
+                        "tax": None,
+                        "tax_code": "",
+                        "vat_number": "",
                     },
                 )
 
@@ -206,9 +249,24 @@ class TestPatchTaskDetailsEndpoint:
         assert "amount" not in extracted
         assert "currency" not in extracted
         assert "vendor" not in extracted
+        assert "vendor_name" not in extracted
+        assert "contact_name" not in extracted
         assert "category" not in extracted
+        assert extracted["account_code"] == "200"
         assert "date" not in extracted
         assert "description" not in extracted
+        assert "invoice_number" not in extracted
+        assert "due_on" not in extracted
+        assert "tax" not in extracted
+        assert "tax_code" not in extracted
+        assert "vat_number" not in extracted
+        assert "vendor_name" not in extracted["invoice_details"]
+        assert extracted["invoice_details"]["account_code"] == "200"
+        assert "invoice_number" not in extracted["invoice_details"]
+        assert "due_on" not in extracted["invoice_details"]
+        assert "tax" not in extracted["invoice_details"]
+        assert "tax_code" not in extracted["invoice_details"]
+        assert "vat_number" not in extracted["invoice_details"]
         assert extracted["other"] == "keep-me"
 
     @pytest.mark.parametrize("status", ["leased", "bookkeeping"])

@@ -39,24 +39,29 @@ async def test_hard_delete_tasks_deletes_notification_delivery_rows_before_notif
         def all(self):
             return self._rows
 
-    # Sequence of db.execute calls inside _hard_delete_tasks_with_cleanup, for our chosen scenario.
-    # We return an empty recording list, no context requests, and a single notification id so the
-    # code hits the delivery pipeline deletes.
-    mock_db_session.execute.side_effect = [
-        _Result(rows=[]),  # tasks_with_recordings
-        _Result(rowcount=0),  # AgentChat delete
-        _Result(rowcount=0),  # BrowserContextAuditLog delete
-        _Result(rowcount=0),  # BrowserContextRequest delete
-        _Result(rows=[]),  # ContextRequest ids select
-        _Result(rows=[(notif_id,)]),  # Notification ids select
-        _Result(rowcount=1),  # NotificationDeliveryAttempt delete
-        _Result(rowcount=1),  # NotificationOutbox delete
-        _Result(rowcount=1),  # Notification delete
-        _Result(rowcount=0),  # ContextRequest delete
-        _Result(rowcount=0),  # BrowserSession update
-        _Result(rowcount=0),  # Task update (nullify source_task_id)
-        _Result(rowcount=1),  # Task delete
-    ]
+    def _execute_side_effect(stmt, *args, **kwargs):
+        table_name = getattr(getattr(stmt, "table", None), "name", None)
+        sql_text = str(stmt)
+
+        if table_name == "agent_chats":
+            return _Result(rowcount=0)
+
+        if "FROM context_requests" in sql_text and "SELECT context_requests.id" in sql_text:
+            return _Result(rows=[])
+
+        if "SELECT notifications.id" in sql_text:
+            return _Result(rows=[(notif_id,)])
+
+        if "session_recording_url" in sql_text:
+            return _Result(rows=[])
+
+        if table_name in {"notification_delivery_attempts", "notification_outbox", "notifications"}:
+            return _Result(rowcount=1)
+
+        # Default for remaining update/delete/select statements in this flow.
+        return _Result(rowcount=0, rows=[])
+
+    mock_db_session.execute.side_effect = _execute_side_effect
 
     await _hard_delete_tasks_with_cleanup(mock_db_session, [task_id])
 

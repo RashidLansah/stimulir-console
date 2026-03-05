@@ -96,7 +96,16 @@ export function TaskCard({ task, className, style, onDelete, showDeleteButton = 
     confidence: confidenceValue,
   });
 
-  const vendor = typeof extracted.vendor === 'string' && extracted.vendor.trim() ? extracted.vendor : null;
+  const vendor = (() => {
+    const primary = typeof extracted.vendor === 'string' ? extracted.vendor.trim() : '';
+    if (primary) return primary;
+    const aliases = [
+      typeof extracted.vendor_name === 'string' ? extracted.vendor_name.trim() : '',
+      typeof extracted.contact_name === 'string' ? extracted.contact_name.trim() : '',
+      typeof extracted.payee === 'string' ? extracted.payee.trim() : '',
+    ];
+    return aliases.find(Boolean) || null;
+  })();
   const category = typeof extracted.category === 'string' && extracted.category.trim() ? extracted.category : null;
   const extractedDate = typeof extracted.date === 'string' && extracted.date.trim() ? extracted.date : null;
   const description = typeof extracted.description === 'string' && extracted.description.trim() ? extracted.description : null;

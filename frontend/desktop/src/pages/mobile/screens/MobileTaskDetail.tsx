@@ -103,6 +103,11 @@ function buildMobileEditCapabilities(
       currency: { editable: false, reason: financeFieldReason },
       category: { editable: false, reason: financeFieldReason },
       date: { editable: false, reason: financeFieldReason },
+      invoiceNumber: { editable: false, reason: financeFieldReason },
+      dueOn: { editable: false, reason: financeFieldReason },
+      tax: { editable: false, reason: financeFieldReason },
+      taxCode: { editable: false, reason: financeFieldReason },
+      vatNumber: { editable: false, reason: financeFieldReason },
       leadName: { editable: true },
       leadCompany: { editable: true },
       leadTitle: { editable: true },
@@ -123,6 +128,11 @@ function buildMobileEditCapabilities(
     currency: { editable: false, reason: readOnlyReason },
     category: { editable: false, reason: readOnlyReason },
     date: { editable: false, reason: readOnlyReason },
+    invoiceNumber: { editable: false, reason: readOnlyReason },
+    dueOn: { editable: false, reason: readOnlyReason },
+    tax: { editable: false, reason: readOnlyReason },
+    taxCode: { editable: false, reason: readOnlyReason },
+    vatNumber: { editable: false, reason: readOnlyReason },
     leadName: { editable: false, reason: readOnlyReason },
     leadCompany: { editable: false, reason: readOnlyReason },
     leadTitle: { editable: false, reason: readOnlyReason },
@@ -293,6 +303,11 @@ export function MobileTaskDetail({ opsDomain }: { opsDomain: OpsDomain }) {
       if (opsDomain !== 'engineering') {
         payload.amount = draft.amount;
         payload.currency = draft.currency;
+        payload.invoice_number = draft.invoiceNumber;
+        payload.due_on = draft.dueOn;
+        payload.tax = draft.tax;
+        payload.tax_code = draft.taxCode;
+        payload.vat_number = draft.vatNumber;
       }
       const response = await apiClient.patch(`/api/v1/tasks/${task.id}/details`, payload);
       const updated = mapTask(response.data);

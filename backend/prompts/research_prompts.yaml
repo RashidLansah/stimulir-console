@@ -42,6 +42,12 @@
     - If amount is in a different currency (e.g. USD vs {{currency}}), include approximate conversion in notes
     - When currency differs, estimate converted amount and include whether it is within a reasonable tolerance
     - If no exact invoice match exists, still return top candidate invoices with amount/date evidence
+    - For accounting categorization, always return BOTH `account_code` and `account_name` when available.
+    - If only one is available, return the known one and set the other to null/empty.
+    - Never put an account code value in `account_name`.
+    - Include `due_on` when due date is present in the invoice/receipt.
+    - AUTHENTICATION GUARDRAIL: This is a session-only managed auth run. Never attempt Google sign-in, credential entry, account chooser, or MFA.
+    - If Google auth wall/challenge appears, stop immediately and return auth handoff fields in outer JSON: needs_reauth=true, blocked_reason=login_wall, reason=auth_wall_detected.
     </instructions>
 
     <output_format>
@@ -53,7 +59,13 @@
         "email_from": "...",
         "email_date": "...",
         "invoice_number": "...",
+        "due_on": "...",
         "amount_found": "...",
+        "account_code": "...",
+        "account_name": "...",
+        "tax": "...",
+        "tax_code": "...",
+        "vat_number": "...",
         "attachments": ["..."]
       },
       "candidate_matches": [
@@ -103,6 +115,8 @@
     3. Look for: booking confirmations, approval emails, team discussions about this expense
     4. If found, click to open and note purpose, approver, related project
     5. Try at most 2 searches, then report findings
+    6. AUTHENTICATION GUARDRAIL: Never attempt Google sign-in, credential entry, account chooser, or MFA.
+    7. If auth wall/challenge appears, stop immediately and return auth handoff fields in outer JSON: needs_reauth=true, blocked_reason=login_wall, reason=auth_wall_detected.
     </instructions>
 
     <output_format>
@@ -148,6 +162,8 @@
     3. Look for events mentioning {{vendor_name}} or related to {{category}}
     4. If found, note event title, date, attendees, location
     5. Quick check only - spend at most 2-3 steps here
+    6. AUTHENTICATION GUARDRAIL: Never attempt Google sign-in, credential entry, account chooser, or MFA.
+    7. If auth wall/challenge appears, stop immediately and return auth handoff fields in outer JSON: needs_reauth=true, blocked_reason=login_wall, reason=auth_wall_detected.
     </instructions>
 
     <output_format>

@@ -398,10 +398,23 @@ async def _resume_task_from_takeover(task: Task, db: AsyncSession) -> Optional[d
                 "enqueue_seq": int(seq),
             }
         else:
+            # IMPORTANT: same as bookkeeping, research resumes must emit a fresh
+            # idempotency key or Choreo will dedupe and leave task queued forever.
+            raw = existing.get("research_enqueue_seq")
+            seq = 0
+            if isinstance(raw, int):
+                seq = raw
+            elif isinstance(raw, str) and raw.isdigit():
+                seq = int(raw)
+            seq += 1
+            existing["research_enqueue_seq"] = seq
+            existing["research_last_enqueued_at"] = now_iso
+            task.extracted_data = existing
             event = {
                 "kind": "research",
                 "task_id": str(task.id),
                 "business_profile_id": str(task.business_profile_id),
+                "enqueue_seq": int(seq),
             }
     else:
         task.status = TaskStatus.PENDING.value
@@ -1043,13 +1056,26 @@ async def complete_takeover(
                     except HTTPException:
                         raise
                     except Exception as exc:
-                        raise HTTPException(
-                            status_code=502,
-                            detail=(
-                                f"Unable to validate refreshed {_provider_display_name(provider)} "
-                                f"session (probe failed): {exc}"
-                            ),
-                        )
+                        # Google probe support in browser-service is best-effort.
+                        # If probe infra is unavailable or returns unsupported-provider,
+                        # persist refreshed storage_state and let research worker re-probe.
+                        if provider == "google":
+                            logger.warning(
+                                "complete_takeover google_probe_soft_fail request_id=%s error=%s",
+                                request_id,
+                                exc,
+                            )
+                            payload_context_metadata["probe_gate_soft_fail"] = True
+                            payload_context_metadata["probe_gate_error"] = str(exc)[:300]
+                            probe_payload = {}
+                        else:
+                            raise HTTPException(
+                                status_code=502,
+                                detail=(
+                                    f"Unable to validate refreshed {_provider_display_name(provider)} "
+                                    f"session (probe failed): {exc}"
+                                ),
+                            )
 
                     probe_authenticated = bool((probe_payload or {}).get("authenticated"))
                     probe_final_url = (probe_payload or {}).get("final_url")
@@ -1229,6 +1255,8 @@ async def complete_takeover(
                 await emit_research_event(
                     pending_choreo_event["task_id"],
                     pending_choreo_event["business_profile_id"],
+                    db=db,
+                    enqueue_seq=int(pending_choreo_event.get("enqueue_seq") or 0),
                 )
         except Exception as exc:
             logger.warning(

@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { CheckCircle2, XCircle, Loader2 } from 'lucide-react';
 import { publishOAuthEvent } from '@/lib/integrations/oauth-events';
-import { resolveBackToAppPath, sanitizeInternalPath } from '@/lib/navigation/continuity';
+import { clearReturnTo, readReturnTo, resolveBackToAppPath, sanitizeInternalPath } from '@/lib/navigation/continuity';
 
 type CallbackStatus = 'loading' | 'success' | 'error';
 
@@ -34,7 +34,7 @@ export function IntegrationsCallback() {
       const returnTo = params.get('return_to') || undefined;
       const pendingId = params.get('pending_id') || undefined;
       const safeReturnTo = sanitizeInternalPath(returnTo);
-      const fallbackReturnTo = safeReturnTo || resolveBackToAppPath();
+      const fallbackReturnTo = safeReturnTo || readReturnTo() || resolveBackToAppPath();
       const attemptCloseWindow = () => {
         try {
           window.close();
@@ -53,6 +53,7 @@ export function IntegrationsCallback() {
       };
       const navigateBackToReturn = () => {
         setTimeout(() => {
+          clearReturnTo();
           attemptCloseWindow();
           // If this is not a script-closable popup, route back into the app.
           window.setTimeout(() => {
@@ -107,7 +108,7 @@ export function IntegrationsCallback() {
               },
               window.location.origin
             );
-            setTimeout(() => attemptCloseWindow(), 1500);
+            navigateBackToReturn();
           } else {
             publishOAuthEvent({
               type: 'OAUTH_SUCCESS',
@@ -228,11 +229,7 @@ export function IntegrationsCallback() {
             returnTo,
             pendingId,
           }, window.location.origin);
-
-          // Auto-close after a short delay
-          setTimeout(() => {
-            window.close();
-          }, 1500);
+          navigateBackToReturn();
         } else {
           navigateBackToReturn();
         }
@@ -249,8 +246,8 @@ export function IntegrationsCallback() {
   }, []);
 
   return (
-    <div className="min-h-screen bg-gradient-to-br from-slate-50 to-slate-100 dark:from-slate-900 dark:to-slate-800 flex items-center justify-center p-4">
-      <div className="bg-white dark:bg-slate-800 rounded-2xl shadow-xl p-8 max-w-md w-full text-center">
+    <div className="min-h-screen bg-white flex items-center justify-center p-4">
+      <div className="bg-white rounded-2xl border border-slate-200 shadow-xl p-8 max-w-md w-full text-center">
         {/* Logo/Branding */}
         <div className="mb-6">
           <img
@@ -268,29 +265,29 @@ export function IntegrationsCallback() {
             </div>
           )}
           {status === 'success' && (
-            <div className="w-16 h-16 mx-auto bg-green-100 dark:bg-green-900/30 rounded-full flex items-center justify-center">
-              <CheckCircle2 className="w-8 h-8 text-green-600 dark:text-green-400" />
+            <div className="w-16 h-16 mx-auto bg-white border border-green-200 rounded-full flex items-center justify-center">
+              <CheckCircle2 className="w-8 h-8 text-green-600" />
             </div>
           )}
           {status === 'error' && (
-            <div className="w-16 h-16 mx-auto bg-red-100 dark:bg-red-900/30 rounded-full flex items-center justify-center">
-              <XCircle className="w-8 h-8 text-red-600 dark:text-red-400" />
+            <div className="w-16 h-16 mx-auto bg-red-100 rounded-full flex items-center justify-center">
+              <XCircle className="w-8 h-8 text-red-600" />
             </div>
           )}
         </div>
 
         {/* Status Message */}
         <h2 className={`text-xl font-bold mb-2 ${
-          status === 'success' ? 'text-green-700 dark:text-green-300' :
-          status === 'error' ? 'text-red-700 dark:text-red-300' :
-          'text-slate-900 dark:text-white'
+          status === 'success' ? 'text-green-700' :
+          status === 'error' ? 'text-red-700' :
+          'text-slate-900'
         }`}>
           {status === 'loading' && 'Processing...'}
           {status === 'success' && 'Connected!'}
           {status === 'error' && 'Connection Failed'}
         </h2>
 
-        <p className="text-slate-600 dark:text-slate-400 mb-6">
+        <p className="text-slate-600 mb-6">
           {message}
         </p>
 
@@ -304,7 +301,7 @@ export function IntegrationsCallback() {
                 // ignore
               }
             }}
-            className="px-6 py-2 bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-300 rounded-lg font-medium hover:bg-slate-200 dark:hover:bg-slate-600 transition-colors"
+            className="px-6 py-2 bg-slate-100 text-slate-700 rounded-lg font-medium hover:bg-slate-200 transition-colors"
           >
             Close Window
           </button>

@@ -141,6 +141,30 @@ export interface GrowthTopic {
   updated_at?: string | null;
 }
 
+export interface GrowthArtifact {
+  id: string;
+  name: string;
+  artifact_type?: string | null;
+  description?: string | null;
+  status?: string | null;
+  lead_id?: string | null;
+  lead_name?: string | null;
+  icp_id?: string | null;
+  icp_name?: string | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+export interface GrowthPersona {
+  id: string;
+  name: string;
+  persona_type?: string | null;
+  region?: string | null;
+  is_default?: boolean;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
 export interface GrowthExperiment {
   id: string;
   name: string;

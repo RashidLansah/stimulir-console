@@ -888,7 +888,7 @@ module "secrets_manager" {
       ACCOUNTINGCLI_TOKEN_ENCRYPTION_KEY = "REPLACE_ME_BASE64_32_BYTE_FERNET_KEY"
       XERO_CLIENT_ID                     = "REPLACE_ME"
       XERO_CLIENT_SECRET                 = "REPLACE_ME"
-      XERO_SCOPE                         = "offline_access"
+      XERO_SCOPE                         = "openid profile email offline_access accounting.transactions accounting.transactions.read accounting.settings accounting.settings.read accounting.contacts accounting.contacts.read accounting.attachments accounting.attachments.read"
       XERO_AUTHORIZATION_URL             = "https://login.xero.com/identity/connect/authorize"
       XERO_TOKEN_URL                     = "https://identity.xero.com/connect/token"
       XERO_REVOKE_TOKEN_URL              = "https://identity.xero.com/connect/revocation"

@@ -53,6 +53,385 @@ const formatExtractedValue = (value: any) => {
   }
 };
 
+const ACCOUNTING_SYNC_EXTRACTED_FIELDS = new Set<string>([
+  // Shared/base sync fields
+  'date',
+  'duedate',
+  'status',
+  'memo',
+  // Human-readable merchant/context fields that research fills and users expect in read mode
+  'vendor',
+  'vendorname',
+  'contactname',
+  'suppliername',
+  'payee',
+  'description',
+  // Provider sync identity fields
+  'contactid',
+  'vendorid',
+  'invoiceid',
+  'invoicenumber',
+  'reference',
+  'type',
+  'invoicedate',
+  'datedon',
+  'dueon',
+  'docnumber',
+  'privatenote',
+  // Currency/exchange fields
+  'currencycode',
+  'currency',
+  'exchangerate',
+  // Payment/bank fields
+  'paymentsource',
+  'paymentsourcetype',
+  'paymentsourceplatformid',
+  'platformpaymentid',
+  'datepaymentdue',
+  'bankaccount',
+  // VAT flags
+  'vatexclusive',
+  'vatregistered',
+  'vatnumber',
+  'vatno',
+  'taxnumber',
+  // Line item container + common flattened line-item keys
+  'lineitems',
+  'tracking',
+  'quantity',
+  'unitamount',
+  'category',
+  'categoryname',
+  'accountname',
+  'accountcategoryname',
+  'accountcode',
+  'total',
+  'tax',
+  'taxtype',
+  'taxamount',
+  'accountcategory',
+  'trackingcategory',
+  'taxcode',
+  'salestaxrate',
+  'manualsalestaxamount',
+  'salestaxname',
+]);
+
+function normalizeExtractedKey(key: string): string {
+  return String(key || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+function asRecord(value: unknown): Record<string, any> | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  return value as Record<string, any>;
+}
+
+function collectLineItemDescriptions(input: unknown): string[] {
+  if (Array.isArray(input)) {
+    return input
+      .map((entry) => {
+        const row = asRecord(entry);
+        if (!row) return '';
+        const candidate = row.description;
+        return typeof candidate === 'string' ? candidate.trim() : '';
+      })
+      .filter(Boolean);
+  }
+  const row = asRecord(input);
+  if (!row) return [];
+  const candidate = row.description;
+  if (typeof candidate === 'string' && candidate.trim()) return [candidate.trim()];
+  return [];
+}
+
+function firstLineItemDescription(input: unknown): string {
+  const descriptions = collectLineItemDescriptions(input);
+  return descriptions.length > 0 ? descriptions[0] : '';
+}
+
+function getInvoiceDetailCandidates(extracted: Record<string, any>): Array<Record<string, any>> {
+  const candidates: Array<Record<string, any>> = [];
+  const pushRecord = (value: unknown) => {
+    const row = asRecord(value);
+    if (row) candidates.push(row);
+  };
+  pushRecord(extracted.invoice_details);
+  pushRecord(extracted.matched_invoice);
+  pushRecord(extracted.accounting_invoice_context);
+  pushRecord(asRecord(extracted.accounting_context)?.invoice_match);
+  pushRecord(asRecord(extracted.ingestion_aggregated_result)?.invoice_details);
+  return candidates;
+}
+
+function firstTextValueFromCandidates(
+  candidates: Array<Record<string, any>>,
+  keys: string[],
+): string {
+  for (const candidate of candidates) {
+    for (const key of keys) {
+      const value = candidate[key];
+      if (typeof value === 'string' && value.trim()) return value.trim();
+    }
+  }
+  return '';
+}
+
+function firstValueFromCandidates(
+  candidates: Array<Record<string, any>>,
+  keys: string[],
+): unknown {
+  for (const candidate of candidates) {
+    for (const key of keys) {
+      const value = candidate[key];
+      if (typeof value === 'string') {
+        if (value.trim()) return value;
+        continue;
+      }
+      if (typeof value === 'number' || typeof value === 'boolean') return value;
+    }
+  }
+  return undefined;
+}
+
+function normalizeLookupToken(value: unknown): string {
+  return String(value ?? '').trim().toLowerCase();
+}
+
+function registerAccountLookup(
+  lookup: Map<string, string>,
+  codeOrLabel: unknown,
+  name: unknown,
+): void {
+  const resolvedName = String(name ?? '').trim();
+  if (!resolvedName) return;
+  const token = normalizeLookupToken(codeOrLabel);
+  if (token && !lookup.has(token)) lookup.set(token, resolvedName);
+  const nameToken = normalizeLookupToken(resolvedName);
+  if (nameToken && !lookup.has(nameToken)) lookup.set(nameToken, resolvedName);
+}
+
+function appendAccountCatalogToLookup(
+  lookup: Map<string, string>,
+  rawCatalog: unknown,
+): void {
+  if (!Array.isArray(rawCatalog)) return;
+  for (const entry of rawCatalog) {
+    const row = asRecord(entry);
+    if (!row) continue;
+    registerAccountLookup(
+      lookup,
+      row.code ?? row.account_code ?? row.accountCode ?? row.AccountCode ?? row.category,
+      row.name ?? row.account_name ?? row.accountName ?? row.display_name ?? row.displayName,
+    );
+  }
+}
+
+function buildAccountNameLookup(
+  extracted: Record<string, any>,
+  invoiceDetailCandidates: Array<Record<string, any>>,
+): Map<string, string> {
+  const lookup = new Map<string, string>();
+  const registerFromRecord = (row: Record<string, any>) => {
+    registerAccountLookup(
+      lookup,
+      row.account_code ?? row.account_category ?? row.category ?? row.code,
+      row.account_name
+        ?? row.accountName
+        ?? row.account_category_name
+        ?? row.category_name
+        ?? row.general_ledger_name
+        ?? row.ledger_account_name
+        ?? row.name,
+    );
+  };
+
+  registerFromRecord(extracted);
+  for (const candidate of invoiceDetailCandidates) {
+    registerFromRecord(candidate);
+  }
+
+  const accountingContext = asRecord(extracted.accounting_context);
+  appendAccountCatalogToLookup(lookup, accountingContext?.account_code_catalog);
+
+  const ingestionResultMeta = asRecord(extracted.ingestion_result_meta);
+  const ingestionAccounting = asRecord(ingestionResultMeta?.accounting);
+  appendAccountCatalogToLookup(lookup, ingestionAccounting?.account_code_catalog);
+
+  return lookup;
+}
+
+function resolveCategoryDisplayName(params: {
+  key: string;
+  value: unknown;
+  extracted: Record<string, any>;
+  invoiceDetailCandidates: Array<Record<string, any>>;
+  accountNameLookup: Map<string, string>;
+}): string | null {
+  const normalized = normalizeExtractedKey(params.key);
+  if (
+    normalized !== 'category'
+    && normalized !== 'accountcode'
+    && normalized !== 'accountcategory'
+  ) {
+    return null;
+  }
+
+  const directToken = normalizeLookupToken(params.value);
+  if (directToken && params.accountNameLookup.has(directToken)) {
+    return params.accountNameLookup.get(directToken) || null;
+  }
+
+  const extractedFallback = [
+    params.extracted.account_name,
+    params.extracted.accountName,
+    params.extracted.account_category_name,
+    params.extracted.category_name,
+    params.extracted.general_ledger_name,
+    params.extracted.ledger_account_name,
+  ].map((value) => String(value ?? '').trim()).find(Boolean);
+  if (extractedFallback) return extractedFallback;
+
+  const candidateFallback = firstTextValueFromCandidates(
+    params.invoiceDetailCandidates,
+    [
+      'account_name',
+      'accountName',
+      'account_category_name',
+      'category_name',
+      'general_ledger_name',
+      'ledger_account_name',
+      'name',
+    ],
+  );
+  return candidateFallback || null;
+}
+
+function isAccountingSyncedExtractedField(key: string): boolean {
+  const normalized = normalizeExtractedKey(key);
+  if (!normalized) return false;
+  if (ACCOUNTING_SYNC_EXTRACTED_FIELDS.has(normalized)) return true;
+  // Preserve flattened line-item and bank-account aliases.
+  if (normalized.startsWith('lineitems') || normalized.startsWith('lineitem')) return true;
+  if (normalized.startsWith('bankaccount')) return true;
+  return false;
+}
+
+function extractedFieldLabel(key: string): string {
+  const normalized = normalizeExtractedKey(key);
+  if (
+    normalized === 'vendor'
+    || normalized === 'vendorname'
+    || normalized === 'contactname'
+    || normalized === 'suppliername'
+    || normalized === 'payee'
+  ) {
+    return 'Vendor';
+  }
+  if (
+    normalized === 'categoryname'
+    || normalized === 'accountname'
+    || normalized === 'accountcategoryname'
+  ) {
+    return 'Category';
+  }
+  if (normalized.startsWith('lineitems') || normalized.startsWith('lineitem')) return 'Description';
+  if (normalized.startsWith('bankaccount')) return 'Bank account';
+  if (normalized === 'accountcode' || normalized === 'accountcategory') return 'Category';
+  if (normalized === 'tax') return 'Tax';
+  if (normalized === 'taxcode') return 'Tax code';
+  if (normalized === 'vatnumber' || normalized === 'vatno' || normalized === 'taxnumber') return 'VAT number';
+  if (normalized === 'invoicenumber' || normalized === 'docnumber') return 'Invoice number';
+  if (normalized === 'invoiceid') return 'Invoice number';
+  if (normalized === 'invoicedate' || normalized === 'datedon') return 'Date';
+  if (normalized === 'dueon') return 'Due on';
+  if (normalized === 'privatenote') return 'Memo';
+  return String(key || '')
+    .replace(/[_-]+/g, ' ')
+    .trim()
+    .replace(/\s+/g, ' ')
+    .replace(/^\w/, (c) => c.toUpperCase());
+}
+
+function extractedFieldDisplayValue(
+  key: string,
+  value: unknown,
+  options?: { categoryDisplayName?: string | null },
+): string {
+  const normalized = normalizeExtractedKey(key);
+  if (
+    (normalized === 'category' || normalized === 'accountcode' || normalized === 'accountcategory')
+    && options?.categoryDisplayName
+  ) {
+    return options.categoryDisplayName;
+  }
+  if (normalized.startsWith('lineitems') || normalized.startsWith('lineitem')) {
+    const descriptions = collectLineItemDescriptions(value);
+    if (descriptions.length > 0) return descriptions.join(' | ');
+  }
+  return formatExtractedValue(value);
+}
+
+function shouldHideExtractedFieldForFinance(
+  key: string,
+  allEntries: Array<[string, unknown]>,
+): boolean {
+  const normalized = normalizeExtractedKey(key);
+  // Tax fields are always shown when present; never hide them via alias collapsing.
+  if (
+    normalized === 'tax'
+    || normalized === 'taxamount'
+    || normalized === 'taxcode'
+    || normalized === 'taxtype'
+    || normalized === 'salestaxname'
+    || normalized === 'vatnumber'
+    || normalized === 'vatno'
+    || normalized === 'taxnumber'
+  ) {
+    return false;
+  }
+
+  const hasNonEmptyValueForKey = (target: string): boolean =>
+    allEntries.some(([entryKey, entryValue]) => {
+      if (normalizeExtractedKey(entryKey) !== target) return false;
+      return String(entryValue ?? '').trim().length > 0;
+    });
+  const firstNonEmptyKey = (candidates: string[]): string | null => {
+    for (const candidate of candidates) {
+      if (hasNonEmptyValueForKey(candidate)) return candidate;
+    }
+    return null;
+  };
+
+  const vendorAliasKeys = ['contactname', 'vendorname', 'vendor', 'suppliername', 'payee'];
+  if (vendorAliasKeys.includes(normalized)) {
+    const canonicalVendorKey = firstNonEmptyKey(vendorAliasKeys);
+    return canonicalVendorKey ? normalized !== canonicalVendorKey : false;
+  }
+
+  const categoryAliasKeys = [
+    'category',
+    'categoryname',
+    'accountname',
+    'accountcategoryname',
+    'accountcode',
+    'accountcategory',
+  ];
+  if (categoryAliasKeys.includes(normalized)) {
+    const canonicalCategoryKey = firstNonEmptyKey(categoryAliasKeys);
+    return canonicalCategoryKey ? normalized !== canonicalCategoryKey : false;
+  }
+
+  if (normalized.startsWith('lineitems') || normalized.startsWith('lineitem')) {
+    const hasDescription = allEntries.some(([entryKey, entryValue]) => {
+      const candidate = normalizeExtractedKey(entryKey);
+      if (candidate !== 'description') return false;
+      return String(entryValue ?? '').trim().length > 0;
+    });
+    return hasDescription;
+  }
+  return false;
+}
+
 type AttachmentRef =
   | { kind: 'document_id'; value: string }
   | { kind: 'url'; value: string };
@@ -278,6 +657,11 @@ export interface TaskEditableDraft {
   category: string;
   date: string;
   description: string;
+  invoiceNumber: string;
+  dueOn: string;
+  tax: string;
+  taxCode: string;
+  vatNumber: string;
   leadName: string;
   leadCompany: string;
   leadTitle: string;
@@ -302,6 +686,11 @@ export interface TaskEditCapabilities {
   category?: TaskEditFieldCapability;
   date?: TaskEditFieldCapability;
   description?: TaskEditFieldCapability;
+  invoiceNumber?: TaskEditFieldCapability;
+  dueOn?: TaskEditFieldCapability;
+  tax?: TaskEditFieldCapability;
+  taxCode?: TaskEditFieldCapability;
+  vatNumber?: TaskEditFieldCapability;
   leadName?: TaskEditFieldCapability;
   leadCompany?: TaskEditFieldCapability;
   leadTitle?: TaskEditFieldCapability;
@@ -320,6 +709,11 @@ const EDITABLE_DETAIL_FIELDS: TaskEditableField[] = [
   'category',
   'date',
   'description',
+  'invoiceNumber',
+  'dueOn',
+  'tax',
+  'taxCode',
+  'vatNumber',
   'leadName',
   'leadCompany',
   'leadTitle',
@@ -376,6 +770,11 @@ function getGrowthLeadRaw(task: Task): Record<string, any> | null {
 
 function buildDraftFromTask(task: Task): TaskEditableDraft {
   const extracted = (task.extractedData || {}) as Record<string, any>;
+  const invoiceDetailCandidates = getInvoiceDetailCandidates(extracted);
+  const candidateLineItemDescription = invoiceDetailCandidates
+    .map((candidate) => firstLineItemDescription(candidate.line_items))
+    .find((value) => value.length > 0) || '';
+  const extractedLineItemDescription = firstLineItemDescription(extracted.line_items);
   const workspace = getTaskDetailsWorkspace(task);
   const rawLead = workspace === 'growth-lead' ? getGrowthLeadRaw(task) : null;
   const leadName = typeof rawLead?.name === 'string' ? rawLead.name : '';
@@ -391,24 +790,106 @@ function buildDraftFromTask(task: Task): TaskEditableDraft {
   const summary = workspace === 'growth-lead'
     ? (leadName || task.summary || '')
     : (task.summary || '');
+  const vendorFromExtracted = (
+    (typeof extracted.vendor === 'string' && extracted.vendor)
+    || (typeof extracted.vendor_name === 'string' && extracted.vendor_name)
+    || (typeof extracted.contact_name === 'string' && extracted.contact_name)
+    || (typeof extracted.supplier_name === 'string' && extracted.supplier_name)
+    || (typeof extracted.payee === 'string' && extracted.payee)
+    || ''
+  );
+  const vendorFromInvoiceDetails = firstTextValueFromCandidates(
+    invoiceDetailCandidates,
+    ['vendor_name', 'contact_name', 'supplier_name', 'payee'],
+  );
   const vendor = workspace === 'growth-lead'
-    ? (leadCompany || (typeof extracted.vendor === 'string' ? extracted.vendor : ''))
-    : (typeof extracted.vendor === 'string' ? extracted.vendor : '');
+    ? (leadCompany || vendorFromExtracted)
+    : (vendorFromExtracted || vendorFromInvoiceDetails);
+  const descriptionFromExtracted = typeof extracted.description === 'string' ? extracted.description : '';
+  const descriptionFromInvoiceDetails = firstTextValueFromCandidates(invoiceDetailCandidates, ['description']);
+  const effectiveDescription = (
+    descriptionFromExtracted
+    || descriptionFromInvoiceDetails
+    || extractedLineItemDescription
+    || candidateLineItemDescription
+  );
   const description = workspace === 'growth-lead'
-    ? (leadNotes || (typeof extracted.description === 'string' ? extracted.description : ''))
-    : (typeof extracted.description === 'string' ? extracted.description : '');
+    ? (leadNotes || effectiveDescription)
+    : effectiveDescription;
   const category = workspace === 'growth-lead'
     ? (leadStage || (typeof extracted.category === 'string' ? extracted.category : ''))
-    : (typeof extracted.category === 'string' ? extracted.category : '');
+    : (
+      (typeof extracted.category === 'string' && extracted.category)
+      || (typeof extracted.category_name === 'string' ? extracted.category_name : '')
+      || (typeof extracted.account_name === 'string' ? extracted.account_name : '')
+      || (typeof extracted.account_category_name === 'string' ? extracted.account_category_name : '')
+      || firstTextValueFromCandidates(
+        invoiceDetailCandidates,
+        [
+          'category',
+          'category_name',
+          'account_name',
+          'accountName',
+          'account_category_name',
+          'general_ledger_name',
+          'ledger_account_name',
+        ],
+      )
+      || (typeof extracted.account_code === 'string' ? extracted.account_code : '')
+      || (typeof extracted.account_category === 'string' ? extracted.account_category : '')
+      || firstTextValueFromCandidates(invoiceDetailCandidates, ['account_code', 'account_category'])
+    );
+  const invoiceNumber = typeof extracted.invoice_number === 'string'
+    ? extracted.invoice_number
+    : (
+      (typeof extracted.invoice_id === 'string' && extracted.invoice_id)
+      || firstTextValueFromCandidates(invoiceDetailCandidates, ['invoice_number', 'invoice_id', 'reference'])
+    );
+  const dueOn = typeof extracted.due_on === 'string'
+    ? extracted.due_on
+    : (
+      (typeof extracted.due_date === 'string' && extracted.due_date)
+      || firstTextValueFromCandidates(invoiceDetailCandidates, ['due_on', 'due_date'])
+    );
+  const taxValue = extracted.tax ?? firstValueFromCandidates(invoiceDetailCandidates, ['tax']);
+  const tax = taxValue !== null && taxValue !== undefined ? String(taxValue) : '';
+  const taxCode = typeof extracted.tax_code === 'string'
+    ? extracted.tax_code
+    : (
+      (typeof extracted.tax_type === 'string' && extracted.tax_type)
+      || firstTextValueFromCandidates(invoiceDetailCandidates, ['tax_code', 'tax_type', 'sales_tax_name'])
+    );
+  const vatNumber = typeof extracted.vat_number === 'string'
+    ? extracted.vat_number
+    : (
+      (typeof extracted.vat_no === 'string' && extracted.vat_no)
+      || (typeof extracted.tax_number === 'string' ? extracted.tax_number : '')
+      || firstTextValueFromCandidates(
+        invoiceDetailCandidates,
+        ['vat_number', 'vat_no', 'tax_number', 'sales_tax_registration_number'],
+      )
+    );
+  const resolvedVendor = workspace === 'growth-lead'
+    ? vendor
+    : (
+      vendor
+      || vendorFromExtracted
+      || vendorFromInvoiceDetails
+    );
 
   return {
     summary,
     amount: typeof task.amount === 'number' && Number.isFinite(task.amount) ? task.amount : null,
     currency: typeof task.currency === 'string' ? task.currency : (typeof extracted.currency === 'string' ? extracted.currency : ''),
-    vendor,
+    vendor: resolvedVendor,
     category,
     date: typeof extracted.date === 'string' ? extracted.date : '',
     description,
+    invoiceNumber,
+    dueOn,
+    tax,
+    taxCode,
+    vatNumber,
     leadName,
     leadCompany,
     leadTitle,
@@ -434,6 +915,11 @@ interface TaskEditFormState {
   category: string;
   date: string;
   description: string;
+  invoiceNumber: string;
+  dueOn: string;
+  tax: string;
+  taxCode: string;
+  vatNumber: string;
   leadName: string;
   leadCompany: string;
   leadTitle: string;
@@ -470,6 +956,11 @@ function buildDraftFromForm(form: TaskEditFormState): { draft: TaskEditableDraft
       category: form.category,
       date: form.date,
       description: form.description,
+      invoiceNumber: form.invoiceNumber,
+      dueOn: form.dueOn,
+      tax: form.tax,
+      taxCode: form.taxCode,
+      vatNumber: form.vatNumber,
       leadName: form.leadName,
       leadCompany: form.leadCompany,
       leadTitle: form.leadTitle,
@@ -688,6 +1179,18 @@ export function TaskDetailPanel({
     detailsWorkspace === 'growth-other';
   const isGrowthLeadTask = detailsWorkspace === 'growth-lead';
   const isEngineeringTask = detailsWorkspace === 'engineering';
+  const extractedInvoiceDetailCandidates = getInvoiceDetailCandidates(extracted);
+  const accountNameLookup = buildAccountNameLookup(extracted, extractedInvoiceDetailCandidates);
+  const extractedDataEntries = Object.entries(task?.extractedData || {});
+  const visibleExtractedDataEntries = detailsWorkspace === 'finance'
+    ? extractedDataEntries
+        .filter(([key]) => isAccountingSyncedExtractedField(String(key)))
+        .filter(([key]) => !shouldHideExtractedFieldForFinance(String(key), extractedDataEntries))
+    : extractedDataEntries;
+  const showExtractedDataSection =
+    !isEngineeringTask &&
+    !isGrowthLeadTask &&
+    (visibleExtractedDataEntries.length > 0 || (isEditingDetails && detailForm));
   const growthPostUrl = extracted.original_post_url || extracted.raw?.source_url || null;
   const growthPostContent = extracted.post_content || extracted.raw?.content || null;
   const growthPostText = String(growthPostContent || '').trim();
@@ -1085,10 +1588,15 @@ export function TaskDetailPanel({
       await fetchExecutionDetail();
     } catch (error) {
       console.error(error);
+      const responseDetail =
+        error && typeof error === 'object'
+          ? (error as any)?.response?.data?.detail || (error as any)?.response?.data?.message
+          : null;
       const message =
-        error && typeof error === 'object' && 'message' in error
+        (responseDetail ? String(responseDetail) : null) ||
+        (error && typeof error === 'object' && 'message' in error
           ? String((error as any).message)
-          : 'Takeover request failed';
+          : 'Takeover request failed');
       setTakeoverError(message);
       setTakeoverMessage(null);
     } finally {
@@ -1385,6 +1893,8 @@ export function TaskDetailPanel({
                       ? 'Graduation score is below the configured threshold.'
                       : executionDetail?.graduation_reason === 'invoice_found'
                         ? 'Invoice evidence found but additional review is still required.'
+                        : executionDetail?.graduation_reason === 'threshold_met'
+                          ? (String((task.extractedData as any)?.needs_context_reason || '') || 'Additional context is required to proceed.')
                         : executionDetail?.graduation_reason
                           ? 'Graduation score policy requested human context.'
                           : (String((task.extractedData as any)?.needs_context_reason || '') || 'Additional context is required to proceed.')}
@@ -1900,12 +2410,40 @@ export function TaskDetailPanel({
             })()}
 
             {/* Extracted Data — generic flat list for non-engineering tasks */}
-            {!isEngineeringTask && !isGrowthLeadTask && ((task.extractedData && Object.keys(task.extractedData).length > 0) || (isEditingDetails && detailForm)) && (() => {
-              const extractedEntries = Object.entries(task.extractedData || {});
+            {showExtractedDataSection && (() => {
+              const extractedEntries = visibleExtractedDataEntries;
               const coreFields = isGrowthTask
                 ? new Set(['vendor', 'description'])
-                : new Set(['vendor', 'category', 'date', 'description']);
-              const nonCoreEntries = extractedEntries.filter(([key]) => !coreFields.has(String(key).toLowerCase()));
+                : new Set([
+                    'vendor',
+                    'vendorname',
+                    'contactname',
+                    'suppliername',
+                    'payee',
+                    'category',
+                    'accountcode',
+                    'accountcategory',
+                    'date',
+                    'invoicedate',
+                    'datedon',
+                    'description',
+                    'lineitems',
+                    'lineitem',
+                    'invoicenumber',
+                    'invoiceid',
+                    'docnumber',
+                    'dueon',
+                    'duedate',
+                    'tax',
+                    'taxamount',
+                    'taxcode',
+                    'taxtype',
+                    'salestaxname',
+                    'vatnumber',
+                    'vatno',
+                    'taxnumber',
+                  ]);
+              const nonCoreEntries = extractedEntries.filter(([key]) => !coreFields.has(normalizeExtractedKey(String(key))));
 
               return (
                 <div>
@@ -2012,6 +2550,96 @@ export function TaskDetailPanel({
                                 )}
                               />
                             </div>
+                            <div className="flex items-center justify-between px-4 py-3 border-t border-border/50">
+                              <div className="flex items-center gap-3">
+                                {getFieldIcon('invoiceNumber')}
+                                <span className="text-sm text-muted-foreground">Invoice number</span>
+                              </div>
+                              <input
+                                type="text"
+                                aria-label="Invoice number"
+                                value={detailForm.invoiceNumber}
+                                onChange={(event) => handleDetailsFieldChange('invoiceNumber', event.target.value)}
+                                disabled={isSavingDetails || !detailsFieldCapabilities.invoiceNumber.editable}
+                                title={detailsFieldCapabilities.invoiceNumber.reason}
+                                className={cn(
+                                  "w-64 max-w-[60%] rounded-md border border-border bg-card px-2 py-1.5 text-sm text-foreground outline-none",
+                                  (isSavingDetails || !detailsFieldCapabilities.invoiceNumber.editable) && "opacity-70 cursor-not-allowed"
+                                )}
+                              />
+                            </div>
+                            <div className="flex items-center justify-between px-4 py-3 border-t border-border/50">
+                              <div className="flex items-center gap-3">
+                                {getFieldIcon('dueOn')}
+                                <span className="text-sm text-muted-foreground">Due on</span>
+                              </div>
+                              <input
+                                type="text"
+                                aria-label="Due on"
+                                value={detailForm.dueOn}
+                                onChange={(event) => handleDetailsFieldChange('dueOn', event.target.value)}
+                                disabled={isSavingDetails || !detailsFieldCapabilities.dueOn.editable}
+                                title={detailsFieldCapabilities.dueOn.reason}
+                                className={cn(
+                                  "w-64 max-w-[60%] rounded-md border border-border bg-card px-2 py-1.5 text-sm text-foreground outline-none",
+                                  (isSavingDetails || !detailsFieldCapabilities.dueOn.editable) && "opacity-70 cursor-not-allowed"
+                                )}
+                              />
+                            </div>
+                            <div className="flex items-center justify-between px-4 py-3 border-t border-border/50">
+                              <div className="flex items-center gap-3">
+                                {getFieldIcon('tax')}
+                                <span className="text-sm text-muted-foreground">Tax</span>
+                              </div>
+                              <input
+                                type="text"
+                                aria-label="Tax"
+                                value={detailForm.tax}
+                                onChange={(event) => handleDetailsFieldChange('tax', event.target.value)}
+                                disabled={isSavingDetails || !detailsFieldCapabilities.tax.editable}
+                                title={detailsFieldCapabilities.tax.reason}
+                                className={cn(
+                                  "w-64 max-w-[60%] rounded-md border border-border bg-card px-2 py-1.5 text-sm text-foreground outline-none",
+                                  (isSavingDetails || !detailsFieldCapabilities.tax.editable) && "opacity-70 cursor-not-allowed"
+                                )}
+                              />
+                            </div>
+                            <div className="flex items-center justify-between px-4 py-3 border-t border-border/50">
+                              <div className="flex items-center gap-3">
+                                {getFieldIcon('taxCode')}
+                                <span className="text-sm text-muted-foreground">Tax code</span>
+                              </div>
+                              <input
+                                type="text"
+                                aria-label="Tax code"
+                                value={detailForm.taxCode}
+                                onChange={(event) => handleDetailsFieldChange('taxCode', event.target.value)}
+                                disabled={isSavingDetails || !detailsFieldCapabilities.taxCode.editable}
+                                title={detailsFieldCapabilities.taxCode.reason}
+                                className={cn(
+                                  "w-64 max-w-[60%] rounded-md border border-border bg-card px-2 py-1.5 text-sm text-foreground outline-none",
+                                  (isSavingDetails || !detailsFieldCapabilities.taxCode.editable) && "opacity-70 cursor-not-allowed"
+                                )}
+                              />
+                            </div>
+                            <div className="flex items-center justify-between px-4 py-3 border-t border-border/50">
+                              <div className="flex items-center gap-3">
+                                {getFieldIcon('vatNumber')}
+                                <span className="text-sm text-muted-foreground">VAT number</span>
+                              </div>
+                              <input
+                                type="text"
+                                aria-label="VAT number"
+                                value={detailForm.vatNumber}
+                                onChange={(event) => handleDetailsFieldChange('vatNumber', event.target.value)}
+                                disabled={isSavingDetails || !detailsFieldCapabilities.vatNumber.editable}
+                                title={detailsFieldCapabilities.vatNumber.reason}
+                                className={cn(
+                                  "w-64 max-w-[60%] rounded-md border border-border bg-card px-2 py-1.5 text-sm text-foreground outline-none",
+                                  (isSavingDetails || !detailsFieldCapabilities.vatNumber.editable) && "opacity-70 cursor-not-allowed"
+                                )}
+                              />
+                            </div>
                             <div className="flex items-start justify-between px-4 py-3 border-t border-border/50">
                               <div className="flex items-center gap-3 pt-1.5">
                                 {getFieldIcon('description')}
@@ -2034,35 +2662,45 @@ export function TaskDetailPanel({
                         )}
                       </>
                     ) : null}
-                    {(isEditingDetails ? nonCoreEntries : extractedEntries).map(([key, value], index) => (
-                      <div
-                        key={key}
-                        className={cn(
-                          "flex items-center justify-between px-4 py-3",
-                          (isEditingDetails || index > 0) && "border-t border-border/50"
-                        )}
-                      >
-                        <div className="flex items-center gap-3">
-                          {getFieldIcon(key)}
-                          <span className="text-sm text-muted-foreground capitalize">{key.replace('_', ' ')}</span>
-                        </div>
-                        <span
+                    {(isEditingDetails ? nonCoreEntries : extractedEntries).map(([key, value], index) => {
+                      const categoryDisplayName = resolveCategoryDisplayName({
+                        key,
+                        value,
+                        extracted,
+                        invoiceDetailCandidates: extractedInvoiceDetailCandidates,
+                        accountNameLookup,
+                      });
+                      const displayValue = extractedFieldDisplayValue(key, value, { categoryDisplayName });
+                      return (
+                        <div
+                          key={key}
                           className={cn(
-                            "text-sm font-medium text-foreground text-right max-w-[60%] truncate",
-                            typeof value === 'object' && value !== null && "font-mono text-xs"
+                            "flex items-center justify-between px-4 py-3",
+                            (isEditingDetails || index > 0) && "border-t border-border/50"
                           )}
-                          title={(() => {
-                            try {
-                              return typeof value === 'object' ? JSON.stringify(value, null, 2) : String(value);
-                            } catch {
-                              return String(value);
-                            }
-                          })()}
                         >
-                          {formatExtractedValue(value)}
-                        </span>
-                      </div>
-                    ))}
+                          <div className="flex items-center gap-3">
+                            {getFieldIcon(key)}
+                            <span className="text-sm text-muted-foreground">{extractedFieldLabel(key)}</span>
+                          </div>
+                          <span
+                            className={cn(
+                              "text-sm font-medium text-foreground text-right max-w-[60%] truncate",
+                              typeof value === 'object' && value !== null && "font-mono text-xs"
+                            )}
+                            title={(() => {
+                              try {
+                                return typeof value === 'object' ? JSON.stringify(value, null, 2) : displayValue;
+                              } catch {
+                                return displayValue;
+                              }
+                            })()}
+                          >
+                            {displayValue}
+                          </span>
+                        </div>
+                      );
+                    })}
                   </div>
                 </div>
               );
@@ -2093,8 +2731,8 @@ export function TaskDetailPanel({
                     attachments.map((doc) => {
                       const image = isImageAttachment(doc);
                       const pdf = isPdfAttachment(doc);
+                      const canExpand = image || pdf;
                       const pdfPreviewUrl = pdf ? String(pdfPreviewUrls[doc.document_id] || '') : '';
-                      const openHref = pdf ? pdfPreviewUrl : doc.access_url;
                       return (
                         <div
                           key={doc.document_id}
@@ -2116,33 +2754,19 @@ export function TaskDetailPanel({
                                 </p>
                               </div>
                             </div>
-                            <div className="flex items-center gap-1">
-                              {(image || pdf) && (
+                            {canExpand && (
+                              <div className="flex items-center gap-1">
                                 <button
                                   type="button"
                                   onClick={() => setExpandedAttachmentId(doc.document_id)}
-                                  className="inline-flex items-center gap-1 rounded-md border border-border bg-secondary/40 px-2 py-1 text-xs font-medium text-foreground hover:bg-secondary/70"
+                                  aria-label="Expand attachment preview"
+                                  title="Expand"
+                                  className="inline-flex items-center justify-center rounded-md border border-border bg-secondary/40 p-1.5 text-foreground hover:bg-secondary/70"
                                 >
-                                  <Maximize2 className="h-3 w-3" />
-                                  Expand
+                                  <Maximize2 className="h-3.5 w-3.5" />
                                 </button>
-                              )}
-                              <a
-                                href={openHref || '#'}
-                                target="_blank"
-                                rel="noreferrer"
-                                onClick={(event) => {
-                                  if (!openHref) event.preventDefault();
-                                }}
-                                className={cn(
-                                  "inline-flex items-center gap-1 rounded-md border border-border bg-secondary/40 px-2 py-1 text-xs font-medium text-foreground hover:bg-secondary/70",
-                                  !openHref && "pointer-events-none opacity-50"
-                                )}
-                              >
-                                <Link2 className="h-3 w-3" />
-                                Open
-                              </a>
-                            </div>
+                              </div>
+                            )}
                           </div>
 
                           {image && (
@@ -2631,21 +3255,6 @@ export function TaskDetailPanel({
                       </p>
                     </div>
                     <div className="flex items-center gap-2">
-                      <a
-                        href={expandedAttachmentUrl || '#'}
-                        target="_blank"
-                        rel="noreferrer"
-                        onClick={(event) => {
-                          if (!expandedAttachmentUrl) event.preventDefault();
-                        }}
-                        className={cn(
-                          "inline-flex items-center gap-1 rounded-md border border-border bg-secondary/40 px-2 py-1 text-xs font-medium text-foreground hover:bg-secondary/70",
-                          !expandedAttachmentUrl && "pointer-events-none opacity-50"
-                        )}
-                      >
-                        <Link2 className="h-3 w-3" />
-                        Open
-                      </a>
                       <button
                         type="button"
                         onClick={() => setExpandedAttachmentId(null)}
@@ -2748,6 +3357,11 @@ function getFieldIcon(key: string) {
     vendor: <Building2 className="w-4 h-4 text-muted-foreground" />,
     category: <Tag className="w-4 h-4 text-muted-foreground" />,
     date: <Calendar className="w-4 h-4 text-muted-foreground" />,
+    invoicenumber: <FileText className="w-4 h-4 text-muted-foreground" />,
+    dueon: <Calendar className="w-4 h-4 text-muted-foreground" />,
+    tax: <Tag className="w-4 h-4 text-muted-foreground" />,
+    taxcode: <Tag className="w-4 h-4 text-muted-foreground" />,
+    vatnumber: <Tag className="w-4 h-4 text-muted-foreground" />,
     description: <FileText className="w-4 h-4 text-muted-foreground" />,
     user: <User className="w-4 h-4 text-muted-foreground" />,
     link: <Link2 className="w-4 h-4 text-muted-foreground" />,

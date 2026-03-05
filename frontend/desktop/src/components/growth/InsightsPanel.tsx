@@ -181,7 +181,7 @@ export function InsightsPanel({ signalId, className, onTriggerAnalysis }: Insigh
     <div className={cn("border border-border rounded-lg overflow-hidden", className)}>
       {/* Header - Always visible */}
       <div
-        className="flex items-center justify-between p-3 bg-secondary/30 cursor-pointer hover:bg-secondary/50 transition-colors"
+        className="flex items-center justify-between p-3 bg-card border border-border rounded-lg cursor-pointer hover:bg-secondary/60 transition-colors"
         onClick={() => setExpanded(!expanded)}
       >
         <div className="flex items-center gap-3">
@@ -308,7 +308,7 @@ export function InsightsPanel({ signalId, className, onTriggerAnalysis }: Insigh
               </h4>
               <div className="space-y-2">
                 {insight.competitor_mentions.map((cm, idx) => (
-                  <div key={idx} className="p-2 bg-secondary/30 rounded text-sm">
+                  <div key={idx} className="p-2 bg-card border border-border rounded text-sm">
                     <div className="flex items-center gap-2 mb-1">
                       <span className="font-medium">{cm.competitor}</span>
                       <span className={cn(

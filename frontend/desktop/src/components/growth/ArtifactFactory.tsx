@@ -305,7 +305,7 @@ export function ArtifactFactory() {
 
       {/* Generate Modal */}
       {showGenerateModal && (
-        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+        <div className="fixed inset-0 z-50 bg-transparent flex items-center justify-center p-4">
           <div className="bg-card border border-border rounded-xl p-6 w-full max-w-lg">
             <h3 className="text-lg font-semibold mb-4">Generate New Artifact</h3>
             <div className="space-y-4">
@@ -672,7 +672,7 @@ export function ArtifactFactory() {
 
       {/* Artifact Detail Modal */}
       {selectedArtifact && (
-        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+        <div className="fixed inset-0 z-50 bg-transparent flex items-center justify-center p-4">
           <div className="bg-card border border-border rounded-xl w-full max-w-3xl max-h-[85vh] overflow-hidden flex flex-col">
             {/* Header */}
             <div className="px-6 py-4 border-b border-border flex items-center justify-between">
@@ -778,7 +778,7 @@ export function ArtifactFactory() {
 
       {/* Delete Confirmation Modal */}
       {showDeleteConfirm && selectedArtifact && (
-        <div className="fixed inset-0 z-[60] bg-black/50 flex items-center justify-center p-4">
+        <div className="fixed inset-0 z-[60] bg-transparent flex items-center justify-center p-4">
           <div className="bg-card border border-border rounded-xl p-6 max-w-md w-full">
             <h3 className="text-lg font-semibold mb-2">Delete Artifact</h3>
             <p className="text-muted-foreground mb-4">

@@ -28,6 +28,7 @@ from app.services.choreo_runtime import choreo
 from app.core.config import settings
 from app.core.database import get_async_session
 from app.models.task import Task, TaskStatus, TaskType
+from app.models.finance_documents import IngestionRun
 from app.services.research_prompts import aggregate_research_results
 from app.services.graduation import graduate_to_reconciliation
 from app.services.finance_ingestion import run_ingestion_for_task
@@ -60,6 +61,8 @@ STEP_TIMEOUTS = {
     "store-artifacts": 30,
     "finish-research": 30,
 }
+# Treat very old "running" ingestion rows as stale so they do not block queue progress forever.
+INGESTION_RUNNING_STALE_SECONDS = max(300, STEP_TIMEOUTS["ingestion"] * 5)
 
 # Worker recovery configuration
 CHOREO_WORKER_MAX_RESTARTS = getattr(settings, "CHOREO_WORKER_MAX_RESTARTS", 5)
@@ -138,6 +141,77 @@ def sanitize_for_json(
 
 def _now_iso() -> str:
     return datetime.utcnow().isoformat()
+
+
+def _ingestion_active_cutoff(now: Optional[datetime] = None) -> datetime:
+    reference = now or datetime.utcnow()
+    return reference - timedelta(seconds=INGESTION_RUNNING_STALE_SECONDS)
+
+
+def _active_ingestion_run_exists_clause(now: Optional[datetime] = None):
+    """SQL clause: true when the task currently has an active ingestion run."""
+    from sqlalchemy import and_, exists, or_, select
+
+    cutoff = _ingestion_active_cutoff(now)
+    return exists(
+        select(IngestionRun.id).where(
+            and_(
+                IngestionRun.task_id == Task.id,
+                IngestionRun.status == "running",
+                or_(
+                    IngestionRun.started_at.is_(None),
+                    IngestionRun.started_at >= cutoff,
+                ),
+            )
+        )
+    )
+
+
+def _task_not_marked_skip_research_clause():
+    from sqlalchemy import String, cast, func
+
+    raw_text = cast(Task.extracted_data["ingestion_skip_research"], String)
+    normalized = func.lower(func.replace(func.coalesce(raw_text, "false"), '"', ""))
+    return normalized != "true"
+
+
+async def _task_has_active_ingestion_run(db, task_id: UUID) -> bool:
+    from sqlalchemy import and_, or_, select
+
+    cutoff = _ingestion_active_cutoff()
+    result = await db.execute(
+        select(IngestionRun.id).where(
+            and_(
+                IngestionRun.task_id == task_id,
+                IngestionRun.status == "running",
+                or_(
+                    IngestionRun.started_at.is_(None),
+                    IngestionRun.started_at >= cutoff,
+                ),
+            )
+        ).limit(1)
+    )
+    return result.scalar_one_or_none() is not None
+
+
+async def _task_marked_skip_research(db, task_id: UUID) -> bool:
+    from sqlalchemy import select
+
+    result = await db.execute(
+        select(Task.extracted_data).where(Task.id == task_id).limit(1)
+    )
+    extracted = result.scalar_one_or_none()
+    if not isinstance(extracted, dict):
+        return False
+
+    raw = extracted.get("ingestion_skip_research")
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)):
+        return bool(raw)
+    if isinstance(raw, str):
+        return raw.strip().lower() in {"1", "true", "yes"}
+    return False
 
 
 def _get_auth_mode() -> str:
@@ -358,6 +432,10 @@ def _classify_research_probe_result(
                 "login required",
             )
         ):
+            return "unauthenticated", True, "login_wall"
+        # Session-only Gmail policy is fail-closed:
+        # even if probe returns a non-classified error message, require managed-auth handoff.
+        if mode == "session_only" and provider == "google":
             return "unauthenticated", True, "login_wall"
         return "unknown", False, None
 
@@ -1388,6 +1466,8 @@ async def _load_task(task_id: Optional[str], allow_fallback: bool = True) -> Opt
                         Task.confidence_score < LOW_CONFIDENCE_THRESHOLD,
                         Task.attempt_count < Task.max_attempts,
                         Task.deleted_at.is_(None),
+                        _task_not_marked_skip_research_clause(),
+                        ~_active_ingestion_run_exists_clause(now),
                     )
                 )
                 .values(
@@ -1419,6 +1499,8 @@ async def _load_task(task_id: Optional[str], allow_fallback: bool = True) -> Opt
                         Task.confidence_score < LOW_CONFIDENCE_THRESHOLD,
                         Task.attempt_count < Task.max_attempts,
                         Task.deleted_at.is_(None),
+                        _task_not_marked_skip_research_clause(),
+                        ~_active_ingestion_run_exists_clause(now),
                     )
                 )
             )
@@ -2012,6 +2094,16 @@ async def _execute_browser_research(task_data: Dict[str, Any]) -> Dict[str, Any]
     auth_profile_state = "unknown"
     requires_handoff = False
 
+    # Session-only Gmail policy is fail-closed even before probe:
+    # if we have no cookies, do not let the browser agent attempt login.
+    if auth_mode == "session_only" and managed_auth_provider == "google" and not cookies:
+        auth_state = "unauthenticated"
+        auth_profile_state = "blocked"
+        auth_probe_blocked_reason = "login_wall"
+        auth_probe_message = "missing_auth_cookies"
+        auth_probe_at = _now_iso()
+        requires_handoff = True
+
     # Mirror bookkeeper auth lifecycle: deterministic auth probe before browser-use execution.
     probe_origins = takeover_origins or _build_origins_from_local_storage(local_storage)
     storage_state_for_probe = {
@@ -2206,7 +2298,24 @@ async def _execute_browser_research(task_data: Dict[str, Any]) -> Dict[str, Any]
 Search for "{vendor_name}" to identify the company and what they provide.
 Look for pricing pages or invoices that match {currency} {amount}."""
 
+    auth_guardrails = ""
+    if auth_mode == "session_only" and managed_auth_provider == "google":
+        auth_guardrails = (
+            "AUTHENTICATION GUARDRAILS (MANDATORY):\n"
+            "- This is a session-only Google Gmail/Calendar run.\n"
+            "- NEVER attempt to sign in, choose account, type email/password, type MFA/OTP, or submit auth forms.\n"
+            "- NEVER request credentials or OTP via needs_input.\n"
+            "- If any auth wall/challenge page appears (accounts.google.com, account chooser, verify it's you, 2FA), stop immediately and return EXACTLY this JSON (and nothing else):\n"
+            "{\n"
+            '  "needs_reauth": true,\n'
+            '  "blocked_reason": "login_wall",\n'
+            '  "reason": "auth_wall_detected",\n'
+            '  "message": "Authentication required for Google Gmail/Calendar context. Manual takeover is required."\n'
+            "}\n"
+        )
+
     task_description = (
+        f"{auth_guardrails}\n"
         "Research a bank transaction. Execute each task below, then return ONE JSON object.\n\n"
         "OUTPUT FORMAT (JSON only, no prose):\n"
         "{\n"
@@ -2513,6 +2622,17 @@ async def _validate_and_retry_output(
         sections_blob = ""
 
     retry_description = (
+        "AUTHENTICATION GUARDRAILS (MANDATORY):\n"
+        "- This is a session-only Google Gmail/Calendar run.\n"
+        "- NEVER attempt to sign in, choose account, type email/password, type MFA/OTP, or submit auth forms.\n"
+        "- NEVER request credentials or OTP via needs_input.\n"
+        "- If any auth wall/challenge page appears, stop immediately and return EXACTLY:\n"
+        "{\n"
+        '  "needs_reauth": true,\n'
+        '  "blocked_reason": "login_wall",\n'
+        '  "reason": "auth_wall_detected",\n'
+        '  "message": "Authentication required for Google Gmail/Calendar context. Manual takeover is required."\n'
+        "}\n\n"
         "Return JSON ONLY. No prose, no markdown, no backticks, no explanations.\n\n"
         "Your ENTIRE response must be a single valid JSON object with this exact shape:\n"
         "{\n"
@@ -3042,7 +3162,7 @@ async def _finish_and_graduate(
         existing_data["auth_profile_state"] = "healthy"
         existing_data["reauth_handoff_required"] = False
         task.extracted_data = existing_data
-        task.confidence_score = confidence
+        task.confidence_score = round(max(0.0, min(1.0, float(confidence))) * 100, 2)
 
         # Clear error state on successful completion
         task.last_error = None
@@ -3106,7 +3226,7 @@ async def _update_task(
             existing_data["auth_profile_state"] = "healthy"
             existing_data["reauth_handoff_required"] = False
             task.extracted_data = existing_data
-            task.confidence_score = confidence
+            task.confidence_score = round(max(0.0, min(1.0, float(confidence))) * 100, 2)
 
             # Clear error state on successful completion
             task.last_error = None
@@ -3256,6 +3376,7 @@ async def _mark_exhausted_task_failed(task_id: str) -> None:
     """
     async with get_async_session() as db:
         from sqlalchemy import select, and_, or_
+        now = datetime.utcnow()
         result = await db.execute(
             select(Task).where(
                 and_(
@@ -3265,6 +3386,7 @@ async def _mark_exhausted_task_failed(task_id: str) -> None:
                         Task.status == TaskStatus.LEASED.value,
                     ),
                     Task.attempt_count >= Task.max_attempts,
+                    ~_active_ingestion_run_exists_clause(now),
                 )
             )
         )
@@ -3455,7 +3577,7 @@ async def _set_needs_context(
             existing_data["research_completed_at"] = datetime.utcnow().isoformat()
             existing_data["needs_context_reason"] = "Research found partial evidence but confidence too low for auto-graduation"
             task.extracted_data = existing_data
-            task.confidence_score = confidence
+            task.confidence_score = round(max(0.0, min(1.0, float(confidence))) * 100, 2)
 
             if recording_data.get("url"):
                 task.session_recording_url = recording_data["url"]
@@ -3487,7 +3609,7 @@ async def _fail_research(
             existing_data["research_results"] = aggregated
             existing_data["research_completed_at"] = datetime.utcnow().isoformat()
             task.extracted_data = existing_data
-            task.confidence_score = confidence
+            task.confidence_score = round(max(0.0, min(1.0, float(confidence))) * 100, 2)
 
             if recording_data.get("url"):
                 task.session_recording_url = recording_data["url"]
@@ -3617,6 +3739,8 @@ async def _backfill_pending_tasks():
                     Task.confidence_score < LOW_CONFIDENCE_THRESHOLD,
                     Task.attempt_count < Task.max_attempts,
                     Task.deleted_at.is_(None),
+                    _task_not_marked_skip_research_clause(),
+                    ~_active_ingestion_run_exists_clause(now),
                 )
             )
             .values(
@@ -3642,6 +3766,8 @@ async def _backfill_pending_tasks():
                     Task.confidence_score < LOW_CONFIDENCE_THRESHOLD,
                     Task.attempt_count < Task.max_attempts,
                     Task.deleted_at.is_(None),
+                    _task_not_marked_skip_research_clause(),
+                    ~_active_ingestion_run_exists_clause(now),
                 )
             )
         )
@@ -3773,6 +3899,7 @@ async def _cleanup_tick_once() -> CleanupStats:
                         Task.status.in_([TaskStatus.PENDING.value, TaskStatus.LEASED.value]),
                         Task.lease_id.is_(None),
                         Task.attempt_count >= Task.max_attempts,
+                        ~_active_ingestion_run_exists_clause(now),
                     )
                 )
                 .values(
@@ -3810,6 +3937,8 @@ async def _cleanup_tick_once() -> CleanupStats:
                         Task.confidence_score < LOW_CONFIDENCE_THRESHOLD,
                         Task.attempt_count < Task.max_attempts,
                         Task.deleted_at.is_(None),
+                        _task_not_marked_skip_research_clause(),
+                        ~_active_ingestion_run_exists_clause(now),
                     )
                 )
                 .values(
@@ -3963,18 +4092,103 @@ async def start_lease_cleanup_worker() -> None:
         await asyncio.sleep(30)  # Run every 30 seconds
 
 
-async def emit_research_event(task_id: str, business_profile_id: str, db=None) -> None:
+async def emit_research_event(
+    task_id: str,
+    business_profile_id: str,
+    db=None,
+    *,
+    enqueue_seq: Optional[int] = None,
+) -> None:
     """
     Send research event directly to Choreo (no outbox).
 
     Call this when a low-confidence bank transaction is created/updated.
     """
+    await _emit_research_event_with_seq(
+        task_id=task_id,
+        business_profile_id=business_profile_id,
+        db=db,
+        enqueue_seq=enqueue_seq,
+    )
+
+
+def _coerce_research_enqueue_seq(raw: Any) -> int:
+    if isinstance(raw, int):
+        return max(0, raw)
+    if isinstance(raw, str) and raw.isdigit():
+        return max(0, int(raw))
+    return 0
+
+
+async def _next_research_enqueue_seq(*, db, task_uuid: UUID) -> int:
+    task = await db.get(Task, task_uuid)
+    if not task:
+        return 0
+
+    extracted = dict(task.extracted_data) if isinstance(task.extracted_data, dict) else {}
+    seq = _coerce_research_enqueue_seq(extracted.get("research_enqueue_seq")) + 1
+    extracted["research_enqueue_seq"] = seq
+    extracted["research_last_enqueued_at"] = datetime.utcnow().isoformat()
+    task.extracted_data = extracted
+    await db.flush()
+    return seq
+
+
+async def _emit_research_event_with_seq(
+    *,
+    task_id: str,
+    business_profile_id: str,
+    db=None,
+    enqueue_seq: Optional[int] = None,
+) -> None:
+    """
+    Emit research event with monotonic enqueue sequence.
+
+    Using `research:{task_id}:{enqueue_seq}` prevents post-takeover resumes from
+    being dropped by Choreo idempotency dedupe.
+    """
+    task_uuid: UUID | None = None
+    try:
+        task_uuid = UUID(str(task_id))
+    except Exception:
+        logger.warning("emit_research_event received non-UUID task_id=%s", task_id)
+
+    if db is None:
+        async with get_async_session() as session:
+            await _emit_research_event_with_seq(
+                task_id=task_id,
+                business_profile_id=business_profile_id,
+                db=session,
+                enqueue_seq=enqueue_seq,
+            )
+            await session.commit()
+        return
+
+    if task_uuid is not None:
+        if await _task_marked_skip_research(db, task_uuid):
+            logger.info(
+                "Skip research enqueue for task %s: ingestion_skip_research=true",
+                task_id,
+            )
+            return
+        if await _task_has_active_ingestion_run(db, task_uuid):
+            logger.info(
+                "Skip research enqueue for task %s: ingestion run still active",
+                task_id,
+            )
+            return
+        if enqueue_seq is None:
+            enqueue_seq = await _next_research_enqueue_seq(db=db, task_uuid=task_uuid)
+    else:
+        enqueue_seq = _coerce_research_enqueue_seq(enqueue_seq)
+
     await choreo.send(
         "bank_transaction.research_needed",
         {
             "task_id": str(task_id),
             "business_profile_id": str(business_profile_id),
             "triggered_at": datetime.utcnow().isoformat(),
+            "enqueue_seq": int(enqueue_seq or 0),
         },
-        idempotency_key=f"research:{task_id}",  # Choreo SDK handles deduplication
+        idempotency_key=f"research:{task_id}:{int(enqueue_seq or 0)}",
     )

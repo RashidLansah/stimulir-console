@@ -211,7 +211,7 @@ export function SignalDetailModal({
     <div className="fixed inset-0 z-50 flex items-center justify-center">
       {/* Backdrop */}
       <div
-        className="absolute inset-0 bg-black/60 backdrop-blur-sm"
+        className="absolute inset-0 bg-transparent"
         onClick={onClose}
       />
 
@@ -357,7 +357,7 @@ export function SignalDetailModal({
                 {loadedContent || signal.content}
               </div>
             ) : (
-              <div className="bg-secondary/30 rounded-lg p-6 text-center">
+              <div className="bg-card border border-border rounded-lg p-6 text-center">
                 {isLoadingContent ? (
                   <div className="space-y-2">
                     <Loader2 className="w-6 h-6 animate-spin mx-auto text-primary" />
@@ -541,7 +541,7 @@ export function SignalDetailModal({
         </div>
 
         {/* Footer Actions */}
-        <div className="flex items-center justify-between p-6 border-t border-border bg-secondary/30">
+        <div className="flex items-center justify-between p-6 border-t border-border bg-card">
           <div className="flex items-center gap-2">
             {sourceUrl && (
               <a

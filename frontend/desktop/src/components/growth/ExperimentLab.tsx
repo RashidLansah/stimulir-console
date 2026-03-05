@@ -1,9 +1,11 @@
-import React, { useState, useEffect } from 'react';
-import { personasApi, experimentsApi } from '@/lib/api/growth';
+import React, { useState, useEffect, useCallback } from 'react';
+import { personasApi, experimentsApi, artifactsApi } from '@/lib/api/growth';
 import type {
   GrowthPersona,
   GrowthExperiment,
+  GrowthArtifact,
   ExperimentCreate,
+  ExperimentUpdate,
   ExperimentConfig,
   SocialPlatform,
   NetworkRegion,
@@ -22,8 +24,10 @@ import {
   ChevronRight,
   CheckCircle2,
   Zap,
+  Pencil,
 } from 'lucide-react';
 import { useToast } from '@/components/ui/toaster';
+import { useBusiness } from '@/lib/business-context';
 import { ExperimentResults } from './ExperimentResults';
 
 const PLATFORMS: { id: SocialPlatform; label: string; icon: string }[] = [
@@ -47,80 +51,247 @@ interface ExperimentLabProps {
   compact?: boolean;
 }
 
+interface ExperimentFormState {
+  name: string;
+  description: string;
+  hypothesis: string;
+  artifact_ids: string[];
+  persona_ids: string[];
+  platforms: SocialPlatform[];
+  regions: NetworkRegion[];
+  num_personas: number;
+  rounds: number;
+  simulation_mode: 'manual' | 'scheduled';
+  schedule_cron: string;
+  schedule_interval_minutes: number;
+  platform_scan_enabled: boolean;
+  platform_scan_mode: 'signals_db' | 'browser';
+  platform_scan_lookback_days: number;
+  society_node_count: number;
+  persona_distribution: Record<string, number>;
+  platform_weights: Partial<Record<SocialPlatform, number>>;
+}
+
+function getApiErrorMessage(err: any, fallback: string): string {
+  const detail = err?.response?.data?.detail;
+  if (typeof detail === 'string' && detail.trim()) {
+    return detail;
+  }
+  if (Array.isArray(detail) && detail.length > 0) {
+    const parsed = detail
+      .map((item) => {
+        if (typeof item === 'string') return item;
+        if (item && typeof item === 'object') {
+          return String(item.msg || item.message || JSON.stringify(item));
+        }
+        return String(item);
+      })
+      .filter(Boolean)
+      .join(' | ');
+    if (parsed) return parsed;
+  }
+  const message = err?.response?.data?.message || err?.message;
+  if (typeof message === 'string' && message.trim()) {
+    return message;
+  }
+  return fallback;
+}
+
+const DEFAULT_EXPERIMENT_FORM: ExperimentFormState = {
+  name: '',
+  description: '',
+  hypothesis: '',
+  artifact_ids: [] as string[],
+  persona_ids: [] as string[],
+  platforms: ['linkedin', 'twitter_x', 'reddit', 'hackernews', 'instagram'] as SocialPlatform[],
+  regions: ['us_west', 'us_east'] as NetworkRegion[],
+  num_personas: 50,
+  rounds: 5,
+  simulation_mode: 'manual' as const,
+  schedule_cron: '',
+  schedule_interval_minutes: 0,
+  platform_scan_enabled: true,
+  platform_scan_mode: 'browser' as const,
+  platform_scan_lookback_days: 30,
+  society_node_count: 120,
+  persona_distribution: {} as Record<string, number>,
+  platform_weights: {} as Partial<Record<SocialPlatform, number>>,
+};
+
+function toExperimentFormState(experiment: GrowthExperiment): ExperimentFormState {
+  const config = (experiment.config || {}) as Partial<ExperimentConfig>;
+  const schedule = config.schedule || null;
+  const platforms =
+    Array.isArray(config.platforms) && config.platforms.length > 0
+      ? (config.platforms as SocialPlatform[])
+      : DEFAULT_EXPERIMENT_FORM.platforms;
+  const regions =
+    Array.isArray(config.regions) && config.regions.length > 0
+      ? (config.regions as NetworkRegion[])
+      : DEFAULT_EXPERIMENT_FORM.regions;
+
+  const simulationMode = config.simulation_mode === 'scheduled' ? 'scheduled' : 'manual';
+  const platformScanMode = config.platform_scan_mode === 'signals_db' ? 'signals_db' : 'browser';
+
+  return {
+    name: experiment.name || '',
+    description: experiment.description || '',
+    hypothesis: experiment.hypothesis || '',
+    artifact_ids: Array.isArray(experiment.artifact_ids) ? [...experiment.artifact_ids] : [],
+    persona_ids: Array.isArray(experiment.persona_ids) ? [...experiment.persona_ids] : [],
+    platforms: [...platforms],
+    regions: [...regions],
+    num_personas:
+      typeof config.num_personas === 'number' && config.num_personas > 0
+        ? config.num_personas
+        : DEFAULT_EXPERIMENT_FORM.num_personas,
+    rounds:
+      typeof config.rounds === 'number' && config.rounds > 0
+        ? config.rounds
+        : DEFAULT_EXPERIMENT_FORM.rounds,
+    simulation_mode: simulationMode,
+    schedule_cron: schedule?.cron || '',
+    schedule_interval_minutes:
+      typeof schedule?.interval_minutes === 'number' && schedule.interval_minutes > 0
+        ? schedule.interval_minutes
+        : 0,
+    platform_scan_enabled:
+      typeof config.platform_scan_enabled === 'boolean'
+        ? config.platform_scan_enabled
+        : DEFAULT_EXPERIMENT_FORM.platform_scan_enabled,
+    platform_scan_mode: platformScanMode,
+    platform_scan_lookback_days:
+      typeof config.platform_scan_lookback_days === 'number' && config.platform_scan_lookback_days > 0
+        ? config.platform_scan_lookback_days
+        : DEFAULT_EXPERIMENT_FORM.platform_scan_lookback_days,
+    society_node_count:
+      typeof config.society_node_count === 'number' && config.society_node_count > 0
+        ? config.society_node_count
+        : DEFAULT_EXPERIMENT_FORM.society_node_count,
+    persona_distribution: (config.persona_distribution || {}) as Record<string, number>,
+    platform_weights: (config.platform_weights || {}) as Partial<Record<SocialPlatform, number>>,
+  };
+}
+
 export function ExperimentLab({ compact = false }: ExperimentLabProps) {
   const [experiments, setExperiments] = useState<GrowthExperiment[]>([]);
   const [personas, setPersonas] = useState<GrowthPersona[]>([]);
+  const [artifacts, setArtifacts] = useState<GrowthArtifact[]>([]);
   const [loading, setLoading] = useState(true);
   const [selectedExperiment, setSelectedExperiment] = useState<GrowthExperiment | null>(null);
   const [showCreateModal, setShowCreateModal] = useState(false);
+  const [editingExperimentId, setEditingExperimentId] = useState<string | null>(null);
   const [isRunning, setIsRunning] = useState(false);
   const { addToast } = useToast();
+  const { activeProfile } = useBusiness();
 
-  // Create experiment form
-  const [newExperiment, setNewExperiment] = useState<{
-    name: string;
-    description: string;
-    hypothesis: string;
-    artifact_ids: string[];
-    persona_ids: string[];
-    platforms: SocialPlatform[];
-    regions: NetworkRegion[];
-    rounds: number;
-    simulation_mode: 'manual' | 'scheduled';
-    schedule_cron: string;
-    schedule_interval_minutes: number;
-    platform_scan_enabled: boolean;
-    platform_scan_mode: 'signals_db' | 'browser';
-    platform_scan_lookback_days: number;
-    society_node_count: number;
-    persona_distribution: Record<string, number>;
-    platform_weights: Partial<Record<SocialPlatform, number>>;
-  }>({
-    name: '',
-    description: '',
-    hypothesis: '',
-    artifact_ids: [],
-    persona_ids: [],
-    platforms: ['linkedin', 'twitter_x', 'reddit', 'hackernews', 'instagram'],
-    regions: ['us_west', 'us_east'],
-    rounds: 5,
-    simulation_mode: 'manual',
-    schedule_cron: '',
-    schedule_interval_minutes: 0,
-    platform_scan_enabled: true,
-    platform_scan_mode: 'browser',
-    platform_scan_lookback_days: 30,
-    society_node_count: 120,
-    persona_distribution: {},
-    platform_weights: {},
-  });
+  const [newExperiment, setNewExperiment] = useState<ExperimentFormState>(DEFAULT_EXPERIMENT_FORM);
 
-  useEffect(() => {
-    fetchData();
-  }, []);
-
-  const fetchData = async () => {
-    setLoading(true);
+  const fetchData = useCallback(async (options?: { background?: boolean }) => {
+    const background = Boolean(options?.background);
+    if (!background) {
+      setLoading(true);
+    }
     try {
-      const [experimentsData, personasData] = await Promise.all([
+      const [experimentsData, personasData, artifactsData] = await Promise.all([
         experimentsApi.list(),
         personasApi.list(),
+        artifactsApi.list({}),
       ]);
-      setExperiments(experimentsData || []);
+
+      const hydratedExperiments = await Promise.all(
+        (experimentsData || []).map(async (experiment) => {
+          if (experiment.status === 'draft') {
+            return experiment;
+          }
+          try {
+            const details = await experimentsApi.getResults(experiment.id);
+            return {
+              ...experiment,
+              status: (details.status as ExperimentStatus) || experiment.status,
+              progress: details.progress ?? experiment.progress,
+              results: (details.results || experiment.results) as any,
+              raw_results: details.raw_results || (experiment as any).raw_results,
+              started_at: details.started_at || experiment.started_at,
+              completed_at: details.completed_at || experiment.completed_at,
+            } as GrowthExperiment;
+          } catch {
+            return experiment;
+          }
+        })
+      );
+
+      setExperiments(hydratedExperiments);
       setPersonas(personasData || []);
+      setArtifacts(artifactsData || []);
     } catch (err: any) {
       console.error('Failed to fetch data:', err);
-      addToast('Failed to load experiment data', 'error');
-      setExperiments([]);
-      setPersonas([]);
+      if (!background) {
+        addToast('Failed to load experiment data', 'error');
+      }
+      if (!background) {
+        setExperiments([]);
+        setPersonas([]);
+        setArtifacts([]);
+      }
     } finally {
-      setLoading(false);
+      if (!background) {
+        setLoading(false);
+      }
     }
+  }, [addToast]);
+
+  useEffect(() => {
+    void fetchData();
+  }, [fetchData]);
+
+  useEffect(() => {
+    if (!experiments.some((experiment) => experiment.status === 'running')) {
+      return;
+    }
+    const intervalId = window.setInterval(() => {
+      void fetchData({ background: true });
+    }, 5000);
+    return () => {
+      window.clearInterval(intervalId);
+    };
+  }, [experiments, fetchData]);
+
+  const closeExperimentModal = () => {
+    setShowCreateModal(false);
+    setEditingExperimentId(null);
+    setNewExperiment(DEFAULT_EXPERIMENT_FORM);
   };
 
-  const handleCreateExperiment = async () => {
+  const openCreateExperimentModal = () => {
+    setEditingExperimentId(null);
+    setNewExperiment(DEFAULT_EXPERIMENT_FORM);
+    setShowCreateModal(true);
+  };
+
+  const openEditExperimentModal = (experiment: GrowthExperiment) => {
+    setEditingExperimentId(experiment.id);
+    setNewExperiment(toExperimentFormState(experiment));
+    setShowCreateModal(true);
+  };
+
+  const isEditing = Boolean(editingExperimentId);
+
+  const handleSaveExperiment = async () => {
     if (!newExperiment.name || !newExperiment.hypothesis) {
       addToast('Please provide a name and hypothesis', 'warning');
+      return;
+    }
+    if (newExperiment.artifact_ids.length === 0) {
+      addToast('Select at least one artifact for simulation', 'warning');
+      return;
+    }
+    if (newExperiment.platforms.length === 0) {
+      addToast('Select at least one platform', 'warning');
+      return;
+    }
+    if (newExperiment.regions.length === 0) {
+      addToast('Select at least one region', 'warning');
       return;
     }
 
@@ -133,6 +304,7 @@ export function ExperimentLab({ compact = false }: ExperimentLabProps) {
         : null;
 
       const config: ExperimentConfig = {
+        num_personas: newExperiment.num_personas,
         rounds: newExperiment.rounds,
         platforms: newExperiment.platforms,
         regions: newExperiment.regions,
@@ -155,43 +327,48 @@ export function ExperimentLab({ compact = false }: ExperimentLabProps) {
         config,
       };
 
-      await experimentsApi.create(experimentData);
-      addToast('Experiment created', 'success');
-      setShowCreateModal(false);
-      setNewExperiment({
-        name: '',
-        description: '',
-        hypothesis: '',
-        artifact_ids: [],
-        persona_ids: [],
-        platforms: ['linkedin', 'twitter_x', 'reddit', 'hackernews', 'instagram'],
-        regions: ['us_west', 'us_east'],
-        rounds: 5,
-        simulation_mode: 'manual',
-        schedule_cron: '',
-        schedule_interval_minutes: 0,
-        platform_scan_enabled: true,
-        platform_scan_mode: 'browser',
-        platform_scan_lookback_days: 30,
-        society_node_count: 120,
-        persona_distribution: {},
-        platform_weights: {},
-      });
-      fetchData();
+      if (editingExperimentId) {
+        const updateData: ExperimentUpdate = {
+          name: experimentData.name,
+          description: experimentData.description,
+          hypothesis: experimentData.hypothesis,
+          artifact_ids: experimentData.artifact_ids,
+          persona_ids: experimentData.persona_ids,
+          config,
+        };
+        await experimentsApi.update(editingExperimentId, updateData);
+        addToast('Experiment updated', 'success');
+      } else {
+        await experimentsApi.create(experimentData);
+        addToast('Experiment created', 'success');
+      }
+
+      closeExperimentModal();
+      await fetchData({ background: true });
     } catch (err: any) {
-      addToast(err.response?.data?.detail || 'Failed to create experiment', 'error');
+      addToast(getApiErrorMessage(err, isEditing ? 'Failed to update experiment' : 'Failed to create experiment'), 'error');
+      console.error('Experiment save failed', {
+        editingExperimentId,
+        payload: newExperiment,
+        response: err?.response?.data,
+        status: err?.response?.status,
+        error: err,
+      });
     }
   };
 
-  const handleRunExperiment = async (experimentId: string) => {
+  const handleRunExperiment = async (experiment: GrowthExperiment) => {
+    if (!experiment.artifact_ids?.length) {
+      addToast('Attach at least one artifact before running this simulation', 'warning');
+      return;
+    }
     setIsRunning(true);
     try {
-      await experimentsApi.run(experimentId);
+      await experimentsApi.run(experiment.id, { businessProfileId: activeProfile?.id });
       addToast('Experiment started', 'success');
-      // Poll for updates
-      setTimeout(fetchData, 2000);
+      await fetchData({ background: true });
     } catch (err: any) {
-      addToast(err.response?.data?.detail || 'Failed to run experiment', 'error');
+      addToast(getApiErrorMessage(err, 'Failed to run experiment'), 'error');
     } finally {
       setIsRunning(false);
     }
@@ -229,6 +406,15 @@ export function ExperimentLab({ compact = false }: ExperimentLabProps) {
     }));
   };
 
+  const toggleArtifact = (artifactId: string) => {
+    setNewExperiment((prev) => ({
+      ...prev,
+      artifact_ids: prev.artifact_ids.includes(artifactId)
+        ? prev.artifact_ids.filter((id) => id !== artifactId)
+        : [...prev.artifact_ids, artifactId],
+    }));
+  };
+
   const statusColors: Record<ExperimentStatus, string> = {
     draft: 'bg-white border border-slate-300 text-slate-600 dark:bg-card dark:border-slate-700 dark:text-slate-300',
     running: 'bg-white border border-blue-300 text-blue-700 dark:bg-card dark:border-blue-700 dark:text-blue-300',
@@ -256,7 +442,7 @@ export function ExperimentLab({ compact = false }: ExperimentLabProps) {
           </p>
         </div>
         <button
-          onClick={() => setShowCreateModal(true)}
+          onClick={openCreateExperimentModal}
           className={cn(
             "flex items-center gap-2 bg-primary text-primary-foreground rounded-lg font-medium hover:bg-primary/90 transition-colors",
             compact ? "self-start px-3 py-1.5 text-sm" : "px-4 py-2"
@@ -269,9 +455,9 @@ export function ExperimentLab({ compact = false }: ExperimentLabProps) {
 
       {/* Create Experiment Modal */}
       {showCreateModal && (
-        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+        <div className="fixed inset-0 z-50 bg-transparent flex items-center justify-center p-4">
           <div className="bg-card border border-border rounded-xl p-6 w-full max-w-2xl max-h-[80vh] overflow-y-auto">
-            <h3 className="text-lg font-semibold mb-4">Create New Experiment</h3>
+            <h3 className="text-lg font-semibold mb-4">{isEditing ? 'Edit Experiment' : 'Create New Experiment'}</h3>
             <div className="space-y-4">
               <input
                 type="text"
@@ -463,6 +649,35 @@ export function ExperimentLab({ compact = false }: ExperimentLabProps) {
                 </div>
               </div>
 
+              {/* Artifacts */}
+              <div>
+                <label className="text-sm font-medium mb-2 block">Artifacts to Simulate *</label>
+                <div className="flex flex-wrap gap-2">
+                  {artifacts.map((artifact) => (
+                    <button
+                      key={artifact.id}
+                      type="button"
+                      onClick={() => toggleArtifact(artifact.id)}
+                      className={cn(
+                        "px-3 py-1.5 rounded-lg text-sm font-medium transition-all",
+                        newExperiment.artifact_ids.includes(artifact.id)
+                          ? "bg-primary text-primary-foreground"
+                          : "bg-secondary hover:bg-secondary/80"
+                      )}
+                    >
+                      {artifact.name}
+                    </button>
+                  ))}
+                </div>
+                {artifacts.length === 0 ? (
+                  <p className="text-sm text-muted-foreground">No artifacts found. Create artifacts first in Artifact Factory.</p>
+                ) : (
+                  <p className="text-xs text-muted-foreground mt-2">
+                    Selected {newExperiment.artifact_ids.length} artifact{newExperiment.artifact_ids.length === 1 ? '' : 's'}.
+                  </p>
+                )}
+              </div>
+
               {/* Personas */}
               <div>
                 <label className="text-sm font-medium mb-2 block">Personas to Simulate</label>
@@ -532,6 +747,18 @@ export function ExperimentLab({ compact = false }: ExperimentLabProps) {
 
               {/* Rounds */}
               <div>
+                <label className="text-sm font-medium mb-2 block">Simulated Personas</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={500}
+                  value={newExperiment.num_personas}
+                  onChange={(e) => setNewExperiment({ ...newExperiment, num_personas: parseInt(e.target.value) || 50 })}
+                  className="w-24 px-3 py-2 bg-background border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+                />
+              </div>
+
+              <div>
                 <label className="text-sm font-medium mb-2 block">Simulation Rounds</label>
                 <input
                   type="number"
@@ -545,16 +772,17 @@ export function ExperimentLab({ compact = false }: ExperimentLabProps) {
             </div>
             <div className="flex justify-end gap-2 mt-6">
               <button
-                onClick={() => setShowCreateModal(false)}
+                onClick={closeExperimentModal}
                 className="px-4 py-2 text-sm hover:bg-secondary rounded-lg transition-colors"
               >
                 Cancel
               </button>
               <button
-                onClick={handleCreateExperiment}
-                className="px-4 py-2 text-sm bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition-colors"
+                onClick={handleSaveExperiment}
+                disabled={newExperiment.artifact_ids.length === 0}
+                className="px-4 py-2 text-sm bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition-colors disabled:opacity-50"
               >
-                Create Experiment
+                {isEditing ? 'Save Changes' : 'Create Experiment'}
               </button>
             </div>
           </div>
@@ -586,18 +814,30 @@ export function ExperimentLab({ compact = false }: ExperimentLabProps) {
                       </span>
                     </div>
                   </div>
-                  {experiment.status === 'draft' && (
-                    <button
-                      onClick={() => handleRunExperiment(experiment.id)}
-                      disabled={isRunning}
-                      className={cn(
-                        "flex items-center gap-1 bg-primary text-primary-foreground rounded-lg font-medium hover:bg-primary/90 transition-colors disabled:opacity-50",
-                        compact ? "px-2.5 py-1 text-xs" : "px-3 py-1.5 text-sm"
-                      )}
-                    >
-                      <Play className="w-4 h-4" />
-                      Run
-                    </button>
+                  {experiment.status !== 'running' && (
+                    <div className="flex items-center gap-2">
+                      <button
+                        onClick={() => openEditExperimentModal(experiment)}
+                        className={cn(
+                          "flex items-center gap-1 bg-secondary text-secondary-foreground rounded-lg font-medium hover:bg-secondary/80 transition-colors",
+                          compact ? "px-2.5 py-1 text-xs" : "px-3 py-1.5 text-sm"
+                        )}
+                      >
+                        <Pencil className="w-4 h-4" />
+                        Edit
+                      </button>
+                        <button
+                          onClick={() => handleRunExperiment(experiment)}
+                          disabled={isRunning}
+                          className={cn(
+                            "flex items-center gap-1 bg-primary text-primary-foreground rounded-lg font-medium hover:bg-primary/90 transition-colors disabled:opacity-50",
+                            compact ? "px-2.5 py-1 text-xs" : "px-3 py-1.5 text-sm"
+                          )}
+                        >
+                          <Play className="w-4 h-4" />
+                          Run
+                        </button>
+                    </div>
                   )}
                   {experiment.status === 'running' && (
                     <div className={cn(
@@ -618,19 +858,19 @@ export function ExperimentLab({ compact = false }: ExperimentLabProps) {
                 <div className="flex flex-wrap gap-3 text-xs">
                   <div className="flex items-center gap-1 text-muted-foreground">
                     <Users className="w-3 h-3" />
-                    {experiment.persona_names?.join(', ') || `${experiment.persona_ids.length} personas`}
+                    {experiment.persona_names?.join(', ') || `${experiment.config?.num_personas || experiment.persona_ids.length} personas`}
                   </div>
                   <div className="flex items-center gap-1 text-muted-foreground">
                     <Globe className="w-3 h-3" />
-                    {experiment.config.platforms.length} platforms
+                    {Array.isArray(experiment.config?.platforms) ? experiment.config.platforms.length : 0} platforms
                   </div>
                   <div className="flex items-center gap-1 text-muted-foreground">
                     <Target className="w-3 h-3" />
-                    {experiment.config.regions.length} regions
+                    {Array.isArray(experiment.config?.regions) ? experiment.config.regions.length : 0} regions
                   </div>
                   <div className="flex items-center gap-1 text-muted-foreground">
                     <Zap className="w-3 h-3" />
-                    {experiment.config.simulation_mode || 'manual'}
+                    {experiment.config?.simulation_mode || 'manual'}
                   </div>
                 </div>
 
@@ -656,31 +896,46 @@ export function ExperimentLab({ compact = false }: ExperimentLabProps) {
                     const summary = experiment.results as Record<string, any>;
                     const aggregate = summary.aggregate || {};
                     const insights = summary.key_insights || summary.insights || [];
+                    const total =
+                      Number(summary.total_interactions) ||
+                      Number(summary.total_reactions) ||
+                      Number(aggregate.total_reactions) ||
+                      Number(aggregate.total_simulations) ||
+                      0;
+                    const positive =
+                      Number(summary.positive_responses) ||
+                      Number(summary.positive) ||
+                      (typeof aggregate.like_rate === 'number' ? Math.round(aggregate.like_rate * total) : 0);
+                    const negative =
+                      Number(summary.negative_responses) ||
+                      Number(summary.negative) ||
+                      (typeof aggregate.dislike_rate === 'number' ? Math.round(aggregate.dislike_rate * total) : 0);
+                    const confidence = Number(summary.confidence_score) || Number(aggregate.average_score) || 0;
                     return (
                       <>
                         {/* Stats */}
                         <div className={cn("grid gap-4 mb-4", compact ? "grid-cols-2" : "grid-cols-4")}>
                           <div className="text-center">
-                            <div className="text-2xl font-bold">{summary.total_interactions || aggregate.total_reactions || '—'}</div>
+                            <div className="text-2xl font-bold">{total || '—'}</div>
                             <div className="text-xs text-muted-foreground">Total</div>
                           </div>
                           <div className="text-center">
-                            <div className="text-2xl font-bold text-green-600">{summary.positive_responses || '—'}</div>
+                            <div className="text-2xl font-bold text-green-600">{positive || '—'}</div>
                             <div className="text-xs text-muted-foreground">Positive</div>
                           </div>
                           <div className="text-center">
-                            <div className="text-2xl font-bold text-red-600">{summary.negative_responses || '—'}</div>
+                            <div className="text-2xl font-bold text-red-600">{negative || '—'}</div>
                             <div className="text-xs text-muted-foreground">Negative</div>
                           </div>
                           <div className="text-center">
-                            <div className="text-2xl font-bold text-blue-600">{summary.confidence_score || '—'}</div>
+                            <div className="text-2xl font-bold text-blue-600">{confidence || '—'}</div>
                             <div className="text-xs text-muted-foreground">Confidence</div>
                           </div>
                         </div>
 
                         {/* Key Insights */}
                         {insights.length > 0 && (
-                          <div className="p-3 bg-secondary/30 rounded-lg">
+                          <div className="p-3 bg-muted/40 border border-border/60 rounded-lg">
                             <div className="flex items-center gap-1 text-xs font-medium text-muted-foreground mb-2">
                               <Sparkles className="w-3 h-3" />
                               Key Insights
@@ -702,9 +957,9 @@ export function ExperimentLab({ compact = false }: ExperimentLabProps) {
               )}
 
               {/* Footer */}
-              <div className="px-5 py-3 border-t border-border flex items-center justify-between bg-secondary/20">
+              <div className="px-5 py-3 border-t border-border flex items-center justify-between bg-card">
                 <span className="text-xs text-muted-foreground">
-                  {experiment.config.rounds} rounds
+                  {experiment.config?.rounds || 0} rounds
                 </span>
                 <button
                   onClick={() => setSelectedExperiment(experiment)}
@@ -725,7 +980,7 @@ export function ExperimentLab({ compact = false }: ExperimentLabProps) {
             Create your first experiment to test messaging with simulated buyer personas
           </p>
           <button
-            onClick={() => setShowCreateModal(true)}
+            onClick={openCreateExperimentModal}
             className="flex items-center gap-2 px-4 py-2 bg-primary text-primary-foreground rounded-lg font-medium hover:bg-primary/90 transition-colors"
           >
             <Plus className="w-4 h-4" />

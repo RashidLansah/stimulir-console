@@ -325,7 +325,7 @@ async def create_context_response(
     if settings.CHOREO_ENABLED and resume_task_id and resume_business_profile_id:
         try:
             from app.services.choreo_worker import emit_research_event
-            await emit_research_event(resume_task_id, resume_business_profile_id)
+            await emit_research_event(resume_task_id, resume_business_profile_id, db=db)
         except Exception as e:
             # Best-effort: task is still queued-for-agent; requeue helps pick it up quickly.
             import logging

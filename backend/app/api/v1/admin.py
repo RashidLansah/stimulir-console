@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, status, Query, Request
 from fastapi.responses import HTMLResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
-from sqlalchemy import func, desc, and_, or_, delete
+from sqlalchemy import func, desc, and_, or_, delete, cast, String
 from sqlalchemy.exc import IntegrityError
 from typing import List, Optional, Dict, Any, Literal
 import uuid
@@ -314,6 +314,14 @@ def _default_ai_enabled(scope: AI_TOGGLE_SCOPE, key: str) -> bool:
     return bool(_ai_scope_defaults(scope).get(key, {}).get("enabled", False))
 
 
+def _default_business_ai_enabled(scope: AI_TOGGLE_SCOPE, key: str) -> bool:
+    # Market Simulation is globally platform-gated by default; businesses should
+    # inherit "on" once the platform worker is enabled unless explicitly overridden.
+    if scope == "worker" and key == "market_simulation":
+        return True
+    return _default_ai_enabled(scope, key)
+
+
 def _default_ai_preview(scope: AI_TOGGLE_SCOPE, key: str) -> bool:
     return bool(_ai_scope_defaults(scope).get(key, {}).get("is_preview", False))
 
@@ -542,7 +550,7 @@ def _compute_business_ai_scope_rows(
 ) -> List[Dict[str, Any]]:
     rows: List[Dict[str, Any]] = []
     for key, cfg in _ai_scope_defaults(scope).items():
-        business_enabled = bool(overrides.get(key, _default_ai_enabled(scope, key)))
+        business_enabled = bool(overrides.get(key, _default_business_ai_enabled(scope, key)))
         platform_enabled = bool(platform_settings.get(key, {}).get("enabled", _default_ai_enabled(scope, key)))
         superadmin_only = bool(
             platform_settings.get(key, {}).get(
@@ -2247,7 +2255,7 @@ async def _count_effective_enabled_businesses(
     for profile_id in profile_ids:
         settings = settings_by_profile.get(profile_id)
         overrides = _resolve_business_ai_overrides(settings, scope)
-        business_enabled = overrides.get(key, _default_ai_enabled(scope, key))
+        business_enabled = overrides.get(key, _default_business_ai_enabled(scope, key))
         if platform_enabled and business_enabled:
             enabled_count += 1
     return (enabled_count, len(profile_ids))
@@ -2275,7 +2283,7 @@ async def admin_ai_workspaces_overview(
             for profile_id in profile_ids:
                 settings = settings_by_profile.get(profile_id)
                 overrides = _resolve_business_ai_overrides(settings, scope)
-                business_enabled = overrides.get(key, _default_ai_enabled(scope, key))
+                business_enabled = overrides.get(key, _default_business_ai_enabled(scope, key))
                 if platform_enabled and business_enabled:
                     enabled_business_count += 1
 
@@ -2337,16 +2345,21 @@ async def admin_set_platform_ai_enabled(
     )
     row = row_result.scalar_one_or_none()
     if not row:
+        default_preview = _default_ai_preview(parsed_scope, parsed_key)
+        if parsed_scope == "worker" and parsed_key == "market_simulation" and bool(request.enabled):
+            default_preview = False
         row = PlatformAIAccessSetting(
             scope=parsed_scope,
             key=parsed_key,
             enabled=bool(request.enabled),
-            is_preview=_default_ai_preview(parsed_scope, parsed_key),
+            is_preview=default_preview,
             superadmin_only=_default_ai_superadmin_only(parsed_scope, parsed_key),
         )
         db.add(row)
     else:
         row.enabled = bool(request.enabled)
+        if parsed_scope == "worker" and parsed_key == "market_simulation" and bool(request.enabled):
+            row.is_preview = False
         row.updated_at = datetime.utcnow()
     if parsed_scope == "worker" and parsed_key in LEGACY_GROWTH_WORKER_FEATURE_KEYS:
         await db.execute(
@@ -3740,26 +3753,220 @@ class PurgeSoftDeletedTasksResponse(BaseModel):
     business_name: str
 
 
+def _collect_evidence_document_ids(extracted: Any) -> set[str]:
+    """Collect finance document ids referenced in task extracted_data."""
+    if not isinstance(extracted, dict):
+        return set()
+
+    out: set[str] = set()
+
+    def _push(value: Any) -> None:
+        if value is None:
+            return
+        text = str(value).strip()
+        if text:
+            out.add(text)
+
+    for key in ("input_document_id", "output_csv_document_id", "output_json_document_id"):
+        _push(extracted.get(key))
+
+    evidence = extracted.get("evidence_doc_ids")
+    if isinstance(evidence, list):
+        for value in evidence:
+            _push(value)
+
+    for key in ("matched_invoice", "invoice_details"):
+        node = extracted.get(key)
+        if not isinstance(node, dict):
+            continue
+        _push(node.get("document_id"))
+        _push(node.get("doc_id"))
+        _push(node.get("id"))
+        nested = node.get("evidence_doc_ids")
+        if isinstance(nested, list):
+            for value in nested:
+                _push(value)
+
+    return out
+
+
+def _parse_uuid_safe(value: Any) -> Optional[uuid.UUID]:
+    try:
+        return uuid.UUID(str(value))
+    except Exception:
+        return None
+
+
+async def _cleanup_finance_documents_for_tasks(
+    db: AsyncSession,
+    *,
+    task_ids: List[uuid.UUID],
+    business_profile_id: Optional[uuid.UUID],
+) -> Dict[str, int]:
+    from app.models.finance_documents import FinanceDocument
+
+    task_id_set = {task_id for task_id in task_ids if task_id}
+    if not task_id_set:
+        return {
+            "documents_deleted": 0,
+            "documents_unlinked": 0,
+            "orphan_documents_deleted": 0,
+        }
+
+    doc_ids_from_tasks: set[uuid.UUID] = set()
+
+    tasks_res = await db.execute(
+        select(Task.id, Task.extracted_data).where(Task.id.in_(task_id_set))
+    )
+    for _task_id, extracted_data in tasks_res.all():
+        for raw_doc_id in _collect_evidence_document_ids(extracted_data):
+            parsed = _parse_uuid_safe(raw_doc_id)
+            if parsed is not None:
+                doc_ids_from_tasks.add(parsed)
+
+    linked_docs_res = await db.execute(
+        select(FinanceDocument).where(FinanceDocument.task_id.in_(task_id_set))
+    )
+    linked_docs = linked_docs_res.scalars().all()
+    for doc in linked_docs:
+        doc_ids_from_tasks.add(doc.id)
+
+    docs_to_consider: List[FinanceDocument] = list(linked_docs)
+    linked_doc_ids = {doc.id for doc in linked_docs}
+    remaining_doc_ids = [doc_id for doc_id in doc_ids_from_tasks if doc_id not in linked_doc_ids]
+    if remaining_doc_ids:
+        docs_res = await db.execute(
+            select(FinanceDocument).where(FinanceDocument.id.in_(remaining_doc_ids))
+        )
+        docs_to_consider.extend(docs_res.scalars().all())
+
+    unique_docs: List[FinanceDocument] = []
+    seen_doc_ids: set[uuid.UUID] = set()
+    for doc in docs_to_consider:
+        if doc.id in seen_doc_ids:
+            continue
+        seen_doc_ids.add(doc.id)
+        unique_docs.append(doc)
+
+    docs_deleted = 0
+    docs_unlinked = 0
+
+    for doc in unique_docs:
+        doc_id_text = str(doc.id)
+
+        linked_to_other_active_task = False
+        if doc.task_id is not None and doc.task_id not in task_id_set:
+            other_linked_active_res = await db.execute(
+                select(Task.id)
+                .where(
+                    Task.id == doc.task_id,
+                    Task.deleted_at.is_(None),
+                )
+                .limit(1)
+            )
+            linked_to_other_active_task = other_linked_active_res.scalar_one_or_none() is not None
+
+        other_ref_res = await db.execute(
+            select(Task.id)
+            .where(
+                Task.id.notin_(task_id_set),
+                Task.deleted_at.is_(None),
+                cast(Task.extracted_data, String).contains(doc_id_text),
+            )
+            .limit(1)
+        )
+        referenced_elsewhere = other_ref_res.scalar_one_or_none() is not None
+
+        if linked_to_other_active_task or referenced_elsewhere:
+            if doc.task_id in task_id_set:
+                doc.task_id = None
+                docs_unlinked += 1
+            continue
+
+        deleted = await supabase_storage_service.delete_object(bucket=doc.bucket, key=doc.storage_key)
+        if deleted:
+            await db.delete(doc)
+            docs_deleted += 1
+        else:
+            logger.warning(
+                "Failed to delete finance document object for admin task delete: doc_id=%s bucket=%s key=%s",
+                doc_id_text,
+                doc.bucket,
+                doc.storage_key,
+            )
+            if doc.task_id in task_id_set:
+                doc.task_id = None
+                docs_unlinked += 1
+
+    orphan_docs_deleted = 0
+    if business_profile_id:
+        orphan_docs_res = await db.execute(
+            select(FinanceDocument).where(
+                FinanceDocument.business_profile_id == business_profile_id,
+                FinanceDocument.task_id.is_(None),
+            )
+        )
+        orphan_docs = orphan_docs_res.scalars().all()
+        for doc in orphan_docs:
+            doc_id_text = str(doc.id)
+            active_ref_res = await db.execute(
+                select(Task.id)
+                .where(
+                    Task.deleted_at.is_(None),
+                    cast(Task.extracted_data, String).contains(doc_id_text),
+                )
+                .limit(1)
+            )
+            if active_ref_res.scalar_one_or_none() is not None:
+                continue
+
+            deleted = await supabase_storage_service.delete_object(bucket=doc.bucket, key=doc.storage_key)
+            if deleted:
+                await db.delete(doc)
+                orphan_docs_deleted += 1
+            else:
+                logger.warning(
+                    "Failed to delete orphan finance document object during admin cleanup: doc_id=%s bucket=%s key=%s",
+                    doc_id_text,
+                    doc.bucket,
+                    doc.storage_key,
+                )
+
+    return {
+        "documents_deleted": docs_deleted,
+        "documents_unlinked": docs_unlinked,
+        "orphan_documents_deleted": orphan_docs_deleted,
+    }
+
+
 async def _hard_delete_tasks_with_cleanup(
     db: AsyncSession,
-    task_ids: List[uuid.UUID]
+    task_ids: List[uuid.UUID],
+    *,
+    business_profile_id: Optional[uuid.UUID] = None,
 ) -> Dict[str, int]:
     from app.models.notification import Notification
     from app.models.notification_delivery import NotificationDeliveryAttempt, NotificationOutbox
     from app.models.session import BrowserSession
     from app.models.browser_context import BrowserContextRequest, BrowserContextAuditLog
     from app.models.context import ContextRequest, ContextResponse
-    from app.models.finance_documents import FinanceDocument, IngestionRun
+    from app.models.finance_documents import IngestionRun
 
     recordings_deleted = 0
     traces_deleted = 0
     notifications_deleted = 0
+    documents_deleted = 0
+    documents_unlinked = 0
+    orphan_documents_deleted = 0
 
     if not task_ids:
         return {
             "recordings_deleted": 0,
             "traces_deleted": 0,
-            "notifications_deleted": 0
+            "notifications_deleted": 0,
+            "documents_deleted": 0,
+            "documents_unlinked": 0,
+            "orphan_documents_deleted": 0,
         }
 
     tasks_with_recordings = await db.execute(
@@ -3837,11 +4044,17 @@ async def _hard_delete_tasks_with_cleanup(
         .where(BrowserSession.task_id.in_(task_ids))
         .values(task_id=None)
     )
-    await db.execute(
-        FinanceDocument.__table__.update()
-        .where(FinanceDocument.task_id.in_(task_ids))
-        .values(task_id=None)
-    )
+
+    if business_profile_id is not None:
+        doc_cleanup = await _cleanup_finance_documents_for_tasks(
+            db,
+            task_ids=task_ids,
+            business_profile_id=business_profile_id,
+        )
+        documents_deleted = int(doc_cleanup.get("documents_deleted", 0))
+        documents_unlinked = int(doc_cleanup.get("documents_unlinked", 0))
+        orphan_documents_deleted = int(doc_cleanup.get("orphan_documents_deleted", 0))
+
     await db.execute(
         IngestionRun.__table__.delete()
         .where(IngestionRun.task_id.in_(task_ids))
@@ -3858,7 +4071,10 @@ async def _hard_delete_tasks_with_cleanup(
     return {
         "recordings_deleted": recordings_deleted,
         "traces_deleted": traces_deleted,
-        "notifications_deleted": notifications_deleted
+        "notifications_deleted": notifications_deleted,
+        "documents_deleted": documents_deleted,
+        "documents_unlinked": documents_unlinked,
+        "orphan_documents_deleted": orphan_documents_deleted,
     }
 
 
@@ -3923,17 +4139,37 @@ async def admin_bulk_delete_tasks(
     recordings_deleted = 0
     traces_deleted = 0
     notifications_deleted = 0
+    documents_deleted = 0
+    documents_unlinked = 0
+    orphan_documents_deleted = 0
+
+    task_ids_result = await db.execute(
+        select(Task.id).where(and_(*query_conditions))
+    )
+    task_ids = [row[0] for row in task_ids_result.all()]
 
     if request.hard_delete:
-        task_ids_result = await db.execute(
-            select(Task.id).where(and_(*query_conditions))
+        cleanup_counts = await _hard_delete_tasks_with_cleanup(
+            db,
+            task_ids,
+            business_profile_id=business_id,
         )
-        task_ids = [row[0] for row in task_ids_result.all()]
-        cleanup_counts = await _hard_delete_tasks_with_cleanup(db, task_ids)
         recordings_deleted = cleanup_counts["recordings_deleted"]
         traces_deleted = cleanup_counts["traces_deleted"]
         notifications_deleted = cleanup_counts["notifications_deleted"]
+        documents_deleted = cleanup_counts.get("documents_deleted", 0)
+        documents_unlinked = cleanup_counts.get("documents_unlinked", 0)
+        orphan_documents_deleted = cleanup_counts.get("orphan_documents_deleted", 0)
     else:
+        doc_cleanup = await _cleanup_finance_documents_for_tasks(
+            db,
+            task_ids=task_ids,
+            business_profile_id=business_id,
+        )
+        documents_deleted = doc_cleanup["documents_deleted"]
+        documents_unlinked = doc_cleanup["documents_unlinked"]
+        orphan_documents_deleted = doc_cleanup["orphan_documents_deleted"]
+
         # Soft delete - set deleted_at
         await db.execute(
             Task.__table__.update()
@@ -3957,6 +4193,9 @@ async def admin_bulk_delete_tasks(
             "recordings_deleted": recordings_deleted,
             "traces_deleted": traces_deleted,
             "notifications_deleted": notifications_deleted,
+            "documents_deleted": documents_deleted,
+            "documents_unlinked": documents_unlinked,
+            "orphan_documents_deleted": orphan_documents_deleted,
         },
         ip_address=req.client.host if req and req.client else None,
         is_admin_action=True
@@ -4020,7 +4259,11 @@ async def admin_purge_soft_deleted_tasks(
         select(Task.id).where(and_(*query_conditions))
     )
     task_ids = [row[0] for row in task_ids_result.all()]
-    cleanup_counts = await _hard_delete_tasks_with_cleanup(db, task_ids)
+    cleanup_counts = await _hard_delete_tasks_with_cleanup(
+        db,
+        task_ids,
+        business_profile_id=business_id,
+    )
     recordings_deleted = cleanup_counts["recordings_deleted"]
     traces_deleted = cleanup_counts["traces_deleted"]
     notifications_deleted = cleanup_counts["notifications_deleted"]
@@ -4035,7 +4278,10 @@ async def admin_purge_soft_deleted_tasks(
             "deleted_count": task_count,
             "recordings_deleted": recordings_deleted,
             "traces_deleted": traces_deleted,
-            "notifications_deleted": notifications_deleted
+            "notifications_deleted": notifications_deleted,
+            "documents_deleted": cleanup_counts.get("documents_deleted", 0),
+            "documents_unlinked": cleanup_counts.get("documents_unlinked", 0),
+            "orphan_documents_deleted": cleanup_counts.get("orphan_documents_deleted", 0),
         },
         ip_address=req.client.host if req and req.client else None,
         is_admin_action=True
@@ -4156,13 +4402,6 @@ async def admin_delete_single_task(
     With cascade=True (default), deleting a reconciliation also deletes its source
     bank_transaction, and deleting a bank_transaction also deletes its child reconciliation.
     """
-    from app.models.notification import Notification
-    from app.models.notification_delivery import NotificationDeliveryAttempt, NotificationOutbox
-    from app.models.session import BrowserSession
-    from app.models.browser_context import BrowserContextRequest, BrowserContextAuditLog
-    from app.models.context import ContextRequest, ContextResponse
-    from app.models.finance_documents import FinanceDocument, IngestionRun
-
     # Verify business exists
     biz_result = await db.execute(select(BusinessProfile).where(BusinessProfile.id == business_id))
     business = biz_result.scalar_one_or_none()
@@ -4218,114 +4457,32 @@ async def admin_delete_single_task(
     recordings_deleted = 0
     traces_deleted = 0
     notifications_deleted = 0
+    documents_deleted = 0
+    documents_unlinked = 0
+    orphan_documents_deleted = 0
 
     if hard_delete:
-        # First: Delete session recordings from Supabase storage
-        tasks_with_recordings = await db.execute(
-            select(Task.id, Task.session_recording_url)
-            .where(and_(Task.id.in_(task_ids_to_delete), Task.session_recording_url.isnot(None)))
+        cleanup_counts = await _hard_delete_tasks_with_cleanup(
+            db,
+            task_ids_to_delete,
+            business_profile_id=business_id,
         )
-        for task_id_val, recording_url in tasks_with_recordings.all():
-            try:
-                if await supabase_storage_service.delete_recording(str(task_id_val)):
-                    recordings_deleted += 1
-            except Exception as e:
-                logger.warning(f"Failed to delete recording for task {task_id_val}: {e}")
-
-        if recordings_deleted > 0:
-            logger.info(f"Deleted {recordings_deleted} session recordings from storage")
-
-        # Second: Delete AgentChat traces (cascades to messages, tool calls, debug logs)
-        trace_result = await db.execute(
-            AgentChat.__table__.delete()
-            .where(AgentChat.task_id.in_(task_ids_to_delete))
-        )
-        traces_deleted = trace_result.rowcount or 0
-        if traces_deleted > 0:
-            logger.info(f"Deleted {traces_deleted} agent chat traces")
-
-        for tid in task_ids_to_delete:
-            # Handle FK constraints before hard delete:
-            # 1. Delete BrowserContextAuditLog entries (nullable=False, no cascade)
-            await db.execute(
-                BrowserContextAuditLog.__table__.delete()
-                .where(BrowserContextAuditLog.task_id == tid)
-            )
-            # 2. Delete BrowserContextRequest entries (nullable=False)
-            await db.execute(
-                BrowserContextRequest.__table__.delete()
-                .where(BrowserContextRequest.task_id == tid)
-            )
-            # 3. Get context_request IDs before deleting them (for notification FK cleanup)
-            context_req_ids_result = await db.execute(
-                select(ContextRequest.id).where(ContextRequest.task_id == tid)
-            )
-            context_req_ids = [row[0] for row in context_req_ids_result.all()]
-            # 4. Delete context responses before deleting requests (FK constraint)
-            if context_req_ids:
-                await db.execute(
-                    ContextResponse.__table__.delete()
-                    .where(ContextResponse.request_id.in_(context_req_ids))
-                )
-
-            # Notifications may have delivery pipeline rows referencing them. Delete those
-            # first to avoid FK violations when hard deleting tasks.
-            notif_conditions = [Notification.task_id == tid]
-            if context_req_ids:
-                notif_conditions.append(Notification.context_request_id.in_(context_req_ids))
-            notif_ids_result = await db.execute(
-                select(Notification.id).where(or_(*notif_conditions))
-            )
-            notif_ids = [row[0] for row in notif_ids_result.all()]
-            if notif_ids:
-                await db.execute(
-                    NotificationDeliveryAttempt.__table__.delete()
-                    .where(NotificationDeliveryAttempt.notification_id.in_(notif_ids))
-                )
-                await db.execute(
-                    NotificationOutbox.__table__.delete()
-                    .where(NotificationOutbox.notification_id.in_(notif_ids))
-                )
-                notif_del_result = await db.execute(
-                    Notification.__table__.delete().where(Notification.id.in_(notif_ids))
-                )
-                notifications_deleted += notif_del_result.rowcount or 0
-            # 6. Delete ContextRequest entries (nullable=False)
-            await db.execute(
-                ContextRequest.__table__.delete()
-                .where(ContextRequest.task_id == tid)
-            )
-            # 8. Nullify browser sessions referencing this task
-            await db.execute(
-                BrowserSession.__table__.update()
-                .where(BrowserSession.task_id == tid)
-                .values(task_id=None)
-            )
-            await db.execute(
-                FinanceDocument.__table__.update()
-                .where(FinanceDocument.task_id == tid)
-                .values(task_id=None)
-            )
-            await db.execute(
-                IngestionRun.__table__.delete()
-                .where(IngestionRun.task_id == tid)
-            )
-
-        if notifications_deleted > 0:
-            logger.info(f"Deleted {notifications_deleted} task notifications")
-
-        # Nullify source_task_id references for tasks we're deleting
-        await db.execute(
-            Task.__table__.update()
-            .where(Task.source_task_id.in_(task_ids_to_delete))
-            .values(source_task_id=None)
-        )
-
-        # Now safe to delete the tasks
-        await db.execute(
-            Task.__table__.delete().where(Task.id.in_(task_ids_to_delete))
-        )
+        recordings_deleted = cleanup_counts["recordings_deleted"]
+        traces_deleted = cleanup_counts["traces_deleted"]
+        notifications_deleted = cleanup_counts["notifications_deleted"]
+        documents_deleted = cleanup_counts.get("documents_deleted", 0)
+        documents_unlinked = cleanup_counts.get("documents_unlinked", 0)
+        orphan_documents_deleted = cleanup_counts.get("orphan_documents_deleted", 0)
     else:
+        doc_cleanup = await _cleanup_finance_documents_for_tasks(
+            db,
+            task_ids=task_ids_to_delete,
+            business_profile_id=business_id,
+        )
+        documents_deleted = doc_cleanup["documents_deleted"]
+        documents_unlinked = doc_cleanup["documents_unlinked"]
+        orphan_documents_deleted = doc_cleanup["orphan_documents_deleted"]
+
         # Soft delete all related tasks
         await db.execute(
             Task.__table__.update()
@@ -4350,6 +4507,9 @@ async def admin_delete_single_task(
             "recordings_deleted": recordings_deleted,
             "traces_deleted": traces_deleted,
             "notifications_deleted": notifications_deleted,
+            "documents_deleted": documents_deleted,
+            "documents_unlinked": documents_unlinked,
+            "orphan_documents_deleted": orphan_documents_deleted,
         },
         ip_address=req.client.host if req and req.client else None,
         is_admin_action=True
@@ -4372,6 +4532,9 @@ async def admin_delete_single_task(
         "recordings_deleted": recordings_deleted,
         "traces_deleted": traces_deleted,
         "notifications_deleted": notifications_deleted,
+        "documents_deleted": documents_deleted,
+        "documents_unlinked": documents_unlinked,
+        "orphan_documents_deleted": orphan_documents_deleted,
     }
 
 
@@ -4793,6 +4956,18 @@ async def inject_test_bank_transactions(
         },
     ]
 
+    # Link injected tasks to the active Xero connection when available so
+    # ingestion can resolve user-scoped accounting catalogs (account/tax codes).
+    active_xero_connection_result = await db.execute(
+        select(NangoConnection).where(
+            NangoConnection.business_profile_id == business_id,
+            NangoConnection.provider == "xero",
+            NangoConnection.status == ConnectionStatus.ACTIVE.value,
+            NangoConnection.enabled.is_(True),
+        ).order_by(desc(NangoConnection.updated_at))
+    )
+    active_xero_connection = active_xero_connection_result.scalars().first()
+
     created_tasks = []
     audit_mode_preference = await resolve_audit_mode_for_new_task(db, business_id, "finance")
 
@@ -4822,10 +4997,11 @@ async def inject_test_bank_transactions(
             status=TaskStatus.LEASED.value,  # LEASED - Choreo worker leases on pickup
             confidence_score=0.1,  # LOW - needs browser agent context
             business_profile_id=business_id,
-            source_connection_id=None,  # No real integration
+            source_connection_id=active_xero_connection.id if active_xero_connection else None,
             source_status=SourceStatus.ACTIVE.value,
             audit_mode_preference=audit_mode_preference,
             extracted_data={
+                "provider": "xero",
                 "xero_transaction_id": test_txn_id,
                 "transaction_type": txn_type,
                 "contact_name": contact_name,
@@ -4871,7 +5047,7 @@ async def inject_test_bank_transactions(
         try:
             from app.services.choreo_worker import emit_research_event
             for task in created_tasks:
-                await emit_research_event(str(task.id), str(business_id))
+                await emit_research_event(str(task.id), str(business_id), db=db)
             logger.info(f"Sent Choreo events for {len(created_tasks)} injected test tasks")
         except Exception as e:
             logger.warning(f"Failed to send Choreo events for injected tasks: {e}")
@@ -5006,7 +5182,7 @@ async def inject_custom_bank_transaction(
     if settings.CHOREO_ENABLED:
         try:
             from app.services.choreo_worker import emit_research_event
-            await emit_research_event(str(task.id), str(business_id))
+            await emit_research_event(str(task.id), str(business_id), db=db)
             logger.info(f"Sent Choreo event for manually injected task {task.id}")
         except Exception as e:
             logger.warning(f"Failed to send Choreo event for injected task: {e}")

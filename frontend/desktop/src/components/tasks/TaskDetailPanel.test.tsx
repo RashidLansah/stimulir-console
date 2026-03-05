@@ -63,6 +63,91 @@ describe('TaskDetailPanel bookkeeper finalized actions', () => {
 });
 
 describe('TaskDetailPanel detail editing', () => {
+  it('shows general ledger account name in extracted Category when code is present', () => {
+    render(
+      <TaskDetailPanel
+        task={makeTask({
+          amount: 18.56,
+          currency: 'GBP',
+          extractedData: {
+            account_code: '400',
+            category: '400',
+            date: '2026-02-11',
+            bank_account: 'Test Bank Account',
+            accounting_context: {
+              account_code_catalog: [
+                { code: '400', name: 'Software subscriptions' },
+              ],
+            },
+          },
+        })}
+        onClose={() => {}}
+        onStatusChange={vi.fn()}
+      />
+    );
+
+    expect(screen.getByText('Category')).toBeTruthy();
+    expect(screen.getByText('Software subscriptions')).toBeTruthy();
+  });
+
+  it('deduplicates vendor/category aliases in read mode and prefers contact/category keys', () => {
+    render(
+      <TaskDetailPanel
+        task={makeTask({
+          amount: 49.99,
+          currency: 'GBP',
+          extractedData: {
+            contact_name: 'Apple (LinkedIn Premium)',
+            vendor_name: 'Apple (LinkedIn Premium)',
+            contact_id: 'APPLE-LINKEDIN001',
+            category: 'Software',
+            category_name: 'Software',
+            account_name: 'Software',
+            account_category_name: 'Software',
+            invoice_number: 'TEST-REF-3',
+          },
+        })}
+        onClose={() => {}}
+        onStatusChange={vi.fn()}
+      />
+    );
+
+    expect(screen.queryByText('Contact name')).toBeNull();
+    expect(screen.queryByText('Vendor name')).toBeNull();
+    expect(screen.queryByText('Category name')).toBeNull();
+    expect(screen.queryByText('Account name')).toBeNull();
+    expect(screen.queryByText('Account category name')).toBeNull();
+    expect(screen.getAllByText('Vendor').length).toBe(1);
+    expect(screen.getAllByText('Category').length).toBe(1);
+    expect(screen.getByText('Apple (LinkedIn Premium)')).toBeTruthy();
+    expect(screen.getByText('Software')).toBeTruthy();
+  });
+
+  it('keeps tax and tax code visible in read mode', () => {
+    render(
+      <TaskDetailPanel
+        task={makeTask({
+          amount: 49.99,
+          currency: 'GBP',
+          extractedData: {
+            contact_name: 'Apple (LinkedIn Premium)',
+            category: 'Software',
+            tax: '8.33',
+            tax_code: '20% (VAT on Expenses)',
+            invoice_number: 'TEST-REF-3',
+          },
+        })}
+        onClose={() => {}}
+        onStatusChange={vi.fn()}
+      />
+    );
+
+    expect(screen.getByText('Tax')).toBeTruthy();
+    expect(screen.getByText('8.33')).toBeTruthy();
+    expect(screen.getByText('Tax code')).toBeTruthy();
+    expect(screen.getByText('20% (VAT on Expenses)')).toBeTruthy();
+  });
+
   it('toggles edit mode and saves editable details', async () => {
     const onSaveDetails = vi.fn().mockResolvedValue(undefined);
     render(
@@ -100,6 +185,32 @@ describe('TaskDetailPanel detail editing', () => {
       amount: 123.45,
       vendor: 'Acme Ltd',
     });
+  });
+
+  it('prefills Description from line items when extracted description is missing', () => {
+    render(
+      <TaskDetailPanel
+        task={makeTask({
+          amount: 18.56,
+          currency: 'GBP',
+          extractedData: {
+            vendor: 'Anthropic',
+            category: 'Software',
+            date: '2026-02-11',
+            line_items: [{ description: 'Claude.ai Max plan subscription' }],
+            contact_id: 'ANTHROPIC001',
+          },
+        })}
+        onClose={() => {}}
+        onStatusChange={vi.fn()}
+        onSaveDetails={vi.fn().mockResolvedValue(undefined)}
+      />
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /edit details/i }));
+    const descriptionInput = screen.getByLabelText('Description') as HTMLTextAreaElement;
+    expect(descriptionInput.value).toBe('Claude.ai Max plan subscription');
+    expect(screen.getAllByLabelText('Description')).toHaveLength(1);
   });
 
   it('applies growth lead capability matrix', () => {

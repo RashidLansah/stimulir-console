@@ -111,6 +111,11 @@ type TaskEditFormState = {
   category: string;
   date: string;
   description: string;
+  invoiceNumber: string;
+  dueOn: string;
+  tax: string;
+  taxCode: string;
+  vatNumber: string;
   leadName: string;
   leadCompany: string;
   leadTitle: string;
@@ -248,59 +253,419 @@ function formatFieldValue(value: unknown): string {
   }
 }
 
-function buildExtractedRows(task: Task): DetailFieldRow[] {
-  const ed = (task.extracted_data || {}) as Record<string, unknown>;
-  const labels: Record<string, string> = {
-    xero_transaction_id: 'Xero Transaction_id',
-    transaction_type: 'Transaction Type',
-    contact_name: 'Contact Name',
-    contact_id: 'Contact Id',
-    vendor: 'Vendor',
-    vendor_name: 'Vendor',
-    category: 'Category',
-    date: 'Date',
-    description: 'Description',
-    source: 'Source',
-    stage: 'Stage',
-    updated: 'Updated',
-    created: 'Created',
-    amount: 'Amount',
-    currency: 'Currency',
+const ACCOUNTING_SYNC_EXTRACTED_FIELDS = new Set<string>([
+  'date',
+  'duedate',
+  'status',
+  'memo',
+  'vendor',
+  'vendorname',
+  'contactname',
+  'suppliername',
+  'payee',
+  'description',
+  'contactid',
+  'vendorid',
+  'invoiceid',
+  'invoicenumber',
+  'reference',
+  'type',
+  'invoicedate',
+  'datedon',
+  'dueon',
+  'docnumber',
+  'privatenote',
+  'currencycode',
+  'currency',
+  'exchangerate',
+  'paymentsource',
+  'paymentsourcetype',
+  'paymentsourceplatformid',
+  'platformpaymentid',
+  'datepaymentdue',
+  'bankaccount',
+  'vatexclusive',
+  'vatregistered',
+  'vatnumber',
+  'vatno',
+  'taxnumber',
+  'lineitems',
+  'tracking',
+  'quantity',
+  'unitamount',
+  'category',
+  'categoryname',
+  'accountname',
+  'accountcategoryname',
+  'accountcode',
+  'total',
+  'tax',
+  'taxtype',
+  'taxamount',
+  'accountcategory',
+  'trackingcategory',
+  'taxcode',
+  'salestaxrate',
+  'manualsalestaxamount',
+  'salestaxname',
+]);
+
+function normalizeExtractedKey(key: string): string {
+  return String(key || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+function asRecord(value: unknown): Record<string, any> | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  return value as Record<string, any>;
+}
+
+function collectLineItemDescriptions(input: unknown): string[] {
+  if (Array.isArray(input)) {
+    return input
+      .map((entry) => {
+        const row = asRecord(entry);
+        if (!row) return '';
+        const candidate = row.description;
+        return typeof candidate === 'string' ? candidate.trim() : '';
+      })
+      .filter(Boolean);
+  }
+  const row = asRecord(input);
+  if (!row) return [];
+  const candidate = row.description;
+  if (typeof candidate === 'string' && candidate.trim()) return [candidate.trim()];
+  return [];
+}
+
+function firstLineItemDescription(input: unknown): string {
+  const descriptions = collectLineItemDescriptions(input);
+  return descriptions.length > 0 ? descriptions[0] : '';
+}
+
+function getInvoiceDetailCandidates(extracted: Record<string, any>): Array<Record<string, any>> {
+  const candidates: Array<Record<string, any>> = [];
+  const pushRecord = (value: unknown) => {
+    const row = asRecord(value);
+    if (row) candidates.push(row);
   };
-  const order = [
-    'xero_transaction_id',
-    'transaction_type',
-    'contact_name',
-    'contact_id',
-    'vendor',
-    'vendor_name',
-    'category',
-    'date',
-    'source',
-    'stage',
-    'updated',
-    'created',
-    'description',
-  ];
+  pushRecord(extracted.invoice_details);
+  pushRecord(extracted.matched_invoice);
+  pushRecord(extracted.accounting_invoice_context);
+  pushRecord(asRecord(extracted.accounting_context)?.invoice_match);
+  pushRecord(asRecord(extracted.ingestion_aggregated_result)?.invoice_details);
+  return candidates;
+}
 
-  const rows: DetailFieldRow[] = [];
-  const seen = new Set<string>();
+function firstTextValueFromCandidates(candidates: Array<Record<string, any>>, keys: string[]): string {
+  for (const candidate of candidates) {
+    for (const key of keys) {
+      const value = candidate[key];
+      if (typeof value === 'string' && value.trim()) return value.trim();
+    }
+  }
+  return '';
+}
 
-  for (const key of order) {
-    const value = formatFieldValue(ed[key]);
-    if (!value) continue;
-    rows.push({ key, label: labels[key] || titleCaseFromSnake(key), value });
-    seen.add(key);
+function firstValueFromCandidates(candidates: Array<Record<string, any>>, keys: string[]): unknown {
+  for (const candidate of candidates) {
+    for (const key of keys) {
+      const value = candidate[key];
+      if (typeof value === 'string') {
+        if (value.trim()) return value;
+        continue;
+      }
+      if (typeof value === 'number' || typeof value === 'boolean') return value;
+    }
+  }
+  return undefined;
+}
+
+function normalizeLookupToken(value: unknown): string {
+  return String(value ?? '').trim().toLowerCase();
+}
+
+function registerAccountLookup(
+  lookup: Map<string, string>,
+  codeOrLabel: unknown,
+  name: unknown,
+): void {
+  const resolvedName = String(name ?? '').trim();
+  if (!resolvedName) return;
+  const token = normalizeLookupToken(codeOrLabel);
+  if (token && !lookup.has(token)) lookup.set(token, resolvedName);
+  const nameToken = normalizeLookupToken(resolvedName);
+  if (nameToken && !lookup.has(nameToken)) lookup.set(nameToken, resolvedName);
+}
+
+function appendAccountCatalogToLookup(
+  lookup: Map<string, string>,
+  rawCatalog: unknown,
+): void {
+  if (!Array.isArray(rawCatalog)) return;
+  for (const entry of rawCatalog) {
+    const row = asRecord(entry);
+    if (!row) continue;
+    registerAccountLookup(
+      lookup,
+      row.code ?? row.account_code ?? row.accountCode ?? row.AccountCode ?? row.category,
+      row.name ?? row.account_name ?? row.accountName ?? row.display_name ?? row.displayName,
+    );
+  }
+}
+
+function buildAccountNameLookup(
+  extracted: Record<string, any>,
+  invoiceDetailCandidates: Array<Record<string, any>>,
+): Map<string, string> {
+  const lookup = new Map<string, string>();
+  const registerFromRecord = (row: Record<string, any>) => {
+    registerAccountLookup(
+      lookup,
+      row.account_code ?? row.account_category ?? row.category ?? row.code,
+      row.account_name
+        ?? row.accountName
+        ?? row.account_category_name
+        ?? row.category_name
+        ?? row.general_ledger_name
+        ?? row.ledger_account_name
+        ?? row.name,
+    );
+  };
+
+  registerFromRecord(extracted);
+  for (const candidate of invoiceDetailCandidates) {
+    registerFromRecord(candidate);
   }
 
-  const extras = Object.keys(ed)
-    .filter((key) => !seen.has(key))
-    .sort((a, b) => a.localeCompare(b));
+  const accountingContext = asRecord(extracted.accounting_context);
+  appendAccountCatalogToLookup(lookup, accountingContext?.account_code_catalog);
 
-  for (const key of extras) {
-    const value = formatFieldValue(ed[key]);
-    if (!value) continue;
-    rows.push({ key, label: labels[key] || titleCaseFromSnake(key), value });
+  const ingestionResultMeta = asRecord(extracted.ingestion_result_meta);
+  const ingestionAccounting = asRecord(ingestionResultMeta?.accounting);
+  appendAccountCatalogToLookup(lookup, ingestionAccounting?.account_code_catalog);
+
+  return lookup;
+}
+
+function resolveCategoryDisplayName(params: {
+  key: string;
+  value: unknown;
+  extracted: Record<string, any>;
+  invoiceDetailCandidates: Array<Record<string, any>>;
+  accountNameLookup: Map<string, string>;
+}): string | null {
+  const normalized = normalizeExtractedKey(params.key);
+  if (
+    normalized !== 'category'
+    && normalized !== 'accountcode'
+    && normalized !== 'accountcategory'
+  ) {
+    return null;
+  }
+
+  const directToken = normalizeLookupToken(params.value);
+  if (directToken && params.accountNameLookup.has(directToken)) {
+    return params.accountNameLookup.get(directToken) || null;
+  }
+
+  const extractedFallback = [
+    params.extracted.account_name,
+    params.extracted.accountName,
+    params.extracted.account_category_name,
+    params.extracted.category_name,
+    params.extracted.general_ledger_name,
+    params.extracted.ledger_account_name,
+  ].map((value) => String(value ?? '').trim()).find(Boolean);
+  if (extractedFallback) return extractedFallback;
+
+  const candidateFallback = firstTextValueFromCandidates(
+    params.invoiceDetailCandidates,
+    [
+      'account_name',
+      'accountName',
+      'account_category_name',
+      'category_name',
+      'general_ledger_name',
+      'ledger_account_name',
+      'name',
+    ],
+  );
+  return candidateFallback || null;
+}
+
+function isAccountingSyncedExtractedField(key: string): boolean {
+  const normalized = normalizeExtractedKey(key);
+  if (!normalized) return false;
+  if (ACCOUNTING_SYNC_EXTRACTED_FIELDS.has(normalized)) return true;
+  if (normalized.startsWith('lineitems') || normalized.startsWith('lineitem')) return true;
+  if (normalized.startsWith('bankaccount')) return true;
+  return false;
+}
+
+function extractedFieldLabel(key: string): string {
+  const normalized = normalizeExtractedKey(key);
+  if (
+    normalized === 'vendor' ||
+    normalized === 'vendorname' ||
+    normalized === 'contactname' ||
+    normalized === 'suppliername' ||
+    normalized === 'payee'
+  ) {
+    return 'Vendor';
+  }
+  if (
+    normalized === 'categoryname' ||
+    normalized === 'accountname' ||
+    normalized === 'accountcategoryname'
+  ) {
+    return 'Category';
+  }
+  if (normalized.startsWith('lineitems') || normalized.startsWith('lineitem')) return 'Description';
+  if (normalized.startsWith('bankaccount')) return 'Bank account';
+  if (normalized === 'accountcode' || normalized === 'accountcategory') return 'Category';
+  if (normalized === 'tax') return 'Tax';
+  if (normalized === 'taxcode') return 'Tax code';
+  if (normalized === 'vatnumber' || normalized === 'vatno' || normalized === 'taxnumber') return 'VAT number';
+  if (normalized === 'invoicenumber' || normalized === 'docnumber' || normalized === 'invoiceid') return 'Invoice number';
+  if (normalized === 'invoicedate' || normalized === 'datedon') return 'Date';
+  if (normalized === 'dueon' || normalized === 'duedate') return 'Due on';
+  if (normalized === 'privatenote') return 'Memo';
+  return String(key || '')
+    .replace(/[_-]+/g, ' ')
+    .trim()
+    .replace(/\s+/g, ' ')
+    .replace(/^\w/, (c) => c.toUpperCase());
+}
+
+function extractedFieldDisplayValue(
+  key: string,
+  value: unknown,
+  options?: { categoryDisplayName?: string | null },
+): string {
+  const normalized = normalizeExtractedKey(key);
+  if (
+    (normalized === 'category' || normalized === 'accountcode' || normalized === 'accountcategory')
+    && options?.categoryDisplayName
+  ) {
+    return options.categoryDisplayName;
+  }
+  if (normalized.startsWith('lineitems') || normalized.startsWith('lineitem')) {
+    const descriptions = collectLineItemDescriptions(value);
+    if (descriptions.length > 0) return descriptions.join(' | ');
+  }
+  return formatFieldValue(value);
+}
+
+function shouldHideExtractedFieldForFinance(
+  key: string,
+  allEntries: Array<[string, unknown]>,
+): boolean {
+  const normalized = normalizeExtractedKey(key);
+  // Always keep tax/VAT-related fields visible when present.
+  if (
+    normalized === 'tax' ||
+    normalized === 'taxamount' ||
+    normalized === 'taxcode' ||
+    normalized === 'taxtype' ||
+    normalized === 'salestaxname' ||
+    normalized === 'vatnumber' ||
+    normalized === 'vatno' ||
+    normalized === 'taxnumber'
+  ) {
+    return false;
+  }
+
+  const hasNonEmptyValueForKey = (target: string): boolean =>
+    allEntries.some(([entryKey, entryValue]) => {
+      if (normalizeExtractedKey(entryKey) !== target) return false;
+      return String(entryValue ?? '').trim().length > 0;
+    });
+  const firstNonEmptyKey = (candidates: string[]): string | null => {
+    for (const candidate of candidates) {
+      if (hasNonEmptyValueForKey(candidate)) return candidate;
+    }
+    return null;
+  };
+
+  const vendorAliasKeys = ['contactname', 'vendorname', 'vendor', 'suppliername', 'payee'];
+  if (vendorAliasKeys.includes(normalized)) {
+    const canonicalVendorKey = firstNonEmptyKey(vendorAliasKeys);
+    return canonicalVendorKey ? normalized !== canonicalVendorKey : false;
+  }
+
+  const categoryAliasKeys = [
+    'category',
+    'categoryname',
+    'accountname',
+    'accountcategoryname',
+    'accountcode',
+    'accountcategory',
+  ];
+  if (categoryAliasKeys.includes(normalized)) {
+    const canonicalCategoryKey = firstNonEmptyKey(categoryAliasKeys);
+    return canonicalCategoryKey ? normalized !== canonicalCategoryKey : false;
+  }
+
+  if (normalized.startsWith('lineitems') || normalized.startsWith('lineitem')) {
+    const hasDescription = allEntries.some(([entryKey, entryValue]) => {
+      const candidate = normalizeExtractedKey(entryKey);
+      if (candidate !== 'description') return false;
+      return String(entryValue ?? '').trim().length > 0;
+    });
+    return hasDescription;
+  }
+  return false;
+}
+
+function extractedFieldIcon(key: string): IconName {
+  const normalized = normalizeExtractedKey(key);
+  if (
+    normalized === 'category' ||
+    normalized === 'accountcode' ||
+    normalized === 'accountcategory' ||
+    normalized === 'tax' ||
+    normalized === 'taxcode' ||
+    normalized === 'taxamount' ||
+    normalized === 'vatnumber' ||
+    normalized === 'vatno' ||
+    normalized === 'taxnumber'
+  ) {
+    return 'tag';
+  }
+  if (normalized === 'date' || normalized === 'invoicedate' || normalized === 'datedon' || normalized === 'dueon' || normalized === 'duedate') {
+    return 'calendar';
+  }
+  return 'file-text';
+}
+
+function buildExtractedRows(task: Task, workspace: TaskDetailsWorkspace): DetailFieldRow[] {
+  const ed = (task.extracted_data || {}) as Record<string, unknown>;
+  const extracted = ed as Record<string, any>;
+  const invoiceDetailCandidates = getInvoiceDetailCandidates(extracted);
+  const accountNameLookup = buildAccountNameLookup(extracted, invoiceDetailCandidates);
+  const allEntries = Object.entries(ed);
+  const visibleEntries = workspace === 'finance'
+    ? allEntries
+        .filter(([key]) => isAccountingSyncedExtractedField(String(key)))
+        .filter(([key]) => !shouldHideExtractedFieldForFinance(String(key), allEntries))
+    : allEntries;
+  const rows: DetailFieldRow[] = [];
+  for (const [key, value] of visibleEntries) {
+    const categoryDisplayName = resolveCategoryDisplayName({
+      key: String(key),
+      value,
+      extracted,
+      invoiceDetailCandidates,
+      accountNameLookup,
+    });
+    const displayValue = extractedFieldDisplayValue(String(key), value, { categoryDisplayName });
+    if (!displayValue) continue;
+    rows.push({
+      key,
+      label: extractedFieldLabel(String(key)),
+      value: displayValue,
+      icon: extractedFieldIcon(String(key)),
+    });
   }
 
   if (rows.length > 0) return rows;
@@ -570,6 +935,11 @@ function getGrowthLeadRaw(task: Task): Record<string, any> | null {
 
 function buildEditFormFromTask(task: Task): TaskEditFormState {
   const extracted = (task.extracted_data || {}) as Record<string, any>;
+  const invoiceDetailCandidates = getInvoiceDetailCandidates(extracted);
+  const candidateLineItemDescription = invoiceDetailCandidates
+    .map((candidate) => firstLineItemDescription(candidate.line_items))
+    .find((value) => value.length > 0) || '';
+  const extractedLineItemDescription = firstLineItemDescription(extracted.line_items);
   const workspace = getTaskDetailsWorkspace(task);
   const rawLead = workspace === 'growth-lead' ? getGrowthLeadRaw(task) : null;
   const leadName = typeof rawLead?.name === 'string' ? rawLead.name : '';
@@ -589,15 +959,55 @@ function buildEditFormFromTask(task: Task): TaskEditFormState {
   const summary = workspace === 'growth-lead'
     ? (leadName || task.summary || '')
     : (task.summary || '');
+  const vendorFromExtracted = (
+    (typeof extracted.vendor === 'string' && extracted.vendor)
+    || (typeof extracted.vendor_name === 'string' && extracted.vendor_name)
+    || (typeof extracted.contact_name === 'string' && extracted.contact_name)
+    || (typeof extracted.supplier_name === 'string' && extracted.supplier_name)
+    || (typeof extracted.payee === 'string' && extracted.payee)
+    || ''
+  );
+  const vendorFromInvoiceDetails = firstTextValueFromCandidates(
+    invoiceDetailCandidates,
+    ['vendor_name', 'contact_name', 'supplier_name', 'payee'],
+  );
   const vendor = workspace === 'growth-lead'
-    ? (leadCompany || (typeof extracted.vendor === 'string' ? extracted.vendor : ''))
-    : (typeof extracted.vendor === 'string' ? extracted.vendor : '');
+    ? (leadCompany || vendorFromExtracted)
+    : (vendorFromExtracted || vendorFromInvoiceDetails);
+  const descriptionFromExtracted = typeof extracted.description === 'string' ? extracted.description : '';
+  const descriptionFromInvoiceDetails = firstTextValueFromCandidates(invoiceDetailCandidates, ['description']);
+  const effectiveDescription = (
+    descriptionFromExtracted
+    || descriptionFromInvoiceDetails
+    || extractedLineItemDescription
+    || candidateLineItemDescription
+  );
   const description = workspace === 'growth-lead'
-    ? (leadNotes || (typeof extracted.description === 'string' ? extracted.description : ''))
-    : (typeof extracted.description === 'string' ? extracted.description : '');
+    ? (leadNotes || effectiveDescription)
+    : effectiveDescription;
   const category = workspace === 'growth-lead'
     ? (leadStage || (typeof extracted.category === 'string' ? extracted.category : ''))
-    : (typeof extracted.category === 'string' ? extracted.category : '');
+    : (
+      (typeof extracted.category === 'string' && extracted.category)
+      || (typeof extracted.category_name === 'string' ? extracted.category_name : '')
+      || (typeof extracted.account_name === 'string' ? extracted.account_name : '')
+      || (typeof extracted.account_category_name === 'string' ? extracted.account_category_name : '')
+      || firstTextValueFromCandidates(
+        invoiceDetailCandidates,
+        [
+          'category',
+          'category_name',
+          'account_name',
+          'accountName',
+          'account_category_name',
+          'general_ledger_name',
+          'ledger_account_name',
+        ],
+      )
+      || (typeof extracted.account_code === 'string' ? extracted.account_code : '')
+      || (typeof extracted.account_category === 'string' ? extracted.account_category : '')
+      || firstTextValueFromCandidates(invoiceDetailCandidates, ['account_code', 'account_category'])
+    );
 
   const amountRaw = extracted.amount ?? extracted.total_amount ?? extracted.transaction_amount ?? null;
   const amount = typeof amountRaw === 'number' ? amountRaw : Number(amountRaw);
@@ -608,6 +1018,36 @@ function buildEditFormFromTask(task: Task): TaskEditFormState {
     : typeof extracted.currency_code === 'string'
       ? extracted.currency_code
       : '';
+  const invoiceNumber = typeof extracted.invoice_number === 'string'
+    ? extracted.invoice_number
+    : (
+      (typeof extracted.invoice_id === 'string' && extracted.invoice_id)
+      || firstTextValueFromCandidates(invoiceDetailCandidates, ['invoice_number', 'invoice_id', 'reference'])
+    );
+  const dueOn = typeof extracted.due_on === 'string'
+    ? extracted.due_on
+    : (
+      (typeof extracted.due_date === 'string' && extracted.due_date)
+      || firstTextValueFromCandidates(invoiceDetailCandidates, ['due_on', 'due_date'])
+    );
+  const taxValue = extracted.tax ?? firstValueFromCandidates(invoiceDetailCandidates, ['tax']);
+  const tax = taxValue !== null && taxValue !== undefined ? String(taxValue) : '';
+  const taxCode = typeof extracted.tax_code === 'string'
+    ? extracted.tax_code
+    : (
+      (typeof extracted.tax_type === 'string' && extracted.tax_type)
+      || firstTextValueFromCandidates(invoiceDetailCandidates, ['tax_code', 'tax_type', 'sales_tax_name'])
+    );
+  const vatNumber = typeof extracted.vat_number === 'string'
+    ? extracted.vat_number
+    : (
+      (typeof extracted.vat_no === 'string' && extracted.vat_no)
+      || (typeof extracted.tax_number === 'string' ? extracted.tax_number : '')
+      || firstTextValueFromCandidates(
+        invoiceDetailCandidates,
+        ['vat_number', 'vat_no', 'tax_number', 'sales_tax_registration_number'],
+      )
+    );
 
   return {
     summary,
@@ -617,6 +1057,11 @@ function buildEditFormFromTask(task: Task): TaskEditFormState {
     category,
     date: typeof extracted.date === 'string' ? extracted.date : '',
     description,
+    invoiceNumber,
+    dueOn,
+    tax,
+    taxCode,
+    vatNumber,
     leadName,
     leadCompany,
     leadTitle,
@@ -1172,6 +1617,17 @@ export function TaskDetailScreen() {
         };
         if (taskWorkspace === 'finance') {
           patchedExtracted.currency = editForm.currency;
+          patchedExtracted.invoice_number = editForm.invoiceNumber;
+          patchedExtracted.due_on = editForm.dueOn;
+          patchedExtracted.tax_code = editForm.taxCode;
+          patchedExtracted.vat_number = editForm.vatNumber;
+          const rawTax = String(editForm.tax || '').trim();
+          if (!rawTax) {
+            patchedExtracted.tax = null;
+          } else {
+            const taxNum = Number(rawTax);
+            patchedExtracted.tax = Number.isFinite(taxNum) ? taxNum : rawTax;
+          }
           if (editForm.amount.trim()) {
             const amountNum = Number(editForm.amount);
             if (Number.isFinite(amountNum)) patchedExtracted.amount = amountNum;
@@ -1205,6 +1661,20 @@ export function TaskDetailScreen() {
             payload.amount = parsed;
           }
           payload.currency = normalizeOptionalText(editForm.currency)?.toUpperCase() || null;
+          payload.invoice_number = normalizeOptionalText(editForm.invoiceNumber);
+          payload.due_on = normalizeOptionalText(editForm.dueOn);
+          const rawTax = editForm.tax.trim();
+          if (rawTax === '') {
+            payload.tax = null;
+          } else {
+            const parsedTax = Number(rawTax);
+            if (!Number.isFinite(parsedTax)) {
+              throw new Error('Tax must be a valid number.');
+            }
+            payload.tax = parsedTax;
+          }
+          payload.tax_code = normalizeOptionalText(editForm.taxCode);
+          payload.vat_number = normalizeOptionalText(editForm.vatNumber);
         }
 
         const updated = await updateTaskDetails(payload);
@@ -1360,7 +1830,7 @@ export function TaskDetailScreen() {
   const amount = task ? amountLabel(task) : '';
   const statusColors = statusPillColors(task?.status || 'pending');
   const eventTime = formatDateTime(task?.created_at || task?.verified_at || null);
-  const extractedRows = task ? buildExtractedRows(task) : [];
+  const extractedRows = task ? buildExtractedRows(task, taskWorkspace) : [];
   const engineeringIssueRows = taskWorkspace === 'engineering' && task ? buildEngineeringIssueRows(task) : [];
   const extracted = (task?.extracted_data || {}) as Record<string, unknown>;
   const linearUrl =
@@ -2576,26 +3046,75 @@ export function TaskDetailScreen() {
                         autoCapitalize="none"
                       />
                       {showFinanceAmount ? (
-                        <View style={styles.editRow}>
-                          <View style={styles.editCol}>
-                            <EditField
-                              label="Amount"
-                              value={editForm?.amount || ''}
-                              onChangeText={(value) => handleEditFieldChange('amount', value)}
-                              placeholder="0.00"
-                              keyboardType="decimal-pad"
-                            />
+                        <>
+                          <View style={styles.editRow}>
+                            <View style={styles.editCol}>
+                              <EditField
+                                label="Invoice number"
+                                value={editForm?.invoiceNumber || ''}
+                                onChangeText={(value) => handleEditFieldChange('invoiceNumber', value)}
+                                placeholder="Invoice number"
+                                autoCapitalize="none"
+                              />
+                            </View>
+                            <View style={styles.editCol}>
+                              <EditField
+                                label="Due on"
+                                value={editForm?.dueOn || ''}
+                                onChangeText={(value) => handleEditFieldChange('dueOn', value)}
+                                placeholder="YYYY-MM-DD or ISO timestamp"
+                                autoCapitalize="none"
+                              />
+                            </View>
                           </View>
-                          <View style={styles.editCol}>
-                            <EditField
-                              label="Currency"
-                              value={editForm?.currency || ''}
-                              onChangeText={(value) => handleEditFieldChange('currency', value.toUpperCase())}
-                              placeholder="GBP"
-                              autoCapitalize="characters"
-                            />
+                          <View style={styles.editRow}>
+                            <View style={styles.editCol}>
+                              <EditField
+                                label="Tax"
+                                value={editForm?.tax || ''}
+                                onChangeText={(value) => handleEditFieldChange('tax', value)}
+                                placeholder="0.00"
+                                keyboardType="decimal-pad"
+                              />
+                            </View>
+                            <View style={styles.editCol}>
+                              <EditField
+                                label="Tax code"
+                                value={editForm?.taxCode || ''}
+                                onChangeText={(value) => handleEditFieldChange('taxCode', value)}
+                                placeholder="Tax code"
+                                autoCapitalize="none"
+                              />
+                            </View>
                           </View>
-                        </View>
+                          <EditField
+                            label="VAT number"
+                            value={editForm?.vatNumber || ''}
+                            onChangeText={(value) => handleEditFieldChange('vatNumber', value)}
+                            placeholder="VAT number"
+                            autoCapitalize="characters"
+                          />
+                          <View style={styles.editRow}>
+                            <View style={styles.editCol}>
+                              <EditField
+                                label="Amount"
+                                value={editForm?.amount || ''}
+                                onChangeText={(value) => handleEditFieldChange('amount', value)}
+                                placeholder="0.00"
+                                keyboardType="decimal-pad"
+                              />
+                            </View>
+                            <View style={styles.editCol}>
+                              <EditField
+                                label="Currency"
+                                value={editForm?.currency || ''}
+                                onChangeText={(value) => handleEditFieldChange('currency', value.toUpperCase())}
+                                placeholder="GBP"
+                                autoCapitalize="characters"
+                              />
+                            </View>
+                          </View>
+                        </>
                       ) : null}
                     </>
                   ) : null}

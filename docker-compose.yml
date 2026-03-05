@@ -124,7 +124,7 @@ services:
       - CHOREO_SERVER_URL=http://choreo:8080
       - XERO_CLIENT_ID=${XERO_CLIENT_ID:-}
       - XERO_CLIENT_SECRET=${XERO_CLIENT_SECRET:-}
-      - XERO_SCOPE=${XERO_SCOPE:-offline_access}
+      - XERO_SCOPE=${XERO_SCOPE:-openid profile email offline_access accounting.transactions accounting.transactions.read accounting.settings accounting.settings.read accounting.contacts accounting.contacts.read accounting.attachments accounting.attachments.read}
       - XERO_AUTHORIZATION_URL=${XERO_AUTHORIZATION_URL:-https://login.xero.com/identity/connect/authorize}
       - XERO_TOKEN_URL=${XERO_TOKEN_URL:-https://identity.xero.com/connect/token}
       - XERO_REVOKE_TOKEN_URL=${XERO_REVOKE_TOKEN_URL:-}
@@ -290,7 +290,7 @@ services:
       - ACCOUNTINGCLI_INTERNAL_API_KEY=${ACCOUNTINGCLI_INTERNAL_API_KEY:-accountingcli-dev-token}
       - DOCCLI_URL=${DOCCLI_URL:-http://execution-engine:8003}
       - DOCCLI_INTERNAL_API_KEY=${DOCCLI_INTERNAL_API_KEY:-}
-      - ACCOUNTING_XERO_SOURCE=${ACCOUNTING_XERO_SOURCE:-nango}
+      - ACCOUNTING_XERO_SOURCE=${ACCOUNTING_XERO_SOURCE:-tool}
       - ACCOUNTING_PROVIDER_QUICKBOOKS_SOURCE=${ACCOUNTING_PROVIDER_QUICKBOOKS_SOURCE:-tool}
       - ACCOUNTING_PROVIDER_FREE_AGENT_SOURCE=${ACCOUNTING_PROVIDER_FREE_AGENT_SOURCE:-tool}
       - ACCOUNTING_ENABLE_SAGE=${ACCOUNTING_ENABLE_SAGE:-false}

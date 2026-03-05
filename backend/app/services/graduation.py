@@ -23,6 +23,10 @@ from app.models.task import Task, TaskStatus
 from app.models.notification import NotificationPriority, NotificationType
 from app.models.context import ContextRequest, ContextType, ContextRequestStatus
 from app.core.config import settings
+from app.services.finance_ingestion import (
+    _apply_invoice_fields_to_extracted_data,
+    _extract_invoice_details,
+)
 from app.services.research_prompts import aggregate_research_results
 from app.services.audit_mode import resolve_audit_mode_for_new_task
 
@@ -46,6 +50,76 @@ class TaskTags:
 
 # Amount threshold for high_value tag (matches context search threshold)
 HIGH_VALUE_THRESHOLD = 100.0
+
+
+def _clear_stale_reauth_state(task: Task) -> None:
+    """
+    Clear stale auth-wall markers from a source task once research/graduation succeeds.
+
+    This prevents completed source tasks from continuing to surface as reauth-needed.
+    """
+    # Remove stale needs_reauth classification tag (keep all other tags intact).
+    raw_tags = list(task.tags or [])
+    filtered_tags = [tag for tag in raw_tags if str(tag).strip().lower() != "needs_reauth"]
+    if filtered_tags != raw_tags:
+        task.tags = filtered_tags
+
+    extracted = dict(task.extracted_data) if isinstance(task.extracted_data, dict) else {}
+    changed = False
+    for key in (
+        "auth_blocked",
+        "reauth_required",
+        "auth_reauth_retry_exhausted",
+        "auth_reauth_retry_count",
+        "reauth_reason",
+        "reauth_detected_at",
+        "last_reauth_attempt_count",
+        "blocked_reason",
+        "needs_context_reason",
+        "managed_auth_provider",
+    ):
+        if key in extracted:
+            extracted.pop(key, None)
+            changed = True
+
+    if extracted.get("reauth_handoff_required") is not False:
+        extracted["reauth_handoff_required"] = False
+        changed = True
+
+    if extracted.get("auth_state") != "authenticated":
+        extracted["auth_state"] = "authenticated"
+        changed = True
+
+    if extracted.get("auth_profile_state") != "healthy":
+        extracted["auth_profile_state"] = "healthy"
+        changed = True
+
+    if changed or not isinstance(task.extracted_data, dict):
+        task.extracted_data = extracted
+
+
+def _normalize_sync_fields_from_invoice_evidence(task_data: Dict[str, Any]) -> Dict[str, Any]:
+    """Project reconciliation sync fields from invoice evidence before graduation."""
+    if not isinstance(task_data, dict):
+        return {}
+
+    normalized = dict(task_data)
+    invoice_candidate: Dict[str, Any] | None = None
+    for key in ("invoice_details", "matched_invoice", "accounting_invoice_context"):
+        value = normalized.get(key)
+        if isinstance(value, dict) and value:
+            invoice_candidate = value
+            break
+
+    if not invoice_candidate:
+        derived = _extract_invoice_details(normalized)
+        if isinstance(derived, dict) and derived:
+            invoice_candidate = derived
+
+    if invoice_candidate:
+        _apply_invoice_fields_to_extracted_data(normalized, invoice_candidate)
+
+    return normalized
 
 
 def calculate_confidence_and_tags(
@@ -413,7 +487,12 @@ async def graduate_to_reconciliation(
         # Normalize so tags/confidence reflect raw results (no trace-based confidence fallback).
         research_results = normalize_research_results(research_results)
 
-        task_data = bank_transaction_task.extracted_data or {}
+        original_task_data = bank_transaction_task.extracted_data or {}
+        task_data = _normalize_sync_fields_from_invoice_evidence(
+            dict(original_task_data) if isinstance(original_task_data, dict) else {}
+        )
+        if task_data != original_task_data:
+            bank_transaction_task.extracted_data = task_data
         confidence, tags = calculate_confidence_and_tags(research_results, task_data)
         graduation_meta = build_research_results_meta(confidence, research_results)
         needs_context = TaskTags.NEEDS_CONTEXT in tags
@@ -490,6 +569,7 @@ async def graduate_to_reconciliation(
         if bank_transaction_task.status != TaskStatus.COMPLETED.value:
             bank_transaction_task.status = TaskStatus.COMPLETED.value
             bank_transaction_task.verified_at = datetime.utcnow()
+        _clear_stale_reauth_state(bank_transaction_task)
 
         # IMPORTANT: Always commit the reconciliation updates, even if the source task
         # was already completed. Otherwise the UI can show stale confidence/summary/tags.
@@ -534,7 +614,12 @@ async def graduate_to_reconciliation(
     research_results = normalize_research_results(research_results)
 
     # Calculate confidence and tags
-    task_data = bank_transaction_task.extracted_data or {}
+    original_task_data = bank_transaction_task.extracted_data or {}
+    task_data = _normalize_sync_fields_from_invoice_evidence(
+        dict(original_task_data) if isinstance(original_task_data, dict) else {}
+    )
+    if task_data != original_task_data:
+        bank_transaction_task.extracted_data = task_data
     confidence, tags = calculate_confidence_and_tags(research_results, task_data)
     graduation_meta = build_research_results_meta(confidence, research_results)
     needs_context = TaskTags.NEEDS_CONTEXT in tags
@@ -617,6 +702,7 @@ async def graduate_to_reconciliation(
     # Mark original bank_transaction as completed
     bank_transaction_task.status = TaskStatus.COMPLETED.value
     bank_transaction_task.verified_at = datetime.utcnow()
+    _clear_stale_reauth_state(bank_transaction_task)
 
     await db.commit()
     await db.refresh(reconciliation_task)

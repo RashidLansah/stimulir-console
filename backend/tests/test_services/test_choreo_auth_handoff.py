@@ -1,5 +1,9 @@
 import sys
 import types
+from unittest.mock import AsyncMock
+from uuid import uuid4
+
+import pytest
 
 if "supabase" not in sys.modules:
     supabase_stub = types.ModuleType("supabase")
@@ -14,6 +18,8 @@ from app.services.choreo_worker import (
     _extract_ingestion_auth_handoff_signal,
     _extract_research_auth_handoff_signal,
     _infer_managed_auth_provider,
+    emit_research_event,
+    choreo,
 )
 
 
@@ -118,3 +124,66 @@ def test_classify_research_probe_result_fails_closed_for_google_session_only():
     assert auth_state == "unauthenticated"
     assert needs_handoff is True
     assert blocked_reason == "login_wall"
+
+
+@pytest.mark.asyncio
+async def test_emit_research_event_skips_when_ingestion_still_running(monkeypatch):
+    task_id = str(uuid4())
+    business_profile_id = str(uuid4())
+    mock_send = AsyncMock()
+
+    monkeypatch.setattr(choreo, "send", mock_send)
+    monkeypatch.setattr(
+        "app.services.choreo_worker._task_marked_skip_research",
+        AsyncMock(return_value=False),
+    )
+    monkeypatch.setattr(
+        "app.services.choreo_worker._task_has_active_ingestion_run",
+        AsyncMock(return_value=True),
+    )
+
+    await emit_research_event(task_id, business_profile_id, db=object())
+
+    mock_send.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_emit_research_event_enqueues_when_ingestion_not_running(monkeypatch):
+    task_id = str(uuid4())
+    business_profile_id = str(uuid4())
+    mock_send = AsyncMock()
+
+    monkeypatch.setattr(choreo, "send", mock_send)
+    monkeypatch.setattr(
+        "app.services.choreo_worker._task_marked_skip_research",
+        AsyncMock(return_value=False),
+    )
+    monkeypatch.setattr(
+        "app.services.choreo_worker._task_has_active_ingestion_run",
+        AsyncMock(return_value=False),
+    )
+
+    await emit_research_event(task_id, business_profile_id, db=object())
+
+    mock_send.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_emit_research_event_skips_when_task_marked_skip_research(monkeypatch):
+    task_id = str(uuid4())
+    business_profile_id = str(uuid4())
+    mock_send = AsyncMock()
+
+    monkeypatch.setattr(choreo, "send", mock_send)
+    monkeypatch.setattr(
+        "app.services.choreo_worker._task_marked_skip_research",
+        AsyncMock(return_value=True),
+    )
+    monkeypatch.setattr(
+        "app.services.choreo_worker._task_has_active_ingestion_run",
+        AsyncMock(return_value=False),
+    )
+
+    await emit_research_event(task_id, business_profile_id, db=object())
+
+    mock_send.assert_not_called()

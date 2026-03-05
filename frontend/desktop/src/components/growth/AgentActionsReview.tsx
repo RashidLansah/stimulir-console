@@ -185,7 +185,7 @@ function ActionCard({ action, onApprove, onReject, isProcessing, isSelected, onT
 
       {/* Expanded details */}
       {expanded && (
-        <div className="p-4 bg-secondary/30 space-y-4">
+        <div className="p-4 bg-card border border-border rounded-lg space-y-4">
           {/* Reasoning */}
           {action.reasoning && (
             <div>
