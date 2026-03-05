@@ -43,9 +43,12 @@ const getActiveCorePlanId = (customer: Record<string, unknown> | null): string |
 
 const formatPreviewTotal = (total?: number, currency?: string): string | null => {
   if (typeof total !== 'number' || Number.isNaN(total)) return null;
-  const safeCurrency = String(currency || 'USD').trim().toUpperCase() || 'USD';
+  const safeCurrency = String(currency || 'GBP').trim().toUpperCase() || 'GBP';
   try {
-    return new Intl.NumberFormat(undefined, { style: 'currency', currency: safeCurrency }).format(total);
+    return new Intl.NumberFormat(safeCurrency === 'GBP' ? 'en-GB' : undefined, {
+      style: 'currency',
+      currency: safeCurrency,
+    }).format(total);
   } catch {
     return `${safeCurrency} ${total.toFixed(2)}`;
   }
@@ -58,11 +61,23 @@ const getRecurringPriceLabel = (product: BillingProduct | null): string | null =
     return Number.isFinite(amount) && amount > 0;
   });
   if (!priceItem) return null;
+
+  const display = priceItem.display;
+  if (display && typeof display === 'object' && !Array.isArray(display)) {
+    const primaryText = (display as Record<string, unknown>).primary_text;
+    const secondaryText = (display as Record<string, unknown>).secondary_text;
+    const primary = typeof primaryText === 'string' ? primaryText.trim() : '';
+    const secondary = typeof secondaryText === 'string' ? secondaryText.trim() : '';
+    if (primary && secondary) return `${primary} ${secondary}`;
+    if (primary) return primary;
+  }
+
   const amount = Number(priceItem.price);
   const interval = String(priceItem.interval || '').toLowerCase();
   const cycle = interval === 'year' ? 'year' : interval === 'month' ? 'month' : interval;
-  if (!cycle) return `$${amount.toLocaleString()}`;
-  return `$${amount.toLocaleString()} / ${cycle}`;
+  const formatted = new Intl.NumberFormat('en-GB', { style: 'currency', currency: 'GBP' }).format(amount);
+  if (!cycle) return formatted;
+  return `${formatted} / ${cycle}`;
 };
 
 export function SignupPlanSelection() {

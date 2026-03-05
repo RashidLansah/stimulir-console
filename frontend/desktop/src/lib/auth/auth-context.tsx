@@ -176,6 +176,7 @@ interface AuthContextType {
   signUpWithPassword: (
     email: string,
     password: string,
+    fullName: string,
     signupBusinessName: string,
     signupIndustry: string,
     signupJobRole: string,
@@ -457,6 +458,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const signUpWithPassword = async (
     email: string,
     password: string,
+    fullName: string,
     signupBusinessName: string,
     signupIndustry: string,
     signupJobRole: string,
@@ -472,6 +474,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         options: {
             emailRedirectTo: redirectTo,
             data: {
+              full_name: fullName.trim(),
+              name: fullName.trim(),
               signup_business_name: signupBusinessName.trim(),
               signup_industry: signupIndustry.trim(),
               signup_job_role: signupJobRole.trim(),

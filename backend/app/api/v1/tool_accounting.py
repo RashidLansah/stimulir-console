@@ -172,13 +172,10 @@ async def callback(provider: str, request: Request):
             f"/internal/oauth/{provider}/exchange",
             json_body={"callback_url": callback_url},
         )
-        connection_id = str(result.get("business_profile_id") or "")
         params = {
             "provider": provider,
             "status": "success",
         }
-        if connection_id:
-            params["connection_id"] = connection_id
         q = urllib.parse.urlencode(params)
     except Exception as e:
         q = urllib.parse.urlencode(

@@ -915,10 +915,11 @@ async def handle_oauth_callback(
     if existing_active:
         existing_source = _connection_source(existing_active)
         if existing_source == source:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=f"You already have an active {provider} integration for this business.",
-            )
+            return {
+                "message": "Connection already active",
+                "connection_id": str(existing_active.id),
+                "source": existing_source,
+            }
 
         # Source switch migration: retire stale active row from the previous source
         # so the user can reconnect on the newly selected source in one pass.
@@ -951,20 +952,46 @@ async def handle_oauth_callback(
             )
 
         found_connection_id = f"tool_accounting:{provider}:{expected_end_user_id}"
-        db_connection = NangoConnection(
-            business_profile_id=business_profile_id,
-            provider=provider,
-            connection_id=found_connection_id,
-            tenant_id=oauth_status.get("tenant_id"),
-            tenant_name=oauth_status.get("tenant_name"),
-            status=ConnectionStatus.ACTIVE.value,
-            enabled=True,
-            connected_by=user_uuid,
-            connected_at=datetime.utcnow(),
-            sync_frequency="manual",
-            enabled_syncs=["bank-transactions", "invoices"],
+        existing_row_result = await db.execute(
+            select(NangoConnection).where(NangoConnection.connection_id == found_connection_id)
         )
-        db.add(db_connection)
+        existing_row = existing_row_result.scalar_one_or_none()
+        if existing_row:
+            if existing_row.provider != provider or existing_row.business_profile_id != business_profile_id:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Connection identifier is already linked to a different provider/business context.",
+                )
+            db_connection = existing_row
+            db_connection.tenant_id = oauth_status.get("tenant_id")
+            db_connection.tenant_name = oauth_status.get("tenant_name")
+            db_connection.status = ConnectionStatus.ACTIVE.value
+            db_connection.enabled = True
+            db_connection.connected_by = user_uuid
+            db_connection.connected_at = datetime.utcnow()
+            db_connection.disconnected_at = None
+            db_connection.disconnected_by = None
+            db_connection.error_message = None
+            db_connection.error_code = None
+            db_connection.sync_frequency = "manual"
+            db_connection.enabled_syncs = ["bank-transactions", "invoices"]
+            db_connection.updated_at = datetime.utcnow()
+            db.add(db_connection)
+        else:
+            db_connection = NangoConnection(
+                business_profile_id=business_profile_id,
+                provider=provider,
+                connection_id=found_connection_id,
+                tenant_id=oauth_status.get("tenant_id"),
+                tenant_name=oauth_status.get("tenant_name"),
+                status=ConnectionStatus.ACTIVE.value,
+                enabled=True,
+                connected_by=user_uuid,
+                connected_at=datetime.utcnow(),
+                sync_frequency="manual",
+                enabled_syncs=["bank-transactions", "invoices"],
+            )
+            db.add(db_connection)
 
         await log_audit(
             db=db,
@@ -1041,20 +1068,46 @@ async def handle_oauth_callback(
                 # Non-fatal.
                 pass
 
-        db_connection = NangoConnection(
-            business_profile_id=business_profile_id,
-            provider=provider,
-            connection_id=found_connection_id,
-            tenant_id=tenant_id,
-            tenant_name=tenant_name,
-            status=ConnectionStatus.ACTIVE.value,
-            enabled=True,
-            connected_by=user_uuid,
-            connected_at=datetime.utcnow(),
-            sync_frequency="realtime",
-            enabled_syncs=["bank-transactions"],
+        existing_row_result = await db.execute(
+            select(NangoConnection).where(NangoConnection.connection_id == found_connection_id)
         )
-        db.add(db_connection)
+        existing_row = existing_row_result.scalar_one_or_none()
+        if existing_row:
+            if existing_row.provider != provider or existing_row.business_profile_id != business_profile_id:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Connection identifier is already linked to a different provider/business context.",
+                )
+            db_connection = existing_row
+            db_connection.tenant_id = tenant_id
+            db_connection.tenant_name = tenant_name
+            db_connection.status = ConnectionStatus.ACTIVE.value
+            db_connection.enabled = True
+            db_connection.connected_by = user_uuid
+            db_connection.connected_at = datetime.utcnow()
+            db_connection.disconnected_at = None
+            db_connection.disconnected_by = None
+            db_connection.error_message = None
+            db_connection.error_code = None
+            db_connection.sync_frequency = "realtime"
+            db_connection.enabled_syncs = ["bank-transactions"]
+            db_connection.updated_at = datetime.utcnow()
+            db.add(db_connection)
+        else:
+            db_connection = NangoConnection(
+                business_profile_id=business_profile_id,
+                provider=provider,
+                connection_id=found_connection_id,
+                tenant_id=tenant_id,
+                tenant_name=tenant_name,
+                status=ConnectionStatus.ACTIVE.value,
+                enabled=True,
+                connected_by=user_uuid,
+                connected_at=datetime.utcnow(),
+                sync_frequency="realtime",
+                enabled_syncs=["bank-transactions"],
+            )
+            db.add(db_connection)
 
         await log_audit(
             db=db,

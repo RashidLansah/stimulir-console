@@ -666,8 +666,24 @@ export function BusinessProfileEditor({
       }
     };
 
+    const isAccountingFlowPending = () => {
+      if (!accountingFlowKey) return true;
+      try {
+        return Boolean(localStorage.getItem(accountingFlowKey));
+      } catch {
+        return true;
+      }
+    };
+
     const finalizeConnection = async (connectionId: string) => {
       if (hasCompleted) return;
+      // OAuth callback event handler may have already finished and cleared the flow.
+      if (!isAccountingFlowPending()) {
+        hasCompleted = true;
+        cleanup();
+        setConnecting(false);
+        return;
+      }
       hasCompleted = true;
       cleanup();
 
@@ -752,6 +768,12 @@ export function BusinessProfileEditor({
       // Poll for connection completion (in case webhook creates it)
       pollInterval = setInterval(async () => {
         if (hasCompleted) return;
+        if (!isAccountingFlowPending()) {
+          hasCompleted = true;
+          cleanup();
+          setConnecting(false);
+          return;
+        }
         try {
           const checkRes = await apiClient.get('/api/v1/integrations', {
             params: { business_profile_id: profile.id, scope: 'mine' }
@@ -777,6 +799,12 @@ export function BusinessProfileEditor({
       // Stop polling after 2 minutes
       timeoutId = setTimeout(() => {
         if (!hasCompleted) {
+          if (!isAccountingFlowPending()) {
+            hasCompleted = true;
+            cleanup();
+            setConnecting(false);
+            return;
+          }
           cleanup();
           clearAccountingFlow();
           setConnecting(false);
@@ -786,6 +814,12 @@ export function BusinessProfileEditor({
 
       // When window closes, try to finalize the connection
       windowCheck = setInterval(() => {
+        if (!isAccountingFlowPending()) {
+          hasCompleted = true;
+          cleanup();
+          setConnecting(false);
+          return;
+        }
         if (oauthWindow?.closed && !hasCompleted) {
           // Give Nango a moment to process, then finalize
           setTimeout(() => {
@@ -1006,6 +1040,7 @@ export function BusinessProfileEditor({
         if (source && source !== 'business_profile_editor') return;
         clearMailOAuthPolling();
         closeMailPopup();
+        let callbackErrorMessage: string | null = null;
         if (providerKey && connId) {
           try {
             await apiClient.post('/api/v1/integrations/callback', null, {
@@ -1015,14 +1050,25 @@ export function BusinessProfileEditor({
                 business_profile_id: profile.id,
               },
             });
-          } catch {
-            // verification can still complete asynchronously
+          } catch (error: any) {
+            callbackErrorMessage = error?.response?.data?.detail || error?.message || null;
           }
         }
-        await fetchIntegrationData();
+        const checkRes = await apiClient.get('/api/v1/integrations', {
+          params: { business_profile_id: profile.id, scope: 'mine' },
+        });
+        const nextRows = (checkRes.data || []) as Integration[];
+        setAccountingIntegrations(nextRows);
+        const connected = providerKey
+          ? nextRows.some((i) => i.provider === providerKey && i.status !== 'disconnected')
+          : false;
         setConnecting(false);
         setConnectingMailProvider(null);
-        addToast('Integration connected. Status refreshed.', 'success');
+        if (connected) {
+          addToast('Integration connected. Status refreshed.', 'success');
+        } else {
+          addToast(callbackErrorMessage || 'Connection may have failed. Please try again.', 'error');
+        }
         if (accountingFlowKey) {
           try {
             localStorage.removeItem(accountingFlowKey);

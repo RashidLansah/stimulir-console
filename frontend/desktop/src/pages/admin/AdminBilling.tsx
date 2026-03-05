@@ -76,9 +76,12 @@ const formatEventTimestamp = (event: Record<string, unknown>): string => {
 
 const formatPreviewTotal = (total?: number, currency?: string): string | null => {
   if (typeof total !== 'number' || Number.isNaN(total)) return null;
-  const safeCurrency = String(currency || 'USD').trim().toUpperCase() || 'USD';
+  const safeCurrency = String(currency || 'GBP').trim().toUpperCase() || 'GBP';
   try {
-    return new Intl.NumberFormat(undefined, { style: 'currency', currency: safeCurrency }).format(total);
+    return new Intl.NumberFormat(safeCurrency === 'GBP' ? 'en-GB' : undefined, {
+      style: 'currency',
+      currency: safeCurrency,
+    }).format(total);
   } catch {
     return `${safeCurrency} ${total.toFixed(2)}`;
   }

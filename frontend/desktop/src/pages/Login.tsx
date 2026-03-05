@@ -14,6 +14,7 @@ export function Login() {
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [signupEmailSentTo, setSignupEmailSentTo] = useState<string | null>(null);
+  const [fullName, setFullName] = useState('');
   const [signupBusinessName, setSignupBusinessName] = useState('');
   const [signupIndustry, setSignupIndustry] = useState('');
   const [signupJobRole, setSignupJobRole] = useState('');
@@ -89,6 +90,7 @@ export function Login() {
         await signUpWithPassword(
           trimmedEmail,
           password,
+          fullName.trim(),
           signupBusinessName.trim(),
           signupIndustry.trim(),
           signupJobRole.trim(),
@@ -177,6 +179,7 @@ export function Login() {
                   setIsSignUp(false);
                   setIsMagicLink(false);
                   setError(null);
+                  setFullName('');
                 }}
                 className="text-primary text-sm hover:underline"
               >
@@ -255,6 +258,22 @@ export function Login() {
             </div>
 
             <form onSubmit={isMagicLink ? handleMagicLinkLogin : handlePasswordAuth} className="space-y-4">
+              {isSignUp && (
+                <div>
+                  <label className="block text-sm font-medium text-foreground mb-1.5">
+                    Full Name
+                  </label>
+                  <input
+                    type="text"
+                    value={fullName}
+                    onChange={(e) => setFullName(e.target.value)}
+                    className="w-full px-4 py-2.5 bg-secondary/50 border border-border rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/50 transition-all"
+                    placeholder="Jane Doe"
+                    required={isSignUp}
+                  />
+                </div>
+              )}
+
               <div>
                 <label className="block text-sm font-medium text-foreground mb-1.5">
                   Email
@@ -375,6 +394,7 @@ export function Login() {
                   setIsMagicLink(!isMagicLink);
                   setError(null);
                   setSignupEmailSentTo(null);
+                  setFullName('');
                   setSignupBusinessName('');
                   setSignupIndustry('');
                   setSignupJobRole('');
@@ -391,6 +411,7 @@ export function Login() {
                     setIsSignUp(!isSignUp);
                     setError(null);
                     setSignupEmailSentTo(null);
+                    setFullName('');
                     setSignupBusinessName('');
                     setSignupIndustry('');
                     setSignupJobRole('');

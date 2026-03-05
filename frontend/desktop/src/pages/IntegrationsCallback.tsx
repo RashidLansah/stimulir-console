@@ -74,15 +74,20 @@ export function IntegrationsCallback() {
             return_to: returnTo,
             pending_id: pendingId,
           };
+          const oauthSuccessEvent = publishOAuthEvent({
+            type: 'OAUTH_SUCCESS',
+            connection_id: connectionId || undefined,
+            ...payloadBase,
+          });
+          const mcpSuccessEvent = publishOAuthEvent({
+            type: 'MCP_OAUTH_SUCCESS',
+            ...payloadBase,
+          });
           if (window.opener) {
-            publishOAuthEvent({
-              type: 'OAUTH_SUCCESS',
-              connection_id: connectionId || undefined,
-              ...payloadBase,
-            });
             window.opener.postMessage(
               {
                 type: 'OAUTH_SUCCESS',
+                event_id: oauthSuccessEvent.event_id,
                 connectionId: connectionId || undefined,
                 provider,
                 source,
@@ -92,14 +97,11 @@ export function IntegrationsCallback() {
               },
               window.location.origin
             );
-            publishOAuthEvent({
-              type: 'MCP_OAUTH_SUCCESS',
-              ...payloadBase,
-            });
             window.opener.postMessage(
               {
                 // Back-compat: older listeners used ENGINEERING_OAUTH_*.
                 type: 'MCP_OAUTH_SUCCESS',
+                event_id: mcpSuccessEvent.event_id,
                 provider,
                 source,
                 businessProfileId,
@@ -110,15 +112,6 @@ export function IntegrationsCallback() {
             );
             navigateBackToReturn();
           } else {
-            publishOAuthEvent({
-              type: 'OAUTH_SUCCESS',
-              connection_id: connectionId || undefined,
-              ...payloadBase,
-            });
-            publishOAuthEvent({
-              type: 'MCP_OAUTH_SUCCESS',
-              ...payloadBase,
-            });
             navigateBackToReturn();
           }
           return;
@@ -134,11 +127,11 @@ export function IntegrationsCallback() {
           pending_id: pendingId,
           error: errorDescription || error || 'Authorization failed',
         };
-        publishOAuthEvent({
+        const oauthErrorEvent = publishOAuthEvent({
           type: 'OAUTH_ERROR',
           ...payloadBase,
         });
-        publishOAuthEvent({
+        const mcpErrorEvent = publishOAuthEvent({
           type: 'MCP_OAUTH_ERROR',
           ...payloadBase,
         });
@@ -146,6 +139,7 @@ export function IntegrationsCallback() {
           window.opener.postMessage(
             {
               type: 'OAUTH_ERROR',
+              event_id: oauthErrorEvent.event_id,
               error: errorDescription || error || 'Authorization failed',
               provider,
               source,
@@ -158,6 +152,7 @@ export function IntegrationsCallback() {
           window.opener.postMessage(
             {
               type: 'MCP_OAUTH_ERROR',
+              event_id: mcpErrorEvent.event_id,
               provider,
               error: errorDescription || error || 'Authorization failed',
               source,
@@ -177,7 +172,7 @@ export function IntegrationsCallback() {
         // OAuth failed
         setStatus('error');
         setMessage(errorDescription || error || 'Authorization failed');
-        publishOAuthEvent({
+        const oauthErrorEvent = publishOAuthEvent({
           type: 'OAUTH_ERROR',
           error: errorDescription || error || 'Authorization failed',
           provider: provider || undefined,
@@ -191,6 +186,7 @@ export function IntegrationsCallback() {
         if (window.opener) {
           window.opener.postMessage({
             type: 'OAUTH_ERROR',
+            event_id: oauthErrorEvent.event_id,
             error: errorDescription || error,
             provider,
             source,
@@ -208,7 +204,7 @@ export function IntegrationsCallback() {
         // OAuth successful
         setStatus('success');
         setMessage('Connection successful! This window will close automatically.');
-        publishOAuthEvent({
+        const oauthSuccessEvent = publishOAuthEvent({
           type: 'OAUTH_SUCCESS',
           connection_id: connectionId,
           provider: provider || undefined,
@@ -222,6 +218,7 @@ export function IntegrationsCallback() {
         if (window.opener) {
           window.opener.postMessage({
             type: 'OAUTH_SUCCESS',
+            event_id: oauthSuccessEvent.event_id,
             connectionId,
             provider,
             source,
