@@ -563,6 +563,19 @@ def _is_ingestion_retryable_infra_error(ingestion_result: Dict[str, Any]) -> boo
     result_meta = ingestion_result.get("result_meta")
     if not isinstance(result_meta, dict):
         return False
+    decision_meta = result_meta.get("decision")
+    if isinstance(decision_meta, dict) and "mail_infra_hard_error" in decision_meta:
+        hard_flag = decision_meta.get("mail_infra_hard_error")
+        if isinstance(hard_flag, bool):
+            return hard_flag
+        if isinstance(hard_flag, (int, float)):
+            return bool(hard_flag)
+        if isinstance(hard_flag, str):
+            normalized = hard_flag.strip().lower()
+            if normalized in {"1", "true", "yes", "y"}:
+                return True
+            if normalized in {"0", "false", "no", "n", ""}:
+                return False
     mail_meta = result_meta.get("mail")
     if not isinstance(mail_meta, dict):
         return False

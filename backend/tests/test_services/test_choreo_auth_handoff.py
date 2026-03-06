@@ -129,6 +129,44 @@ def test_is_ingestion_retryable_infra_error_ignores_clean_no_match():
     assert _is_ingestion_retryable_infra_error(ingestion_result) is False
 
 
+def test_is_ingestion_retryable_infra_error_uses_hard_flag_false_from_decision():
+    ingestion_result = {
+        "status": "no_match",
+        "result_meta": {
+            "decision": {"mail_infra_hard_error": False},
+            "mail": {
+                "providers": {
+                    "gmail": {
+                        "status": "infra_error",
+                        "query_attempts": [
+                            {"status": "infra_error", "error": "Server error 502 Bad Gateway"},
+                        ],
+                    }
+                }
+            },
+        },
+    }
+    assert _is_ingestion_retryable_infra_error(ingestion_result) is False
+
+
+def test_is_ingestion_retryable_infra_error_uses_hard_flag_true_from_decision():
+    ingestion_result = {
+        "status": "no_match",
+        "result_meta": {
+            "decision": {"mail_infra_hard_error": True},
+            "mail": {
+                "providers": {
+                    "gmail": {
+                        "status": "ok",
+                        "query_attempts": [{"status": "ok", "error": None}],
+                    }
+                }
+            },
+        },
+    }
+    assert _is_ingestion_retryable_infra_error(ingestion_result) is True
+
+
 def test_extract_research_auth_handoff_signal_detects_auth_wall_from_success_output():
     research_result = {
         "success": True,

@@ -1325,6 +1325,52 @@ def test_ingestion_decision_marks_mail_infra_error_as_retryable_signal():
     )
 
     assert decision["mail_infra_error"] is True
+    assert decision["mail_infra_hard_error"] is True
     assert "mail_infra_error" in decision["decision_reason"]
+    assert "mail_infra_hard" in decision["decision_reason"]
     assert decision["invoice_found"] is False
     assert "ingestion_retryable_error" in decision["aggregated_result"]["suggested_tags"]
+
+
+def test_ingestion_decision_does_not_mark_retryable_when_mail_has_successful_attempt():
+    result_meta = {
+        "mail": {
+            "providers": {
+                "gmail": {
+                    "status": "infra_error",
+                    "matches": 0,
+                    "attachments": 0,
+                    "relevant_matches": 0,
+                    "relevant_attachments": 0,
+                    "amount_exact_matches": 0,
+                    "amount_near_matches": 0,
+                    "candidate_amounts": [],
+                    "fx_instances": [],
+                    "query_attempts": [
+                        {
+                            "status": "ok",
+                            "matches": 0,
+                        },
+                        {
+                            "status": "infra_error",
+                            "error": "HTTP/1.1 502 Bad Gateway",
+                        },
+                    ],
+                }
+            }
+        },
+        "accounting": {"matched": False},
+        "doccli": {"found": False},
+    }
+
+    decision = _build_ingestion_decision(
+        extracted={"amount": "90.00", "currency": "GBP"},
+        result_meta=result_meta,
+        evidence_doc_ids=[],
+    )
+
+    assert decision["mail_infra_error"] is True
+    assert decision["mail_infra_hard_error"] is False
+    assert "mail_infra_error" in decision["decision_reason"]
+    assert "mail_infra_hard" not in decision["decision_reason"]
+    assert "ingestion_retryable_error" not in decision["aggregated_result"]["suggested_tags"]

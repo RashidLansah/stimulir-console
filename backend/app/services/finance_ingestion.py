@@ -2497,6 +2497,7 @@ def _build_ingestion_decision(
     amount_exact_matches = 0
     amount_near_matches = 0
     mail_infra_error = False
+    mail_success_attempts = 0
     fx_instances: list[dict[str, Any]] = []
     candidate_amounts: list[float] = []
     fx_seen: set[str] = set()
@@ -2528,6 +2529,8 @@ def _build_ingestion_decision(
         status_value = _to_text(data.get("status")).lower()
         if status_value in {"infra_error", "transient_error"}:
             mail_infra_error = True
+        elif status_value in {"ok", "success"}:
+            mail_success_attempts += 1
         attempts = data.get("query_attempts")
         if isinstance(attempts, list):
             for attempt in attempts:
@@ -2537,6 +2540,8 @@ def _build_ingestion_decision(
                 if attempt_status in {"infra_error", "transient_error"}:
                     mail_infra_error = True
                     continue
+                if attempt_status in {"ok", "success"}:
+                    mail_success_attempts += 1
                 error_text = _to_text(attempt.get("error")).lower()
                 if any(
                     token in error_text
@@ -2604,6 +2609,12 @@ def _build_ingestion_decision(
         or (fx_instances and total_matches > 0)
         or accounting_matched
     )
+    mail_infra_hard_error = bool(
+        mail_infra_error
+        and mail_success_attempts <= 0
+        and not invoice_found
+        and not invoice_extracted
+    )
 
     confidence = 0.0
     if invoice_found:
@@ -2624,7 +2635,7 @@ def _build_ingestion_decision(
         confidence += 0.04
     if fx_instances:
         confidence += 0.03
-    if mail_infra_error:
+    if mail_infra_hard_error:
         confidence = min(confidence, 0.15)
     if len(evidence_doc_ids) >= 3:
         confidence += 0.05
@@ -2663,6 +2674,8 @@ def _build_ingestion_decision(
         reason_bits.append("fx_signal")
     if mail_infra_error:
         reason_bits.append("mail_infra_error")
+    if mail_infra_hard_error:
+        reason_bits.append("mail_infra_hard")
     decision_reason = ",".join(reason_bits) if reason_bits else "no_evidence"
 
     if invoice_extracted and (has_invoice_details or amount_exact_matches > 0):
@@ -2686,7 +2699,7 @@ def _build_ingestion_decision(
         tags.append("context_found")
     if not invoice_found:
         tags.append("needs_context")
-    if mail_infra_error:
+    if mail_infra_hard_error:
         tags.append("ingestion_retryable_error")
 
     aggregated_result = {
@@ -2704,6 +2717,8 @@ def _build_ingestion_decision(
         "candidate_amounts": deduped_candidate_amounts[:5],
         "fx_instances": fx_instances[:5],
         "mail_infra_error": mail_infra_error,
+        "mail_infra_hard_error": mail_infra_hard_error,
+        "mail_success_attempts": mail_success_attempts,
         "source": "ingestion_agent",
     }
 
@@ -2718,6 +2733,8 @@ def _build_ingestion_decision(
         "candidate_amounts": deduped_candidate_amounts[:5],
         "fx_instances": fx_instances[:5],
         "mail_infra_error": mail_infra_error,
+        "mail_infra_hard_error": mail_infra_hard_error,
+        "mail_success_attempts": mail_success_attempts,
         "aggregated_result": aggregated_result,
     }
 
@@ -4474,13 +4491,15 @@ async def run_ingestion_for_task(db: AsyncSession, *, task_id: str, business_pro
             "candidate_amounts": decision.get("candidate_amounts") or [],
             "fx_instances": decision.get("fx_instances") or [],
             "mail_infra_error": bool(decision.get("mail_infra_error")),
+            "mail_infra_hard_error": bool(decision.get("mail_infra_hard_error")),
+            "mail_success_attempts": int(decision.get("mail_success_attempts") or 0),
             "aggregated_result": decision["aggregated_result"],
         }
 
         status = "completed" if (decision["invoice_found"] or result_meta["accounting"]["matched"]) else "no_match"
         if (
             status == "no_match"
-            and bool(decision.get("mail_infra_error"))
+            and bool(decision.get("mail_infra_hard_error"))
         ):
             status = "infra_error"
         extracted["ingestion_status"] = status
@@ -4495,6 +4514,8 @@ async def run_ingestion_for_task(db: AsyncSession, *, task_id: str, business_pro
         extracted["ingestion_candidate_amounts"] = decision.get("candidate_amounts") or []
         extracted["ingestion_fx_instances"] = decision.get("fx_instances") or []
         extracted["ingestion_mail_infra_error"] = bool(decision.get("mail_infra_error"))
+        extracted["ingestion_mail_infra_hard_error"] = bool(decision.get("mail_infra_hard_error"))
+        extracted["ingestion_mail_success_attempts"] = int(decision.get("mail_success_attempts") or 0)
         extracted["ingestion_aggregated_result"] = decision["aggregated_result"]
 
         task.extracted_data = extracted
@@ -4517,6 +4538,8 @@ async def run_ingestion_for_task(db: AsyncSession, *, task_id: str, business_pro
             "invoice_found": decision["invoice_found"],
             "invoice_extracted": decision["invoice_extracted"],
             "mail_infra_error": bool(decision.get("mail_infra_error")),
+            "mail_infra_hard_error": bool(decision.get("mail_infra_hard_error")),
+            "mail_success_attempts": int(decision.get("mail_success_attempts") or 0),
             "aggregated_result": decision["aggregated_result"],
         }
     except Exception as exc:
