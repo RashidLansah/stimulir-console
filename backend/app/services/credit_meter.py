@@ -151,7 +151,7 @@ async def guard_cloud_query_credits(
 ) -> T | None:
     customer_id = str(charge.customer_id or "").strip()
     if not customer_id:
-        return on_limit_reached("Missing billing context.business_profile_id")
+        return None
 
     try:
         allowed, reason = await check_credits_access(

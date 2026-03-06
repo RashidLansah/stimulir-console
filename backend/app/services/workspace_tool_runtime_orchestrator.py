@@ -493,7 +493,7 @@ class WorkspaceToolRuntimeOrchestrator:
                 yield line
 
         business_profile_id = self._resolve_business_profile_id(context)
-        if business_profile_id is None:
+        if should_use_sandbox_stream and business_profile_id is None:
             yield self._sse(
                 {
                     "type": "error",
@@ -507,7 +507,7 @@ class WorkspaceToolRuntimeOrchestrator:
         user_id = UUID(str(current_user["id"]))
         chat_session_id = self._resolve_chat_session_id(context, domain=domain)
         workspace_path = self._resolve_workspace_path(context)
-        customer_id = str(business_profile_id)
+        customer_id = str(business_profile_id) if business_profile_id is not None else ""
         customer_data = build_customer_data_from_user(current_user)
         run_domains = extract_run_domains(primary_domain=domain, context=context)
         domain_count = max(len(run_domains), 1)
@@ -517,35 +517,32 @@ class WorkspaceToolRuntimeOrchestrator:
             domain_count=domain_count,
         )
 
-        try:
-            allowed, reason = await self._check_credits_access(
-                customer_id=customer_id,
-                current_user=current_user,
-                required_balance=preflight_cost.total_credits,
-                customer_data=customer_data,
-            )
-        except AutumnError as exc:
-            yield self._sse(
-                {
-                    "type": "error",
-                    "error": f"Billing check failed: {exc.message}",
-                    "error_code": "billing_check_failed",
-                }
-            )
-            yield self._sse({"type": "done"})
-            return
-
-        if not allowed:
-            yield self._sse(
-                {
-                    "type": "error",
-                    "error": reason
-                    or f"Credit limit reached for this billing plan (requires {preflight_cost.total_credits} credits to start run)",
-                    "error_code": "billing_limit_reached",
-                }
-            )
-            yield self._sse({"type": "done"})
-            return
+        if customer_id:
+            try:
+                allowed, reason = await self._check_credits_access(
+                    customer_id=customer_id,
+                    current_user=current_user,
+                    required_balance=preflight_cost.total_credits,
+                    customer_data=customer_data,
+                )
+                if not allowed:
+                    yield self._sse(
+                        {
+                            "type": "error",
+                            "error": reason
+                            or f"Credit limit reached for this billing plan (requires {preflight_cost.total_credits} credits to start run)",
+                            "error_code": "billing_limit_reached",
+                        }
+                    )
+                    yield self._sse({"type": "done"})
+                    return
+            except AutumnError as exc:
+                logger.warning(
+                    "Billing check failed; continuing without preflight enforcement customer_id=%s chat_session_id=%s: %s",
+                    customer_id,
+                    chat_session_id,
+                    exc.message,
+                )
 
         run_started_at = time.monotonic()
         deterministic_tool_action_count = len(tool_intents)
@@ -884,21 +881,22 @@ class WorkspaceToolRuntimeOrchestrator:
                 tool_action_count=total_tool_actions,
                 domain_count=domain_count,
             )
-            try:
-                await self._track_credits_usage(
-                    customer_id=customer_id,
-                    value=run_cost.total_credits,
-                    current_user=current_user,
-                    customer_data=customer_data,
-                )
-            except AutumnError as exc:
-                logger.warning(
-                    "Autumn credit track failed customer_id=%s chat_session_id=%s credits=%s: %s",
-                    customer_id,
-                    chat_session_id,
-                    run_cost.total_credits,
-                    exc.message,
-                )
+            if customer_id:
+                try:
+                    await self._track_credits_usage(
+                        customer_id=customer_id,
+                        value=run_cost.total_credits,
+                        current_user=current_user,
+                        customer_data=customer_data,
+                    )
+                except AutumnError as exc:
+                    logger.warning(
+                        "Autumn credit track failed customer_id=%s chat_session_id=%s credits=%s: %s",
+                        customer_id,
+                        chat_session_id,
+                        run_cost.total_credits,
+                        exc.message,
+                    )
 
         yield self._sse({"type": "done"})
 

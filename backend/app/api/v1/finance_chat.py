@@ -1,6 +1,7 @@
 """Finance/Accounting chat endpoints isolated from growth engine routes."""
 
 import json
+import inspect
 import logging
 import os
 import re
@@ -55,7 +56,18 @@ def _is_llm_ready() -> bool:
     # without reloading settings.
     if not (os.getenv("HYBRIE_API_KEY") or "").strip():
         return False
-    return bool(get_growth_llm().is_configured())
+    checker = getattr(get_growth_llm(), "is_configured", None)
+    if checker is None:
+        return False
+    if inspect.iscoroutinefunction(checker):
+        return True
+    configured = checker()
+    if inspect.isawaitable(configured):
+        close = getattr(configured, "close", None)
+        if callable(close):
+            close()
+        return True
+    return bool(configured)
 
 
 def _build_session_summary_fallback(user_content: str, assistant_content: str) -> Dict[str, str]:

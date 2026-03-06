@@ -119,6 +119,37 @@ def _normalize_sync_fields_from_invoice_evidence(task_data: Dict[str, Any]) -> D
     if invoice_candidate:
         _apply_invoice_fields_to_extracted_data(normalized, invoice_candidate)
 
+    line_items = normalized.get("line_items")
+    first_line_item = line_items[0] if isinstance(line_items, list) and line_items else None
+    if isinstance(first_line_item, dict):
+        if not normalized.get("account_code"):
+            account_code = str(first_line_item.get("account_code") or "").strip()
+            if account_code:
+                normalized["account_code"] = account_code
+        if not normalized.get("tax_code"):
+            tax_code = str(first_line_item.get("tax_code") or first_line_item.get("tax_type") or "").strip()
+            if tax_code:
+                normalized["tax_code"] = tax_code
+
+    accounting_meta = (((normalized.get("ingestion_result_meta") or {}).get("accounting") or {})
+                       if isinstance(normalized.get("ingestion_result_meta"), dict)
+                       else {})
+    if isinstance(accounting_meta, dict):
+        if normalized.get("account_code") and not normalized.get("account_name"):
+            catalog = accounting_meta.get("account_code_catalog")
+            if isinstance(catalog, list):
+                code_lookup = str(normalized.get("account_code") or "").strip().lower()
+                for row in catalog:
+                    if not isinstance(row, dict):
+                        continue
+                    row_code = str(row.get("code") or "").strip().lower()
+                    if row_code and row_code == code_lookup:
+                        name = str(row.get("name") or "").strip()
+                        if name:
+                            normalized.setdefault("account_name", name)
+                            normalized.setdefault("category", name)
+                        break
+
     return normalized
 
 

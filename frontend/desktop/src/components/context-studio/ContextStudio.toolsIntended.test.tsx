@@ -3,6 +3,7 @@ import { render, screen } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { ContextStudio } from './ContextStudio';
 import { ToastProvider } from '@/components/ui/toaster';
+import { AppDialogProvider } from '@/components/ui/app-dialog';
 
 vi.mock('@/lib/hooks/useAgentChat', () => ({
   useAgentChat: vi.fn(() => ({
@@ -41,8 +42,30 @@ vi.mock('@/lib/auth/auth-context', () => ({
   })),
 }));
 
+vi.mock('@/lib/hooks/useBusinessAiAccess', () => ({
+  useBusinessAiAccess: vi.fn(() => ({
+    data: null,
+    getFeature: vi.fn(() => null),
+  })),
+}));
+
+vi.mock('@/components/brand/StimulirLogo', () => ({
+  StimulirLogo: () => null,
+}));
+
+vi.mock('@/lib/api/client', () => ({
+  default: {
+    get: vi.fn(async () => ({ data: { success: true, data: [] } })),
+    post: vi.fn(async () => ({ data: { success: true } })),
+  },
+}));
+
 describe('ContextStudio tool pin visibility', () => {
-  const renderStudio = (node: ReactNode) => render(<ToastProvider>{node}</ToastProvider>);
+  const renderStudio = (node: ReactNode) => render(
+    <ToastProvider>
+      <AppDialogProvider>{node}</AppDialogProvider>
+    </ToastProvider>
+  );
 
   it('does not render header badges for toolsIntended-only metadata', () => {
     renderStudio(
