@@ -45,6 +45,9 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks(id) {
+          if (id.includes('/node_modules/react/') || id.includes('/node_modules/react-dom/') || id.includes('/node_modules/scheduler/')) {
+            return 'vendor-react';
+          }
           if (id.includes('/src/pages/AdminDashboard') || id.includes('/src/pages/admin/') || id.includes('/src/components/admin/')) {
             return 'route-admin';
           }
