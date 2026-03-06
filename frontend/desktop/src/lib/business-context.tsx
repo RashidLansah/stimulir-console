@@ -1,5 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
-import { keepPreviousData, useQuery } from '@tanstack/react-query';
+import { useQuery } from '@tanstack/react-query';
 import { BusinessProfile } from '@/components/profile/BusinessProfileCard';
 import { fetchOpsBootstrap, type OpsDomain } from '@/lib/api/ops-bootstrap';
 import { useAuth } from './auth/auth-context';
@@ -54,7 +54,7 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
       month: monthScopeKeyFromStorage(),
       business_profile_id: requestedProfileId,
       skip: 0,
-      limit: 200,
+      limit: 50,
     } as const;
   }, [requestedProfileId, user]);
 
@@ -67,7 +67,6 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
       String(bootstrapParams?.business_profile_id || 'auto'),
     ],
     enabled: Boolean(user && bootstrapParams),
-    placeholderData: keepPreviousData,
     queryFn: async () => {
       if (!bootstrapParams) {
         throw new Error('Missing bootstrap parameters');
@@ -95,7 +94,7 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
 
       // Restore active profile from localStorage or pick the first one
       const savedProfileId = String(localStorage.getItem(ACTIVE_PROFILE_STORAGE_KEY) || '').trim();
-      const preferredId = String(response.data?.active_profile_id || savedProfileId || '').trim();
+      const preferredId = String(requestedProfileId || response.data?.active_profile_id || savedProfileId || '').trim();
       const preferredProfile = fetchedProfiles.find((p: BusinessProfile) => p.id === preferredId);
       if (response.data) {
         writeOpsBootstrapCaches(response.data);
@@ -169,8 +168,8 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
     writeOpsBootstrapCaches(bootstrapQuery.data);
 
     const preferredId = String(
-      bootstrapQuery.data.active_profile_id ||
       requestedProfileId ||
+      bootstrapQuery.data.active_profile_id ||
       localStorage.getItem(ACTIVE_PROFILE_STORAGE_KEY) ||
       ''
     ).trim();

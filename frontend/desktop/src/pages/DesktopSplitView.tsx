@@ -10,6 +10,7 @@ import { LiveButton, WorkerStatusPopover, type GrowthContextSelection } from '@/
 import { UserProfile } from '@/components/auth/UserProfile';
 import { BusinessSwitcher } from '@/components/profile/BusinessSwitcher';
 import { MonthYearSelector } from '@/components/layout/MonthYearSelector';
+import { DesktopHomeSnapshot } from '@/components/layout/DesktopHomeSnapshot';
 import { InboxPopover } from '@/components/inbox/InboxPopover';
 import { useToast } from '@/components/ui/toaster';
 import apiClient from '@/lib/api/client';
@@ -613,6 +614,30 @@ const DEFAULT_TASK_FILTERS = (): TaskFiltersState => ({
 });
 
 const VISIBILITY_RESUME_REFRESH_MS = 60_000;
+const INITIAL_TASK_PAGE_SIZE = 50;
+const REFRESH_TASK_PAGE_SIZE = 200;
+
+function scheduleAfterFirstPaint(callback: () => void): () => void {
+  if (typeof window === 'undefined') {
+    callback();
+    return () => {};
+  }
+
+  const requestIdle = typeof window.requestIdleCallback === 'function'
+    ? window.requestIdleCallback.bind(window)
+    : null;
+  const cancelIdle = typeof window.cancelIdleCallback === 'function'
+    ? window.cancelIdleCallback.bind(window)
+    : null;
+
+  if (requestIdle && cancelIdle) {
+    const idleId = requestIdle(callback, { timeout: 350 });
+    return () => cancelIdle(idleId);
+  }
+
+  const timeoutId = globalThis.setTimeout(callback, 80);
+  return () => globalThis.clearTimeout(timeoutId);
+}
 
 function defaultViewModeForDomain(opsDomain: OpsDomain): ViewMode {
   return opsDomain === 'engineering' || opsDomain === 'growth' ? 'kanban' : 'swipe';
@@ -1066,7 +1091,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
 
       if (opsDomain === 'growth') {
         // Growth API enforces limit <= 200; fetch in pages to avoid 422.
-        const pageSize = 200;
+        const pageSize = shouldLazyHydrateRemaining ? INITIAL_TASK_PAGE_SIZE : REFRESH_TASK_PAGE_SIZE;
         const fetchSignalsPage = async (offset: number) => {
           return (
             await signalsApi.list({
@@ -1157,7 +1182,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
       }
 
       // First paint uses bootstrap cache/first page, then lazily hydrates remaining pages.
-      const pageSize = 200;
+      const pageSize = shouldLazyHydrateRemaining ? INITIAL_TASK_PAGE_SIZE : REFRESH_TASK_PAGE_SIZE;
       const fetchTaskPage = async (offset: number): Promise<any[]> => {
         const params: Record<string, any> = {
           skip: offset,
@@ -1586,7 +1611,24 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
     if (!scopeHydrated || businessLoading || !activeProfile?.id) return;
     const reason = didKickoffInitialFetchRef.current ? 'scope.month-change' : 'initial-load';
     didKickoffInitialFetchRef.current = true;
-    void fetchTasks(true, reason);
+    if (reason !== 'initial-load') {
+      void fetchTasks(true, reason);
+      return;
+    }
+    traceLoad('desktop.tasks.fetch.deferred', {
+      reason,
+      opsDomain,
+      activeProfileId: activeProfile.id,
+    });
+    const cancel = scheduleAfterFirstPaint(() => {
+      traceLoad('desktop.tasks.fetch.deferred.run', {
+        reason,
+        opsDomain,
+        activeProfileId: activeProfile.id,
+      });
+      void fetchTasks(true, reason);
+    });
+    return cancel;
   }, [monthScope.month, monthScope.year, fetchTasks, activeProfile?.id, businessLoading, scopeHydrated]);
 
   useEffect(() => {
@@ -2184,12 +2226,13 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
 
   if (loading) {
     return (
-      <div className="flex items-center justify-center h-screen bg-background">
-        <div className="flex flex-col items-center gap-4">
-          <div className="w-12 h-12 border-4 border-primary border-t-transparent rounded-full animate-spin" />
-          <p className="text-muted-foreground">Loading tasks...</p>
-        </div>
-      </div>
+      <DesktopHomeSnapshot
+        opsDomain={opsDomain}
+        activeProfile={activeProfile}
+        month={opsDomain === 'finance' ? monthKey : null}
+        showTopLoader
+        showHydratingState
+      />
     );
   }
 

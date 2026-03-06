@@ -1,11 +1,16 @@
-import { useEffect } from 'react';
+import { Suspense, lazy, useEffect } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { DesktopSplitView } from '@/pages/DesktopSplitView';
 import { useIsMobile } from '@/lib/hooks/useIsMobile';
 import { MobileOpsShell, type OpsDomain } from './MobileOpsShell';
 import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
 import { useBusiness } from '@/lib/business-context';
 import { traceLoad } from '@/lib/debug/load-trace';
+import { DesktopHomeSnapshot } from '@/components/layout/DesktopHomeSnapshot';
+
+const DesktopSplitView = lazy(async () => {
+  const module = await import('@/pages/DesktopSplitView');
+  return { default: module.DesktopSplitView };
+});
 
 type RouteRoot = 'ops' | 'mobile';
 type ShellMode = 'responsive' | 'mobile';
@@ -168,16 +173,13 @@ export function ResponsiveOpsRoute({
 
   if (showWorkspaceLoader) {
     return (
-      <div
-        className="relative h-full w-full bg-background"
-        role="status"
-        aria-live="polite"
-        aria-label="Loading workspace"
-      >
-        <div className="absolute inset-x-0 top-0 h-0.5 bg-muted/60">
-          <div className="h-full w-1/3 bg-emerald-500 motion-safe:animate-pulse" />
-        </div>
-      </div>
+      <DesktopHomeSnapshot
+        opsDomain={requestedDomain}
+        activeProfile={activeProfile}
+        showTopLoader
+        showHydratingState
+        className="h-full min-h-full"
+      />
     );
   }
 
@@ -192,5 +194,19 @@ export function ResponsiveOpsRoute({
   if (shouldRenderMobileShell) {
     return <MobileOpsShell opsDomain={effectiveDomain} basePath={`/${routeRoot}/${effectiveDomain}`} />;
   }
-  return <DesktopSplitView opsDomain={effectiveDomain} />;
+  return (
+    <Suspense
+      fallback={
+        <DesktopHomeSnapshot
+          opsDomain={effectiveDomain}
+          activeProfile={activeProfile}
+          showTopLoader
+          showHydratingState
+          className="h-full min-h-full"
+        />
+      }
+    >
+      <DesktopSplitView opsDomain={effectiveDomain} />
+    </Suspense>
+  );
 }
