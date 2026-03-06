@@ -193,6 +193,16 @@ def _task_not_marked_skip_research_clause():
     return normalized != "true"
 
 
+def _is_truthy_flag(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes"}
+    return False
+
+
 async def _task_has_active_ingestion_run(db, task_id: UUID) -> bool:
     from sqlalchemy import and_, or_, select
 
@@ -222,14 +232,7 @@ async def _task_marked_skip_research(db, task_id: UUID) -> bool:
     if not isinstance(extracted, dict):
         return False
 
-    raw = extracted.get("ingestion_skip_research")
-    if isinstance(raw, bool):
-        return raw
-    if isinstance(raw, (int, float)):
-        return bool(raw)
-    if isinstance(raw, str):
-        return raw.strip().lower() in {"1", "true", "yes"}
-    return False
+    return _is_truthy_flag(extracted.get("ingestion_skip_research"))
 
 
 def _get_auth_mode() -> str:
@@ -1722,6 +1725,23 @@ async def _load_task(task_id: Optional[str], allow_fallback: bool = True) -> Opt
             # Step 4: Atomically claim the task
             new_lease_id = uuid.uuid4()
             lease_expires = now + timedelta(seconds=LEASE_DURATION_SECONDS)
+            extracted = task.extracted_data if isinstance(task.extracted_data, dict) else {}
+            skip_research_flag = _is_truthy_flag(extracted.get("ingestion_skip_research"))
+
+            # Keep task-level retry budget aligned with ingestion retry policy.
+            # Without this, queue cleanup can terminalize tasks at max_attempts=3
+            # while ingestion still expects retries up to INGESTION_MAX_RUN_ATTEMPTS_BEFORE_RESEARCH.
+            if not skip_research_flag:
+                required_budget = max(1, int(INGESTION_MAX_RUN_ATTEMPTS_BEFORE_RESEARCH or 1))
+                current_budget = max(0, int(task.max_attempts or 0))
+                if current_budget < required_budget:
+                    task.max_attempts = required_budget
+                    logger.info(
+                        "Task %s retry budget raised for ingestion policy: %s -> %s",
+                        task.id,
+                        current_budget,
+                        required_budget,
+                    )
 
             task.status = TaskStatus.LEASED.value
             task.execution_mode = "browser"
