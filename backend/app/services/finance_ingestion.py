@@ -1077,6 +1077,17 @@ def _extract_existing_doc_ids(extracted: dict[str, Any]) -> list[str]:
     return deduped
 
 
+def _should_reuse_cached_ingestion_run(run_status: Any, decision: dict[str, Any]) -> bool:
+    status = _to_text(run_status).lower()
+    if status == "completed":
+        return True
+    if status != "no_match":
+        return False
+    if bool(decision.get("mail_infra_error")) or bool(decision.get("mail_infra_hard_error")):
+        return False
+    return True
+
+
 def _collect_account_code_catalog_from_extracted(extracted: dict[str, Any]) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
 
@@ -3899,17 +3910,18 @@ async def run_ingestion_for_task(db: AsyncSession, *, task_id: str, business_pro
         decision = run_meta.get("decision") if isinstance(run_meta, dict) else {}
         if not isinstance(decision, dict):
             decision = {}
-        return {
-            "status": run.status,
-            "ingestion_run_id": str(run.id),
-            "task_extracted_data": extracted,
-            "result_meta": run_meta,
-            "confidence_score": float(decision.get("confidence_score") or extracted.get("ingestion_confidence_score") or 0.0),
-            "skip_research": bool(decision.get("skip_research") or extracted.get("ingestion_skip_research")),
-            "invoice_found": bool(decision.get("invoice_found") or extracted.get("ingestion_invoice_found")),
-            "invoice_extracted": bool(decision.get("invoice_extracted") or extracted.get("ingestion_invoice_extracted")),
-            "aggregated_result": decision.get("aggregated_result"),
-        }
+        if _should_reuse_cached_ingestion_run(run.status, decision):
+            return {
+                "status": run.status,
+                "ingestion_run_id": str(run.id),
+                "task_extracted_data": extracted,
+                "result_meta": run_meta,
+                "confidence_score": float(decision.get("confidence_score") or extracted.get("ingestion_confidence_score") or 0.0),
+                "skip_research": bool(decision.get("skip_research") or extracted.get("ingestion_skip_research")),
+                "invoice_found": bool(decision.get("invoice_found") or extracted.get("ingestion_invoice_found")),
+                "invoice_extracted": bool(decision.get("invoice_extracted") or extracted.get("ingestion_invoice_extracted")),
+                "aggregated_result": decision.get("aggregated_result"),
+            }
 
     if not run:
         run = IngestionRun(

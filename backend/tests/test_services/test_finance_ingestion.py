@@ -14,6 +14,7 @@ from app.services.finance_ingestion import (
     _is_placeholder_reference_token,
     _match_accounting_invoice_rows,
     _resolve_mail_owner_user_id,
+    _should_reuse_cached_ingestion_run,
     _should_skip_planner_query,
     _summarize_mail_provider_matches,
 )
@@ -114,6 +115,19 @@ def test_build_mail_planner_context_ignores_placeholder_reference():
 def test_should_skip_planner_query_rejects_placeholder_tokens():
     assert _should_skip_planner_query("TEST-AB541670 invoice after:2025/12/22 before:2025/12/28") is True
     assert _should_skip_planner_query("Anthropic invoice after:2025/12/22 before:2025/12/28") is False
+
+
+def test_should_reuse_cached_ingestion_run_for_completed_status():
+    assert _should_reuse_cached_ingestion_run("completed", {}) is True
+
+
+def test_should_reuse_cached_ingestion_run_for_clean_no_match():
+    assert _should_reuse_cached_ingestion_run("no_match", {"mail_infra_error": False}) is True
+
+
+def test_should_not_reuse_cached_ingestion_run_when_no_match_had_mail_infra():
+    assert _should_reuse_cached_ingestion_run("no_match", {"mail_infra_error": True}) is False
+    assert _should_reuse_cached_ingestion_run("no_match", {"mail_infra_hard_error": True}) is False
 
 
 def test_build_mail_invoice_details_candidate_extracts_invoice_number_from_attachment_filename():
