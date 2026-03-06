@@ -306,6 +306,11 @@ class Settings(BaseSettings):
     # Allow parallel research runs across business profiles.
     # Per-profile single-flight is enforced in choreo_worker via a Postgres advisory lock.
     CHOREO_RESEARCH_CONCURRENCY: int = 4
+    # Ingestion lane retries before browser research is allowed to start.
+    # This prevents early handoff to browser research when ingestion no-match
+    # have not yet exhausted their retry budget.
+    INGESTION_MAX_RUN_ATTEMPTS_BEFORE_RESEARCH: int = 6
+    INGESTION_RETRY_BACKOFF_BASE_SECONDS: float = 5.0
     # Reconciliation status gating threshold (0-1 scale)
     GRADUATION_CONFIDENCE_THRESHOLD: float = 0.6
     # Worker runtime kit feature flags

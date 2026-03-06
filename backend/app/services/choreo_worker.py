@@ -53,6 +53,20 @@ RESEARCH_QUEUE_REENQUEUE_COOLDOWN_SECONDS = max(
     int(getattr(settings, "CHOREO_RESEARCH_REENQUEUE_COOLDOWN_SECONDS", 120)),
 )
 AUTH_WALL_BLOCK_REASONS = {"waf_block", "login_wall", "policy_login_blocked", "mfa_required"}
+try:
+    _ingestion_retry_budget_raw = int(
+        getattr(settings, "INGESTION_MAX_RUN_ATTEMPTS_BEFORE_RESEARCH", 3) or 3
+    )
+except (TypeError, ValueError):
+    _ingestion_retry_budget_raw = 3
+INGESTION_MAX_RUN_ATTEMPTS_BEFORE_RESEARCH = max(1, _ingestion_retry_budget_raw)
+try:
+    _ingestion_backoff_base_raw = float(
+        getattr(settings, "INGESTION_RETRY_BACKOFF_BASE_SECONDS", 2.0) or 2.0
+    )
+except (TypeError, ValueError):
+    _ingestion_backoff_base_raw = 2.0
+INGESTION_RETRY_BACKOFF_BASE_SECONDS = max(0.0, _ingestion_backoff_base_raw)
 
 STEP_TIMEOUTS = {
     "load-task": 30,
@@ -494,8 +508,15 @@ async def _run_ingestion_step(task_id: str, business_profile_id: Optional[str]) 
             db,
             task_id=task_id,
             business_profile_id=profile_id,
+            min_no_match_attempts_before_cache_reuse=INGESTION_MAX_RUN_ATTEMPTS_BEFORE_RESEARCH,
         )
-    return result if isinstance(result, dict) else {"status": "invalid_response", "skip_research": False}
+    if isinstance(result, dict):
+        result.setdefault(
+            "ingestion_required_attempts_before_research",
+            INGESTION_MAX_RUN_ATTEMPTS_BEFORE_RESEARCH,
+        )
+        return result
+    return {"status": "invalid_response", "skip_research": False}
 
 
 def _extract_ingestion_auth_handoff_signal(
@@ -613,6 +634,28 @@ def _is_ingestion_retryable_infra_error(ingestion_result: Dict[str, Any]) -> boo
             ):
                 return True
     return False
+
+
+def _should_retry_ingestion_before_research(
+    *,
+    ingestion_status: str,
+    ingestion_attempt: int,
+    required_ingestion_attempts: int,
+    skip_research: bool,
+    invoice_found: bool,
+    retryable_infra_error: bool,
+) -> bool:
+    if skip_research or invoice_found:
+        return False
+    if ingestion_attempt >= required_ingestion_attempts:
+        return False
+    return retryable_infra_error or ingestion_status in {
+        "no_match",
+        "infra_error",
+        "transient_error",
+        "failed",
+        "invalid_response",
+    }
 
 
 def _extract_research_auth_handoff_signal(
@@ -1007,6 +1050,20 @@ async def research_bank_transaction(ctx, step):
         ingestion_meta = ingestion_result.get("result_meta") if isinstance(ingestion_result.get("result_meta"), dict) else {}
         ingestion_aggregated = ingestion_result.get("aggregated_result") if isinstance(ingestion_result.get("aggregated_result"), dict) else None
         ingestion_confidence = float(ingestion_result.get("confidence_score") or 0.0)
+        ingestion_status = str(ingestion_result.get("status") or "").strip().lower()
+        try:
+            ingestion_attempt = int(ingestion_result.get("ingestion_attempt") or 1)
+        except (TypeError, ValueError):
+            ingestion_attempt = 1
+        ingestion_attempt = max(1, ingestion_attempt)
+        try:
+            required_ingestion_attempts = int(
+                ingestion_result.get("ingestion_required_attempts_before_research")
+                or INGESTION_MAX_RUN_ATTEMPTS_BEFORE_RESEARCH
+            )
+        except (TypeError, ValueError):
+            required_ingestion_attempts = INGESTION_MAX_RUN_ATTEMPTS_BEFORE_RESEARCH
+        required_ingestion_attempts = max(1, required_ingestion_attempts)
         ingestion_invoice_found = bool(ingestion_result.get("invoice_found"))
         ingestion_invoice_extracted = bool(ingestion_result.get("invoice_extracted"))
         skip_research = bool(ingestion_result.get("skip_research"))
@@ -1032,20 +1089,45 @@ async def research_bank_transaction(ctx, step):
             task_data["amount"] = (task_data["extracted_data"] or {}).get("amount", task_data.get("amount"))
             task_data["category"] = (task_data["extracted_data"] or {}).get("category", task_data.get("category"))
 
-        if _is_ingestion_retryable_infra_error(ingestion_result):
-            infra_reason = str(
+        ingestion_retryable_infra = _is_ingestion_retryable_infra_error(ingestion_result)
+        ingestion_retry_pending = _should_retry_ingestion_before_research(
+            ingestion_status=ingestion_status,
+            ingestion_attempt=ingestion_attempt,
+            required_ingestion_attempts=required_ingestion_attempts,
+            skip_research=skip_research,
+            invoice_found=ingestion_invoice_found,
+            retryable_infra_error=ingestion_retryable_infra,
+        )
+        if ingestion_retry_pending:
+            backoff_seconds = round(
+                INGESTION_RETRY_BACKOFF_BASE_SECONDS * (2 ** max(0, ingestion_attempt - 1)),
+                2,
+            )
+            retry_reason = str(
                 decision_meta.get("decision_reason")
                 or ingestion_result.get("error")
-                or "mail_search_unavailable"
+                or ingestion_status
+                or "ingestion_retry_pending"
             ).strip()
+            await _emit_trace(task_id, ds.DurableSessionEventTypes.STEP_SKIPPED, {
+                "step_name": "browser-research",
+                "reason": "ingestion_retry_pending",
+                "ingestion_status": ingestion_status or "unknown",
+                "ingestion_attempt": ingestion_attempt,
+                "ingestion_required_attempts": required_ingestion_attempts,
+                "backoff_seconds": backoff_seconds,
+            })
             logger.warning(
-                "Task %s: ingestion transient infra failure detected (status=%s, reason=%s) — retrying choreo run",
+                "Task %s: ingestion attempt %s/%s incomplete (status=%s, reason=%s) — retrying before browser research",
                 task_id,
-                ingestion_result.get("status"),
-                infra_reason,
+                ingestion_attempt,
+                required_ingestion_attempts,
+                ingestion_status or "unknown",
+                retry_reason,
             )
             raise RuntimeError(
-                f"Task {task_id}: ingestion transient infra failure ({infra_reason[:200]})"
+                f"Task {task_id}: ingestion retry pending {ingestion_attempt}/{required_ingestion_attempts} "
+                f"(status={ingestion_status or 'unknown'}, backoff={backoff_seconds}s, reason={retry_reason[:140]})"
             )
 
         await _emit_trace(task_id, ds.DurableSessionEventTypes.STEP_COMPLETED, {
@@ -1054,6 +1136,8 @@ async def research_bank_transaction(ctx, step):
             "skipped": False,
             "result": {
                 "status": ingestion_result.get("status"),
+                "ingestion_attempt": ingestion_attempt,
+                "required_ingestion_attempts": required_ingestion_attempts,
                 "invoice_found": ingestion_invoice_found,
                 "invoice_extracted": ingestion_invoice_extracted,
                 "skip_research": skip_research,
@@ -3436,7 +3520,7 @@ async def _fail_task(
         if task:
             # Don't increment attempt_count here — _load_task already increments
             # it when leasing. This avoids double-counting.
-            if (task.attempt_count or 0) >= (task.max_attempts or 3):
+            if (task.attempt_count or 0) >= (task.max_attempts or 6):
                 task.status = TaskStatus.FAILED.value
                 logger.warning(f"Task {task_id} failed permanently after {task.attempt_count} attempts: {error}")
             else:

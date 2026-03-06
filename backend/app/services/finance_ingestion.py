@@ -3879,7 +3879,14 @@ def _apply_accounting_context(
         accounting_meta["invoice_candidates"] = invoice_candidates
 
 
-async def run_ingestion_for_task(db: AsyncSession, *, task_id: str, business_profile_id: str) -> dict[str, Any]:
+async def run_ingestion_for_task(
+    db: AsyncSession,
+    *,
+    task_id: str,
+    business_profile_id: str,
+    allow_no_match_cache_reuse: bool = True,
+    min_no_match_attempts_before_cache_reuse: int | None = None,
+) -> dict[str, Any]:
     task_uuid = UUID(str(task_id))
     profile_uuid = UUID(str(business_profile_id))
     task_res = await db.execute(
@@ -3910,10 +3917,22 @@ async def run_ingestion_for_task(db: AsyncSession, *, task_id: str, business_pro
         decision = run_meta.get("decision") if isinstance(run_meta, dict) else {}
         if not isinstance(decision, dict):
             decision = {}
-        if _should_reuse_cached_ingestion_run(run.status, decision):
+        reuse_cached = _should_reuse_cached_ingestion_run(run.status, decision)
+        if run.status == "no_match":
+            if not allow_no_match_cache_reuse:
+                reuse_cached = False
+            elif min_no_match_attempts_before_cache_reuse is not None:
+                try:
+                    min_attempts = max(1, int(min_no_match_attempts_before_cache_reuse))
+                except (TypeError, ValueError):
+                    min_attempts = 1
+                if int(run.attempt or 0) < min_attempts:
+                    reuse_cached = False
+        if reuse_cached:
             return {
                 "status": run.status,
                 "ingestion_run_id": str(run.id),
+                "ingestion_attempt": int(run.attempt or 0),
                 "task_extracted_data": extracted,
                 "result_meta": run_meta,
                 "confidence_score": float(decision.get("confidence_score") or extracted.get("ingestion_confidence_score") or 0.0),
@@ -4609,6 +4628,7 @@ async def run_ingestion_for_task(db: AsyncSession, *, task_id: str, business_pro
         return {
             "status": status,
             "ingestion_run_id": str(run.id),
+            "ingestion_attempt": int(run.attempt or 0),
             "task_extracted_data": extracted,
             "result_meta": result_meta,
             "confidence_score": decision["confidence_score"],
@@ -4633,6 +4653,7 @@ async def run_ingestion_for_task(db: AsyncSession, *, task_id: str, business_pro
         return {
             "status": "failed",
             "ingestion_run_id": str(run.id),
+            "ingestion_attempt": int(run.attempt or 0),
             "error": str(exc),
             "task_extracted_data": extracted,
             "result_meta": result_meta,

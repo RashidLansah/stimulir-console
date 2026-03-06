@@ -19,6 +19,7 @@ from app.services.choreo_worker import (
     _extract_ingestion_auth_handoff_signal,
     _extract_research_auth_handoff_signal,
     _is_ingestion_retryable_infra_error,
+    _should_retry_ingestion_before_research,
     _infer_managed_auth_provider,
     _queued_task_needs_reenqueue,
     emit_research_event,
@@ -165,6 +166,48 @@ def test_is_ingestion_retryable_infra_error_uses_hard_flag_true_from_decision():
         },
     }
     assert _is_ingestion_retryable_infra_error(ingestion_result) is True
+
+
+def test_should_retry_ingestion_before_research_for_no_match_before_retry_budget():
+    assert (
+        _should_retry_ingestion_before_research(
+            ingestion_status="no_match",
+            ingestion_attempt=1,
+            required_ingestion_attempts=3,
+            skip_research=False,
+            invoice_found=False,
+            retryable_infra_error=False,
+        )
+        is True
+    )
+
+
+def test_should_not_retry_ingestion_before_research_after_retry_budget_exhausted():
+    assert (
+        _should_retry_ingestion_before_research(
+            ingestion_status="no_match",
+            ingestion_attempt=3,
+            required_ingestion_attempts=3,
+            skip_research=False,
+            invoice_found=False,
+            retryable_infra_error=False,
+        )
+        is False
+    )
+
+
+def test_should_not_retry_ingestion_before_research_when_skip_research_true():
+    assert (
+        _should_retry_ingestion_before_research(
+            ingestion_status="completed",
+            ingestion_attempt=1,
+            required_ingestion_attempts=3,
+            skip_research=True,
+            invoice_found=True,
+            retryable_infra_error=False,
+        )
+        is False
+    )
 
 
 def test_extract_research_auth_handoff_signal_detects_auth_wall_from_success_output():
