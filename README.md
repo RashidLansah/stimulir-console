@@ -74,6 +74,7 @@ pip install -r requirements.txt
 uvicorn app.main:app --reload
 
 # Frontend
+source ~/.nvm/nvm.sh && nvm use
 cd frontend/desktop
 npm install
 npm run dev
@@ -198,4 +199,3 @@ Contributions welcome! Please read the implementation plan and follow the develo
 ---
 
 **Status:** 🚧 In Development - Phase 0
-

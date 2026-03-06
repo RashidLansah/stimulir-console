@@ -26,7 +26,10 @@ service-account*.json
 # Virtual environments
 venv/
 .venv/
+venv*/
+.venv*/
 env/
+env*/
 .env/
 ENV/
 *.pyc

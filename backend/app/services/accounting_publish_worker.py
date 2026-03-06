@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
 import uuid
 from datetime import datetime, timedelta
 from typing import Any, Dict, Optional
@@ -13,10 +14,12 @@ from sqlalchemy import and_, or_, select, update
 
 from app.core.config import settings
 from app.core.database import get_async_session
+from app.models.finance_documents import FinanceDocument
 from app.models.integration import NangoConnection
 from app.models.task import Task, TaskStatus, TaskType
 from app.services import durable_sessions as ds
 from app.services.choreo_runtime import choreo
+from app.services.supabase_storage import supabase_storage_service
 from app.services.tool_runtime.accounting_adapter import AccountingToolAdapter
 from app.services.tool_runtime.base import ToolIntent
 
@@ -264,6 +267,72 @@ def _build_publish_payload(extracted: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
+async def _build_attachment_payload(
+    *,
+    business_profile_id: str,
+    document_ids: list[str],
+) -> list[dict[str, Any]]:
+    attachments: list[dict[str, Any]] = []
+    unique_ids: list[UUID] = []
+    seen: set[UUID] = set()
+    for raw in document_ids:
+        try:
+            doc_id = UUID(str(raw))
+        except Exception:
+            continue
+        if doc_id in seen:
+            continue
+        seen.add(doc_id)
+        unique_ids.append(doc_id)
+    if not unique_ids:
+        return attachments
+
+    async with get_async_session() as db:
+        result = await db.execute(
+            select(FinanceDocument).where(
+                FinanceDocument.business_profile_id == UUID(str(business_profile_id)),
+                FinanceDocument.id.in_(unique_ids),
+            )
+        )
+        docs = result.scalars().all()
+
+    for doc in docs:
+        signed_url = await supabase_storage_service.create_signed_url(
+            bucket=doc.bucket,
+            key=doc.storage_key,
+            expires_in_seconds=max(300, min(int(getattr(settings, "FINANCE_DOCUMENTS_SIGNED_URL_TTL_SECONDS", 900) or 900), 3600)),
+            download=True,
+        )
+        access_url = signed_url or supabase_storage_service.build_public_object_url(bucket=doc.bucket, key=doc.storage_key)
+        if not access_url:
+            continue
+        attachments.append(
+            {
+                "document_id": str(doc.id),
+                "url": access_url,
+                "filename": os.path.basename(doc.storage_key or "") or f"{doc.id}",
+                "content_type": doc.content_type or "application/octet-stream",
+                "kind": doc.document_kind,
+            }
+        )
+    return attachments
+
+
+def _build_payment_payload(extracted: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any] | None:
+    amount = _to_float(extracted.get("amount"))
+    bank_account = _to_text(extracted.get("bank_account"))
+    payment_date = _normalize_date(extracted.get("date") or extracted.get("invoice_date"))
+    if amount is None or not bank_account:
+        return None
+    return {
+        "mark_paid": True,
+        "amount": amount,
+        "payment_date": payment_date,
+        "bank_account": bank_account,
+        "reference": _to_text(payload.get("reference") or payload.get("invoice_number")) or None,
+    }
+
+
 def _idempotency_fingerprint(
     *,
     task_id: str,
@@ -496,6 +565,14 @@ async def _execute_publish(task_data: Dict[str, Any]) -> Dict[str, Any]:
         raise RuntimeError("Missing connection owner user_id for publish")
 
     payload = _build_publish_payload(extracted)
+    payload["attachments"] = await _build_attachment_payload(
+        business_profile_id=business_profile_id,
+        document_ids=list(payload.get("evidence_document_ids") or []),
+    )
+    payment_payload = _build_payment_payload(extracted, payload)
+    if payment_payload:
+        payload["payment"] = payment_payload
+        payload["mark_paid"] = True
     idempotency_key = _to_text((extracted.get("accounting_publish") or {}).get("idempotency_key"))
     if not idempotency_key:
         idempotency_key = _idempotency_fingerprint(
@@ -583,6 +660,8 @@ async def _complete_task(task_id: str, publish_result: Dict[str, Any]) -> Dict[s
                 "idempotency_key": _to_text(publish_result.get("idempotency_key")) or publish_meta.get("idempotency_key"),
                 "published_at": datetime.utcnow().isoformat(),
                 "publish_attempt_count": publish_attempt_count,
+                "attachments": publish_result.get("attachments"),
+                "payment": publish_result.get("payment"),
                 "result": publish_result,
             }
         )

@@ -10,16 +10,19 @@ import { LiveButton, WorkerStatusPopover, type GrowthContextSelection } from '@/
 import { UserProfile } from '@/components/auth/UserProfile';
 import { BusinessSwitcher } from '@/components/profile/BusinessSwitcher';
 import { MonthYearSelector } from '@/components/layout/MonthYearSelector';
-import { DesktopHomeSnapshot } from '@/components/layout/DesktopHomeSnapshot';
 import { InboxPopover } from '@/components/inbox/InboxPopover';
 import { useToast } from '@/components/ui/toaster';
 import apiClient from '@/lib/api/client';
 import { useAuth } from '@/lib/auth/auth-context';
 import { useBusiness } from '@/lib/business-context';
-import { useScopeStore } from '@/lib/stores/scope-store';
+import { useScopeStore, type MonthScope } from '@/lib/stores/scope-store';
 import { cn } from '@/lib/utils';
 import { traceLoad } from '@/lib/debug/load-trace';
-import { readBootstrapTaskPage } from '@/lib/ops/bootstrap-cache';
+import {
+  readBootstrapTaskPage,
+  readDesktopWorkspaceTasks,
+  writeDesktopWorkspaceTasks,
+} from '@/lib/ops/bootstrap-cache';
 import {
   Check,
   X,
@@ -373,6 +376,53 @@ function matchesOpsDomain(task: Task, opsDomain: OpsDomain): boolean {
   return !isEngineeringTask(task) && !isGrowthTask(task);
 }
 
+function dedupeTasksById(tasks: Task[]): Task[] {
+  const byId = new Map<string, Task>();
+  for (const task of tasks) {
+    const id = String(task?.id || '').trim();
+    if (!id) continue;
+    byId.set(id, task);
+  }
+  return Array.from(byId.values());
+}
+
+function mapRowsToScopedTasks(rows: any[], opsDomain: OpsDomain, monthScope: MonthScope): Task[] {
+  const scopedTasks = dedupeTasksById(
+    (Array.isArray(rows) ? rows : []).map(mapTask).filter((task) => matchesOpsDomain(task, opsDomain))
+  ).sort((a, b) => (b.confidence ?? 0) - (a.confidence ?? 0));
+  return opsDomain === 'finance' ? filterTasksByMonth(scopedTasks, monthScope) : scopedTasks;
+}
+
+function readCachedScopedTasks(
+  profileId: string | null | undefined,
+  opsDomain: OpsDomain,
+  monthKey: string,
+  monthScope: MonthScope
+): { tasks: Task[]; source: 'workspace' | 'bootstrap' | null } {
+  const normalizedProfileId = String(profileId || '').trim();
+  if (!normalizedProfileId) {
+    return { tasks: [], source: null };
+  }
+
+  const workspaceTasks = readDesktopWorkspaceTasks<Task>(normalizedProfileId, opsDomain, monthKey);
+  if (Array.isArray(workspaceTasks) && workspaceTasks.length > 0) {
+    return {
+      tasks: dedupeTasksById(workspaceTasks).filter((task) => matchesOpsDomain(task, opsDomain)),
+      source: 'workspace',
+    };
+  }
+
+  const bootstrapPage = readBootstrapTaskPage(normalizedProfileId, opsDomain, monthKey);
+  if (bootstrapPage?.items?.length) {
+    return {
+      tasks: mapRowsToScopedTasks(bootstrapPage.items, opsDomain, monthScope),
+      source: 'bootstrap',
+    };
+  }
+
+  return { tasks: [], source: null };
+}
+
 function normalizeGrowthEntityType(value: unknown): '' | 'lead' | 'signal' {
   const raw = String(value || '').trim().toLowerCase();
   if (!raw) return '';
@@ -613,7 +663,7 @@ const DEFAULT_TASK_FILTERS = (): TaskFiltersState => ({
   confidenceRange: [0, 100],
 });
 
-const VISIBILITY_RESUME_REFRESH_MS = 60_000;
+const VISIBILITY_RESUME_REFRESH_MS = 5 * 60_000;
 const INITIAL_TASK_PAGE_SIZE = 50;
 const REFRESH_TASK_PAGE_SIZE = 200;
 
@@ -840,9 +890,26 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
     });
     activeTaskFetchIdRef.current += 1;
     activeTaskFetchScopeRef.current = taskFetchScopeKey;
-    setLoading(true);
-    setTasks([]);
-    setAllTasks([]);
+    const restored = readCachedScopedTasks(activeProfile?.id, opsDomain, monthKey, monthScope);
+    if (restored.tasks.length > 0) {
+      setAllTasks(restored.tasks);
+      setTasks(restored.tasks);
+      setLoading(false);
+      traceLoad('desktop.state.restore.cached', {
+        opsDomain,
+        activeProfileId: activeProfile?.id || null,
+        source: restored.source,
+        count: restored.tasks.length,
+      });
+    } else {
+      setLoading(true);
+      setTasks([]);
+      setAllTasks([]);
+      traceLoad('desktop.state.restore.miss', {
+        opsDomain,
+        activeProfileId: activeProfile?.id || null,
+      });
+    }
     setSelectedTask(null);
     setSelectedTaskIds(new Set());
     setLastSelectedTaskId(null);
@@ -850,7 +917,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
     setSelectedGrowthLeadId(null);
     setSelectedGrowthLeadTab('details');
     didKickoffInitialFetchRef.current = false;
-  }, [opsDomain, activeProfile?.id, taskFetchScopeKey]);
+  }, [activeProfile?.id, monthKey, monthScope, opsDomain, taskFetchScopeKey]);
 
   useEffect(() => {
     traceLoad(loading ? 'ui.loader.tasks.show' : 'ui.loader.tasks.hide', {
@@ -1129,6 +1196,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
           return [];
         }
         setAllTasks(mappedGrowthTasks);
+        writeDesktopWorkspaceTasks(activeProfile.id, opsDomain, monthKey, mappedGrowthTasks);
         if (shouldLazyHydrateRemaining && (firstSignals.length >= pageSize || firstLeads.length >= pageSize)) {
           void (async () => {
             const allSignals = [...firstSignals];
@@ -1157,6 +1225,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
               const merged = mapGrowthRows(allSignals, allLeads);
               if (isStaleFetch()) return;
               setAllTasks(merged);
+              writeDesktopWorkspaceTasks(activeProfile.id, opsDomain, monthKey, merged);
               traceLoad('desktop.tasks.fetch.lazy_page', {
                 reason,
                 source: 'growth',
@@ -1193,24 +1262,6 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
         return response.data || [];
       };
 
-      const dedupeRowsById = (rows: any[]) => {
-        const byId = new Map<string, any>();
-        for (const row of rows) {
-          const id = String(row?.id || '').trim();
-          if (!id) continue;
-          byId.set(id, row);
-        }
-        return Array.from(byId.values());
-      };
-
-      const mapRowsToTasks = (rows: any[]) => {
-        const sortedTasks = dedupeRowsById(rows)
-        .map(mapTask)
-        .filter((task: Task) => matchesOpsDomain(task, opsDomain))
-        .sort((a: Task, b: Task) => (b.confidence ?? 0) - (a.confidence ?? 0));
-        return opsDomain === 'finance' ? filterTasksByMonth(sortedTasks, monthScope) : sortedTasks;
-      };
-
       const bootstrapPage =
         reason === 'initial-load'
           ? readBootstrapTaskPage(activeProfile.id, opsDomain, monthKey)
@@ -1228,7 +1279,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
         traceLoad('desktop.tasks.fetch.bootstrap.miss', { reason });
       }
 
-      const mappedTasks = mapRowsToTasks(firstPageRows);
+      const mappedTasks = mapRowsToScopedTasks(firstPageRows, opsDomain, monthScope);
       if (isStaleFetch()) {
         traceLoad('desktop.tasks.fetch.stale', {
           reason,
@@ -1239,6 +1290,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
         return [];
       }
       setAllTasks(mappedTasks);
+      writeDesktopWorkspaceTasks(activeProfile.id, opsDomain, monthKey, mappedTasks);
       const firstPageHasMore = bootstrapPage ? Boolean(bootstrapPage.has_more) : firstPageRows.length >= pageSize;
       if (shouldLazyHydrateRemaining && firstPageHasMore) {
         const bootstrapNext = Number(bootstrapPage?.next_skip);
@@ -1251,9 +1303,10 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
             const pageRows = await fetchTaskPage(nextOffset);
             if (!Array.isArray(pageRows) || pageRows.length === 0) break;
             allRows.push(...pageRows);
-            const mergedTasks = mapRowsToTasks(allRows);
+            const mergedTasks = mapRowsToScopedTasks(allRows, opsDomain, monthScope);
             if (isStaleFetch()) return;
             setAllTasks(mergedTasks);
+            writeDesktopWorkspaceTasks(activeProfile.id, opsDomain, monthKey, mergedTasks);
             traceLoad('desktop.tasks.fetch.lazy_page', {
               reason,
               offset: nextOffset,
@@ -1517,9 +1570,11 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
   useEffect(() => {
     if (!scopeHydrated || !session || businessLoading || !activeProfile?.id) return;
 
+    const shouldPollContinuously = opsDomain === 'growth' || typeof EventSource === 'undefined';
     let interval: ReturnType<typeof setInterval> | null = null;
 
     const startPolling = () => {
+      if (!shouldPollContinuously) return;
       if (interval) return;
       interval = setInterval(() => {
         void fetchTasks(false, 'poll.interval');
@@ -1535,11 +1590,13 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
 
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') {
-        // Avoid "reload" feeling when window focus toggles rapidly (Electron/browser).
-        const now = Date.now();
-        if (now - lastVisibleFetchAtRef.current > VISIBILITY_RESUME_REFRESH_MS) {
-          lastVisibleFetchAtRef.current = now;
-          void fetchTasks(false, 'visibility.resume');
+        if (shouldPollContinuously) {
+          // Avoid "reload" feeling when window focus toggles rapidly (Electron/browser).
+          const now = Date.now();
+          if (now - lastVisibleFetchAtRef.current > VISIBILITY_RESUME_REFRESH_MS) {
+            lastVisibleFetchAtRef.current = now;
+            void fetchTasks(false, 'visibility.resume');
+          }
         }
         startPolling();
       } else {
@@ -1556,7 +1613,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
       stopPolling();
       document.removeEventListener('visibilitychange', handleVisibility);
     };
-  }, [session, activeProfile?.id, fetchTasks, businessLoading, scopeHydrated]);
+  }, [session, activeProfile?.id, fetchTasks, businessLoading, opsDomain, scopeHydrated]);
 
   useEffect(() => {
     if (!scopeHydrated || !session?.access_token || !activeProfile?.id) return;
@@ -2226,13 +2283,16 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
 
   if (loading) {
     return (
-      <DesktopHomeSnapshot
-        opsDomain={opsDomain}
-        activeProfile={activeProfile}
-        month={opsDomain === 'finance' ? monthKey : null}
-        showTopLoader
-        showHydratingState
-      />
+      <div
+        className="relative h-full min-h-screen w-full bg-background"
+        role="status"
+        aria-live="polite"
+        aria-label="Loading workspace"
+      >
+        <div className="absolute inset-x-0 top-0 h-0.5 bg-muted/60">
+          <div className="h-full w-1/3 bg-emerald-500 motion-safe:animate-pulse" />
+        </div>
+      </div>
     );
   }
 

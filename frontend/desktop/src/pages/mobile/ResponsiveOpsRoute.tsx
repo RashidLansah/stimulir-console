@@ -5,7 +5,6 @@ import { MobileOpsShell, type OpsDomain } from './MobileOpsShell';
 import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
 import { useBusiness } from '@/lib/business-context';
 import { traceLoad } from '@/lib/debug/load-trace';
-import { DesktopHomeSnapshot } from '@/components/layout/DesktopHomeSnapshot';
 
 const DesktopSplitView = lazy(async () => {
   const module = await import('@/pages/DesktopSplitView');
@@ -67,7 +66,9 @@ export function ResponsiveOpsRoute({
       String(aiAccessData.business_profile_id) === activeProfileId
   );
   const waitingForAiAccessHydration = Boolean(activeProfileId) && !aiAccessMatchesProfile && !aiAccessError;
-  const showWorkspaceLoader = businessLoading || aiAccessLoading || waitingForAiAccessHydration;
+  const showWorkspaceLoader = shouldRenderMobileShell
+    ? businessLoading || aiAccessLoading || waitingForAiAccessHydration
+    : !activeProfileId && (businessLoading || aiAccessLoading || waitingForAiAccessHydration);
 
   useEffect(() => {
     traceLoad('route.guard.state', {
@@ -173,13 +174,16 @@ export function ResponsiveOpsRoute({
 
   if (showWorkspaceLoader) {
     return (
-      <DesktopHomeSnapshot
-        opsDomain={requestedDomain}
-        activeProfile={activeProfile}
-        showTopLoader
-        showHydratingState
-        className="h-full min-h-full"
-      />
+      <div
+        className="relative h-full w-full bg-background"
+        role="status"
+        aria-live="polite"
+        aria-label="Loading workspace"
+      >
+        <div className="absolute inset-x-0 top-0 h-0.5 bg-muted/60">
+          <div className="h-full w-1/3 bg-emerald-500 motion-safe:animate-pulse" />
+        </div>
+      </div>
     );
   }
 
@@ -197,13 +201,11 @@ export function ResponsiveOpsRoute({
   return (
     <Suspense
       fallback={
-        <DesktopHomeSnapshot
-          opsDomain={effectiveDomain}
-          activeProfile={activeProfile}
-          showTopLoader
-          showHydratingState
-          className="h-full min-h-full"
-        />
+        <div className="relative h-full w-full bg-background" aria-hidden="true">
+          <div className="absolute inset-x-0 top-0 h-0.5 bg-muted/60">
+            <div className="h-full w-1/3 bg-emerald-500 motion-safe:animate-pulse" />
+          </div>
+        </div>
       }
     >
       <DesktopSplitView opsDomain={effectiveDomain} />

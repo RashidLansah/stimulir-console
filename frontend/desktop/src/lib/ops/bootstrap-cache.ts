@@ -3,7 +3,9 @@ import type { OpsBootstrapResponse, OpsDomain, OpsBootstrapTaskPage } from '@/li
 const AI_ACCESS_CACHE_PREFIX = 'stimulir_ai_access_cache_v1:';
 const TASK_BOOTSTRAP_CACHE_PREFIX = 'stimulir:ops_tasks_bootstrap:v1:';
 const BOOTSTRAP_PROFILE_META_PREFIX = 'stimulir:ops_bootstrap_profile_meta:v1:';
+const DESKTOP_WORKSPACE_CACHE_PREFIX = 'stimulir:desktop_workspace_cache:v1:';
 const BOOTSTRAP_FRESH_WINDOW_MS = 60_000;
+const WORKSPACE_FRESH_WINDOW_MS = 10 * 60_000;
 
 const safeStorageGet = (key: string): string | null => {
   try {
@@ -25,6 +27,8 @@ const taskCacheKey = (profileId: string, opsDomain: OpsDomain, monthKey: string)
   `${TASK_BOOTSTRAP_CACHE_PREFIX}${profileId}:${opsDomain}:${monthKey}`;
 
 const profileMetaKey = (profileId: string) => `${BOOTSTRAP_PROFILE_META_PREFIX}${profileId}`;
+const workspaceCacheKey = (profileId: string, opsDomain: OpsDomain, monthKey: string) =>
+  `${DESKTOP_WORKSPACE_CACHE_PREFIX}${profileId}:${opsDomain}:${monthKey}`;
 
 export function monthScopeKeyFromStorage(): string {
   const now = new Date();
@@ -88,4 +92,37 @@ export function isBootstrapFreshForProfile(profileId: string): boolean {
   const ts = Number(raw);
   if (!Number.isFinite(ts)) return false;
   return Date.now() - ts <= BOOTSTRAP_FRESH_WINDOW_MS;
+}
+
+export function writeDesktopWorkspaceTasks(
+  profileId: string,
+  opsDomain: OpsDomain,
+  monthKey: string,
+  tasks: unknown[]
+): void {
+  if (!profileId) return;
+  safeStorageSet(
+    workspaceCacheKey(profileId, opsDomain, monthKey),
+    JSON.stringify({
+      ts: Date.now(),
+      data: Array.isArray(tasks) ? tasks.slice(0, 120) : [],
+    })
+  );
+}
+
+export function readDesktopWorkspaceTasks<T = unknown>(
+  profileId: string,
+  opsDomain: OpsDomain,
+  monthKey: string
+): T[] | null {
+  const raw = safeStorageGet(workspaceCacheKey(profileId, opsDomain, monthKey));
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as { ts?: number; data?: T[] };
+    if (!parsed?.ts || !Array.isArray(parsed.data)) return null;
+    if (Date.now() - parsed.ts > WORKSPACE_FRESH_WINDOW_MS) return null;
+    return parsed.data;
+  } catch {
+    return null;
+  }
 }

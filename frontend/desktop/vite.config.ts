@@ -41,4 +41,52 @@ export default defineConfig({
   optimizeDeps: {
     include: ['react', 'react-dom', 'react/jsx-runtime', 'react/jsx-dev-runtime', 'framer-motion'],
   },
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes('/src/pages/AdminDashboard') || id.includes('/src/pages/admin/') || id.includes('/src/components/admin/')) {
+            return 'route-admin';
+          }
+          if (id.includes('/src/pages/ContextStudio') || id.includes('/src/components/context-studio/') || id.includes('/src/components/developer-worker/')) {
+            return 'route-context-studio';
+          }
+          if (id.includes('/src/pages/BusinessProfiles') || id.includes('/src/components/profile/') || id.includes('/src/pages/Billing')) {
+            return 'route-profiles';
+          }
+          if (id.includes('/src/pages/SessionReplay') || id.includes('/src/components/replay/')) {
+            return 'route-replay';
+          }
+          if (!id.includes('node_modules')) {
+            return undefined;
+          }
+          if (id.includes('html2pdf.js') || id.includes('html-docx-js-typescript')) {
+            return 'vendor-export';
+          }
+          if (id.includes('mermaid')) {
+            return 'vendor-mermaid';
+          }
+          if (id.includes('react-syntax-highlighter')) {
+            return 'vendor-syntax';
+          }
+          if (id.includes('react-markdown') || id.includes('remark-gfm') || id.includes('dompurify') || id.includes('katex')) {
+            return 'vendor-markdown';
+          }
+          if (id.includes('@supabase')) {
+            return 'vendor-supabase';
+          }
+          if (id.includes('@tanstack')) {
+            return 'vendor-query';
+          }
+          if (id.includes('framer-motion')) {
+            return 'vendor-motion';
+          }
+          if (id.includes('react-router-dom')) {
+            return 'vendor-router';
+          }
+          return undefined;
+        },
+      },
+    },
+  },
 })

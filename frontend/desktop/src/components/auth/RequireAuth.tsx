@@ -3,16 +3,22 @@ import { hasCompletedPlanOnboarding, useAuth } from '@/lib/auth/auth-context';
 import { Navigate, useLocation } from 'react-router-dom';
 import { storeReturnToLocation } from '@/lib/navigation/continuity';
 
+function AuthGateFallback() {
+  return (
+    <div className="relative h-screen w-full bg-background" role="status" aria-live="polite" aria-label="Restoring session">
+      <div className="absolute inset-x-0 top-0 h-0.5 bg-muted/60">
+        <div className="h-full w-1/3 bg-emerald-500 motion-safe:animate-pulse" />
+      </div>
+    </div>
+  );
+}
+
 export function RequireAuth({ children }: { children: ReactNode }) {
   const { user, loading, isSynced } = useAuth();
   const location = useLocation();
 
   if (loading) {
-    return (
-      <div className="flex items-center justify-center h-screen bg-background">
-        <div className="w-12 h-12 border-4 border-primary border-t-transparent rounded-full animate-spin" />
-      </div>
-    );
+    return <AuthGateFallback />;
   }
 
   if (!user) {
@@ -32,11 +38,7 @@ export function RequireAuth({ children }: { children: ReactNode }) {
     !hasCompletedPlanOnboarding(user);
 
   if (!isSynced && user.signup_status === null && user.signup_status !== 'approved') {
-    return (
-      <div className="flex items-center justify-center h-screen bg-background">
-        <div className="w-12 h-12 border-4 border-primary border-t-transparent rounded-full animate-spin" />
-      </div>
-    );
+    return <AuthGateFallback />;
   }
 
   if (needsBusinessDetails && location.pathname !== '/signup/details') {

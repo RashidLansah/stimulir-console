@@ -7,7 +7,7 @@ This guide will help you get Stimulir Console up and running for development.
 ## Prerequisites
 
 - **Python 3.11+** (for backend)
-- **Node.js 18+** (for frontend)
+- **Node.js 22 recommended** (`18+` minimum, but local desktop/mobile tooling is validated on `22`)
 - **PostgreSQL 14+** (for database)
 - **Redis** (for caching and task queue)
 - **Supabase Account** (for shared authentication with Stimulir Browser)
@@ -97,6 +97,7 @@ Backend will be available at `http://localhost:8000`
 ### 1. Install Dependencies
 
 ```bash
+source ~/.nvm/nvm.sh && nvm use
 cd frontend/desktop
 npm install
 ```
@@ -118,6 +119,7 @@ VITE_SUPABASE_ANON_KEY=your-anon-key
 ### 3. Start Development Server
 
 ```bash
+source ~/.nvm/nvm.sh && nvm use
 npm run dev
 ```
 
@@ -126,6 +128,7 @@ Frontend will be available at `http://localhost:5174`
 ### 4. Start Electron (Desktop App)
 
 ```bash
+source ~/.nvm/nvm.sh && nvm use
 npm run electron:dev
 ```
 
@@ -162,10 +165,10 @@ npm run android
 cd backend && uvicorn app.main:app --reload
 
 # Terminal 2: Frontend (Web)
-cd frontend/desktop && npm run dev
+cd frontend/desktop && source ~/.nvm/nvm.sh && nvm use && npm run dev
 
 # Terminal 3: Electron (Desktop)
-cd frontend/desktop && npm run electron:dev
+cd frontend/desktop && source ~/.nvm/nvm.sh && nvm use && npm run electron:dev
 
 # Terminal 4: HybrIE Server
 cd ../hybrie && cargo run --bin hybrie-server
@@ -364,4 +367,3 @@ stimulir-console/
 - Review code comments
 - Open an issue on GitHub
 - Contact: tosi-n@stimulir.com
-

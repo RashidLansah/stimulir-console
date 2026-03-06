@@ -134,6 +134,8 @@ const broadcastLogoutToExtension = () => {
 
 const CLIENT_ENDPOINT_TOKEN_KEY = 'stimulir_client_endpoint_token';
 const ACTIVE_PROFILE_STORAGE_KEY = 'stimulir_active_profile_id';
+const AUTH_CACHE_STORAGE_KEY = 'stimulir_auth_cache_v1';
+const AUTH_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 
 const getOrCreateClientEndpointToken = (): string => {
   try {
@@ -217,6 +219,52 @@ interface SyncedUser extends User {
   approval_notes: string | null
 }
 
+type CachedAuthSnapshot = {
+  ts: number
+  user: SyncedUser
+}
+
+const readCachedAuthSnapshot = (): CachedAuthSnapshot | null => {
+  if (typeof window === 'undefined') return null
+  try {
+    const raw = localStorage.getItem(AUTH_CACHE_STORAGE_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as CachedAuthSnapshot | null
+    if (!parsed || typeof parsed !== 'object' || !parsed.user || typeof parsed.ts !== 'number') return null
+    if (Date.now() - parsed.ts > AUTH_CACHE_TTL_MS) {
+      localStorage.removeItem(AUTH_CACHE_STORAGE_KEY)
+      return null
+    }
+    return parsed
+  } catch {
+    return null
+  }
+}
+
+const writeCachedAuthSnapshot = (user: SyncedUser) => {
+  if (typeof window === 'undefined') return
+  try {
+    localStorage.setItem(
+      AUTH_CACHE_STORAGE_KEY,
+      JSON.stringify({
+        ts: Date.now(),
+        user,
+      } satisfies CachedAuthSnapshot)
+    )
+  } catch {
+    // ignore
+  }
+}
+
+const clearCachedAuthSnapshot = () => {
+  if (typeof window === 'undefined') return
+  try {
+    localStorage.removeItem(AUTH_CACHE_STORAGE_KEY)
+  } catch {
+    // ignore
+  }
+}
+
 type SyncedBackendData = Record<string, unknown>
 
 const _readPlanSelectionMetadata = (authUser: User | SyncedUser | null | undefined): string | null => {
@@ -276,10 +324,10 @@ const mergeSyncedFields = (authUser: User, syncedUser: SyncedBackendData): Synce
 const AuthContext = createContext<AuthContextType | undefined>(undefined)
 
 export function AuthProvider({ children }: { children: ReactNode }) {
-  const [user, setUser] = useState<SyncedUser | null>(null)
+  const [user, setUser] = useState<SyncedUser | null>(() => readCachedAuthSnapshot()?.user ?? null)
   const [session, setSession] = useState<Session | null>(null)
-  const [loading, setLoading] = useState(true)
-  const [isSynced, setIsSynced] = useState(false)
+  const [loading, setLoading] = useState(() => !readCachedAuthSnapshot()?.user)
+  const [isSynced, setIsSynced] = useState(() => Boolean(readCachedAuthSnapshot()?.user))
 
   // Function to sync user with backend
   const syncUserWithBackend = async () => {
@@ -289,7 +337,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
       setUser(prevUser => {
         if (!prevUser) return null;
-        return mergeSyncedFields(prevUser, syncedUser);
+        const merged = mergeSyncedFields(prevUser, syncedUser);
+        writeCachedAuthSnapshot(merged);
+        return merged;
       });
       setIsSynced(true);
     } catch (error) {
@@ -374,13 +424,23 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // Standard boot path (non-callback pages)
       const { data: { session } } = await supabase.auth.getSession();
       if (!isMounted) return;
+      const cached = readCachedAuthSnapshot();
       setSession(session);
-      setUser(session?.user ? buildSyncedUser(session.user) : null);
+      if (session?.user) {
+        const previous = cached?.user?.id === session.user.id ? cached.user : null;
+        setUser(buildSyncedUser(session.user, previous));
+      } else {
+        setUser(null);
+        clearCachedAuthSnapshot();
+      }
       setLoading(false);
       if (session?.user) {
-        setIsSynced(false);
-        syncUserWithBackend();
+        const hasFreshSyncedCache = Boolean(cached?.user?.id === session.user.id);
+        setIsSynced(hasFreshSyncedCache);
+        void syncUserWithBackend();
         registerClientNotificationEndpoint(session);
+      } else {
+        setIsSynced(false);
       }
     };
     void initAuthState();
@@ -390,20 +450,27 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       data: { subscription },
     } = supabase.auth.onAuthStateChange((event, session) => {
       if (!isMounted) return;
+      const cached = readCachedAuthSnapshot();
       setSession(session)
 
       // IMPORTANT: Preserve is_superadmin when updating user from auth state changes
       // to prevent the "Initializing Overlord" screen from flashing on token refresh
       setUser(prevUser => {
         if (!session?.user) return null;
-        return buildSyncedUser(session.user, prevUser);
+        const prior =
+          prevUser?.id === session.user.id
+            ? prevUser
+            : cached?.user?.id === session.user.id
+              ? cached.user
+              : null;
+        return buildSyncedUser(session.user, prior);
       })
       setLoading(false)
 
       if (session?.user && event === 'SIGNED_IN') {
         // Only sync on initial sign-in, not on token refresh
-        setIsSynced(false);
-        syncUserWithBackend();
+        setIsSynced(Boolean(cached?.user?.id === session.user.id));
+        void syncUserWithBackend();
 
         // Broadcast session to Stimulir Browser Extension
         broadcastSessionToExtension(session);
@@ -411,6 +478,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       } else if (session?.user && event === 'TOKEN_REFRESHED') {
         // Just broadcast to extension on token refresh, don't re-sync
         broadcastSessionToExtension(session);
+      } else if (!session?.user) {
+        setIsSynced(false);
+        clearCachedAuthSnapshot();
       }
 
       if (typeof window !== 'undefined') {
@@ -428,8 +498,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
                 setSession(session)
                 setUser(prevUser => {
                   if (!session?.user) return null;
-                  return buildSyncedUser(session.user, prevUser);
+                  const cached = readCachedAuthSnapshot()
+                  const prior =
+                    prevUser?.id === session.user.id
+                      ? prevUser
+                      : cached?.user?.id === session.user.id
+                        ? cached.user
+                        : null
+                  return buildSyncedUser(session.user, prior);
                 })
+                if (!session?.user) {
+                  setIsSynced(false)
+                  clearCachedAuthSnapshot()
+                }
             })
         }
     }
@@ -606,6 +687,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setSession(null)
     setUser(null)
     setIsSynced(false)
+    clearCachedAuthSnapshot()
   }
 
   const getToken = async () => {

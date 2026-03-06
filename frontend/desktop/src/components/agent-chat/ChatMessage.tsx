@@ -6,8 +6,6 @@
 import React, { useEffect, useMemo, useState, memo } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter';
-import { oneLight } from 'react-syntax-highlighter/dist/esm/styles/prism';
 import { cn } from '@/lib/utils';
 import {
   Copy,
@@ -32,6 +30,105 @@ import { ThinkingBlock } from './ThinkingBlock';
 import { normalizeMarkdownForDisplay, parseArtifactsFromText, stripArtifactMarkupFromText } from '@/lib/artifacts/parser';
 import type { ParsedArtifactPayload } from '@/lib/types/artifacts';
 import { StimulirLogo } from '@/components/brand/StimulirLogo';
+
+type SyntaxHighlighterModule = {
+  SyntaxHighlighter: typeof import('react-syntax-highlighter/dist/esm/prism-light')['default'];
+  style: { [key: string]: React.CSSProperties };
+};
+
+let syntaxHighlighterModulePromise: Promise<SyntaxHighlighterModule> | null = null;
+
+const SYNTAX_LANGUAGE_ALIASES: Record<string, string> = {
+  bash: 'bash',
+  sh: 'bash',
+  shell: 'bash',
+  zsh: 'bash',
+  js: 'javascript',
+  javascript: 'javascript',
+  jsx: 'jsx',
+  ts: 'typescript',
+  typescript: 'typescript',
+  tsx: 'tsx',
+  py: 'python',
+  python: 'python',
+  json: 'json',
+  sql: 'sql',
+  md: 'markdown',
+  markdown: 'markdown',
+  yml: 'yaml',
+  yaml: 'yaml',
+  html: 'markup',
+  xml: 'markup',
+  svg: 'markup',
+  css: 'css',
+  diff: 'diff',
+};
+
+function normalizeSyntaxLanguage(language: string): string {
+  const normalized = String(language || '').trim().toLowerCase();
+  if (!normalized) return 'text';
+  return SYNTAX_LANGUAGE_ALIASES[normalized] || normalized;
+}
+
+function loadSyntaxHighlighterModule(): Promise<SyntaxHighlighterModule> {
+  if (!syntaxHighlighterModulePromise) {
+    syntaxHighlighterModulePromise = Promise.all([
+      import('react-syntax-highlighter/dist/esm/prism-light'),
+      import('react-syntax-highlighter/dist/esm/styles/prism'),
+      import('react-syntax-highlighter/dist/esm/languages/prism/bash'),
+      import('react-syntax-highlighter/dist/esm/languages/prism/css'),
+      import('react-syntax-highlighter/dist/esm/languages/prism/diff'),
+      import('react-syntax-highlighter/dist/esm/languages/prism/javascript'),
+      import('react-syntax-highlighter/dist/esm/languages/prism/jsx'),
+      import('react-syntax-highlighter/dist/esm/languages/prism/json'),
+      import('react-syntax-highlighter/dist/esm/languages/prism/markdown'),
+      import('react-syntax-highlighter/dist/esm/languages/prism/markup'),
+      import('react-syntax-highlighter/dist/esm/languages/prism/python'),
+      import('react-syntax-highlighter/dist/esm/languages/prism/sql'),
+      import('react-syntax-highlighter/dist/esm/languages/prism/tsx'),
+      import('react-syntax-highlighter/dist/esm/languages/prism/typescript'),
+      import('react-syntax-highlighter/dist/esm/languages/prism/yaml'),
+    ]).then(
+      ([
+        syntaxModule,
+        styleModule,
+        bashLanguage,
+        cssLanguage,
+        diffLanguage,
+        javascriptLanguage,
+        jsxLanguage,
+        jsonLanguage,
+        markdownLanguage,
+        markupLanguage,
+        pythonLanguage,
+        sqlLanguage,
+        tsxLanguage,
+        typescriptLanguage,
+        yamlLanguage,
+      ]) => {
+        const SyntaxHighlighter = syntaxModule.default;
+        SyntaxHighlighter.registerLanguage('bash', bashLanguage.default);
+        SyntaxHighlighter.registerLanguage('css', cssLanguage.default);
+        SyntaxHighlighter.registerLanguage('diff', diffLanguage.default);
+        SyntaxHighlighter.registerLanguage('javascript', javascriptLanguage.default);
+        SyntaxHighlighter.registerLanguage('jsx', jsxLanguage.default);
+        SyntaxHighlighter.registerLanguage('json', jsonLanguage.default);
+        SyntaxHighlighter.registerLanguage('markdown', markdownLanguage.default);
+        SyntaxHighlighter.registerLanguage('markup', markupLanguage.default);
+        SyntaxHighlighter.registerLanguage('python', pythonLanguage.default);
+        SyntaxHighlighter.registerLanguage('sql', sqlLanguage.default);
+        SyntaxHighlighter.registerLanguage('tsx', tsxLanguage.default);
+        SyntaxHighlighter.registerLanguage('typescript', typescriptLanguage.default);
+        SyntaxHighlighter.registerLanguage('yaml', yamlLanguage.default);
+        return {
+          SyntaxHighlighter,
+          style: styleModule.oneLight as { [key: string]: React.CSSProperties },
+        };
+      }
+    );
+  }
+  return syntaxHighlighterModulePromise;
+}
 
 interface ChatMessageProps {
   message: ChatMessageType;
@@ -413,18 +510,67 @@ function CollapsibleCodeBlock({
 
       {expanded && (
         <div className="border-t border-[hsl(var(--chat-border,30_15%_90%))]">
-          <SyntaxHighlighter
-            style={oneLight as { [key: string]: React.CSSProperties }}
+          <AsyncSyntaxBlock
+            code={code}
             language={language}
-            PreTag="div"
             className="!rounded-none !my-0 text-sm"
             customStyle={{ margin: 0, borderRadius: 0, background: 'hsl(30, 25%, 98%)' }}
-          >
-            {code}
-          </SyntaxHighlighter>
+            fallbackClassName="m-0 overflow-x-auto rounded-none bg-[hsl(var(--chat-bg,30_25%_98%))] p-3 text-sm"
+          />
         </div>
       )}
     </div>
+  );
+}
+
+function AsyncSyntaxBlock({
+  code,
+  language,
+  className,
+  customStyle,
+  fallbackClassName,
+}: {
+  code: string;
+  language: string;
+  className: string;
+  customStyle?: React.CSSProperties;
+  fallbackClassName: string;
+}) {
+  const normalizedLanguage = normalizeSyntaxLanguage(language);
+  const [syntaxModule, setSyntaxModule] = useState<SyntaxHighlighterModule | null>(null);
+
+  useEffect(() => {
+    if (normalizedLanguage === 'text') return;
+    let cancelled = false;
+    void loadSyntaxHighlighterModule().then((module) => {
+      if (!cancelled) {
+        setSyntaxModule(module);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [normalizedLanguage]);
+
+  if (normalizedLanguage === 'text' || !syntaxModule) {
+    return (
+      <pre className={fallbackClassName} style={customStyle}>
+        <code className="whitespace-pre-wrap break-words font-mono">{code}</code>
+      </pre>
+    );
+  }
+
+  const SyntaxHighlighter = syntaxModule.SyntaxHighlighter;
+  return (
+    <SyntaxHighlighter
+      style={syntaxModule.style}
+      language={normalizedLanguage}
+      PreTag="div"
+      className={className}
+      customStyle={customStyle}
+    >
+      {code}
+    </SyntaxHighlighter>
   );
 }
 
@@ -475,15 +621,13 @@ const MarkdownContent = memo(function MarkdownContent({ content }: { content: st
           }
 
           return (
-            <SyntaxHighlighter
-              style={oneLight as { [key: string]: React.CSSProperties }}
+            <AsyncSyntaxBlock
+              code={String(children).replace(/\n$/, '')}
               language={match ? match[1] : 'text'}
-              PreTag="div"
               className="rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] text-sm !my-3"
               customStyle={{ background: 'hsl(30, 25%, 98%)', borderRadius: '12px' }}
-            >
-              {String(children).replace(/\n$/, '')}
-            </SyntaxHighlighter>
+              fallbackClassName="my-3 overflow-x-auto rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-bg,30_25%_98%))] p-3 text-sm"
+            />
           );
         },
         a({ href, children, ...props }) {

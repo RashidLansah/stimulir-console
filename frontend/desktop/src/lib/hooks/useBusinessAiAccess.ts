@@ -33,7 +33,7 @@ export interface BusinessAiAccess {
 
 const WORKSPACE_ORDER: OpsWorkspace[] = ['finance', 'engineering', 'growth'];
 const AI_ACCESS_REQUEST_TIMEOUT_MS = 8_000;
-const FOCUS_REFRESH_MIN_INTERVAL_MS = 30_000;
+const FOCUS_REFRESH_MIN_INTERVAL_MS = 5 * 60_000;
 const AI_ACCESS_CACHE_TTL_MS = 10 * 60 * 1000;
 const AI_ACCESS_CACHE_PREFIX = 'stimulir_ai_access_cache_v1:';
 
@@ -168,6 +168,7 @@ export function useBusinessAiAccess(options?: { businessProfileId?: string | nul
     setData(cached);
     setLoading(false);
     setError(null);
+    lastFetchAtRef.current = Date.now();
     traceLoad('ai_access.cache.hit', {
       businessProfileId,
       defaultWorkspace: cached.default_workspace,
@@ -208,6 +209,7 @@ export function useBusinessAiAccess(options?: { businessProfileId?: string | nul
           setData(cached);
           setLoading(false);
           setError(null);
+          lastFetchAtRef.current = Date.now();
           traceLoad('ai_access.profile.cached', {
             businessProfileId,
             defaultWorkspace: cached.default_workspace,
@@ -296,16 +298,26 @@ export function useBusinessAiAccess(options?: { businessProfileId?: string | nul
       Boolean(businessProfileId) &&
       isBootstrapFreshForProfile(String(businessProfileId)) &&
       Boolean(dataRef.current?.business_profile_id === businessProfileId);
+    const skipFreshCache =
+      Boolean(businessProfileId) &&
+      Boolean(dataRef.current?.business_profile_id === businessProfileId);
     traceLoad('ai_access.fetch.initial_effect', {
       businessProfileId: businessProfileId || null,
       skipBootstrapFresh,
+      skipFreshCache,
     });
-    if (skipBootstrapFresh) return;
+    if (skipBootstrapFresh || skipFreshCache) return;
     void fetchAccess({ background: true });
   }, [businessProfileId, fetchAccess]);
 
   useEffect(() => {
     const handleFocus = () => {
+      if (document.visibilityState !== 'visible') {
+        traceLoad('ai_access.focus.skip_hidden', {
+          businessProfileId: businessProfileId || null,
+        });
+        return;
+      }
       if (Date.now() - lastFetchAtRef.current < FOCUS_REFRESH_MIN_INTERVAL_MS) {
         traceLoad('ai_access.focus.skip_interval', {
           businessProfileId: businessProfileId || null,

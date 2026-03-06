@@ -1,19 +1,8 @@
-import React from 'react'
+import React, { Suspense, lazy } from 'react'
 import ReactDOM from 'react-dom/client'
 import { createBrowserRouter, createHashRouter, RouterProvider, Navigate, useLocation, useParams } from 'react-router-dom'
 import { QueryClientProvider } from '@tanstack/react-query'
 import App from './App'
-import { TaskFeed } from './pages/TaskFeed'
-import { SessionReplay } from './pages/SessionReplay'
-import { BusinessProfiles } from './pages/BusinessProfiles'
-import { AdminDashboard } from './pages/AdminDashboard'
-import { SignupStatus } from './pages/SignupStatus'
-import { SignupBusinessDetails } from './pages/SignupBusinessDetails'
-import { SignupPlanSelection } from './pages/SignupPlanSelection'
-import { ContextStudio } from './pages/ContextStudio'
-import { Login } from './pages/Login'
-import { AuthCallback } from './pages/AuthCallback'
-import { IntegrationsCallback } from './pages/IntegrationsCallback'
 import { AuthProvider } from './lib/auth/auth-context'
 import { BusinessProvider } from './lib/business-context'
 import { ToastProvider } from './components/ui/toaster'
@@ -28,6 +17,65 @@ import './index.css'
 import { AppDialogProvider } from './components/ui/app-dialog'
 import { ResponsiveOpsRoute } from './pages/mobile/ResponsiveOpsRoute'
 
+const TaskFeedPage = lazy(async () => {
+  const module = await import('./pages/TaskFeed');
+  return { default: module.TaskFeed };
+});
+const SessionReplayPage = lazy(async () => {
+  const module = await import('./pages/SessionReplay');
+  return { default: module.SessionReplay };
+});
+const BusinessProfilesPage = lazy(async () => {
+  const module = await import('./pages/BusinessProfiles');
+  return { default: module.BusinessProfiles };
+});
+const AdminDashboardPage = lazy(async () => {
+  const module = await import('./pages/AdminDashboard');
+  return { default: module.AdminDashboard };
+});
+const SignupStatusPage = lazy(async () => {
+  const module = await import('./pages/SignupStatus');
+  return { default: module.SignupStatus };
+});
+const SignupBusinessDetailsPage = lazy(async () => {
+  const module = await import('./pages/SignupBusinessDetails');
+  return { default: module.SignupBusinessDetails };
+});
+const SignupPlanSelectionPage = lazy(async () => {
+  const module = await import('./pages/SignupPlanSelection');
+  return { default: module.SignupPlanSelection };
+});
+const ContextStudioPage = lazy(async () => {
+  const module = await import('./pages/ContextStudio');
+  return { default: module.ContextStudio };
+});
+const LoginPage = lazy(async () => {
+  const module = await import('./pages/Login');
+  return { default: module.Login };
+});
+const AuthCallbackPage = lazy(async () => {
+  const module = await import('./pages/AuthCallback');
+  return { default: module.AuthCallback };
+});
+const IntegrationsCallbackPage = lazy(async () => {
+  const module = await import('./pages/IntegrationsCallback');
+  return { default: module.IntegrationsCallback };
+});
+
+function RouteFallback() {
+  return (
+    <div className="relative min-h-screen w-full bg-background" aria-hidden="true">
+      <div className="absolute inset-x-0 top-0 h-0.5 bg-muted/60">
+        <div className="h-full w-1/3 bg-emerald-500 motion-safe:animate-pulse" />
+      </div>
+    </div>
+  );
+}
+
+function withSuspense(element: React.ReactElement) {
+  return <Suspense fallback={<RouteFallback />}>{element}</Suspense>;
+}
+
 function LegacyContextRedirect() {
   const { taskId = '' } = useParams();
   const location = useLocation();
@@ -40,10 +88,6 @@ function GrowthOpsRoute() {
 
 function MobileGrowthOpsRoute() {
   return <MobileOpsRoute opsDomain="growth" />;
-}
-
-function GrowthOpsContextRoute() {
-  return <ContextStudio opsDomain="growth" />;
 }
 
 function MobileAppRedirect() {
@@ -70,28 +114,28 @@ function MobileOpsRoute({ opsDomain }: { opsDomain: 'finance' | 'engineering' | 
 const routes = [
       {
         path: "/login",
-        element: <Login />,
+        element: withSuspense(<LoginPage />),
       },
       {
         path: "/signup/status",
-        element: <RequireAuth><SignupStatus /></RequireAuth>,
+        element: withSuspense(<RequireAuth><SignupStatusPage /></RequireAuth>),
       },
       {
         path: "/signup/details",
-        element: <RequireAuth><SignupBusinessDetails /></RequireAuth>,
+        element: withSuspense(<RequireAuth><SignupBusinessDetailsPage /></RequireAuth>),
       },
       {
         path: "/signup/plan",
-        element: <RequireAuth><SignupPlanSelection /></RequireAuth>,
+        element: withSuspense(<RequireAuth><SignupPlanSelectionPage /></RequireAuth>),
       },
       {
         path: "/auth/callback",
-        element: <AuthCallback />,
+        element: withSuspense(<AuthCallbackPage />),
   },
   {
     // OAuth callback for Nango integrations (opened in popup)
     path: "/integrations/callback",
-    element: <IntegrationsCallback />,
+    element: withSuspense(<IntegrationsCallbackPage />),
   },
   {
     path: "/",
@@ -131,10 +175,10 @@ const routes = [
       },
       {
         path: "ops/finance/context/:taskId",
-        element: (
+        element: withSuspense(
           <RequireAuth>
             <ErrorBoundary name="Context Studio">
-              <ContextStudio opsDomain="finance" />
+              <ContextStudioPage opsDomain="finance" />
             </ErrorBoundary>
           </RequireAuth>
         ),
@@ -149,10 +193,10 @@ const routes = [
       },
       {
         path: "ops/engineering/context/:taskId",
-        element: (
+        element: withSuspense(
           <RequireAuth>
             <ErrorBoundary name="Context Studio">
-              <ContextStudio opsDomain="engineering" />
+              <ContextStudioPage opsDomain="engineering" />
             </ErrorBoundary>
           </RequireAuth>
         ),
@@ -167,25 +211,25 @@ const routes = [
       },
       {
         path: "ops/growth/context/:taskId",
-        element: (
+        element: withSuspense(
           <RequireAuth>
             <ErrorBoundary name="Context Studio">
-              <GrowthOpsContextRoute />
+              <ContextStudioPage opsDomain="growth" />
             </ErrorBoundary>
           </RequireAuth>
         ),
       },
       {
         path: "feed",
-        element: <RequireAuth><TaskFeed /></RequireAuth>,
+        element: withSuspense(<RequireAuth><TaskFeedPage /></RequireAuth>),
       },
       {
         path: "replay/:sessionId",
-        element: <RequireAuth><SessionReplay /></RequireAuth>,
+        element: withSuspense(<RequireAuth><SessionReplayPage /></RequireAuth>),
       },
       {
         path: "profiles",
-        element: <RequireAuth><BusinessProfiles /></RequireAuth>,
+        element: withSuspense(<RequireAuth><BusinessProfilesPage /></RequireAuth>),
       },
       {
         path: "billing",
@@ -201,10 +245,10 @@ const routes = [
       },
       {
         path: "admin/:tab?",
-        element: (
+        element: withSuspense(
           <RequireAuth>
             <RequireOverlord>
-              <AdminDashboard />
+              <AdminDashboardPage />
             </RequireOverlord>
           </RequireAuth>
         ),

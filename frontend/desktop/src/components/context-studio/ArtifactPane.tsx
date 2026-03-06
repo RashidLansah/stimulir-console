@@ -4,11 +4,21 @@ import ReactMarkdown from 'react-markdown';
 import type { Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { marked } from 'marked';
-import mermaid from 'mermaid';
 import { Check, ChevronDown, Copy, Download, Expand, Minimize2, PanelRightClose, Upload } from 'lucide-react';
 import type { ArtifactRecord, ArtifactVersionSnapshot } from '@/lib/types/artifacts';
 import { normalizeArtifactContentForType, normalizeMarkdownForDisplay } from '@/lib/artifacts/parser';
 import { ReactArtifactSandbox } from './ReactArtifactSandbox';
+
+type MermaidModule = typeof import('mermaid')['default'];
+
+let mermaidModulePromise: Promise<MermaidModule> | null = null;
+
+function loadMermaidModule(): Promise<MermaidModule> {
+  if (!mermaidModulePromise) {
+    mermaidModulePromise = import('mermaid').then((module) => module.default);
+  }
+  return mermaidModulePromise;
+}
 
 type ArtifactActionControl =
   | boolean
@@ -656,6 +666,7 @@ function MermaidArtifact({ content }: { content: string }) {
 
     const render = async () => {
       if (!ref.current) return;
+      const mermaid = await loadMermaidModule();
       mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', theme: 'default' });
       const id = `mermaid-${Date.now()}`;
       try {

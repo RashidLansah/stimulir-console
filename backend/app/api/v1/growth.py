@@ -2159,13 +2159,14 @@ async def list_signals(
     current_user: dict = Depends(superadmin_only),
 ):
     """List demand signals with filters, including insight status."""
+    business_profile_id = _scoped_business_profile_id(current_user)
     # Query signals with insight info via left join
     query = (
         select(DemandSignal, GrowthInsight.id.label("insight_id"))
         .outerjoin(GrowthInsight, DemandSignal.id == GrowthInsight.signal_id)
     )
 
-    conditions = []
+    conditions = [DemandSignal.business_profile_id == business_profile_id]
     if project_id:
         conditions.append(DemandSignal.project_id == project_id)
     if topic_id:
@@ -2234,11 +2235,17 @@ async def get_signal(
     current_user: dict = Depends(superadmin_only),
 ):
     """Get a single signal by ID with insight status."""
+    business_profile_id = _scoped_business_profile_id(current_user)
     # Query signal with insight info via left join
     query = (
         select(DemandSignal, GrowthInsight.id.label("insight_id"))
         .outerjoin(GrowthInsight, DemandSignal.id == GrowthInsight.signal_id)
-        .where(DemandSignal.id == signal_id)
+        .where(
+            and_(
+                DemandSignal.id == signal_id,
+                DemandSignal.business_profile_id == business_profile_id,
+            )
+        )
     )
     result = await db.execute(query)
     row = result.one_or_none()
@@ -3308,9 +3315,10 @@ async def list_leads(
     current_user: dict = Depends(superadmin_only),
 ):
     """List leads with filters."""
+    business_profile_id = _scoped_business_profile_id(current_user)
     query = select(GrowthLead)
 
-    conditions = []
+    conditions = [GrowthLead.business_profile_id == business_profile_id]
     if stage:
         conditions.append(GrowthLead.stage == stage)
     if icp_id:
@@ -3342,7 +3350,15 @@ async def get_lead(
     current_user: dict = Depends(superadmin_only),
 ):
     """Get a single lead by ID."""
-    result = await db.execute(select(GrowthLead).where(GrowthLead.id == lead_id))
+    business_profile_id = _scoped_business_profile_id(current_user)
+    result = await db.execute(
+        select(GrowthLead).where(
+            and_(
+                GrowthLead.id == lead_id,
+                GrowthLead.business_profile_id == business_profile_id,
+            )
+        )
+    )
     lead = result.scalar_one_or_none()
     if not lead:
         raise HTTPException(status_code=404, detail="Lead not found")

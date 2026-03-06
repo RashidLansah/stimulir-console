@@ -16,6 +16,51 @@ interface BusinessContextType {
 
 const BusinessContext = createContext<BusinessContextType | undefined>(undefined);
 const ACTIVE_PROFILE_STORAGE_KEY = 'stimulir_active_profile_id';
+const BUSINESS_CONTEXT_CACHE_PREFIX = 'stimulir:business_context:v1:';
+const BOOTSTRAP_QUERY_STALE_MS = 5 * 60_000;
+
+type CachedBusinessContext = {
+  ts: number;
+  profiles: BusinessProfile[];
+  activeProfileId: string | null;
+};
+
+function businessContextCacheKey(userId: string): string {
+  return `${BUSINESS_CONTEXT_CACHE_PREFIX}${userId}`;
+}
+
+function readCachedBusinessContext(userId: string): CachedBusinessContext | null {
+  if (!userId) return null;
+  try {
+    const raw = localStorage.getItem(businessContextCacheKey(userId));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as CachedBusinessContext | null;
+    if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.profiles)) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedBusinessContext(
+  userId: string,
+  profiles: BusinessProfile[],
+  activeProfileId: string | null
+): void {
+  if (!userId) return;
+  try {
+    localStorage.setItem(
+      businessContextCacheKey(userId),
+      JSON.stringify({
+        ts: Date.now(),
+        profiles,
+        activeProfileId,
+      } satisfies CachedBusinessContext)
+    );
+  } catch {
+    // ignore
+  }
+}
 
 function resolveCurrentOpsDomain(): OpsDomain {
   try {
@@ -46,6 +91,7 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
     }
   });
   const { user } = useAuth();
+  const userId = String(user?.id || '').trim();
 
   const bootstrapParams = useMemo(() => {
     if (!user) return null;
@@ -67,6 +113,7 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
       String(bootstrapParams?.business_profile_id || 'auto'),
     ],
     enabled: Boolean(user && bootstrapParams),
+    staleTime: BOOTSTRAP_QUERY_STALE_MS,
     queryFn: async () => {
       if (!bootstrapParams) {
         throw new Error('Missing bootstrap parameters');
@@ -76,8 +123,8 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
   });
 
   const refreshProfiles = useCallback(async () => {
-    const userId = String(user?.id || '').trim() || null;
-    traceLoad('business.refresh.start', { hasUser: Boolean(userId), userId });
+    const traceUserId = String(user?.id || '').trim() || null;
+    traceLoad('business.refresh.start', { hasUser: Boolean(traceUserId), userId: traceUserId });
     if (!user) {
       setProfiles([]);
       setActiveProfileState(null);
@@ -99,6 +146,7 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
       if (response.data) {
         writeOpsBootstrapCaches(response.data);
       }
+      writeCachedBusinessContext(String(user.id), fetchedProfiles, preferredId || null);
       if (preferredId && preferredId !== requestedProfileId) {
         setRequestedProfileId(preferredId);
       }
@@ -134,15 +182,35 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
     }
   }, [bootstrapQuery, requestedProfileId, user]);
 
+  useEffect(() => {
+    if (!userId) return;
+    const cached = readCachedBusinessContext(userId);
+    if (!cached || cached.profiles.length === 0) return;
+    setProfiles(cached.profiles);
+    const preferredId =
+      String(requestedProfileId || cached.activeProfileId || localStorage.getItem(ACTIVE_PROFILE_STORAGE_KEY) || '').trim();
+    const preferredProfile =
+      cached.profiles.find((profile) => profile.id === preferredId) || cached.profiles[0] || null;
+    setActiveProfileState(preferredProfile);
+    setLoading(false);
+    traceLoad('business.cache.restore', {
+      userId,
+      profileCount: cached.profiles.length,
+      activeProfileId: preferredProfile?.id || null,
+    });
+  }, [requestedProfileId, userId]);
+
   const setActiveProfile = (profile: BusinessProfile | null) => {
     setActiveProfileState(profile);
     if (profile) {
       localStorage.setItem(ACTIVE_PROFILE_STORAGE_KEY, profile.id);
       setRequestedProfileId(profile.id);
+      writeCachedBusinessContext(userId, profiles, profile.id);
       traceLoad('business.active_profile.set', { activeProfileId: profile.id });
     } else {
       localStorage.removeItem(ACTIVE_PROFILE_STORAGE_KEY);
       setRequestedProfileId(null);
+      writeCachedBusinessContext(userId, profiles, null);
       traceLoad('business.active_profile.cleared', {});
     }
   };
@@ -178,6 +246,7 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
     if (preferredProfile) {
       setActiveProfileState(preferredProfile);
       localStorage.setItem(ACTIVE_PROFILE_STORAGE_KEY, preferredProfile.id);
+      writeCachedBusinessContext(String(user.id), fetchedProfiles, preferredProfile.id);
       if (preferredProfile.id !== requestedProfileId) {
         setRequestedProfileId(preferredProfile.id);
       }
@@ -189,6 +258,7 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
       const firstProfile = fetchedProfiles[0];
       setActiveProfileState(firstProfile);
       localStorage.setItem(ACTIVE_PROFILE_STORAGE_KEY, firstProfile.id);
+      writeCachedBusinessContext(String(user.id), fetchedProfiles, firstProfile.id);
       if (firstProfile.id !== requestedProfileId) {
         setRequestedProfileId(firstProfile.id);
       }
@@ -198,12 +268,13 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
       });
     } else {
       setActiveProfileState(null);
+      writeCachedBusinessContext(String(user.id), [], null);
       traceLoad('business.refresh.active_profile.none', {});
     }
 
     setLoading(Boolean(bootstrapQuery.isFetching && fetchedProfiles.length === 0));
     traceLoad('business.refresh.end', {});
-  }, [bootstrapQuery.data, bootstrapQuery.isFetching, bootstrapQuery.isPending, requestedProfileId, user]);
+  }, [bootstrapQuery.data, bootstrapQuery.isFetching, bootstrapQuery.isPending, requestedProfileId, user, userId]);
 
   useEffect(() => {
     if (!bootstrapQuery.error) return;
