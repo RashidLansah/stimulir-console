@@ -135,34 +135,39 @@ resource "aws_ecs_task_definition" "service" {
   }
 
   container_definitions = jsonencode([
-    for container in local.service_container_defs[each.key] : {
-      name      = lookup(container, "name", each.key)
-      image     = container.image
-      essential = lookup(container, "essential", true)
-      command   = lookup(container, "command", null)
-      environment = [for k, v in lookup(container, "environment", {}) : {
-        name  = k
-        value = v
-      }]
-      # Drop empty secrets to support incremental imports/migrations where not all
-      # Secrets Manager resources have been imported into state yet.
-      secrets = [
-        for k, v in lookup(container, "secrets", {}) : {
-          name      = k
-          valueFrom = v
+    for container in local.service_container_defs[each.key] : merge(
+      {
+        name      = lookup(container, "name", each.key)
+        image     = container.image
+        essential = lookup(container, "essential", true)
+        command   = lookup(container, "command", null)
+        environment = [for k, v in lookup(container, "environment", {}) : {
+          name  = k
+          value = v
+        }]
+        # Drop empty secrets to support incremental imports/migrations where not all
+        # Secrets Manager resources have been imported into state yet.
+        secrets = [
+          for k, v in lookup(container, "secrets", {}) : {
+            name      = k
+            valueFrom = v
+          }
+          if v != null && trimspace(tostring(v)) != ""
+        ]
+        portMappings = lookup(container, "port_mappings", [])
+        logConfiguration = {
+          logDriver = "awslogs"
+          options = {
+            awslogs-group         = "/ecs/${var.cluster_name}/${each.key}"
+            awslogs-region        = data.aws_region.current.region
+            awslogs-stream-prefix = "ecs"
+          }
         }
-        if v != null && trimspace(tostring(v)) != ""
-      ]
-      portMappings = lookup(container, "port_mappings", [])
-      logConfiguration = {
-        logDriver = "awslogs"
-        options = {
-          awslogs-group         = "/ecs/${var.cluster_name}/${each.key}"
-          awslogs-region        = data.aws_region.current.region
-          awslogs-stream-prefix = "ecs"
-        }
+      },
+      lookup(container, "health_check", null) == null ? {} : {
+        healthCheck = lookup(container, "health_check", null)
       }
-    }
+    )
   ])
 
   tags = merge(var.tags, {

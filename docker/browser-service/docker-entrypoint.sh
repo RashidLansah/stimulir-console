@@ -4,6 +4,7 @@ set -euo pipefail
 XVFB_PID=""
 WEBSOCKIFY_PID=""
 AGENT_PING_PID=""
+BROWSER_SERVICE_PID=""
 MAILCLI_PID=""
 ACCOUNTINGCLI_PID=""
 DOCCLI_PID=""
@@ -12,6 +13,7 @@ cleanup() {
     kill "$XVFB_PID" 2>/dev/null || true
     kill "$WEBSOCKIFY_PID" 2>/dev/null || true
     kill "$AGENT_PING_PID" 2>/dev/null || true
+    kill "$BROWSER_SERVICE_PID" 2>/dev/null || true
     kill "$MAILCLI_PID" 2>/dev/null || true
     kill "$ACCOUNTINGCLI_PID" 2>/dev/null || true
     kill "$DOCCLI_PID" 2>/dev/null || true
@@ -21,7 +23,8 @@ trap cleanup EXIT
 start_embedded_tool() {
     local tool_name="$1"
     local log_file="$2"
-    shift 2
+    local pid_var_name="$3"
+    shift 3
 
     mkdir -p "$(dirname "$log_file")"
     : > "$log_file"
@@ -30,7 +33,9 @@ start_embedded_tool() {
         > >(sed -u "s/^/[$tool_name] /" | tee -a "$log_file") \
         2> >(sed -u "s/^/[$tool_name] /" | tee -a "$log_file" >&2) &
 
-    echo $!
+    local pid="$!"
+    printf -v "$pid_var_name" '%s' "$pid"
+    echo "INFO: started $tool_name pid=$pid"
 }
 
 wait_for_embedded_tool_health() {
@@ -38,10 +43,15 @@ wait_for_embedded_tool_health() {
     local pid="$2"
     local url="$3"
     local attempts="${4:-30}"
+    local log_file="${5:-}"
 
     for ((i = 1; i <= attempts; i++)); do
         if ! kill -0 "$pid" 2>/dev/null; then
             echo "ERROR: $tool_name exited before becoming ready"
+            if [ -n "$log_file" ] && [ -f "$log_file" ]; then
+                echo "ERROR: last $tool_name log lines:"
+                tail -n 50 "$log_file" || true
+            fi
             return 1
         fi
 
@@ -54,7 +64,47 @@ wait_for_embedded_tool_health() {
     done
 
     echo "ERROR: $tool_name failed readiness check at $url after ${attempts}s"
+    if [ -n "$log_file" ] && [ -f "$log_file" ]; then
+        echo "ERROR: last $tool_name log lines:"
+        tail -n 50 "$log_file" || true
+    fi
     return 1
+}
+
+monitor_critical_processes() {
+    local pids=()
+
+    for pid in \
+        "$BROWSER_SERVICE_PID" \
+        "$MAILCLI_PID" \
+        "$ACCOUNTINGCLI_PID" \
+        "$DOCCLI_PID" \
+        "$AGENT_PING_PID"
+    do
+        if [ -n "$pid" ]; then
+            pids+=("$pid")
+        fi
+    done
+
+    if [ "${#pids[@]}" -eq 0 ]; then
+        echo "ERROR: no critical execution-engine processes are running"
+        return 1
+    fi
+
+    while true; do
+        for pid in "${pids[@]}"; do
+            if ! kill -0 "$pid" 2>/dev/null; then
+                local status="0"
+                set +e
+                wait "$pid"
+                status="$?"
+                set -e
+                echo "ERROR: critical process pid=$pid exited with status=$status"
+                return "$status"
+            fi
+        done
+        sleep 2
+    done
 }
 
 hydrate_runtime_secrets_from_aws() {
@@ -183,39 +233,43 @@ if [ "${EXECUTION_ENGINE_ENABLE_EMBEDDED_TOOLS:-true}" = "true" ]; then
     export DOCCLI_DATABASE_URL="${DOCCLI_DATABASE_URL:-sqlite+aiosqlite:////tmp/embedded-tools/doccli.db}"
 
     if [ "${EXECUTION_ENGINE_ENABLE_MAILCLI:-true}" = "true" ]; then
-        MAILCLI_PID=$(start_embedded_tool "mailcli" "/tmp/mailcli.log" \
-            python3 -m uvicorn app.main:app --app-dir /opt/tools/mailcli --host 0.0.0.0 --port "${MAILCLI_PORT:-8001}")
+        start_embedded_tool "mailcli" "/tmp/mailcli.log" "MAILCLI_PID" \
+            python3 -m uvicorn app.main:app --app-dir /opt/tools/mailcli --host 0.0.0.0 --port "${MAILCLI_PORT:-8001}"
     fi
 
     if [ "${EXECUTION_ENGINE_ENABLE_ACCOUNTINGCLI:-true}" = "true" ]; then
-        ACCOUNTINGCLI_PID=$(start_embedded_tool "accountingcli" "/tmp/accountingcli.log" \
+        start_embedded_tool "accountingcli" "/tmp/accountingcli.log" "ACCOUNTINGCLI_PID" \
             env PYTHONPATH="/opt/tools/accountingcli/vendor:${PYTHONPATH:-}" \
-            python3 -m uvicorn app.main:app --app-dir /opt/tools/accountingcli --host 0.0.0.0 --port "${ACCOUNTINGCLI_PORT:-8002}")
+            python3 -m uvicorn app.main:app --app-dir /opt/tools/accountingcli --host 0.0.0.0 --port "${ACCOUNTINGCLI_PORT:-8002}"
     fi
 
     if [ "${EXECUTION_ENGINE_ENABLE_DOCCLI:-false}" = "true" ]; then
         if [ -d /opt/tools/doccli ]; then
-            DOCCLI_PID=$(start_embedded_tool "doccli" "/tmp/doccli.log" \
+            start_embedded_tool "doccli" "/tmp/doccli.log" "DOCCLI_PID" \
                 env PYTHONPATH="/opt/tools/doccli/vendor:${PYTHONPATH:-}" \
-                python3 -m uvicorn app.main:app --app-dir /opt/tools/doccli --host 0.0.0.0 --port "${DOCCLI_PORT:-8003}")
+                python3 -m uvicorn app.main:app --app-dir /opt/tools/doccli --host 0.0.0.0 --port "${DOCCLI_PORT:-8003}"
         else
             echo "WARN: EXECUTION_ENGINE_ENABLE_DOCCLI=true but /opt/tools/doccli is unavailable"
         fi
     fi
 
     if [ -n "$MAILCLI_PID" ]; then
-        wait_for_embedded_tool_health "mailcli" "$MAILCLI_PID" "http://127.0.0.1:${MAILCLI_PORT:-8001}/health"
+        wait_for_embedded_tool_health "mailcli" "$MAILCLI_PID" "http://127.0.0.1:${MAILCLI_PORT:-8001}/health" 30 "/tmp/mailcli.log"
     fi
 
     if [ -n "$ACCOUNTINGCLI_PID" ]; then
-        wait_for_embedded_tool_health "accountingcli" "$ACCOUNTINGCLI_PID" "http://127.0.0.1:${ACCOUNTINGCLI_PORT:-8002}/health"
+        wait_for_embedded_tool_health "accountingcli" "$ACCOUNTINGCLI_PID" "http://127.0.0.1:${ACCOUNTINGCLI_PORT:-8002}/health" 30 "/tmp/accountingcli.log"
     fi
 
     if [ -n "$DOCCLI_PID" ]; then
-        wait_for_embedded_tool_health "doccli" "$DOCCLI_PID" "http://127.0.0.1:${DOCCLI_PORT:-8003}/health"
+        wait_for_embedded_tool_health "doccli" "$DOCCLI_PID" "http://127.0.0.1:${DOCCLI_PORT:-8003}/health" 30 "/tmp/doccli.log"
     fi
 fi
 
 # Return to app directory and start the browser-use service
 cd /app
-exec python3 app.py
+start_embedded_tool "browser-service" "/tmp/browser-service.log" "BROWSER_SERVICE_PID" \
+    python3 app.py
+wait_for_embedded_tool_health "browser-service" "$BROWSER_SERVICE_PID" "http://127.0.0.1:${BROWSER_SERVICE_PORT:-8888}/health" 30 "/tmp/browser-service.log"
+echo "INFO: execution-engine startup complete"
+monitor_critical_processes

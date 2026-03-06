@@ -240,14 +240,20 @@ locals {
               ACCOUNTINGCLI_PORT                     = "8002"
               DOCCLI_PORT                            = "8003"
               MAILCLI_USE_AWS_SECRETS_MANAGER        = "false"
-              BACKEND_INTERNAL_UPLOAD_URL            = "${local.api_internal_url}/api/v1/internal/media/upload"
-              BACKEND_PUBLIC_ORIGIN                  = var.enable_custom_domains ? "https://${local.api_domain}" : "http://${module.alb.alb_dns_name}"
-              CHOREO_SERVER_URL                      = local.choreo_internal_url
-              QUICKBOOKS_ENV                         = var.quickbooks_env
-              QUICKBOOKS_BASE_URL                    = var.quickbooks_base_url
-              FREE_AGENT_AUTHORIZATION_URL           = var.free_agent_authorization_url
-              FREE_AGENT_TOKEN_URL                   = var.free_agent_token_url
-              FREE_AGENT_BASE_URL                    = var.free_agent_base_url
+              AWS_REGION                             = var.aws_region
+              AWS_SECRETS_MANAGER_SECRET_IDS = join(",", compact([
+                try(module.secrets_manager.secret_arns["backend/supabase"], null),
+                try(module.secrets_manager.secret_arns["backend/mail"], null),
+                try(module.secrets_manager.secret_arns["backend/accounting"], null),
+              ]))
+              BACKEND_INTERNAL_UPLOAD_URL  = "${local.api_internal_url}/api/v1/internal/media/upload"
+              BACKEND_PUBLIC_ORIGIN        = var.enable_custom_domains ? "https://${local.api_domain}" : "http://${module.alb.alb_dns_name}"
+              CHOREO_SERVER_URL            = local.choreo_internal_url
+              QUICKBOOKS_ENV               = var.quickbooks_env
+              QUICKBOOKS_BASE_URL          = var.quickbooks_base_url
+              FREE_AGENT_AUTHORIZATION_URL = var.free_agent_authorization_url
+              FREE_AGENT_TOKEN_URL         = var.free_agent_token_url
+              FREE_AGENT_BASE_URL          = var.free_agent_base_url
             },
             var.execution_engine_enable_tool_sidecars ? {} : {
               EXECUTION_ENGINE_ENABLE_MAILCLI       = "false"
@@ -313,6 +319,13 @@ locals {
               { containerPort = 8002, protocol = "tcp" },
             ] : []
           )
+          health_check = {
+            command     = ["CMD-SHELL", "curl -fsS http://localhost:8888/health >/dev/null && curl -fsS http://localhost:8001/health >/dev/null && curl -fsS http://localhost:8002/health >/dev/null || exit 1"]
+            interval    = 30
+            timeout     = 10
+            retries     = 3
+            startPeriod = 90
+          }
         },
       ]
       autoscaling = {
