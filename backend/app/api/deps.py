@@ -43,30 +43,36 @@ def _path_allows_unapproved(path: str) -> bool:
     return any(path.startswith(prefix) for prefix in _UNAPPROVED_ALLOWED_PATH_PREFIXES)
 
 
-async def _enforce_signup_approval(path: str, user: dict) -> None:
+async def _enforce_signup_approval(
+    path: str,
+    user: dict,
+    *,
+    local_user: User | None = None,
+) -> None:
     if _path_allows_unapproved(path):
         return
 
-    raw_id = user.get("id")
-    if not raw_id:
-        raise HTTPException(status_code=401, detail="Invalid token payload")
+    if local_user is None:
+        raw_id = user.get("id")
+        if not raw_id:
+            raise HTTPException(status_code=401, detail="Invalid token payload")
 
-    try:
-        user_id = UUID(str(raw_id))
-    except Exception:
-        raise HTTPException(status_code=401, detail="Invalid token payload")
+        try:
+            user_id = UUID(str(raw_id))
+        except Exception:
+            raise HTTPException(status_code=401, detail="Invalid token payload")
 
-    async with get_async_session() as db:
-        result = await db.execute(select(User).where(User.id == user_id))
-        local_user = result.scalar_one_or_none()
+        async with get_async_session() as db:
+            result = await db.execute(select(User).where(User.id == user_id))
+            local_user = result.scalar_one_or_none()
 
-        # When DB data is cloned across environments, the auth provider UUID may
-        # differ while email stays stable. Fall back to email to avoid false 403s.
-        if local_user is None:
-            email = str(user.get("email") or "").strip().lower()
-            if email:
-                by_email = await db.execute(select(User).where(func.lower(User.email) == email))
-                local_user = by_email.scalar_one_or_none()
+            # When DB data is cloned across environments, the auth provider UUID may
+            # differ while email stays stable. Fall back to email to avoid false 403s.
+            if local_user is None:
+                email = str(user.get("email") or "").strip().lower()
+                if email:
+                    by_email = await db.execute(select(User).where(func.lower(User.email) == email))
+                    local_user = by_email.scalar_one_or_none()
 
     if local_user is None:
         raise HTTPException(
@@ -110,7 +116,11 @@ async def get_current_user(
         normalized["is_superadmin"] = bool(getattr(local_user, "is_superadmin", False))
         user = normalized
 
-    await _enforce_signup_approval(request.url.path, user)
+    await _enforce_signup_approval(
+        request.url.path,
+        user,
+        local_user=local_user,
+    )
     return user
 
 

@@ -35,6 +35,7 @@ else:
     engine_kwargs["poolclass"] = QueuePool if settings.ENVIRONMENT != "development" else None
     engine_kwargs["pool_size"] = pool_size
     engine_kwargs["max_overflow"] = max_overflow
+    engine_kwargs["pool_timeout"] = settings.DB_POOL_TIMEOUT
     engine_kwargs["pool_pre_ping"] = settings.DB_POOL_PRE_PING
     engine_kwargs["pool_recycle"] = settings.DB_POOL_RECYCLE_SECONDS
     engine_kwargs["pool_use_lifo"] = True

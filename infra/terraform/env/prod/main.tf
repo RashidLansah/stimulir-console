@@ -165,7 +165,10 @@ locals {
       target_group_arn                  = module.alb.api_target_group_arn
       environment = merge(local.runtime_env_base, {
         # Match local startup topology (single process hosts API + worker loops).
-        APP_ROLE = "all"
+        APP_ROLE        = "all"
+        DB_POOL_SIZE    = "8"
+        DB_MAX_OVERFLOW = "8"
+        DB_POOL_TIMEOUT = "5"
       })
       secrets = {
         EXA_API_KEY       = "${try(module.secrets_manager.secret_arns["backend/growth"], "")}:EXA_API_KEY::"
@@ -257,6 +260,7 @@ locals {
             },
             var.execution_engine_enable_tool_sidecars ? {
               MAILCLI_TOKEN_ENCRYPTION_KEY       = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:MAILCLI_TOKEN_ENCRYPTION_KEY::"
+              MAILCLI_INTERNAL_API_KEY           = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:MAILCLI_INTERNAL_API_KEY::"
               MAILCLI_DATABASE_URL               = "${try(module.secrets_manager.secret_arns["backend/supabase"], "")}:TOOL_DATABASE_URL::"
               GMAIL_CLIENT_ID                    = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:GMAIL_CLIENT_ID::"
               GMAIL_CLIENT_SECRET                = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:GMAIL_CLIENT_SECRET::"
@@ -905,6 +909,7 @@ module "secrets_manager" {
     }
     "backend/mail" = {
       MAILCLI_TOKEN_ENCRYPTION_KEY = "REPLACE_ME_BASE64_32_BYTE_FERNET_KEY"
+      MAILCLI_INTERNAL_API_KEY     = "REPLACE_ME"
       GMAIL_CLIENT_ID              = "REPLACE_ME"
       GMAIL_CLIENT_SECRET          = "REPLACE_ME"
       GMAIL_SCOPE                  = "https://www.googleapis.com/auth/gmail.readonly"

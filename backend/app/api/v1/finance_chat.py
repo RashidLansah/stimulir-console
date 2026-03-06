@@ -1813,10 +1813,11 @@ async def finance_chat_stream(
             current_user,
         )
     except HTTPException as exc:
+        error_code = "forbidden" if exc.status_code == 403 else "invalid_request"
+        error_message = str(exc.detail or "You do not have access to this business profile")
+
         async def error_stream():
-            code = "forbidden" if exc.status_code == 403 else "invalid_request"
-            message = str(exc.detail or "You do not have access to this business profile")
-            yield f"data: {json.dumps(_build_sse_error_payload(error=message, error_code=code, model=None, trace_id=None))}\n\n"
+            yield f"data: {json.dumps(_build_sse_error_payload(error=error_message, error_code=error_code, model=None, trace_id=None))}\n\n"
             yield f"data: {json.dumps({'type': 'done'})}\n\n"
 
         return StreamingResponse(error_stream(), media_type="text/event-stream", headers=sse_headers)

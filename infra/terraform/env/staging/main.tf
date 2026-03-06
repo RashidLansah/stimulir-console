@@ -232,6 +232,7 @@ locals {
           }
           secrets = {
             MAILCLI_TOKEN_ENCRYPTION_KEY = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:MAILCLI_TOKEN_ENCRYPTION_KEY::"
+            MAILCLI_INTERNAL_API_KEY     = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:MAILCLI_INTERNAL_API_KEY::"
             MAILCLI_DATABASE_URL         = "${try(module.secrets_manager.secret_arns["backend/supabase"], "")}:DATABASE_URL::"
             GMAIL_CLIENT_ID              = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:GMAIL_CLIENT_ID::"
             GMAIL_CLIENT_SECRET          = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:GMAIL_CLIENT_SECRET::"
@@ -857,6 +858,7 @@ module "secrets_manager" {
     }
     "backend/mail" = {
       MAILCLI_TOKEN_ENCRYPTION_KEY = "REPLACE_ME_BASE64_32_BYTE_FERNET_KEY"
+      MAILCLI_INTERNAL_API_KEY     = "REPLACE_ME"
       GMAIL_CLIENT_ID              = "REPLACE_ME"
       GMAIL_CLIENT_SECRET          = "REPLACE_ME"
       GMAIL_SCOPE                  = "https://www.googleapis.com/auth/gmail.readonly"
