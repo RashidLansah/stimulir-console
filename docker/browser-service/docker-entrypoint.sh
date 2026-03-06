@@ -1,5 +1,5 @@
 #!/bin/bash
-set -e
+set -euo pipefail
 
 XVFB_PID=""
 WEBSOCKIFY_PID=""
@@ -17,6 +17,45 @@ cleanup() {
     kill "$DOCCLI_PID" 2>/dev/null || true
 }
 trap cleanup EXIT
+
+start_embedded_tool() {
+    local tool_name="$1"
+    local log_file="$2"
+    shift 2
+
+    mkdir -p "$(dirname "$log_file")"
+    : > "$log_file"
+
+    "$@" \
+        > >(sed -u "s/^/[$tool_name] /" | tee -a "$log_file") \
+        2> >(sed -u "s/^/[$tool_name] /" | tee -a "$log_file" >&2) &
+
+    echo $!
+}
+
+wait_for_embedded_tool_health() {
+    local tool_name="$1"
+    local pid="$2"
+    local url="$3"
+    local attempts="${4:-30}"
+
+    for ((i = 1; i <= attempts; i++)); do
+        if ! kill -0 "$pid" 2>/dev/null; then
+            echo "ERROR: $tool_name exited before becoming ready"
+            return 1
+        fi
+
+        if curl -fsS "$url" >/dev/null 2>&1; then
+            echo "INFO: $tool_name ready at $url"
+            return 0
+        fi
+
+        sleep 1
+    done
+
+    echo "ERROR: $tool_name failed readiness check at $url after ${attempts}s"
+    return 1
+}
 
 hydrate_runtime_secrets_from_aws() {
     if [ "${EXECUTION_ENGINE_ENABLE_AWS_SECRET_HYDRATION:-true}" != "true" ]; then
@@ -144,24 +183,36 @@ if [ "${EXECUTION_ENGINE_ENABLE_EMBEDDED_TOOLS:-true}" = "true" ]; then
     export DOCCLI_DATABASE_URL="${DOCCLI_DATABASE_URL:-sqlite+aiosqlite:////tmp/embedded-tools/doccli.db}"
 
     if [ "${EXECUTION_ENGINE_ENABLE_MAILCLI:-true}" = "true" ]; then
-        python3 -m uvicorn app.main:app --app-dir /opt/tools/mailcli --host 0.0.0.0 --port "${MAILCLI_PORT:-8001}" >/tmp/mailcli.log 2>&1 &
-        MAILCLI_PID=$!
+        MAILCLI_PID=$(start_embedded_tool "mailcli" "/tmp/mailcli.log" \
+            python3 -m uvicorn app.main:app --app-dir /opt/tools/mailcli --host 0.0.0.0 --port "${MAILCLI_PORT:-8001}")
     fi
 
     if [ "${EXECUTION_ENGINE_ENABLE_ACCOUNTINGCLI:-true}" = "true" ]; then
-        PYTHONPATH="/opt/tools/accountingcli/vendor:${PYTHONPATH:-}" \
-            python3 -m uvicorn app.main:app --app-dir /opt/tools/accountingcli --host 0.0.0.0 --port "${ACCOUNTINGCLI_PORT:-8002}" >/tmp/accountingcli.log 2>&1 &
-        ACCOUNTINGCLI_PID=$!
+        ACCOUNTINGCLI_PID=$(start_embedded_tool "accountingcli" "/tmp/accountingcli.log" \
+            env PYTHONPATH="/opt/tools/accountingcli/vendor:${PYTHONPATH:-}" \
+            python3 -m uvicorn app.main:app --app-dir /opt/tools/accountingcli --host 0.0.0.0 --port "${ACCOUNTINGCLI_PORT:-8002}")
     fi
 
     if [ "${EXECUTION_ENGINE_ENABLE_DOCCLI:-false}" = "true" ]; then
         if [ -d /opt/tools/doccli ]; then
-            PYTHONPATH="/opt/tools/doccli/vendor:${PYTHONPATH:-}" \
-                python3 -m uvicorn app.main:app --app-dir /opt/tools/doccli --host 0.0.0.0 --port "${DOCCLI_PORT:-8003}" >/tmp/doccli.log 2>&1 &
-            DOCCLI_PID=$!
+            DOCCLI_PID=$(start_embedded_tool "doccli" "/tmp/doccli.log" \
+                env PYTHONPATH="/opt/tools/doccli/vendor:${PYTHONPATH:-}" \
+                python3 -m uvicorn app.main:app --app-dir /opt/tools/doccli --host 0.0.0.0 --port "${DOCCLI_PORT:-8003}")
         else
             echo "WARN: EXECUTION_ENGINE_ENABLE_DOCCLI=true but /opt/tools/doccli is unavailable"
         fi
+    fi
+
+    if [ -n "$MAILCLI_PID" ]; then
+        wait_for_embedded_tool_health "mailcli" "$MAILCLI_PID" "http://127.0.0.1:${MAILCLI_PORT:-8001}/health"
+    fi
+
+    if [ -n "$ACCOUNTINGCLI_PID" ]; then
+        wait_for_embedded_tool_health "accountingcli" "$ACCOUNTINGCLI_PID" "http://127.0.0.1:${ACCOUNTINGCLI_PORT:-8002}/health"
+    fi
+
+    if [ -n "$DOCCLI_PID" ]; then
+        wait_for_embedded_tool_health "doccli" "$DOCCLI_PID" "http://127.0.0.1:${DOCCLI_PORT:-8003}/health"
     fi
 fi
 

@@ -162,8 +162,18 @@ ENV NO_COLOR=1
 EXPOSE 5900 6080 8888 8001 8002 8003
 
 # Health check
-HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 \
-    CMD curl -f http://localhost:8888/health || exit 1
+HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 \
+    CMD bash -lc 'set -e; \
+        curl -fsS http://localhost:8888/health >/dev/null; \
+        if [ "${EXECUTION_ENGINE_ENABLE_EMBEDDED_TOOLS:-true}" = "true" ] && [ "${EXECUTION_ENGINE_ENABLE_MAILCLI:-true}" = "true" ]; then \
+            curl -fsS "http://localhost:${MAILCLI_PORT:-8001}/health" >/dev/null; \
+        fi; \
+        if [ "${EXECUTION_ENGINE_ENABLE_EMBEDDED_TOOLS:-true}" = "true" ] && [ "${EXECUTION_ENGINE_ENABLE_ACCOUNTINGCLI:-true}" = "true" ]; then \
+            curl -fsS "http://localhost:${ACCOUNTINGCLI_PORT:-8002}/health" >/dev/null; \
+        fi; \
+        if [ "${EXECUTION_ENGINE_ENABLE_EMBEDDED_TOOLS:-true}" = "true" ] && [ "${EXECUTION_ENGINE_ENABLE_DOCCLI:-false}" = "true" ]; then \
+            curl -fsS "http://localhost:${DOCCLI_PORT:-8003}/health" >/dev/null; \
+        fi'
 
 # Start with entrypoint script
 COPY docker-entrypoint.sh /docker-entrypoint.sh
