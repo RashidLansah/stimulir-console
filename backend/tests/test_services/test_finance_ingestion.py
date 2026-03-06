@@ -6,12 +6,15 @@ from unittest.mock import AsyncMock
 from app.services import finance_ingestion
 from app.services.finance_ingestion import (
     _build_mail_invoice_details_candidate,
+    _build_mail_planner_context,
     _extract_bucket_key_from_storage_url,
     _extract_date_hints_from_query_text,
     _extract_invoice_details,
     _build_ingestion_decision,
+    _is_placeholder_reference_token,
     _match_accounting_invoice_rows,
     _resolve_mail_owner_user_id,
+    _should_skip_planner_query,
     _summarize_mail_provider_matches,
 )
 
@@ -88,6 +91,29 @@ def test_mail_summary_counts_url_attachments_and_detects_fx_signal():
     assert summary["fx_instances"][0]["expected_currency"] == "GBP"
     assert summary["fx_instances"][0]["observed_currency"] == "USD"
     assert 18.56 in summary["candidate_amounts"]
+
+
+def test_placeholder_reference_token_detection():
+    assert _is_placeholder_reference_token("TEST-AB541670") is True
+    assert _is_placeholder_reference_token("demo_123") is True
+    assert _is_placeholder_reference_token("MZDVRE-00014") is False
+
+
+def test_build_mail_planner_context_ignores_placeholder_reference():
+    context = _build_mail_planner_context(
+        {
+            "vendor": "Anthropic, PBC",
+            "reference": "TEST-REF-2",
+            "description": "Claude.ai Max plan subscription",
+        }
+    )
+    assert context["reference"] is None
+    assert context["vendor"] == "Anthropic, PBC"
+
+
+def test_should_skip_planner_query_rejects_placeholder_tokens():
+    assert _should_skip_planner_query("TEST-AB541670 invoice after:2025/12/22 before:2025/12/28") is True
+    assert _should_skip_planner_query("Anthropic invoice after:2025/12/22 before:2025/12/28") is False
 
 
 def test_build_mail_invoice_details_candidate_extracts_invoice_number_from_attachment_filename():

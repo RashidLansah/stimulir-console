@@ -772,6 +772,28 @@ def _normalize_date_hint(value: Any) -> str | None:
     return parsed.date().isoformat()
 
 
+def _is_placeholder_reference_token(value: Any) -> bool:
+    token = _to_text(value).strip()
+    if not token:
+        return False
+    lowered = token.lower()
+    if lowered.startswith(("test-", "test_", "demo-", "demo_", "sample-", "sample_", "dummy-", "dummy_")):
+        return True
+    if lowered in {"test", "demo", "sample", "dummy", "example"}:
+        return True
+    return bool(re.match(r"^(?:test|demo|sample|dummy|example)[-_][a-z0-9][a-z0-9_-]{1,}$", lowered))
+
+
+def _should_skip_planner_query(query: Any) -> bool:
+    text = _to_text(query).strip().lower()
+    if not text:
+        return True
+    # Ignore synthetic references that cause planner overfitting and misses.
+    if re.search(r"\b(?:test|demo|sample|dummy|example)[-_][a-z0-9][a-z0-9_-]{1,}\b", text):
+        return True
+    return False
+
+
 def _parse_date_like(value: Any) -> datetime | None:
     raw = _to_text(value)
     if not raw:
@@ -802,6 +824,8 @@ def _build_mail_planner_context(extracted: dict[str, Any]) -> dict[str, Any]:
         or extracted.get("description")
     )
     reference = extracted.get("reference")
+    if _is_placeholder_reference_token(reference):
+        reference = None
     description = extracted.get("description")
     amount = _parse_amount_value(extracted.get("amount"))
     currency = _normalize_currency(extracted.get("currency"))
@@ -4020,11 +4044,53 @@ async def run_ingestion_for_task(db: AsyncSession, *, task_id: str, business_pro
             planner_meta = planner
             candidate_steps = planner.get("queries") if isinstance(planner.get("queries"), list) else []
             next_step: dict[str, str | None] | None = None
+            saw_prior_infra = False
+            for provider_slot in provider_state.values():
+                query_attempts = provider_slot.get("query_attempts")
+                if not isinstance(query_attempts, list):
+                    continue
+                for attempt in query_attempts:
+                    if not isinstance(attempt, dict):
+                        continue
+                    attempt_status = _to_text(attempt.get("status")).lower()
+                    attempt_error = _to_text(attempt.get("error")).lower()
+                    if attempt_status in {"infra_error", "transient_error"} or any(
+                        token in attempt_error
+                        for token in (
+                            "502 bad gateway",
+                            "503 service unavailable",
+                            "504 gateway timeout",
+                            "connection refused",
+                            "timed out",
+                            "timeout",
+                        )
+                    ):
+                        saw_prior_infra = True
+                        break
+                if saw_prior_infra:
+                    break
+            force_replay_first_query = bool(
+                saw_prior_infra
+                and planner_queries
+                and round_idx == (_MAX_PLANNER_RETRY_ROUNDS - 1)
+            )
+            if force_replay_first_query:
+                seed_query = planner_queries[0]
+                next_step = {
+                    "query": _to_text(seed_query.get("query")),
+                    "reason": "infra_replay_first_query",
+                    "date_from": _to_text(seed_query.get("date_from")) or None,
+                    "date_to": _to_text(seed_query.get("date_to")) or None,
+                }
             for raw_step in candidate_steps:
+                if next_step:
+                    break
                 if not isinstance(raw_step, dict):
                     continue
                 planned_query = _to_text(raw_step.get("query"))
                 if not planned_query:
+                    continue
+                if _should_skip_planner_query(planned_query):
                     continue
                 query_key = planned_query.lower()
                 if query_key in seen_planned_queries:
