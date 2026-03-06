@@ -267,6 +267,113 @@ def _build_publish_payload(extracted: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
+def _is_admin_test_injection(extracted: dict[str, Any]) -> bool:
+    source = _to_text(extracted.get("source")).lower()
+    return bool(extracted.get("is_test_data")) or source in {
+        "admin_test_injection",
+        "admin_manual_injection",
+    }
+
+
+def _normalize_bank_account_for_provider(
+    *,
+    provider: str,
+    extracted: dict[str, Any],
+    bank_account: str | None,
+) -> str | None:
+    normalized = _to_text(bank_account) or None
+    if provider == "xero" and _is_admin_test_injection(extracted):
+        if not normalized or normalized == "Test Bank Account":
+            return "Mettle"
+    return normalized
+
+
+def _normalize_publish_payload_for_provider(
+    *,
+    provider: str,
+    extracted: dict[str, Any],
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    normalized = dict(payload)
+    payment = dict(normalized.get("payment") or {}) if isinstance(normalized.get("payment"), dict) else None
+
+    if provider == "xero":
+        # Xero validates tax type against the chart-of-accounts default.
+        # Keep task/UI tax data for auditability, but let Xero infer bill tax
+        # from the account's configured default tax type.
+        normalized.pop("tax_code", None)
+        for item in normalized.get("line_items") or []:
+            if isinstance(item, dict):
+                item.pop("tax_code", None)
+                item.pop("tax_type", None)
+
+    if payment is not None:
+        bank_account = _normalize_bank_account_for_provider(
+            provider=provider,
+            extracted=extracted,
+            bank_account=payment.get("bank_account"),
+        )
+        if bank_account:
+            payment["bank_account"] = bank_account
+        else:
+            payment.pop("bank_account", None)
+        normalized["payment"] = payment
+
+    return normalized
+
+
+def _payment_requested(payload: dict[str, Any]) -> bool:
+    payment = payload.get("payment")
+    if isinstance(payment, dict):
+        return bool(payment.get("mark_paid", True))
+    return bool(payload.get("mark_paid"))
+
+
+def _has_account_routing(payload: dict[str, Any]) -> bool:
+    if _to_text(payload.get("account_code")):
+        return True
+    for item in payload.get("line_items") or []:
+        if isinstance(item, dict) and _to_text(item.get("account_code")):
+            return True
+    return False
+
+
+def _payment_status(result: dict[str, Any]) -> str | None:
+    payment = result.get("payment")
+    if not isinstance(payment, dict):
+        return None
+    return _to_text(payment.get("status")).lower() or None
+
+
+def _count_uploaded_attachments(result: dict[str, Any]) -> tuple[int, int]:
+    uploaded = 0
+    failed = 0
+    for entry in result.get("attachments") or []:
+        if not isinstance(entry, dict):
+            continue
+        status = _to_text(entry.get("status")).lower()
+        if status == "uploaded":
+            uploaded += 1
+        elif status:
+            failed += 1
+    return uploaded, failed
+
+
+def _build_publish_trace_payload(prepared: dict[str, Any]) -> dict[str, Any]:
+    payload = prepared.get("payload") if isinstance(prepared.get("payload"), dict) else {}
+    payment = payload.get("payment") if isinstance(payload.get("payment"), dict) else {}
+    return {
+        "step": "accounting_publish_prepare",
+        "provider": prepared.get("provider"),
+        "vendor": payload.get("vendor"),
+        "invoice_number": payload.get("invoice_number"),
+        "account_code": payload.get("account_code"),
+        "bank_account": payment.get("bank_account"),
+        "attachments_requested": len(payload.get("attachments") or []),
+        "payment_requested": _payment_requested(payload),
+    }
+
+
 async def _build_attachment_payload(
     *,
     business_profile_id: str,
@@ -550,7 +657,7 @@ async def _mark_publish_running(
         await db.commit()
 
 
-async def _execute_publish(task_data: Dict[str, Any]) -> Dict[str, Any]:
+async def _prepare_publish_request(task_data: Dict[str, Any]) -> Dict[str, Any]:
     task_id = _to_text(task_data.get("id"))
     business_profile_id = _to_text(task_data.get("business_profile_id"))
     extracted = dict(task_data.get("extracted_data") or {})
@@ -573,6 +680,13 @@ async def _execute_publish(task_data: Dict[str, Any]) -> Dict[str, Any]:
     if payment_payload:
         payload["payment"] = payment_payload
         payload["mark_paid"] = True
+    payload = _normalize_publish_payload_for_provider(
+        provider=provider,
+        extracted=extracted,
+        payload=payload,
+    )
+    if not _has_account_routing(payload):
+        raise RuntimeError("Missing account code for accounting publish")
     idempotency_key = _to_text((extracted.get("accounting_publish") or {}).get("idempotency_key"))
     if not idempotency_key:
         idempotency_key = _idempotency_fingerprint(
@@ -589,7 +703,7 @@ async def _execute_publish(task_data: Dict[str, Any]) -> Dict[str, Any]:
             and _to_text(existing_publish.get("idempotency_key")) == idempotency_key
             and _to_text(existing_publish.get("provider_record_id"))
         ):
-            return {
+            replay_result = {
                 "published": True,
                 "idempotent_replay": True,
                 "provider": provider,
@@ -597,6 +711,38 @@ async def _execute_publish(task_data: Dict[str, Any]) -> Dict[str, Any]:
                 "reference": _to_text(existing_publish.get("reference")) or None,
                 "idempotency_key": idempotency_key,
             }
+            return {
+                "task_id": task_id,
+                "business_profile_id": business_profile_id,
+                "provider": provider,
+                "owner_user_id": owner_user_id,
+                "payload": payload,
+                "idempotency_key": idempotency_key,
+                "idempotent_replay": True,
+                "replay_result": replay_result,
+            }
+
+    return {
+        "task_id": task_id,
+        "business_profile_id": business_profile_id,
+        "provider": provider,
+        "owner_user_id": owner_user_id,
+        "payload": payload,
+        "idempotency_key": idempotency_key,
+    }
+
+
+async def _execute_publish(prepared: Dict[str, Any]) -> Dict[str, Any]:
+    task_id = _to_text(prepared.get("task_id"))
+    provider = _to_text(prepared.get("provider")).lower()
+    owner_user_id = _to_text(prepared.get("owner_user_id"))
+    business_profile_id = _to_text(prepared.get("business_profile_id"))
+    payload = dict(prepared.get("payload") or {})
+    idempotency_key = _to_text(prepared.get("idempotency_key"))
+    replay_result = prepared.get("replay_result")
+
+    if bool(prepared.get("idempotent_replay")) and isinstance(replay_result, dict):
+        return replay_result
 
     await _mark_publish_running(
         task_id,
@@ -622,6 +768,15 @@ async def _execute_publish(task_data: Dict[str, Any]) -> Dict[str, Any]:
         raise RuntimeError("Accounting publish returned an invalid response")
     if not bool(result.get("published")):
         raise RuntimeError(f"Accounting publish failed: {result}")
+    provider_record_id = _to_text(result.get("provider_record_id"))
+    if not provider_record_id:
+        raise RuntimeError("Accounting publish succeeded without provider record id")
+    if _payment_requested(payload):
+        payment_status = _payment_status(result)
+        if payment_status != "paid":
+            raise RuntimeError(
+                f"Accounting publish did not complete paid-state reconciliation (status={payment_status or 'missing'})"
+            )
     result["idempotency_key"] = idempotency_key
     result["payload_preview"] = {
         "vendor": payload.get("vendor"),
@@ -901,7 +1056,18 @@ async def publish_reconciliation_to_accounting(ctx, step):
         )
         await _emit_trace(task_id, ds.DurableSessionEventTypes.STEP_STARTED, {"step": "accounting_publish"})
 
-        publish_result = await step.run("accounting-publish", lambda: _execute_publish(task_data))
+        prepared_publish = await step.run(
+            "prepare-accounting-publish",
+            lambda: _prepare_publish_request(task_data),
+        )
+        await _emit_trace(
+            task_id,
+            ds.DurableSessionEventTypes.STEP_COMPLETED,
+            _build_publish_trace_payload(prepared_publish),
+        )
+
+        publish_result = await step.run("accounting-publish", lambda: _execute_publish(prepared_publish))
+        uploaded_attachments, failed_attachments = _count_uploaded_attachments(publish_result)
         await _emit_trace(
             task_id,
             ds.DurableSessionEventTypes.STEP_COMPLETED,
@@ -909,6 +1075,9 @@ async def publish_reconciliation_to_accounting(ctx, step):
                 "step": "accounting_publish",
                 "provider": publish_result.get("provider"),
                 "provider_record_id": publish_result.get("provider_record_id"),
+                "attachments_uploaded": uploaded_attachments,
+                "attachments_failed": failed_attachments,
+                "payment_status": _payment_status(publish_result),
             },
         )
 

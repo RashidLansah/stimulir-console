@@ -5166,7 +5166,7 @@ async def inject_test_bank_transactions(
                 "category": category,
                 "date": txn_date,
                 "reference": f"TEST-REF-{i+1}",
-                "bank_account": "Test Bank Account",
+                "bank_account": "Mettle",
                 "line_items": [
                     {
                         "description": description,
@@ -5174,7 +5174,6 @@ async def inject_test_bank_transactions(
                         # Default is chart-of-accounts specific; "463" matches the dev org's
                         # "IT Software and Consumables".
                         "account_code": "463",
-                        "tax_type": "OUTPUT"
                     }
                 ],
                 # Suggested/default codes should not be treated as hard constraints.

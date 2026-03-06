@@ -1008,6 +1008,32 @@ def test_apply_invoice_fields_to_extracted_data_accepts_camel_case_invoice_field
     assert isinstance(extracted["line_items"], list)
 
 
+def test_normalize_account_code_catalog_preserves_default_tax_metadata():
+    rows = [
+        {
+            "Code": "463",
+            "Name": "IT Software and Consumables",
+            "TaxType": "NONE",
+            "TaxName": "No VAT",
+            "TaxRate": 0,
+        }
+    ]
+
+    normalized = finance_ingestion._normalize_account_code_catalog(rows)
+
+    assert normalized == [
+        {
+            "code": "463",
+            "name": "IT Software and Consumables",
+            "platform_record_id": None,
+            "default_tax_code": "NONE",
+            "default_tax_name": "No VAT",
+            "default_tax_rate": 0.0,
+            "raw": rows[0],
+        }
+    ]
+
+
 def test_apply_invoice_fields_to_extracted_data_uses_root_line_items_when_invoice_line_items_missing():
     extracted = {
         "category": "Software",
@@ -1022,10 +1048,17 @@ def test_apply_invoice_fields_to_extracted_data_uses_root_line_items_when_invoic
         "ingestion_result_meta": {
             "accounting": {
                 "account_code_catalog": [
-                    {"code": "463", "name": "IT Software and Consumables"}
+                    {
+                        "code": "463",
+                        "name": "IT Software and Consumables",
+                        "default_tax_code": "NONE",
+                        "default_tax_name": "No VAT",
+                        "default_tax_rate": 0.0,
+                    }
                 ],
                 "tax_code_catalog": [
-                    {"code": "OUTPUT", "name": "Output VAT"}
+                    {"code": "OUTPUT", "name": "Output VAT"},
+                    {"code": "NONE", "name": "No VAT", "rate": 0.0},
                 ],
             }
         },
@@ -1040,6 +1073,9 @@ def test_apply_invoice_fields_to_extracted_data_uses_root_line_items_when_invoic
     assert extracted["invoice_number"] == "2317-3913-2530"
     assert extracted["account_code"] == "463"
     assert "tax_code" not in extracted
+    assert extracted["account_default_tax_code"] == "NONE"
+    assert extracted["account_default_tax_name"] == "No VAT"
+    assert extracted["account_default_tax_rate"] == 0.0
     assert extracted["category"] == "IT Software and Consumables"
     assert extracted["account_name"] == "IT Software and Consumables"
     assert extracted["description"] == "Claude.ai Max plan subscription"

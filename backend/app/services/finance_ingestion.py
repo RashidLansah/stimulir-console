@@ -1373,6 +1373,36 @@ def _normalize_account_code_catalog(rows: list[dict[str, Any]]) -> list[dict[str
             or row.get("id")
             or row.get("url")
         )
+        default_tax_code = _to_text(
+            row.get("default_tax_code")
+            or row.get("defaultTaxCode")
+            or row.get("DefaultTaxCode")
+            or row.get("tax_code")
+            or row.get("taxCode")
+            or row.get("TaxCode")
+            or row.get("tax_type")
+            or row.get("taxType")
+            or row.get("TaxType")
+        )
+        default_tax_name = _to_text(
+            row.get("default_tax_name")
+            or row.get("defaultTaxName")
+            or row.get("DefaultTaxName")
+            or row.get("tax_name")
+            or row.get("taxName")
+            or row.get("TaxName")
+        )
+        default_tax_rate = _parse_percent_value(
+            row.get("default_tax_rate")
+            or row.get("defaultTaxRate")
+            or row.get("DefaultTaxRate")
+            or row.get("tax_rate")
+            or row.get("taxRate")
+            or row.get("TaxRate")
+            or row.get("effective_rate")
+            or row.get("effectiveRate")
+            or row.get("EffectiveRate")
+        )
         key = f"{code}|{platform_record_id}|{name}".strip("|").lower()
         if not key or key in seen:
             continue
@@ -1382,6 +1412,9 @@ def _normalize_account_code_catalog(rows: list[dict[str, Any]]) -> list[dict[str
                 "code": code or None,
                 "name": name or None,
                 "platform_record_id": platform_record_id or None,
+                "default_tax_code": default_tax_code or None,
+                "default_tax_name": default_tax_name or None,
+                "default_tax_rate": round(default_tax_rate, 4) if default_tax_rate is not None else None,
                 "raw": row,
             }
         )
@@ -1499,6 +1532,23 @@ def _find_account_name_from_catalog(raw_value: Any, account_codes: list[dict[str
     return None
 
 
+def _find_account_catalog_entry(raw_value: Any, account_codes: list[dict[str, Any]]) -> dict[str, Any] | None:
+    token = _normalize_token(raw_value)
+    if not token:
+        return None
+    for entry in account_codes:
+        code = _to_text(entry.get("code"))
+        platform_record_id = _to_text(entry.get("platform_record_id"))
+        name = _to_text(entry.get("name"))
+        if token in {
+            _normalize_token(code),
+            _normalize_token(platform_record_id),
+            _normalize_token(name),
+        }:
+            return entry
+    return None
+
+
 def _find_tax_code_from_catalog(raw_value: Any, tax_codes: list[dict[str, Any]]) -> str | None:
     token = _normalize_token(raw_value)
     if not token:
@@ -1513,6 +1563,23 @@ def _find_tax_code_from_catalog(raw_value: Any, tax_codes: list[dict[str, Any]])
             _normalize_token(name),
         }:
             return code or None
+    return None
+
+
+def _find_tax_name_from_catalog(raw_value: Any, tax_codes: list[dict[str, Any]]) -> str | None:
+    token = _normalize_token(raw_value)
+    if not token:
+        return None
+    for entry in tax_codes:
+        code = _to_text(entry.get("code"))
+        platform_record_id = _to_text(entry.get("platform_record_id"))
+        name = _to_text(entry.get("name"))
+        if token in {
+            _normalize_token(code),
+            _normalize_token(platform_record_id),
+            _normalize_token(name),
+        }:
+            return name or None
     return None
 
 
@@ -2004,6 +2071,7 @@ def _normalize_accounting_invoice_row(
     contact_name = _extract_invoice_contact_name(row)
     line_items = _extract_invoice_line_items(row)
     account_code = _extract_account_code(row, line_items, account_codes)
+    account_entry = _find_account_catalog_entry(account_code, account_codes) if account_code else None
     account_name = _extract_account_name(
         row,
         line_items,
@@ -2014,6 +2082,13 @@ def _normalize_accounting_invoice_row(
     tax_code = _extract_tax_code(row, line_items, tax_codes)
     tax_rate = _resolve_tax_rate_for_code(tax_code, tax_codes)
     vat_number = _extract_vat_number(row)
+    account_default_tax_code = _to_text(account_entry.get("default_tax_code")) if isinstance(account_entry, dict) else ""
+    account_default_tax_name = _to_text(account_entry.get("default_tax_name")) if isinstance(account_entry, dict) else ""
+    account_default_tax_rate = _parse_percent_value(account_entry.get("default_tax_rate")) if isinstance(account_entry, dict) else None
+    if account_default_tax_code and not account_default_tax_name:
+        account_default_tax_name = _find_tax_name_from_catalog(account_default_tax_code, tax_codes) or ""
+    if account_default_tax_code and account_default_tax_rate is None:
+        account_default_tax_rate = _resolve_tax_rate_for_code(account_default_tax_code, tax_codes)
 
     if not (invoice_id or invoice_number or reference or amount is not None):
         return None
@@ -2037,6 +2112,9 @@ def _normalize_accounting_invoice_row(
         "tax": tax,
         "tax_code": tax_code,
         "tax_rate": tax_rate,
+        "account_default_tax_code": account_default_tax_code or None,
+        "account_default_tax_name": account_default_tax_name or None,
+        "account_default_tax_rate": round(account_default_tax_rate, 4) if account_default_tax_rate is not None else None,
         "vat_number": vat_number,
         "line_items": line_items,
     }
@@ -2142,6 +2220,21 @@ def _apply_invoice_fields_to_extracted_data(
     if account_code:
         extracted["account_code"] = account_code
         extracted["account_category"] = account_code
+
+    account_entry = _find_account_catalog_entry(account_code, account_catalog) if account_code else None
+    account_default_tax_code = _to_text(account_entry.get("default_tax_code")) if isinstance(account_entry, dict) else ""
+    account_default_tax_name = _to_text(account_entry.get("default_tax_name")) if isinstance(account_entry, dict) else ""
+    account_default_tax_rate = _parse_percent_value(account_entry.get("default_tax_rate")) if isinstance(account_entry, dict) else None
+    if account_default_tax_code and not account_default_tax_name:
+        account_default_tax_name = _find_tax_name_from_catalog(account_default_tax_code, tax_catalog) or ""
+    if account_default_tax_code and account_default_tax_rate is None:
+        account_default_tax_rate = _resolve_tax_rate_for_code(account_default_tax_code, tax_catalog)
+    if account_default_tax_code:
+        extracted["account_default_tax_code"] = account_default_tax_code
+    if account_default_tax_name:
+        extracted["account_default_tax_name"] = account_default_tax_name
+    if account_default_tax_rate is not None:
+        extracted["account_default_tax_rate"] = round(account_default_tax_rate, 4)
 
     account_name = _to_text(
         invoice_details.get("account_name")
