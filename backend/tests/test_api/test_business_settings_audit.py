@@ -6,6 +6,7 @@ import pytest
 from fastapi import HTTPException
 
 from app.api.v1 import business_settings
+from app.api.v1 import admin as admin_api
 
 
 @pytest.mark.asyncio
@@ -104,3 +105,138 @@ async def test_update_business_audit_settings_forbids_staff(monkeypatch):
 
     assert exc_info.value.status_code == 403
     assert "owner/accountant" in str(exc_info.value.detail)
+
+
+@pytest.mark.asyncio
+async def test_update_business_ai_workspace_enabled_updates_owner_managed_workspace(monkeypatch):
+    profile_id = uuid4()
+    user_id = str(uuid4())
+    settings = SimpleNamespace(ai_workspace_overrides={}, updated_at=None)
+
+    monkeypatch.setattr(
+        business_settings,
+        "check_business_access",
+        AsyncMock(return_value=SimpleNamespace(id=profile_id)),
+    )
+    monkeypatch.setattr(
+        business_settings,
+        "check_business_owner_access",
+        AsyncMock(return_value=SimpleNamespace(role="owner")),
+    )
+    monkeypatch.setattr(
+        business_settings,
+        "get_or_create_settings",
+        AsyncMock(return_value=settings),
+    )
+    monkeypatch.setattr(
+        business_settings,
+        "_is_superadmin_claim",
+        lambda current_user: False,
+    )
+    monkeypatch.setattr(
+        admin_api,
+        "_get_platform_ai_settings_map",
+        AsyncMock(return_value={"finance": {"enabled": True, "business_admin_toggleable": True}}),
+    )
+    monkeypatch.setattr(
+        admin_api,
+        "_resolve_business_ai_overrides",
+        lambda current_settings, scope: dict(getattr(current_settings, "ai_workspace_overrides", {})),
+    )
+    monkeypatch.setattr(
+        admin_api,
+        "_compute_business_ai_scope_rows",
+        lambda scope, overrides, platform_settings: [
+            {
+                "key": "finance",
+                "label": "Finance Ops",
+                "workspace": None,
+                "business_enabled": bool(overrides.get("finance", True)),
+                "platform_enabled": True,
+                "effective_enabled": bool(overrides.get("finance", True)),
+                "is_preview": False,
+                "superadmin_only": False,
+                "business_admin_toggleable": True,
+            }
+        ],
+    )
+
+    db = AsyncMock()
+    result = await business_settings.update_business_ai_workspace_enabled(
+        profile_id,
+        workspace_key="finance",
+        request=business_settings.AiWorkspaceEnabledRequest(enabled=False),
+        db=db,
+        current_user={"id": user_id},
+    )
+
+    assert settings.ai_workspace_overrides == {"finance": False}
+    assert result.key == "finance"
+    assert result.business_enabled is False
+    assert result.business_admin_toggleable is True
+    assert result.accessible is False
+    db.commit.assert_awaited_once()
+    db.refresh.assert_awaited_once_with(settings)
+
+
+@pytest.mark.asyncio
+async def test_update_business_ai_workspace_enabled_rejects_platform_locked_workspace(monkeypatch):
+    profile_id = uuid4()
+    user_id = str(uuid4())
+    settings = SimpleNamespace(ai_workspace_overrides={}, updated_at=None)
+
+    monkeypatch.setattr(
+        business_settings,
+        "check_business_access",
+        AsyncMock(return_value=SimpleNamespace(id=profile_id)),
+    )
+    monkeypatch.setattr(
+        business_settings,
+        "check_business_owner_access",
+        AsyncMock(return_value=SimpleNamespace(role="owner")),
+    )
+    monkeypatch.setattr(
+        business_settings,
+        "get_or_create_settings",
+        AsyncMock(return_value=settings),
+    )
+    monkeypatch.setattr(
+        admin_api,
+        "_get_platform_ai_settings_map",
+        AsyncMock(return_value={"finance": {"enabled": True, "business_admin_toggleable": False}}),
+    )
+    monkeypatch.setattr(
+        admin_api,
+        "_resolve_business_ai_overrides",
+        lambda current_settings, scope: dict(getattr(current_settings, "ai_workspace_overrides", {})),
+    )
+    monkeypatch.setattr(
+        admin_api,
+        "_compute_business_ai_scope_rows",
+        lambda scope, overrides, platform_settings: [
+            {
+                "key": "finance",
+                "label": "Finance Ops",
+                "workspace": None,
+                "business_enabled": True,
+                "platform_enabled": True,
+                "effective_enabled": True,
+                "is_preview": False,
+                "superadmin_only": False,
+                "business_admin_toggleable": False,
+            }
+        ],
+    )
+
+    db = AsyncMock()
+    with pytest.raises(HTTPException) as exc_info:
+        await business_settings.update_business_ai_workspace_enabled(
+            profile_id,
+            workspace_key="finance",
+            request=business_settings.AiWorkspaceEnabledRequest(enabled=False),
+            db=db,
+            current_user={"id": user_id},
+        )
+
+    assert exc_info.value.status_code == 403
+    assert "Overlord" in str(exc_info.value.detail)

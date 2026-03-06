@@ -15,6 +15,7 @@ import { useLocation, useNavigate } from 'react-router-dom';
 import { useIsMobile } from '@/lib/hooks/useIsMobile';
 import { readOverlayState, writeOverlayState } from '@/lib/ui/popover-continuity';
 import { type OpsWorkspace, useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
+import { Badge } from '@/components/ui/badge';
 
 type BusinessSwitcherVariant = 'default' | 'header';
 
@@ -77,7 +78,7 @@ export function BusinessSwitcher({
 
   const isHeader = variant === 'header';
   const resolvedSubtitle = subtitle ?? activeProfile?.industry ?? 'Accounting';
-  const { availableWorkspaceDomains, defaultWorkspace } = useBusinessAiAccess();
+  const { availableWorkspaceDomains, defaultWorkspace, getWorkspace } = useBusinessAiAccess();
 
   const operationOptions = useMemo(() => {
     const ordered: OpsWorkspace[] = ['finance', 'engineering', 'growth'];
@@ -85,11 +86,13 @@ export function BusinessSwitcher({
     return ordered
       .filter((key) => allowed.has(key))
       .map((key) => {
+        const workspaceRow = getWorkspace(key);
         if (key === 'engineering') {
           return {
             key,
             label: 'Engineering',
             icon: Wrench,
+            preview: Boolean(workspaceRow?.is_preview),
           };
         }
         if (key === 'growth') {
@@ -97,15 +100,17 @@ export function BusinessSwitcher({
             key,
             label: 'Growth',
             icon: LayoutDashboard,
+            preview: Boolean(workspaceRow?.is_preview),
           };
         }
         return {
           key,
           label: 'Finance',
           icon: BriefcaseBusiness,
+          preview: Boolean(workspaceRow?.is_preview),
         };
       });
-  }, [availableWorkspaceDomains]);
+  }, [availableWorkspaceDomains, getWorkspace]);
 
   const activeOp = (() => {
     const fromPath = location.pathname.match(/^\/(?:ops|mobile)\/(finance|engineering|growth)(?:\/|$)/)?.[1];
@@ -263,7 +268,17 @@ export function BusinessSwitcher({
                       )}
                     >
                       <Icon className="h-4 w-4 text-primary" />
-                      <span className="flex-1 text-left">{option.label}</span>
+                      <span className="flex flex-1 items-center gap-2 text-left">
+                        <span>{option.label}</span>
+                        {option.preview ? (
+                          <Badge
+                            variant="secondary"
+                            className="border-border bg-secondary/50 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground"
+                          >
+                            Preview
+                          </Badge>
+                        ) : null}
+                      </span>
                       {activeOp === option.key ? <Check className="h-4 w-4" /> : null}
                     </button>
                   );

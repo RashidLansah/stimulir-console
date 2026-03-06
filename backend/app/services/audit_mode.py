@@ -7,9 +7,11 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.business_settings import BusinessSettings, get_default_settings
+from app.models.platform_access import PlatformAIAccessSetting
 
 AuditMode = Literal["timeline", "retro_video"]
 AuditDomain = Literal["finance", "growth", "engineering", "unknown"]
+WORKSPACE_AUDIT_FEATURE_KEY = "workspace_audit"
 
 
 def normalize_audit_mode(value: object) -> AuditMode:
@@ -84,6 +86,20 @@ async def resolve_audit_mode_for_new_task(
         return "timeline"
 
     settings = await _get_or_create_business_settings(db, business_profile_id)
+    feature_row = (
+        await db.execute(
+            select(PlatformAIAccessSetting.enabled).where(
+                PlatformAIAccessSetting.scope == "feature",
+                PlatformAIAccessSetting.key == WORKSPACE_AUDIT_FEATURE_KEY,
+            )
+        )
+    ).first()
+    platform_feature_enabled = True if feature_row is None else bool(feature_row[0])
+    raw_feature_overrides = settings.ai_feature_overrides if isinstance(settings.ai_feature_overrides, dict) else {}
+    business_feature_enabled = bool(raw_feature_overrides.get(WORKSPACE_AUDIT_FEATURE_KEY, True))
+    if not (platform_feature_enabled and business_feature_enabled):
+        return "timeline"
+
     if domain == "growth":
         return normalize_audit_mode(settings.audit_mode_growth)
     if domain == "finance":

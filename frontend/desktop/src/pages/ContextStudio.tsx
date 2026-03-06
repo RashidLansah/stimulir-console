@@ -15,6 +15,7 @@ import { cn } from '@/lib/utils';
 import { X, Wrench } from 'lucide-react';
 import { getToolsIntendedForOpsDomain } from '@/lib/context-studio/intended-tools';
 import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
+import { Badge } from '@/components/ui/badge';
 
 function toMonthKey(year: number, month: number): string {
   return `${year}-${String(month).padStart(2, '0')}`;
@@ -56,7 +57,7 @@ export function ContextStudio({ opsDomain = 'finance' }: ContextStudioProps) {
   const sessionRef = searchParams.get('session') || '';
 
   const { activeProfile } = useBusiness();
-  const { loading: aiAccessLoading, isWorkspaceAccessible, isWorkerActionable } = useBusinessAiAccess();
+  const { loading: aiAccessLoading, isWorkspaceAccessible, isWorkerActionable, getFeature } = useBusinessAiAccess();
   const { addToast } = useToast();
   const { session } = useAuth();
   const { monthScope, setMonthScope } = useScopeStore();
@@ -72,6 +73,7 @@ export function ContextStudio({ opsDomain = 'finance' }: ContextStudioProps) {
     if (isWorkerActionable('growth_worker')) tools.push('growth_apply_lead');
     return tools;
   }, [isWorkerActionable, opsDomain]);
+  const contextStudioPreview = Boolean(getFeature('context_studio')?.is_preview);
 
   // Keep month scope in sync with URL (preserves existing deep links).
   useEffect(() => {
@@ -393,6 +395,14 @@ export function ContextStudio({ opsDomain = 'finance' }: ContextStudioProps) {
           subtitle: monthKey,
           rightControls: (
             <div className="flex items-center gap-2">
+              {contextStudioPreview ? (
+                <Badge
+                  variant="secondary"
+                  className="border-border bg-secondary/50 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground"
+                >
+                  Preview
+                </Badge>
+              ) : null}
               <MonthYearSelector />
               {opsDomain === 'engineering' ? (
                 <button

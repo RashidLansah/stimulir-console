@@ -215,6 +215,10 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
   };
 
   const fetchWorkerStatus = async () => {
+    if (!activeProfile?.id) {
+      setWorkerStatus(null);
+      return null;
+    }
     try {
       const status = await workerApi.getStatus();
       setWorkerStatus(status);
@@ -307,16 +311,38 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
   }, [showProjectDropdown, topicMenuOpen]);
 
   useEffect(() => {
+    if (pollIntervalRef.current) {
+      clearInterval(pollIntervalRef.current);
+      pollIntervalRef.current = null;
+    }
+    pollTickRef.current = 0;
+    setIsRunningRadar(false);
+    setProjects([]);
+    setTopics([]);
+    setSignals([]);
+    setSelectedProject(null);
+    setSelectedTopic(null);
+    setRadarTasks([]);
+    setWorkerStatus(null);
+    if (!activeProfile?.id) {
+      setLoading(false);
+      return;
+    }
     fetchProjects();
     fetchTopics();
     fetchBrowserStatus();
     fetchContextStatus();
     fetchLinkedInGraphStatus();
     fetchWorkerStatus(); // Check if radar is already running
-  }, []);
+  }, [activeProfile?.id]);
 
   // Fetch projects
   const fetchProjects = async () => {
+    if (!activeProfile?.id) {
+      setProjects([]);
+      setLoading(false);
+      return;
+    }
     try {
       const data = await projectsApi.list(true);
       setProjects(data || []);
@@ -344,6 +370,10 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
   // Worker status bar is automatically shown when isRunningRadar is true
 
   const fetchBrowserStatus = async () => {
+    if (!activeProfile?.id) {
+      setBrowserStatus(null);
+      return;
+    }
     try {
       const status = await browserServiceApi.getStatus();
       setBrowserStatus(status);
@@ -361,6 +391,10 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
   };
 
   const fetchContextStatus = async () => {
+    if (!activeProfile?.id) {
+      setContextStatus(null);
+      return;
+    }
     try {
       const status = await radarApi.getContextStatus();
       setContextStatus(status);
@@ -370,6 +404,10 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
   };
 
   const fetchLinkedInGraphStatus = async () => {
+    if (!activeProfile?.id) {
+      setLinkedinGraphStatus(null);
+      return;
+    }
     try {
       const status = await linkedinApi.getGraphStatus();
       setLinkedinGraphStatus(status);
@@ -391,6 +429,11 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
   }, [selectedTopic, signalFilters, selectedProject]);
 
   const fetchTopics = async (projectId?: string) => {
+    if (!activeProfile?.id) {
+      setTopics([]);
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     try {
       const data = await topicsApi.list(false, projectId); // Include inactive, filter by project
@@ -408,6 +451,11 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
   };
 
   const fetchSignals = async (topicId: string | null) => {
+    if (!activeProfile?.id) {
+      setSignals([]);
+      setLoadingSignals(false);
+      return;
+    }
     setLoadingSignals(true);
     try {
       const params: any = {};

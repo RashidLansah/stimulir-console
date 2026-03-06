@@ -32,6 +32,7 @@ import { monthScopeKey, useMonthScope } from '../state/month-scope';
 import type { PinnedItem } from '../types/pinned';
 import { toDomainTag } from '../navigation/domain-routing';
 import { fixturesEnabled, getFixtureTaskById } from '../lib/parity-fixtures';
+import { useBusinessAiAccess } from '../hooks/useBusinessAiAccess';
 
 type R = RouteProp<RootStackParamList, 'ContextStudio'>;
 
@@ -50,6 +51,7 @@ export function ContextStudioScreen() {
   const route = useRoute<R>();
   const { taskId, opsDomain } = route.params;
   const { selectedProfileId } = useProfiles();
+  const { getWorkspace } = useBusinessAiAccess(selectedProfileId);
   const { monthScope } = useMonthScope();
   const monthKey = useMemo(() => monthScopeKey(monthScope), [monthScope]);
 
@@ -386,6 +388,9 @@ export function ContextStudioScreen() {
             { key: 'growth_ops', label: 'Growth' },
           ] as const).map((d) => {
             const active = d.key === domain;
+            const workspaceKey =
+              d.key === 'engineering_ops' ? 'engineering' : d.key === 'growth_ops' ? 'growth' : 'finance';
+            const preview = Boolean(getWorkspace(workspaceKey)?.is_preview);
             return (
               <TouchableOpacity
                 key={d.key}
@@ -393,7 +398,14 @@ export function ContextStudioScreen() {
                 onPress={() => setDomain(d.key)}
                 disabled={sending}
               >
-                <Text style={[styles.domainText, !active && styles.domainTextInactive]}>{d.label}</Text>
+                <View style={styles.domainPillContent}>
+                  <Text style={[styles.domainText, !active && styles.domainTextInactive]}>{d.label}</Text>
+                  {preview ? (
+                    <View style={styles.domainPreviewBadge}>
+                      <Text style={styles.domainPreviewBadgeText}>Preview</Text>
+                    </View>
+                  ) : null}
+                </View>
               </TouchableOpacity>
             );
           })}
@@ -647,8 +659,22 @@ const styles = StyleSheet.create({
   domainRow: { flexDirection: 'row', gap: 10 },
   domainPill: { backgroundColor: '#FFC800', borderRadius: 999, paddingHorizontal: 12, paddingVertical: 8 },
   domainPillInactive: { backgroundColor: 'rgba(17, 24, 39, 0.85)', borderWidth: 1, borderColor: 'rgba(51,65,85,0.9)' },
+  domainPillContent: { flexDirection: 'row', alignItems: 'center', gap: 6 },
   domainText: { color: '#0f172a', fontWeight: '900', fontSize: 12 },
   domainTextInactive: { color: '#e2e8f0' },
+  domainPreviewBadge: {
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: 'rgba(148,163,184,0.45)',
+    backgroundColor: 'rgba(255,255,255,0.16)',
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+  },
+  domainPreviewBadgeText: {
+    color: '#e2e8f0',
+    fontWeight: '800',
+    fontSize: 10,
+  },
   chat: { paddingBottom: 12, gap: 10 },
   bubble: {
     borderRadius: 18,

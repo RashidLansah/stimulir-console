@@ -5,6 +5,9 @@ Provides a library of default buyer personas for OASIS-style simulations.
 These personas can be used out-of-the-box or customized.
 """
 from typing import List
+from uuid import UUID
+
+from sqlalchemy import and_
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 
@@ -316,16 +319,24 @@ DEFAULT_PERSONAS = [
 # PERSONA MANAGEMENT FUNCTIONS
 # =============================================================================
 
-async def ensure_default_personas(session: AsyncSession) -> List[GrowthPersona]:
+async def ensure_default_personas(
+    session: AsyncSession,
+    business_profile_id: UUID | None = None,
+) -> List[GrowthPersona]:
     """
     Ensure all default personas exist in the database.
     Creates them if they don't exist.
     
     Returns list of all default personas.
     """
+    default_filter = and_(
+        GrowthPersona.is_default.is_(True),
+        GrowthPersona.business_profile_id == business_profile_id,
+    )
+
     # Check if defaults already exist
     result = await session.execute(
-        select(GrowthPersona).where(GrowthPersona.is_default == True)
+        select(GrowthPersona).where(default_filter)
     )
     existing = result.scalars().all()
     
@@ -339,7 +350,10 @@ async def ensure_default_personas(session: AsyncSession) -> List[GrowthPersona]:
     created = []
     for persona_data in DEFAULT_PERSONAS:
         if persona_data["name"] not in existing_names:
-            persona = GrowthPersona(**persona_data)
+            persona = GrowthPersona(
+                **persona_data,
+                business_profile_id=business_profile_id,
+            )
             session.add(persona)
             created.append(persona)
     
@@ -350,7 +364,7 @@ async def ensure_default_personas(session: AsyncSession) -> List[GrowthPersona]:
     
     # Return all defaults
     result = await session.execute(
-        select(GrowthPersona).where(GrowthPersona.is_default == True)
+        select(GrowthPersona).where(default_filter)
     )
     return result.scalars().all()
 

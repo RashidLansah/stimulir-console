@@ -16,6 +16,7 @@ import { LeadCard } from './LeadCard';
 import { SignalCard } from './SignalCard';
 import { LeadSidePanel } from './LeadSidePanel';
 import { useToast } from '@/components/ui/toaster';
+import { useBusiness } from '@/lib/business-context';
 
 // Pipeline stages for leads - now includes signal column at start
 const PIPELINE_STAGES: { id: PipelineStage | 'signal'; label: string; color: string; isSignalColumn?: boolean }[] = [
@@ -33,6 +34,7 @@ interface PipelineKanbanProps {
 }
 
 export function PipelineKanban({ onSelectLead }: PipelineKanbanProps) {
+  const { activeProfile } = useBusiness();
   const [leads, setLeads] = useState<GrowthLead[]>([]);
   const [signals, setSignals] = useState<DemandSignal[]>([]);
   const [stats, setStats] = useState<PipelineStats | null>(null);
@@ -45,10 +47,25 @@ export function PipelineKanban({ onSelectLead }: PipelineKanbanProps) {
   const { addToast } = useToast();
 
   useEffect(() => {
+    setSelectedLeadId(null);
+    setLeads([]);
+    setSignals([]);
+    setStats(null);
+    if (!activeProfile?.id) {
+      setLoading(false);
+      return;
+    }
     fetchPipelineData();
-  }, []);
+  }, [activeProfile?.id]);
 
   const fetchPipelineData = async () => {
+    if (!activeProfile?.id) {
+      setLeads([]);
+      setSignals([]);
+      setStats(null);
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     try {
       const [kanbanData, statsData, signalsData] = await Promise.all([

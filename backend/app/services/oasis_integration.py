@@ -887,16 +887,7 @@ async def run_oasis_experiment(experiment_id: UUID) -> Dict[str, Any]:
     logger.info(f"Starting OASIS experiment {experiment_id}")
     
     async with get_async_session() as session:
-        # Create trace for experiment
-        trace = ChatTraceLogger(
-            session,
-            context_type=GROWTH_EXPERIMENT_CONTEXT,
-            prompt_key="oasis_simulation",
-        )
-        
         try:
-            await trace.start()
-            
             # Get experiment
             result = await session.execute(
                 select(GrowthExperiment).where(GrowthExperiment.id == experiment_id)
@@ -905,9 +896,16 @@ async def run_oasis_experiment(experiment_id: UUID) -> Dict[str, Any]:
             
             if not experiment:
                 logger.error(f"Experiment {experiment_id} not found")
-                await trace.log_error(f"Experiment {experiment_id} not found")
-                await trace.complete(success=False, error="Experiment not found")
                 return {"error": "Experiment not found"}
+
+            # Resolve experiment scope before starting the trace so the chat row is tenant-scoped.
+            trace = ChatTraceLogger(
+                session,
+                business_profile_id=experiment.business_profile_id,
+                context_type=GROWTH_EXPERIMENT_CONTEXT,
+                prompt_key="oasis_simulation",
+            )
+            await trace.start()
             
             trace.set_title(f"OASIS Simulation: {experiment.name}")
             await trace.log_info("Starting OASIS experiment", {
@@ -973,7 +971,10 @@ async def run_oasis_experiment(experiment_id: UUID) -> Dict[str, Any]:
                         personas.append(persona)
             
             if not personas:
-                personas = await ensure_default_personas(session)
+                personas = await ensure_default_personas(
+                    session,
+                    business_profile_id=experiment.business_profile_id,
+                )
                 await trace.log_info("Using default personas", {"persona_count": len(personas)})
             else:
                 await trace.log_info(f"Loaded {len(personas)} custom personas", {

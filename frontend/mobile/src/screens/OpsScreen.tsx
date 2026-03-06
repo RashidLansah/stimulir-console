@@ -354,7 +354,7 @@ export function OpsScreen() {
   const { profiles, selectedProfileId, setSelectedProfileId, loading: profilesLoading } = useProfiles();
   const { opsDomain, setOpsDomain } = useOpsDomain();
   const { monthScope, setMonthScope } = useMonthScope();
-  const { availableWorkspaces, defaultWorkspace, isWorkspaceAccessible } = useBusinessAiAccess(selectedProfileId);
+  const { availableWorkspaces, defaultWorkspace, isWorkspaceAccessible, getWorkspace } = useBusinessAiAccess(selectedProfileId);
   const { width: screenWidth, height: screenHeight } = useWindowDimensions();
 
   // Baseline visuals should match the original compact webview look on iPhone sizes.
@@ -483,8 +483,9 @@ export function OpsScreen() {
       availableWorkspaces.map((value) => ({
         value,
         label: value === 'engineering' ? 'Engineering' : value === 'growth' ? 'Growth' : 'Finance',
+        preview: Boolean(getWorkspace(value)?.is_preview),
       })),
-    [availableWorkspaces]
+    [availableWorkspaces, getWorkspace]
   );
 
   useEffect(() => {
@@ -1316,7 +1317,7 @@ function BusinessSheet({
   profiles: Array<{ id: string; name: string; industry?: string | null }>;
   selectedProfileId: string | null;
   opsDomain: OpsDomain;
-  workspaceOptions: Array<{ value: OpsDomain; label: string }>;
+  workspaceOptions: Array<{ value: OpsDomain; label: string; preview?: boolean }>;
   compact: boolean;
   short: boolean;
   onSelectProfile: (id: string) => void;
@@ -1383,7 +1384,14 @@ function BusinessSheet({
                       style={[styles.workspacePill, compact && styles.workspacePillCompact, active && styles.workspacePillActive]}
                       onPress={() => onSelectDomain(domain.value)}
                     >
-                      <Text style={[styles.workspacePillText, compact && styles.workspacePillTextCompact, active && styles.workspacePillTextActive]}>{domain.label}</Text>
+                      <View style={styles.workspacePillContent}>
+                        <Text style={[styles.workspacePillText, compact && styles.workspacePillTextCompact, active && styles.workspacePillTextActive]}>{domain.label}</Text>
+                        {domain.preview ? (
+                          <View style={styles.workspacePreviewBadge}>
+                            <Text style={styles.workspacePreviewBadgeText}>Preview</Text>
+                          </View>
+                        ) : null}
+                      </View>
                     </TouchableOpacity>
                   );
                 })}
@@ -2243,6 +2251,7 @@ const styles = StyleSheet.create({
     letterSpacing: 0.6,
   },
   workspaceRow: { flexDirection: 'row', gap: spacing.sm },
+  workspacePillContent: { flexDirection: 'row', alignItems: 'center', gap: 6 },
   workspacePill: {
     flex: 1,
     minHeight: 42,
@@ -2264,6 +2273,21 @@ const styles = StyleSheet.create({
   workspacePillText: { ...typography.bodyStrong, color: colors.mutedForeground },
   workspacePillTextCompact: { fontSize: 12, lineHeight: 16 },
   workspacePillTextActive: { color: colors.foreground, fontWeight: '700' },
+  workspacePreviewBadge: {
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.secondarySoft,
+    borderRadius: 999,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+  },
+  workspacePreviewBadgeText: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    fontSize: 10,
+    lineHeight: 12,
+    fontWeight: '700',
+  },
   workspaceHint: { ...typography.caption, color: colors.mutedForeground },
 
   monthGrid: {

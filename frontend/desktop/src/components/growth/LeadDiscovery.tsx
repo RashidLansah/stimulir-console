@@ -20,6 +20,7 @@ import { LeadCard } from './LeadCard';
 import { LeadSidePanel } from './LeadSidePanel';
 import { useToast } from '@/components/ui/toaster';
 import { useAppDialog } from '@/components/ui/app-dialog';
+import { useBusiness } from '@/lib/business-context';
 
 interface LeadDiscoveryProps {
   onSelectLead?: (lead: GrowthLead) => void;
@@ -27,6 +28,7 @@ interface LeadDiscoveryProps {
 }
 
 export function LeadDiscovery({ onSelectLead, compact = false }: LeadDiscoveryProps) {
+  const { activeProfile } = useBusiness();
   const [icps, setICPs] = useState<GrowthICP[]>([]);
   const [leads, setLeads] = useState<GrowthLead[]>([]);
   const [loading, setLoading] = useState(true);
@@ -100,16 +102,34 @@ export function LeadDiscovery({ onSelectLead, compact = false }: LeadDiscoveryPr
   }, [editingICP]);
 
   useEffect(() => {
+    if (!activeProfile?.id) {
+      setICPs([]);
+      setLeads([]);
+      setLeadArtifactCounts({});
+      setSelectedLeadId(null);
+      setSelectedICP(null);
+      setLoading(false);
+      return;
+    }
     fetchICPs();
     fetchLeads();
     fetchAllArtifactCounts();
-  }, []);
+  }, [activeProfile?.id]);
 
   useEffect(() => {
+    if (!activeProfile?.id) {
+      setLeads([]);
+      return;
+    }
     fetchLeads();
-  }, [selectedICP, stageFilter]);
+  }, [selectedICP, stageFilter, activeProfile?.id]);
 
   const fetchICPs = async () => {
+    if (!activeProfile?.id) {
+      setICPs([]);
+      setLoading(false);
+      return;
+    }
     try {
       const data = await icpsApi.list();
       setICPs(data || []);
@@ -123,6 +143,11 @@ export function LeadDiscovery({ onSelectLead, compact = false }: LeadDiscoveryPr
   };
 
   const fetchLeads = async () => {
+    if (!activeProfile?.id) {
+      setLeads([]);
+      setLoadingLeads(false);
+      return;
+    }
     setLoadingLeads(true);
     try {
       const params: { icp_id?: string; stage?: any } = {};
@@ -142,6 +167,10 @@ export function LeadDiscovery({ onSelectLead, compact = false }: LeadDiscoveryPr
 
   // Fetch artifact counts for all leads to show badges
   const fetchAllArtifactCounts = async () => {
+    if (!activeProfile?.id) {
+      setLeadArtifactCounts({});
+      return;
+    }
     try {
       // Get all artifacts and count by lead_id
       const artifacts = await artifactsApi.list({});

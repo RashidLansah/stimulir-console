@@ -133,6 +133,7 @@ const broadcastLogoutToExtension = () => {
 };
 
 const CLIENT_ENDPOINT_TOKEN_KEY = 'stimulir_client_endpoint_token';
+const ACTIVE_PROFILE_STORAGE_KEY = 'stimulir_active_profile_id';
 
 const getOrCreateClientEndpointToken = (): string => {
   try {
@@ -150,12 +151,17 @@ const registerClientNotificationEndpoint = async (session: Session) => {
   try {
     const token = getOrCreateClientEndpointToken();
     const isDesktop = typeof navigator !== 'undefined' && navigator.userAgent.toLowerCase().includes('electron');
+    const businessProfileId =
+      typeof window !== 'undefined'
+        ? String(window.localStorage.getItem(ACTIVE_PROFILE_STORAGE_KEY) || '').trim() || undefined
+        : undefined;
 
     await apiClient.post('/api/v1/notification-endpoints/', {
       platform: isDesktop ? 'macos' : 'web',
       channel: 'email',
       token,
       environment: 'production',
+      business_profile_id: businessProfileId,
       metadata: {
         app: isDesktop ? 'desktop' : 'web',
         user_agent: typeof navigator !== 'undefined' ? navigator.userAgent : 'unknown',

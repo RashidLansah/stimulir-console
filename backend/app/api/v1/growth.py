@@ -4208,9 +4208,13 @@ async def get_pipeline(
     current_user: dict = Depends(superadmin_only),
 ):
     """Get pipeline data for kanban view."""
+    business_profile_id = _scoped_business_profile_id(current_user)
+
     # Get all leads grouped by stage
     result = await db.execute(
-        select(GrowthLead).order_by(desc(GrowthLead.updated_at))
+        select(GrowthLead)
+        .where(GrowthLead.business_profile_id == business_profile_id)
+        .order_by(desc(GrowthLead.updated_at))
     )
     leads = result.scalars().all()
 
@@ -4229,11 +4233,20 @@ async def get_pipeline_stats(
     current_user: dict = Depends(superadmin_only),
 ):
     """Get pipeline statistics."""
+    business_profile_id = _scoped_business_profile_id(current_user)
+
     # Count by stage
     stage_counts = {}
     for stage in PipelineStage:
         result = await db.execute(
-            select(func.count()).where(GrowthLead.stage == stage.value)
+            select(func.count())
+            .select_from(GrowthLead)
+            .where(
+                and_(
+                    GrowthLead.business_profile_id == business_profile_id,
+                    GrowthLead.stage == stage.value,
+                )
+            )
         )
         stage_counts[stage.value] = result.scalar()
 
@@ -4242,6 +4255,7 @@ async def get_pipeline_stats(
     # Count by ICP
     icp_result = await db.execute(
         select(GrowthLead.icp_id, func.count())
+        .where(GrowthLead.business_profile_id == business_profile_id)
         .group_by(GrowthLead.icp_id)
     )
     by_icp = {str(r[0]) if r[0] else "unassigned": r[1] for r in icp_result.fetchall()}
@@ -4295,10 +4309,16 @@ async def list_metrics(
     current_user: dict = Depends(superadmin_only),
 ):
     """List metrics for the last N days."""
+    business_profile_id = _scoped_business_profile_id(current_user)
     start_date = date.today() - timedelta(days=days)
     result = await db.execute(
         select(GrowthMetric)
-        .where(GrowthMetric.date >= start_date)
+        .where(
+            and_(
+                GrowthMetric.business_profile_id == business_profile_id,
+                GrowthMetric.date >= start_date,
+            )
+        )
         .order_by(desc(GrowthMetric.date))
     )
     return result.scalars().all()
@@ -4310,15 +4330,21 @@ async def get_current_metrics(
     current_user: dict = Depends(superadmin_only),
 ):
     """Get today's metrics (or create if doesn't exist)."""
+    business_profile_id = _scoped_business_profile_id(current_user)
     today = date.today()
     result = await db.execute(
-        select(GrowthMetric).where(GrowthMetric.date == today)
+        select(GrowthMetric).where(
+            and_(
+                GrowthMetric.business_profile_id == business_profile_id,
+                GrowthMetric.date == today,
+            )
+        )
     )
     metric = result.scalar_one_or_none()
 
     if not metric:
         # Calculate today's metrics from actual data
-        metric = await _calculate_daily_metrics(db, today)
+        metric = await _calculate_daily_metrics(db, today, business_profile_id)
 
     return metric
 
@@ -4329,18 +4355,29 @@ async def get_metric_trends(
     current_user: dict = Depends(superadmin_only),
 ):
     """Get 7-day and 30-day trends."""
+    business_profile_id = _scoped_business_profile_id(current_user)
     today = date.today()
     week_ago = today - timedelta(days=7)
     month_ago = today - timedelta(days=30)
 
     # Get metrics for periods
     result_7d = await db.execute(
-        select(GrowthMetric).where(GrowthMetric.date >= week_ago)
+        select(GrowthMetric).where(
+            and_(
+                GrowthMetric.business_profile_id == business_profile_id,
+                GrowthMetric.date >= week_ago,
+            )
+        )
     )
     metrics_7d = result_7d.scalars().all()
 
     result_30d = await db.execute(
-        select(GrowthMetric).where(GrowthMetric.date >= month_ago)
+        select(GrowthMetric).where(
+            and_(
+                GrowthMetric.business_profile_id == business_profile_id,
+                GrowthMetric.date >= month_ago,
+            )
+        )
     )
     metrics_30d = result_30d.scalars().all()
 
@@ -4479,7 +4516,10 @@ async def get_default_personas(
 ):
     """Get or create default persona library."""
     from app.services.experiment_personas import ensure_default_personas
-    personas = await ensure_default_personas(db)
+    personas = await ensure_default_personas(
+        db,
+        business_profile_id=_scoped_business_profile_id(current_user),
+    )
     return [PersonaResponse.model_validate(p).model_dump() for p in personas]
 
 
@@ -5111,11 +5151,14 @@ async def get_growth_ops_status(
     """
     from app.services.growth_worker_executor import get_worker_status
 
+    business_profile_id = _scoped_business_profile_id(current_user)
+
     # Pipeline counts
     signals_count_q = await db.execute(
         select(func.count()).select_from(DemandSignal).where(
             and_(
-                not DemandSignal.dismissed,
+                DemandSignal.business_profile_id == business_profile_id,
+                DemandSignal.dismissed.is_(False),
                 or_(DemandSignal.lead_id.is_(None), DemandSignal.stage == PipelineStage.SIGNAL.value),
             )
         )
@@ -5123,7 +5166,9 @@ async def get_growth_ops_status(
     signals_count = int(signals_count_q.scalar() or 0)
 
     lead_stage_rows = await db.execute(
-        select(GrowthLead.stage, func.count(GrowthLead.id)).group_by(GrowthLead.stage)
+        select(GrowthLead.stage, func.count(GrowthLead.id))
+        .where(GrowthLead.business_profile_id == business_profile_id)
+        .group_by(GrowthLead.stage)
     )
     lead_stage_counts = {str(stage or "").lower(): int(count) for stage, count in lead_stage_rows.fetchall()}
 
@@ -5143,17 +5188,26 @@ async def get_growth_ops_status(
 
     radar_queued_q = await db.execute(
         select(func.count()).select_from(GrowthWorkerTask).where(
-            and_(GrowthWorkerTask.task_type == "radar_scan", GrowthWorkerTask.status == "pending")
+            and_(
+                GrowthWorkerTask.business_profile_id == business_profile_id,
+                GrowthWorkerTask.task_type == "radar_scan",
+                GrowthWorkerTask.status == "pending",
+            )
         )
     )
     radar_active_q = await db.execute(
         select(func.count()).select_from(GrowthWorkerTask).where(
-            and_(GrowthWorkerTask.task_type == "radar_scan", GrowthWorkerTask.status.in_(["leased", "running"]))
+            and_(
+                GrowthWorkerTask.business_profile_id == business_profile_id,
+                GrowthWorkerTask.task_type == "radar_scan",
+                GrowthWorkerTask.status.in_(["leased", "running"]),
+            )
         )
     )
     radar_completed_24h_q = await db.execute(
         select(func.count()).select_from(GrowthWorkerTask).where(
             and_(
+                GrowthWorkerTask.business_profile_id == business_profile_id,
                 GrowthWorkerTask.task_type == "radar_scan",
                 GrowthWorkerTask.status == "completed",
                 GrowthWorkerTask.updated_at >= since_24h,
@@ -5163,6 +5217,7 @@ async def get_growth_ops_status(
     radar_failed_24h_q = await db.execute(
         select(func.count()).select_from(GrowthWorkerTask).where(
             and_(
+                GrowthWorkerTask.business_profile_id == business_profile_id,
                 GrowthWorkerTask.task_type == "radar_scan",
                 GrowthWorkerTask.status == "failed",
                 GrowthWorkerTask.updated_at >= since_24h,
@@ -5172,17 +5227,26 @@ async def get_growth_ops_status(
 
     experiment_queued_q = await db.execute(
         select(func.count()).select_from(GrowthWorkerTask).where(
-            and_(GrowthWorkerTask.task_type == "experiment_run", GrowthWorkerTask.status == "pending")
+            and_(
+                GrowthWorkerTask.business_profile_id == business_profile_id,
+                GrowthWorkerTask.task_type == "experiment_run",
+                GrowthWorkerTask.status == "pending",
+            )
         )
     )
     experiment_active_q = await db.execute(
         select(func.count()).select_from(GrowthWorkerTask).where(
-            and_(GrowthWorkerTask.task_type == "experiment_run", GrowthWorkerTask.status.in_(["leased", "running"]))
+            and_(
+                GrowthWorkerTask.business_profile_id == business_profile_id,
+                GrowthWorkerTask.task_type == "experiment_run",
+                GrowthWorkerTask.status.in_(["leased", "running"]),
+            )
         )
     )
     experiment_completed_24h_q = await db.execute(
         select(func.count()).select_from(GrowthWorkerTask).where(
             and_(
+                GrowthWorkerTask.business_profile_id == business_profile_id,
                 GrowthWorkerTask.task_type == "experiment_run",
                 GrowthWorkerTask.status == "completed",
                 GrowthWorkerTask.updated_at >= since_24h,
@@ -5192,6 +5256,7 @@ async def get_growth_ops_status(
     experiment_failed_24h_q = await db.execute(
         select(func.count()).select_from(GrowthWorkerTask).where(
             and_(
+                GrowthWorkerTask.business_profile_id == business_profile_id,
                 GrowthWorkerTask.task_type == "experiment_run",
                 GrowthWorkerTask.status == "failed",
                 GrowthWorkerTask.updated_at >= since_24h,
@@ -5199,8 +5264,19 @@ async def get_growth_ops_status(
         )
     )
 
-    latest_metric_q = await db.execute(select(GrowthMetric).order_by(desc(GrowthMetric.date)).limit(1))
-    prev_metric_q = await db.execute(select(GrowthMetric).order_by(desc(GrowthMetric.date)).offset(1).limit(1))
+    latest_metric_q = await db.execute(
+        select(GrowthMetric)
+        .where(GrowthMetric.business_profile_id == business_profile_id)
+        .order_by(desc(GrowthMetric.date))
+        .limit(1)
+    )
+    prev_metric_q = await db.execute(
+        select(GrowthMetric)
+        .where(GrowthMetric.business_profile_id == business_profile_id)
+        .order_by(desc(GrowthMetric.date))
+        .offset(1)
+        .limit(1)
+    )
     latest_metric = latest_metric_q.scalar_one_or_none()
     prev_metric = prev_metric_q.scalar_one_or_none()
 
@@ -5210,7 +5286,13 @@ async def get_growth_ops_status(
 
     radar_active_task_q = await db.execute(
         select(GrowthWorkerTask)
-        .where(and_(GrowthWorkerTask.task_type == "radar_scan", GrowthWorkerTask.status.in_(["leased", "running"])))
+        .where(
+            and_(
+                GrowthWorkerTask.business_profile_id == business_profile_id,
+                GrowthWorkerTask.task_type == "radar_scan",
+                GrowthWorkerTask.status.in_(["leased", "running"]),
+            )
+        )
         .order_by(desc(GrowthWorkerTask.updated_at), desc(GrowthWorkerTask.created_at))
         .limit(1)
     )
@@ -5218,7 +5300,13 @@ async def get_growth_ops_status(
 
     experiment_active_task_q = await db.execute(
         select(GrowthWorkerTask)
-        .where(and_(GrowthWorkerTask.task_type == "experiment_run", GrowthWorkerTask.status.in_(["leased", "running"])))
+        .where(
+            and_(
+                GrowthWorkerTask.business_profile_id == business_profile_id,
+                GrowthWorkerTask.task_type == "experiment_run",
+                GrowthWorkerTask.status.in_(["leased", "running"]),
+            )
+        )
         .order_by(desc(GrowthWorkerTask.updated_at), desc(GrowthWorkerTask.created_at))
         .limit(1)
     )
@@ -5806,24 +5894,30 @@ async def reload_prompts(
 # HELPER FUNCTIONS
 # =============================================================================
 
-async def _calculate_daily_metrics(db: AsyncSession, target_date: date) -> GrowthMetric:
+async def _calculate_daily_metrics(
+    db: AsyncSession,
+    target_date: date,
+    business_profile_id: UUID,
+) -> GrowthMetric:
     """Calculate metrics for a specific date."""
     # Count signals created on this date
     signals_result = await db.execute(
-        select(func.count()).where(
+        select(func.count()).select_from(DemandSignal).where(
             and_(
+                DemandSignal.business_profile_id == business_profile_id,
                 func.date(DemandSignal.created_at) == target_date,
-                not DemandSignal.dismissed
+                DemandSignal.dismissed.is_(False),
             )
         )
     )
     signals_captured = signals_result.scalar()
 
     dismissed_result = await db.execute(
-        select(func.count()).where(
+        select(func.count()).select_from(DemandSignal).where(
             and_(
+                DemandSignal.business_profile_id == business_profile_id,
                 func.date(DemandSignal.created_at) == target_date,
-                DemandSignal.dismissed
+                DemandSignal.dismissed.is_(True),
             )
         )
     )
@@ -5832,14 +5926,18 @@ async def _calculate_daily_metrics(db: AsyncSession, target_date: date) -> Growt
     # Count leads by stage change on this date (from activity_log)
     # For now, just count leads created on this date
     leads_result = await db.execute(
-        select(func.count()).where(
-            func.date(GrowthLead.created_at) == target_date
+        select(func.count()).select_from(GrowthLead).where(
+            and_(
+                GrowthLead.business_profile_id == business_profile_id,
+                func.date(GrowthLead.created_at) == target_date,
+            )
         )
     )
     leads_qualified = leads_result.scalar()
 
     # Create metric record
     metric = GrowthMetric(
+        business_profile_id=business_profile_id,
         date=target_date,
         signals_captured=signals_captured or 0,
         signals_dismissed=signals_dismissed or 0,

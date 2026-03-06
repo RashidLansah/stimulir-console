@@ -226,7 +226,10 @@ async def run_experiment_simulation(experiment_id: UUID, use_oasis: bool = True)
                     if persona:
                         personas.append(persona)
             else:
-                personas = await ensure_default_personas(session)
+                personas = await ensure_default_personas(
+                    session,
+                    business_profile_id=experiment.business_profile_id,
+                )
             
             # Run simulation
             simulator = ExperimentSimulator()

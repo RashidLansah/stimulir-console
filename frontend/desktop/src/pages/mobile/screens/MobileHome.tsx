@@ -17,6 +17,7 @@ import { TaskCardMini } from '@/components/tasks/TaskCardMini';
 import { leadsApi, signalsApi } from '@/lib/api/growth';
 import type { PipelineStage } from '@/lib/types/growth';
 import { useBusinessAiAccess, type OpsWorkspace } from '@/lib/hooks/useBusinessAiAccess';
+import { Badge } from '@/components/ui/badge';
 
 function monthLabel(monthKey: string) {
   const [yy, mm] = monthKey.split('-').map((v) => Number(v));
@@ -42,7 +43,7 @@ export function MobileHome({ opsDomain }: { opsDomain: OpsDomain }) {
   const navigate = useNavigate();
   const basePath = useMobileBasePath();
   const { activeProfile, profiles, setActiveProfile } = useBusiness();
-  const { availableWorkspaceDomains } = useBusinessAiAccess();
+  const { availableWorkspaceDomains, getWorkspace } = useBusinessAiAccess();
   const monthScope = useScopeStore((s) => s.monthScope);
   const setMonthScope = useScopeStore((s) => s.setMonthScope);
 
@@ -237,8 +238,9 @@ export function MobileHome({ opsDomain }: { opsDomain: OpsDomain }) {
       availableWorkspaceDomains.map((id) => ({
         id,
         label: id === 'engineering' ? 'Engineering' : id === 'growth' ? 'Growth' : 'Finance',
+        preview: Boolean(getWorkspace(id)?.is_preview),
       })),
-    [availableWorkspaceDomains]
+    [availableWorkspaceDomains, getWorkspace]
   );
 
   useEffect(() => {
@@ -716,7 +718,7 @@ export function MobileHome({ opsDomain }: { opsDomain: OpsDomain }) {
                           : 'grid-cols-3'
                     )}
                   >
-                    {workspaceOptions.map(({ id, label }) => {
+                    {workspaceOptions.map(({ id, label, preview }) => {
                       const active = opsDomain === id;
                       const rootPrefix = basePath.startsWith('/mobile/') ? '/mobile' : '/ops';
                       return (
@@ -734,7 +736,17 @@ export function MobileHome({ opsDomain }: { opsDomain: OpsDomain }) {
                               : 'border-border bg-card hover:bg-secondary/60 text-muted-foreground'
                           )}
                         >
-                          {label}
+                          <span className="inline-flex items-center gap-1.5">
+                            <span>{label}</span>
+                            {preview ? (
+                              <Badge
+                                variant="secondary"
+                                className="border-border bg-secondary/50 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground"
+                              >
+                                Preview
+                              </Badge>
+                            ) : null}
+                          </span>
                         </button>
                       );
                     })}

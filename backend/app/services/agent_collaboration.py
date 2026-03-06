@@ -513,8 +513,17 @@ async def _execute_update_lead_stage(session: AsyncSession, action: AgentAction)
 async def _execute_create_lead(session: AsyncSession, action: AgentAction) -> Dict[str, Any]:
     """Create a new lead."""
     payload = action.payload
-    
+    context = action.context or {}
+    raw_business_profile_id = payload.get("business_profile_id") or context.get("business_profile_id")
+    business_profile_id = None
+    if raw_business_profile_id:
+        try:
+            business_profile_id = UUID(str(raw_business_profile_id))
+        except Exception:
+            logger.warning("Ignoring invalid business_profile_id on agent lead creation", extra={"value": raw_business_profile_id})
+
     lead = GrowthLead(
+        business_profile_id=business_profile_id,
         name=payload.get("name"),
         email=payload.get("email"),
         linkedin_url=payload.get("linkedin_url"),

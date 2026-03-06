@@ -32,6 +32,7 @@ import {
   fetchBillingProducts,
   fetchEngineeringIntegrations,
   fetchAdminIntegrationProviderToggles,
+  fetchBusinessAiAccess,
   fetchIntegrationProviders,
   fetchIntegrations,
   fetchPendingBrowserContextRequests,
@@ -66,6 +67,7 @@ import { useAuth } from '../state/auth';
 import { useProfiles } from '../state/profile';
 import type {
   BusinessAuditSettings,
+  BusinessAiAccess,
   BusinessProfile,
   BusinessProfileMember,
   BusinessProfileStats,
@@ -95,6 +97,7 @@ const BILLING_SCENARIO_TEXT: Record<string, string> = {
   downgrade: 'Downgrade',
   cancel: 'Cancel Plan',
 };
+const WORKSPACE_AUDIT_FEATURE_KEY = 'workspace_audit';
 
 const INDUSTRY_OPTIONS = [
   'Technology',
@@ -1459,6 +1462,8 @@ function BusinessProfileEditorModal({
     growth_mode: 'timeline',
   });
   const [auditSettingsDirty, setAuditSettingsDirty] = useState(false);
+  const [loadingAiWorkspaceAccess, setLoadingAiWorkspaceAccess] = useState(false);
+  const [aiWorkspaceAccess, setAiWorkspaceAccess] = useState<BusinessAiAccess | null>(null);
   const [integrationProviders, setIntegrationProviders] = useState<IntegrationProvider[]>([]);
   const [platformProviderToggles, setPlatformProviderToggles] = useState<Record<string, PlatformProviderToggleState>>({});
   const [accountingIntegrations, setAccountingIntegrations] = useState<IntegrationConnection[]>([]);
@@ -1528,6 +1533,7 @@ function BusinessProfileEditorModal({
       growth_mode: 'timeline',
     });
     setAuditSettingsDirty(false);
+    setAiWorkspaceAccess(null);
   }, [profile, visible]);
 
   useEffect(() => {
@@ -1545,6 +1551,8 @@ function BusinessProfileEditorModal({
       growth_mode: 'timeline',
     });
     setAuditSettingsDirty(false);
+    setLoadingAiWorkspaceAccess(false);
+    setAiWorkspaceAccess(null);
     setIntegrationProviders([]);
     setPlatformProviderToggles({});
     setAccountingIntegrations([]);
@@ -1604,6 +1612,7 @@ function BusinessProfileEditorModal({
     }
 
     if (activeTab === 'workflows') {
+      void loadAiWorkspaceAccessData();
       void loadAuditSettingsData();
       void loadCurrentMemberRole();
     }
@@ -1783,10 +1792,58 @@ function BusinessProfileEditorModal({
       });
       setAuditSettingsDirty(false);
     } catch (error: any) {
+      const statusCode = Number(error?.status || error?.response?.status || 0);
+      const detail = String(error?.detail || error?.response?.data?.detail || error?.message || '');
+      if (statusCode === 403 && detail.toLowerCase().includes('workspace audit')) {
+        setAuditSettingsDirty(false);
+        return;
+      }
       const message = typeof error?.message === 'string' ? error.message : 'Unable to load audit settings';
       Alert.alert('Unable to load audit settings', message);
     } finally {
       setLoadingAuditSettings(false);
+    }
+  };
+
+  const loadAiWorkspaceAccessData = async (): Promise<BusinessAiAccess | null> => {
+    if (!profile?.id || isCreating) return null;
+    if (fixturesEnabled) {
+      const fixtureAccess: BusinessAiAccess = {
+        business_profile_id: profile.id,
+        is_superadmin: false,
+        default_workspace: 'finance',
+        available_workspaces: ['finance'],
+        workspaces: [],
+        workers: [],
+        features: [
+          {
+            scope: 'feature',
+            key: WORKSPACE_AUDIT_FEATURE_KEY,
+            label: 'Workspace Audit',
+            business_enabled: true,
+            platform_enabled: true,
+            effective_enabled: true,
+            is_preview: false,
+            superadmin_only: false,
+            business_admin_toggleable: false,
+            accessible: true,
+          },
+        ],
+      };
+      setAiWorkspaceAccess(fixtureAccess);
+      return fixtureAccess;
+    }
+
+    setLoadingAiWorkspaceAccess(true);
+    try {
+      const access = await fetchBusinessAiAccess(profile.id);
+      setAiWorkspaceAccess(access);
+      return access;
+    } catch {
+      setAiWorkspaceAccess(null);
+      return null;
+    } finally {
+      setLoadingAiWorkspaceAccess(false);
     }
   };
 
@@ -2125,10 +2182,25 @@ function BusinessProfileEditorModal({
   };
 
   const normalizedMemberRole = String(currentMemberRole || '').toLowerCase();
+  const workspaceAuditFeature =
+    aiWorkspaceAccess?.features?.find((row) => row.key === WORKSPACE_AUDIT_FEATURE_KEY) || null;
+  const isWorkspaceAuditAccessible = workspaceAuditFeature ? workspaceAuditFeature.accessible : true;
   const canEditAuditSettings =
     normalizedMemberRole === 'owner' ||
     normalizedMemberRole === 'accountant' ||
     normalizedMemberRole === 'admin';
+  const auditControlsDisabled =
+    isCreating || loadingAuditSettings || loadingAiWorkspaceAccess || !canEditAuditSettings || !isWorkspaceAuditAccessible;
+  const workspaceAuditHint =
+    !workspaceAuditFeature || isWorkspaceAuditAccessible
+      ? null
+      : !workspaceAuditFeature.platform_enabled
+        ? 'Workspace audit is disabled by Overlord.'
+        : !workspaceAuditFeature.business_enabled
+          ? 'Workspace audit is disabled for this business.'
+          : workspaceAuditFeature.superadmin_only
+            ? 'Workspace audit is currently restricted to superadmin.'
+            : 'Workspace audit is not available for this business.';
 
   const submitDisabled = !name.trim() || saving;
 
@@ -2915,11 +2987,18 @@ function BusinessProfileEditorModal({
                 </View>
 
                 <View style={styles.inlineSection}>
-                  <Text style={styles.inlineSectionTitle}>Audit Mode by Domain</Text>
+                  <View style={styles.inlineSectionTitleRow}>
+                    <Text style={styles.inlineSectionTitle}>Audit Mode by Domain</Text>
+                    {workspaceAuditFeature?.is_preview ? (
+                      <View style={styles.inlinePreviewBadge}>
+                        <Text style={styles.inlinePreviewBadgeText}>Preview</Text>
+                      </View>
+                    ) : null}
+                  </View>
                   <Text style={styles.tabPlaceholderBody}>
                     Choose whether new tasks default to timeline audit or retro video audit.
                   </Text>
-                  {!isCreating && loadingAuditSettings ? (
+                  {!isCreating && (loadingAuditSettings || loadingAiWorkspaceAccess) ? (
                     <Text style={styles.tabPlaceholderBody}>Loading audit settings...</Text>
                   ) : null}
 
@@ -2927,7 +3006,6 @@ function BusinessProfileEditorModal({
                     { key: 'finance_mode' as const, label: 'Finance' },
                     { key: 'growth_mode' as const, label: 'Growth' },
                   ]).map(({ key, label }) => {
-                    const disabled = isCreating || loadingAuditSettings || !canEditAuditSettings;
                     return (
                       <View key={key} style={styles.auditModeRow}>
                         <Text style={styles.auditModeLabel}>{label}</Text>
@@ -2940,9 +3018,9 @@ function BusinessProfileEditorModal({
                                 style={[
                                   styles.auditModeBtn,
                                   active && styles.auditModeBtnActive,
-                                  disabled && styles.auditModeBtnDisabled,
+                                  auditControlsDisabled && styles.auditModeBtnDisabled,
                                 ]}
-                                disabled={disabled}
+                                disabled={auditControlsDisabled}
                                 onPress={() => {
                                   setAuditSettings((prev) => ({ ...prev, [key]: mode }));
                                   setAuditSettingsDirty(true);
@@ -2962,7 +3040,10 @@ function BusinessProfileEditorModal({
                   {isCreating ? (
                     <Text style={styles.auditHintText}>Audit mode settings become available after creating profile.</Text>
                   ) : null}
-                  {!isCreating && !canEditAuditSettings ? (
+                  {!isCreating && workspaceAuditHint ? (
+                    <Text style={styles.auditHintText}>{workspaceAuditHint}</Text>
+                  ) : null}
+                  {!isCreating && !workspaceAuditHint && !canEditAuditSettings ? (
                     <Text style={styles.auditHintText}>Only owner/accountant can change audit mode.</Text>
                   ) : null}
                 </View>
@@ -4265,6 +4346,26 @@ const styles = StyleSheet.create({
   inlineSectionTitle: {
     ...typography.bodyStrong,
     color: colors.foreground,
+  },
+  inlineSectionTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs,
+  },
+  inlinePreviewBadge: {
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.secondarySoft,
+    borderRadius: radii.pill,
+    paddingHorizontal: spacing.xs + 2,
+    paddingVertical: 2,
+  },
+  inlinePreviewBadgeText: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    fontSize: 10,
+    lineHeight: 12,
+    fontWeight: '700',
   },
   auditModeRow: {
     flexDirection: 'row',

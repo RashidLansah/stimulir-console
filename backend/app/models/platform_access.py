@@ -28,5 +28,6 @@ class PlatformAIAccessSetting(Base):
     enabled = Column(Boolean, default=True, nullable=False)
     is_preview = Column(Boolean, default=False, nullable=False)
     superadmin_only = Column(Boolean, default=False, nullable=False)
+    business_admin_toggleable = Column(Boolean, default=False, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)

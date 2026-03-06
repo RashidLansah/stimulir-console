@@ -38,6 +38,7 @@ from app.models.growth import (
     GrowthTaskType,
     GrowthTaskStatus,
     GrowthTopic,
+    GrowthExperiment,
     GrowthLead,
 )
 from app.services.trace_logger import ChatTraceLogger
@@ -1729,21 +1730,28 @@ async def create_radar_scan_tasks(
 async def create_lead_enrichment_task(lead_id: UUID, priority: int = 0, business_profile_id: Optional[UUID] = None) -> UUID:
     """Create a lead enrichment task."""
     async with get_async_session() as db:
+        resolved_business_profile_id = business_profile_id
+        if resolved_business_profile_id is None:
+            lead_result = await db.execute(
+                select(GrowthLead.business_profile_id).where(GrowthLead.id == lead_id)
+            )
+            resolved_business_profile_id = lead_result.scalar_one_or_none()
+
         task = GrowthWorkerTask(
-            business_profile_id=business_profile_id,
+            business_profile_id=resolved_business_profile_id,
             task_type=GrowthTaskType.LEAD_ENRICHMENT.value,
             lead_id=lead_id,
             priority=priority,
             max_attempts=3,
-            config={"business_profile_id": str(business_profile_id)} if business_profile_id else {},
+            config={"business_profile_id": str(resolved_business_profile_id)} if resolved_business_profile_id else {},
         )
         db.add(task)
         await db.flush()
-        if business_profile_id:
+        if resolved_business_profile_id:
             from app.services.growth_ops_task_sync import ensure_growth_ops_task
             ops_task_id = await ensure_growth_ops_task(
                 db,
-                business_profile_id=business_profile_id,
+                business_profile_id=resolved_business_profile_id,
                 growth_worker_task_id=task.id,
                 growth_task_type=task.task_type,
                 growth_status=task.status,
@@ -1761,21 +1769,28 @@ async def create_lead_enrichment_task(lead_id: UUID, priority: int = 0, business
 async def create_experiment_task(experiment_id: UUID, priority: int = 0, business_profile_id: Optional[UUID] = None) -> UUID:
     """Create an experiment run task."""
     async with get_async_session() as db:
+        resolved_business_profile_id = business_profile_id
+        if resolved_business_profile_id is None:
+            experiment_result = await db.execute(
+                select(GrowthExperiment.business_profile_id).where(GrowthExperiment.id == experiment_id)
+            )
+            resolved_business_profile_id = experiment_result.scalar_one_or_none()
+
         task = GrowthWorkerTask(
-            business_profile_id=business_profile_id,
+            business_profile_id=resolved_business_profile_id,
             task_type=GrowthTaskType.EXPERIMENT_RUN.value,
             experiment_id=experiment_id,
             priority=priority,
             max_attempts=2,  # Experiments are expensive, fewer retries
-            config={"business_profile_id": str(business_profile_id)} if business_profile_id else {},
+            config={"business_profile_id": str(resolved_business_profile_id)} if resolved_business_profile_id else {},
         )
         db.add(task)
         await db.flush()
-        if business_profile_id:
+        if resolved_business_profile_id:
             from app.services.growth_ops_task_sync import ensure_growth_ops_task
             ops_task_id = await ensure_growth_ops_task(
                 db,
-                business_profile_id=business_profile_id,
+                business_profile_id=resolved_business_profile_id,
                 growth_worker_task_id=task.id,
                 growth_task_type=task.task_type,
                 growth_status=task.status,

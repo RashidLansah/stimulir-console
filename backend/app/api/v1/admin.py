@@ -87,9 +87,27 @@ ALL_PROVIDER_KEYS = tuple(PLATFORM_PROVIDER_DEFAULTS.keys())
 AI_TOGGLE_SCOPE = Literal["workspace", "worker", "feature"]
 
 AI_WORKSPACE_DEFAULTS: Dict[str, Dict[str, Any]] = {
-    "finance": {"label": "Finance Ops", "enabled": True, "is_preview": False, "superadmin_only": False},
-    "engineering": {"label": "Engineering Ops", "enabled": True, "is_preview": False, "superadmin_only": False},
-    "growth": {"label": "Growth Ops", "enabled": True, "is_preview": False, "superadmin_only": False},
+    "finance": {
+        "label": "Finance Ops",
+        "enabled": True,
+        "is_preview": False,
+        "superadmin_only": False,
+        "business_admin_toggleable": False,
+    },
+    "engineering": {
+        "label": "Engineering Ops",
+        "enabled": True,
+        "is_preview": False,
+        "superadmin_only": False,
+        "business_admin_toggleable": False,
+    },
+    "growth": {
+        "label": "Growth Ops",
+        "enabled": True,
+        "is_preview": False,
+        "superadmin_only": False,
+        "business_admin_toggleable": False,
+    },
 }
 
 AI_WORKER_DEFAULTS: Dict[str, Dict[str, Any]] = {
@@ -102,6 +120,7 @@ AI_WORKER_DEFAULTS: Dict[str, Dict[str, Any]] = {
 }
 
 AI_FEATURE_DEFAULTS: Dict[str, Dict[str, Any]] = {
+    "workspace_audit": {"label": "Workspace Audit", "enabled": True, "is_preview": False, "superadmin_only": False},
     "context_studio": {"label": "Context Studio", "workspace": "finance", "enabled": True, "is_preview": False, "superadmin_only": False},
     "artifact_generation": {"label": "Artifact Generation", "workspace": "finance", "enabled": True, "is_preview": False, "superadmin_only": False},
     "artifact_download_docx": {"label": "Artifact Download .docx", "workspace": "finance", "enabled": True, "is_preview": True, "superadmin_only": False},
@@ -322,12 +341,47 @@ def _default_business_ai_enabled(scope: AI_TOGGLE_SCOPE, key: str) -> bool:
     return _default_ai_enabled(scope, key)
 
 
+def _default_business_ai_enabled_for_platform(
+    scope: AI_TOGGLE_SCOPE,
+    key: str,
+    platform_settings: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> bool:
+    # Delegated workspace controls are explicit opt-in at the business layer.
+    # Once Overlord marks a workspace as owner-toggleable, businesses should
+    # start disabled until an owner enables that workspace for the profile.
+    if scope == "workspace":
+        business_admin_toggleable = bool(
+            (platform_settings or {}).get(key, {}).get(
+                "business_admin_toggleable",
+                _default_ai_business_admin_toggleable(scope, key),
+            )
+        )
+        if business_admin_toggleable:
+            return False
+    return _default_business_ai_enabled(scope, key)
+
+
+def _resolve_business_ai_enabled(
+    scope: AI_TOGGLE_SCOPE,
+    key: str,
+    overrides: Dict[str, bool],
+    platform_settings: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> bool:
+    if key in overrides:
+        return bool(overrides.get(key))
+    return _default_business_ai_enabled_for_platform(scope, key, platform_settings)
+
+
 def _default_ai_preview(scope: AI_TOGGLE_SCOPE, key: str) -> bool:
     return bool(_ai_scope_defaults(scope).get(key, {}).get("is_preview", False))
 
 
 def _default_ai_superadmin_only(scope: AI_TOGGLE_SCOPE, key: str) -> bool:
     return bool(_ai_scope_defaults(scope).get(key, {}).get("superadmin_only", False))
+
+
+def _default_ai_business_admin_toggleable(scope: AI_TOGGLE_SCOPE, key: str) -> bool:
+    return bool(_ai_scope_defaults(scope).get(key, {}).get("business_admin_toggleable", False))
 
 
 def _mcp_has_credentials(token_encrypted: Optional[str], config: Any) -> bool:
@@ -484,13 +538,14 @@ async def _get_platform_provider_enabled_map(db: AsyncSession) -> Dict[str, bool
 async def _get_platform_ai_settings_map(
     db: AsyncSession,
     scope: AI_TOGGLE_SCOPE,
-) -> Dict[str, Dict[str, bool]]:
+) -> Dict[str, Dict[str, Any]]:
     defaults = _ai_scope_defaults(scope)
-    settings_map: Dict[str, Dict[str, bool]] = {
+    settings_map: Dict[str, Dict[str, Any]] = {
         key: {
             "enabled": bool(cfg.get("enabled", False)),
             "is_preview": bool(cfg.get("is_preview", False)),
             "superadmin_only": bool(cfg.get("superadmin_only", False)),
+            "business_admin_toggleable": bool(cfg.get("business_admin_toggleable", False)),
         }
         for key, cfg in defaults.items()
     }
@@ -501,11 +556,12 @@ async def _get_platform_ai_settings_map(
                 PlatformAIAccessSetting.enabled,
                 PlatformAIAccessSetting.is_preview,
                 PlatformAIAccessSetting.superadmin_only,
+                PlatformAIAccessSetting.business_admin_toggleable,
             ).where(PlatformAIAccessSetting.scope == scope)
         )
     ).all()
     scope_keys_with_explicit_row: set[str] = set()
-    for key, enabled, is_preview, superadmin_only in rows:
+    for key, enabled, is_preview, superadmin_only, business_admin_toggleable in rows:
         if not key or key not in defaults:
             continue
         scope_keys_with_explicit_row.add(str(key))
@@ -513,6 +569,7 @@ async def _get_platform_ai_settings_map(
             "enabled": bool(enabled),
             "is_preview": bool(is_preview),
             "superadmin_only": bool(superadmin_only),
+            "business_admin_toggleable": bool(business_admin_toggleable),
         }
 
     # Backward compatibility: these keys were previously persisted under feature scope.
@@ -524,13 +581,14 @@ async def _get_platform_ai_settings_map(
                     PlatformAIAccessSetting.enabled,
                     PlatformAIAccessSetting.is_preview,
                     PlatformAIAccessSetting.superadmin_only,
+                    PlatformAIAccessSetting.business_admin_toggleable,
                 ).where(
                     PlatformAIAccessSetting.scope == "feature",
                     PlatformAIAccessSetting.key.in_(list(LEGACY_GROWTH_WORKER_FEATURE_KEYS)),
                 )
             )
         ).all()
-        for key, enabled, is_preview, superadmin_only in legacy_rows:
+        for key, enabled, is_preview, superadmin_only, business_admin_toggleable in legacy_rows:
             if not key or key not in defaults:
                 continue
             if key in scope_keys_with_explicit_row:
@@ -539,6 +597,7 @@ async def _get_platform_ai_settings_map(
                 "enabled": bool(enabled),
                 "is_preview": bool(is_preview),
                 "superadmin_only": bool(superadmin_only),
+                "business_admin_toggleable": bool(business_admin_toggleable),
             }
     return settings_map
 
@@ -546,11 +605,11 @@ async def _get_platform_ai_settings_map(
 def _compute_business_ai_scope_rows(
     scope: AI_TOGGLE_SCOPE,
     overrides: Dict[str, bool],
-    platform_settings: Dict[str, Dict[str, bool]],
+    platform_settings: Dict[str, Dict[str, Any]],
 ) -> List[Dict[str, Any]]:
     rows: List[Dict[str, Any]] = []
     for key, cfg in _ai_scope_defaults(scope).items():
-        business_enabled = bool(overrides.get(key, _default_business_ai_enabled(scope, key)))
+        business_enabled = _resolve_business_ai_enabled(scope, key, overrides, platform_settings)
         platform_enabled = bool(platform_settings.get(key, {}).get("enabled", _default_ai_enabled(scope, key)))
         superadmin_only = bool(
             platform_settings.get(key, {}).get(
@@ -559,6 +618,12 @@ def _compute_business_ai_scope_rows(
             )
         )
         is_preview = bool(platform_settings.get(key, {}).get("is_preview", _default_ai_preview(scope, key)))
+        business_admin_toggleable = bool(
+            platform_settings.get(key, {}).get(
+                "business_admin_toggleable",
+                _default_ai_business_admin_toggleable(scope, key),
+            )
+        )
         rows.append(
             {
                 "key": key,
@@ -569,6 +634,7 @@ def _compute_business_ai_scope_rows(
                 "effective_enabled": business_enabled and platform_enabled,
                 "is_preview": is_preview,
                 "superadmin_only": superadmin_only,
+                "business_admin_toggleable": business_admin_toggleable,
             }
         )
     return rows
@@ -1715,27 +1781,33 @@ async def list_all_businesses(
             "active_workspace_count": sum(
                 1
                 for key in AI_WORKSPACE_DEFAULTS.keys()
-                if ai_workspace_overrides_by_profile.get(p.id, {}).get(
+                if _resolve_business_ai_enabled(
+                    "workspace",
                     key,
-                    _default_ai_enabled("workspace", key),
+                    ai_workspace_overrides_by_profile.get(p.id, {}),
+                    workspace_platform,
                 )
                 and workspace_platform.get(key, {}).get("enabled", _default_ai_enabled("workspace", key))
             ),
             "active_worker_count": sum(
                 1
                 for key in AI_WORKER_DEFAULTS.keys()
-                if ai_worker_overrides_by_profile.get(p.id, {}).get(
+                if _resolve_business_ai_enabled(
+                    "worker",
                     key,
-                    _default_ai_enabled("worker", key),
+                    ai_worker_overrides_by_profile.get(p.id, {}),
+                    worker_platform,
                 )
                 and worker_platform.get(key, {}).get("enabled", _default_ai_enabled("worker", key))
             ),
             "active_feature_count": sum(
                 1
                 for key in AI_FEATURE_DEFAULTS.keys()
-                if ai_feature_overrides_by_profile.get(p.id, {}).get(
+                if _resolve_business_ai_enabled(
+                    "feature",
                     key,
-                    _default_ai_enabled("feature", key),
+                    ai_feature_overrides_by_profile.get(p.id, {}),
+                    feature_platform,
                 )
                 and feature_platform.get(key, {}).get("enabled", _default_ai_enabled("feature", key))
             ),
@@ -1896,6 +1968,7 @@ class PlatformAIToggleOut(BaseModel):
     enabled: bool
     is_preview: bool = False
     superadmin_only: bool = False
+    business_admin_toggleable: bool = False
     enabled_business_count: int = 0
     total_business_count: int = 0
 
@@ -1910,6 +1983,7 @@ class BusinessAIToggleOut(BaseModel):
     effective_enabled: bool
     is_preview: bool = False
     superadmin_only: bool = False
+    business_admin_toggleable: bool = False
 
 
 class AdminAiToggleEnabledRequest(BaseModel):
@@ -1922,6 +1996,10 @@ class AdminAiTogglePreviewRequest(BaseModel):
 
 class AdminAiToggleSuperadminRequest(BaseModel):
     superadmin_only: bool
+
+
+class AdminAiToggleBusinessAdminRequest(BaseModel):
+    business_admin_toggleable: bool
 
 
 class BusinessAiControlsSummary(BaseModel):
@@ -1973,6 +2051,7 @@ def _scope_rows_to_business_toggle_out(
             effective_enabled=bool(row["effective_enabled"]),
             is_preview=bool(row.get("is_preview", False)),
             superadmin_only=bool(row.get("superadmin_only", False)),
+            business_admin_toggleable=bool(row.get("business_admin_toggleable", False)),
         )
         for row in rows
     ]
@@ -1994,6 +2073,7 @@ def _scope_rows_to_platform_toggle_out(
                 enabled=bool(row["enabled"]),
                 is_preview=bool(row["is_preview"]),
                 superadmin_only=bool(row["superadmin_only"]),
+                business_admin_toggleable=bool(row.get("business_admin_toggleable", False)),
                 enabled_business_count=int(row.get("enabled_business_count", 0)),
                 total_business_count=business_count,
             )
@@ -2251,11 +2331,12 @@ async def _count_effective_enabled_businesses(
     if not profile_ids:
         return (0, 0)
     settings_by_profile = await _load_business_settings_by_id(db, profile_ids)
+    platform_settings = await _get_platform_ai_settings_map(db, scope)
     enabled_count = 0
     for profile_id in profile_ids:
         settings = settings_by_profile.get(profile_id)
         overrides = _resolve_business_ai_overrides(settings, scope)
-        business_enabled = overrides.get(key, _default_business_ai_enabled(scope, key))
+        business_enabled = _resolve_business_ai_enabled(scope, key, overrides, platform_settings)
         if platform_enabled and business_enabled:
             enabled_count += 1
     return (enabled_count, len(profile_ids))
@@ -2275,7 +2356,7 @@ async def admin_ai_workspaces_overview(
     worker_platform = await _get_platform_ai_settings_map(db, "worker")
     feature_platform = await _get_platform_ai_settings_map(db, "feature")
 
-    def build_scope_rows(scope: AI_TOGGLE_SCOPE, platform_settings: Dict[str, Dict[str, bool]]) -> List[Dict[str, Any]]:
+    def build_scope_rows(scope: AI_TOGGLE_SCOPE, platform_settings: Dict[str, Dict[str, Any]]) -> List[Dict[str, Any]]:
         rows: List[Dict[str, Any]] = []
         for key, cfg in _ai_scope_defaults(scope).items():
             platform_enabled = bool(platform_settings.get(key, {}).get("enabled", _default_ai_enabled(scope, key)))
@@ -2283,7 +2364,7 @@ async def admin_ai_workspaces_overview(
             for profile_id in profile_ids:
                 settings = settings_by_profile.get(profile_id)
                 overrides = _resolve_business_ai_overrides(settings, scope)
-                business_enabled = overrides.get(key, _default_business_ai_enabled(scope, key))
+                business_enabled = _resolve_business_ai_enabled(scope, key, overrides, platform_settings)
                 if platform_enabled and business_enabled:
                     enabled_business_count += 1
 
@@ -2300,6 +2381,12 @@ async def admin_ai_workspaces_overview(
                         platform_settings.get(key, {}).get(
                             "superadmin_only",
                             _default_ai_superadmin_only(scope, key),
+                        )
+                    ),
+                    "business_admin_toggleable": bool(
+                        platform_settings.get(key, {}).get(
+                            "business_admin_toggleable",
+                            _default_ai_business_admin_toggleable(scope, key),
                         )
                     ),
                     "enabled_business_count": enabled_business_count,
@@ -2354,6 +2441,7 @@ async def admin_set_platform_ai_enabled(
             enabled=bool(request.enabled),
             is_preview=default_preview,
             superadmin_only=_default_ai_superadmin_only(parsed_scope, parsed_key),
+            business_admin_toggleable=_default_ai_business_admin_toggleable(parsed_scope, parsed_key),
         )
         db.add(row)
     else:
@@ -2382,6 +2470,7 @@ async def admin_set_platform_ai_enabled(
         enabled=bool(row.enabled),
         is_preview=bool(row.is_preview),
         superadmin_only=bool(row.superadmin_only),
+        business_admin_toggleable=bool(row.business_admin_toggleable),
         enabled_business_count=enabled_business_count,
         total_business_count=business_count,
     )
@@ -2415,6 +2504,7 @@ async def admin_set_platform_ai_preview(
             enabled=_default_ai_enabled(parsed_scope, parsed_key),
             is_preview=bool(request.is_preview),
             superadmin_only=_default_ai_superadmin_only(parsed_scope, parsed_key),
+            business_admin_toggleable=_default_ai_business_admin_toggleable(parsed_scope, parsed_key),
         )
         db.add(row)
     else:
@@ -2441,6 +2531,7 @@ async def admin_set_platform_ai_preview(
         enabled=bool(row.enabled),
         is_preview=bool(row.is_preview),
         superadmin_only=bool(row.superadmin_only),
+        business_admin_toggleable=bool(row.business_admin_toggleable),
         enabled_business_count=enabled_business_count,
         total_business_count=business_count,
     )
@@ -2474,6 +2565,7 @@ async def admin_set_platform_ai_superadmin_only(
             enabled=_default_ai_enabled(parsed_scope, parsed_key),
             is_preview=_default_ai_preview(parsed_scope, parsed_key),
             superadmin_only=bool(request.superadmin_only),
+            business_admin_toggleable=_default_ai_business_admin_toggleable(parsed_scope, parsed_key),
         )
         db.add(row)
     else:
@@ -2500,6 +2592,65 @@ async def admin_set_platform_ai_superadmin_only(
         enabled=bool(row.enabled),
         is_preview=bool(row.is_preview),
         superadmin_only=bool(row.superadmin_only),
+        business_admin_toggleable=bool(row.business_admin_toggleable),
+        enabled_business_count=enabled_business_count,
+        total_business_count=business_count,
+    )
+
+
+@router.put(
+    "/ai-controls/platform/{scope}/{key}/business-admin-toggleable",
+    response_model=PlatformAIToggleOut,
+)
+async def admin_set_platform_ai_business_admin_toggleable(
+    scope: str,
+    key: str,
+    request: AdminAiToggleBusinessAdminRequest,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(superadmin_only),
+):
+    _ = admin
+    parsed_scope = _parse_ai_scope(scope)
+    parsed_key = _validate_ai_key(parsed_scope, key)
+    if parsed_scope != "workspace":
+        raise HTTPException(status_code=400, detail="Business owner control is supported for workspaces only")
+
+    row_result = await db.execute(
+        select(PlatformAIAccessSetting).where(
+            PlatformAIAccessSetting.scope == parsed_scope,
+            PlatformAIAccessSetting.key == parsed_key,
+        )
+    )
+    row = row_result.scalar_one_or_none()
+    if not row:
+        row = PlatformAIAccessSetting(
+            scope=parsed_scope,
+            key=parsed_key,
+            enabled=_default_ai_enabled(parsed_scope, parsed_key),
+            is_preview=_default_ai_preview(parsed_scope, parsed_key),
+            superadmin_only=_default_ai_superadmin_only(parsed_scope, parsed_key),
+            business_admin_toggleable=bool(request.business_admin_toggleable),
+        )
+        db.add(row)
+    else:
+        row.business_admin_toggleable = bool(request.business_admin_toggleable)
+        row.updated_at = datetime.utcnow()
+
+    await db.commit()
+
+    enabled_business_count, business_count = await _count_effective_enabled_businesses(
+        db, parsed_scope, parsed_key, bool(row.enabled)
+    )
+    cfg = _ai_scope_defaults(parsed_scope).get(parsed_key, {})
+    return PlatformAIToggleOut(
+        scope=parsed_scope,
+        key=parsed_key,
+        label=str(cfg.get("label") or parsed_key.replace("_", " ").title()),
+        workspace=cfg.get("workspace"),
+        enabled=bool(row.enabled),
+        is_preview=bool(row.is_preview),
+        superadmin_only=bool(row.superadmin_only),
+        business_admin_toggleable=bool(row.business_admin_toggleable),
         enabled_business_count=enabled_business_count,
         total_business_count=business_count,
     )
@@ -2573,6 +2724,7 @@ async def admin_set_business_ai_toggle_enabled(
         effective_enabled=bool(row["effective_enabled"]),
         is_preview=bool(row.get("is_preview", False)),
         superadmin_only=bool(row.get("superadmin_only", False)),
+        business_admin_toggleable=bool(row.get("business_admin_toggleable", False)),
     )
 
 

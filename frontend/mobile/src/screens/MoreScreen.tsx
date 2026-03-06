@@ -22,7 +22,7 @@ export function MoreScreen() {
   const { profiles, selectedProfileId, setSelectedProfileId } = useProfiles();
   const { opsDomain, setOpsDomain } = useOpsDomain();
   const { monthScope, setMonthScope } = useMonthScope();
-  const { availableWorkspaces, defaultWorkspace, isWorkspaceAccessible } = useBusinessAiAccess();
+  const { availableWorkspaces, defaultWorkspace, isWorkspaceAccessible, getWorkspace } = useBusinessAiAccess();
 
   const monthTitle = useMemo(
     () => new Date(monthScope.year, monthScope.month - 1, 1).toLocaleString(undefined, { month: 'long', year: 'numeric' }),
@@ -33,8 +33,9 @@ export function MoreScreen() {
       availableWorkspaces.map((value) => ({
         value,
         label: value === 'engineering' ? 'Engineering' : value === 'growth' ? 'Growth' : 'Finance',
+        preview: Boolean(getWorkspace(value)?.is_preview),
       })),
-    [availableWorkspaces]
+    [availableWorkspaces, getWorkspace]
   );
 
   useEffect(() => {
@@ -90,7 +91,7 @@ export function MoreScreen() {
             <View style={styles.workspaceBlock}>
               <Text style={styles.opsLabel}>OPS WORKSPACE</Text>
               <View style={styles.domainRow}>
-                {workspaceOptions.map(({ value, label }) => {
+                {workspaceOptions.map(({ value, label, preview }) => {
                   const active = value === opsDomain;
                   return (
                     <TouchableOpacity
@@ -98,7 +99,14 @@ export function MoreScreen() {
                       style={[styles.domainPill, active && styles.domainPillActive]}
                       onPress={() => void setOpsDomain(value)}
                     >
-                      <Text style={[styles.domainText, active && styles.domainTextActive]}>{label}</Text>
+                      <View style={styles.domainPillContent}>
+                        <Text style={[styles.domainText, active && styles.domainTextActive]}>{label}</Text>
+                        {preview ? (
+                          <View style={styles.domainPreviewBadge}>
+                            <Text style={styles.domainPreviewBadgeText}>Preview</Text>
+                          </View>
+                        ) : null}
+                      </View>
                     </TouchableOpacity>
                   );
                 })}
@@ -258,6 +266,11 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     gap: spacing.sm,
   },
+  domainPillContent: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
   domainPill: {
     flex: 1,
     minHeight: 40,
@@ -274,6 +287,21 @@ const styles = StyleSheet.create({
   },
   domainText: { ...typography.caption, color: colors.mutedForeground, fontWeight: '700' },
   domainTextActive: { color: colors.foreground, fontWeight: '700' },
+  domainPreviewBadge: {
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.secondarySoft,
+    borderRadius: 999,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+  },
+  domainPreviewBadgeText: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    fontSize: 10,
+    lineHeight: 12,
+    fontWeight: '700',
+  },
   domainHint: {
     ...typography.caption,
     color: colors.mutedForeground,

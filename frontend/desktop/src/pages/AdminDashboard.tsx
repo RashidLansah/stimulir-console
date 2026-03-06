@@ -140,6 +140,7 @@ interface PlatformAiToggle {
   enabled: boolean;
   is_preview: boolean;
   superadmin_only: boolean;
+  business_admin_toggleable: boolean;
   enabled_business_count: number;
   total_business_count: number;
 }
@@ -154,6 +155,7 @@ interface BusinessAiToggle {
   effective_enabled: boolean;
   is_preview: boolean;
   superadmin_only: boolean;
+  business_admin_toggleable: boolean;
 }
 
 interface BusinessAiSummary {
@@ -365,12 +367,13 @@ const PLATFORM_AI_SCOPE_DEFAULTS: Record<
     enabled: boolean;
     is_preview: boolean;
     superadmin_only: boolean;
+    business_admin_toggleable?: boolean;
   }>
 > = {
   workspace: [
-    { key: 'finance', label: 'Finance Ops', enabled: true, is_preview: false, superadmin_only: false },
-    { key: 'engineering', label: 'Engineering Ops', enabled: true, is_preview: false, superadmin_only: false },
-    { key: 'growth', label: 'Growth Ops', enabled: true, is_preview: false, superadmin_only: false },
+    { key: 'finance', label: 'Finance Ops', enabled: true, is_preview: false, superadmin_only: false, business_admin_toggleable: false },
+    { key: 'engineering', label: 'Engineering Ops', enabled: true, is_preview: false, superadmin_only: false, business_admin_toggleable: false },
+    { key: 'growth', label: 'Growth Ops', enabled: true, is_preview: false, superadmin_only: false, business_admin_toggleable: false },
   ],
   worker: [
     { key: 'research_worker', label: 'Research Worker', workspace: 'finance', enabled: true, is_preview: false, superadmin_only: false },
@@ -413,6 +416,7 @@ function withPlatformAiScopeFallback(
       enabled: def.enabled,
       is_preview: def.is_preview,
       superadmin_only: def.superadmin_only,
+      business_admin_toggleable: Boolean(def.business_admin_toggleable),
       enabled_business_count: def.enabled ? businessCount : 0,
       total_business_count: businessCount,
     });
@@ -476,6 +480,7 @@ export function AdminDashboard() {
   const [togglingPlatformAi, setTogglingPlatformAi] = useState<string | null>(null);
   const [togglingPlatformAiPreview, setTogglingPlatformAiPreview] = useState<string | null>(null);
   const [togglingPlatformAiSuperadmin, setTogglingPlatformAiSuperadmin] = useState<string | null>(null);
+  const [togglingPlatformAiBusinessAdmin, setTogglingPlatformAiBusinessAdmin] = useState<string | null>(null);
   const [businessAiSummary, setBusinessAiSummary] = useState<BusinessAiSummary | null>(null);
   const [loadingBusinessAiSummary, setLoadingBusinessAiSummary] = useState(false);
   const [togglingBusinessAi, setTogglingBusinessAi] = useState<string | null>(null);
@@ -991,6 +996,32 @@ export function AdminDashboard() {
       addToast(error.response?.data?.detail || 'Failed to update superadmin restriction', 'error');
     } finally {
       setTogglingPlatformAiSuperadmin(null);
+    }
+  };
+
+  const handleTogglePlatformAiBusinessAdmin = async (
+    scope: 'workspace' | 'worker' | 'feature',
+    key: string,
+    businessAdminToggleable: boolean
+  ) => {
+    const toggleId = `${scope}:${key}`;
+    setTogglingPlatformAiBusinessAdmin(toggleId);
+    try {
+      await apiClient.put(`/api/v1/admin/ai-controls/platform/${scope}/${key}/business-admin-toggleable`, {
+        business_admin_toggleable: businessAdminToggleable,
+      });
+      await fetchAiWorkspaceData();
+      if (selectedBusiness) {
+        await fetchBusinessAiSummary(selectedBusiness.id);
+      }
+      addToast(
+        `Business owner control ${businessAdminToggleable ? 'enabled' : 'disabled'} for workspace`,
+        'success'
+      );
+    } catch (error: any) {
+      addToast(error.response?.data?.detail || 'Failed to update business owner control', 'error');
+    } finally {
+      setTogglingPlatformAiBusinessAdmin(null);
     }
   };
 
@@ -1861,6 +1892,11 @@ export function AdminDashboard() {
                                   Superadmin only
                                 </span>
                               ) : null}
+                              {group.scope === 'workspace' && row.business_admin_toggleable ? (
+                                <span className="rounded-md border border-border bg-secondary/50 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                                  Owner toggle
+                                </span>
+                              ) : null}
                             </div>
                             <p className="mb-2 text-[11px] text-muted-foreground">
                               {row.enabled_business_count}/{row.total_business_count} businesses enabled
@@ -1899,6 +1935,21 @@ export function AdminDashboard() {
                                   ariaLabel={`Toggle superadmin access for ${row.label}`}
                                 />
                               </div>
+                              {group.scope === 'workspace' ? (
+                                <div className="flex items-center justify-between">
+                                  <span className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
+                                    Business Owner Toggle
+                                  </span>
+                                  <ToggleSwitch
+                                    checked={row.business_admin_toggleable}
+                                    disabled={togglingPlatformAiBusinessAdmin === toggleId}
+                                    onChange={(checked) =>
+                                      handleTogglePlatformAiBusinessAdmin(group.scope, row.key, checked)
+                                    }
+                                    ariaLabel={`Toggle business owner control for ${row.label}`}
+                                  />
+                                </div>
+                              ) : null}
                             </div>
                           </div>
                         );
@@ -3374,6 +3425,11 @@ export function AdminDashboard() {
                                       {row.superadmin_only ? (
                                         <span className="rounded-md border border-border bg-secondary/50 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
                                           Superadmin only
+                                        </span>
+                                      ) : null}
+                                      {group.scope === 'workspace' && row.business_admin_toggleable ? (
+                                        <span className="rounded-md border border-border bg-secondary/50 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                                          Owner toggle
                                         </span>
                                       ) : null}
                                     </p>

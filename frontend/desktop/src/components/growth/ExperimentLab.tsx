@@ -202,6 +202,14 @@ export function ExperimentLab({ compact = false }: ExperimentLabProps) {
   const [newExperiment, setNewExperiment] = useState<ExperimentFormState>(DEFAULT_EXPERIMENT_FORM);
 
   const fetchData = useCallback(async (options?: { background?: boolean }) => {
+    if (!activeProfile?.id) {
+      setExperiments([]);
+      setPersonas([]);
+      setArtifacts([]);
+      setSelectedExperiment(null);
+      setLoading(false);
+      return;
+    }
     const background = Boolean(options?.background);
     if (!background) {
       setLoading(true);
@@ -253,7 +261,7 @@ export function ExperimentLab({ compact = false }: ExperimentLabProps) {
         setLoading(false);
       }
     }
-  }, [addToast]);
+  }, [activeProfile?.id, addToast]);
 
   useEffect(() => {
     void fetchData();

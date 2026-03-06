@@ -77,6 +77,15 @@ export function useBusinessAiAccess(profileIdOverride?: string | null) {
     return 'finance';
   }, [availableWorkspaces, data?.default_workspace]);
 
+  const workspaceMap = useMemo(() => {
+    const map = new Map<OpsWorkspace, BusinessAiAccess['workspaces'][number]>();
+    for (const row of data?.workspaces || []) {
+      const key = normalizeWorkspace(row.key);
+      if (key) map.set(key, row);
+    }
+    return map;
+  }, [data?.workspaces]);
+
   const isWorkspaceAccessible = useCallback(
     (workspace: OpsWorkspace) => {
       if (!data) return workspace === 'finance';
@@ -109,6 +118,11 @@ export function useBusinessAiAccess(profileIdOverride?: string | null) {
     [data]
   );
 
+  const getWorkspace = useCallback(
+    (workspace: OpsWorkspace) => workspaceMap.get(workspace) || null,
+    [workspaceMap]
+  );
+
   const getWorker = useCallback(
     (workerKey: string) => {
       if (!data) return null;
@@ -127,6 +141,7 @@ export function useBusinessAiAccess(profileIdOverride?: string | null) {
     isWorkspaceAccessible,
     isWorkerAccessible,
     isFeatureAccessible,
+    getWorkspace,
     getFeature,
     getWorker,
   };

@@ -408,6 +408,7 @@ async def create_lead_from_signal(
     """
     # Extract fields from enrichment
     lead = GrowthLead(
+        business_profile_id=signal.business_profile_id,
         name=enrichment_data.get("name"),
         linkedin_url=enrichment_data.get("linkedin_url"),
         company_name=enrichment_data.get("company"),

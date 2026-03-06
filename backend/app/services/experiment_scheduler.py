@@ -44,6 +44,13 @@ class ExperimentScheduler:
                 if not schedule:
                     continue
 
+                if experiment.business_profile_id is None:
+                    logger.warning(
+                        "Skipping scheduled experiment without business scope",
+                        extra={"experiment_id": str(experiment.id)},
+                    )
+                    continue
+
                 if experiment.status == ExperimentStatus.RUNNING.value:
                     continue
 

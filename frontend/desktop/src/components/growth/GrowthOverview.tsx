@@ -21,6 +21,7 @@ import {
 import { MetricCard } from './MetricCard';
 import { BottleneckAlert } from './BottleneckAlert';
 import { metricsApi, bottlenecksApi, recommendationsApi, pipelineApi, experimentsApi } from '@/lib/api/growth';
+import { useBusiness } from '@/lib/business-context';
 import type { GrowthMetric, GrowthBottleneck, GrowthRecommendation, PipelineStats } from '@/lib/types/growth';
 
 interface DashboardMetrics {
@@ -45,12 +46,28 @@ export function GrowthOverview({ compact = false }: GrowthOverviewProps) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const currency = useCurrency();
+  const { activeProfile } = useBusiness();
 
   useEffect(() => {
+    if (!activeProfile?.id) {
+      setMetrics(null);
+      setBottlenecks([]);
+      setRecommendations([]);
+      setError(null);
+      setLoading(false);
+      return;
+    }
     fetchData();
-  }, []);
+  }, [activeProfile?.id]);
 
   const fetchData = async () => {
+    if (!activeProfile?.id) {
+      setMetrics(null);
+      setBottlenecks([]);
+      setRecommendations([]);
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     setError(null);
     try {

@@ -16,6 +16,7 @@ export interface AiAccessToggle {
   effective_enabled: boolean;
   is_preview: boolean;
   superadmin_only: boolean;
+  business_admin_toggleable: boolean;
   accessible: boolean;
 }
 
@@ -84,6 +85,7 @@ function normalizeToggle(raw: any): AiAccessToggle {
     effective_enabled: Boolean(raw?.effective_enabled),
     is_preview: Boolean(raw?.is_preview),
     superadmin_only: Boolean(raw?.superadmin_only),
+    business_admin_toggleable: Boolean(raw?.business_admin_toggleable),
     accessible: Boolean(raw?.accessible),
   };
 }
@@ -399,6 +401,7 @@ export function useBusinessAiAccess(options?: { businessProfileId?: string | nul
   );
 
   const getFeature = useCallback((featureKey: string) => featureMap.get(featureKey) || null, [featureMap]);
+  const getWorkspace = useCallback((workspace: OpsWorkspace) => workspaceMap.get(workspace) || null, [workspaceMap]);
   const getWorker = useCallback((workerKey: string) => workerMap.get(workerKey) || null, [workerMap]);
 
   return {
@@ -414,6 +417,7 @@ export function useBusinessAiAccess(options?: { businessProfileId?: string | nul
     isWorkerActionable,
     isFeatureAccessible,
     isFeatureActionable,
+    getWorkspace,
     getFeature,
     getWorker,
   };

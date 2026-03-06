@@ -4,6 +4,7 @@ import { BusinessProfile } from './BusinessProfileCard';
 import apiClient from '@/lib/api/client';
 import { useToast } from '@/components/ui/toaster';
 import { useAppDialog } from '@/components/ui/app-dialog';
+import { Badge } from '@/components/ui/badge';
 import { useAuth } from '@/lib/auth/auth-context';
 import {
   X,
@@ -43,6 +44,7 @@ import {
 type McpProvider = 'github_mcp' | 'linear_mcp' | 'notion_mcp';
 type MailProvider = 'gmail' | 'outlook';
 type AuditMode = 'timeline' | 'retro_video';
+const WORKSPACE_AUDIT_FEATURE_KEY = 'workspace_audit';
 
 interface AuditSettingsPayload {
   finance_mode: AuditMode;
@@ -73,6 +75,30 @@ interface PlatformProviderToggleState {
   enabled: boolean;
   is_preview: boolean;
   superadmin_only: boolean;
+}
+
+interface BusinessAiWorkspaceToggleState {
+  scope: 'workspace' | 'worker' | 'feature';
+  key: string;
+  label: string;
+  workspace?: 'finance' | 'engineering' | 'growth' | null;
+  business_enabled: boolean;
+  platform_enabled: boolean;
+  effective_enabled: boolean;
+  is_preview: boolean;
+  superadmin_only: boolean;
+  business_admin_toggleable: boolean;
+  accessible: boolean;
+}
+
+interface BusinessAiAccessState {
+  business_profile_id: string;
+  is_superadmin: boolean;
+  default_workspace: 'finance' | 'engineering' | 'growth' | null;
+  available_workspaces: Array<'finance' | 'engineering' | 'growth'>;
+  workspaces: BusinessAiWorkspaceToggleState[];
+  workers: BusinessAiWorkspaceToggleState[];
+  features: BusinessAiWorkspaceToggleState[];
 }
 
 const ACCOUNTING_PROVIDER_META: Record<string, { blurb: string }> = {
@@ -121,6 +147,19 @@ interface Member {
   avatar_url: string | null;
   role: string;
   joined_at: string;
+}
+
+function resolveCurrentUserMembership(
+  members: Member[],
+  user: { id?: string | null; email?: string | null } | null | undefined,
+): Member | null {
+  const authUserId = String(user?.id || '').trim();
+  const authUserEmail = String(user?.email || '').trim().toLowerCase();
+  return (
+    members.find((member) => String(member.id || '').trim() === authUserId) ||
+    members.find((member) => String(member.email || '').trim().toLowerCase() === authUserEmail) ||
+    null
+  );
 }
 
 function McpProviderLogo({ provider }: { provider: McpProvider }) {
@@ -200,6 +239,9 @@ export function BusinessProfileEditor({
     growth_mode: 'timeline',
   });
   const [auditSettingsDirty, setAuditSettingsDirty] = useState(false);
+  const [loadingAiWorkspaceAccess, setLoadingAiWorkspaceAccess] = useState(false);
+  const [aiWorkspaceAccess, setAiWorkspaceAccess] = useState<BusinessAiAccessState | null>(null);
+  const [togglingAiWorkspace, setTogglingAiWorkspace] = useState<string | null>(null);
   const processedOauthEventIdsRef = useRef<Set<string>>(new Set());
   const mailPopupRef = useRef<Window | null>(null);
   const mailStatusPollIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -363,7 +405,13 @@ export function BusinessProfileEditor({
         growth_mode: incoming.growth_mode === 'retro_video' ? 'retro_video' : 'timeline',
       });
       setAuditSettingsDirty(false);
-    } catch (error) {
+    } catch (error: any) {
+      const statusCode = Number(error?.response?.status || 0);
+      const detail = String(error?.response?.data?.detail || '');
+      if (statusCode === 403 && detail.toLowerCase().includes('workspace audit')) {
+        setAuditSettingsDirty(false);
+        return;
+      }
       console.error('Failed to fetch audit settings:', error);
       addToast('Failed to load audit settings', 'error');
     } finally {
@@ -376,13 +424,45 @@ export function BusinessProfileEditor({
     try {
       const response = await apiClient.get(`/api/v1/business-profiles/${profile.id}/members`);
       const rows = Array.isArray(response.data) ? (response.data as Member[]) : [];
-      const me = rows.find((member) => member.id === user.id);
+      const me = resolveCurrentUserMembership(rows, user);
       setCurrentMemberRole(me?.role ?? null);
     } catch (error) {
       console.error('Failed to fetch current member role:', error);
       setCurrentMemberRole(null);
     }
   }, [isCreating, profile?.id, user?.id]);
+
+  const fetchAiWorkspaceAccess = useCallback(async () => {
+    if (!profile?.id || isCreating) return;
+    setLoadingAiWorkspaceAccess(true);
+    try {
+      const response = await apiClient.get(`/api/v1/business-settings/${profile.id}/ai-access`);
+      setAiWorkspaceAccess(response.data as BusinessAiAccessState);
+    } catch (error) {
+      console.error('Failed to fetch business AI access:', error);
+      setAiWorkspaceAccess(null);
+      addToast('Failed to load AI workspace controls', 'error');
+    } finally {
+      setLoadingAiWorkspaceAccess(false);
+    }
+  }, [addToast, isCreating, profile?.id]);
+
+  const handleToggleAiWorkspace = useCallback(async (workspaceKey: string, enabled: boolean) => {
+    if (!profile?.id) return;
+    setTogglingAiWorkspace(workspaceKey);
+    try {
+      await apiClient.put(`/api/v1/business-settings/${profile.id}/ai-access/workspaces/${workspaceKey}/enabled`, {
+        enabled,
+      });
+      await fetchAiWorkspaceAccess();
+      addToast(`Workspace ${enabled ? 'enabled' : 'disabled'}`, 'success');
+    } catch (error: any) {
+      const detail = error.response?.data?.detail || 'Failed to update AI workspace';
+      addToast(String(detail), 'error');
+    } finally {
+      setTogglingAiWorkspace(null);
+    }
+  }, [addToast, fetchAiWorkspaceAccess, profile?.id]);
 
   const setMcpEnabled = async (provider: McpProvider, enabled: boolean) => {
     if (!profile) return;
@@ -613,11 +693,13 @@ export function BusinessProfileEditor({
     if (activeTab === 'workflows' && profile && !isCreating) {
       fetchAuditSettings();
       fetchCurrentMemberRole();
+      fetchAiWorkspaceAccess();
     }
   }, [
     activeTab,
     isCreating,
     isOverlord,
+    fetchAiWorkspaceAccess,
     fetchAuditSettings,
     fetchCurrentMemberRole,
     fetchIntegrationData,
@@ -1185,7 +1267,7 @@ export function BusinessProfileEditor({
       const response = await apiClient.get(`/api/v1/business-profiles/${profile.id}/members`);
       const rows = Array.isArray(response.data) ? (response.data as Member[]) : [];
       setMembers(rows);
-      const me = rows.find((member) => member.id === user?.id);
+      const me = resolveCurrentUserMembership(rows, user);
       setCurrentMemberRole(me?.role ?? null);
     } catch (error) {
       console.error('Failed to fetch members:', error);
@@ -1232,6 +1314,25 @@ export function BusinessProfileEditor({
   };
 
   const canEditAuditSettings = currentMemberRole === 'owner' || currentMemberRole === 'accountant';
+  const canManageAiWorkspaces = currentMemberRole === 'owner';
+  const ownerManagedAiWorkspaces = (aiWorkspaceAccess?.workspaces || []).filter(
+    (row) => Boolean(row.business_admin_toggleable)
+  );
+  const workspaceAuditFeature = (aiWorkspaceAccess?.features || []).find(
+    (row) => row.key === WORKSPACE_AUDIT_FEATURE_KEY
+  ) || null;
+  const isWorkspaceAuditAccessible = workspaceAuditFeature ? workspaceAuditFeature.accessible : true;
+  const auditControlsDisabled =
+    isCreating || loadingAuditSettings || loadingAiWorkspaceAccess || !canEditAuditSettings || !isWorkspaceAuditAccessible;
+  const workspaceAuditHint = !workspaceAuditFeature || isWorkspaceAuditAccessible
+    ? null
+    : !workspaceAuditFeature.platform_enabled
+      ? 'Workspace audit is disabled by Overlord.'
+      : !workspaceAuditFeature.business_enabled
+        ? 'Workspace audit is disabled for this business.'
+        : workspaceAuditFeature.superadmin_only
+          ? 'Workspace audit is currently restricted to superadmin.'
+          : 'Workspace audit is not available for this business.';
 
   const handleSave = async () => {
     setSaving(true);
@@ -2188,7 +2289,17 @@ export function BusinessProfileEditor({
 
                   <div className="rounded-lg border border-border bg-card p-4 space-y-3">
                     <div>
-                      <p className="font-medium">Audit Mode by Domain</p>
+                      <div className="flex items-center gap-2">
+                        <p className="font-medium">Audit Mode by Domain</p>
+                        {workspaceAuditFeature?.is_preview ? (
+                          <Badge
+                            variant="secondary"
+                            className="border-border bg-secondary/50 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground"
+                          >
+                            Preview
+                          </Badge>
+                        ) : null}
+                      </div>
                       <p className="text-sm text-muted-foreground">
                         Choose whether new tasks default to timeline audit or retro video audit.
                       </p>
@@ -2203,12 +2314,11 @@ export function BusinessProfileEditor({
                         <div className="inline-flex rounded-lg border border-border bg-secondary/40 p-1">
                           {(['timeline', 'retro_video'] as const).map((mode) => {
                             const active = auditSettings[key] === mode;
-                            const disabled = isCreating || loadingAuditSettings || !canEditAuditSettings;
                             return (
                               <button
                                 key={mode}
                                 type="button"
-                                disabled={disabled}
+                                disabled={auditControlsDisabled}
                                 onClick={() => {
                                   setAuditSettings((prev) => ({ ...prev, [key]: mode }));
                                   setAuditSettingsDirty(true);
@@ -2218,7 +2328,7 @@ export function BusinessProfileEditor({
                                   active
                                     ? 'bg-primary text-primary-foreground'
                                     : 'text-muted-foreground hover:text-foreground',
-                                  disabled && 'cursor-not-allowed opacity-60'
+                                  auditControlsDisabled && 'cursor-not-allowed opacity-60'
                                 )}
                               >
                                 {mode === 'timeline' ? 'Timeline' : 'Retro Video'}
@@ -2234,12 +2344,100 @@ export function BusinessProfileEditor({
                         Audit mode settings become available after creating the profile.
                       </p>
                     )}
-                    {!isCreating && !canEditAuditSettings && (
+                    {!isCreating && workspaceAuditHint && (
+                      <p className="text-xs text-muted-foreground">
+                        {workspaceAuditHint}
+                      </p>
+                    )}
+                    {!isCreating && !workspaceAuditHint && !canEditAuditSettings && (
                       <p className="text-xs text-muted-foreground">
                         Only owner/accountant can change audit mode.
                       </p>
                     )}
                   </div>
+
+                  {!isCreating ? (
+                    <div className="rounded-lg border border-border bg-card p-4 space-y-3">
+                      <div>
+                        <p className="font-medium">AI Workspace Access</p>
+                        <p className="text-sm text-muted-foreground">
+                          Workspaces marked by Overlord for owner control can be turned on or off here for this business.
+                        </p>
+                      </div>
+
+                      {loadingAiWorkspaceAccess ? (
+                        <div className="flex justify-center py-6">
+                          <div className="w-6 h-6 border-2 border-primary border-t-transparent rounded-full animate-spin" />
+                        </div>
+                      ) : ownerManagedAiWorkspaces.length > 0 ? (
+                        <div className="space-y-2">
+                          {ownerManagedAiWorkspaces.map((row) => {
+                            const disabled =
+                              togglingAiWorkspace === row.key ||
+                              !canManageAiWorkspaces ||
+                              !row.platform_enabled ||
+                              row.superadmin_only;
+                            const statusLabel = !row.platform_enabled
+                              ? 'Disabled by platform'
+                              : row.superadmin_only
+                                ? 'Superadmin only'
+                                : row.business_enabled
+                                  ? 'Enabled for this business'
+                                  : 'Available for owner enablement';
+
+                            return (
+                              <div
+                                key={row.key}
+                                className="flex items-center justify-between gap-3 rounded-lg border border-border bg-secondary/30 px-4 py-3"
+                              >
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-2">
+                                    <p className="text-sm font-medium text-foreground">{row.label}</p>
+                                    {row.is_preview ? (
+                                      <span className="rounded-md border border-border bg-secondary/50 px-2 py-0.5 text-[10px] font-medium text-muted-foreground">
+                                        Preview
+                                      </span>
+                                    ) : null}
+                                  </div>
+                                  <p className="text-xs text-muted-foreground">{statusLabel}</p>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleToggleAiWorkspace(row.key, !row.business_enabled)}
+                                  disabled={disabled}
+                                  className={cn(
+                                    "relative inline-flex h-7 w-12 shrink-0 rounded-full transition-colors",
+                                    row.business_enabled ? "bg-primary" : "bg-secondary",
+                                    disabled ? "cursor-not-allowed opacity-60" : "cursor-pointer"
+                                  )}
+                                  aria-pressed={row.business_enabled}
+                                  aria-disabled={disabled}
+                                  aria-label={`Toggle ${row.label}`}
+                                >
+                                  <span
+                                    className={cn(
+                                      "absolute top-1 h-5 w-5 rounded-full bg-white shadow transition-transform",
+                                      row.business_enabled ? "translate-x-6" : "translate-x-1"
+                                    )}
+                                  />
+                                </button>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      ) : (
+                        <p className="text-xs text-muted-foreground">
+                          No AI workspaces are currently delegated to business owners.
+                        </p>
+                      )}
+
+                      {!canManageAiWorkspaces ? (
+                        <p className="text-xs text-muted-foreground">
+                          Only owners can change AI workspace availability.
+                        </p>
+                      ) : null}
+                    </div>
+                  ) : null}
                 </div>
               </motion.div>
             )}

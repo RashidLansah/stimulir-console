@@ -412,6 +412,7 @@ export interface BusinessAiAccessToggle {
   effective_enabled: boolean;
   is_preview: boolean;
   superadmin_only: boolean;
+  business_admin_toggleable: boolean;
   accessible: boolean;
 }
 

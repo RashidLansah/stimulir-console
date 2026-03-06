@@ -8,13 +8,14 @@ import { useScopeStore } from '@/lib/stores/scope-store';
 import { cn } from '@/lib/utils';
 import { useMobileBasePath } from '../MobileNavContext';
 import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
+import { Badge } from '@/components/ui/badge';
 
 export function MobileMore({ opsDomain }: { opsDomain: OpsDomain }) {
   const navigate = useNavigate();
   const basePath = useMobileBasePath();
   const { signOut } = useAuth();
   const { profiles, activeProfile, setActiveProfile } = useBusiness();
-  const { availableWorkspaceDomains } = useBusinessAiAccess();
+  const { availableWorkspaceDomains, getWorkspace } = useBusinessAiAccess();
   const monthScope = useScopeStore((s) => s.monthScope);
   const setMonthScope = useScopeStore((s) => s.setMonthScope);
   const [searchParams] = useSearchParams();
@@ -33,8 +34,9 @@ export function MobileMore({ opsDomain }: { opsDomain: OpsDomain }) {
       availableWorkspaceDomains.map((id) => ({
         id,
         label: id === 'engineering' ? 'Engineering' : id === 'growth' ? 'Growth' : 'Finance',
+        preview: Boolean(getWorkspace(id)?.is_preview),
       })),
-    [availableWorkspaceDomains]
+    [availableWorkspaceDomains, getWorkspace]
   );
 
   return (
@@ -101,7 +103,7 @@ export function MobileMore({ opsDomain }: { opsDomain: OpsDomain }) {
                       : 'grid-cols-3'
                 )}
               >
-                {workspaceOptions.map(({ id, label }) => {
+                {workspaceOptions.map(({ id, label, preview }) => {
                   const active = opsDomain === id;
                   return (
                     <button
@@ -115,7 +117,17 @@ export function MobileMore({ opsDomain }: { opsDomain: OpsDomain }) {
                           : 'border-border bg-card hover:bg-secondary/60 text-muted-foreground'
                       )}
                     >
-                      {label}
+                      <span className="inline-flex items-center gap-1.5">
+                        <span>{label}</span>
+                        {preview ? (
+                          <Badge
+                            variant="secondary"
+                            className="border-border bg-secondary/50 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground"
+                          >
+                            Preview
+                          </Badge>
+                        ) : null}
+                      </span>
                     </button>
                   );
                 })}

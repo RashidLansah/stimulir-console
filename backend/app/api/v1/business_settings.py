@@ -89,6 +89,9 @@ class AuditSettingsOut(BaseModel):
     growth_mode: Literal["timeline", "retro_video"]
 
 
+WORKSPACE_AUDIT_FEATURE_KEY = "workspace_audit"
+
+
 class BusinessSettingsIn(BaseModel):
     """Full business settings input for create/update"""
     firewall: Optional[FirewallSettingsIn] = None
@@ -185,6 +188,7 @@ class AiAccessToggleOut(BaseModel):
     effective_enabled: bool
     is_preview: bool = False
     superadmin_only: bool = False
+    business_admin_toggleable: bool = False
     accessible: bool
 
 
@@ -278,6 +282,21 @@ async def check_business_editor_access(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Only owner/accountant can change audit mode",
+        )
+    return member
+
+
+async def check_business_owner_access(
+    db: AsyncSession,
+    business_profile_id: UUID,
+    user_id: str,
+) -> ProfileMember:
+    """Verify user can manage owner-scoped business settings."""
+    member = await check_business_editor_access(db, business_profile_id, user_id)
+    if member.role != UserRole.OWNER.value:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only owners can change AI workspace availability",
         )
     return member
 
@@ -452,6 +471,19 @@ async def is_business_ai_feature_accessible(
     return False
 
 
+async def ensure_business_ai_feature_accessible(
+    db: AsyncSession,
+    business_profile_id: UUID,
+    current_user: Dict[str, Any],
+    feature_key: str,
+    *,
+    detail: str,
+) -> None:
+    if await is_business_ai_feature_accessible(db, business_profile_id, current_user, feature_key):
+        return
+    raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=detail)
+
+
 # ============================================
 # API ENDPOINTS
 # ============================================
@@ -479,6 +511,13 @@ async def get_business_audit_settings(
 ):
     """Get per-domain audit mode settings for a business profile."""
     await check_business_access(db, business_profile_id, current_user["id"])
+    await ensure_business_ai_feature_accessible(
+        db,
+        business_profile_id,
+        current_user,
+        WORKSPACE_AUDIT_FEATURE_KEY,
+        detail="Workspace audit is disabled for this business",
+    )
     settings = await get_or_create_settings(db, business_profile_id)
     return serialize_audit_settings(settings)
 
@@ -492,6 +531,13 @@ async def update_business_audit_settings(
 ):
     """Update per-domain audit mode settings. Owner/accountant only."""
     await check_business_access(db, business_profile_id, current_user["id"])
+    await ensure_business_ai_feature_accessible(
+        db,
+        business_profile_id,
+        current_user,
+        WORKSPACE_AUDIT_FEATURE_KEY,
+        detail="Workspace audit is disabled for this business",
+    )
     await check_business_editor_access(db, business_profile_id, current_user["id"])
     settings = await get_or_create_settings(db, business_profile_id)
     settings.audit_mode_finance = audit_in.finance_mode
@@ -622,6 +668,7 @@ async def get_business_ai_access(
                     effective_enabled=effective_enabled,
                     is_preview=bool(row.get("is_preview", False)),
                     superadmin_only=superadmin_only,
+                    business_admin_toggleable=bool(row.get("business_admin_toggleable", False)),
                     accessible=accessible,
                 )
             )
@@ -652,6 +699,76 @@ async def get_business_ai_access(
     )
 
 
+class AiWorkspaceEnabledRequest(BaseModel):
+    enabled: bool
+
+
+@router.put("/{business_profile_id}/ai-access/workspaces/{workspace_key}/enabled", response_model=AiAccessToggleOut)
+async def update_business_ai_workspace_enabled(
+    business_profile_id: UUID,
+    workspace_key: AiAccessWorkspaceKey,
+    request: AiWorkspaceEnabledRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+):
+    """Allow business owners to toggle workspace availability when platform permits it."""
+    await check_business_access(db, business_profile_id, current_user["id"])
+    await check_business_owner_access(db, business_profile_id, current_user["id"])
+    settings = await get_or_create_settings(db, business_profile_id)
+    is_superadmin = _is_superadmin_claim(current_user)
+
+    from app.api.v1 import admin as admin_api
+
+    platform_settings = await admin_api._get_platform_ai_settings_map(db, "workspace")
+    current_rows = admin_api._compute_business_ai_scope_rows(
+        "workspace",
+        admin_api._resolve_business_ai_overrides(settings, "workspace"),
+        platform_settings,
+    )
+    current_row = next((row for row in current_rows if row.get("key") == workspace_key), None)
+    if not current_row:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Unknown AI workspace")
+    if not bool(current_row.get("business_admin_toggleable", False)):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Workspace availability is controlled by Overlord",
+        )
+
+    overrides = admin_api._resolve_business_ai_overrides(settings, "workspace")
+    overrides[str(workspace_key)] = bool(request.enabled)
+    settings.ai_workspace_overrides = overrides
+    settings.updated_at = datetime.utcnow()
+    await db.commit()
+    await db.refresh(settings)
+
+    workspace_rows = admin_api._compute_business_ai_scope_rows(
+        "workspace",
+        admin_api._resolve_business_ai_overrides(settings, "workspace"),
+        platform_settings,
+    )
+    row = next((item for item in workspace_rows if item.get("key") == workspace_key), None)
+    if not row:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to resolve AI workspace")
+
+    superadmin_only = bool(row.get("superadmin_only", False))
+    role_access = (not superadmin_only) or is_superadmin
+    accessible = bool(row.get("effective_enabled", False)) and role_access
+
+    return AiAccessToggleOut(
+        scope="workspace",
+        key=str(row.get("key") or workspace_key),
+        label=str(row.get("label") or str(workspace_key).replace("_", " ").title()),
+        workspace=row.get("workspace"),
+        business_enabled=bool(row.get("business_enabled", False)),
+        platform_enabled=bool(row.get("platform_enabled", False)),
+        effective_enabled=bool(row.get("effective_enabled", False)),
+        is_preview=bool(row.get("is_preview", False)),
+        superadmin_only=superadmin_only,
+        business_admin_toggleable=bool(row.get("business_admin_toggleable", False)),
+        accessible=accessible,
+    )
+
+
 @router.put("/{business_profile_id}", response_model=BusinessSettingsOut)
 async def update_business_settings(
     business_profile_id: UUID,
@@ -665,6 +782,16 @@ async def update_business_settings(
     """
     await check_business_access(db, business_profile_id, current_user["id"])
     settings = await get_or_create_settings(db, business_profile_id)
+
+    if settings_in.audit:
+        await ensure_business_ai_feature_accessible(
+            db,
+            business_profile_id,
+            current_user,
+            WORKSPACE_AUDIT_FEATURE_KEY,
+            detail="Workspace audit is disabled for this business",
+        )
+        await check_business_editor_access(db, business_profile_id, current_user["id"])
 
     # Update firewall settings
     if settings_in.firewall:
