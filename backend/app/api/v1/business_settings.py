@@ -531,6 +531,7 @@ async def update_business_audit_settings(
 ):
     """Update per-domain audit mode settings. Owner/accountant only."""
     await check_business_access(db, business_profile_id, current_user["id"])
+    await check_business_editor_access(db, business_profile_id, current_user["id"])
     await ensure_business_ai_feature_accessible(
         db,
         business_profile_id,
@@ -538,7 +539,6 @@ async def update_business_audit_settings(
         WORKSPACE_AUDIT_FEATURE_KEY,
         detail="Workspace audit is disabled for this business",
     )
-    await check_business_editor_access(db, business_profile_id, current_user["id"])
     settings = await get_or_create_settings(db, business_profile_id)
     settings.audit_mode_finance = audit_in.finance_mode
     settings.audit_mode_growth = audit_in.growth_mode
