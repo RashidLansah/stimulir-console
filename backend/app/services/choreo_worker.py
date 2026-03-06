@@ -3911,7 +3911,7 @@ async def _reset_stale_leases() -> int:
 
 async def _cleanup_tick_once() -> CleanupStats:
     """Run one cleanup tick for research queue lease hygiene + promotion."""
-    from sqlalchemy import update, and_, or_, func
+    from sqlalchemy import update, and_, or_, func, select
 
     promoted_events: list[tuple[str, str]] = []
     reenqueue_events: list[tuple[str, str]] = []
