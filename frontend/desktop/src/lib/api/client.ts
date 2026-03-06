@@ -13,7 +13,7 @@ const apiClient = axios.create({
 
 apiClient.interceptors.request.use(async (config) => {
   const { data: { session } } = await supabase.auth.getSession()
-  
+
   if (session?.access_token) {
     config.headers.Authorization = `Bearer ${session.access_token}`
   }
@@ -29,7 +29,7 @@ apiClient.interceptors.request.use(async (config) => {
       ;(config.headers as any)['X-Business-Profile-Id'] = activeProfileId
     }
   }
-  
+
   return config
 })
 
@@ -37,21 +37,21 @@ apiClient.interceptors.response.use(
   (response) => response,
   async (error) => {
     const originalRequest = error.config
-    
+
     if (error.response?.status === 401 && !originalRequest._retry) {
       originalRequest._retry = true
-      
+
       const { data: { session }, error: refreshError } = await supabase.auth.refreshSession()
-      
+
       if (refreshError || !session) {
         // Redirect to login or handle logout
         return Promise.reject(error)
       }
-      
+
       originalRequest.headers.Authorization = `Bearer ${session.access_token}`
       return apiClient(originalRequest)
     }
-    
+
     return Promise.reject(error)
   }
 )

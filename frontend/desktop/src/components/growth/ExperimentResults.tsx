@@ -103,30 +103,30 @@ export function ExperimentResults({ experiment, onClose }: ExperimentResultsProp
   const [hoveredNode, setHoveredNode] = useState<any>(null);
   const [hoverPos, setHoverPos] = useState({ x: 0, y: 0 });
   const dragRef = useRef({ active: false, startX: 0, startY: 0, originX: 0, originY: 0 });
-  
+
   // Get results from experiment - cast to any to access dynamic properties
   const results = (experiment.results || {}) as Record<string, any>;
   const rawResults = ((experiment as any).raw_results || {}) as Record<string, any>;
-  
+
   const aggregate: AggregateResults = rawResults.aggregate || results.aggregate || results || {};
   const byPlatform: PlatformResults = rawResults.by_platform || results.by_platform || {};
   const byRegion: RegionResults = rawResults.by_region || results.by_region || {};
   const byPersonaType: PersonaTypeResults = rawResults.by_persona_type || results.by_persona_type || {};
   const insights: string[] = rawResults.insights || results.insights || results.key_insights || [];
   const interviews: InterviewResponse[] = rawResults.interview_responses || [];
-  
+
   // Format percentage
   const formatPercent = (value?: number) => {
     if (value === undefined || value === null) return '—';
     return `${(value * 100).toFixed(1)}%`;
   };
-  
+
   // Format score
   const formatScore = (value?: number) => {
     if (value === undefined || value === null) return '—';
     return value.toFixed(1);
   };
-  
+
   // Get sentiment color
   const getSentimentColor = (sentiment?: number) => {
     if (sentiment === undefined || sentiment === null) return 'text-muted-foreground';
@@ -248,7 +248,7 @@ export function ExperimentResults({ experiment, onClose }: ExperimentResultsProp
             <X className="w-5 h-5" />
           </button>
         </div>
-        
+
         {/* Tabs */}
         <div className="flex border-b border-border px-6">
           {[
@@ -280,7 +280,7 @@ export function ExperimentResults({ experiment, onClose }: ExperimentResultsProp
             </button>
           ))}
         </div>
-        
+
         {/* Content */}
         <div className="flex-1 overflow-y-auto p-6 [overscroll-behavior:contain]">
           {/* Overview Tab */}
@@ -311,7 +311,7 @@ export function ExperimentResults({ experiment, onClose }: ExperimentResultsProp
                   className={getSentimentColor(aggregate.net_sentiment)}
                 />
               </div>
-              
+
               {/* Additional Metrics */}
               <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
                 <MetricCard
@@ -335,7 +335,7 @@ export function ExperimentResults({ experiment, onClose }: ExperimentResultsProp
                   icon={<Sparkles className="w-5 h-5" />}
                 />
               </div>
-              
+
               {/* Insights */}
               {insights.length > 0 && (
                 <div className="bg-card border border-border rounded-xl p-4">
@@ -368,7 +368,7 @@ export function ExperimentResults({ experiment, onClose }: ExperimentResultsProp
                   )}
                 </div>
               )}
-              
+
               {/* Top Objections */}
               {aggregate.top_objections && aggregate.top_objections.length > 0 && (
                 <div className="bg-card border border-red-200 dark:border-red-900/50 rounded-xl p-4">
@@ -386,7 +386,7 @@ export function ExperimentResults({ experiment, onClose }: ExperimentResultsProp
                   </div>
                 </div>
               )}
-              
+
               {/* Resonant Elements */}
               {aggregate.resonant_elements && aggregate.resonant_elements.length > 0 && (
                 <div className="bg-card border border-green-200 dark:border-green-900/50 rounded-xl p-4">
@@ -408,7 +408,7 @@ export function ExperimentResults({ experiment, onClose }: ExperimentResultsProp
               )}
             </div>
           )}
-          
+
           {/* Platforms Tab */}
           {activeTab === 'platforms' && (
             <div className="space-y-4">
@@ -450,7 +450,7 @@ export function ExperimentResults({ experiment, onClose }: ExperimentResultsProp
               )}
             </div>
           )}
-          
+
           {/* Regions Tab */}
           {activeTab === 'regions' && (
             <div className="space-y-4">
@@ -482,7 +482,7 @@ export function ExperimentResults({ experiment, onClose }: ExperimentResultsProp
               )}
             </div>
           )}
-          
+
           {/* Personas Tab */}
           {activeTab === 'personas' && (
             <div className="space-y-4">
@@ -526,7 +526,7 @@ export function ExperimentResults({ experiment, onClose }: ExperimentResultsProp
               )}
             </div>
           )}
-          
+
           {/* Interviews Tab */}
           {activeTab === 'performance' && (
             <div className="space-y-6">
