@@ -395,9 +395,11 @@ export function WorkerStatusPopover({
   const fetchGrowthStatus = async (isManualRefresh = false) => {
     if (isManualRefresh) setRefreshing(true);
     try {
+      const businessProfileId = activeProfile?.id;
+      if (!businessProfileId) return;
       const [opsStatus, activityStatus] = await Promise.all([
-        growthOpsApi.getOpsStatus(),
-        workerApi.getActivity(),
+        growthOpsApi.getOpsStatus({ businessProfileId }),
+        workerApi.getActivity({ businessProfileId }),
       ]);
       setGrowthStatus(opsStatus);
       setGrowthActivity(activityStatus);

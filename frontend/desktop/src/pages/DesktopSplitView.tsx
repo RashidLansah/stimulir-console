@@ -1045,7 +1045,12 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
           const collected: Awaited<ReturnType<typeof signalsApi.list>> = [];
           let offset = 0;
           while (true) {
-            const page = await signalsApi.list({ stage: 'signal', limit: pageSize, offset });
+            const page = await signalsApi.list({
+              stage: 'signal',
+              limit: pageSize,
+              offset,
+              business_profile_id: activeProfile.id,
+            });
             collected.push(...(page || []));
             if (!page || page.length < pageSize) break;
             offset += pageSize;
@@ -1056,7 +1061,11 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
           const collected: Awaited<ReturnType<typeof leadsApi.list>> = [];
           let offset = 0;
           while (true) {
-            const page = await leadsApi.list({ limit: pageSize, offset });
+            const page = await leadsApi.list({
+              limit: pageSize,
+              offset,
+              business_profile_id: activeProfile.id,
+            });
             collected.push(...(page || []));
             if (!page || page.length < pageSize) break;
             offset += pageSize;

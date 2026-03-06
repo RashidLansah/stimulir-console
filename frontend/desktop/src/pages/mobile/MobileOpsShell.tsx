@@ -101,7 +101,9 @@ export function MobileOpsShell({ opsDomain, basePath }: { opsDomain: OpsDomain; 
         const [researchRes, bookkeeperRes, growthActivityRes] = await Promise.allSettled([
           fetch(`${API_URL}/api/v1/worker/status?business_profile_id=${activeProfile.id}`, { headers }),
           fetch(`${API_URL}/api/v1/worker/bookkeeper/status?business_profile_id=${activeProfile.id}`, { headers }),
-          opsDomain === 'growth' ? workerApi.getActivity() : Promise.resolve(null),
+          opsDomain === 'growth'
+            ? workerApi.getActivity({ businessProfileId: activeProfile.id })
+            : Promise.resolve(null),
         ]);
 
         let researchActive = false;

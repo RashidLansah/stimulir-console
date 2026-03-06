@@ -57,6 +57,23 @@ import type {
 } from '../types/growth';
 
 const GROWTH_BASE = '/api/v1/growth';
+const ACTIVE_PROFILE_STORAGE_KEY = 'stimulir_active_profile_id';
+
+function resolveGrowthBusinessProfileId(explicit?: string): string | undefined {
+  if (explicit && explicit.trim().length > 0) return explicit.trim();
+  if (typeof window === 'undefined') return undefined;
+  const fromStorage = String(window.localStorage.getItem(ACTIVE_PROFILE_STORAGE_KEY) || '').trim();
+  return fromStorage.length > 0 ? fromStorage : undefined;
+}
+
+function withGrowthBusinessProfile<T extends Record<string, unknown>>(params?: T, explicit?: string): T | Record<string, unknown> | undefined {
+  const businessProfileId = resolveGrowthBusinessProfileId(explicit);
+  if (!businessProfileId) return params;
+  return {
+    ...(params || {}),
+    business_profile_id: businessProfileId,
+  };
+}
 
 // =============================================================================
 // PROJECTS API
@@ -382,13 +399,17 @@ export const workerApi = {
   /**
    * Get the status of the growth worker and task queue
    */
-  getStatus: async (): Promise<WorkerStatusResponse> => {
-    const res = await apiClient.get(`${GROWTH_BASE}/worker/status`);
+  getStatus: async (options?: { businessProfileId?: string }): Promise<WorkerStatusResponse> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/worker/status`, {
+      params: withGrowthBusinessProfile(undefined, options?.businessProfileId),
+    });
     return res.data;
   },
 
-  getActivity: async (): Promise<GrowthWorkerActivityResponse> => {
-    const res = await apiClient.get(`${GROWTH_BASE}/worker/activity`);
+  getActivity: async (options?: { businessProfileId?: string }): Promise<GrowthWorkerActivityResponse> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/worker/activity`, {
+      params: withGrowthBusinessProfile(undefined, options?.businessProfileId),
+    });
     return res.data;
   },
 
@@ -447,13 +468,15 @@ export const workerApi = {
 };
 
 export const growthOpsApi = {
-  getOpsStatus: async (): Promise<GrowthOpsStatusResponse> => {
-    const res = await apiClient.get(`${GROWTH_BASE}/ops/status`);
+  getOpsStatus: async (options?: { businessProfileId?: string }): Promise<GrowthOpsStatusResponse> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/ops/status`, {
+      params: withGrowthBusinessProfile(undefined, options?.businessProfileId),
+    });
     return res.data;
   },
 
-  getStatus: async (): Promise<GrowthOpsStatusResponse> => {
-    return growthOpsApi.getOpsStatus();
+  getStatus: async (options?: { businessProfileId?: string }): Promise<GrowthOpsStatusResponse> => {
+    return growthOpsApi.getOpsStatus(options);
   },
 
   runRadar: async (payload: { topic_ids?: string[]; platforms?: string[]; business_profile_id: string }): Promise<{ success: boolean; message: string }> => {
@@ -521,10 +544,13 @@ export const signalsApi = {
     source?: SignalSource;
     stage?: string;
     dismissed?: boolean;
+    business_profile_id?: string;
     limit?: number;
     offset?: number;
   }): Promise<DemandSignal[]> => {
-    const res = await apiClient.get(`${GROWTH_BASE}/signals`, { params });
+    const res = await apiClient.get(`${GROWTH_BASE}/signals`, {
+      params: withGrowthBusinessProfile(params, params?.business_profile_id),
+    });
     return res.data;
   },
 
@@ -656,10 +682,13 @@ export const leadsApi = {
     stage?: PipelineStage;
     icp_id?: string;
     assigned_to?: string;
+    business_profile_id?: string;
     limit?: number;
     offset?: number;
   }): Promise<GrowthLead[]> => {
-    const res = await apiClient.get(`${GROWTH_BASE}/leads`, { params });
+    const res = await apiClient.get(`${GROWTH_BASE}/leads`, {
+      params: withGrowthBusinessProfile(params, params?.business_profile_id),
+    });
     return res.data;
   },
 
