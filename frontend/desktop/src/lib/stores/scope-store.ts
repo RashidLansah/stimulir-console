@@ -8,9 +8,11 @@ export interface MonthScope {
 
 interface ScopeStore {
   monthScope: MonthScope;
+  hasHydrated: boolean;
   setMonthScope: (scope: MonthScope) => void;
   setMonth: (month: number) => void;
   setYear: (year: number) => void;
+  setHasHydrated: (value: boolean) => void;
   toKey: () => string;
 }
 
@@ -23,6 +25,7 @@ export const useScopeStore = create<ScopeStore>()(
         year: now.getFullYear(),
         month: now.getMonth() + 1,
       },
+      hasHydrated: false,
       setMonthScope: (monthScope) => set({ monthScope }),
       setMonth: (month) =>
         set((state) => ({
@@ -38,6 +41,7 @@ export const useScopeStore = create<ScopeStore>()(
             year,
           },
         })),
+      setHasHydrated: (value) => set({ hasHydrated: value }),
       toKey: () => {
         const { year, month } = get().monthScope;
         return `${year}-${String(month).padStart(2, '0')}`;
@@ -45,6 +49,9 @@ export const useScopeStore = create<ScopeStore>()(
     }),
     {
       name: 'stimulir-month-scope:v1',
+      onRehydrateStorage: () => (state) => {
+        state?.setHasHydrated(true);
+      },
     }
   )
 );

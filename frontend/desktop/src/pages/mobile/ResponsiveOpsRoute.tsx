@@ -101,7 +101,18 @@ export function ResponsiveOpsRoute({
   }, [aiAccessLoading, businessLoading, location.pathname, location.search, showWorkspaceLoader, waitingForAiAccessHydration]);
 
   useEffect(() => {
+    if (showWorkspaceLoader) return;
+    try {
+      localStorage.setItem('stimulir_last_ops_domain', effectiveDomain);
+      localStorage.setItem('stimulir_last_ops_base', `/${routeRoot}/${effectiveDomain}`);
+    } catch {
+      // ignore
+    }
+  }, [effectiveDomain, routeRoot, showWorkspaceLoader]);
+
+  useEffect(() => {
     if (aiAccessLoading) return;
+    if (waitingForAiAccessHydration) return;
     if (!hasAccessData) return;
 
     if (!hasAnyAccessibleWorkspace) {
@@ -152,6 +163,7 @@ export function ResponsiveOpsRoute({
     requestedAccessible,
     routeRoot,
     shouldRenderMobileShell,
+    waitingForAiAccessHydration,
   ]);
 
   if (showWorkspaceLoader) {

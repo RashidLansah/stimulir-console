@@ -6,6 +6,7 @@ import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { enableScreens } from 'react-native-screens';
 import { Linking } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { PersistQueryClientProvider } from '@tanstack/react-query-persist-client';
 
 import { AuthProvider, useAuth } from './src/state/auth';
 import { ProfileProvider } from './src/state/profile';
@@ -15,6 +16,7 @@ import { OpsDomainProvider, useOpsDomain } from './src/state/ops-domain';
 import { MonthScopeProvider } from './src/state/month-scope';
 import type { RootStackParamList } from './src/navigation/types';
 import { useNativeDeepLinks } from './src/hooks/useNativeDeepLinks';
+import { queryClient, queryPersister } from './src/lib/query/client';
 
 enableScreens();
 const NAVIGATION_STATE_STORAGE_KEY = 'stimulir:native_navigation_state:v1';
@@ -24,15 +26,23 @@ export default function App() {
 
   return (
     <SafeAreaProvider>
-      <AuthProvider>
-        <ProfileProvider>
-          <OpsDomainProvider>
-            <MonthScopeProvider>
-              <NavigationRoot />
-            </MonthScopeProvider>
-          </OpsDomainProvider>
-        </ProfileProvider>
-      </AuthProvider>
+      <PersistQueryClientProvider
+        client={queryClient}
+        persistOptions={{
+          persister: queryPersister,
+          maxAge: 12 * 60 * 60 * 1000,
+        }}
+      >
+        <AuthProvider>
+          <ProfileProvider>
+            <OpsDomainProvider>
+              <MonthScopeProvider>
+                <NavigationRoot />
+              </MonthScopeProvider>
+            </OpsDomainProvider>
+          </ProfileProvider>
+        </AuthProvider>
+      </PersistQueryClientProvider>
     </SafeAreaProvider>
   );
 }

@@ -425,3 +425,23 @@ export interface BusinessAiAccess {
   workers: BusinessAiAccessToggle[];
   features: BusinessAiAccessToggle[];
 }
+
+export interface OpsBootstrapTaskPage {
+  skip: number;
+  limit: number;
+  returned: number;
+  total: number;
+  has_more: boolean;
+  next_skip?: number | null;
+  items: Task[];
+}
+
+export interface OpsBootstrapResponse {
+  ops_domain: OpsWorkspace;
+  month?: string | null;
+  fetched_at: string;
+  profiles: BusinessProfile[];
+  active_profile_id?: string | null;
+  ai_access?: BusinessAiAccess | null;
+  task_page: OpsBootstrapTaskPage;
+}

@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import apiClient from '@/lib/api/client';
 import { useBusiness } from '@/lib/business-context';
+import { useAuth } from '@/lib/auth/auth-context';
 import { useScopeStore } from '@/lib/stores/scope-store';
 import { filterTasksByMonth } from '@/lib/tasks/month-filter';
 import type { OpsDomain } from '../MobileOpsShell';
@@ -184,6 +185,7 @@ function getFilterStatus(task: Task, opsDomain: OpsDomain): string {
 }
 
 export function useMobileTasks({ opsDomain, viewMode }: { opsDomain: OpsDomain; viewMode: MobileViewMode }) {
+  const { session } = useAuth();
   const { activeProfile } = useBusiness();
   const monthScope = useScopeStore((s) => s.monthScope);
   const monthKey = `${monthScope.year}-${String(monthScope.month).padStart(2, '0')}`;
@@ -197,6 +199,7 @@ export function useMobileTasks({ opsDomain, viewMode }: { opsDomain: OpsDomain; 
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [filters, setFilters] = useState<MobileTaskFiltersState>(DEFAULT_MOBILE_TASK_FILTERS);
+  const fetchRunRef = useRef(0);
 
   useEffect(() => {
     try {
@@ -221,74 +224,123 @@ export function useMobileTasks({ opsDomain, viewMode }: { opsDomain: OpsDomain; 
 
   const fetchTasks = useCallback(
     async (manual = false) => {
+      const runId = fetchRunRef.current + 1;
+      fetchRunRef.current = runId;
+      const isStale = () => fetchRunRef.current !== runId;
       if (manual) setRefreshing(true);
       try {
         if (opsDomain === 'growth') {
-          // Growth ops uses Growth API (signals + leads) like desktop.
+          // Growth ops: render first page fast, lazy-hydrate remaining pages.
           const pageSize = 200;
-          const fetchAllSignals = async () => {
-            const collected: Awaited<ReturnType<typeof signalsApi.list>> = [];
-            let offset = 0;
-            while (true) {
-              const page = await signalsApi.list({
+          const fetchSignalsPage = async (offset: number) => {
+            return (
+              await signalsApi.list({
                 stage: 'signal',
                 limit: pageSize,
                 offset,
                 business_profile_id: activeProfile?.id,
-              } as any);
-              collected.push(...(page || []));
-              if (!page || page.length < pageSize) break;
-              offset += pageSize;
-            }
-            return collected;
+              } as any)
+            ) || [];
           };
-          const fetchAllLeads = async () => {
-            const collected: Awaited<ReturnType<typeof leadsApi.list>> = [];
-            let offset = 0;
-            while (true) {
-              const page = await leadsApi.list({
+          const fetchLeadsPage = async (offset: number) => {
+            return (
+              await leadsApi.list({
                 limit: pageSize,
                 offset,
                 business_profile_id: activeProfile?.id,
-              } as any);
-              collected.push(...(page || []));
-              if (!page || page.length < pageSize) break;
-              offset += pageSize;
-            }
-            return collected;
+              } as any)
+            ) || [];
           };
 
-          const [signals, leads] = await Promise.all([fetchAllSignals(), fetchAllLeads()]);
-          const growthTasks = buildGrowthBoardCards(signals || [], leads || []).map(mapGrowthBoardCardToTask);
-          const scopedGrowth = filterTasksByMonth(growthTasks, monthScope);
+          const mapGrowthRows = (signalsRows: any[], leadsRows: any[]) => {
+            const growthTasks = buildGrowthBoardCards(signalsRows || [], leadsRows || []).map(mapGrowthBoardCardToTask);
+            return filterTasksByMonth(growthTasks, monthScope);
+          };
+
+          const [firstSignals, firstLeads] = await Promise.all([fetchSignalsPage(0), fetchLeadsPage(0)]);
+          const scopedGrowth = mapGrowthRows(firstSignals, firstLeads);
+          if (isStale()) return;
           setAllTasks(scopedGrowth);
+          if (!manual && (firstSignals.length >= pageSize || firstLeads.length >= pageSize)) {
+            void (async () => {
+              const allSignals = [...firstSignals];
+              const allLeads = [...firstLeads];
+              let signalOffset = pageSize;
+              let leadOffset = pageSize;
+              let hasMoreSignals = firstSignals.length >= pageSize;
+              let hasMoreLeads = firstLeads.length >= pageSize;
+
+              while (hasMoreSignals || hasMoreLeads) {
+                if (isStale()) return;
+                const [nextSignals, nextLeads] = await Promise.all([
+                  hasMoreSignals ? fetchSignalsPage(signalOffset) : Promise.resolve([]),
+                  hasMoreLeads ? fetchLeadsPage(leadOffset) : Promise.resolve([]),
+                ]);
+                if (hasMoreSignals) {
+                  allSignals.push(...nextSignals);
+                  hasMoreSignals = nextSignals.length >= pageSize;
+                  signalOffset += pageSize;
+                }
+                if (hasMoreLeads) {
+                  allLeads.push(...nextLeads);
+                  hasMoreLeads = nextLeads.length >= pageSize;
+                  leadOffset += pageSize;
+                }
+                const merged = mapGrowthRows(allSignals, allLeads);
+                if (isStale()) return;
+                setAllTasks(merged);
+              }
+            })().catch(() => {
+              // ignore lazy hydration failures
+            });
+          }
           return;
         }
 
-        // Task API defaults to limit=100. Fetch all pages so finance/engineering
-        // tasks are not truncated behind high-volume growth task streams.
+        // Finance/Engineering: render first page fast, lazy-hydrate remaining pages.
         const pageSize = 200;
-        const allRows: any[] = [];
-        let offset = 0;
-        while (true) {
+        const fetchPage = async (offset: number) => {
           const params: Record<string, any> = { skip: offset, limit: pageSize };
           if (activeProfile?.id) params.business_profile_id = activeProfile.id;
           const resp = await apiClient.get('/api/v1/tasks/', { params });
-          const page = resp.data || [];
-          allRows.push(...page);
-          if (page.length < pageSize) break;
-          offset += pageSize;
-        }
-
-        const sorted: Task[] = allRows
+          return (resp.data || []) as any[];
+        };
+        const firstRows = await fetchPage(0);
+        const sortedFirst: Task[] = firstRows
           .map(mapTask)
           .filter((t: Task) => matchesOpsDomain(t, opsDomain))
           .sort((a: Task, b: Task) => (b.confidence ?? 0) - (a.confidence ?? 0));
-        const scoped = opsDomain === 'finance' ? filterTasksByMonth(sorted, monthScope) : sorted;
+        const scoped = opsDomain === 'finance' ? filterTasksByMonth(sortedFirst, monthScope) : sortedFirst;
+        if (isStale()) return;
         setAllTasks(scoped);
+        if (!manual && firstRows.length >= pageSize) {
+          void (async () => {
+            const allRows = [...firstRows];
+            let offset = pageSize;
+            while (true) {
+              if (isStale()) return;
+              const page = await fetchPage(offset);
+              if (!page.length) break;
+              allRows.push(...page);
+              const sorted: Task[] = allRows
+                .map(mapTask)
+                .filter((t: Task) => matchesOpsDomain(t, opsDomain))
+                .sort((a: Task, b: Task) => (b.confidence ?? 0) - (a.confidence ?? 0));
+              const merged = opsDomain === 'finance' ? filterTasksByMonth(sorted, monthScope) : sorted;
+              if (isStale()) return;
+              setAllTasks(merged);
+              if (page.length < pageSize) break;
+              offset += pageSize;
+            }
+          })().catch(() => {
+            // ignore lazy hydration failures
+          });
+        }
       } finally {
-        setLoading(false);
-        setRefreshing(false);
+        if (!isStale()) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       }
     },
     [activeProfile, monthScope, opsDomain]
@@ -300,6 +352,37 @@ export function useMobileTasks({ opsDomain, viewMode }: { opsDomain: OpsDomain; 
       setRefreshing(false);
     });
   }, [fetchTasks]);
+
+  useEffect(() => {
+    if (!session?.access_token || !activeProfile?.id) return;
+    if (opsDomain === 'growth') return;
+
+    const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';
+    const params = new URLSearchParams({
+      business_profile_id: activeProfile.id,
+      token: session.access_token,
+      poll_interval_ms: '1400',
+    });
+    const stream = new EventSource(`${API_URL}/api/v1/tasks/events?${params.toString()}`);
+    let timer: number | null = null;
+
+    const scheduleRefresh = () => {
+      if (timer !== null) return;
+      timer = window.setTimeout(() => {
+        timer = null;
+        void fetchTasks(false);
+      }, 350);
+    };
+
+    stream.addEventListener('task_event', scheduleRefresh);
+
+    return () => {
+      if (timer !== null) {
+        window.clearTimeout(timer);
+      }
+      stream.close();
+    };
+  }, [activeProfile?.id, fetchTasks, opsDomain, session?.access_token]);
 
   useEffect(() => {
     let filtered = [...allTasks];

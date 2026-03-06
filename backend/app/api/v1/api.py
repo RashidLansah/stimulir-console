@@ -16,6 +16,7 @@ from app.api.v1 import (
     finance_chat,
     growth,
     integrations,
+    ops,
     notion_tools,
     notification_endpoints,
     notification_preferences,
@@ -47,6 +48,7 @@ api_router.include_router(notifications.router, prefix="/notifications", tags=["
 api_router.include_router(notification_endpoints.router, prefix="/notification-endpoints", tags=["notification-endpoints"])
 api_router.include_router(notification_preferences.router, prefix="/notification-preferences", tags=["notification-preferences"])
 api_router.include_router(growth.router, prefix="/growth", tags=["growth"])
+api_router.include_router(ops.router, prefix="/ops", tags=["ops"])
 api_router.include_router(agent_ping.router, prefix="/agent-ping", tags=["agent-ping"])
 api_router.include_router(finance_chat.router, prefix="/finance-chat", tags=["finance-chat"])
 api_router.include_router(developer_worker.router, prefix="/developer-worker", tags=["developer-worker"])

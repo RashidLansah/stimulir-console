@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import apiClient from '@/lib/api/client';
 import { useBusiness } from '@/lib/business-context';
 import { traceLoad } from '@/lib/debug/load-trace';
+import { isBootstrapFreshForProfile } from '@/lib/ops/bootstrap-cache';
 
 export type OpsWorkspace = 'finance' | 'engineering' | 'growth';
 export type AiAccessScope = 'workspace' | 'worker' | 'feature';
@@ -127,8 +128,13 @@ export function useBusinessAiAccess(options?: { businessProfileId?: string | nul
   const businessProfileId = options?.businessProfileId ?? activeProfile?.id ?? null;
   const enabled = options?.enabled ?? true;
 
-  const [data, setData] = useState<BusinessAiAccess | null>(null);
-  const [loading, setLoading] = useState<boolean>(Boolean(enabled && businessProfileId));
+  const initialCached = useMemo(
+    () => (enabled && businessProfileId ? readCachedAccess(businessProfileId) : null),
+    [businessProfileId, enabled]
+  );
+
+  const [data, setData] = useState<BusinessAiAccess | null>(initialCached);
+  const [loading, setLoading] = useState<boolean>(Boolean(enabled && businessProfileId && !initialCached));
   const [error, setError] = useState<string | null>(null);
   const dataRef = useRef<BusinessAiAccess | null>(null);
   const lastProfileIdRef = useRef<string | null>(businessProfileId);
@@ -141,11 +147,21 @@ export function useBusinessAiAccess(options?: { businessProfileId?: string | nul
   useEffect(() => {
     if (!enabled || !businessProfileId) {
       traceLoad('ai_access.cache.skip', { enabled, businessProfileId: businessProfileId || null });
+      dataRef.current = null;
+      setData(null);
+      setLoading(false);
+      setError(null);
       return;
     }
     const cached = readCachedAccess(businessProfileId);
     if (!cached) {
       traceLoad('ai_access.cache.miss', { businessProfileId });
+      if (dataRef.current?.business_profile_id !== businessProfileId) {
+        dataRef.current = null;
+        setData(null);
+      }
+      setError(null);
+      setLoading(true);
       return;
     }
     dataRef.current = cached;
@@ -276,11 +292,17 @@ export function useBusinessAiAccess(options?: { businessProfileId?: string | nul
   );
 
   useEffect(() => {
+    const skipBootstrapFresh =
+      Boolean(businessProfileId) &&
+      isBootstrapFreshForProfile(String(businessProfileId)) &&
+      Boolean(dataRef.current?.business_profile_id === businessProfileId);
     traceLoad('ai_access.fetch.initial_effect', {
       businessProfileId: businessProfileId || null,
+      skipBootstrapFresh,
     });
+    if (skipBootstrapFresh) return;
     void fetchAccess({ background: true });
-  }, [fetchAccess]);
+  }, [businessProfileId, fetchAccess]);
 
   useEffect(() => {
     const handleFocus = () => {

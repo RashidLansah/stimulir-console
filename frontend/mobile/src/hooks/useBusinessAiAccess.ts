@@ -1,6 +1,11 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 
 import { fetchBusinessAiAccess } from '../lib/api';
+import {
+  isBootstrapFreshForProfile,
+  readBootstrapAiAccess,
+  writeBusinessAiAccessCache,
+} from '../lib/ops/bootstrap-cache';
 import { useProfiles } from '../state/profile';
 import type { BusinessAiAccess, OpsWorkspace } from '../types/api';
 
@@ -41,7 +46,7 @@ export function useBusinessAiAccess(profileIdOverride?: string | null) {
   const [loading, setLoading] = useState<boolean>(Boolean(businessProfileId));
   const [error, setError] = useState<string | null>(null);
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (force = false) => {
     if (!businessProfileId) {
       setData(null);
       setLoading(false);
@@ -51,8 +56,22 @@ export function useBusinessAiAccess(profileIdOverride?: string | null) {
 
     setLoading(true);
     try {
+      if (!force) {
+        const [fresh, cached] = await Promise.all([
+          isBootstrapFreshForProfile(businessProfileId),
+          readBootstrapAiAccess(businessProfileId),
+        ]);
+        if (fresh && cached) {
+          setData(normalizeAiAccess(cached));
+          setError(null);
+          return;
+        }
+      }
+
       const payload = await fetchBusinessAiAccess(businessProfileId);
-      setData(normalizeAiAccess(payload));
+      const normalized = normalizeAiAccess(payload);
+      setData(normalized);
+      await writeBusinessAiAccessCache(businessProfileId, normalized);
       setError(null);
     } catch (err: any) {
       setError(String(err?.message || 'Failed to load AI access'));

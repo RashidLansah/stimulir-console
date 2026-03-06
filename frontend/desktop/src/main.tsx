@@ -1,6 +1,7 @@
 import React from 'react'
 import ReactDOM from 'react-dom/client'
 import { createBrowserRouter, createHashRouter, RouterProvider, Navigate, useLocation, useParams } from 'react-router-dom'
+import { QueryClientProvider } from '@tanstack/react-query'
 import App from './App'
 import { TaskFeed } from './pages/TaskFeed'
 import { SessionReplay } from './pages/SessionReplay'
@@ -22,6 +23,7 @@ import { ErrorBoundary } from './components/errors/ErrorBoundary'
 import { installNativeBridge } from './lib/native/native-bridge'
 import apiClient from './lib/api/client'
 import { readLastRoute, resolveLaunchPath } from './lib/navigation/continuity'
+import { queryClient } from '@/lib/query/client'
 import './index.css'
 import { AppDialogProvider } from './components/ui/app-dialog'
 import { ResponsiveOpsRoute } from './pages/mobile/ResponsiveOpsRoute'
@@ -263,14 +265,16 @@ try {
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
-        <AuthProvider>
-          <BusinessProvider>
-            <ToastProvider>
-              <AppDialogProvider>
-                <RouterProvider router={router} />
-              </AppDialogProvider>
-            </ToastProvider>
-          </BusinessProvider>
-        </AuthProvider>
+    <QueryClientProvider client={queryClient}>
+      <AuthProvider>
+        <BusinessProvider>
+          <ToastProvider>
+            <AppDialogProvider>
+              <RouterProvider router={router} />
+            </AppDialogProvider>
+          </ToastProvider>
+        </BusinessProvider>
+      </AuthProvider>
+    </QueryClientProvider>
   </React.StrictMode>,
 )

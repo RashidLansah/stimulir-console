@@ -18,6 +18,7 @@ import { useBusiness } from '@/lib/business-context';
 import { useScopeStore } from '@/lib/stores/scope-store';
 import { cn } from '@/lib/utils';
 import { traceLoad } from '@/lib/debug/load-trace';
+import { readBootstrapTaskPage } from '@/lib/ops/bootstrap-cache';
 import {
   Check,
   X,
@@ -709,6 +710,10 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
   const [bankStatementUploadBusy, setBankStatementUploadBusy] = useState(false);
   const [keyboardHintPhase, setKeyboardHintPhase] = useState<'show' | 'fade' | 'hidden'>('show');
   const lastVisibleFetchAtRef = useRef(0);
+  const didKickoffInitialFetchRef = useRef(false);
+  const activeTaskFetchIdRef = useRef(0);
+  const activeTaskFetchScopeRef = useRef('');
+  const sseRefreshTimerRef = useRef<number | null>(null);
   const kanbanScrollRef = useRef<HTMLDivElement | null>(null);
   const kanbanPanRef = useRef({ startX: 0, startScrollLeft: 0 });
 
@@ -722,7 +727,12 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
   const { addToast } = useToast();
   const navigate = useNavigate();
   const monthScope = useScopeStore((state) => state.monthScope);
+  const scopeHydrated = useScopeStore((state) => state.hasHydrated);
   const monthKey = `${monthScope.year}-${String(monthScope.month).padStart(2, '0')}`;
+  const taskFetchScopeKey = useMemo(
+    () => `${opsDomain}:${activeProfile?.id || 'none'}:${monthKey}`,
+    [activeProfile?.id, monthKey, opsDomain]
+  );
   const contextDomain: ContextDomain =
     opsDomain === 'engineering' ? 'engineering_ops' : opsDomain === 'growth' ? 'growth_ops' : 'finance_ops';
   const contextPathBase =
@@ -803,6 +813,8 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
       opsDomain,
       activeProfileId: activeProfile?.id || null,
     });
+    activeTaskFetchIdRef.current += 1;
+    activeTaskFetchScopeRef.current = taskFetchScopeKey;
     setLoading(true);
     setTasks([]);
     setAllTasks([]);
@@ -812,7 +824,8 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
     setFocusedTaskId(null);
     setSelectedGrowthLeadId(null);
     setSelectedGrowthLeadTab('details');
-  }, [opsDomain, activeProfile?.id]);
+    didKickoffInitialFetchRef.current = false;
+  }, [opsDomain, activeProfile?.id, taskFetchScopeKey]);
 
   useEffect(() => {
     traceLoad(loading ? 'ui.loader.tasks.show' : 'ui.loader.tasks.hide', {
@@ -1015,6 +1028,13 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
   );
 
   const fetchTasks = useCallback(async (isManualRefresh = false, reason = 'unknown'): Promise<Task[]> => {
+    const fetchId = activeTaskFetchIdRef.current + 1;
+    activeTaskFetchIdRef.current = fetchId;
+    const fetchScopeKey = taskFetchScopeKey;
+    activeTaskFetchScopeRef.current = fetchScopeKey;
+    const isStaleFetch = () =>
+      activeTaskFetchIdRef.current !== fetchId || activeTaskFetchScopeRef.current !== fetchScopeKey;
+
     traceLoad('desktop.tasks.fetch.start', {
       reason,
       isManualRefresh,
@@ -1038,45 +1058,96 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
 
     if (isManualRefresh) setIsRefreshing(true);
     try {
+      const shouldLazyHydrateRemaining =
+        reason === 'initial-load' ||
+        reason === 'scope.month-change' ||
+        reason === 'ui.header-refresh' ||
+        reason === 'ui.empty-refresh';
+
       if (opsDomain === 'growth') {
         // Growth API enforces limit <= 200; fetch in pages to avoid 422.
         const pageSize = 200;
-        const fetchAllSignals = async () => {
-          const collected: Awaited<ReturnType<typeof signalsApi.list>> = [];
-          let offset = 0;
-          while (true) {
-            const page = await signalsApi.list({
+        const fetchSignalsPage = async (offset: number) => {
+          return (
+            await signalsApi.list({
               stage: 'signal',
               limit: pageSize,
               offset,
               business_profile_id: activeProfile.id,
-            });
-            collected.push(...(page || []));
-            if (!page || page.length < pageSize) break;
-            offset += pageSize;
-          }
-          return collected;
+            })
+          ) || [];
         };
-        const fetchAllLeads = async () => {
-          const collected: Awaited<ReturnType<typeof leadsApi.list>> = [];
-          let offset = 0;
-          while (true) {
-            const page = await leadsApi.list({
+        const fetchLeadsPage = async (offset: number) => {
+          return (
+            await leadsApi.list({
               limit: pageSize,
               offset,
               business_profile_id: activeProfile.id,
-            });
-            collected.push(...(page || []));
-            if (!page || page.length < pageSize) break;
-            offset += pageSize;
-          }
-          return collected;
+            })
+          ) || [];
         };
 
-        const [signals, leads] = await Promise.all([fetchAllSignals(), fetchAllLeads()]);
-        const growthTasks = buildGrowthBoardCards(signals || [], leads || []).map(mapGrowthBoardCardToTask);
-        const mappedGrowthTasks = filterTasksByMonth(growthTasks, monthScope);
+        const mapGrowthRows = (signalsRows: any[], leadsRows: any[]) => {
+          const growthTasks = buildGrowthBoardCards(signalsRows || [], leadsRows || []).map(mapGrowthBoardCardToTask);
+          return filterTasksByMonth(growthTasks, monthScope);
+        };
+
+        const [firstSignals, firstLeads] = await Promise.all([fetchSignalsPage(0), fetchLeadsPage(0)]);
+        const mappedGrowthTasks = mapGrowthRows(firstSignals, firstLeads);
+        if (isStaleFetch()) {
+          traceLoad('desktop.tasks.fetch.stale', {
+            reason,
+            source: 'growth',
+            count: mappedGrowthTasks.length,
+            fetchScopeKey,
+          });
+          return [];
+        }
         setAllTasks(mappedGrowthTasks);
+        if (shouldLazyHydrateRemaining && (firstSignals.length >= pageSize || firstLeads.length >= pageSize)) {
+          void (async () => {
+            const allSignals = [...firstSignals];
+            const allLeads = [...firstLeads];
+            let signalOffset = pageSize;
+            let leadOffset = pageSize;
+            let hasMoreSignals = firstSignals.length >= pageSize;
+            let hasMoreLeads = firstLeads.length >= pageSize;
+
+            while (hasMoreSignals || hasMoreLeads) {
+              if (isStaleFetch()) return;
+              const [nextSignals, nextLeads] = await Promise.all([
+                hasMoreSignals ? fetchSignalsPage(signalOffset) : Promise.resolve([]),
+                hasMoreLeads ? fetchLeadsPage(leadOffset) : Promise.resolve([]),
+              ]);
+              if (hasMoreSignals) {
+                allSignals.push(...nextSignals);
+                hasMoreSignals = nextSignals.length >= pageSize;
+                signalOffset += pageSize;
+              }
+              if (hasMoreLeads) {
+                allLeads.push(...nextLeads);
+                hasMoreLeads = nextLeads.length >= pageSize;
+                leadOffset += pageSize;
+              }
+              const merged = mapGrowthRows(allSignals, allLeads);
+              if (isStaleFetch()) return;
+              setAllTasks(merged);
+              traceLoad('desktop.tasks.fetch.lazy_page', {
+                reason,
+                source: 'growth',
+                signalOffset,
+                leadOffset,
+                count: merged.length,
+              });
+            }
+          })().catch((lazyError) => {
+            traceLoad('desktop.tasks.fetch.lazy_error', {
+              reason,
+              source: 'growth',
+              message: lazyError instanceof Error ? lazyError.message : String(lazyError),
+            });
+          });
+        }
         traceLoad('desktop.tasks.fetch.success', {
           reason,
           source: 'growth',
@@ -1085,38 +1156,94 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
         return mappedGrowthTasks;
       }
 
-      // Task API defaults to limit=100. For busy profiles (especially with many growth tasks),
-      // finance/engineering items can be truncated out of the first page and appear as "empty".
-      // Fetch in pages to ensure the board sees the full profile task set.
+      // First paint uses bootstrap cache/first page, then lazily hydrates remaining pages.
       const pageSize = 200;
-      const fetchAllProfileTasks = async () => {
-        const collected: any[] = [];
-        let offset = 0;
-        while (true) {
-          const params: Record<string, any> = {
-            skip: offset,
-            limit: pageSize,
-            business_profile_id: activeProfile.id,
-          };
-          const response = await apiClient.get('/api/v1/tasks/', { params });
-          const page = response.data || [];
-          collected.push(...page);
-          if (page.length < pageSize) break;
-          offset += pageSize;
-        }
-        return collected;
+      const fetchTaskPage = async (offset: number): Promise<any[]> => {
+        const params: Record<string, any> = {
+          skip: offset,
+          limit: pageSize,
+          business_profile_id: activeProfile.id,
+        };
+        const response = await apiClient.get('/api/v1/tasks/', { params });
+        return response.data || [];
       };
 
-      const allProfileTasks = await fetchAllProfileTasks();
-      const sortedTasks = allProfileTasks
+      const dedupeRowsById = (rows: any[]) => {
+        const byId = new Map<string, any>();
+        for (const row of rows) {
+          const id = String(row?.id || '').trim();
+          if (!id) continue;
+          byId.set(id, row);
+        }
+        return Array.from(byId.values());
+      };
+
+      const mapRowsToTasks = (rows: any[]) => {
+        const sortedTasks = dedupeRowsById(rows)
         .map(mapTask)
         .filter((task: Task) => matchesOpsDomain(task, opsDomain))
         .sort((a: Task, b: Task) => (b.confidence ?? 0) - (a.confidence ?? 0));
-      const mappedTasks =
-        opsDomain === 'finance'
-          ? filterTasksByMonth(sortedTasks, monthScope)
-          : sortedTasks;
+        return opsDomain === 'finance' ? filterTasksByMonth(sortedTasks, monthScope) : sortedTasks;
+      };
+
+      const bootstrapPage =
+        reason === 'initial-load'
+          ? readBootstrapTaskPage(activeProfile.id, opsDomain, monthKey)
+          : null;
+      const firstPageRows = bootstrapPage?.items?.length
+        ? bootstrapPage.items
+        : await fetchTaskPage(0);
+      if (bootstrapPage?.items?.length) {
+        traceLoad('desktop.tasks.fetch.bootstrap.hit', {
+          reason,
+          count: bootstrapPage.items.length,
+          hasMore: bootstrapPage.has_more,
+        });
+      } else if (reason === 'initial-load') {
+        traceLoad('desktop.tasks.fetch.bootstrap.miss', { reason });
+      }
+
+      const mappedTasks = mapRowsToTasks(firstPageRows);
+      if (isStaleFetch()) {
+        traceLoad('desktop.tasks.fetch.stale', {
+          reason,
+          source: 'tasks',
+          count: mappedTasks.length,
+          fetchScopeKey,
+        });
+        return [];
+      }
       setAllTasks(mappedTasks);
+      const firstPageHasMore = bootstrapPage ? Boolean(bootstrapPage.has_more) : firstPageRows.length >= pageSize;
+      if (shouldLazyHydrateRemaining && firstPageHasMore) {
+        const bootstrapNext = Number(bootstrapPage?.next_skip);
+        let nextOffset = Number.isFinite(bootstrapNext) && bootstrapNext > 0 ? bootstrapNext : firstPageRows.length;
+        if (nextOffset < pageSize) nextOffset = pageSize;
+        void (async () => {
+          const allRows = [...firstPageRows];
+          while (true) {
+            if (isStaleFetch()) return;
+            const pageRows = await fetchTaskPage(nextOffset);
+            if (!Array.isArray(pageRows) || pageRows.length === 0) break;
+            allRows.push(...pageRows);
+            const mergedTasks = mapRowsToTasks(allRows);
+            if (isStaleFetch()) return;
+            setAllTasks(mergedTasks);
+            traceLoad('desktop.tasks.fetch.lazy_page', {
+              reason,
+              offset: nextOffset,
+              count: mergedTasks.length,
+            });
+            if (pageRows.length < pageSize) break;
+            nextOffset += pageSize;
+          }
+        })().catch((lazyError) => {
+          traceLoad('desktop.tasks.fetch.lazy_error', {
+            reason,
+            message: lazyError instanceof Error ? lazyError.message : String(lazyError),
+          });
+        });
+      }
       traceLoad('desktop.tasks.fetch.success', {
         reason,
         source: 'tasks',
@@ -1124,6 +1251,14 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
       });
       return mappedTasks;
     } catch (error) {
+      if (isStaleFetch()) {
+        traceLoad('desktop.tasks.fetch.stale_error', {
+          reason,
+          message: error instanceof Error ? error.message : String(error),
+          fetchScopeKey,
+        });
+        return [];
+      }
       console.error("Failed to fetch tasks:", error);
       addToast("Failed to fetch tasks", "error");
       traceLoad('desktop.tasks.fetch.error', {
@@ -1132,11 +1267,13 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
       });
       return [];
     } finally {
-      setLoading(false);
-      setIsRefreshing(false);
-      traceLoad('desktop.tasks.fetch.end', { reason });
+      if (!isStaleFetch()) {
+        setLoading(false);
+        setIsRefreshing(false);
+        traceLoad('desktop.tasks.fetch.end', { reason });
+      }
     }
-  }, [activeProfile?.id, addToast, monthScope, opsDomain, businessLoading]);
+  }, [activeProfile?.id, addToast, monthScope, opsDomain, businessLoading, taskFetchScopeKey]);
 
 
 
@@ -1353,7 +1490,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
   }, [tasks, allTasks.length, viewMode, isValidationChatOpen, selectedTask, opsDomain]);
 
   useEffect(() => {
-    if (!session || businessLoading || !activeProfile?.id) return;
+    if (!scopeHydrated || !session || businessLoading || !activeProfile?.id) return;
 
     let interval: ReturnType<typeof setInterval> | null = null;
 
@@ -1394,17 +1531,69 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
       stopPolling();
       document.removeEventListener('visibilitychange', handleVisibility);
     };
-  }, [session, activeProfile?.id, fetchTasks, businessLoading]);
+  }, [session, activeProfile?.id, fetchTasks, businessLoading, scopeHydrated]);
 
   useEffect(() => {
-    if (businessLoading || !activeProfile?.id) return;
-    void fetchTasks(true, 'scope.month-change');
-  }, [monthScope.month, monthScope.year, fetchTasks, activeProfile?.id, businessLoading]);
+    if (!scopeHydrated || !session?.access_token || !activeProfile?.id) return;
+    if (opsDomain === 'growth') return;
+
+    const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';
+    const params = new URLSearchParams({
+      business_profile_id: activeProfile.id,
+      token: session.access_token,
+      poll_interval_ms: '1200',
+    });
+    const streamUrl = `${API_URL}/api/v1/tasks/events?${params.toString()}`;
+    const stream = new EventSource(streamUrl);
+
+    const scheduleRefresh = () => {
+      if (sseRefreshTimerRef.current !== null) return;
+      sseRefreshTimerRef.current = window.setTimeout(() => {
+        sseRefreshTimerRef.current = null;
+        void fetchTasks(false, 'sse.task_event');
+      }, 250);
+    };
+
+    stream.addEventListener('task_event', () => {
+      scheduleRefresh();
+    });
+    stream.addEventListener('error', () => {
+      traceLoad('desktop.tasks.sse.error', {
+        opsDomain,
+        activeProfileId: activeProfile.id,
+      });
+    });
+
+    traceLoad('desktop.tasks.sse.connected', {
+      opsDomain,
+      activeProfileId: activeProfile.id,
+    });
+
+    return () => {
+      if (sseRefreshTimerRef.current !== null) {
+        window.clearTimeout(sseRefreshTimerRef.current);
+        sseRefreshTimerRef.current = null;
+      }
+      stream.close();
+      traceLoad('desktop.tasks.sse.closed', {
+        opsDomain,
+        activeProfileId: activeProfile.id,
+      });
+    };
+  }, [activeProfile?.id, fetchTasks, opsDomain, scopeHydrated, session?.access_token]);
 
   useEffect(() => {
+    if (!scopeHydrated || businessLoading || !activeProfile?.id) return;
+    const reason = didKickoffInitialFetchRef.current ? 'scope.month-change' : 'initial-load';
+    didKickoffInitialFetchRef.current = true;
+    void fetchTasks(true, reason);
+  }, [monthScope.month, monthScope.year, fetchTasks, activeProfile?.id, businessLoading, scopeHydrated]);
+
+  useEffect(() => {
+    if (!scopeHydrated) return;
     setSelectedTaskIds(new Set());
     setLastSelectedTaskId(null);
-  }, [monthScope.month, monthScope.year]);
+  }, [monthScope.month, monthScope.year, scopeHydrated]);
 
   // Stale lease detection: check for expired leases and refetch individually
   useEffect(() => {

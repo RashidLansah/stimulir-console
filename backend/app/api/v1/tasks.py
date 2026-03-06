@@ -1,4 +1,8 @@
-from fastapi import APIRouter, Depends, HTTPException
+import asyncio
+import json
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from app.core.database import get_db
@@ -6,13 +10,13 @@ from app.core.config import settings
 from app.api import deps, rbac
 # WebSocket deprecated - replaced by lease-based worker loop (polling)
 # from app.api.websocket import broadcast_task_created, broadcast_task_updated, broadcast_task_deleted
-from sqlalchemy import cast, String
+from sqlalchemy import cast, String, or_
 from app.models.task import Task, TaskStatus, TaskType
 from app.models.integration import NangoConnection
 from app.models.user import ProfileMember
 from pydantic import BaseModel, field_validator
 from typing import List, Optional, Any
-from datetime import datetime
+from datetime import datetime, timedelta
 from uuid import UUID
 import math
 import logging
@@ -22,6 +26,7 @@ from app.services.continuation import build_continuation_context
 from app.services.audit_mode import infer_task_audit_domain, resolve_audit_mode_for_new_task
 from app.services.autumn import AutumnError, autumn_service
 from app.services.confidence_scale import normalize_confidence_to_percent
+from app.api.v1.business_profiles import _resolve_current_user_id
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -402,6 +407,103 @@ async def read_tasks(
     result = await db.execute(query.offset(skip).limit(limit).order_by(Task.confidence_score.desc()))
     tasks = result.scalars().all()
     return tasks
+
+
+@router.get("/events")
+async def stream_task_events(
+    request: Request,
+    business_profile_id: UUID,
+    token: str = Query(...),
+    since: Optional[datetime] = None,
+    poll_interval_ms: int = Query(default=1500, ge=500, le=10_000),
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user_from_token),
+):
+    """
+    SSE stream for task updates scoped to a business profile.
+
+    Used by desktop/mobile clients to invalidate task caches without full polling loops.
+    """
+    user_id = await _resolve_current_user_id(current_user, db)
+    member_result = await db.execute(
+        select(ProfileMember).where(
+            ProfileMember.profile_id == business_profile_id,
+            ProfileMember.user_id == user_id,
+        )
+    )
+    member = member_result.scalar_one_or_none()
+    if not member:
+        raise HTTPException(status_code=403, detail="Not a member of this business profile")
+
+    poll_seconds = max(0.5, float(poll_interval_ms) / 1000.0)
+    initial_cursor = since or datetime.utcnow()
+    heartbeat_interval = timedelta(seconds=10)
+
+    def _encode_sse(event: str, payload: dict[str, Any]) -> str:
+        return f"event: {event}\ndata: {json.dumps(payload, default=str)}\n\n"
+
+    async def event_stream():
+        cursor = initial_cursor
+        heartbeat_due_at = datetime.utcnow() + heartbeat_interval
+        yield _encode_sse(
+            "ready",
+            {
+                "business_profile_id": str(business_profile_id),
+                "cursor": cursor.isoformat(),
+            },
+        )
+        while True:
+            if await request.is_disconnected():
+                break
+
+            now = datetime.utcnow()
+            changed_result = await db.execute(
+                select(Task).where(
+                    Task.business_profile_id == business_profile_id,
+                    or_(
+                        Task.created_at >= cursor,
+                        Task.verified_at >= cursor,
+                        Task.completed_at >= cursor,
+                        Task.deleted_at >= cursor,
+                        Task.leased_at >= cursor,
+                        Task.last_attempt_at >= cursor,
+                        Task.last_error_at >= cursor,
+                    ),
+                )
+                .order_by(Task.created_at.desc())
+                .limit(250)
+            )
+            changed_tasks = changed_result.scalars().all()
+            emitted = 0
+
+            for task in changed_tasks:
+                event_type = "task_deleted" if task.deleted_at and task.deleted_at >= cursor else "task_updated"
+                payload = task_to_dict(task)
+                payload["event_type"] = event_type
+                payload["cursor"] = now.isoformat()
+                yield _encode_sse("task_event", payload)
+                emitted += 1
+
+            if emitted == 0 and now >= heartbeat_due_at:
+                heartbeat_due_at = now + heartbeat_interval
+                yield _encode_sse(
+                    "heartbeat",
+                    {
+                        "business_profile_id": str(business_profile_id),
+                        "cursor": now.isoformat(),
+                    },
+                )
+
+            cursor = now
+            await asyncio.sleep(poll_seconds)
+
+    headers = {
+        "Cache-Control": "no-cache",
+        "Connection": "keep-alive",
+        "X-Accel-Buffering": "no",
+    }
+    return StreamingResponse(event_stream(), media_type="text/event-stream", headers=headers)
+
 
 @router.get("/{task_id}/continuation", response_model=TaskContinuationOut)
 async def get_task_continuation(

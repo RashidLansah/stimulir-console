@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import EventSource from 'react-native-sse';
 
 import {
   dismissGrowthSignal,
-  fetchAllTasks,
+  fetchTasksPage,
   fetchGrowthLeadsPage,
   fetchGrowthSignalsPage,
   qualifyGrowthSignal,
@@ -10,6 +11,7 @@ import {
   updateGrowthLeadStage,
   updateTaskStatus as updateNativeTaskStatus,
 } from '../lib/api';
+import { API_URL } from '../lib/config';
 import {
   buildGrowthBoardCards,
   growthLaneOrder,
@@ -18,8 +20,10 @@ import {
 } from '../lib/growth-board-mapper';
 import type { OpsDomain } from '../lib/ops-domain';
 import { matchesOpsDomain } from '../lib/ops-domain';
+import { readBootstrapTaskPage } from '../lib/ops/bootstrap-cache';
 import { fixturesEnabled, getFixtureTasks } from '../lib/parity-fixtures';
-import type { MonthScope } from '../state/month-scope';
+import { useAuth } from '../state/auth';
+import { monthScopeKey, type MonthScope } from '../state/month-scope';
 import type { GrowthLead, GrowthSignal, Task } from '../types/api';
 
 export type MobileViewMode = 'swipe' | 'list' | 'board';
@@ -111,47 +115,15 @@ function filterTasksBySelectedProfile(tasks: Task[], selectedProfileId: string |
   return withProfile.filter((task) => task.business_profile_id === selectedProfileId);
 }
 
-async function fetchAllGrowthSignals(params?: {
-  pageSize?: number;
-  businessProfileId?: string;
-}): Promise<GrowthSignal[]> {
-  const pageSize = Math.max(1, params?.pageSize || 200);
-  const rows: GrowthSignal[] = [];
-  let offset = 0;
-  while (true) {
-    // eslint-disable-next-line no-await-in-loop
-    const page = await fetchGrowthSignalsPage({
-      stage: 'signal',
-      limit: pageSize,
-      offset,
-      businessProfileId: params?.businessProfileId,
-    });
-    rows.push(...(page || []));
-    if (!page || page.length < pageSize) break;
-    offset += pageSize;
-  }
-  return rows;
-}
-
-async function fetchAllGrowthLeads(params?: {
-  pageSize?: number;
-  businessProfileId?: string;
-}): Promise<GrowthLead[]> {
-  const pageSize = Math.max(1, params?.pageSize || 200);
-  const rows: GrowthLead[] = [];
-  let offset = 0;
-  while (true) {
-    // eslint-disable-next-line no-await-in-loop
-    const page = await fetchGrowthLeadsPage({
-      limit: pageSize,
-      offset,
-      businessProfileId: params?.businessProfileId,
-    });
-    rows.push(...(page || []));
-    if (!page || page.length < pageSize) break;
-    offset += pageSize;
-  }
-  return rows;
+function buildGrowthTasks(
+  signals: GrowthSignal[],
+  leads: GrowthLead[],
+  workspaceProfileId: string,
+  month: MonthScope
+): Task[] {
+  const growthTasks = buildGrowthBoardCards(signals || [], leads || []).map(mapGrowthBoardCardToTask);
+  const profileScoped = filterTasksBySelectedProfile(growthTasks, workspaceProfileId);
+  return filterTasksByMonth(profileScoped, month);
 }
 
 export function useMobileOpsTasks(params: {
@@ -162,12 +134,14 @@ export function useMobileOpsTasks(params: {
   monthScope: MonthScope;
 }) {
   const { opsDomain, selectedProfileId, profilesLoading = false, viewMode, monthScope } = params;
+  const { session } = useAuth();
 
   const [allTasks, setAllTasks] = useState<Task[]>([]);
   const [tasks, setTasks] = useState<Task[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const refreshVersionRef = useRef(0);
 
   const [filters, setFilters] = useState<MobileTaskFiltersState>({
     status: [],
@@ -177,6 +151,8 @@ export function useMobileOpsTasks(params: {
 
   const refresh = useCallback(
     async (manual = false) => {
+      const refreshVersion = ++refreshVersionRef.current;
+      const isStale = () => refreshVersion !== refreshVersionRef.current;
       if (!manual) setLoading(true);
       if (manual) setRefreshing(true);
       setError(null);
@@ -211,23 +187,129 @@ export function useMobileOpsTasks(params: {
             setError('Select a business profile to load workspace tasks');
             return;
           }
-          const [signals, leads] = await Promise.all([
-            fetchAllGrowthSignals({ businessProfileId: workspaceProfileId, pageSize: 200 }),
-            fetchAllGrowthLeads({ businessProfileId: workspaceProfileId, pageSize: 200 }),
+          const pageSize = 200;
+          const [initialSignals, initialLeads] = await Promise.all([
+            fetchGrowthSignalsPage({
+              stage: 'signal',
+              limit: pageSize,
+              offset: 0,
+              businessProfileId: workspaceProfileId,
+            }),
+            fetchGrowthLeadsPage({
+              limit: pageSize,
+              offset: 0,
+              businessProfileId: workspaceProfileId,
+            }),
           ]);
-          const growthTasks = buildGrowthBoardCards(signals || [], leads || []).map(mapGrowthBoardCardToTask);
-          const profileScopedGrowthTasks = filterTasksBySelectedProfile(growthTasks, workspaceProfileId);
-          const monthScopedGrowthTasks = filterTasksByMonth(profileScopedGrowthTasks, monthScope);
-          setAllTasks(monthScopedGrowthTasks);
+
+          const allSignals = [...(initialSignals || [])];
+          const allLeads = [...(initialLeads || [])];
+          if (isStale()) return;
+          setAllTasks(buildGrowthTasks(allSignals, allLeads, workspaceProfileId, monthScope));
+
+          const hydrateRemaining = async () => {
+            let signalOffset = pageSize;
+            let leadOffset = pageSize;
+            let hasMoreSignals = (initialSignals || []).length >= pageSize;
+            let hasMoreLeads = (initialLeads || []).length >= pageSize;
+
+            while (hasMoreSignals || hasMoreLeads) {
+              if (isStale()) return;
+              const [nextSignals, nextLeads] = await Promise.all([
+                hasMoreSignals
+                  ? fetchGrowthSignalsPage({
+                      stage: 'signal',
+                      limit: pageSize,
+                      offset: signalOffset,
+                      businessProfileId: workspaceProfileId,
+                    })
+                  : Promise.resolve([] as GrowthSignal[]),
+                hasMoreLeads
+                  ? fetchGrowthLeadsPage({
+                      limit: pageSize,
+                      offset: leadOffset,
+                      businessProfileId: workspaceProfileId,
+                    })
+                  : Promise.resolve([] as GrowthLead[]),
+              ]);
+
+              if (isStale()) return;
+              if (nextSignals.length > 0) {
+                allSignals.push(...nextSignals);
+              }
+              if (nextLeads.length > 0) {
+                allLeads.push(...nextLeads);
+              }
+              setAllTasks(buildGrowthTasks(allSignals, allLeads, workspaceProfileId, monthScope));
+
+              hasMoreSignals = nextSignals.length >= pageSize;
+              hasMoreLeads = nextLeads.length >= pageSize;
+              if (hasMoreSignals) signalOffset += pageSize;
+              if (hasMoreLeads) leadOffset += pageSize;
+            }
+          };
+
+          void hydrateRemaining().catch(() => undefined);
           return;
         }
 
-        const rows = await fetchAllTasks({ businessProfileId: workspaceProfileId as string, pageSize: 200 });
+        const pageSize = 200;
+        const currentMonthKey = monthScopeKey(monthScope);
+        const cachedBootstrapPage = manual
+          ? null
+          : await readBootstrapTaskPage(workspaceProfileId as string, opsDomain, currentMonthKey);
+
+        let rows: Task[] = [];
+        let nextSkip = 0;
+        let hasMore = false;
+        if (cachedBootstrapPage?.items?.length) {
+          rows = [...cachedBootstrapPage.items];
+          nextSkip = Number(cachedBootstrapPage.next_skip ?? cachedBootstrapPage.returned ?? rows.length);
+          hasMore = Boolean(cachedBootstrapPage.has_more);
+        } else {
+          const firstPage = await fetchTasksPage({
+            skip: 0,
+            limit: pageSize,
+            businessProfileId: workspaceProfileId as string,
+          });
+          rows = [...(firstPage || [])];
+          nextSkip = rows.length;
+          hasMore = rows.length >= pageSize;
+        }
+
+        if (isStale()) return;
         const scoped = rows
           .filter((task) => matchesOpsDomain(task, opsDomain))
           .sort((a, b) => (b.confidence_score || 0) - (a.confidence_score || 0));
         const monthScoped = opsDomain === 'finance' ? filterTasksByMonth(scoped, monthScope) : scoped;
         setAllTasks(monthScoped);
+
+        if (hasMore) {
+          const hydrateRemaining = async () => {
+            let skip = Math.max(0, nextSkip);
+            while (true) {
+              if (isStale()) return;
+              const page = await fetchTasksPage({
+                skip,
+                limit: pageSize,
+                businessProfileId: workspaceProfileId as string,
+              });
+              if (!page || page.length === 0) return;
+
+              rows.push(...page);
+              const merged = rows
+                .filter((task) => matchesOpsDomain(task, opsDomain))
+                .sort((a, b) => (b.confidence_score || 0) - (a.confidence_score || 0));
+              const monthScopedMerged = opsDomain === 'finance' ? filterTasksByMonth(merged, monthScope) : merged;
+              if (isStale()) return;
+              setAllTasks(monthScopedMerged);
+
+              if (page.length < pageSize) return;
+              skip += page.length;
+            }
+          };
+          void hydrateRemaining().catch(() => undefined);
+        }
       } catch (err: any) {
         setError(err?.message || 'Failed to load tasks');
       } finally {
@@ -241,6 +323,44 @@ export function useMobileOpsTasks(params: {
   useEffect(() => {
     void refresh(false);
   }, [refresh]);
+
+  useEffect(() => {
+    return () => {
+      refreshVersionRef.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!session?.access_token || !selectedProfileId || opsDomain === 'growth') return;
+    if (fixturesEnabled) return;
+
+    const params = new URLSearchParams({
+      business_profile_id: selectedProfileId,
+      token: session.access_token,
+      poll_interval_ms: '1400',
+    });
+    const stream = new EventSource<'task_event'>(`${API_URL}/api/v1/tasks/events?${params.toString()}`, {
+      withCredentials: false,
+    });
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const scheduleRefresh = () => {
+      if (timer) return;
+      timer = setTimeout(() => {
+        timer = null;
+        void refresh(false);
+      }, 350);
+    };
+
+    stream.addEventListener('task_event', scheduleRefresh);
+    stream.addEventListener('error', () => undefined);
+
+    return () => {
+      if (timer) clearTimeout(timer);
+      stream.removeAllEventListeners();
+      stream.close();
+    };
+  }, [opsDomain, refresh, selectedProfileId, session?.access_token]);
 
   useEffect(() => {
     let filtered = [...allTasks];

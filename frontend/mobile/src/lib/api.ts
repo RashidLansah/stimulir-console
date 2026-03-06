@@ -22,6 +22,8 @@ import type {
   IntegrationConnection,
   IntegrationProvider,
   NotificationItem,
+  OpsBootstrapResponse,
+  OpsWorkspace,
   Task,
   TaskExecutionDetail,
 } from '../types/api';
@@ -342,7 +344,7 @@ export type GrowthTopicMutation = {
   lookback_window?: '24h' | '3d' | '7d' | '30d';
 };
 
-async function getAccessToken(): Promise<string> {
+export async function getAccessToken(): Promise<string> {
   const { data } = await supabase.auth.getSession();
   const token = data.session?.access_token;
   if (!token) {
@@ -440,6 +442,23 @@ export async function fetchTasksPage(params: {
 
 export async function fetchTaskById(taskId: string): Promise<Task> {
   return authFetch(`/api/v1/tasks/${encodeURIComponent(taskId)}`);
+}
+
+export async function fetchOpsBootstrap(params?: {
+  opsDomain?: OpsWorkspace;
+  month?: string;
+  businessProfileId?: string | null;
+  skip?: number;
+  limit?: number;
+}): Promise<OpsBootstrapResponse> {
+  const qs = new URLSearchParams();
+  qs.set('ops_domain', String(params?.opsDomain || 'finance'));
+  if (params?.month) qs.set('month', params.month);
+  const businessProfileId = String(params?.businessProfileId || '').trim();
+  if (businessProfileId) qs.set('business_profile_id', businessProfileId);
+  qs.set('skip', String(Math.max(0, Number(params?.skip ?? 0))));
+  qs.set('limit', String(Math.max(1, Math.min(200, Number(params?.limit ?? 200)))));
+  return authFetch(`/api/v1/ops/bootstrap?${qs.toString()}`);
 }
 
 export async function createDocumentAccessUrl(
