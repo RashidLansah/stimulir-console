@@ -686,6 +686,7 @@ async def parse_and_store_signals(
             if source_id:
                 existing = await session.execute(
                     select(DemandSignal).where(
+                        DemandSignal.business_profile_id == topic.business_profile_id,
                         DemandSignal.source_id == source_id,
                         DemandSignal.source == source,
                     )
@@ -767,6 +768,7 @@ async def parse_and_store_signals(
 
             # Create signal with structured data
             signal = DemandSignal(
+                business_profile_id=topic.business_profile_id,
                 project_id=topic.project_id,  # Inherit project from topic
                 topic_id=topic.id,
                 source=source,

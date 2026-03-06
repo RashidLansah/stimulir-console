@@ -9,6 +9,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 import httpx
 from app.core.config import settings
+from app.core import tenant_scope  # noqa: F401 - registers tenant scope SQLAlchemy hooks
 from app.api.v1.api import api_router
 from app.api import deps
 from app.services.runtime_launcher import (

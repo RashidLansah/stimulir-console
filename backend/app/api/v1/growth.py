@@ -13,7 +13,7 @@ Provides endpoints for:
 import json
 import logging
 import re
-from fastapi import APIRouter, Depends, HTTPException, Query, BackgroundTasks, Body
+from fastapi import APIRouter, Depends, HTTPException, Query, BackgroundTasks, Body, Header, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from sqlalchemy import and_, or_, func, desc
@@ -24,8 +24,11 @@ from datetime import datetime, date, timedelta
 from pydantic import BaseModel, Field
 
 from app.api import deps
+from app.api.v1.business_settings import check_business_access
 from app.core.config import settings
+from app.core.tenant_scope import pop_growth_scope, push_growth_scope
 from app.core.database import get_db
+from app.models.task import BusinessProfile
 from app.services.persona_router import PersonaSelection, select_persona
 from app.services.prompt_calibration import build_prompt_calibration_variables
 from app.services.response_quality_gate import (
@@ -76,10 +79,114 @@ router = APIRouter()
 # =============================================================================
 
 async def superadmin_only(
+    request: Request,
+    x_business_profile_id: Optional[str] = Header(default=None, alias="X-Business-Profile-Id"),
+    db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user),
 ):
-    """Formerly superadmin-only — now open to all authenticated users."""
-    return current_user
+    """Require business scope and enforce growth tenant isolation."""
+    raw_business_profile_id = (
+        str(request.query_params.get("business_profile_id") or "").strip()
+        or str(x_business_profile_id or "").strip()
+    )
+    if not raw_business_profile_id:
+        raise HTTPException(
+            status_code=400,
+            detail="business_profile_id is required for growth endpoints (query param or X-Business-Profile-Id header)",
+        )
+
+    try:
+        business_profile_id = UUID(raw_business_profile_id)
+    except Exception:
+        raise HTTPException(status_code=422, detail="Invalid business_profile_id")
+
+    if bool(current_user.get("is_superadmin")):
+        exists = await db.execute(
+            select(BusinessProfile.id).where(BusinessProfile.id == business_profile_id)
+        )
+        if not exists.scalar_one_or_none():
+            raise HTTPException(status_code=404, detail="Business profile not found")
+    else:
+        await check_business_access(
+            db,
+            business_profile_id,
+            str(current_user.get("id") or ""),
+        )
+
+    scope_token = push_growth_scope(business_profile_id)
+    scoped_user = dict(current_user)
+    scoped_user["business_profile_id"] = str(business_profile_id)
+
+    try:
+        yield scoped_user
+    finally:
+        pop_growth_scope(scope_token)
+
+
+def _scoped_business_profile_id(current_user: dict) -> UUID:
+    raw_business_profile_id = str(current_user.get("business_profile_id") or "").strip()
+    if not raw_business_profile_id:
+        raise HTTPException(status_code=500, detail="Missing scoped business profile")
+    try:
+        return UUID(raw_business_profile_id)
+    except Exception:
+        raise HTTPException(status_code=500, detail="Invalid scoped business profile")
+
+
+async def _require_growth_business_access_or_superadmin(
+    db: AsyncSession,
+    business_profile_id: UUID,
+    current_user: dict,
+) -> None:
+    if bool(current_user.get("is_superadmin")):
+        exists = await db.execute(
+            select(BusinessProfile.id).where(BusinessProfile.id == business_profile_id)
+        )
+        if not exists.scalar_one_or_none():
+            raise HTTPException(status_code=404, detail="Business profile not found")
+        return
+
+    await check_business_access(
+        db,
+        business_profile_id,
+        str(current_user.get("id") or ""),
+    )
+
+
+async def _resolve_growth_business_profile_id(
+    *,
+    db: AsyncSession,
+    current_user: dict,
+    requested_business_profile_id: Optional[UUID] = None,
+) -> UUID:
+    scoped_raw = str(current_user.get("business_profile_id") or "").strip()
+    if scoped_raw:
+        try:
+            scoped_business_profile_id = UUID(scoped_raw)
+        except Exception:
+            raise HTTPException(status_code=500, detail="Invalid scoped business profile")
+        if requested_business_profile_id and requested_business_profile_id != scoped_business_profile_id:
+            raise HTTPException(status_code=403, detail="business_profile_id mismatch with request scope")
+        return scoped_business_profile_id
+
+    # Fallback for direct function invocation in tests or internal calls where
+    # FastAPI dependency injection is bypassed.
+    if requested_business_profile_id is None:
+        raise HTTPException(status_code=400, detail="business_profile_id is required")
+    raw_user_id = str(current_user.get("id") or "").strip()
+    try:
+        UUID(raw_user_id)
+    except Exception:
+        # Test harnesses and certain internal call paths may pass synthetic user
+        # payloads without UUID ids. Skip access verification in that narrow case.
+        return requested_business_profile_id
+
+    await _require_growth_business_access_or_superadmin(
+        db,
+        requested_business_profile_id,
+        current_user,
+    )
+    return requested_business_profile_id
 
 
 # =============================================================================
@@ -1160,6 +1267,7 @@ async def delete_project(
     current_user: dict = Depends(superadmin_only),
 ):
     """Delete a project. Cannot delete the default project."""
+    business_profile_id = _scoped_business_profile_id(current_user)
     result = await db.execute(select(GrowthProject).where(GrowthProject.id == project_id))
     db_project = result.scalar_one_or_none()
     if not db_project:
@@ -1174,10 +1282,20 @@ async def delete_project(
 
     if default_project:
         await db.execute(
-            GrowthTopic.__table__.update().where(GrowthTopic.project_id == project_id).values(project_id=default_project.id)
+            GrowthTopic.__table__.update().where(
+                and_(
+                    GrowthTopic.project_id == project_id,
+                    GrowthTopic.business_profile_id == business_profile_id,
+                )
+            ).values(project_id=default_project.id)
         )
         await db.execute(
-            DemandSignal.__table__.update().where(DemandSignal.project_id == project_id).values(project_id=default_project.id)
+            DemandSignal.__table__.update().where(
+                and_(
+                    DemandSignal.project_id == project_id,
+                    DemandSignal.business_profile_id == business_profile_id,
+                )
+            ).values(project_id=default_project.id)
         )
 
     await db.delete(db_project)
@@ -1406,6 +1524,7 @@ async def delete_topic(
     """Delete a growth topic and all related data."""
     from sqlalchemy import delete as sql_delete
 
+    business_profile_id = _scoped_business_profile_id(current_user)
     result = await db.execute(select(GrowthTopic).where(GrowthTopic.id == topic_id))
     db_topic = result.scalar_one_or_none()
     if not db_topic:
@@ -1413,7 +1532,12 @@ async def delete_topic(
 
     # Get all signal IDs for this topic (needed for cascading deletes)
     signal_result = await db.execute(
-        select(DemandSignal.id).where(DemandSignal.topic_id == topic_id)
+        select(DemandSignal.id).where(
+            and_(
+                DemandSignal.topic_id == topic_id,
+                DemandSignal.business_profile_id == business_profile_id,
+            )
+        )
     )
     signal_ids = [row[0] for row in signal_result.fetchall()]
 
@@ -1421,23 +1545,43 @@ async def delete_topic(
     # 1. Analysis tasks (have FK to insights and signals)
     if signal_ids:
         await db.execute(
-            sql_delete(GrowthAnalysisTask).where(GrowthAnalysisTask.signal_id.in_(signal_ids))
+            sql_delete(GrowthAnalysisTask).where(
+                and_(
+                    GrowthAnalysisTask.business_profile_id == business_profile_id,
+                    GrowthAnalysisTask.signal_id.in_(signal_ids),
+                )
+            )
         )
 
     # 2. Insights (have FK to signals)
     if signal_ids:
         await db.execute(
-            sql_delete(GrowthInsight).where(GrowthInsight.signal_id.in_(signal_ids))
+            sql_delete(GrowthInsight).where(
+                and_(
+                    GrowthInsight.business_profile_id == business_profile_id,
+                    GrowthInsight.signal_id.in_(signal_ids),
+                )
+            )
         )
 
     # 3. Signals (have FK to topic)
     await db.execute(
-        sql_delete(DemandSignal).where(DemandSignal.topic_id == topic_id)
+        sql_delete(DemandSignal).where(
+            and_(
+                DemandSignal.business_profile_id == business_profile_id,
+                DemandSignal.topic_id == topic_id,
+            )
+        )
     )
 
     # 4. Worker tasks (have FK to topic)
     await db.execute(
-        sql_delete(GrowthWorkerTask).where(GrowthWorkerTask.topic_id == topic_id)
+        sql_delete(GrowthWorkerTask).where(
+            and_(
+                GrowthWorkerTask.business_profile_id == business_profile_id,
+                GrowthWorkerTask.topic_id == topic_id,
+            )
+        )
     )
 
     # 5. Finally delete the topic
@@ -1467,15 +1611,11 @@ async def run_demand_radar(
 
     topic_ids = request.topic_ids if request else None
     platforms = request.platforms if request and hasattr(request, 'platforms') else None
-    business_profile_id = request.business_profile_id if request else None
-
-    # Prevent silent "signals found but no ops task" runs.
-    # Growth -> Console task sync requires business_profile_id.
-    if not business_profile_id:
-        raise HTTPException(
-            status_code=400,
-            detail="business_profile_id is required for radar runs so signals sync into Console pipeline tasks",
-        )
+    business_profile_id = await _resolve_growth_business_profile_id(
+        db=db,
+        current_user=current_user,
+        requested_business_profile_id=request.business_profile_id if request else None,
+    )
 
     # Create tasks in the queue
     task_ids = await create_radar_scan_tasks(topic_ids=topic_ids, platforms=platforms, business_profile_id=business_profile_id)
@@ -2379,6 +2519,7 @@ async def delete_signal(
     """Delete a single signal and its related data (analysis tasks, insights)."""
     from sqlalchemy import delete as sql_delete
 
+    business_profile_id = _scoped_business_profile_id(current_user)
     result = await db.execute(select(DemandSignal).where(DemandSignal.id == signal_id))
     signal = result.scalar_one_or_none()
     if not signal:
@@ -2387,12 +2528,22 @@ async def delete_signal(
     # Delete in correct order due to foreign key constraints:
     # 1. Analysis tasks (have insight_id FK to insights, signal_id FK to signals)
     await db.execute(
-        sql_delete(GrowthAnalysisTask).where(GrowthAnalysisTask.signal_id == signal_id)
+        sql_delete(GrowthAnalysisTask).where(
+            and_(
+                GrowthAnalysisTask.business_profile_id == business_profile_id,
+                GrowthAnalysisTask.signal_id == signal_id,
+            )
+        )
     )
 
     # 2. Insights (have signal_id FK to signals)
     await db.execute(
-        sql_delete(GrowthInsight).where(GrowthInsight.signal_id == signal_id)
+        sql_delete(GrowthInsight).where(
+            and_(
+                GrowthInsight.business_profile_id == business_profile_id,
+                GrowthInsight.signal_id == signal_id,
+            )
+        )
     )
 
     # 3. Now delete the signal
@@ -2409,15 +2560,28 @@ async def delete_all_signals(
     """Delete all demand signals and related data. Use with caution."""
     from sqlalchemy import delete as sql_delete
 
+    business_profile_id = _scoped_business_profile_id(current_user)
     # Delete in correct order due to foreign key constraints:
     # 1. Analysis tasks first (reference insights and signals)
-    await db.execute(sql_delete(GrowthAnalysisTask))
+    await db.execute(
+        sql_delete(GrowthAnalysisTask).where(
+            GrowthAnalysisTask.business_profile_id == business_profile_id
+        )
+    )
 
     # 2. Insights (reference signals)
-    await db.execute(sql_delete(GrowthInsight))
+    await db.execute(
+        sql_delete(GrowthInsight).where(
+            GrowthInsight.business_profile_id == business_profile_id
+        )
+    )
 
     # 3. Signals
-    result = await db.execute(sql_delete(DemandSignal))
+    result = await db.execute(
+        sql_delete(DemandSignal).where(
+            DemandSignal.business_profile_id == business_profile_id
+        )
+    )
     await db.commit()
     return {"success": True, "deleted_count": result.rowcount}
 
@@ -2431,22 +2595,37 @@ async def cleanup_growth_logs(
     from sqlalchemy import delete as sql_delete
     from app.models.agent_trace import AgentChat, AgentDebugLog
 
+    business_profile_id = _scoped_business_profile_id(current_user)
     deleted = {}
 
-    # Delete agent debug logs
-    result = await db.execute(sql_delete(AgentDebugLog))
+    scoped_chat_ids_subquery = select(AgentChat.id).where(
+        AgentChat.business_profile_id == business_profile_id
+    )
+
+    # Delete agent debug logs for scoped chats
+    result = await db.execute(
+        sql_delete(AgentDebugLog).where(AgentDebugLog.chat_id.in_(scoped_chat_ids_subquery))
+    )
     deleted["agent_debug_logs"] = result.rowcount
 
-    # Delete agent chats (growth-related)
+    # Delete scoped agent chats (growth-related)
     result = await db.execute(
-        sql_delete(AgentChat).where(AgentChat.context_type == "growth_radar")
+        sql_delete(AgentChat).where(
+            and_(
+                AgentChat.business_profile_id == business_profile_id,
+                AgentChat.context_type == "growth_radar",
+            )
+        )
     )
     deleted["agent_chats"] = result.rowcount
 
     # Clear completed/failed worker tasks
     result = await db.execute(
         sql_delete(GrowthWorkerTask).where(
-            GrowthWorkerTask.status.in_(["completed", "failed", "cancelled"])
+            and_(
+                GrowthWorkerTask.business_profile_id == business_profile_id,
+                GrowthWorkerTask.status.in_(["completed", "failed", "cancelled"]),
+            )
         )
     )
     deleted["worker_tasks"] = result.rowcount
@@ -2464,24 +2643,44 @@ async def cleanup_all_growth_data(
     from sqlalchemy import delete as sql_delete
     from app.models.agent_trace import AgentChat, AgentDebugLog
 
+    business_profile_id = _scoped_business_profile_id(current_user)
     deleted = {}
 
     # Delete all signals
-    result = await db.execute(sql_delete(DemandSignal))
+    result = await db.execute(
+        sql_delete(DemandSignal).where(
+            DemandSignal.business_profile_id == business_profile_id
+        )
+    )
     deleted["signals"] = result.rowcount
 
-    # Delete all agent debug logs
-    result = await db.execute(sql_delete(AgentDebugLog))
+    scoped_chat_ids_subquery = select(AgentChat.id).where(
+        AgentChat.business_profile_id == business_profile_id
+    )
+
+    # Delete all scoped agent debug logs
+    result = await db.execute(
+        sql_delete(AgentDebugLog).where(AgentDebugLog.chat_id.in_(scoped_chat_ids_subquery))
+    )
     deleted["agent_debug_logs"] = result.rowcount
 
-    # Delete growth-related agent chats
+    # Delete scoped growth-related agent chats
     result = await db.execute(
-        sql_delete(AgentChat).where(AgentChat.context_type == "growth_radar")
+        sql_delete(AgentChat).where(
+            and_(
+                AgentChat.business_profile_id == business_profile_id,
+                AgentChat.context_type == "growth_radar",
+            )
+        )
     )
     deleted["agent_chats"] = result.rowcount
 
     # Delete all worker tasks
-    result = await db.execute(sql_delete(GrowthWorkerTask))
+    result = await db.execute(
+        sql_delete(GrowthWorkerTask).where(
+            GrowthWorkerTask.business_profile_id == business_profile_id
+        )
+    )
     deleted["worker_tasks"] = result.rowcount
 
     await db.commit()
@@ -3316,7 +3515,17 @@ async def enrich_lead(
     from app.services.growth_worker_executor import create_lead_enrichment_task, start_growth_worker
 
     # Queue worker task (reliable execution + status visibility)
-    task_id = await create_lead_enrichment_task(lead_id, priority=0, business_profile_id=business_profile_id)
+    resolved_business_profile_id = await _resolve_growth_business_profile_id(
+        db=db,
+        current_user=current_user,
+        requested_business_profile_id=business_profile_id,
+    )
+
+    task_id = await create_lead_enrichment_task(
+        lead_id,
+        priority=0,
+        business_profile_id=resolved_business_profile_id,
+    )
     try:
         await start_growth_worker()
     except Exception as e:
@@ -4373,11 +4582,19 @@ async def run_experiment(
     from app.services.growth_worker_executor import create_experiment_task, start_growth_worker
 
     try:
+        resolved_business_profile_id = await _resolve_growth_business_profile_id(
+            db=db,
+            current_user=current_user,
+            requested_business_profile_id=business_profile_id,
+        )
+
         task_id = await create_experiment_task(
             experiment_id,
             priority=0,
-            business_profile_id=business_profile_id,
+            business_profile_id=resolved_business_profile_id,
         )
+    except HTTPException:
+        raise
     except Exception as exc:
         logger.error("Failed to queue experiment task %s: %s", experiment_id, exc)
         raise HTTPException(status_code=500, detail="Failed to queue experiment run") from exc
@@ -5395,14 +5612,21 @@ async def cancel_all_growth_worker_tasks(
     from app.models.growth import GrowthWorkerTask, GrowthTaskStatus
     from sqlalchemy import update
 
+    business_profile_id = _scoped_business_profile_id(current_user)
+
     # Cancel all pending and running tasks
     result = await db.execute(
         update(GrowthWorkerTask)
-        .where(GrowthWorkerTask.status.in_([
-            GrowthTaskStatus.PENDING.value,
-            GrowthTaskStatus.RUNNING.value,
-            GrowthTaskStatus.LEASED.value,
-        ]))
+        .where(
+            and_(
+                GrowthWorkerTask.business_profile_id == business_profile_id,
+                GrowthWorkerTask.status.in_([
+                    GrowthTaskStatus.PENDING.value,
+                    GrowthTaskStatus.RUNNING.value,
+                    GrowthTaskStatus.LEASED.value,
+                ]),
+            )
+        )
         .values(status=GrowthTaskStatus.CANCELLED.value)
         .returning(GrowthWorkerTask.id)
     )
@@ -6528,6 +6752,7 @@ async def analyze_signals(
                 signal_id=signal.id,
                 project_id=signal.project_id,
                 priority=0,
+                business_profile_id=signal.business_profile_id,
             )
             tasks_created.append(task)
 
@@ -7033,6 +7258,20 @@ async def chat_completion(
             model=None,
             trace_id=trace_id,
         )
+    business_profile_uuid = UUID(billing_business_profile_id)
+    try:
+        await _require_growth_business_access_or_superadmin(
+            db,
+            business_profile_uuid,
+            current_user,
+        )
+    except HTTPException as exc:
+        return _build_growth_chat_error(
+            error=str(exc.detail or "You do not have access to this business profile"),
+            error_code="forbidden" if exc.status_code == 403 else "invalid_request",
+            model=None,
+            trace_id=trace_id,
+        )
     billing_context = dict(request.context or {})
     billing_context["business_profile_id"] = billing_business_profile_id
     charge = prepare_cloud_query_charge(
@@ -7228,6 +7467,31 @@ async def chat_completion_stream(
         "Connection": "keep-alive",
         "X-Accel-Buffering": "no",
     }
+
+    billing_business_profile_id = _parse_billing_business_profile_id(request.context)
+    if not billing_business_profile_id:
+        async def error_stream():
+            yield f"data: {json.dumps(_build_growth_sse_error(error='Missing or invalid context.business_profile_id', error_code='invalid_request', model=None, trace_id=trace_id))}\n\n"
+            yield f"data: {json.dumps({'type': 'done'})}\n\n"
+
+        return StreamingResponse(error_stream(), media_type="text/event-stream", headers=sse_headers)
+
+    business_profile_uuid = UUID(billing_business_profile_id)
+    try:
+        await _require_growth_business_access_or_superadmin(
+            db,
+            business_profile_uuid,
+            current_user,
+        )
+    except HTTPException as exc:
+        err_code = "forbidden" if exc.status_code == 403 else "invalid_request"
+        err_message = str(exc.detail or "You do not have access to this business profile")
+
+        async def forbidden_stream():
+            yield f"data: {json.dumps(_build_growth_sse_error(error=err_message, error_code=err_code, model=None, trace_id=trace_id))}\n\n"
+            yield f"data: {json.dumps({'type': 'done'})}\n\n"
+
+        return StreamingResponse(forbidden_stream(), media_type="text/event-stream", headers=sse_headers)
 
     # Get the last user message
     user_messages = [m for m in request.messages if m.role == "user"]

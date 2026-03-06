@@ -192,6 +192,9 @@ const EXPERIMENT_RESULTS_TABS: Array<{ id: ExperimentResultsTab; label: string; 
   { id: 'interviews', label: 'Interviews', icon: 'message-square' },
 ];
 
+const EXPERIMENT_HYPOTHESIS_PREVIEW_CHARS = 260;
+const EXPERIMENT_RESULTS_HYPOTHESIS_PREVIEW_CHARS = 300;
+
 const DEFAULT_EXPERIMENT_FORM: ExperimentFormState = {
   name: '',
   description: '',
@@ -257,6 +260,20 @@ function formatPercent(value?: number | null) {
 function formatScore(value?: number | null) {
   if (typeof value !== 'number' || Number.isNaN(value)) return '—';
   return value.toFixed(1);
+}
+
+function getHypothesisPreview(
+  value: string | null | undefined,
+  maxChars: number
+): { text: string; truncated: boolean; normalized: string } {
+  const normalized = String(value || '').replace(/\s+/g, ' ').trim();
+  if (!normalized) {
+    return { text: '', truncated: false, normalized: '' };
+  }
+  if (normalized.length <= maxChars) {
+    return { text: normalized, truncated: false, normalized };
+  }
+  return { text: `${normalized.slice(0, maxChars).trimEnd()}…`, truncated: true, normalized };
 }
 
 function getApiErrorMessage(err: any, fallback: string) {
@@ -534,6 +551,8 @@ export function LiveScreen() {
   const [resultsPayload, setResultsPayload] = useState<Record<string, unknown> | null>(null);
   const [resultsLoading, setResultsLoading] = useState(false);
   const [resultsError, setResultsError] = useState<string | null>(null);
+  const [expandedExperimentHypotheses, setExpandedExperimentHypotheses] = useState<Record<string, boolean>>({});
+  const [resultsHypothesisExpanded, setResultsHypothesisExpanded] = useState(false);
   const [newProjectName, setNewProjectName] = useState('');
   const [newProjectDescription, setNewProjectDescription] = useState('');
   const [newTopicName, setNewTopicName] = useState('');
@@ -938,6 +957,18 @@ export function LiveScreen() {
     [growthProjects, selectedGrowthProjectId]
   );
 
+  useEffect(() => {
+    setExpandedExperimentHypotheses((previous) => {
+      const next: Record<string, boolean> = {};
+      for (const experiment of growthExperiments) {
+        if (previous[experiment.id]) {
+          next[experiment.id] = true;
+        }
+      }
+      return next;
+    });
+  }, [growthExperiments]);
+
   const selectedExperimentModalData = useMemo(() => {
     if (!resultsExperiment) return null;
 
@@ -1333,9 +1364,17 @@ export function LiveScreen() {
     }
   }, [onRefresh, selectedProfileId]);
 
+  const toggleExperimentHypothesisExpansion = useCallback((experimentId: string) => {
+    setExpandedExperimentHypotheses((previous) => ({
+      ...previous,
+      [experimentId]: !previous[experimentId],
+    }));
+  }, []);
+
   const openExperimentResults = useCallback(async (experiment: GrowthExperiment) => {
     setResultsExperiment(experiment);
     setResultsTab('overview');
+    setResultsHypothesisExpanded(false);
     setResultsPayload(null);
     setResultsError(null);
     setResultsLoading(true);
@@ -1353,6 +1392,7 @@ export function LiveScreen() {
   const closeExperimentResults = useCallback(() => {
     setResultsExperiment(null);
     setResultsTab('overview');
+    setResultsHypothesisExpanded(false);
     setResultsPayload(null);
     setResultsError(null);
     setResultsLoading(false);
@@ -2136,6 +2176,17 @@ export function LiveScreen() {
                       const confidence = confidenceRaw > 1 ? confidenceRaw / 10 : confidenceRaw;
 
                       const experimentIsRunning = status === 'running' || runningExperimentId === experiment.id;
+                      const hypothesisSource = String(
+                        experiment.hypothesis || experiment.description || 'No hypothesis provided'
+                      );
+                      const isHypothesisExpanded = Boolean(expandedExperimentHypotheses[experiment.id]);
+                      const hypothesisPreview = getHypothesisPreview(
+                        hypothesisSource,
+                        EXPERIMENT_HYPOTHESIS_PREVIEW_CHARS
+                      );
+                      const hypothesisDisplay = isHypothesisExpanded
+                        ? hypothesisPreview.normalized || hypothesisSource
+                        : hypothesisPreview.text || hypothesisSource;
 
                       return (
                         <View key={experiment.id} style={styles.experimentCard}>
@@ -2175,8 +2226,18 @@ export function LiveScreen() {
                             </View>
                           </View>
                           <Text style={styles.experimentDesc}>
-                            {experiment.hypothesis || experiment.description || 'No hypothesis provided'}
+                            {hypothesisDisplay}
                           </Text>
+                          {hypothesisPreview.truncated ? (
+                            <TouchableOpacity
+                              style={styles.experimentDescToggle}
+                              onPress={() => toggleExperimentHypothesisExpansion(experiment.id)}
+                            >
+                              <Text style={styles.experimentDescToggleText}>
+                                {isHypothesisExpanded ? 'Collapse' : 'Expand'}
+                              </Text>
+                            </TouchableOpacity>
+                          ) : null}
                           <View style={styles.experimentStatsRow}>
                             <Text style={styles.experimentStat}>{personas} personas</Text>
                             <Text style={styles.experimentStat}>{platforms} platforms</Text>
@@ -2749,9 +2810,32 @@ export function LiveScreen() {
             </View>
             <View style={[styles.modalBody, styles.resultsModalBody]}>
               {selectedExperimentModalData ? (
-                <Text style={styles.resultsHypothesis} numberOfLines={3}>
-                  {selectedExperimentModalData.hypothesis}
-                </Text>
+                (() => {
+                  const hypothesisPreview = getHypothesisPreview(
+                    selectedExperimentModalData.hypothesis,
+                    EXPERIMENT_RESULTS_HYPOTHESIS_PREVIEW_CHARS
+                  );
+                  const hypothesisText = resultsHypothesisExpanded
+                    ? (hypothesisPreview.normalized || selectedExperimentModalData.hypothesis)
+                    : (hypothesisPreview.text || selectedExperimentModalData.hypothesis);
+                  return (
+                    <View style={styles.resultsHypothesisWrap}>
+                      <Text style={styles.resultsHypothesis}>
+                        {hypothesisText}
+                      </Text>
+                      {hypothesisPreview.truncated ? (
+                        <TouchableOpacity
+                          style={styles.resultsHypothesisToggle}
+                          onPress={() => setResultsHypothesisExpanded((current) => !current)}
+                        >
+                          <Text style={styles.resultsHypothesisToggleText}>
+                            {resultsHypothesisExpanded ? 'Collapse' : 'Expand'}
+                          </Text>
+                        </TouchableOpacity>
+                      ) : null}
+                    </View>
+                  );
+                })()
               ) : null}
 
               {resultsLoading ? (
@@ -2768,6 +2852,7 @@ export function LiveScreen() {
                     style={styles.resultsTabsScroll}
                     contentContainerStyle={styles.resultsTabsContent}
                     showsHorizontalScrollIndicator={false}
+                    nestedScrollEnabled
                   >
                     {EXPERIMENT_RESULTS_TABS.map((tab) => {
                       const active = resultsTab === tab.id;
@@ -2792,6 +2877,8 @@ export function LiveScreen() {
                     style={styles.resultsScroll}
                     contentContainerStyle={styles.resultsScrollContent}
                     showsVerticalScrollIndicator={false}
+                    nestedScrollEnabled
+                    keyboardShouldPersistTaps="handled"
                   >
                     <View style={styles.resultsMetaRow}>
                       <Text style={styles.resultsMetaText}>{formatTitleCase(selectedExperimentModalData.status)}</Text>
@@ -3975,6 +4062,16 @@ const styles = StyleSheet.create({
   },
   neutralBadgeText: { ...typography.caption, color: colors.mutedForeground },
   experimentDesc: { ...typography.caption, color: colors.mutedForeground, paddingHorizontal: spacing.md, marginTop: spacing.xs },
+  experimentDescToggle: {
+    paddingHorizontal: spacing.md,
+    marginTop: 2,
+    alignSelf: 'flex-start',
+  },
+  experimentDescToggleText: {
+    ...typography.caption,
+    color: colors.foreground,
+    fontWeight: '700',
+  },
   experimentStatsRow: {
     paddingHorizontal: spacing.md,
     paddingVertical: spacing.sm,
@@ -4409,11 +4506,22 @@ const styles = StyleSheet.create({
     fontSize: 13,
     lineHeight: 18,
   },
+  resultsHypothesisWrap: {
+    gap: 2,
+  },
   resultsHypothesis: {
     ...typography.body,
     color: colors.foreground,
     fontSize: 13,
     lineHeight: 18,
+  },
+  resultsHypothesisToggle: {
+    alignSelf: 'flex-start',
+  },
+  resultsHypothesisToggleText: {
+    ...typography.caption,
+    color: colors.foreground,
+    fontWeight: '700',
   },
   resultsLoadingWrap: {
     flex: 1,

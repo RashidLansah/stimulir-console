@@ -299,6 +299,7 @@ def enqueue_analysis(
     signal_id: UUID,
     project_id: Optional[UUID] = None,
     priority: int = 0,
+    business_profile_id: Optional[UUID] = None,
 ) -> GrowthAnalysisTask:
     """
     Enqueue a signal for analysis.
@@ -307,6 +308,7 @@ def enqueue_analysis(
     For API usage, use the async version.
     """
     task = GrowthAnalysisTask(
+        business_profile_id=business_profile_id,
         signal_id=signal_id,
         project_id=project_id,
         status=QueueStatus.PENDING.value,
@@ -321,6 +323,7 @@ async def enqueue_analysis_async(
     signal_id: UUID,
     project_id: Optional[UUID] = None,
     priority: int = 0,
+    business_profile_id: Optional[UUID] = None,
 ) -> GrowthAnalysisTask:
     """
     Enqueue a signal for analysis (async version).
@@ -328,7 +331,13 @@ async def enqueue_analysis_async(
     Creates a new session and commits the task.
     """
     async with get_async_session() as session:
-        task = enqueue_analysis(session, signal_id, project_id, priority)
+        task = enqueue_analysis(
+            session,
+            signal_id,
+            project_id,
+            priority,
+            business_profile_id=business_profile_id,
+        )
         await session.commit()
         await session.refresh(task)
         return task

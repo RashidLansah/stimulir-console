@@ -30,6 +30,7 @@ from app.models.growth import (
     GrowthInsight,
     GrowthICP,
     GrowthPlaybook,
+    GrowthProject,
     AnalysisAction,
     AnalysisStep,
     QueueStatus,
@@ -77,8 +78,14 @@ async def get_or_create_analysis_config(
     if config:
         return config
 
+    project_result = await session.execute(
+        select(GrowthProject.business_profile_id).where(GrowthProject.id == project_id)
+    )
+    project_business_profile_id = project_result.scalar_one_or_none()
+
     # Create default config
     config = GrowthAnalysisConfig(
+        business_profile_id=project_business_profile_id,
         project_id=project_id,
         enabled=True,
         min_engagement_score=0,
@@ -437,6 +444,7 @@ async def analyze_signal(
 
         # Create insight
         insight = GrowthInsight(
+            business_profile_id=signal.business_profile_id,
             signal_id=signal.id,
             project_id=signal.project_id,
             intent_score=analysis_data.get("intent_score", 0),
@@ -544,6 +552,7 @@ async def analyze_signals(
 
         # Create task for progress tracking
         task = GrowthAnalysisTask(
+            business_profile_id=signal.business_profile_id,
             signal_id=signal.id,
             project_id=signal.project_id,
             current_step=AnalysisStep.QUEUED.value,
@@ -653,6 +662,7 @@ async def trigger_realtime_analysis(
 
     # Create progress task for UI status
     task = GrowthAnalysisTask(
+        business_profile_id=signal.business_profile_id,
         signal_id=signal.id,
         project_id=signal.project_id,
         status=QueueStatus.PROCESSING.value,

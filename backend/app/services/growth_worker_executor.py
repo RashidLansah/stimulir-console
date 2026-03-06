@@ -1438,6 +1438,8 @@ async def create_radar_scan_tasks(
 
     async with get_async_session() as db:
         query = select(GrowthTopic).where(GrowthTopic.is_active.is_(True))
+        if business_profile_id:
+            query = query.where(GrowthTopic.business_profile_id == business_profile_id)
         if topic_ids:
             query = query.where(GrowthTopic.id.in_(topic_ids))
 
@@ -1462,6 +1464,7 @@ async def create_radar_scan_tasks(
             config: Dict[str, Any],
         ) -> None:
             task = GrowthWorkerTask(
+                business_profile_id=business_profile_id or topic.business_profile_id,
                 task_type=GrowthTaskType.RADAR_SCAN.value,
                 topic_id=topic.id,
                 platform=platform,
@@ -1727,6 +1730,7 @@ async def create_lead_enrichment_task(lead_id: UUID, priority: int = 0, business
     """Create a lead enrichment task."""
     async with get_async_session() as db:
         task = GrowthWorkerTask(
+            business_profile_id=business_profile_id,
             task_type=GrowthTaskType.LEAD_ENRICHMENT.value,
             lead_id=lead_id,
             priority=priority,
@@ -1758,6 +1762,7 @@ async def create_experiment_task(experiment_id: UUID, priority: int = 0, busines
     """Create an experiment run task."""
     async with get_async_session() as db:
         task = GrowthWorkerTask(
+            business_profile_id=business_profile_id,
             task_type=GrowthTaskType.EXPERIMENT_RUN.value,
             experiment_id=experiment_id,
             priority=priority,

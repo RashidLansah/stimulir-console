@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import json
 import logging
 import re
@@ -16,6 +17,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.models.engineering_ops import EngineeringSandboxSession
+from app.models.task import BusinessProfile
+from app.models.user import ProfileMember, User
 from app.services.autumn import AutumnError
 from app.services.credit_meter import (
     build_customer_data_from_user,
@@ -104,6 +107,49 @@ class WorkspaceToolRuntimeOrchestrator:
         ctx = context or {}
         workspace = str(ctx.get("sandbox_workspace_path") or "/workspace").strip()
         return workspace or "/workspace"
+
+    async def _assert_business_scope_access(
+        self,
+        *,
+        db: AsyncSession,
+        business_profile_id: UUID,
+        current_user: Dict[str, Any],
+    ) -> None:
+        raw_user_id = str(current_user.get("id") or "").strip()
+        try:
+            user_id = UUID(raw_user_id)
+        except Exception as exc:
+            raise ValueError("Invalid authenticated user id") from exc
+
+        profile_result = await db.execute(
+            select(BusinessProfile.id).where(BusinessProfile.id == business_profile_id)
+        )
+        profile_exists = profile_result.scalar_one_or_none()
+        if inspect.isawaitable(profile_exists):
+            profile_exists = await profile_exists
+        if not profile_exists:
+            raise LookupError("Business profile not found")
+
+        superadmin_result = await db.execute(
+            select(User.is_superadmin).where(User.id == user_id)
+        )
+        is_superadmin = superadmin_result.scalar_one_or_none()
+        if inspect.isawaitable(is_superadmin):
+            is_superadmin = await is_superadmin
+        if bool(is_superadmin):
+            return
+
+        member_result = await db.execute(
+            select(ProfileMember.id).where(
+                ProfileMember.profile_id == business_profile_id,
+                ProfileMember.user_id == user_id,
+            )
+        )
+        member_row = member_result.scalar_one_or_none()
+        if inspect.isawaitable(member_row):
+            member_row = await member_row
+        if not member_row:
+            raise PermissionError("You do not have access to this business profile")
 
     def _build_prompt(
         self,
@@ -503,6 +549,44 @@ class WorkspaceToolRuntimeOrchestrator:
             )
             yield self._sse({"type": "done"})
             return
+
+        if business_profile_id is not None:
+            try:
+                await self._assert_business_scope_access(
+                    db=db,
+                    business_profile_id=business_profile_id,
+                    current_user=current_user,
+                )
+            except LookupError as exc:
+                yield self._sse(
+                    {
+                        "type": "error",
+                        "error": str(exc),
+                        "error_code": "business_profile_not_found",
+                    }
+                )
+                yield self._sse({"type": "done"})
+                return
+            except PermissionError as exc:
+                yield self._sse(
+                    {
+                        "type": "error",
+                        "error": str(exc),
+                        "error_code": "forbidden",
+                    }
+                )
+                yield self._sse({"type": "done"})
+                return
+            except ValueError as exc:
+                yield self._sse(
+                    {
+                        "type": "error",
+                        "error": str(exc),
+                        "error_code": "invalid_request",
+                    }
+                )
+                yield self._sse({"type": "done"})
+                return
 
         user_id = UUID(str(current_user["id"]))
         chat_session_id = self._resolve_chat_session_id(context, domain=domain)

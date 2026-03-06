@@ -2,6 +2,8 @@ import axios from 'axios'
 import { supabase } from '../supabase'
 import { normalizeApiBaseUrl } from './base-url'
 
+const ACTIVE_PROFILE_STORAGE_KEY = 'stimulir_active_profile_id'
+
 const apiClient = axios.create({
   baseURL: normalizeApiBaseUrl(import.meta.env.VITE_API_URL || 'http://localhost:8000'),
   headers: {
@@ -14,6 +16,18 @@ apiClient.interceptors.request.use(async (config) => {
   
   if (session?.access_token) {
     config.headers.Authorization = `Bearer ${session.access_token}`
+  }
+
+  const activeProfileId =
+    typeof window !== 'undefined'
+      ? String(window.localStorage.getItem(ACTIVE_PROFILE_STORAGE_KEY) || '').trim()
+      : ''
+
+  if (activeProfileId) {
+    const headers = config.headers as Record<string, string> | undefined
+    if (!headers?.['X-Business-Profile-Id']) {
+      ;(config.headers as any)['X-Business-Profile-Id'] = activeProfileId
+    }
   }
   
   return config

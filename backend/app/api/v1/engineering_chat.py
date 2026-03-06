@@ -681,6 +681,48 @@ async def engineering_chat_stream(
         return StreamingResponse(_invalid_request_stream(), media_type="text/event-stream", headers=sse_headers)
 
     ctx = dict(request.context or {})
+    business_profile_id_raw = str(
+        ctx.get("business_profile_id")
+        or ctx.get("businessProfileId")
+        or ""
+    ).strip()
+    if not business_profile_id_raw:
+        async def _missing_profile_stream() -> AsyncGenerator[str, None]:
+            yield f"data: {json.dumps(_build_sse_error_payload(error='Missing context.business_profile_id', error_code='invalid_request', model=model_name, trace_id=None))}\n\n"
+            yield f"data: {json.dumps({'type': 'done'})}\n\n"
+            yield "data: [DONE]\n\n"
+
+        return StreamingResponse(_missing_profile_stream(), media_type="text/event-stream", headers=sse_headers)
+
+    try:
+        business_profile_id = UUID(business_profile_id_raw)
+    except Exception:
+        async def _invalid_profile_stream() -> AsyncGenerator[str, None]:
+            yield f"data: {json.dumps(_build_sse_error_payload(error='Invalid context.business_profile_id', error_code='invalid_request', model=model_name, trace_id=None))}\n\n"
+            yield f"data: {json.dumps({'type': 'done'})}\n\n"
+            yield "data: [DONE]\n\n"
+
+        return StreamingResponse(_invalid_profile_stream(), media_type="text/event-stream", headers=sse_headers)
+
+    try:
+        await _require_business_access_or_superadmin(
+            db,
+            business_profile_id,
+            current_user,
+            db_user,
+        )
+    except HTTPException as exc:
+        code = "forbidden" if exc.status_code == 403 else "invalid_request"
+        message = str(exc.detail or "You do not have access to this business profile")
+
+        async def _forbidden_profile_stream() -> AsyncGenerator[str, None]:
+            yield f"data: {json.dumps(_build_sse_error_payload(error=message, error_code=code, model=model_name, trace_id=None))}\n\n"
+            yield f"data: {json.dumps({'type': 'done'})}\n\n"
+            yield "data: [DONE]\n\n"
+
+        return StreamingResponse(_forbidden_profile_stream(), media_type="text/event-stream", headers=sse_headers)
+
+    ctx["business_profile_id"] = str(business_profile_id)
     use_unified_runtime = bool(getattr(settings, "ENGINEERING_SANDBOX_CHAT_ENABLED", True))
     if not use_unified_runtime:
         async def _sandbox_required_stream() -> AsyncGenerator[str, None]:

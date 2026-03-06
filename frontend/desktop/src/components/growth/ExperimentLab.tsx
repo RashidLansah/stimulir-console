@@ -46,6 +46,19 @@ const REGIONS: { id: NetworkRegion; label: string }[] = [
   { id: 'apac', label: 'APAC' },
 ];
 
+const HYPOTHESIS_PREVIEW_CHARS = 260;
+
+function getHypothesisPreview(text: string, limit = HYPOTHESIS_PREVIEW_CHARS): { text: string; truncated: boolean } {
+  const normalized = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!normalized) {
+    return { text: '', truncated: false };
+  }
+  if (normalized.length <= limit) {
+    return { text: normalized, truncated: false };
+  }
+  return { text: `${normalized.slice(0, limit).trimEnd()}…`, truncated: true };
+}
+
 
 interface ExperimentLabProps {
   compact?: boolean;
@@ -179,6 +192,7 @@ export function ExperimentLab({ compact = false }: ExperimentLabProps) {
   const [artifacts, setArtifacts] = useState<GrowthArtifact[]>([]);
   const [loading, setLoading] = useState(true);
   const [selectedExperiment, setSelectedExperiment] = useState<GrowthExperiment | null>(null);
+  const [expandedHypotheses, setExpandedHypotheses] = useState<Record<string, boolean>>({});
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [editingExperimentId, setEditingExperimentId] = useState<string | null>(null);
   const [isRunning, setIsRunning] = useState(false);
@@ -256,6 +270,18 @@ export function ExperimentLab({ compact = false }: ExperimentLabProps) {
       window.clearInterval(intervalId);
     };
   }, [experiments, fetchData]);
+
+  useEffect(() => {
+    setExpandedHypotheses((previous) => {
+      const next: Record<string, boolean> = {};
+      for (const experiment of experiments) {
+        if (previous[experiment.id]) {
+          next[experiment.id] = true;
+        }
+      }
+      return next;
+    });
+  }, [experiments]);
 
   const closeExperimentModal = () => {
     setShowCreateModal(false);
@@ -377,6 +403,13 @@ export function ExperimentLab({ compact = false }: ExperimentLabProps) {
   const experimentRuns = (experiment: GrowthExperiment) => {
     const results = (experiment.results || {}) as Record<string, any>;
     return results.run_history || [];
+  };
+
+  const toggleHypothesisExpansion = (experimentId: string) => {
+    setExpandedHypotheses((previous) => ({
+      ...previous,
+      [experimentId]: !previous[experimentId],
+    }));
   };
 
   const togglePersona = (personaId: string) => {
@@ -850,9 +883,34 @@ export function ExperimentLab({ compact = false }: ExperimentLabProps) {
                   )}
                 </div>
 
-                <p className="text-sm text-muted-foreground mb-3">
-                  <strong>Hypothesis:</strong> {experiment.hypothesis}
-                </p>
+                {(() => {
+                  const hypothesisSource = experiment.hypothesis || experiment.description || 'No hypothesis provided';
+                  const isExpanded = Boolean(expandedHypotheses[experiment.id]);
+                  const preview = getHypothesisPreview(hypothesisSource);
+                  const hypothesisText = isExpanded ? hypothesisSource : preview.text;
+                  return (
+                    <div className="mb-3 text-sm text-muted-foreground">
+                      <div className="font-semibold text-foreground/90">Hypothesis</div>
+                      <div
+                        className={cn(
+                          "mt-1 whitespace-pre-wrap break-words",
+                          isExpanded && "max-h-48 overflow-y-auto pr-1"
+                        )}
+                      >
+                        {hypothesisText}
+                      </div>
+                      {preview.truncated && (
+                        <button
+                          type="button"
+                          onClick={() => toggleHypothesisExpansion(experiment.id)}
+                          className="mt-1 text-xs font-medium text-primary hover:text-primary/80 transition-colors"
+                        >
+                          {isExpanded ? 'Collapse' : 'Expand'}
+                        </button>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 {/* Config Summary */}
                 <div className="flex flex-wrap gap-3 text-xs">

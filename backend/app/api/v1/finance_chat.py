@@ -8,13 +8,16 @@ import re
 from typing import Any, Dict, List, Optional
 from uuid import UUID
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.future import select
 
 from app.api import deps
+from app.api.v1.business_settings import check_business_access
 from app.core.database import get_db
+from app.models.task import BusinessProfile
 from app.services.growth_llm import get_growth_llm
 from app.services.persona_router import PersonaSelection, select_persona
 from app.services.trace_logger import ChatTraceLogger
@@ -49,6 +52,26 @@ from app.services.credit_meter import (
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
+
+
+async def _require_finance_business_access_or_superadmin(
+    db: AsyncSession,
+    business_profile_id: UUID,
+    current_user: dict,
+) -> None:
+    if bool(current_user.get("is_superadmin")):
+        result = await db.execute(
+            select(BusinessProfile.id).where(BusinessProfile.id == business_profile_id)
+        )
+        if not result.scalar_one_or_none():
+            raise HTTPException(status_code=404, detail="Business profile not found")
+        return
+
+    await check_business_access(
+        db,
+        business_profile_id,
+        str(current_user.get("id") or ""),
+    )
 
 
 def _is_llm_ready() -> bool:
@@ -1470,11 +1493,27 @@ async def finance_chat_completion(
             trace_id=None,
         )
     try:
-        UUID(business_profile_id_raw)
+        business_profile_id = UUID(business_profile_id_raw)
     except Exception:
         return _build_chat_error(
             error="Invalid context.business_profile_id",
             error_code="invalid_request",
+            model=None,
+            trace_id=None,
+        )
+
+    try:
+        await _require_finance_business_access_or_superadmin(
+            db,
+            business_profile_id,
+            current_user,
+        )
+    except HTTPException as exc:
+        error_msg = str(exc.detail or "You do not have access to this business profile")
+        error_code = "forbidden" if exc.status_code == 403 else "invalid_request"
+        return _build_chat_error(
+            error=error_msg,
+            error_code=error_code,
             model=None,
             trace_id=None,
         )
@@ -1741,6 +1780,43 @@ async def finance_chat_stream(
     if not user_messages:
         async def error_stream():
             yield f"data: {json.dumps(_build_sse_error_payload(error='No user message provided', error_code='invalid_request', model=None, trace_id=None))}\n\n"
+            yield f"data: {json.dumps({'type': 'done'})}\n\n"
+
+        return StreamingResponse(error_stream(), media_type="text/event-stream", headers=sse_headers)
+
+    ctx = request.context or {}
+    business_profile_id_raw = str(
+        ctx.get("business_profile_id")
+        or ctx.get("businessProfileId")
+        or ""
+    ).strip()
+    if not business_profile_id_raw:
+        async def error_stream():
+            yield f"data: {json.dumps(_build_sse_error_payload(error='Missing context.business_profile_id', error_code='invalid_request', model=None, trace_id=None))}\n\n"
+            yield f"data: {json.dumps({'type': 'done'})}\n\n"
+
+        return StreamingResponse(error_stream(), media_type="text/event-stream", headers=sse_headers)
+
+    try:
+        business_profile_id = UUID(business_profile_id_raw)
+    except Exception:
+        async def error_stream():
+            yield f"data: {json.dumps(_build_sse_error_payload(error='Invalid context.business_profile_id', error_code='invalid_request', model=None, trace_id=None))}\n\n"
+            yield f"data: {json.dumps({'type': 'done'})}\n\n"
+
+        return StreamingResponse(error_stream(), media_type="text/event-stream", headers=sse_headers)
+
+    try:
+        await _require_finance_business_access_or_superadmin(
+            db,
+            business_profile_id,
+            current_user,
+        )
+    except HTTPException as exc:
+        async def error_stream():
+            code = "forbidden" if exc.status_code == 403 else "invalid_request"
+            message = str(exc.detail or "You do not have access to this business profile")
+            yield f"data: {json.dumps(_build_sse_error_payload(error=message, error_code=code, model=None, trace_id=None))}\n\n"
             yield f"data: {json.dumps({'type': 'done'})}\n\n"
 
         return StreamingResponse(error_stream(), media_type="text/event-stream", headers=sse_headers)

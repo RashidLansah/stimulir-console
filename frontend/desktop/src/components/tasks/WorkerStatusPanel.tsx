@@ -1771,6 +1771,7 @@ export function LiveButton({ onClick, isActive }: { onClick: () => void; isActiv
         const headers = {
           'Authorization': `Bearer ${session.access_token}`,
           'Content-Type': 'application/json',
+          'X-Business-Profile-Id': activeProfile.id,
         };
 
         const [ingestionRes, researchRes, bookkeeperRes, growthRes] = await Promise.allSettled([

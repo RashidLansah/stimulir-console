@@ -1,5 +1,6 @@
 import { API_URL } from './config';
 import { supabase } from './supabase';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import type {
   AuditMode,
   BusinessAiAccess,
@@ -352,13 +353,35 @@ async function getAccessToken(): Promise<string> {
 
 async function authFetch(path: string, init?: RequestInit) {
   const token = await getAccessToken();
+  const selectedProfileId = String(
+    (await AsyncStorage.getItem('stimulir:selected_business_profile_id')) || ''
+  ).trim();
+
+  const requestHeaders: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${token}`,
+  };
+
+  const extraHeaders = init?.headers;
+  if (extraHeaders instanceof Headers) {
+    extraHeaders.forEach((value, key) => {
+      requestHeaders[key] = value;
+    });
+  } else if (Array.isArray(extraHeaders)) {
+    for (const [key, value] of extraHeaders) {
+      requestHeaders[key] = value;
+    }
+  } else if (extraHeaders && typeof extraHeaders === 'object') {
+    Object.assign(requestHeaders, extraHeaders as Record<string, string>);
+  }
+
+  if (selectedProfileId && !requestHeaders['X-Business-Profile-Id']) {
+    requestHeaders['X-Business-Profile-Id'] = selectedProfileId;
+  }
+
   const res = await fetch(`${API_URL}${path}`, {
     ...init,
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
-      ...(init?.headers || {}),
-    },
+    headers: requestHeaders,
   });
 
   if (!res.ok) {

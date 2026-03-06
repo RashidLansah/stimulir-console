@@ -16,6 +16,14 @@ def _parse_sse_line(line: str) -> dict:
     return json.loads(line[len(prefix) :].strip())
 
 
+class _ScalarOneResult:
+    def __init__(self, value):
+        self._value = value
+
+    def scalar_one_or_none(self):
+        return self._value
+
+
 @pytest.mark.asyncio
 async def test_stream_chat_turn_falls_back_to_direct_llm_on_sandbox_error_in_auto_mode(monkeypatch):
     orchestrator = WorkspaceToolRuntimeOrchestrator()
@@ -593,4 +601,67 @@ async def test_stream_chat_turn_emits_error_when_turn_ends_without_content(monke
         payloads.append(_parse_sse_line(line))
 
     assert any(p.get("type") == "error" and p.get("error_code") == "sandbox_no_content" for p in payloads)
+    assert payloads[-1].get("type") == "done"
+
+
+@pytest.mark.asyncio
+async def test_stream_chat_turn_rejects_missing_membership_for_business_profile(monkeypatch):
+    orchestrator = WorkspaceToolRuntimeOrchestrator()
+
+    async def should_not_be_called(*args, **kwargs):
+        raise AssertionError("Direct LLM lane should not run when tenant access fails")
+
+    monkeypatch.setattr(orchestrator, "_iter_direct_llm_events", should_not_be_called)
+
+    db = AsyncMock()
+    db.execute.side_effect = [
+        _ScalarOneResult(uuid4()),  # Business exists
+        _ScalarOneResult(False),    # User not superadmin
+        _ScalarOneResult(None),     # No membership row
+    ]
+
+    payloads: list[dict] = []
+    async for line in orchestrator.stream_chat_turn(
+        domain="finance",
+        context={"business_profile_id": str(uuid4()), "sandbox_enabled": True, "sandbox_mode": "auto"},
+        messages=[{"role": "user", "content": "summarize"}],
+        system_prompt=None,
+        db=db,
+        current_user={"id": str(uuid4())},
+    ):
+        payloads.append(_parse_sse_line(line))
+
+    assert any(p.get("type") == "error" and p.get("error_code") == "forbidden" for p in payloads)
+    assert payloads[-1].get("type") == "done"
+
+
+@pytest.mark.asyncio
+async def test_stream_chat_turn_rejects_unknown_business_profile(monkeypatch):
+    orchestrator = WorkspaceToolRuntimeOrchestrator()
+
+    async def should_not_be_called(*args, **kwargs):
+        raise AssertionError("Direct LLM lane should not run when profile is missing")
+
+    monkeypatch.setattr(orchestrator, "_iter_direct_llm_events", should_not_be_called)
+
+    db = AsyncMock()
+    db.execute.side_effect = [
+        _ScalarOneResult(None),  # Business missing
+    ]
+
+    payloads: list[dict] = []
+    async for line in orchestrator.stream_chat_turn(
+        domain="engineering",
+        context={"business_profile_id": str(uuid4()), "sandbox_enabled": True, "sandbox_mode": "auto"},
+        messages=[{"role": "user", "content": "status"}],
+        system_prompt=None,
+        db=db,
+        current_user={"id": str(uuid4())},
+    ):
+        payloads.append(_parse_sse_line(line))
+
+    assert any(
+        p.get("type") == "error" and p.get("error_code") == "business_profile_not_found"
+        for p in payloads
+    )
     assert payloads[-1].get("type") == "done"

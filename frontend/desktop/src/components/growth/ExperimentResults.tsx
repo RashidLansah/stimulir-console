@@ -82,9 +82,23 @@ interface InterviewResponse {
   response?: string;
 }
 
+const DETAILS_HYPOTHESIS_PREVIEW_CHARS = 240;
+
+function getHypothesisPreview(text: string, limit = DETAILS_HYPOTHESIS_PREVIEW_CHARS): { text: string; truncated: boolean } {
+  const normalized = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!normalized) {
+    return { text: '', truncated: false };
+  }
+  if (normalized.length <= limit) {
+    return { text: normalized, truncated: false };
+  }
+  return { text: `${normalized.slice(0, limit).trimEnd()}…`, truncated: true };
+}
+
 export function ExperimentResults({ experiment, onClose }: ExperimentResultsProps) {
   const [activeTab, setActiveTab] = useState<'overview' | 'platforms' | 'regions' | 'personas' | 'interviews' | 'performance' | 'society'>('overview');
   const [expandedInsights, setExpandedInsights] = useState(true);
+  const [expandedHypothesis, setExpandedHypothesis] = useState(false);
   const [viewBox, setViewBox] = useState({ x: 0, y: 0, w: 100, h: 100 });
   const [hoveredNode, setHoveredNode] = useState<any>(null);
   const [hoverPos, setHoverPos] = useState({ x: 0, y: 0 });
@@ -182,6 +196,14 @@ export function ExperimentResults({ experiment, onClose }: ExperimentResultsProp
     return () => document.removeEventListener('keydown', handleKeyDown);
   }, [onClose]);
 
+  useEffect(() => {
+    setExpandedHypothesis(false);
+  }, [experiment.id]);
+
+  const hypothesisSource = experiment.hypothesis || experiment.description || 'No hypothesis provided';
+  const hypothesisPreview = getHypothesisPreview(hypothesisSource);
+  const displayedHypothesis = expandedHypothesis ? hypothesisSource : hypothesisPreview.text;
+
   return (
     <div
       data-sim-results-overlay="true"
@@ -199,11 +221,25 @@ export function ExperimentResults({ experiment, onClose }: ExperimentResultsProp
       >
         {/* Header */}
         <div className="flex items-center justify-between p-6 border-b border-border">
-          <div>
+          <div className="min-w-0 flex-1 pr-3">
             <h2 className="text-xl font-bold">{experiment.name}</h2>
-            <p className="text-sm text-muted-foreground mt-1">
-              {experiment.hypothesis}
-            </p>
+            <div
+              className={cn(
+                "text-sm text-muted-foreground mt-1 whitespace-pre-wrap break-words",
+                expandedHypothesis && "max-h-28 overflow-y-auto pr-1"
+              )}
+            >
+              {displayedHypothesis}
+            </div>
+            {hypothesisPreview.truncated && (
+              <button
+                type="button"
+                onClick={() => setExpandedHypothesis((current) => !current)}
+                className="mt-1 text-xs font-medium text-primary hover:text-primary/80 transition-colors"
+              >
+                {expandedHypothesis ? 'Collapse' : 'Expand'}
+              </button>
+            )}
           </div>
           <button
             onClick={onClose}
@@ -246,7 +282,7 @@ export function ExperimentResults({ experiment, onClose }: ExperimentResultsProp
         </div>
         
         {/* Content */}
-        <div className="flex-1 overflow-y-auto p-6">
+        <div className="flex-1 overflow-y-auto p-6 [overscroll-behavior:contain]">
           {/* Overview Tab */}
           {activeTab === 'overview' && (
             <div className="space-y-6">

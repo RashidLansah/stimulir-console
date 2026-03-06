@@ -148,6 +148,12 @@ class GrowthProject(Base):
     __tablename__ = "growth_projects"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    business_profile_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("business_profiles.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
     name = Column(String, nullable=False)  # e.g., "Q1 Bookkeeping Campaign"
     description = Column(Text, nullable=True)
     color = Column(String, nullable=True)  # Hex color for UI (e.g., "#FF6B6B")
@@ -174,6 +180,12 @@ class GrowthTopic(Base):
     __tablename__ = "growth_topics"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    business_profile_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("business_profiles.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
     project_id = Column(UUID(as_uuid=True), ForeignKey("growth_projects.id"), nullable=True)
     name = Column(String, nullable=False)  # e.g., "month-end close pain"
     description = Column(Text, nullable=True)
@@ -215,6 +227,12 @@ class DemandSignal(Base):
     __tablename__ = "demand_signals"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    business_profile_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("business_profiles.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
     project_id = Column(UUID(as_uuid=True), ForeignKey("growth_projects.id"), nullable=True)
     topic_id = Column(UUID(as_uuid=True), ForeignKey("growth_topics.id"), nullable=True)
 
@@ -281,6 +299,12 @@ class GrowthICP(Base):
     __tablename__ = "growth_icps"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    business_profile_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("business_profiles.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
     name = Column(String, nullable=False)  # "CFO at Mid-Market Fintech"
     description = Column(Text, nullable=True)
 
@@ -316,6 +340,12 @@ class GrowthLead(Base):
     __tablename__ = "growth_leads"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    business_profile_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("business_profiles.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
 
     # Identity
     email = Column(String, nullable=True)
@@ -392,6 +422,12 @@ class GrowthPlaybook(Base):
     __tablename__ = "growth_playbooks"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    business_profile_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("business_profiles.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
     icp_id = Column(UUID(as_uuid=True), ForeignKey("growth_icps.id"), nullable=True)
     name = Column(String, nullable=False)
     description = Column(Text, nullable=True)
@@ -456,6 +492,12 @@ class GrowthArtifact(Base):
     __tablename__ = "growth_artifacts"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    business_profile_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("business_profiles.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
     playbook_id = Column(UUID(as_uuid=True), ForeignKey("growth_playbooks.id"), nullable=True)
     lead_id = Column(UUID(as_uuid=True), ForeignKey("growth_leads.id"), nullable=True)
     icp_id = Column(UUID(as_uuid=True), ForeignKey("growth_icps.id"), nullable=True)
@@ -516,6 +558,12 @@ class GrowthMetric(Base):
     __tablename__ = "growth_metrics"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    business_profile_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("business_profiles.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
     date = Column(Date, nullable=False, index=True)
 
     # Funnel metrics
@@ -557,6 +605,12 @@ class GrowthBottleneck(Base):
     __tablename__ = "growth_bottlenecks"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    business_profile_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("business_profiles.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
 
     # What's broken
     title = Column(String, nullable=False)
@@ -599,6 +653,12 @@ class GrowthPersona(Base):
     __tablename__ = "growth_personas"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    business_profile_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("business_profiles.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
     name = Column(String, nullable=False)  # "CFO at Mid-Market Fintech"
     persona_type = Column(String, default=PersonaType.CFO.value)
 
@@ -640,6 +700,12 @@ class GrowthExperiment(Base):
     __tablename__ = "growth_experiments"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    business_profile_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("business_profiles.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
     name = Column(String, nullable=False)
     hypothesis = Column(Text, nullable=True)
     description = Column(Text, nullable=True)
@@ -754,6 +820,12 @@ class GrowthWorkerTask(Base):
     __tablename__ = "growth_worker_tasks"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    business_profile_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("business_profiles.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
 
     # Task type and reference
     task_type = Column(String, default=GrowthTaskType.RADAR_SCAN.value, index=True)
@@ -819,6 +891,12 @@ class GrowthAnalysisConfig(Base):
     __tablename__ = "growth_analysis_configs"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    business_profile_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("business_profiles.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
     project_id = Column(UUID(as_uuid=True), ForeignKey("growth_projects.id"), unique=True, nullable=False)
 
     # Analysis toggle
@@ -861,6 +939,12 @@ class GrowthInsight(Base):
     __tablename__ = "growth_insights"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    business_profile_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("business_profiles.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
     signal_id = Column(UUID(as_uuid=True), ForeignKey("demand_signals.id"), nullable=False, index=True)
     project_id = Column(UUID(as_uuid=True), ForeignKey("growth_projects.id"), nullable=True, index=True)
 
@@ -936,6 +1020,12 @@ class GrowthAnalysisTask(Base):
     __tablename__ = "growth_analysis_tasks"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    business_profile_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("business_profiles.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
     signal_id = Column(UUID(as_uuid=True), ForeignKey("demand_signals.id"), nullable=False, index=True)
     project_id = Column(UUID(as_uuid=True), ForeignKey("growth_projects.id"), nullable=True)
 
@@ -986,6 +1076,13 @@ class GrowthNotionConfig(Base):
     __tablename__ = "growth_notion_config"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    business_profile_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("business_profiles.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+        unique=True,
+    )
 
     # Root page
     root_page_id = Column(String, nullable=True)
