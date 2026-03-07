@@ -2,14 +2,16 @@ from datetime import datetime
 from typing import List, Literal, Optional
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Header, Request
 from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import deps
+from app.api.business_scope import (
+    resolve_authorized_business_scope,
+)
 from app.api.v1.business_profiles import BusinessProfileOut, list_business_profiles
-from app.api.v1.business_settings import check_business_access
 from app.api.v1.business_settings import BusinessAiAccessOut, get_business_ai_access
 from app.api.v1.tasks import TaskOut
 from app.core.database import get_db
@@ -102,9 +104,11 @@ async def _resolve_bootstrap_profile(
 
 @router.get("/bootstrap", response_model=OpsBootstrapOut)
 async def get_ops_bootstrap(
+    request: Request,
     ops_domain: Literal["finance", "engineering", "growth"] = "finance",
     month: Optional[str] = None,
     business_profile_id: Optional[UUID] = None,
+    x_business_profile_id: Optional[str] = Header(default=None, alias="X-Business-Profile-Id"),
     skip: int = Query(default=0, ge=0),
     limit: int = Query(default=200, ge=1, le=200),
     db: AsyncSession = Depends(get_db),
@@ -119,10 +123,18 @@ async def get_ops_bootstrap(
     - AI access for active profile,
     - first page of tasks for active profile.
     """
+    scope = await resolve_authorized_business_scope(
+        db=db,
+        current_user=current_user,
+        request=request,
+        x_business_profile_id=x_business_profile_id,
+        required=False,
+        context="ops bootstrap",
+    )
     profiles, active_profile_id = await _resolve_bootstrap_profile(
         db=db,
         current_user=current_user,
-        business_profile_id=business_profile_id,
+        business_profile_id=scope.business_profile_id if scope else None,
     )
 
     ai_access: Optional[BusinessAiAccessOut] = None
@@ -177,25 +189,38 @@ async def get_ops_bootstrap(
 
 @router.get("/home-snapshot", response_model=OpsHomeSnapshotOut)
 async def get_ops_home_snapshot(
+    request: Request,
     ops_domain: Literal["finance", "engineering", "growth"] = "finance",
     month: Optional[str] = None,
     business_profile_id: UUID = Query(...),
+    x_business_profile_id: Optional[str] = Header(default=None, alias="X-Business-Profile-Id"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user),
 ):
-    profile = await check_business_access(db, business_profile_id, current_user["id"])
+    scope = await resolve_authorized_business_scope(
+        db=db,
+        current_user=current_user,
+        request=request,
+        x_business_profile_id=x_business_profile_id,
+        required=True,
+        context="ops home snapshot",
+    )
+    if scope is None:
+        raise HTTPException(status_code=500, detail="Missing business scope")
+    resolved_business_profile_id = scope.business_profile_id
+    profile = scope.profile
 
     if ops_domain == "growth":
         signal_result = await db.execute(
             select(func.count(DemandSignal.id)).where(
-                DemandSignal.business_profile_id == business_profile_id,
+                DemandSignal.business_profile_id == resolved_business_profile_id,
                 DemandSignal.dismissed.is_(False),
                 DemandSignal.stage == PipelineStage.SIGNAL.value,
             )
         )
         lead_rows = await db.execute(
             select(GrowthLead.stage, func.count(GrowthLead.id))
-            .where(GrowthLead.business_profile_id == business_profile_id)
+            .where(GrowthLead.business_profile_id == resolved_business_profile_id)
             .group_by(GrowthLead.stage)
         )
         lead_counts = {str(stage or ""): int(count or 0) for stage, count in lead_rows.all()}
@@ -232,7 +257,7 @@ async def get_ops_home_snapshot(
         headline_value = sum(bucket.count for bucket in buckets)
         return OpsHomeSnapshotOut(
             ops_domain=ops_domain,
-            business_profile_id=business_profile_id,
+            business_profile_id=resolved_business_profile_id,
             business_name=profile.name,
             month=month,
             fetched_at=datetime.utcnow(),
@@ -243,7 +268,7 @@ async def get_ops_home_snapshot(
         )
 
     task_filters = (
-        Task.business_profile_id == business_profile_id,
+        Task.business_profile_id == resolved_business_profile_id,
         Task.deleted_at.is_(None),
     )
     rows = await db.execute(
@@ -280,7 +305,7 @@ async def get_ops_home_snapshot(
 
     return OpsHomeSnapshotOut(
         ops_domain=ops_domain,
-        business_profile_id=business_profile_id,
+        business_profile_id=resolved_business_profile_id,
         business_name=profile.name,
         month=month,
         fetched_at=datetime.utcnow(),

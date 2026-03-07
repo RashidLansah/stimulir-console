@@ -18,15 +18,22 @@ apiClient.interceptors.request.use(async (config) => {
     config.headers.Authorization = `Bearer ${session.access_token}`
   }
 
+  const explicitProfileId =
+    config.params && typeof config.params === 'object'
+      ? String((config.params as Record<string, unknown>).business_profile_id || '').trim()
+      : ''
+
   const activeProfileId =
     typeof window !== 'undefined'
       ? String(window.localStorage.getItem(ACTIVE_PROFILE_STORAGE_KEY) || '').trim()
       : ''
 
-  if (activeProfileId) {
+  const resolvedProfileId = explicitProfileId || activeProfileId
+
+  if (resolvedProfileId) {
     const headers = config.headers as Record<string, string> | undefined
-    if (!headers?.['X-Business-Profile-Id']) {
-      ;(config.headers as any)['X-Business-Profile-Id'] = activeProfileId
+    if (!headers?.['X-Business-Profile-Id'] || explicitProfileId) {
+      ;(config.headers as any)['X-Business-Profile-Id'] = resolvedProfileId
     }
   }
 

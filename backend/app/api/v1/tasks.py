@@ -1,13 +1,16 @@
 import asyncio
 import json
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Header
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from app.core.database import get_db
 from app.core.config import settings
 from app.api import deps, rbac
+from app.api.business_scope import (
+    resolve_authorized_business_scope,
+)
 # WebSocket deprecated - replaced by lease-based worker loop (polling)
 # from app.api.websocket import broadcast_task_created, broadcast_task_updated, broadcast_task_deleted
 from sqlalchemy import cast, String, or_
@@ -373,9 +376,11 @@ def _check_allowed(check_data: dict[str, Any]) -> bool:
 
 @router.get("/", response_model=List[TaskOut])
 async def read_tasks(
+    request: Request,
     skip: int = 0,
     limit: int = 100,
     business_profile_id: Optional[UUID] = None,
+    x_business_profile_id: Optional[str] = Header(default=None, alias="X-Business-Profile-Id"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user)
 ):
@@ -383,20 +388,36 @@ async def read_tasks(
     Read tasks. If business_profile_id is provided, checks membership.
     Otherwise, returns tasks from profiles the user belongs to.
     """
+    scope = await resolve_authorized_business_scope(
+        db=db,
+        current_user=current_user,
+        request=request,
+        x_business_profile_id=x_business_profile_id,
+        required=False,
+        context="tasks list",
+    )
+    resolved_business_profile_id = scope.business_profile_id if scope else None
     user_id = UUID(current_user["id"])
+    is_superadmin = bool(current_user.get("is_superadmin"))
 
     # Base query for memberships
-    membership_query = select(ProfileMember.profile_id).where(ProfileMember.user_id == user_id)
-    result = await db.execute(membership_query)
-    user_profile_ids = result.scalars().all()
+    user_profile_ids: list[UUID] = []
+    if not is_superadmin:
+        membership_query = select(ProfileMember.profile_id).where(ProfileMember.user_id == user_id)
+        result = await db.execute(membership_query)
+        user_profile_ids = result.scalars().all()
 
-    if business_profile_id:
-        if business_profile_id not in user_profile_ids:
+    if resolved_business_profile_id:
+        if not is_superadmin and resolved_business_profile_id not in user_profile_ids:
             raise HTTPException(status_code=403, detail="Not a member of this business profile")
 
         query = select(Task).where(
-            Task.business_profile_id == business_profile_id,
+            Task.business_profile_id == resolved_business_profile_id,
             Task.deleted_at.is_(None),  # Exclude soft-deleted tasks
+        )
+    elif is_superadmin:
+        query = select(Task).where(
+            Task.deleted_at.is_(None),
         )
     else:
         query = select(Task).where(
@@ -413,6 +434,7 @@ async def read_tasks(
 async def stream_task_events(
     request: Request,
     business_profile_id: UUID,
+    x_business_profile_id: Optional[str] = Header(default=None, alias="X-Business-Profile-Id"),
     token: str = Query(...),
     since: Optional[datetime] = None,
     poll_interval_ms: int = Query(default=1500, ge=500, le=10_000),
@@ -424,16 +446,28 @@ async def stream_task_events(
 
     Used by desktop/mobile clients to invalidate task caches without full polling loops.
     """
-    user_id = await _resolve_current_user_id(current_user, db)
-    member_result = await db.execute(
-        select(ProfileMember).where(
-            ProfileMember.profile_id == business_profile_id,
-            ProfileMember.user_id == user_id,
-        )
+    scope = await resolve_authorized_business_scope(
+        db=db,
+        current_user=current_user,
+        request=request,
+        x_business_profile_id=x_business_profile_id,
+        required=True,
+        context="task event stream",
     )
-    member = member_result.scalar_one_or_none()
-    if not member:
-        raise HTTPException(status_code=403, detail="Not a member of this business profile")
+    if scope is None:
+        raise HTTPException(status_code=500, detail="Missing business scope")
+    resolved_business_profile_id = scope.business_profile_id
+    if not bool(current_user.get("is_superadmin")):
+        user_id = await _resolve_current_user_id(current_user, db)
+        member_result = await db.execute(
+            select(ProfileMember).where(
+                ProfileMember.profile_id == resolved_business_profile_id,
+                ProfileMember.user_id == user_id,
+            )
+        )
+        member = member_result.scalar_one_or_none()
+        if not member:
+            raise HTTPException(status_code=403, detail="Not a member of this business profile")
 
     poll_seconds = max(0.5, float(poll_interval_ms) / 1000.0)
     initial_cursor = since or datetime.utcnow()
@@ -448,7 +482,7 @@ async def stream_task_events(
         yield _encode_sse(
             "ready",
             {
-                "business_profile_id": str(business_profile_id),
+                "business_profile_id": str(resolved_business_profile_id),
                 "cursor": cursor.isoformat(),
             },
         )
@@ -459,7 +493,7 @@ async def stream_task_events(
             now = datetime.utcnow()
             changed_result = await db.execute(
                 select(Task).where(
-                    Task.business_profile_id == business_profile_id,
+                    Task.business_profile_id == resolved_business_profile_id,
                     or_(
                         Task.created_at >= cursor,
                         Task.verified_at >= cursor,
@@ -489,7 +523,7 @@ async def stream_task_events(
                 yield _encode_sse(
                     "heartbeat",
                     {
-                        "business_profile_id": str(business_profile_id),
+                        "business_profile_id": str(resolved_business_profile_id),
                         "cursor": now.isoformat(),
                     },
                 )
@@ -530,10 +564,22 @@ async def get_task_continuation(
 @router.post("/", response_model=TaskOut)
 async def create_task(
     task: TaskCreate,
+    request: Request,
+    x_business_profile_id: Optional[str] = Header(default=None, alias="X-Business-Profile-Id"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user)
 ):
+    scope = await resolve_authorized_business_scope(
+        db=db,
+        current_user=current_user,
+        request=request,
+        x_business_profile_id=x_business_profile_id,
+        body_business_profile_id=task.business_profile_id,
+        required=True,
+        context="task creation",
+    )
     payload = task.model_dump()
+    payload["business_profile_id"] = scope.business_profile_id if scope else None
     business_profile_id = payload.get("business_profile_id")
     if business_profile_id:
         customer_id = str(business_profile_id)

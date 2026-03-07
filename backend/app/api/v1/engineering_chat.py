@@ -7,18 +7,21 @@ from datetime import datetime
 from typing import Any, AsyncGenerator, Dict, List, Optional
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Header, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api import deps, rbac
+from app.api import deps
+from app.api.business_scope import (
+    authorize_business_profile_access_or_superadmin,
+    resolve_authorized_business_scope,
+    resolve_business_profile_id_from_context,
+)
 from app.core.config import settings
 from app.core.database import get_db
 from app.models.engineering_ops import EngineeringSandboxSession
-from app.models.task import BusinessProfile
-from app.models.user import ProfileMember
 from app.services.persona_router import PersonaSelection, select_persona
 from app.services.prompt_assembly import assemble_prompt
 from app.services.prompt_calibration import build_prompt_calibration_variables
@@ -225,30 +228,6 @@ def _serialize_artifact_block(artifact: Dict[str, Any]) -> str:
     )
 
 
-async def _require_business_access_or_superadmin(
-    db: AsyncSession,
-    business_profile_id: UUID,
-    current_user: dict,
-    db_user: Any,
-) -> BusinessProfile:
-    result = await db.execute(select(BusinessProfile).where(BusinessProfile.id == business_profile_id))
-    profile = result.scalar_one_or_none()
-    if not profile:
-        raise HTTPException(status_code=404, detail="Business profile not found")
-
-    # superadmin bypass
-    if getattr(db_user, "is_superadmin", False):
-        return profile
-
-    user_id = UUID(current_user["id"])
-    member = await db.execute(
-        select(ProfileMember).where(ProfileMember.profile_id == business_profile_id, ProfileMember.user_id == user_id)
-    )
-    if not member.scalar_one_or_none():
-        raise HTTPException(status_code=403, detail="Not authorized for this business profile")
-    return profile
-
-
 def _build_run_command_prompt(command: str, cwd: str, timeout_seconds: int) -> str:
     safe_timeout = max(5, min(int(timeout_seconds), 900))
     return (
@@ -444,32 +423,37 @@ async def _build_engineering_assembled_prompt(
 @router.post("/chat", response_model=ChatResponse)
 async def engineering_chat(
     request: ChatRequest,
+    http_request: Request,
+    x_business_profile_id: Optional[str] = Header(default=None, alias="X-Business-Profile-Id"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user),
-    db_user: Any = Depends(rbac.get_db_user),
 ):
-    ctx = request.context or {}
-    business_profile_id_raw = str(
-        ctx.get("business_profile_id")
-        or ctx.get("businessProfileId")
-        or ""
-    ).strip()
-    if not business_profile_id_raw:
-        return _build_chat_error(
-            error="Missing context.business_profile_id",
-            error_code="invalid_request",
-            model=None,
-            trace_id=None,
-        )
     try:
-        business_profile_id = UUID(business_profile_id_raw)
-    except Exception:
+        scope = await resolve_authorized_business_scope(
+            db=db,
+            current_user=current_user,
+            request=http_request,
+            x_business_profile_id=x_business_profile_id,
+            body_context=request.context,
+            required=True,
+            context="engineering chat",
+        )
+    except HTTPException as exc:
         return _build_chat_error(
-            error="Invalid context.business_profile_id",
+            error=str(exc.detail or "You do not have access to this business profile"),
+            error_code="forbidden" if exc.status_code == 403 else "invalid_request",
+            model=None,
+            trace_id=None,
+        )
+    if scope is None:
+        return _build_chat_error(
+            error="Missing business scope",
             error_code="invalid_request",
             model=None,
             trace_id=None,
         )
+    ctx = dict(request.context or {})
+    ctx["business_profile_id"] = str(scope.business_profile_id)
 
     charge = prepare_cloud_query_charge(
         context=ctx,
@@ -518,24 +502,19 @@ async def engineering_chat(
             request,
             db,
             current_user,
-            db_user,
             persona_selection=persona_selection,
+            context_override=ctx,
         ):
             chunks.append(chunk)
         content = "".join(chunks)
     else:
         # Default policy: keep engineering chat non-sandbox. Coding execution is
         # triggered explicitly via approve/swipe dispatch flow.
-        profile = await _require_business_access_or_superadmin(
-            db,
-            business_profile_id,
-            current_user,
-            db_user,
-        )
+        profile = scope.profile
         assembled_system = await _build_engineering_assembled_prompt(
             db,
-            business_profile_id=str(business_profile_id),
-            context=request.context,
+            business_profile_id=str(scope.business_profile_id),
+            context=ctx,
             persona_selection=persona_selection,
             profile_name=str(profile.name or ""),
             profile_industry=str(profile.industry or ""),
@@ -566,13 +545,13 @@ async def engineering_chat(
             )
         model_name = str(llm_response.get("model") or model_name or "unknown")
         content = str(llm_response.get("content") or "")
-    require_artifact = _explicit_artifact_required(request.context)
-    preferred_type = _preferred_artifact_type(request.context)
+    require_artifact = _explicit_artifact_required(ctx)
+    preferred_type = _preferred_artifact_type(ctx)
     artifact_allowed = require_artifact
     artifact: Optional[Dict[str, Any]] = None
     trace_id: Optional[str] = None
-    if isinstance(request.context, dict):
-        raw_trace = request.context.get("_trace_id")
+    if isinstance(ctx, dict):
+        raw_trace = ctx.get("_trace_id")
         trace_id = str(raw_trace) if raw_trace else None
 
     raw_artifacts = extract_artifacts_from_text(content)
@@ -656,9 +635,10 @@ async def engineering_chat(
 @router.post("/chat/stream")
 async def engineering_chat_stream(
     request: ChatRequest,
+    http_request: Request,
+    x_business_profile_id: Optional[str] = Header(default=None, alias="X-Business-Profile-Id"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user),
-    db_user: Any = Depends(rbac.get_db_user),
 ):
     sse_headers = {
         "Cache-Control": "no-cache",
@@ -680,36 +660,15 @@ async def engineering_chat_stream(
 
         return StreamingResponse(_invalid_request_stream(), media_type="text/event-stream", headers=sse_headers)
 
-    ctx = dict(request.context or {})
-    business_profile_id_raw = str(
-        ctx.get("business_profile_id")
-        or ctx.get("businessProfileId")
-        or ""
-    ).strip()
-    if not business_profile_id_raw:
-        async def _missing_profile_stream() -> AsyncGenerator[str, None]:
-            yield f"data: {json.dumps(_build_sse_error_payload(error='Missing context.business_profile_id', error_code='invalid_request', model=model_name, trace_id=None))}\n\n"
-            yield f"data: {json.dumps({'type': 'done'})}\n\n"
-            yield "data: [DONE]\n\n"
-
-        return StreamingResponse(_missing_profile_stream(), media_type="text/event-stream", headers=sse_headers)
-
     try:
-        business_profile_id = UUID(business_profile_id_raw)
-    except Exception:
-        async def _invalid_profile_stream() -> AsyncGenerator[str, None]:
-            yield f"data: {json.dumps(_build_sse_error_payload(error='Invalid context.business_profile_id', error_code='invalid_request', model=model_name, trace_id=None))}\n\n"
-            yield f"data: {json.dumps({'type': 'done'})}\n\n"
-            yield "data: [DONE]\n\n"
-
-        return StreamingResponse(_invalid_profile_stream(), media_type="text/event-stream", headers=sse_headers)
-
-    try:
-        await _require_business_access_or_superadmin(
-            db,
-            business_profile_id,
-            current_user,
-            db_user,
+        scope = await resolve_authorized_business_scope(
+            db=db,
+            current_user=current_user,
+            request=http_request,
+            x_business_profile_id=x_business_profile_id,
+            body_context=request.context,
+            required=True,
+            context="engineering chat stream",
         )
     except HTTPException as exc:
         code = "forbidden" if exc.status_code == 403 else "invalid_request"
@@ -721,8 +680,16 @@ async def engineering_chat_stream(
             yield "data: [DONE]\n\n"
 
         return StreamingResponse(_forbidden_profile_stream(), media_type="text/event-stream", headers=sse_headers)
+    if scope is None:
+        async def _missing_scope_stream() -> AsyncGenerator[str, None]:
+            yield f"data: {json.dumps(_build_sse_error_payload(error='Missing business scope', error_code='invalid_request', model=model_name, trace_id=None))}\n\n"
+            yield f"data: {json.dumps({'type': 'done'})}\n\n"
+            yield "data: [DONE]\n\n"
 
-    ctx["business_profile_id"] = str(business_profile_id)
+        return StreamingResponse(_missing_scope_stream(), media_type="text/event-stream", headers=sse_headers)
+
+    ctx = dict(request.context or {})
+    ctx["business_profile_id"] = str(scope.business_profile_id)
     use_unified_runtime = bool(getattr(settings, "ENGINEERING_SANDBOX_CHAT_ENABLED", True))
     if not use_unified_runtime:
         async def _sandbox_required_stream() -> AsyncGenerator[str, None]:
@@ -749,7 +716,6 @@ async def _engineering_chat_stream_impl(
     request: ChatRequest,
     db: AsyncSession,
     current_user: dict,
-    db_user: Any,
     *,
     persona_selection: PersonaSelection,
     context_override: Optional[Dict[str, Any]] = None,
@@ -757,12 +723,19 @@ async def _engineering_chat_stream_impl(
     ctx = dict(request.context or {})
     if context_override:
         ctx.update(context_override)
-    business_profile_id_raw = str(ctx.get("business_profile_id") or "").strip()
-    if not business_profile_id_raw:
-        raise HTTPException(status_code=400, detail="Missing context.business_profile_id")
-    business_profile_id = UUID(business_profile_id_raw)
+    business_profile_id = resolve_business_profile_id_from_context(
+        ctx,
+        required=True,
+        context="engineering chat stream implementation",
+    )
+    if business_profile_id is None:
+        raise HTTPException(status_code=400, detail="business_profile_id is required")
 
-    profile = await _require_business_access_or_superadmin(db, business_profile_id, current_user, db_user)
+    profile = await authorize_business_profile_access_or_superadmin(
+        db=db,
+        business_profile_id=business_profile_id,
+        current_user=current_user,
+    )
 
     chat_session_id = str(ctx.get("chat_session_id") or "").strip()
     if not chat_session_id:
@@ -835,7 +808,7 @@ async def _engineering_chat_stream_impl(
     assembled_system = await _build_engineering_assembled_prompt(
         db,
         business_profile_id=str(business_profile_id),
-        context=request.context,
+        context=ctx,
         persona_selection=persona_selection,
         profile_name=str(profile.name or ""),
         profile_industry=str(profile.industry or ""),
@@ -862,8 +835,8 @@ async def _engineering_chat_stream_impl(
             "sandbox-agent/opencode",
         )
         trace.set_title("EngineeringOps Chat")
-        if isinstance(request.context, dict) and trace.chat is not None:
-            request.context["_trace_id"] = str(trace.chat.id)
+        if trace.chat is not None:
+            ctx["_trace_id"] = str(trace.chat.id)
         if request.messages:
             last_user = next((m for m in reversed(request.messages) if (m.role or "").lower() == "user"), None)
             if last_user and (last_user.content or "").strip():

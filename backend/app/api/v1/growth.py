@@ -24,11 +24,14 @@ from datetime import datetime, date, timedelta
 from pydantic import BaseModel, Field
 
 from app.api import deps
-from app.api.v1.business_settings import check_business_access
+from app.api.business_scope import (
+    authorize_business_profile_access_or_superadmin,
+    ensure_business_profile_matches_scope,
+    resolve_authorized_business_scope,
+)
 from app.core.config import settings
 from app.core.tenant_scope import pop_growth_scope, push_growth_scope
 from app.core.database import get_db
-from app.models.task import BusinessProfile
 from app.services.persona_router import PersonaSelection, select_persona
 from app.services.prompt_calibration import build_prompt_calibration_variables
 from app.services.response_quality_gate import (
@@ -85,37 +88,20 @@ async def superadmin_only(
     current_user: dict = Depends(deps.get_current_user),
 ):
     """Require business scope and enforce growth tenant isolation."""
-    raw_business_profile_id = (
-        str(request.query_params.get("business_profile_id") or "").strip()
-        or str(x_business_profile_id or "").strip()
+    scope = await resolve_authorized_business_scope(
+        db=db,
+        current_user=current_user,
+        request=request,
+        x_business_profile_id=x_business_profile_id,
+        required=True,
+        context="growth endpoints (query param or X-Business-Profile-Id header)",
     )
-    if not raw_business_profile_id:
-        raise HTTPException(
-            status_code=400,
-            detail="business_profile_id is required for growth endpoints (query param or X-Business-Profile-Id header)",
-        )
+    if scope is None:
+        raise HTTPException(status_code=500, detail="Missing growth business scope")
 
-    try:
-        business_profile_id = UUID(raw_business_profile_id)
-    except Exception:
-        raise HTTPException(status_code=422, detail="Invalid business_profile_id")
-
-    if bool(current_user.get("is_superadmin")):
-        exists = await db.execute(
-            select(BusinessProfile.id).where(BusinessProfile.id == business_profile_id)
-        )
-        if not exists.scalar_one_or_none():
-            raise HTTPException(status_code=404, detail="Business profile not found")
-    else:
-        await check_business_access(
-            db,
-            business_profile_id,
-            str(current_user.get("id") or ""),
-        )
-
-    scope_token = push_growth_scope(business_profile_id)
+    scope_token = push_growth_scope(scope.business_profile_id)
     scoped_user = dict(current_user)
-    scoped_user["business_profile_id"] = str(business_profile_id)
+    scoped_user["business_profile_id"] = str(scope.business_profile_id)
 
     try:
         yield scoped_user
@@ -133,60 +119,39 @@ def _scoped_business_profile_id(current_user: dict) -> UUID:
         raise HTTPException(status_code=500, detail="Invalid scoped business profile")
 
 
+def _resolved_growth_business_profile_id(
+    current_user: dict,
+    requested_business_profile_id: Optional[UUID],
+    *,
+    context: str,
+) -> UUID:
+    raw_business_profile_id = str(current_user.get("business_profile_id") or "").strip()
+    if raw_business_profile_id:
+        try:
+            scoped_business_profile_id = UUID(raw_business_profile_id)
+        except Exception:
+            raise HTTPException(status_code=500, detail="Invalid scoped business profile")
+        return ensure_business_profile_matches_scope(
+            scoped_business_profile_id,
+            requested_business_profile_id,
+            context=context,
+        )
+
+    if requested_business_profile_id is None:
+        raise HTTPException(status_code=400, detail="business_profile_id is required")
+    return requested_business_profile_id
+
+
 async def _require_growth_business_access_or_superadmin(
     db: AsyncSession,
     business_profile_id: UUID,
     current_user: dict,
 ) -> None:
-    if bool(current_user.get("is_superadmin")):
-        exists = await db.execute(
-            select(BusinessProfile.id).where(BusinessProfile.id == business_profile_id)
-        )
-        if not exists.scalar_one_or_none():
-            raise HTTPException(status_code=404, detail="Business profile not found")
-        return
-
-    await check_business_access(
-        db,
-        business_profile_id,
-        str(current_user.get("id") or ""),
+    await authorize_business_profile_access_or_superadmin(
+        db=db,
+        business_profile_id=business_profile_id,
+        current_user=current_user,
     )
-
-
-async def _resolve_growth_business_profile_id(
-    *,
-    db: AsyncSession,
-    current_user: dict,
-    requested_business_profile_id: Optional[UUID] = None,
-) -> UUID:
-    scoped_raw = str(current_user.get("business_profile_id") or "").strip()
-    if scoped_raw:
-        try:
-            scoped_business_profile_id = UUID(scoped_raw)
-        except Exception:
-            raise HTTPException(status_code=500, detail="Invalid scoped business profile")
-        if requested_business_profile_id and requested_business_profile_id != scoped_business_profile_id:
-            raise HTTPException(status_code=403, detail="business_profile_id mismatch with request scope")
-        return scoped_business_profile_id
-
-    # Fallback for direct function invocation in tests or internal calls where
-    # FastAPI dependency injection is bypassed.
-    if requested_business_profile_id is None:
-        raise HTTPException(status_code=400, detail="business_profile_id is required")
-    raw_user_id = str(current_user.get("id") or "").strip()
-    try:
-        UUID(raw_user_id)
-    except Exception:
-        # Test harnesses and certain internal call paths may pass synthetic user
-        # payloads without UUID ids. Skip access verification in that narrow case.
-        return requested_business_profile_id
-
-    await _require_growth_business_access_or_superadmin(
-        db,
-        requested_business_profile_id,
-        current_user,
-    )
-    return requested_business_profile_id
 
 
 # =============================================================================
@@ -1611,10 +1576,10 @@ async def run_demand_radar(
 
     topic_ids = request.topic_ids if request else None
     platforms = request.platforms if request and hasattr(request, 'platforms') else None
-    business_profile_id = await _resolve_growth_business_profile_id(
-        db=db,
-        current_user=current_user,
-        requested_business_profile_id=request.business_profile_id if request else None,
+    business_profile_id = _resolved_growth_business_profile_id(
+        current_user,
+        request.business_profile_id if request else None,
+        context="growth radar run",
     )
 
     # Create tasks in the queue
@@ -3513,7 +3478,19 @@ async def enrich_lead(
     current_user: dict = Depends(superadmin_only),
 ):
     """Trigger browser-based enrichment for a lead."""
-    result = await db.execute(select(GrowthLead).where(GrowthLead.id == lead_id))
+    resolved_business_profile_id = _resolved_growth_business_profile_id(
+        current_user,
+        business_profile_id,
+        context="growth lead enrichment",
+    )
+    result = await db.execute(
+        select(GrowthLead).where(
+            and_(
+                GrowthLead.id == lead_id,
+                GrowthLead.business_profile_id == resolved_business_profile_id,
+            )
+        )
+    )
     db_lead = result.scalar_one_or_none()
     if not db_lead:
         raise HTTPException(status_code=404, detail="Lead not found")
@@ -3531,12 +3508,6 @@ async def enrich_lead(
     from app.services.growth_worker_executor import create_lead_enrichment_task, start_growth_worker
 
     # Queue worker task (reliable execution + status visibility)
-    resolved_business_profile_id = await _resolve_growth_business_profile_id(
-        db=db,
-        current_user=current_user,
-        requested_business_profile_id=business_profile_id,
-    )
-
     task_id = await create_lead_enrichment_task(
         lead_id,
         priority=0,
@@ -4627,7 +4598,19 @@ async def run_experiment(
     current_user: dict = Depends(superadmin_only),
 ):
     """Start running an experiment."""
-    result = await db.execute(select(GrowthExperiment).where(GrowthExperiment.id == experiment_id))
+    resolved_business_profile_id = _resolved_growth_business_profile_id(
+        current_user,
+        business_profile_id,
+        context="growth experiment run",
+    )
+    result = await db.execute(
+        select(GrowthExperiment).where(
+            and_(
+                GrowthExperiment.id == experiment_id,
+                GrowthExperiment.business_profile_id == resolved_business_profile_id,
+            )
+        )
+    )
     db_experiment = result.scalar_one_or_none()
     if not db_experiment:
         raise HTTPException(status_code=404, detail="Experiment not found")
@@ -4638,12 +4621,6 @@ async def run_experiment(
     from app.services.growth_worker_executor import create_experiment_task, start_growth_worker
 
     try:
-        resolved_business_profile_id = await _resolve_growth_business_profile_id(
-            db=db,
-            current_user=current_user,
-            requested_business_profile_id=business_profile_id,
-        )
-
         task_id = await create_experiment_task(
             experiment_id,
             priority=0,
@@ -7340,20 +7317,11 @@ def _build_prompt_from_messages(messages: List[ChatMessage]) -> str:
     return prompt[-MAX_CONTEXT_PROMPT_CHARS:] if len(prompt) > MAX_CONTEXT_PROMPT_CHARS else prompt
 
 
-def _parse_billing_business_profile_id(context: Optional[Dict[str, Any]]) -> str | None:
-    ctx = context or {}
-    raw = str(ctx.get("business_profile_id") or ctx.get("businessProfileId") or "").strip()
-    if not raw:
-        return None
-    try:
-        return str(UUID(raw))
-    except Exception:
-        return None
-
-
 @router.post("/chat", response_model=ChatResponse)
 async def chat_completion(
     request: ChatRequest,
+    http_request: Request,
+    x_business_profile_id: Optional[str] = Header(default=None, alias="X-Business-Profile-Id"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user),
 ):
@@ -7364,20 +7332,15 @@ async def chat_completion(
     """
     logger.info(f"Chat request received: mode={request.mode}, messages={len(request.messages)}")
     trace_id = f"growth-chat-{uuid.uuid4().hex[:16]}"
-    billing_business_profile_id = _parse_billing_business_profile_id(request.context)
-    if not billing_business_profile_id:
-        return _build_growth_chat_error(
-            error="Missing or invalid context.business_profile_id",
-            error_code="invalid_request",
-            model=None,
-            trace_id=trace_id,
-        )
-    business_profile_uuid = UUID(billing_business_profile_id)
     try:
-        await _require_growth_business_access_or_superadmin(
-            db,
-            business_profile_uuid,
-            current_user,
+        scope = await resolve_authorized_business_scope(
+            db=db,
+            current_user=current_user,
+            request=http_request,
+            x_business_profile_id=x_business_profile_id,
+            body_context=request.context,
+            required=True,
+            context="growth chat",
         )
     except HTTPException as exc:
         return _build_growth_chat_error(
@@ -7386,8 +7349,15 @@ async def chat_completion(
             model=None,
             trace_id=trace_id,
         )
+    if scope is None:
+        return _build_growth_chat_error(
+            error="Missing business scope",
+            error_code="invalid_request",
+            model=None,
+            trace_id=trace_id,
+        )
     billing_context = dict(request.context or {})
-    billing_context["business_profile_id"] = billing_business_profile_id
+    billing_context["business_profile_id"] = str(scope.business_profile_id)
     charge = prepare_cloud_query_charge(
         context=billing_context,
         current_user=current_user,
@@ -7427,7 +7397,7 @@ async def chat_completion(
     persona_selection = select_persona(
         "growth",
         user_prompt=last_user_message,
-        context=request.context or {},
+        context=billing_context,
     )
 
     # Check if LLM is configured
@@ -7446,7 +7416,7 @@ async def chat_completion(
         request.mode,
         persona_selection,
         last_user_message,
-        request.context,
+        billing_context,
     )
 
     try:
@@ -7462,8 +7432,8 @@ async def chat_completion(
 
         if result.get("success"):
             content = str(result.get("content") or "")
-            require_artifact = _growth_artifact_required(request.context, last_user_message)
-            preferred_type = _growth_preferred_artifact_type(request.context, last_user_message)
+            require_artifact = _growth_artifact_required(billing_context, last_user_message)
+            preferred_type = _growth_preferred_artifact_type(billing_context, last_user_message)
             artifact_allowed = require_artifact
 
             raw_artifacts = extract_artifacts_from_text(content)
@@ -7565,6 +7535,8 @@ async def chat_completion(
 @router.post("/chat/stream")
 async def chat_completion_stream(
     request: ChatRequest,
+    http_request: Request,
+    x_business_profile_id: Optional[str] = Header(default=None, alias="X-Business-Profile-Id"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user),
 ):
@@ -7582,20 +7554,15 @@ async def chat_completion_stream(
         "X-Accel-Buffering": "no",
     }
 
-    billing_business_profile_id = _parse_billing_business_profile_id(request.context)
-    if not billing_business_profile_id:
-        async def error_stream():
-            yield f"data: {json.dumps(_build_growth_sse_error(error='Missing or invalid context.business_profile_id', error_code='invalid_request', model=None, trace_id=trace_id))}\n\n"
-            yield f"data: {json.dumps({'type': 'done'})}\n\n"
-
-        return StreamingResponse(error_stream(), media_type="text/event-stream", headers=sse_headers)
-
-    business_profile_uuid = UUID(billing_business_profile_id)
     try:
-        await _require_growth_business_access_or_superadmin(
-            db,
-            business_profile_uuid,
-            current_user,
+        scope = await resolve_authorized_business_scope(
+            db=db,
+            current_user=current_user,
+            request=http_request,
+            x_business_profile_id=x_business_profile_id,
+            body_context=request.context,
+            required=True,
+            context="growth chat stream",
         )
     except HTTPException as exc:
         err_code = "forbidden" if exc.status_code == 403 else "invalid_request"
@@ -7606,6 +7573,14 @@ async def chat_completion_stream(
             yield f"data: {json.dumps({'type': 'done'})}\n\n"
 
         return StreamingResponse(forbidden_stream(), media_type="text/event-stream", headers=sse_headers)
+    if scope is None:
+        async def error_stream():
+            yield f"data: {json.dumps(_build_growth_sse_error(error='Missing business scope', error_code='invalid_request', model=None, trace_id=trace_id))}\n\n"
+            yield f"data: {json.dumps({'type': 'done'})}\n\n"
+
+        return StreamingResponse(error_stream(), media_type="text/event-stream", headers=sse_headers)
+    billing_context = dict(request.context or {})
+    billing_context["business_profile_id"] = str(scope.business_profile_id)
 
     # Get the last user message
     user_messages = [m for m in request.messages if m.role == "user"]
@@ -7620,7 +7595,7 @@ async def chat_completion_stream(
     persona_selection = select_persona(
         "growth",
         user_prompt=last_user_message,
-        context=request.context or {},
+        context=billing_context,
     )
 
     # Check if LLM is configured
@@ -7633,16 +7608,16 @@ async def chat_completion_stream(
 
         return StreamingResponse(unavailable_stream(), media_type="text/event-stream", headers=sse_headers)
 
-    initial_require_artifact = _growth_artifact_required(request.context, last_user_message)
-    initial_preferred_type = _growth_preferred_artifact_type(request.context, last_user_message)
+    initial_require_artifact = _growth_artifact_required(billing_context, last_user_message)
+    initial_preferred_type = _growth_preferred_artifact_type(billing_context, last_user_message)
     chat_context = (
         _growth_context_with_artifact_flags(
-            request.context,
+            billing_context,
             require_artifact=False,
             preferred_artifact_type=initial_preferred_type,
         )
         if initial_require_artifact
-        else request.context
+        else billing_context
     )
     chat_system_prompt = await get_context_studio_system_prompt(
         db,
@@ -7663,7 +7638,7 @@ async def chat_completion_stream(
             "</chat_response_phase>"
         )
         artifact_context = _growth_context_with_artifact_flags(
-            request.context,
+            billing_context,
             require_artifact=True,
             preferred_artifact_type=initial_preferred_type,
         )
@@ -7686,13 +7661,13 @@ async def chat_completion_stream(
 
     lane_decision = workspace_tool_runtime_orchestrator.resolve_lane(
         domain="growth",
-        context=request.context,
+        context=billing_context,
     )
     if lane_decision.use_sandbox:
         return StreamingResponse(
             workspace_tool_runtime_orchestrator.stream_chat_turn(
                 domain="growth",
-                context=request.context,
+                context=billing_context,
                 messages=[message.model_dump() for message in request.messages],
                 system_prompt=chat_system_prompt,
                 db=db,
@@ -7899,6 +7874,8 @@ def clean_response_content(content: str) -> str:
 @router.post("/chat/action", response_model=ActionChatResponse)
 async def action_aware_chat(
     request: ActionChatRequest,
+    http_request: Request,
+    x_business_profile_id: Optional[str] = Header(default=None, alias="X-Business-Profile-Id"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user),
 ):
@@ -7909,11 +7886,25 @@ async def action_aware_chat(
     """
 
     logger.info(f"Action chat request: mode={request.mode}, attachments={len(request.attachments or [])}")
-    billing_business_profile_id = _parse_billing_business_profile_id(request.context)
-    if not billing_business_profile_id:
-        return ActionChatResponse(success=False, error="Missing or invalid context.business_profile_id")
+    try:
+        scope = await resolve_authorized_business_scope(
+            db=db,
+            current_user=current_user,
+            request=http_request,
+            x_business_profile_id=x_business_profile_id,
+            body_context=request.context,
+            required=True,
+            context="growth action chat",
+        )
+    except HTTPException as exc:
+        return ActionChatResponse(
+            success=False,
+            error=str(exc.detail or "You do not have access to this business profile"),
+        )
+    if scope is None:
+        return ActionChatResponse(success=False, error="Missing business scope")
     billing_context = dict(request.context or {})
-    billing_context["business_profile_id"] = billing_business_profile_id
+    billing_context["business_profile_id"] = str(scope.business_profile_id)
     charge = prepare_cloud_query_charge(
         context=billing_context,
         current_user=current_user,
@@ -8437,7 +8428,9 @@ class BrowserStatusResponse(BaseModel):
 @router.post("/chat/browser/execute", response_model=BrowserExecuteResponse)
 async def execute_browser_task(
     request: BrowserExecuteRequest,
+    http_request: Request,
     background_tasks: BackgroundTasks,
+    x_business_profile_id: Optional[str] = Header(default=None, alias="X-Business-Profile-Id"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user),
 ):
@@ -8456,6 +8449,15 @@ async def execute_browser_task(
     from app.services.growth_worker import execute_growth_browser_task
 
     logger.info(f"Browser execute request: session={request.chat_session_id}, platform={request.platform}")
+    scope = await resolve_authorized_business_scope(
+        db=db,
+        current_user=current_user,
+        request=http_request,
+        x_business_profile_id=x_business_profile_id,
+        body_business_profile_id=request.business_profile_id,
+        required=False,
+        context="growth browser execute",
+    )
 
     execution_id = f"browser-{uuid.uuid4().hex[:12]}"
 
@@ -8546,12 +8548,7 @@ User Request: {request.message}
     logger.info(f"Browser task platform detection: platform={platform}, message_preview={request.message[:50]}...")
 
     # Execute browser task with auth context
-    business_profile_uuid = None
-    if request.business_profile_id:
-        try:
-            business_profile_uuid = UUID(request.business_profile_id)
-        except Exception:
-            pass
+    business_profile_uuid = scope.business_profile_id if scope else None
 
     # Create trace for this execution
     from app.services.trace_logger import ChatTraceLogger

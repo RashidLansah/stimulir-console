@@ -8,16 +8,14 @@ import re
 from typing import Any, Dict, List, Optional
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Header, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.future import select
 
 from app.api import deps
-from app.api.v1.business_settings import check_business_access
+from app.api.business_scope import resolve_authorized_business_scope
 from app.core.database import get_db
-from app.models.task import BusinessProfile
 from app.services.growth_llm import get_growth_llm
 from app.services.persona_router import PersonaSelection, select_persona
 from app.services.trace_logger import ChatTraceLogger
@@ -52,26 +50,6 @@ from app.services.credit_meter import (
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
-
-
-async def _require_finance_business_access_or_superadmin(
-    db: AsyncSession,
-    business_profile_id: UUID,
-    current_user: dict,
-) -> None:
-    if bool(current_user.get("is_superadmin")):
-        result = await db.execute(
-            select(BusinessProfile.id).where(BusinessProfile.id == business_profile_id)
-        )
-        if not result.scalar_one_or_none():
-            raise HTTPException(status_code=404, detail="Business profile not found")
-        return
-
-    await check_business_access(
-        db,
-        business_profile_id,
-        str(current_user.get("id") or ""),
-    )
 
 
 def _is_llm_ready() -> bool:
@@ -1476,37 +1454,20 @@ async def finance_chat_session_summary(
 @router.post("/chat", response_model=ChatResponse)
 async def finance_chat_completion(
     request: ChatRequest,
+    http_request: Request,
+    x_business_profile_id: Optional[str] = Header(default=None, alias="X-Business-Profile-Id"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user),
 ):
-    ctx = request.context or {}
-    business_profile_id_raw = str(
-        ctx.get("business_profile_id")
-        or ctx.get("businessProfileId")
-        or ""
-    ).strip()
-    if not business_profile_id_raw:
-        return _build_chat_error(
-            error="Missing context.business_profile_id",
-            error_code="invalid_request",
-            model=None,
-            trace_id=None,
-        )
     try:
-        business_profile_id = UUID(business_profile_id_raw)
-    except Exception:
-        return _build_chat_error(
-            error="Invalid context.business_profile_id",
-            error_code="invalid_request",
-            model=None,
-            trace_id=None,
-        )
-
-    try:
-        await _require_finance_business_access_or_superadmin(
-            db,
-            business_profile_id,
-            current_user,
+        scope = await resolve_authorized_business_scope(
+            db=db,
+            current_user=current_user,
+            request=http_request,
+            x_business_profile_id=x_business_profile_id,
+            body_context=request.context,
+            required=True,
+            context="finance chat",
         )
     except HTTPException as exc:
         error_msg = str(exc.detail or "You do not have access to this business profile")
@@ -1517,6 +1478,15 @@ async def finance_chat_completion(
             model=None,
             trace_id=None,
         )
+    if scope is None:
+        return _build_chat_error(
+            error="Missing business scope",
+            error_code="invalid_request",
+            model=None,
+            trace_id=None,
+        )
+    ctx = dict(request.context or {})
+    ctx["business_profile_id"] = str(scope.business_profile_id)
 
     charge = prepare_cloud_query_charge(
         context=ctx,
@@ -1555,11 +1525,11 @@ async def finance_chat_completion(
         "finance_chat_stream start mode=%s message_count=%s context_domain=%s",
         request.mode,
         len(request.messages or []),
-        (request.context or {}).get("domain"),
+        ctx.get("domain"),
     )
     prompt = _build_prompt_from_messages(request.messages)
     pinned_tasks = extract_pinned_tasks_from_messages(request.messages)
-    ctx_for_policy = _context_with_task_ids_from_pins(request.context, pinned_tasks)
+    ctx_for_policy = _context_with_task_ids_from_pins(ctx, pinned_tasks)
     require_artifact = _artifact_required(ctx_for_policy, last_user_message)
     preferred_artifact_type = _preferred_artifact_type(ctx_for_policy, last_user_message)
     artifact_allowed = require_artifact
@@ -1570,7 +1540,7 @@ async def finance_chat_completion(
         context=ctx_for_policy,
     )
 
-    trace = ChatTraceLogger(db, context_type="finance_chat", **_build_trace_kwargs(request.context, current_user))
+    trace = ChatTraceLogger(db, context_type="finance_chat", **_build_trace_kwargs(ctx, current_user))
     await trace.start()
     await trace.log_user_message(last_user_message)
     trace_id = str(trace.chat.id) if trace.chat else None
@@ -1767,6 +1737,8 @@ async def finance_chat_completion(
 @router.post("/chat/stream")
 async def finance_chat_stream(
     request: ChatRequest,
+    http_request: Request,
+    x_business_profile_id: Optional[str] = Header(default=None, alias="X-Business-Profile-Id"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user),
 ):
@@ -1784,33 +1756,15 @@ async def finance_chat_stream(
 
         return StreamingResponse(error_stream(), media_type="text/event-stream", headers=sse_headers)
 
-    ctx = request.context or {}
-    business_profile_id_raw = str(
-        ctx.get("business_profile_id")
-        or ctx.get("businessProfileId")
-        or ""
-    ).strip()
-    if not business_profile_id_raw:
-        async def error_stream():
-            yield f"data: {json.dumps(_build_sse_error_payload(error='Missing context.business_profile_id', error_code='invalid_request', model=None, trace_id=None))}\n\n"
-            yield f"data: {json.dumps({'type': 'done'})}\n\n"
-
-        return StreamingResponse(error_stream(), media_type="text/event-stream", headers=sse_headers)
-
     try:
-        business_profile_id = UUID(business_profile_id_raw)
-    except Exception:
-        async def error_stream():
-            yield f"data: {json.dumps(_build_sse_error_payload(error='Invalid context.business_profile_id', error_code='invalid_request', model=None, trace_id=None))}\n\n"
-            yield f"data: {json.dumps({'type': 'done'})}\n\n"
-
-        return StreamingResponse(error_stream(), media_type="text/event-stream", headers=sse_headers)
-
-    try:
-        await _require_finance_business_access_or_superadmin(
-            db,
-            business_profile_id,
-            current_user,
+        scope = await resolve_authorized_business_scope(
+            db=db,
+            current_user=current_user,
+            request=http_request,
+            x_business_profile_id=x_business_profile_id,
+            body_context=request.context,
+            required=True,
+            context="finance chat stream",
         )
     except HTTPException as exc:
         error_code = "forbidden" if exc.status_code == 403 else "invalid_request"
@@ -1821,10 +1775,18 @@ async def finance_chat_stream(
             yield f"data: {json.dumps({'type': 'done'})}\n\n"
 
         return StreamingResponse(error_stream(), media_type="text/event-stream", headers=sse_headers)
+    if scope is None:
+        async def error_stream():
+            yield f"data: {json.dumps(_build_sse_error_payload(error='Missing business scope', error_code='invalid_request', model=None, trace_id=None))}\n\n"
+            yield f"data: {json.dumps({'type': 'done'})}\n\n"
+
+        return StreamingResponse(error_stream(), media_type="text/event-stream", headers=sse_headers)
+    ctx = dict(request.context or {})
+    ctx["business_profile_id"] = str(scope.business_profile_id)
 
     last_user_message = user_messages[-1].content
     pinned_tasks = extract_pinned_tasks_from_messages(request.messages)
-    ctx_for_policy = _context_with_task_ids_from_pins(request.context, pinned_tasks)
+    ctx_for_policy = _context_with_task_ids_from_pins(ctx, pinned_tasks)
     require_artifact = _artifact_required(ctx_for_policy, last_user_message)
     preferred_artifact_type = _preferred_artifact_type(ctx_for_policy, last_user_message)
     visualization_required = bool(ctx_for_policy.get("visualization_required"))
@@ -1835,12 +1797,12 @@ async def finance_chat_stream(
     )
     lane_decision = workspace_tool_runtime_orchestrator.resolve_lane(
         domain="finance",
-        context=request.context,
+        context=ctx,
     )
     trace: Optional[ChatTraceLogger] = None
     trace_id: Optional[str] = None
     if not lane_decision.use_sandbox:
-        trace = ChatTraceLogger(db, context_type="finance_chat_stream", **_build_trace_kwargs(request.context, current_user))
+        trace = ChatTraceLogger(db, context_type="finance_chat_stream", **_build_trace_kwargs(ctx, current_user))
         await trace.start()
         await trace.log_user_message(last_user_message)
         trace_id = str(trace.chat.id) if trace.chat else None

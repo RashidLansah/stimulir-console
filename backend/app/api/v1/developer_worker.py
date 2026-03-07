@@ -7,11 +7,12 @@ from datetime import datetime, timedelta
 from typing import Any, Dict, List, Literal, Optional
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, WebSocket, WebSocketDisconnect, status
+from fastapi import APIRouter, Depends, HTTPException, Header, Query, Request, WebSocket, WebSocketDisconnect, status
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
 from app.api import deps, rbac
+from app.api.business_scope import resolve_authorized_business_scope
 from app.core.config import settings
 from app.core.auth import AuthService
 from app.core.database import AsyncSessionLocal, get_db
@@ -359,6 +360,8 @@ def _extract_acceptance_criteria(description: str) -> str:
 @router.post("/dispatch-task")
 async def dispatch_task(
     request: DispatchTaskRequest,
+    http_request: Request,
+    x_business_profile_id: Optional[str] = Header(default=None, alias="X-Business-Profile-Id"),
     current_user: dict = Depends(deps.get_current_user),
     _: Any = Depends(rbac.superadmin_only),
     db: AsyncSession = Depends(get_db),
@@ -380,13 +383,25 @@ async def dispatch_task(
 
     user_id = str(current_user["id"])
     user_uuid = UUID(user_id)
+    scope = await resolve_authorized_business_scope(
+        db=db,
+        current_user=current_user,
+        request=http_request,
+        x_business_profile_id=x_business_profile_id,
+        body_business_profile_id=request.business_profile_id,
+        required=True,
+        context="engineering developer worker dispatch",
+    )
+    if scope is None:
+        raise HTTPException(status_code=500, detail="Missing business scope")
+    business_profile_id = scope.business_profile_id
 
     # 1. Load and validate task
     task_result = await db.execute(select(Task).where(Task.id == request.task_id))
     task = task_result.scalar_one_or_none()
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
-    if task.business_profile_id != request.business_profile_id:
+    if task.business_profile_id != business_profile_id:
         raise HTTPException(status_code=403, detail="Task does not belong to this business profile")
     if str(task.task_type or "") != "engineering_linear_issue":
         raise HTTPException(status_code=400, detail="Task is not an engineering_linear_issue")
@@ -421,7 +436,7 @@ async def dispatch_task(
         try:
             github_repo = await get_repo_for_linear_team(
                 db,
-                business_profile_id=request.business_profile_id,
+                business_profile_id=business_profile_id,
                 linear_team_id=linear_team_id,
                 owner_user_id=user_uuid,
             )
@@ -429,11 +444,11 @@ async def dispatch_task(
             logger.warning("dispatch_task: repo lookup failed for team %s: %s", linear_team_id, exc)
 
     # 5. Find or create EngineeringSandboxSession
-    session_key = f"engineering-dev:{user_id}:{request.business_profile_id}:{request.task_id}"
+    session_key = f"engineering-dev:{user_id}:{business_profile_id}:{request.task_id}"
     sess_result = await db.execute(
         select(EngineeringSandboxSession).where(
             EngineeringSandboxSession.user_id == UUID(user_id),
-            EngineeringSandboxSession.business_profile_id == request.business_profile_id,
+            EngineeringSandboxSession.business_profile_id == business_profile_id,
             EngineeringSandboxSession.chat_session_id == session_key,
         )
     )
@@ -451,7 +466,7 @@ async def dispatch_task(
         )
         mapping = EngineeringSandboxSession(
             user_id=UUID(user_id),
-            business_profile_id=request.business_profile_id,
+            business_profile_id=business_profile_id,
             chat_session_id=session_key,
             sandbox_session_id=upstream_id,
             last_used_at=now,
@@ -496,7 +511,7 @@ async def dispatch_task(
         try:
             await bootstrap_engineering_ops_mcp_files(
                 db,
-                business_profile_id=request.business_profile_id,
+                business_profile_id=business_profile_id,
                 sandbox_session_id=sandbox_session_id,
                 owner_user_id=user_uuid,
             )
@@ -522,7 +537,7 @@ async def dispatch_task(
         "summary": str(task.summary or ""),
         "status": TaskStatus.LEASED.value,
         "lane": "executing",
-        "business_profile_id": str(request.business_profile_id),
+        "business_profile_id": str(business_profile_id),
         "task_type": str(task.task_type or "engineering_linear_issue"),
         "full_description": full_description,
         "acceptance_criteria": acceptance_criteria,
@@ -549,7 +564,7 @@ async def dispatch_task(
         async with trace_chat(
             db,
             task_id=request.task_id,
-            business_profile_id=request.business_profile_id,
+            business_profile_id=business_profile_id,
             context_type="engineering_ops_devworker",
             created_by=UUID(user_id),
         ) as trace:

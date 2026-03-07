@@ -2,12 +2,13 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Header, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import and_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import deps
+from app.api.business_scope import resolve_authorized_business_scope
 from app.core.database import get_db
 from app.models.notification_delivery import NotificationEndpoint
 
@@ -61,10 +62,22 @@ def _endpoint_to_out(endpoint: NotificationEndpoint) -> NotificationEndpointOut:
 @router.post("/", response_model=NotificationEndpointOut)
 async def register_notification_endpoint(
     request: NotificationEndpointCreateRequest,
+    http_request: Request,
+    x_business_profile_id: Optional[str] = Header(default=None, alias="X-Business-Profile-Id"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user),
 ):
     user_id = UUID(current_user["id"])
+    scope = await resolve_authorized_business_scope(
+        db=db,
+        current_user=current_user,
+        request=http_request,
+        x_business_profile_id=x_business_profile_id,
+        body_business_profile_id=request.business_profile_id,
+        required=False,
+        context="notification endpoint registration",
+    )
+    resolved_business_profile_id = scope.business_profile_id if scope else None
 
     existing_result = await db.execute(
         select(NotificationEndpoint).where(
@@ -80,14 +93,14 @@ async def register_notification_endpoint(
     if endpoint:
         endpoint.platform = request.platform
         endpoint.environment = request.environment
-        endpoint.business_profile_id = request.business_profile_id
+        endpoint.business_profile_id = resolved_business_profile_id
         endpoint.endpoint_metadata = request.metadata
         endpoint.is_active = True
         endpoint.last_seen_at = datetime.utcnow()
     else:
         endpoint = NotificationEndpoint(
             user_id=user_id,
-            business_profile_id=request.business_profile_id,
+            business_profile_id=resolved_business_profile_id,
             platform=request.platform,
             channel=request.channel,
             token=request.token,

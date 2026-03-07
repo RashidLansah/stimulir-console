@@ -358,6 +358,13 @@ async function authFetch(path: string, init?: RequestInit) {
   const selectedProfileId = String(
     (await AsyncStorage.getItem('stimulir:selected_business_profile_id')) || ''
   ).trim();
+  let explicitProfileId = '';
+  try {
+    const url = new URL(path, API_URL);
+    explicitProfileId = String(url.searchParams.get('business_profile_id') || '').trim();
+  } catch {
+    explicitProfileId = '';
+  }
 
   const requestHeaders: Record<string, string> = {
     'Content-Type': 'application/json',
@@ -377,8 +384,9 @@ async function authFetch(path: string, init?: RequestInit) {
     Object.assign(requestHeaders, extraHeaders as Record<string, string>);
   }
 
-  if (selectedProfileId && !requestHeaders['X-Business-Profile-Id']) {
-    requestHeaders['X-Business-Profile-Id'] = selectedProfileId;
+  const resolvedProfileId = explicitProfileId || selectedProfileId;
+  if (resolvedProfileId && (!requestHeaders['X-Business-Profile-Id'] || explicitProfileId)) {
+    requestHeaders['X-Business-Profile-Id'] = resolvedProfileId;
   }
 
   const res = await fetch(`${API_URL}${path}`, {

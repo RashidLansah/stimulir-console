@@ -6,7 +6,7 @@ Provides endpoints for browser extension workers to:
 - Send heartbeats to extend leases
 - Report task completion or failure
 """
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Header, Query, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
@@ -14,6 +14,7 @@ from sqlalchemy import and_, or_, func, cast, String
 from app.core.database import get_db, get_async_session
 from app.core.config import settings
 from app.api import deps, rbac
+from app.api.business_scope import resolve_authorized_business_scope
 from app.models.task import Task, TaskStatus, TaskType, SourceStatus
 from app.models.growth import GrowthWorkerTask
 from app.models.durable_session import DurableSessionEvent, DurableSessionFork
@@ -206,6 +207,8 @@ async def verify_lease_ownership(
 @router.post("/lease-task", response_model=LeaseTaskResponse)
 async def lease_task(
     request: LeaseTaskRequest,
+    http_request: Request,
+    x_business_profile_id: Optional[str] = Header(default=None, alias="X-Business-Profile-Id"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user)
 ):
@@ -221,10 +224,18 @@ async def lease_task(
     """
     now = datetime.utcnow()
 
-    # Verify user is member of the business profile
-    role = await rbac.get_user_role_in_profile(request.business_profile_id, current_user, db)
-    if not role:
-        raise HTTPException(status_code=403, detail="Not a member of this business profile")
+    scope = await resolve_authorized_business_scope(
+        db=db,
+        current_user=current_user,
+        request=http_request,
+        x_business_profile_id=x_business_profile_id,
+        body_business_profile_id=request.business_profile_id,
+        required=True,
+        context="worker lease task",
+    )
+    if scope is None:
+        raise HTTPException(status_code=500, detail="Missing business scope")
+    business_profile_id = scope.business_profile_id
 
     # First, reset any expired/broken *active* leases back to pending (cleanup on read).
     # Only touches rows with a real lease_id. Queued-for-agent semantics use:
@@ -263,7 +274,7 @@ async def lease_task(
                 Task.status == TaskStatus.PENDING.value,
                 Task.confidence_score < LOW_CONFIDENCE_THRESHOLD,  # Only research low-confidence tasks
                 Task.attempt_count < Task.max_attempts,
-                Task.business_profile_id == request.business_profile_id,
+                Task.business_profile_id == business_profile_id,
                 Task.deleted_at.is_(None),
                 or_(
                     Task.source_status == SourceStatus.ACTIVE.value,
@@ -878,7 +889,9 @@ class WorkerStatusResponse(BaseModel):
 
 @router.get("/status", response_model=WorkerStatusResponse)
 async def get_worker_status(
-    business_profile_id: UUID,
+    request: Request,
+    business_profile_id: UUID = Query(...),
+    x_business_profile_id: Optional[str] = Header(default=None, alias="X-Business-Profile-Id"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user)
 ):
@@ -891,18 +904,25 @@ async def get_worker_status(
     - Recent research: tasks that had research done recently
     """
     from sqlalchemy import func
-    # Verify user is member of the business profile
-    role = await rbac.get_user_role_in_profile(business_profile_id, current_user, db)
-    if not role:
-        raise HTTPException(status_code=403, detail="Not a member of this business profile")
+    scope = await resolve_authorized_business_scope(
+        db=db,
+        current_user=current_user,
+        request=request,
+        x_business_profile_id=x_business_profile_id,
+        required=True,
+        context="worker status",
+    )
+    if scope is None:
+        raise HTTPException(status_code=500, detail="Missing business scope")
+    resolved_business_profile_id = scope.business_profile_id
 
-    active_ingestion_ids = _active_ingestion_task_ids_subquery(business_profile_id)
+    active_ingestion_ids = _active_ingestion_task_ids_subquery(resolved_business_profile_id)
 
     # Count queued tasks (low-confidence bank_transaction pending tasks)
     queued_result = await db.execute(
         select(func.count(Task.id)).where(
             and_(
-                Task.business_profile_id == business_profile_id,
+                Task.business_profile_id == resolved_business_profile_id,
                 Task.task_type == TaskType.BANK_TRANSACTION.value,
                 Task.status == TaskStatus.PENDING.value,
                 Task.confidence_score < LOW_CONFIDENCE_THRESHOLD,
@@ -920,7 +940,7 @@ async def get_worker_status(
     executing_result = await db.execute(
         select(func.count(Task.id)).where(
             and_(
-                Task.business_profile_id == business_profile_id,
+                Task.business_profile_id == resolved_business_profile_id,
                 Task.task_type == TaskType.BANK_TRANSACTION.value,
                 Task.status == TaskStatus.LEASED.value,
                 Task.deleted_at.is_(None),
@@ -935,7 +955,7 @@ async def get_worker_status(
     runnable_result = await db.execute(
         select(func.count(Task.id)).where(
             and_(
-                Task.business_profile_id == business_profile_id,
+                Task.business_profile_id == resolved_business_profile_id,
                 Task.task_type == TaskType.BANK_TRANSACTION.value,
                 Task.status == TaskStatus.PENDING.value,
                 Task.attempt_count < Task.max_attempts,
@@ -952,7 +972,7 @@ async def get_worker_status(
     researched_result = await db.execute(
         select(func.count(Task.id)).where(
             and_(
-                Task.business_profile_id == business_profile_id,
+                Task.business_profile_id == resolved_business_profile_id,
                 Task.task_type == TaskType.BANK_TRANSACTION.value,
                 Task.attempt_count > 0,
                 Task.status.notin_([TaskStatus.FAILED.value, TaskStatus.LEASED.value]),  # Exclude failed and executing
@@ -966,7 +986,7 @@ async def get_worker_status(
     failed_result = await db.execute(
         select(func.count(Task.id)).where(
             and_(
-                Task.business_profile_id == business_profile_id,
+                Task.business_profile_id == resolved_business_profile_id,
                 Task.task_type == TaskType.BANK_TRANSACTION.value,
                 Task.status == TaskStatus.FAILED.value,
                 Task.deleted_at.is_(None)
@@ -1022,7 +1042,7 @@ async def get_worker_status(
     leased_task_result = await db.execute(
         select(Task).where(
             and_(
-                Task.business_profile_id == business_profile_id,
+                Task.business_profile_id == resolved_business_profile_id,
                 Task.task_type == TaskType.BANK_TRANSACTION.value,
                 Task.status == TaskStatus.LEASED.value,
                 Task.deleted_at.is_(None),
@@ -1050,7 +1070,7 @@ async def get_worker_status(
     queued_tasks_result = await db.execute(
         select(Task).where(
             and_(
-                Task.business_profile_id == business_profile_id,
+                Task.business_profile_id == resolved_business_profile_id,
                 Task.task_type == TaskType.BANK_TRANSACTION.value,
                 Task.status == TaskStatus.PENDING.value,
                 Task.confidence_score < LOW_CONFIDENCE_THRESHOLD,
@@ -1125,7 +1145,7 @@ async def get_worker_status(
     recent_research_result = await db.execute(
         select(Task).where(
             and_(
-                Task.business_profile_id == business_profile_id,
+                Task.business_profile_id == resolved_business_profile_id,
                 Task.task_type == TaskType.BANK_TRANSACTION.value,
                 Task.attempt_count > 0,  # Has been researched
                 Task.confidence_score >= LOW_CONFIDENCE_THRESHOLD,  # Confidence improved
@@ -1140,7 +1160,7 @@ async def get_worker_status(
     all_researched_result = await db.execute(
         select(Task).where(
             and_(
-                Task.business_profile_id == business_profile_id,
+                Task.business_profile_id == resolved_business_profile_id,
                 Task.task_type == TaskType.BANK_TRANSACTION.value,
                 Task.attempt_count > 0,
                 Task.deleted_at.is_(None)
@@ -1154,7 +1174,7 @@ async def get_worker_status(
     failed_result_list = await db.execute(
         select(Task).where(
             and_(
-                Task.business_profile_id == business_profile_id,
+                Task.business_profile_id == resolved_business_profile_id,
                 Task.task_type == TaskType.BANK_TRANSACTION.value,
                 Task.status == TaskStatus.FAILED.value,
                 Task.deleted_at.is_(None)
@@ -3180,8 +3200,9 @@ async def get_status_data(db: AsyncSession, business_profile_id: UUID) -> dict:
 @router.get("/status/stream")
 async def stream_worker_status(
     request: Request,
-    business_profile_id: UUID,
     token: str,  # Token via query param since EventSource doesn't support headers
+    business_profile_id: UUID = Query(...),
+    x_business_profile_id: Optional[str] = Header(default=None, alias="X-Business-Profile-Id"),
     db: AsyncSession = Depends(get_db),
 ):
     """
@@ -3204,10 +3225,17 @@ async def stream_worker_status(
     except Exception:
         raise HTTPException(status_code=401, detail="Invalid token")
 
-    # Verify user is member of business profile
-    role = await rbac.get_user_role_in_profile(business_profile_id, current_user, db)
-    if not role:
-        raise HTTPException(status_code=403, detail="Not a member of this business profile")
+    scope = await resolve_authorized_business_scope(
+        db=db,
+        current_user=current_user,
+        request=request,
+        x_business_profile_id=x_business_profile_id,
+        required=True,
+        context="worker status stream",
+    )
+    if scope is None:
+        raise HTTPException(status_code=500, detail="Missing business scope")
+    resolved_business_profile_id = scope.business_profile_id
 
     async def event_generator() -> AsyncGenerator[str, None]:
         last_data = None
@@ -3220,7 +3248,7 @@ async def stream_worker_status(
                 # Get fresh db session for each iteration
                 from app.core.database import async_session_maker
                 async with async_session_maker() as session:
-                    data = await get_status_data(session, business_profile_id)
+                    data = await get_status_data(session, resolved_business_profile_id)
 
                     # Only send if data changed
                     if data != last_data:
@@ -3279,14 +3307,24 @@ class IngestionStatusResponse(BaseModel):
 
 @router.get("/ingestion/status", response_model=IngestionStatusResponse)
 async def get_ingestion_status(
-    business_profile_id: UUID,
+    request: Request,
+    business_profile_id: UUID = Query(...),
+    x_business_profile_id: Optional[str] = Header(default=None, alias="X-Business-Profile-Id"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user)
 ):
     """Get ingestion worker status for a business profile."""
-    role = await rbac.get_user_role_in_profile(business_profile_id, current_user, db)
-    if not role:
-        raise HTTPException(status_code=403, detail="Not a member of this business profile")
+    scope = await resolve_authorized_business_scope(
+        db=db,
+        current_user=current_user,
+        request=request,
+        x_business_profile_id=x_business_profile_id,
+        required=True,
+        context="worker ingestion status",
+    )
+    if scope is None:
+        raise HTTPException(status_code=500, detail="Missing business scope")
+    resolved_business_profile_id = scope.business_profile_id
 
     orchestrator: Literal["choreo", "legacy"] = "legacy"
     worker_running = False
@@ -3320,7 +3358,7 @@ async def get_ingestion_status(
     queued_result = await db.execute(
         select(func.count(Task.id)).where(
             and_(
-                Task.business_profile_id == business_profile_id,
+                Task.business_profile_id == resolved_business_profile_id,
                 Task.task_type == TaskType.BANK_TRANSACTION.value,
                 Task.status == TaskStatus.LEASED.value,
                 Task.lease_id.is_(None),
@@ -3334,7 +3372,7 @@ async def get_ingestion_status(
     executing_result = await db.execute(
         select(func.count(IngestionRun.id)).where(
             and_(
-                IngestionRun.business_profile_id == business_profile_id,
+                IngestionRun.business_profile_id == resolved_business_profile_id,
                 IngestionRun.status == "running",
             )
         )
@@ -3344,7 +3382,7 @@ async def get_ingestion_status(
     ingested_result = await db.execute(
         select(func.count(IngestionRun.id)).where(
             and_(
-                IngestionRun.business_profile_id == business_profile_id,
+                IngestionRun.business_profile_id == resolved_business_profile_id,
                 IngestionRun.status == "completed",
             )
         )
@@ -3354,7 +3392,7 @@ async def get_ingestion_status(
     failed_result = await db.execute(
         select(func.count(IngestionRun.id)).where(
             and_(
-                IngestionRun.business_profile_id == business_profile_id,
+                IngestionRun.business_profile_id == resolved_business_profile_id,
                 IngestionRun.status.in_(["failed", "no_match"]),
             )
         )
@@ -3364,7 +3402,7 @@ async def get_ingestion_status(
     current_result = await db.execute(
         select(IngestionRun).where(
             and_(
-                IngestionRun.business_profile_id == business_profile_id,
+                IngestionRun.business_profile_id == resolved_business_profile_id,
                 IngestionRun.status == "running",
             )
         ).order_by(IngestionRun.started_at.desc()).limit(1)
@@ -3391,7 +3429,9 @@ async def get_ingestion_status(
 
 @router.get("/bookkeeper/status", response_model=BookkeeperStatusResponse)
 async def get_bookkeeper_status(
-    business_profile_id: UUID,
+    request: Request,
+    business_profile_id: UUID = Query(...),
+    x_business_profile_id: Optional[str] = Header(default=None, alias="X-Business-Profile-Id"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user)
 ):
@@ -3399,10 +3439,17 @@ async def get_bookkeeper_status(
 
     Returns counts of tasks in various states and current worker health.
     """
-    # Verify user has access to this business profile
-    role = await rbac.get_user_role_in_profile(business_profile_id, current_user, db)
-    if not role:
-        raise HTTPException(status_code=403, detail="Not a member of this business profile")
+    scope = await resolve_authorized_business_scope(
+        db=db,
+        current_user=current_user,
+        request=request,
+        x_business_profile_id=x_business_profile_id,
+        required=True,
+        context="worker bookkeeper status",
+    )
+    if scope is None:
+        raise HTTPException(status_code=500, detail="Missing business scope")
+    resolved_business_profile_id = scope.business_profile_id
 
     orchestrator: Literal["choreo", "legacy"] = "legacy"
     worker_running = False
@@ -3442,7 +3489,7 @@ async def get_bookkeeper_status(
     pending_result = await db.execute(
         select(func.count(Task.id)).where(
             and_(
-                Task.business_profile_id == business_profile_id,
+                Task.business_profile_id == resolved_business_profile_id,
                 Task.task_type == TaskType.BOOKKEEPING.value,
                 Task.status == TaskStatus.BOOKKEEPING.value,
                 Task.deleted_at.is_(None),
@@ -3454,7 +3501,7 @@ async def get_bookkeeper_status(
     executing_result = await db.execute(
         select(func.count(Task.id)).where(
             and_(
-                Task.business_profile_id == business_profile_id,
+                Task.business_profile_id == resolved_business_profile_id,
                 Task.task_type == TaskType.BOOKKEEPING.value,
                 Task.status == TaskStatus.LEASED.value,
                 Task.deleted_at.is_(None),
@@ -3466,7 +3513,7 @@ async def get_bookkeeper_status(
     booked_result = await db.execute(
         select(func.count(Task.id)).where(
             and_(
-                Task.business_profile_id == business_profile_id,
+                Task.business_profile_id == resolved_business_profile_id,
                 Task.deleted_at.is_(None),
                 or_(
                     # Legacy terminal state.
@@ -3489,7 +3536,7 @@ async def get_bookkeeper_status(
     failed_result = await db.execute(
         select(func.count(Task.id)).where(
             and_(
-                Task.business_profile_id == business_profile_id,
+                Task.business_profile_id == resolved_business_profile_id,
                 Task.task_type == TaskType.BOOKKEEPING.value,
                 Task.status == TaskStatus.FAILED.value,
                 Task.deleted_at.is_(None),
@@ -3502,7 +3549,7 @@ async def get_bookkeeper_status(
     executing_task = await db.execute(
         select(Task).where(
             and_(
-                Task.business_profile_id == business_profile_id,
+                Task.business_profile_id == resolved_business_profile_id,
                 Task.task_type == TaskType.BOOKKEEPING.value,
                 Task.status == TaskStatus.LEASED.value,
                 Task.deleted_at.is_(None),
@@ -3515,7 +3562,7 @@ async def get_bookkeeper_status(
     queued_result = await db.execute(
         select(Task).where(
             and_(
-                Task.business_profile_id == business_profile_id,
+                Task.business_profile_id == resolved_business_profile_id,
                 Task.task_type == TaskType.BOOKKEEPING.value,
                 Task.status == TaskStatus.BOOKKEEPING.value,
                 Task.deleted_at.is_(None),
@@ -3535,7 +3582,7 @@ async def get_bookkeeper_status(
     recent_result = await db.execute(
         select(Task).where(
             and_(
-                Task.business_profile_id == business_profile_id,
+                Task.business_profile_id == resolved_business_profile_id,
                 Task.deleted_at.is_(None),
                 or_(
                     and_(
@@ -3580,7 +3627,9 @@ async def get_bookkeeper_status(
 
 @router.get("/bookkeeper/status/stream")
 async def bookkeeper_status_stream(
-    business_profile_id: UUID,
+    request: Request,
+    business_profile_id: UUID = Query(...),
+    x_business_profile_id: Optional[str] = Header(default=None, alias="X-Business-Profile-Id"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user)
 ):
@@ -3588,10 +3637,17 @@ async def bookkeeper_status_stream(
 
     Streams counts of pending and executing tasks every 2 seconds.
     """
-    # Verify access
-    role = await rbac.get_user_role_in_profile(business_profile_id, current_user, db)
-    if not role:
-        raise HTTPException(status_code=403, detail="Not a member of this business profile")
+    scope = await resolve_authorized_business_scope(
+        db=db,
+        current_user=current_user,
+        request=request,
+        x_business_profile_id=x_business_profile_id,
+        required=True,
+        context="worker bookkeeper status stream",
+    )
+    if scope is None:
+        raise HTTPException(status_code=500, detail="Missing business scope")
+    resolved_business_profile_id = scope.business_profile_id
 
     async def event_generator():
         while True:
@@ -3601,7 +3657,7 @@ async def bookkeeper_status_stream(
                     pending = await db_session.execute(
                         select(func.count(Task.id)).where(
                             and_(
-                                Task.business_profile_id == business_profile_id,
+                                Task.business_profile_id == resolved_business_profile_id,
                                 Task.task_type == TaskType.BOOKKEEPING.value,
                                 Task.status == TaskStatus.BOOKKEEPING.value,
                                 Task.deleted_at.is_(None),
@@ -3611,7 +3667,7 @@ async def bookkeeper_status_stream(
                     executing = await db_session.execute(
                         select(func.count(Task.id)).where(
                             and_(
-                                Task.business_profile_id == business_profile_id,
+                                Task.business_profile_id == resolved_business_profile_id,
                                 Task.task_type == TaskType.BOOKKEEPING.value,
                                 Task.status == TaskStatus.LEASED.value,
                                 Task.deleted_at.is_(None),
@@ -3621,7 +3677,7 @@ async def bookkeeper_status_stream(
                     booked = await db_session.execute(
                         select(func.count(Task.id)).where(
                             and_(
-                                Task.business_profile_id == business_profile_id,
+                                Task.business_profile_id == resolved_business_profile_id,
                                 Task.task_type == TaskType.BOOKKEEPING.value,
                                 Task.status == TaskStatus.BOOKED.value,
                                 Task.deleted_at.is_(None),
@@ -3631,7 +3687,7 @@ async def bookkeeper_status_stream(
                     failed = await db_session.execute(
                         select(func.count(Task.id)).where(
                             and_(
-                                Task.business_profile_id == business_profile_id,
+                                Task.business_profile_id == resolved_business_profile_id,
                                 Task.task_type == TaskType.BOOKKEEPING.value,
                                 Task.status == TaskStatus.FAILED.value,
                                 Task.deleted_at.is_(None),

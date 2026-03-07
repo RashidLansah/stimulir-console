@@ -129,6 +129,13 @@ def _provider_label(provider: str) -> str:
     return "Xero"
 
 
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return str(raw).strip().lower() in {"1", "true", "yes", "on"}
+
+
 @dataclass
 class AuthSession:
     session_id: str
@@ -188,6 +195,8 @@ app.add_middleware(
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "http://localhost:8893").rstrip("/")
 NOVNC_PUBLIC_PORT = int(os.getenv("NOVNC_PUBLIC_PORT", "6083"))
 SESSION_TTL_SECONDS = int(os.getenv("AUTH_SESSION_TTL_SECONDS", "1800"))  # 30 minutes
+# Keep assisted fill opt-in for Xero; default is manual-browser-first.
+XERO_ASSISTED_FILL_ENABLED = _env_bool("XERO_ASSISTED_FILL_ENABLED", False)
 
 _playwright: Optional[Playwright] = None
 _sessions: Dict[str, AuthSession] = {}
@@ -853,6 +862,15 @@ def _render_takeover_page_v2(session_id: str, provider: str = "xero") -> str:
     """
     normalized_provider = "google" if str(provider).strip().lower() == "google" else "xero"
     provider_label = _provider_label(normalized_provider)
+    assisted_disabled = normalized_provider == "xero" and not XERO_ASSISTED_FILL_ENABLED
+    login_mode_title = "Manual Xero login (recommended)" if assisted_disabled else "Assisted fill"
+    policy_mode_label = "session_only (manual)" if assisted_disabled else "session_only (assisted fill)"
+    manual_hint = (
+        f"Assisted credential fill is disabled for {provider_label}. "
+        "Use the remote browser to sign in. Run Keyboard test first if key mapping looks off."
+        if assisted_disabled
+        else ""
+    )
     session_id_json = json.dumps(session_id)
     port_str = str(NOVNC_PUBLIC_PORT)
 
@@ -961,16 +979,17 @@ def _render_takeover_page_v2(session_id: str, provider: str = "xero") -> str:
       <div class="main">
         <div class="card">
           <div class="hd">
-            <div style="font-weight:700;">Assisted fill</div>
+            <div style="font-weight:700;">__LOGIN_MODE_TITLE__</div>
             <div class="muted">Provider: __PROVIDER_LABEL__</div>
           </div>
           <div class="bd">
             <div class="tagrow">
               <div class="pill" id="tagAuth">Auth: loading…</div>
               <div class="pill" id="tagBlocked">Blocked: -</div>
-              <div class="pill" id="tagPolicy" title="Auth policy: session_only (assisted fill)">Policy: session_only</div>
+              <div class="pill" id="tagPolicy" title="Auth policy: __POLICY_MODE_LABEL__">Policy: session_only</div>
             </div>
             <div style="margin-top: 6px;" class="status" id="status"></div>
+            <div id="manualHint" class="muted hide" style="margin-top: 8px;">__MANUAL_HINT__</div>
 
             <div id="successBox" class="success-box hide">
               <div class="success-title">Signed in to __PROVIDER_LABEL__</div>
@@ -978,16 +997,20 @@ def _render_takeover_page_v2(session_id: str, provider: str = "xero") -> str:
             </div>
 
             <div id="loginForm">
-              <div class="field">
-                <label for="email">Email</label>
-                <input id="email" type="email" autocomplete="username" placeholder="you@company.com"/>
-              </div>
-              <div class="field">
-                <label for="password">Password</label>
-                <input id="password" type="password" autocomplete="current-password" placeholder="••••••••"/>
+              <div id="credentialControls">
+                <div class="field">
+                  <label for="email">Email</label>
+                  <input id="email" type="email" autocomplete="username" placeholder="you@company.com"/>
+                </div>
+                <div class="field">
+                  <label for="password">Password</label>
+                  <input id="password" type="password" autocomplete="current-password" placeholder="••••••••"/>
+                </div>
+                <div class="row">
+                  <button class="btn primary" id="btnAssistLogin">Sign in</button>
+                </div>
               </div>
               <div class="row">
-                <button class="btn primary" id="btnAssistLogin">Sign in</button>
                 <button class="btn" id="btnKeyboard">Keyboard test</button>
                 <button class="btn" id="btnBack">Back to __PROVIDER_LABEL__</button>
               </div>
@@ -1032,6 +1055,9 @@ def _render_takeover_page_v2(session_id: str, provider: str = "xero") -> str:
       const baseHost = window.location.hostname;
       const mfaBox = document.getElementById('mfaBox');
       const mfaHint = document.getElementById('mfaHint');
+      const credentialControls = document.getElementById('credentialControls');
+      const manualHintEl = document.getElementById('manualHint');
+      const assistedDisabled = __ASSISTED_DISABLED__;
       const loginForm = document.getElementById('loginForm');
       const successBox = document.getElementById('successBox');
       let statusTimer = null;
@@ -1062,9 +1088,17 @@ def _render_takeover_page_v2(session_id: str, provider: str = "xero") -> str:
         if (authenticated) {
           if (loginForm) loginForm.classList.add('hide');
           if (successBox) successBox.classList.remove('hide');
+          if (manualHintEl) manualHintEl.classList.add('hide');
         } else {
           if (loginForm) loginForm.classList.remove('hide');
           if (successBox) successBox.classList.add('hide');
+          if (assistedDisabled) {
+            if (credentialControls) credentialControls.classList.add('hide');
+            if (mfaBox) mfaBox.classList.add('hide');
+            if (manualHintEl) manualHintEl.classList.remove('hide');
+          } else if (manualHintEl) {
+            manualHintEl.classList.add('hide');
+          }
         }
       }
 
@@ -1095,7 +1129,7 @@ def _render_takeover_page_v2(session_id: str, provider: str = "xero") -> str:
           } else {
             setAuthTags(false, data.blocked_reason || null);
             statusEl.textContent = '';
-            if (data.blocked_reason === 'mfa_required') {
+            if (!assistedDisabled && data.blocked_reason === 'mfa_required') {
               mfaBox.classList.remove('hide');
               ensureRemoteOpen();
             }
@@ -1134,6 +1168,11 @@ def _render_takeover_page_v2(session_id: str, provider: str = "xero") -> str:
       }
 
       async function assistedLogin() {
+        if (assistedDisabled) {
+          statusEl.textContent = 'Assisted sign-in is disabled for __PROVIDER_LABEL__. Use remote browser + Keyboard test.';
+          ensureRemoteOpen();
+          return;
+        }
         const email = (document.getElementById('email').value || '').trim();
         const password = (document.getElementById('password').value || '');
         if (!email || !password) {
@@ -1185,6 +1224,11 @@ def _render_takeover_page_v2(session_id: str, provider: str = "xero") -> str:
       }
 
       async function assistedMfa() {
+        if (assistedDisabled) {
+          statusEl.textContent = 'Manual MFA only in remote browser for __PROVIDER_LABEL__.';
+          ensureRemoteOpen();
+          return;
+        }
         const code = (document.getElementById('mfaCode').value || '').trim();
         if (!code) {
           statusEl.textContent = 'Enter the verification code first.';
@@ -1288,6 +1332,11 @@ def _render_takeover_page_v2(session_id: str, provider: str = "xero") -> str:
       document.getElementById('btnAssistMfa').addEventListener('click', assistedMfa);
       document.getElementById('btnMfaRefresh').addEventListener('click', refreshStatus);
 
+      if (assistedDisabled) {
+        if (credentialControls) credentialControls.classList.add('hide');
+        if (mfaBox) mfaBox.classList.add('hide');
+        if (manualHintEl) manualHintEl.classList.remove('hide');
+      }
       refreshStatus();
       refreshStreamStatus();
       statusTimer = setInterval(refreshStatus, 5000);
@@ -1300,6 +1349,10 @@ def _render_takeover_page_v2(session_id: str, provider: str = "xero") -> str:
         html.replace("__SESSION_ID_JSON__", session_id_json)
         .replace("__NOVNC_PORT__", port_str)
         .replace("__PROVIDER_LABEL__", provider_label)
+        .replace("__LOGIN_MODE_TITLE__", login_mode_title)
+        .replace("__POLICY_MODE_LABEL__", policy_mode_label)
+        .replace("__MANUAL_HINT__", manual_hint)
+        .replace("__ASSISTED_DISABLED__", "true" if assisted_disabled else "false")
     )
 
 
@@ -1550,6 +1603,11 @@ async def assisted_login(session_id: str, req: AssistedLoginRequest) -> Assisted
     await _ensure_not_expired(sess)
 
     if sess.provider == "xero":
+        if not XERO_ASSISTED_FILL_ENABLED:
+            raise HTTPException(
+                status_code=409,
+                detail="xero assisted-login disabled; use remote browser + keyboard test",
+            )
         # Force to login page for deterministic selectors.
         login_url = _provider_login_url("xero")
         try:
@@ -1762,6 +1820,11 @@ async def assisted_mfa(session_id: str, req: AssistedMfaRequest) -> AssistedLogi
         raise HTTPException(status_code=404, detail="session not found")
     await _ensure_not_expired(sess)
     if sess.provider == "xero":
+        if not XERO_ASSISTED_FILL_ENABLED:
+            raise HTTPException(
+                status_code=409,
+                detail="xero assisted-mfa disabled; complete challenge in remote browser",
+            )
         code_loc = sess.page.locator(
             "input[autocomplete='one-time-code'], input[inputmode='numeric'], input[type='tel'], input[name*='code' i], input[id*='code' i]"
         ).first
