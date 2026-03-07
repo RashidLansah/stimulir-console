@@ -79,6 +79,7 @@ services:
       - AGENT_PING_BACKEND_MEDIA_UPLOAD_URL=http://backend:8000/api/v1/agent-ping/media/upload
       - AGENT_PING_BACKEND_TOKEN=${AGENT_PING_TOKEN:-agent-ping-dev-token}
       - DATABASE_URL=${DATABASE_URL:-}
+      - TOOL_DATABASE_URL=${TOOL_DATABASE_URL:-${DATABASE_URL:-}}
       - EXECUTION_ENGINE_ENABLE_EMBEDDED_TOOLS=${EXECUTION_ENGINE_ENABLE_EMBEDDED_TOOLS:-true}
       - EXECUTION_ENGINE_ENABLE_MAILCLI=${EXECUTION_ENGINE_ENABLE_MAILCLI:-true}
       - EXECUTION_ENGINE_ENABLE_ACCOUNTINGCLI=${EXECUTION_ENGINE_ENABLE_ACCOUNTINGCLI:-true}
@@ -95,7 +96,7 @@ services:
       - AWS_SESSION_TOKEN=${AWS_SESSION_TOKEN:-}
       - MAILCLI_INTERNAL_API_KEY=${MAILCLI_INTERNAL_API_KEY:-mailcli-dev-token}
       - MAILCLI_TOKEN_ENCRYPTION_KEY=${MAILCLI_TOKEN_ENCRYPTION_KEY:-iu6SKclrmwsvh1jwTF-QYK4ahkFGu9lKe-_RpHhm3E4=}
-      - MAILCLI_DATABASE_URL=${MAILCLI_DATABASE_URL:-${DATABASE_URL:-sqlite+aiosqlite:////tmp/embedded-tools/mailcli.db}}
+      - MAILCLI_DATABASE_URL=${MAILCLI_DATABASE_URL:-${TOOL_DATABASE_URL:-${DATABASE_URL:-sqlite+aiosqlite:////tmp/embedded-tools/mailcli.db}}}
       - BACKEND_INTERNAL_UPLOAD_URL=http://backend:8000/api/v1/internal/media/upload
       - BACKEND_PUBLIC_ORIGIN=${BACKEND_PUBLIC_ORIGIN:-http://localhost:8000}
       - GMAIL_CLIENT_ID=${GMAIL_CLIENT_ID:-}
@@ -120,7 +121,7 @@ services:
       - EMAIL_FORWARD_DOMAIN=${EMAIL_FORWARD_DOMAIN:-}
       - ACCOUNTINGCLI_INTERNAL_API_KEY=${ACCOUNTINGCLI_INTERNAL_API_KEY:-accountingcli-dev-token}
       - ACCOUNTINGCLI_TOKEN_ENCRYPTION_KEY=${ACCOUNTINGCLI_TOKEN_ENCRYPTION_KEY:-ECy6sNSFCkfzGZtSiqQnCNvHivfSwcY7ZLokPmqTVhM=}
-      - ACCOUNTINGCLI_DATABASE_URL=${ACCOUNTINGCLI_DATABASE_URL:-sqlite+aiosqlite:////tmp/embedded-tools/accountingcli.db}
+      - ACCOUNTINGCLI_DATABASE_URL=${ACCOUNTINGCLI_DATABASE_URL:-${TOOL_DATABASE_URL:-${DATABASE_URL:-sqlite+aiosqlite:////tmp/embedded-tools/accountingcli.db}}}
       - CHOREO_SERVER_URL=http://choreo:8080
       - XERO_CLIENT_ID=${XERO_CLIENT_ID:-}
       - XERO_CLIENT_SECRET=${XERO_CLIENT_SECRET:-}
@@ -151,7 +152,7 @@ services:
       - FREE_AGENT_REVOKE_TOKEN_URL=${FREE_AGENT_REVOKE_TOKEN_URL:-}
       - FREE_AGENT_BASE_URL=${FREE_AGENT_BASE_URL:-https://api.sandbox.freeagent.com}
       - DOCCLI_INTERNAL_API_KEY=${DOCCLI_INTERNAL_API_KEY:-doccli-dev-token}
-      - DOCCLI_DATABASE_URL=${DOCCLI_DATABASE_URL:-sqlite+aiosqlite:////tmp/embedded-tools/doccli.db}
+      - DOCCLI_DATABASE_URL=${DOCCLI_DATABASE_URL:-${TOOL_DATABASE_URL:-sqlite+aiosqlite:////tmp/embedded-tools/doccli.db}}
       - DOCCLI_VISION_MODEL=${DOCCLI_VISION_MODEL:-Qwen/Qwen2.5-VL-72B-Instruct}
     ports:
       - "8888:8888"
