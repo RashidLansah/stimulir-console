@@ -3,9 +3,13 @@ import pytest
 from app.api.v1 import growth
 
 
+def _scoped_user():
+    return {"id": "test", "business_profile_id": "11111111-1111-1111-1111-111111111111"}
+
+
 @pytest.mark.asyncio
 async def test_growth_worker_activity_reports_has_activity(monkeypatch):
-    async def _fake_queue_stats():
+    async def _fake_queue_stats(_business_profile_id):
         return {
             "by_status": {"pending": 3, "leased": 2, "running": 1},
             "pending_by_type": {"radar_scan": 3},
@@ -28,7 +32,7 @@ async def test_growth_worker_activity_reports_has_activity(monkeypatch):
     monkeypatch.setattr("app.services.growth_worker_executor.get_task_queue_stats", _fake_queue_stats)
     monkeypatch.setattr("app.services.growth_worker_executor.get_worker_status", _fake_worker_status)
 
-    result = await growth.get_growth_worker_activity(current_user={"id": "test"})
+    result = await growth.get_growth_worker_activity(current_user=_scoped_user())
 
     assert result["success"] is True
     assert result["has_activity"] is True
@@ -40,7 +44,7 @@ async def test_growth_worker_activity_reports_has_activity(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_growth_worker_activity_reports_idle(monkeypatch):
-    async def _fake_queue_stats():
+    async def _fake_queue_stats(_business_profile_id):
         return {
             "by_status": {},
             "pending_by_type": {},
@@ -63,7 +67,7 @@ async def test_growth_worker_activity_reports_idle(monkeypatch):
     monkeypatch.setattr("app.services.growth_worker_executor.get_task_queue_stats", _fake_queue_stats)
     monkeypatch.setattr("app.services.growth_worker_executor.get_worker_status", _fake_worker_status)
 
-    result = await growth.get_growth_worker_activity(current_user={"id": "test"})
+    result = await growth.get_growth_worker_activity(current_user=_scoped_user())
 
     assert result["success"] is True
     assert result["has_activity"] is False

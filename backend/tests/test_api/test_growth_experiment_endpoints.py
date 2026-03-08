@@ -8,6 +8,12 @@ from app.api.v1 import growth
 from app.models.growth import ExperimentStatus, GrowthExperiment
 
 
+def _scoped_user(**overrides):
+    base = {"id": "u", "business_profile_id": str(uuid4())}
+    base.update(overrides)
+    return base
+
+
 class _ScalarOneResult:
     def __init__(self, value):
         self._value = value
@@ -33,7 +39,7 @@ async def test_list_experiments_returns_db_rows(mock_db_session):
     exp_b = GrowthExperiment(id=uuid4(), name="B")
     mock_db_session.execute.return_value = _ScalarsResult([exp_a, exp_b])
 
-    result = await growth.list_experiments(db=mock_db_session, current_user={"id": "u"})
+    result = await growth.list_experiments(db=mock_db_session, current_user=_scoped_user())
 
     assert result == [exp_a, exp_b]
 
@@ -52,7 +58,7 @@ async def test_create_experiment_serializes_uuid_lists_for_jsonb(mock_db_session
     result = await growth.create_experiment(
         experiment=request,
         db=mock_db_session,
-        current_user={"email": "owner@example.com"},
+        current_user=_scoped_user(email="owner@example.com"),
     )
 
     created = mock_db_session.add.call_args[0][0]
@@ -93,7 +99,7 @@ async def test_update_experiment_serializes_uuid_lists_and_resets_run_state(mock
         experiment_id=experiment_id,
         experiment=update,
         db=mock_db_session,
-        current_user={"id": "u"},
+        current_user=_scoped_user(),
     )
 
     assert result is existing
@@ -118,7 +124,7 @@ async def test_update_experiment_rejects_running_experiments(mock_db_session):
             experiment_id=running.id,
             experiment=growth.ExperimentUpdate(name="Nope"),
             db=mock_db_session,
-            current_user={"id": "u"},
+            current_user=_scoped_user(),
         )
 
     assert exc.value.status_code == 400
@@ -148,7 +154,7 @@ async def test_run_experiment_queues_worker_task(monkeypatch, mock_db_session):
         experiment_id=experiment_id,
         business_profile_id=business_profile_id,
         db=mock_db_session,
-        current_user={"id": "u"},
+        current_user=_scoped_user(business_profile_id=str(business_profile_id)),
     )
 
     assert result["success"] is True
@@ -175,7 +181,7 @@ async def test_get_experiment_results_returns_expected_payload(mock_db_session):
     result = await growth.get_experiment_results(
         experiment_id=experiment_id,
         db=mock_db_session,
-        current_user={"id": "u"},
+        current_user=_scoped_user(),
     )
 
     assert result["status"] == ExperimentStatus.COMPLETED.value
@@ -221,7 +227,7 @@ async def test_generate_society_profile_uses_personas_artifacts_signals_and_lead
             regions=["us_west"],
         ),
         db=mock_db_session,
-        current_user={"id": "u"},
+        current_user=_scoped_user(),
     )
 
     assert result["society_node_count"] == 120

@@ -4,6 +4,7 @@ from uuid import uuid4
 from unittest.mock import AsyncMock
 
 import pytest
+from starlette.requests import Request
 
 
 @pytest.mark.asyncio
@@ -26,6 +27,11 @@ async def test_get_bookkeeper_status_counts_new_approved_terminal_shape(monkeypa
         "get_user_role_in_profile",
         AsyncMock(return_value="owner"),
     )
+    monkeypatch.setattr(
+        worker_api,
+        "resolve_authorized_business_scope",
+        AsyncMock(return_value=SimpleNamespace(business_profile_id=uuid4())),
+    )
 
     mock_db_session.execute.side_effect = [
         SimpleNamespace(scalar=lambda: 0),  # pending
@@ -38,6 +44,7 @@ async def test_get_bookkeeper_status_counts_new_approved_terminal_shape(monkeypa
     ]
 
     await worker_api.get_bookkeeper_status(
+        request=Request({"type": "http", "headers": [], "query_string": b""}),
         business_profile_id=uuid4(),
         db=mock_db_session,
         current_user={"id": str(uuid4())},

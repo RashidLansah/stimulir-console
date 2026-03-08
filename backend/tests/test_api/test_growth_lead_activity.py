@@ -16,6 +16,12 @@ class _ScalarOneResult:
         return self._value
 
 
+def _scoped_user(**overrides):
+    base = {"id": "u", "business_profile_id": str(uuid4())}
+    base.update(overrides)
+    return base
+
+
 
 def _build_stub_lead(**overrides):
     now = datetime.utcnow()
@@ -76,7 +82,7 @@ async def test_create_artifact_without_lead_does_not_raise(mock_db_session):
     result = await growth.create_artifact(
         artifact=artifact,
         db=mock_db_session,
-        current_user={"email": "owner@example.com"},
+        current_user=_scoped_user(email="owner@example.com"),
     )
 
     assert result["name"] == "Manual artifact"
@@ -105,7 +111,7 @@ async def test_generate_artifact_for_lead_appends_activity_log(monkeypatch, mock
     result = await growth.generate_artifact(
         request=request,
         db=mock_db_session,
-        current_user={"email": "owner@example.com"},
+        current_user=_scoped_user(email="owner@example.com"),
     )
 
     assert result["lead_name"] == "Neil"

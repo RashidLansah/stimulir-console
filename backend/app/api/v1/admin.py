@@ -193,6 +193,15 @@ def _parse_optional_datetime(value: Any) -> Optional[datetime]:
         return value
     if not isinstance(value, str):
         return None
+    raw = value.strip()
+    if not raw:
+        return None
+    try:
+        if raw.endswith("Z"):
+            raw = f"{raw[:-1]}+00:00"
+        return datetime.fromisoformat(raw)
+    except ValueError:
+        return None
 
 
 def _accountingcli_internal_headers() -> Dict[str, str]:
@@ -347,15 +356,6 @@ async def _match_real_bank_transaction_id(
         return row_id
 
     return None
-    raw = value.strip()
-    if not raw:
-        return None
-    try:
-        if raw.endswith("Z"):
-            raw = f"{raw[:-1]}+00:00"
-        return datetime.fromisoformat(raw)
-    except ValueError:
-        return None
 
 
 async def _fetch_mailcli_connection_snapshots(
