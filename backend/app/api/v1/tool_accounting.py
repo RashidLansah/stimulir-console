@@ -5,13 +5,13 @@ from typing import Any
 from uuid import UUID
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Header, Request
 from fastapi.responses import RedirectResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import deps
-from app.api.v1.business_settings import check_business_access
+from app.api.business_scope import resolve_authorized_business_scope
 from app.core.config import settings
 from app.core.database import get_db
 from app.models.business_settings import BusinessSettings
@@ -87,13 +87,27 @@ async def _is_user_superadmin(db: AsyncSession, user_id: str) -> bool:
     return bool(result.scalar_one_or_none())
 
 
-def _parse_business_profile_uuid(raw_business_profile_id: Any) -> UUID:
-    if not raw_business_profile_id:
-        raise HTTPException(status_code=400, detail="business_profile_id required")
-    try:
-        return UUID(str(raw_business_profile_id))
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail="business_profile_id must be a valid UUID") from exc
+async def _resolve_required_business_profile_id(
+    *,
+    request: Request,
+    x_business_profile_id: str | None,
+    body_business_profile_id: UUID | str | None,
+    db: AsyncSession,
+    current_user: dict,
+    context: str,
+) -> UUID:
+    scope = await resolve_authorized_business_scope(
+        db=db,
+        current_user=current_user,
+        request=request,
+        x_business_profile_id=x_business_profile_id,
+        body_business_profile_id=body_business_profile_id,
+        required=True,
+        context=context,
+    )
+    if scope is None:
+        raise HTTPException(status_code=400, detail=f"business_profile_id is required for {context}")
+    return scope.business_profile_id
 
 
 async def _assert_accounting_provider_access(
@@ -144,13 +158,20 @@ async def _assert_accounting_provider_access(
 async def authorize_url(
     provider: str,
     payload: dict[str, Any],
+    request: Request,
+    x_business_profile_id: str | None = Header(default=None, alias="X-Business-Profile-Id"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user),
 ):
-    business_profile_id = payload.get("business_profile_id")
     referrer_url = payload.get("referrer_url")
-    business_uuid = _parse_business_profile_uuid(business_profile_id)
-    await check_business_access(db, business_uuid, current_user["id"])
+    business_uuid = await _resolve_required_business_profile_id(
+        request=request,
+        x_business_profile_id=x_business_profile_id,
+        body_business_profile_id=payload.get("business_profile_id"),
+        db=db,
+        current_user=current_user,
+        context=f"{provider} accounting authorize",
+    )
     await _assert_accounting_provider_access(db, provider, business_uuid, current_user)
     end_user_id = f"bp:{business_uuid}:u:{current_user['id']}"
     return await _accountingcli_post(
@@ -191,16 +212,25 @@ async def callback(provider: str, request: Request):
 @router.get("/oauth/{provider}/status")
 async def status(
     provider: str,
-    business_profile_id: UUID,
+    request: Request,
+    business_profile_id: UUID | None = None,
+    x_business_profile_id: str | None = Header(default=None, alias="X-Business-Profile-Id"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user),
 ):
-    await check_business_access(db, business_profile_id, current_user["id"])
-    await _assert_accounting_provider_access(db, provider, business_profile_id, current_user)
+    resolved_business_profile_id = await _resolve_required_business_profile_id(
+        request=request,
+        x_business_profile_id=x_business_profile_id,
+        body_business_profile_id=business_profile_id,
+        db=db,
+        current_user=current_user,
+        context=f"{provider} accounting status",
+    )
+    await _assert_accounting_provider_access(db, provider, resolved_business_profile_id, current_user)
     return await _accountingcli_get(
         f"/internal/oauth/{provider}/status",
         params={
-            "business_profile_id": str(business_profile_id),
+            "business_profile_id": str(resolved_business_profile_id),
             "user_id": str(current_user["id"]),
         },
     )
@@ -210,11 +240,19 @@ async def status(
 async def disconnect(
     provider: str,
     payload: dict[str, Any],
+    request: Request,
+    x_business_profile_id: str | None = Header(default=None, alias="X-Business-Profile-Id"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user),
 ):
-    business_uuid = _parse_business_profile_uuid(payload.get("business_profile_id"))
-    await check_business_access(db, business_uuid, current_user["id"])
+    business_uuid = await _resolve_required_business_profile_id(
+        request=request,
+        x_business_profile_id=x_business_profile_id,
+        body_business_profile_id=payload.get("business_profile_id"),
+        db=db,
+        current_user=current_user,
+        context=f"{provider} accounting disconnect",
+    )
     await _assert_accounting_provider_access(db, provider, business_uuid, current_user)
     return await _accountingcli_post(
         f"/internal/oauth/{provider}/disconnect",
@@ -229,12 +267,20 @@ async def disconnect(
 async def trigger_sync(
     provider: str,
     payload: dict[str, Any],
+    request: Request,
+    x_business_profile_id: str | None = Header(default=None, alias="X-Business-Profile-Id"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user),
 ):
-    business_uuid = _parse_business_profile_uuid(payload.get("business_profile_id"))
+    business_uuid = await _resolve_required_business_profile_id(
+        request=request,
+        x_business_profile_id=x_business_profile_id,
+        body_business_profile_id=payload.get("business_profile_id"),
+        db=db,
+        current_user=current_user,
+        context=f"{provider} accounting sync",
+    )
     sync_types = payload.get("sync_types") or ["bank-transactions"]
-    await check_business_access(db, business_uuid, current_user["id"])
     await _assert_accounting_provider_access(db, provider, business_uuid, current_user)
     return await _accountingcli_post(
         f"/internal/sync/{provider}",
@@ -248,16 +294,25 @@ async def trigger_sync(
 
 @router.get("/bank-transactions")
 async def list_bank_transactions(
-    business_profile_id: UUID,
+    request: Request,
     provider: str,
+    business_profile_id: UUID | None = None,
     since: str | None = None,
+    x_business_profile_id: str | None = Header(default=None, alias="X-Business-Profile-Id"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user),
 ):
-    await check_business_access(db, business_profile_id, current_user["id"])
-    await _assert_accounting_provider_access(db, provider, business_profile_id, current_user)
+    resolved_business_profile_id = await _resolve_required_business_profile_id(
+        request=request,
+        x_business_profile_id=x_business_profile_id,
+        body_business_profile_id=business_profile_id,
+        db=db,
+        current_user=current_user,
+        context=f"{provider} bank transactions",
+    )
+    await _assert_accounting_provider_access(db, provider, resolved_business_profile_id, current_user)
     params: dict[str, Any] = {
-        "business_profile_id": str(business_profile_id),
+        "business_profile_id": str(resolved_business_profile_id),
         "provider": provider,
         "user_id": str(current_user["id"]),
     }
@@ -271,16 +326,25 @@ async def list_bank_transactions(
 
 @router.get("/invoices")
 async def list_invoices(
-    business_profile_id: UUID,
+    request: Request,
     provider: str,
+    business_profile_id: UUID | None = None,
     since: str | None = None,
+    x_business_profile_id: str | None = Header(default=None, alias="X-Business-Profile-Id"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user),
 ):
-    await check_business_access(db, business_profile_id, current_user["id"])
-    await _assert_accounting_provider_access(db, provider, business_profile_id, current_user)
+    resolved_business_profile_id = await _resolve_required_business_profile_id(
+        request=request,
+        x_business_profile_id=x_business_profile_id,
+        body_business_profile_id=business_profile_id,
+        db=db,
+        current_user=current_user,
+        context=f"{provider} invoices",
+    )
+    await _assert_accounting_provider_access(db, provider, resolved_business_profile_id, current_user)
     params: dict[str, Any] = {
-        "business_profile_id": str(business_profile_id),
+        "business_profile_id": str(resolved_business_profile_id),
         "provider": provider,
         "user_id": str(current_user["id"]),
     }
@@ -296,13 +360,21 @@ async def list_invoices(
 async def publish_invoice(
     provider: str,
     payload: dict[str, Any],
+    request: Request,
+    x_business_profile_id: str | None = Header(default=None, alias="X-Business-Profile-Id"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user),
 ):
-    business_uuid = _parse_business_profile_uuid(payload.get("business_profile_id"))
+    business_uuid = await _resolve_required_business_profile_id(
+        request=request,
+        x_business_profile_id=x_business_profile_id,
+        body_business_profile_id=payload.get("business_profile_id"),
+        db=db,
+        current_user=current_user,
+        context=f"{provider} invoice publish",
+    )
     publish_payload = payload.get("payload")
     idempotency_key = payload.get("idempotency_key")
-    await check_business_access(db, business_uuid, current_user["id"])
     await _assert_accounting_provider_access(db, provider, business_uuid, current_user)
     if not isinstance(publish_payload, dict) or not publish_payload:
         raise HTTPException(status_code=422, detail="payload must include non-empty 'payload' object")

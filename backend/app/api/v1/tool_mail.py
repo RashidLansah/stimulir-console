@@ -9,14 +9,15 @@ from typing import Any, Optional
 from uuid import UUID
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import PlainTextResponse, RedirectResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import deps
-from app.api.v1.business_settings import check_business_access, is_business_ai_feature_accessible
+from app.api.business_scope import resolve_authorized_business_scope
+from app.api.v1.business_settings import is_business_ai_feature_accessible
 from app.core.config import settings
 from app.core.database import get_db
 from app.models.business_settings import BusinessSettings
@@ -263,6 +264,29 @@ def _extract_mail_owner_user_id(payload: dict[str, Any]) -> Optional[str]:
     return None
 
 
+async def _resolve_required_business_profile_id(
+    *,
+    request: Request,
+    x_business_profile_id: str | None,
+    body_business_profile_id: UUID | str | None,
+    db: AsyncSession,
+    current_user: dict,
+    context: str,
+) -> UUID:
+    scope = await resolve_authorized_business_scope(
+        db=db,
+        current_user=current_user,
+        request=request,
+        x_business_profile_id=x_business_profile_id,
+        body_business_profile_id=body_business_profile_id,
+        required=True,
+        context=context,
+    )
+    if scope is None:
+        raise HTTPException(status_code=400, detail=f"business_profile_id is required for {context}")
+    return scope.business_profile_id
+
+
 async def _mail_status_leaks_cross_user_connection(
     *,
     provider: str,
@@ -341,24 +365,26 @@ async def _assert_mail_provider_access(
 @router.post("/oauth/gmail/authorize-url")
 async def gmail_authorize_url(
     payload: dict[str, Any],
+    request: Request,
+    x_business_profile_id: str | None = Header(default=None, alias="X-Business-Profile-Id"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user),
 ):
-    business_profile_id = payload.get("business_profile_id")
     referrer_url = payload.get("referrer_url")
-    if not business_profile_id:
-        raise HTTPException(status_code=400, detail="business_profile_id required")
-    try:
-        business_uuid = UUID(str(business_profile_id))
-    except Exception:
-        raise HTTPException(status_code=400, detail="business_profile_id must be a valid UUID")
-    await check_business_access(db, business_uuid, current_user["id"])
+    business_uuid = await _resolve_required_business_profile_id(
+        request=request,
+        x_business_profile_id=x_business_profile_id,
+        body_business_profile_id=payload.get("business_profile_id"),
+        db=db,
+        current_user=current_user,
+        context="gmail mail authorize",
+    )
     await _assert_mail_provider_access(db, "gmail", business_uuid, current_user)
 
     out = await _mailcli_post(
         "/internal/oauth/gmail/authorize-url",
         json_body={
-            "business_profile_id": business_profile_id,
+            "business_profile_id": str(business_uuid),
             "user_id": current_user["id"],
             "ownership_scope": MAIL_SCOPE_USER,
             "referrer_url": referrer_url,
@@ -370,24 +396,26 @@ async def gmail_authorize_url(
 @router.post("/oauth/outlook/authorize-url")
 async def outlook_authorize_url(
     payload: dict[str, Any],
+    request: Request,
+    x_business_profile_id: str | None = Header(default=None, alias="X-Business-Profile-Id"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user),
 ):
-    business_profile_id = payload.get("business_profile_id")
     referrer_url = payload.get("referrer_url")
-    if not business_profile_id:
-        raise HTTPException(status_code=400, detail="business_profile_id required")
-    try:
-        business_uuid = UUID(str(business_profile_id))
-    except Exception:
-        raise HTTPException(status_code=400, detail="business_profile_id must be a valid UUID")
-    await check_business_access(db, business_uuid, current_user["id"])
+    business_uuid = await _resolve_required_business_profile_id(
+        request=request,
+        x_business_profile_id=x_business_profile_id,
+        body_business_profile_id=payload.get("business_profile_id"),
+        db=db,
+        current_user=current_user,
+        context="outlook mail authorize",
+    )
     await _assert_mail_provider_access(db, "outlook", business_uuid, current_user)
 
     out = await _mailcli_post(
         "/internal/oauth/outlook/authorize-url",
         json_body={
-            "business_profile_id": business_profile_id,
+            "business_profile_id": str(business_uuid),
             "user_id": current_user["id"],
             "ownership_scope": MAIL_SCOPE_USER,
             "referrer_url": referrer_url,
@@ -399,13 +427,22 @@ async def outlook_authorize_url(
 @router.post("/artifacts/send", response_model=ArtifactEmailSendOut)
 async def send_artifact_email(
     payload: ArtifactEmailSendIn,
+    request: Request,
+    x_business_profile_id: str | None = Header(default=None, alias="X-Business-Profile-Id"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user),
 ):
-    await check_business_access(db, payload.business_profile_id, current_user["id"])
+    resolved_business_profile_id = await _resolve_required_business_profile_id(
+        request=request,
+        x_business_profile_id=x_business_profile_id,
+        body_business_profile_id=payload.business_profile_id,
+        db=db,
+        current_user=current_user,
+        context="artifact email send",
+    )
     can_publish_email = await is_business_ai_feature_accessible(
         db,
-        payload.business_profile_id,
+        resolved_business_profile_id,
         current_user,
         FEATURE_ARTIFACT_PUBLISH_EMAIL,
     )
@@ -447,7 +484,7 @@ async def send_artifact_email(
         result = await _mailcli_post(
             "/internal/mail/send",
             json_body={
-                "business_profile_id": str(payload.business_profile_id),
+                "business_profile_id": str(resolved_business_profile_id),
                 "user_id": str(current_user["id"]),
                 "ownership_scope": MAIL_SCOPE_USER,
                 "to_email": to_email,
@@ -485,25 +522,29 @@ async def send_artifact_email(
 @router.get("/oauth/{provider}/status")
 async def oauth_status(
     provider: str,
-    business_profile_id: str,
+    request: Request,
+    business_profile_id: str | None = None,
+    x_business_profile_id: str | None = Header(default=None, alias="X-Business-Profile-Id"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user),
 ):
     if provider not in {"gmail", "outlook"}:
         raise HTTPException(status_code=400, detail="provider must be gmail|outlook")
-    if not business_profile_id:
-        raise HTTPException(status_code=400, detail="business_profile_id required")
-    try:
-        business_uuid = UUID(str(business_profile_id))
-    except Exception:
-        raise HTTPException(status_code=400, detail="business_profile_id must be a valid UUID")
-    await check_business_access(db, business_uuid, current_user["id"])
+    business_uuid = await _resolve_required_business_profile_id(
+        request=request,
+        x_business_profile_id=x_business_profile_id,
+        body_business_profile_id=business_profile_id,
+        db=db,
+        current_user=current_user,
+        context=f"{provider} mail status",
+    )
+    business_profile_id_str = str(business_uuid)
     await _assert_mail_provider_access(db, provider, business_uuid, current_user)
 
     out = await _mailcli_get(
         f"/internal/oauth/{provider}/status",
         params={
-            "business_profile_id": business_profile_id,
+            "business_profile_id": business_profile_id_str,
             "user_id": str(current_user["id"]),
             "ownership_scope": MAIL_SCOPE_USER,
         },
@@ -524,7 +565,7 @@ async def oauth_status(
             legacy_out = await _mailcli_get(
                 f"/internal/oauth/{provider}/status",
                 params={
-                    "business_profile_id": business_profile_id,
+                    "business_profile_id": business_profile_id_str,
                     "user_id": str(current_user["id"]),
                 },
             )
@@ -544,7 +585,7 @@ async def oauth_status(
                         logger.warning(
                             "Blocked cross-user legacy mail status provider=%s business_profile_id=%s owner_user_id=%s current_user_id=%s",
                             provider,
-                            business_profile_id,
+                            business_profile_id_str,
                             legacy_owner_user_id,
                             current_user_id,
                         )
@@ -557,7 +598,7 @@ async def oauth_status(
                         logger.info(
                             "Recovered legacy mail status provider=%s business_profile_id=%s current_user_id=%s",
                             provider,
-                            business_profile_id,
+                            business_profile_id_str,
                             current_user_id,
                         )
                 elif caller_email and (
@@ -572,14 +613,14 @@ async def oauth_status(
                     logger.info(
                         "Recovered legacy ownerless mail status by email provider=%s business_profile_id=%s current_user_id=%s",
                         provider,
-                        business_profile_id,
+                        business_profile_id_str,
                         current_user_id,
                     )
         except Exception:
             logger.debug(
                 "Legacy mail status probe failed provider=%s business_profile_id=%s",
                 provider,
-                business_profile_id,
+                business_profile_id_str,
             )
 
     if normalized_status == "connected":
@@ -588,7 +629,7 @@ async def oauth_status(
                 logger.warning(
                     "Blocked cross-user mail status provider=%s business_profile_id=%s owner_user_id=%s current_user_id=%s",
                     provider,
-                    business_profile_id,
+                    business_profile_id_str,
                     owner_user_id,
                     current_user_id,
                 )
@@ -603,7 +644,7 @@ async def oauth_status(
         else:
             leaked = await _mail_status_leaks_cross_user_connection(
                 provider=provider,
-                business_profile_id=business_profile_id,
+                business_profile_id=business_profile_id_str,
                 current_user_id=current_user_id,
             )
             if leaked:
@@ -614,7 +655,7 @@ async def oauth_status(
                     logger.warning(
                         "Mail status fallback-to-current-user provider=%s business_profile_id=%s current_user_id=%s",
                         provider,
-                        business_profile_id,
+                        business_profile_id_str,
                         current_user_id,
                     )
                     owner_user_id = current_user_id
@@ -625,7 +666,7 @@ async def oauth_status(
                     logger.warning(
                         "Blocked business-scoped mail status provider=%s business_profile_id=%s current_user_id=%s",
                         provider,
-                        business_profile_id,
+                        business_profile_id_str,
                         current_user_id,
                     )
                     return {
@@ -651,24 +692,26 @@ async def oauth_status(
 async def oauth_disconnect(
     provider: str,
     payload: dict[str, Any],
+    request: Request,
+    x_business_profile_id: str | None = Header(default=None, alias="X-Business-Profile-Id"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user),
 ):
     if provider not in {"gmail", "outlook"}:
         raise HTTPException(status_code=400, detail="provider must be gmail|outlook")
-    business_profile_id = payload.get("business_profile_id")
-    if not business_profile_id:
-        raise HTTPException(status_code=400, detail="business_profile_id required")
-    try:
-        business_uuid = UUID(str(business_profile_id))
-    except Exception:
-        raise HTTPException(status_code=400, detail="business_profile_id must be a valid UUID")
-    await check_business_access(db, business_uuid, current_user["id"])
+    business_uuid = await _resolve_required_business_profile_id(
+        request=request,
+        x_business_profile_id=x_business_profile_id,
+        body_business_profile_id=payload.get("business_profile_id"),
+        db=db,
+        current_user=current_user,
+        context=f"{provider} mail disconnect",
+    )
     await _assert_mail_provider_access(db, provider, business_uuid, current_user)
     out = await _mailcli_post(
         f"/internal/oauth/{provider}/disconnect",
         json_body={
-            "business_profile_id": business_profile_id,
+            "business_profile_id": str(business_uuid),
             "user_id": current_user["id"],
             "ownership_scope": MAIL_SCOPE_USER,
         },

@@ -9,20 +9,18 @@ from urllib.parse import urlencode
 from uuid import UUID
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import RedirectResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import deps
-from app.api.v1.business_settings import check_business_access
+from app.api.business_scope import resolve_authorized_business_scope
 from app.core.config import settings
 from app.core.database import get_db
 from app.models.engineering_oauth import EngineeringOAuthState
 from app.models.engineering_ops import EngineeringIntegrationConfig
-from app.models.task import BusinessProfile
-from app.models.user import User
 from app.services.integration_crypto import encrypt_secret, has_configured_key
 
 logger = logging.getLogger(__name__)
@@ -34,14 +32,6 @@ Provider = Literal["github_mcp", "linear_mcp", "notion_mcp"]
 class OAuthStartResponse(BaseModel):
     auth_url: str
     state: str
-
-
-async def _require_business_exists(db: AsyncSession, business_profile_id: UUID) -> BusinessProfile:
-    result = await db.execute(select(BusinessProfile).where(BusinessProfile.id == business_profile_id))
-    profile = result.scalar_one_or_none()
-    if not profile:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Business profile not found")
-    return profile
 
 
 async def _get_or_create_config(
@@ -86,23 +76,27 @@ def _current_user_uuid(current_user: dict) -> UUID:
         raise HTTPException(status_code=401, detail="Invalid authenticated user id") from exc
 
 
-async def _assert_business_access_or_superadmin(
+async def _resolve_required_business_profile_id(
+    *,
+    request: Request,
+    x_business_profile_id: str | None,
+    business_profile_id: UUID | str | None,
     db: AsyncSession,
-    business_profile_id: UUID,
     current_user: dict,
-) -> None:
-    try:
-        await check_business_access(db, business_profile_id, str(current_user.get("id") or ""))
-        return
-    except HTTPException as exc:
-        if exc.status_code not in (status.HTTP_403_FORBIDDEN, status.HTTP_401_UNAUTHORIZED):
-            raise
-        user_id = _current_user_uuid(current_user)
-        result = await db.execute(select(User.is_superadmin).where(User.id == user_id))
-        if bool(result.scalar_one_or_none()):
-            await _require_business_exists(db, business_profile_id)
-            return
-        raise
+    context: str,
+) -> UUID:
+    scope = await resolve_authorized_business_scope(
+        db=db,
+        current_user=current_user,
+        request=request,
+        x_business_profile_id=x_business_profile_id,
+        body_business_profile_id=business_profile_id,
+        required=True,
+        context=context,
+    )
+    if scope is None:
+        raise HTTPException(status_code=400, detail=f"business_profile_id is required for {context}")
+    return scope.business_profile_id
 
 
 def _callback_url(provider: str) -> str:
@@ -124,17 +118,26 @@ def _frontend_callback_redirect(provider: str, ok: bool, error: Optional[str] = 
 async def start_oauth(
     business_profile_id: UUID,
     provider: Provider,
+    request: Request,
+    x_business_profile_id: str | None = Header(default=None, alias="X-Business-Profile-Id"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user),
 ):
     if not has_configured_key():
         raise HTTPException(status_code=400, detail="INTEGRATION_ENCRYPTION_KEY is not configured")
-    await _assert_business_access_or_superadmin(db, business_profile_id, current_user)
+    resolved_business_profile_id = await _resolve_required_business_profile_id(
+        request=request,
+        x_business_profile_id=x_business_profile_id,
+        business_profile_id=business_profile_id,
+        db=db,
+        current_user=current_user,
+        context=f"engineering oauth start for {provider}",
+    )
 
     created_by = _current_user_uuid(current_user)
     await _get_or_create_config(
         db,
-        business_profile_id=business_profile_id,
+        business_profile_id=resolved_business_profile_id,
         provider=provider,
         owner_user_id=created_by,
         created_by=created_by,
@@ -144,7 +147,7 @@ async def start_oauth(
     row = EngineeringOAuthState(
         state=state_token,
         provider=provider,
-        business_profile_id=business_profile_id,
+        business_profile_id=resolved_business_profile_id,
         created_by=created_by,
     )
     db.add(row)

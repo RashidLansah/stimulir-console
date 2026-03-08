@@ -21,19 +21,20 @@ import html
 from typing import Any, Dict, List, Literal, Optional
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.api import deps
+from app.api.business_scope import resolve_authorized_business_scope
 from app.core.database import get_db
 from app.models.engineering_ops import EngineeringIntegrationConfig
 from app.services.integration_crypto import decrypt_secret, has_configured_key
 from app.services.notion_mcp import NotionMCPClient
 from app.services.growth_llm import get_growth_llm
-from app.api.v1.business_settings import check_business_access, is_business_ai_feature_accessible
+from app.api.v1.business_settings import is_business_ai_feature_accessible
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/notion", tags=["notion"])
@@ -273,17 +274,49 @@ def _decrypted_token(cfg: EngineeringIntegrationConfig) -> str:
     return decrypt_secret(cfg.token_encrypted)
 
 
+async def _resolve_required_business_profile_id(
+    *,
+    request: Request,
+    x_business_profile_id: str | None,
+    body_business_profile_id: UUID | str | None,
+    db: AsyncSession,
+    current_user: dict,
+    context: str,
+) -> UUID:
+    scope = await resolve_authorized_business_scope(
+        db=db,
+        current_user=current_user,
+        request=request,
+        x_business_profile_id=x_business_profile_id,
+        body_business_profile_id=body_business_profile_id,
+        required=True,
+        context=context,
+    )
+    if scope is None:
+        raise HTTPException(status_code=400, detail=f"business_profile_id is required for {context}")
+    return scope.business_profile_id
+
+
 @router.get("/capabilities", response_model=CapabilitiesOut)
 async def notion_capabilities(
-    business_profile_id: UUID,
+    request: Request,
+    business_profile_id: UUID | None = None,
+    x_business_profile_id: str | None = Header(default=None, alias="X-Business-Profile-Id"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user),
 ):
     owner_user_id = _current_user_uuid(current_user)
-    await check_business_access(db, business_profile_id, current_user["id"])
+    resolved_business_profile_id = await _resolve_required_business_profile_id(
+        request=request,
+        x_business_profile_id=x_business_profile_id,
+        body_business_profile_id=business_profile_id,
+        db=db,
+        current_user=current_user,
+        context="notion capabilities",
+    )
     cfg = await _get_notion_integration(
         db,
-        business_profile_id=business_profile_id,
+        business_profile_id=resolved_business_profile_id,
         owner_user_id=owner_user_id,
     )
     if not cfg:
@@ -300,15 +333,24 @@ async def notion_capabilities(
 @router.post("/destinations/search", response_model=DestinationSearchOut)
 async def search_destinations(
     payload: DestinationSearchIn,
+    request: Request,
+    x_business_profile_id: str | None = Header(default=None, alias="X-Business-Profile-Id"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user),
 ):
     owner_user_id = _current_user_uuid(current_user)
-    await check_business_access(db, payload.business_profile_id, current_user["id"])
+    resolved_business_profile_id = await _resolve_required_business_profile_id(
+        request=request,
+        x_business_profile_id=x_business_profile_id,
+        body_business_profile_id=payload.business_profile_id,
+        db=db,
+        current_user=current_user,
+        context="notion destination search",
+    )
 
     cfg = await _get_notion_integration(
         db,
-        business_profile_id=payload.business_profile_id,
+        business_profile_id=resolved_business_profile_id,
         owner_user_id=owner_user_id,
     )
     if not cfg or not cfg.enabled:
@@ -368,15 +410,24 @@ async def search_destinations(
 @router.put("/destinations/default", response_model=SetDefaultOut)
 async def set_default_destination(
     payload: SetDefaultIn,
+    request: Request,
+    x_business_profile_id: str | None = Header(default=None, alias="X-Business-Profile-Id"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user),
 ):
     owner_user_id = _current_user_uuid(current_user)
-    await check_business_access(db, payload.business_profile_id, current_user["id"])
+    resolved_business_profile_id = await _resolve_required_business_profile_id(
+        request=request,
+        x_business_profile_id=x_business_profile_id,
+        body_business_profile_id=payload.business_profile_id,
+        db=db,
+        current_user=current_user,
+        context="notion default destination update",
+    )
 
     cfg = await _get_notion_integration(
         db,
-        business_profile_id=payload.business_profile_id,
+        business_profile_id=resolved_business_profile_id,
         owner_user_id=owner_user_id,
     )
     if not cfg:
@@ -412,15 +463,24 @@ def _suggest_query(instruction: str) -> str:
 @router.post("/actions/propose", response_model=ProposeOut)
 async def propose_action(
     payload: ProposeIn,
+    request: Request,
+    x_business_profile_id: str | None = Header(default=None, alias="X-Business-Profile-Id"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user),
 ):
     owner_user_id = _current_user_uuid(current_user)
-    await check_business_access(db, payload.business_profile_id, current_user["id"])
+    resolved_business_profile_id = await _resolve_required_business_profile_id(
+        request=request,
+        x_business_profile_id=x_business_profile_id,
+        body_business_profile_id=payload.business_profile_id,
+        db=db,
+        current_user=current_user,
+        context="notion action proposal",
+    )
 
     cfg = await _get_notion_integration(
         db,
-        business_profile_id=payload.business_profile_id,
+        business_profile_id=resolved_business_profile_id,
         owner_user_id=owner_user_id,
     )
     if not cfg or not cfg.enabled:
@@ -870,17 +930,26 @@ def _coerce_properties_for_database(db_schema: Dict[str, Any], raw: Any) -> Dict
 @router.post("/actions/execute", response_model=ExecuteOut)
 async def execute_action(
     payload: ExecuteIn,
+    request: Request,
+    x_business_profile_id: str | None = Header(default=None, alias="X-Business-Profile-Id"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user),
 ):
     owner_user_id = _current_user_uuid(current_user)
-    await check_business_access(db, payload.business_profile_id, current_user["id"])
+    resolved_business_profile_id = await _resolve_required_business_profile_id(
+        request=request,
+        x_business_profile_id=x_business_profile_id,
+        body_business_profile_id=payload.business_profile_id,
+        db=db,
+        current_user=current_user,
+        context="notion action execution",
+    )
     if not payload.confirmed:
         return ExecuteOut(success=False, error="Confirmation required")
 
     cfg = await _get_notion_integration(
         db,
-        business_profile_id=payload.business_profile_id,
+        business_profile_id=resolved_business_profile_id,
         owner_user_id=owner_user_id,
     )
     if not cfg or not cfg.enabled:
@@ -970,15 +1039,24 @@ async def execute_action(
 @router.post("/artifacts/publish", response_model=PublishArtifactOut)
 async def publish_artifact(
     payload: PublishArtifactIn,
+    request: Request,
+    x_business_profile_id: str | None = Header(default=None, alias="X-Business-Profile-Id"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user),
 ):
     """Deterministically publish a chat artifact to the configured Notion destination."""
     owner_user_id = _current_user_uuid(current_user)
-    await check_business_access(db, payload.business_profile_id, current_user["id"])
+    resolved_business_profile_id = await _resolve_required_business_profile_id(
+        request=request,
+        x_business_profile_id=x_business_profile_id,
+        body_business_profile_id=payload.business_profile_id,
+        db=db,
+        current_user=current_user,
+        context="notion artifact publish",
+    )
     can_publish_notion = await is_business_ai_feature_accessible(
         db,
-        payload.business_profile_id,
+        resolved_business_profile_id,
         current_user,
         FEATURE_ARTIFACT_PUBLISH_NOTION,
     )
@@ -990,7 +1068,7 @@ async def publish_artifact(
 
     cfg = await _get_notion_integration(
         db,
-        business_profile_id=payload.business_profile_id,
+        business_profile_id=resolved_business_profile_id,
         owner_user_id=owner_user_id,
     )
     if not cfg or not cfg.enabled:

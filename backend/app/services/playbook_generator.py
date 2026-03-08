@@ -538,7 +538,10 @@ async def create_or_update_playbook(
         # Check for existing playbook
         result = await session.execute(
             select(GrowthPlaybook)
-            .where(GrowthPlaybook.icp_id == icp_id)
+            .where(
+                GrowthPlaybook.icp_id == icp_id,
+                GrowthPlaybook.business_profile_id == icp.business_profile_id,
+            )
             .order_by(GrowthPlaybook.version.desc())
             .limit(1)
         )
@@ -549,6 +552,7 @@ async def create_or_update_playbook(
         
         playbook = GrowthPlaybook(
             icp_id=icp_id,
+            business_profile_id=icp.business_profile_id,
             name=name or f"{icp.name} Playbook v{new_version}",
             description=f"AI-generated playbook for {icp.name}",
             value_props=content.get("value_props", []),

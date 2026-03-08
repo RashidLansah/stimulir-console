@@ -70,6 +70,8 @@ locals {
 
   runtime_env_base = {
     AWS_REGION                                    = var.aws_region
+    APP_VERSION                                   = trimspace(var.release_version) != "" ? trimspace(var.release_version) : var.image_tag
+    APP_COMMIT                                    = trimspace(var.release_commit) != "" ? trimspace(var.release_commit) : var.image_tag
     AWS_SES_FROM_EMAIL                            = "hello@stimulir.com"
     AWS_SES_FROM_NAME                             = "Stimulir Team"
     CONSOLE_PUBLIC_ORIGIN                         = var.enable_custom_domains ? "https://${local.app_domain}" : "https://${module.cloudfront.distribution_domain_name}"

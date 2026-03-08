@@ -2,7 +2,9 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Alert,
   ActivityIndicator,
+  KeyboardAvoidingView,
   Modal,
+  Platform,
   Pressable,
   RefreshControl,
   SafeAreaView,
@@ -17,13 +19,17 @@ import {
 } from 'react-native';
 
 import {
+  createGrowthIcp,
+  createGrowthLead,
   createGrowthExperiment,
+  createGrowthPlaybook,
   createGrowthProject,
   createGrowthTopic,
   fetchAllTasks,
   fetchGrowthArtifacts,
   fetchBookkeeperWorkerStatus,
   fetchIngestionWorkerStatus,
+  fetchGrowthIcps,
   fetchGrowthLeadsPage,
   fetchGrowthExperiments,
   fetchGrowthExperimentResults,
@@ -34,7 +40,9 @@ import {
   fetchGrowthTopics,
   fetchGrowthWorkerActivity,
   fetchResearchWorkerStatus,
+  generateGrowthIcp,
   generateGrowthExperimentSociety,
+  generateGrowthPlaybook,
   runGrowthExperiment,
   runGrowthRadar,
   updateGrowthExperiment,
@@ -46,6 +54,7 @@ import {
 import type {
   GrowthArtifact,
   GrowthExperiment,
+  GrowthICP,
   GrowthLead,
   GrowthPersona,
   GrowthPlaybook,
@@ -106,6 +115,53 @@ type ExperimentFormState = {
   societyNodeCount: number;
   personaDistribution: Record<string, number>;
   platformWeights: Record<string, number>;
+};
+
+type LeadFormState = {
+  name: string;
+  title: string;
+  companyName: string;
+  companyUrl: string;
+  email: string;
+  linkedinUrl: string;
+  notes: string;
+  tagsText: string;
+  icpId: string;
+};
+
+type IcpFormState = {
+  name: string;
+  description: string;
+  industriesText: string;
+  companySizesText: string;
+  titlesText: string;
+  techStackText: string;
+  triggerSignalsText: string;
+  regionsText: string;
+};
+
+type IcpGenerateFormState = {
+  description: string;
+  productContext: string;
+  industryFocus: string;
+};
+
+type PlaybookFormState = {
+  name: string;
+  description: string;
+  icpId: string;
+  positioningStatement: string;
+  tagline: string;
+  valuePropsText: string;
+  objectionHandlersText: string;
+  proofPointsText: string;
+  discoveryQuestionsText: string;
+};
+
+type PlaybookGenerateFormState = {
+  icpId: string;
+  name: string;
+  competitorsText: string;
 };
 
 type EngineeringSnapshot = {
@@ -216,6 +272,53 @@ const DEFAULT_EXPERIMENT_FORM: ExperimentFormState = {
   platformWeights: {},
 };
 
+const DEFAULT_LEAD_FORM: LeadFormState = {
+  name: '',
+  title: '',
+  companyName: '',
+  companyUrl: '',
+  email: '',
+  linkedinUrl: '',
+  notes: '',
+  tagsText: '',
+  icpId: '',
+};
+
+const DEFAULT_ICP_FORM: IcpFormState = {
+  name: '',
+  description: '',
+  industriesText: '',
+  companySizesText: '',
+  titlesText: '',
+  techStackText: '',
+  triggerSignalsText: '',
+  regionsText: '',
+};
+
+const DEFAULT_ICP_GENERATE_FORM: IcpGenerateFormState = {
+  description: '',
+  productContext: '',
+  industryFocus: '',
+};
+
+const DEFAULT_PLAYBOOK_FORM: PlaybookFormState = {
+  name: '',
+  description: '',
+  icpId: '',
+  positioningStatement: '',
+  tagline: '',
+  valuePropsText: '',
+  objectionHandlersText: '',
+  proofPointsText: '',
+  discoveryQuestionsText: '',
+};
+
+const DEFAULT_PLAYBOOK_GENERATE_FORM: PlaybookGenerateFormState = {
+  icpId: '',
+  name: '',
+  competitorsText: '',
+};
+
 function formatAgo(ts?: string | null) {
   if (!ts) return 'No heartbeat';
   const now = Date.now();
@@ -293,6 +396,53 @@ function getApiErrorMessage(err: any, fallback: string) {
   const message = err?.response?.data?.message || err?.message;
   if (typeof message === 'string' && message.trim()) return message.trim();
   return fallback;
+}
+
+function splitMultiValueText(text: string) {
+  return text
+    .split(/[\n,]/)
+    .map((value) => value.trim())
+    .filter(Boolean);
+}
+
+function parseValueProps(text: string): Array<Record<string, unknown>> {
+  return text
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => {
+      const [headlineRaw, ...rest] = line.split('|');
+      const headline = headlineRaw.trim();
+      const description = rest.join('|').trim();
+      return description ? { headline, description } : { headline };
+    });
+}
+
+function parseObjectionHandlers(text: string): Record<string, string> {
+  return text
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .reduce((acc, line) => {
+      const [objectionRaw, ...rest] = line.split('|');
+      const objection = objectionRaw.trim();
+      if (!objection) return acc;
+      acc[objection] = rest.join('|').trim();
+      return acc;
+    }, {} as Record<string, string>);
+}
+
+function parseProofPoints(text: string): Array<Record<string, unknown>> {
+  return text
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => {
+      const [typeRaw, ...rest] = line.split('|');
+      const type = typeRaw.trim();
+      const content = rest.join('|').trim();
+      return content ? { type, content } : { content: type };
+    });
 }
 
 function toExperimentFormState(experiment: GrowthExperiment): ExperimentFormState {
@@ -526,6 +676,7 @@ export function LiveScreen() {
   const [growth, setGrowth] = useState<GrowthWorkerActivity | null>(null);
   const [engineeringTasks, setEngineeringTasks] = useState<Task[]>([]);
   const [growthSignals, setGrowthSignals] = useState<GrowthSignal[]>([]);
+  const [growthIcps, setGrowthIcps] = useState<GrowthICP[]>([]);
   const [growthLeads, setGrowthLeads] = useState<GrowthLead[]>([]);
   const [growthArtifacts, setGrowthArtifacts] = useState<GrowthArtifact[]>([]);
   const [growthPersonas, setGrowthPersonas] = useState<GrowthPersona[]>([]);
@@ -546,6 +697,21 @@ export function LiveScreen() {
   const [savingExperiment, setSavingExperiment] = useState(false);
   const [generatingExperimentSociety, setGeneratingExperimentSociety] = useState(false);
   const [experimentForm, setExperimentForm] = useState<ExperimentFormState>(DEFAULT_EXPERIMENT_FORM);
+  const [leadModalOpen, setLeadModalOpen] = useState(false);
+  const [savingLead, setSavingLead] = useState(false);
+  const [leadForm, setLeadForm] = useState<LeadFormState>(DEFAULT_LEAD_FORM);
+  const [icpModalOpen, setIcpModalOpen] = useState(false);
+  const [savingIcp, setSavingIcp] = useState(false);
+  const [icpForm, setIcpForm] = useState<IcpFormState>(DEFAULT_ICP_FORM);
+  const [icpGenerateModalOpen, setIcpGenerateModalOpen] = useState(false);
+  const [generatingIcp, setGeneratingIcp] = useState(false);
+  const [icpGenerateForm, setIcpGenerateForm] = useState<IcpGenerateFormState>(DEFAULT_ICP_GENERATE_FORM);
+  const [playbookModalOpen, setPlaybookModalOpen] = useState(false);
+  const [savingPlaybook, setSavingPlaybook] = useState(false);
+  const [playbookForm, setPlaybookForm] = useState<PlaybookFormState>(DEFAULT_PLAYBOOK_FORM);
+  const [playbookGenerateModalOpen, setPlaybookGenerateModalOpen] = useState(false);
+  const [generatingPlaybook, setGeneratingPlaybook] = useState(false);
+  const [playbookGenerateForm, setPlaybookGenerateForm] = useState<PlaybookGenerateFormState>(DEFAULT_PLAYBOOK_GENERATE_FORM);
   const [resultsExperiment, setResultsExperiment] = useState<GrowthExperiment | null>(null);
   const [resultsTab, setResultsTab] = useState<ExperimentResultsTab>('overview');
   const [resultsPayload, setResultsPayload] = useState<Record<string, unknown> | null>(null);
@@ -640,6 +806,18 @@ export function LiveScreen() {
             created_at: task.created_at || new Date().toISOString(),
           }))
         );
+        setGrowthIcps([
+          {
+            id: 'fixture-icp-1',
+            name: 'Mid-Market B2B Finance Leader',
+            description: 'Finance operators with painful month-end close and audit workflows.',
+            industries: ['SaaS', 'Fintech'],
+            company_sizes: ['50-250', '250-1000'],
+            titles: ['CFO', 'Head of Accounting'],
+            trigger_signals: ['manual close', 'revenue recognition'],
+            regions: ['us_west', 'us_east'],
+          },
+        ]);
         setGrowthLeads([
           {
             id: 'fixture-lead-1',
@@ -728,6 +906,7 @@ export function LiveScreen() {
         setSelectedGrowthProjectId('fixture-project');
       } else {
         setGrowthSignals([]);
+        setGrowthIcps([]);
         setGrowthLeads([]);
         setGrowthArtifacts([]);
         setGrowthPersonas([]);
@@ -748,6 +927,7 @@ export function LiveScreen() {
         setGrowth(null);
         setEngineeringTasks([]);
         setGrowthSignals([]);
+        setGrowthIcps([]);
         setGrowthLeads([]);
         setGrowthArtifacts([]);
         setGrowthPersonas([]);
@@ -760,9 +940,10 @@ export function LiveScreen() {
         return;
       }
 
-      const [activity, signals, leads, artifacts, personas, projects, experiments, activePlaybooksRows, archivedPlaybookRows] = await Promise.all([
+      const [activity, signals, icps, leads, artifacts, personas, projects, experiments, activePlaybooksRows, archivedPlaybookRows] = await Promise.all([
         fetchGrowthWorkerActivity({ businessProfileId: selectedProfileId }),
         fetchGrowthSignalsPage({ stage: 'signal', limit: 30, offset: 0, businessProfileId: selectedProfileId }),
+        fetchGrowthIcps({ activeOnly: true, businessProfileId: selectedProfileId }).catch(() => []),
         fetchGrowthLeadsPage({ limit: 30, offset: 0, businessProfileId: selectedProfileId }),
         fetchGrowthArtifacts({ businessProfileId: selectedProfileId }).catch(() => []),
         fetchGrowthPersonas({ includeDefaults: true, businessProfileId: selectedProfileId }).catch(() => []),
@@ -772,9 +953,11 @@ export function LiveScreen() {
         fetchGrowthPlaybooks({ status: 'archived', businessProfileId: selectedProfileId }).catch(() => []),
       ]);
       const scopedSignals = filterGrowthRowsByProfile(signals || [], selectedProfileId);
+      const scopedIcps = filterGrowthRowsByProfile(icps || [], selectedProfileId);
       const scopedLeads = filterGrowthRowsByProfile(leads || [], selectedProfileId);
       setGrowth(activity);
       setGrowthSignals(scopedSignals);
+      setGrowthIcps(scopedIcps);
       setGrowthLeads(scopedLeads);
       setGrowthArtifacts(artifacts || []);
       setGrowthPersonas(personas || []);
@@ -805,6 +988,7 @@ export function LiveScreen() {
         setGrowth(null);
         setEngineeringTasks([]);
         setGrowthSignals([]);
+        setGrowthIcps([]);
         setGrowthLeads([]);
         setGrowthArtifacts([]);
         setGrowthPersonas([]);
@@ -824,6 +1008,7 @@ export function LiveScreen() {
       setIngestion(null);
       setGrowth(null);
       setGrowthSignals([]);
+      setGrowthIcps([]);
       setGrowthLeads([]);
       setGrowthArtifacts([]);
       setGrowthPersonas([]);
@@ -842,6 +1027,7 @@ export function LiveScreen() {
       setGrowth(null);
       setEngineeringTasks([]);
       setGrowthSignals([]);
+      setGrowthIcps([]);
       setGrowthLeads([]);
       setGrowthArtifacts([]);
       setGrowthPersonas([]);
@@ -891,6 +1077,7 @@ export function LiveScreen() {
     }
     setGrowth(null);
     setGrowthSignals([]);
+    setGrowthIcps([]);
     setGrowthLeads([]);
     setGrowthArtifacts([]);
     setGrowthPersonas([]);
@@ -1166,6 +1353,70 @@ export function LiveScreen() {
     });
   }, []);
 
+  const openLeadModal = useCallback(() => {
+    setLeadForm({
+      ...DEFAULT_LEAD_FORM,
+      icpId: growthIcps[0]?.id || '',
+    });
+    setLeadModalOpen(true);
+  }, [growthIcps]);
+
+  const closeLeadModal = useCallback(() => {
+    setLeadModalOpen(false);
+    setSavingLead(false);
+    setLeadForm(DEFAULT_LEAD_FORM);
+  }, []);
+
+  const openIcpModal = useCallback(() => {
+    setIcpForm(DEFAULT_ICP_FORM);
+    setIcpModalOpen(true);
+  }, []);
+
+  const closeIcpModal = useCallback(() => {
+    setIcpModalOpen(false);
+    setSavingIcp(false);
+    setIcpForm(DEFAULT_ICP_FORM);
+  }, []);
+
+  const openIcpGenerateModal = useCallback(() => {
+    setIcpGenerateForm(DEFAULT_ICP_GENERATE_FORM);
+    setIcpGenerateModalOpen(true);
+  }, []);
+
+  const closeIcpGenerateModal = useCallback(() => {
+    setIcpGenerateModalOpen(false);
+    setGeneratingIcp(false);
+    setIcpGenerateForm(DEFAULT_ICP_GENERATE_FORM);
+  }, []);
+
+  const openPlaybookModal = useCallback(() => {
+    setPlaybookForm({
+      ...DEFAULT_PLAYBOOK_FORM,
+      icpId: growthIcps[0]?.id || '',
+    });
+    setPlaybookModalOpen(true);
+  }, [growthIcps]);
+
+  const closePlaybookModal = useCallback(() => {
+    setPlaybookModalOpen(false);
+    setSavingPlaybook(false);
+    setPlaybookForm(DEFAULT_PLAYBOOK_FORM);
+  }, []);
+
+  const openPlaybookGenerateModal = useCallback(() => {
+    setPlaybookGenerateForm({
+      ...DEFAULT_PLAYBOOK_GENERATE_FORM,
+      icpId: growthIcps[0]?.id || '',
+    });
+    setPlaybookGenerateModalOpen(true);
+  }, [growthIcps]);
+
+  const closePlaybookGenerateModal = useCallback(() => {
+    setPlaybookGenerateModalOpen(false);
+    setGeneratingPlaybook(false);
+    setPlaybookGenerateForm(DEFAULT_PLAYBOOK_GENERATE_FORM);
+  }, []);
+
   const toggleExperimentArtifact = useCallback((artifactId: string) => {
     setExperimentForm((prev) => ({
       ...prev,
@@ -1314,6 +1565,160 @@ export function LiveScreen() {
       setSavingExperiment(false);
     }
   }, [closeExperimentModal, editingExperimentId, experimentForm, onRefresh]);
+
+  const saveLead = useCallback(async () => {
+    if (!selectedProfileId) {
+      Alert.alert('Select a business profile', 'Choose a business profile before creating a lead.');
+      return;
+    }
+    if (!leadForm.name.trim() && !leadForm.companyName.trim() && !leadForm.email.trim()) {
+      Alert.alert('Lead details required', 'Add at least a lead name, company name, or email.');
+      return;
+    }
+
+    setSavingLead(true);
+    try {
+      await createGrowthLead({
+        name: leadForm.name.trim() || undefined,
+        title: leadForm.title.trim() || undefined,
+        company_name: leadForm.companyName.trim() || undefined,
+        company_url: leadForm.companyUrl.trim() || undefined,
+        email: leadForm.email.trim() || undefined,
+        linkedin_url: leadForm.linkedinUrl.trim() || undefined,
+        notes: leadForm.notes.trim() || undefined,
+        tags: splitMultiValueText(leadForm.tagsText),
+        icp_id: leadForm.icpId || undefined,
+        businessProfileId: selectedProfileId,
+      });
+      closeLeadModal();
+      await onRefresh();
+    } catch (err: any) {
+      Alert.alert('Create Lead failed', getApiErrorMessage(err, 'Unable to create lead'));
+    } finally {
+      setSavingLead(false);
+    }
+  }, [closeLeadModal, leadForm, onRefresh, selectedProfileId]);
+
+  const saveIcp = useCallback(async () => {
+    if (!selectedProfileId) {
+      Alert.alert('Select a business profile', 'Choose a business profile before creating an ICP.');
+      return;
+    }
+    if (!icpForm.name.trim()) {
+      Alert.alert('ICP name required', 'Add a name for the ICP.');
+      return;
+    }
+
+    setSavingIcp(true);
+    try {
+      await createGrowthIcp({
+        name: icpForm.name.trim(),
+        description: icpForm.description.trim() || undefined,
+        industries: splitMultiValueText(icpForm.industriesText),
+        company_sizes: splitMultiValueText(icpForm.companySizesText),
+        titles: splitMultiValueText(icpForm.titlesText),
+        tech_stack: splitMultiValueText(icpForm.techStackText),
+        trigger_signals: splitMultiValueText(icpForm.triggerSignalsText),
+        regions: splitMultiValueText(icpForm.regionsText),
+        businessProfileId: selectedProfileId,
+      });
+      closeIcpModal();
+      await onRefresh();
+    } catch (err: any) {
+      Alert.alert('Create ICP failed', getApiErrorMessage(err, 'Unable to create ICP'));
+    } finally {
+      setSavingIcp(false);
+    }
+  }, [closeIcpModal, icpForm, onRefresh, selectedProfileId]);
+
+  const saveGeneratedIcp = useCallback(async () => {
+    if (!selectedProfileId) {
+      Alert.alert('Select a business profile', 'Choose a business profile before generating an ICP.');
+      return;
+    }
+    if (!icpGenerateForm.description.trim()) {
+      Alert.alert('Description required', 'Describe the target customer before generating an ICP.');
+      return;
+    }
+
+    setGeneratingIcp(true);
+    try {
+      await generateGrowthIcp({
+        description: icpGenerateForm.description.trim(),
+        product_context: icpGenerateForm.productContext.trim() || undefined,
+        industry_focus: icpGenerateForm.industryFocus.trim() || undefined,
+        businessProfileId: selectedProfileId,
+      });
+      closeIcpGenerateModal();
+      await onRefresh();
+    } catch (err: any) {
+      Alert.alert('Generate ICP failed', getApiErrorMessage(err, 'Unable to generate ICP'));
+    } finally {
+      setGeneratingIcp(false);
+    }
+  }, [closeIcpGenerateModal, icpGenerateForm, onRefresh, selectedProfileId]);
+
+  const savePlaybook = useCallback(async () => {
+    if (!selectedProfileId) {
+      Alert.alert('Select a business profile', 'Choose a business profile before creating a playbook.');
+      return;
+    }
+    if (!playbookForm.name.trim()) {
+      Alert.alert('Playbook name required', 'Add a name for the playbook.');
+      return;
+    }
+
+    setSavingPlaybook(true);
+    try {
+      await createGrowthPlaybook({
+        name: playbookForm.name.trim(),
+        description: playbookForm.description.trim() || undefined,
+        icp_id: playbookForm.icpId || undefined,
+        positioning_statement: playbookForm.positioningStatement.trim() || undefined,
+        tagline: playbookForm.tagline.trim() || undefined,
+        value_props: parseValueProps(playbookForm.valuePropsText),
+        objection_handlers: parseObjectionHandlers(playbookForm.objectionHandlersText),
+        proof_points: parseProofPoints(playbookForm.proofPointsText),
+        discovery_questions: splitMultiValueText(playbookForm.discoveryQuestionsText),
+        businessProfileId: selectedProfileId,
+      });
+      setPlaybookViewMode('active');
+      closePlaybookModal();
+      await onRefresh();
+    } catch (err: any) {
+      Alert.alert('Create Playbook failed', getApiErrorMessage(err, 'Unable to create playbook'));
+    } finally {
+      setSavingPlaybook(false);
+    }
+  }, [closePlaybookModal, onRefresh, playbookForm, selectedProfileId]);
+
+  const saveGeneratedPlaybook = useCallback(async () => {
+    if (!selectedProfileId) {
+      Alert.alert('Select a business profile', 'Choose a business profile before generating a playbook.');
+      return;
+    }
+    if (!playbookGenerateForm.icpId) {
+      Alert.alert('ICP required', 'Select an ICP before generating a playbook.');
+      return;
+    }
+
+    setGeneratingPlaybook(true);
+    try {
+      await generateGrowthPlaybook({
+        icp_id: playbookGenerateForm.icpId,
+        name: playbookGenerateForm.name.trim() || undefined,
+        competitors: splitMultiValueText(playbookGenerateForm.competitorsText),
+        businessProfileId: selectedProfileId,
+      });
+      setPlaybookViewMode('active');
+      closePlaybookGenerateModal();
+      await onRefresh();
+    } catch (err: any) {
+      Alert.alert('Generate Playbook failed', getApiErrorMessage(err, 'Unable to generate playbook'));
+    } finally {
+      setGeneratingPlaybook(false);
+    }
+  }, [closePlaybookGenerateModal, onRefresh, playbookGenerateForm, selectedProfileId]);
 
   const filteredGrowthTopics = useMemo(() => {
     const needle = topicSearchQuery.trim().toLowerCase();
@@ -2270,7 +2675,7 @@ export function LiveScreen() {
                   <Text style={styles.growthPanelTitle}>Lead Discovery</Text>
                   <Text style={styles.growthPanelSub}>Manage ICPs and discover qualified leads</Text>
 
-                  <TouchableOpacity style={styles.darkButton}>
+                  <TouchableOpacity style={styles.darkButton} onPress={openLeadModal}>
                     <Icon name="plus" size={14} color={colors.primaryForeground} />
                     <Text style={styles.darkButtonText}>Add Lead</Text>
                   </TouchableOpacity>
@@ -2279,11 +2684,13 @@ export function LiveScreen() {
                     <View style={styles.leadIcpHeader}>
                       <Text style={styles.leadIcpTitle}>Ideal Customer Profiles</Text>
                       <View style={styles.leadIcpActions}>
-                        <TouchableOpacity style={styles.generateAiButton}>
+                        <TouchableOpacity style={styles.generateAiButton} onPress={openIcpGenerateModal}>
                           <Icon name="zap" size={12} color={colors.primaryForeground} />
                           <Text style={styles.generateAiText}>Generate with AI</Text>
                         </TouchableOpacity>
-                        <Text style={styles.manualText}>+ Manual</Text>
+                        <TouchableOpacity onPress={openIcpModal}>
+                          <Text style={styles.manualText}>+ Manual</Text>
+                        </TouchableOpacity>
                       </View>
                     </View>
                     <View style={styles.leadSummaryRow}>
@@ -2292,8 +2699,8 @@ export function LiveScreen() {
                         <Text style={styles.leadSummaryValue}>{growthLeads.length}</Text>
                       </View>
                       <View style={styles.leadSummaryCard}>
-                        <Text style={styles.leadSummaryTitle}>Top ICP</Text>
-                        <Text style={styles.leadSummaryValue}>{qualifiedLeads}</Text>
+                        <Text style={styles.leadSummaryTitle}>ICPs</Text>
+                        <Text style={styles.leadSummaryValue}>{growthIcps.length}</Text>
                       </View>
                     </View>
                   </View>
@@ -2308,7 +2715,7 @@ export function LiveScreen() {
                     </View>
                     <View style={styles.leadFilterChip}>
                       <Text style={styles.leadFilterChipText}>
-                        {(growthLeads[0]?.company_name || 'Mid-Market B2B Finance').slice(0, 28)}
+                        {(growthIcps[0]?.name || growthLeads[0]?.company_name || 'Mid-Market B2B Finance').slice(0, 28)}
                       </Text>
                     </View>
                   </View>
@@ -2353,11 +2760,11 @@ export function LiveScreen() {
                   <Text style={styles.growthPanelTitle}>Playbook Builder</Text>
                   <Text style={styles.growthPanelSub}>Create and manage messaging playbooks for each ICP</Text>
 
-                  <TouchableOpacity style={styles.gradientButton}>
+                  <TouchableOpacity style={styles.gradientButton} onPress={openPlaybookGenerateModal}>
                     <Text style={styles.gradientButtonText}>Generate with AI</Text>
                   </TouchableOpacity>
 
-                  <TouchableOpacity style={styles.darkButton}>
+                  <TouchableOpacity style={styles.darkButton} onPress={openPlaybookModal}>
                     <Icon name="plus" size={14} color={colors.primaryForeground} />
                     <Text style={styles.darkButtonText}>New Playbook</Text>
                   </TouchableOpacity>
@@ -2458,6 +2865,10 @@ export function LiveScreen() {
       >
         <View style={styles.modalRoot}>
           <View style={styles.modalBackdropDismiss} />
+          <KeyboardAvoidingView
+            behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+            style={styles.modalKeyboardWrap}
+          >
           <View style={[styles.modalCard, styles.experimentModalCard]}>
             <View style={styles.modalHeader}>
               <Text style={styles.modalTitle}>{isEditingExperiment ? 'Edit Experiment' : 'Create New Experiment'}</Text>
@@ -2469,6 +2880,8 @@ export function LiveScreen() {
               style={styles.experimentFormScroll}
               contentContainerStyle={styles.experimentFormScrollContent}
               showsVerticalScrollIndicator={false}
+              keyboardShouldPersistTaps="handled"
+              keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
             >
               <Text style={styles.modalFieldLabel}>Experiment Name *</Text>
               <TextInput
@@ -2788,6 +3201,567 @@ export function LiveScreen() {
               </TouchableOpacity>
             </View>
           </View>
+          </KeyboardAvoidingView>
+        </View>
+      </Modal>
+
+      <Modal visible={leadModalOpen} transparent animationType="fade" onRequestClose={closeLeadModal}>
+        <View style={styles.modalRoot}>
+          <View style={styles.modalBackdropDismiss} />
+          <KeyboardAvoidingView
+            behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+            style={styles.modalKeyboardWrap}
+          >
+            <View style={[styles.modalCard, styles.formModalCard]}>
+              <View style={styles.modalHeader}>
+                <Text style={styles.modalTitle}>Add Lead</Text>
+                <TouchableOpacity style={styles.modalCloseButton} onPress={closeLeadModal}>
+                  <Icon name="x" size={16} color={colors.mutedForeground} />
+                </TouchableOpacity>
+              </View>
+              <ScrollView
+                style={styles.experimentFormScroll}
+                contentContainerStyle={styles.experimentFormScrollContent}
+                showsVerticalScrollIndicator={false}
+                keyboardShouldPersistTaps="handled"
+                keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
+              >
+                <Text style={styles.modalFieldLabel}>Lead Name</Text>
+                <TextInput
+                  value={leadForm.name}
+                  onChangeText={(value) => setLeadForm((prev) => ({ ...prev, name: value }))}
+                  placeholder="Mike Stevenson"
+                  placeholderTextColor={colors.mutedForeground}
+                  style={styles.modalInput}
+                />
+
+                <Text style={styles.modalFieldLabel}>Title</Text>
+                <TextInput
+                  value={leadForm.title}
+                  onChangeText={(value) => setLeadForm((prev) => ({ ...prev, title: value }))}
+                  placeholder="Finance & Operations Director"
+                  placeholderTextColor={colors.mutedForeground}
+                  style={styles.modalInput}
+                />
+
+                <Text style={styles.modalFieldLabel}>Company</Text>
+                <TextInput
+                  value={leadForm.companyName}
+                  onChangeText={(value) => setLeadForm((prev) => ({ ...prev, companyName: value }))}
+                  placeholder="Cyb3r Operations"
+                  placeholderTextColor={colors.mutedForeground}
+                  style={styles.modalInput}
+                />
+
+                <Text style={styles.modalFieldLabel}>Company URL</Text>
+                <TextInput
+                  value={leadForm.companyUrl}
+                  onChangeText={(value) => setLeadForm((prev) => ({ ...prev, companyUrl: value }))}
+                  placeholder="https://cyb3roperations.com"
+                  placeholderTextColor={colors.mutedForeground}
+                  style={styles.modalInput}
+                  autoCapitalize="none"
+                />
+
+                <Text style={styles.modalFieldLabel}>Email</Text>
+                <TextInput
+                  value={leadForm.email}
+                  onChangeText={(value) => setLeadForm((prev) => ({ ...prev, email: value }))}
+                  placeholder="mike@company.com"
+                  placeholderTextColor={colors.mutedForeground}
+                  style={styles.modalInput}
+                  autoCapitalize="none"
+                  keyboardType="email-address"
+                />
+
+                <Text style={styles.modalFieldLabel}>LinkedIn URL</Text>
+                <TextInput
+                  value={leadForm.linkedinUrl}
+                  onChangeText={(value) => setLeadForm((prev) => ({ ...prev, linkedinUrl: value }))}
+                  placeholder="https://linkedin.com/in/..."
+                  placeholderTextColor={colors.mutedForeground}
+                  style={styles.modalInput}
+                  autoCapitalize="none"
+                />
+
+                <Text style={styles.modalFieldLabel}>ICP</Text>
+                <View style={styles.modalChipWrap}>
+                  {growthIcps.length === 0 ? (
+                    <Text style={styles.modalHintText}>No ICPs yet. Create one first or leave unassigned.</Text>
+                  ) : (
+                    growthIcps.map((icp) => {
+                      const active = leadForm.icpId === icp.id;
+                      return (
+                        <TouchableOpacity
+                          key={icp.id}
+                          style={[styles.modalChip, active && styles.modalChipActive]}
+                          onPress={() =>
+                            setLeadForm((prev) => ({
+                              ...prev,
+                              icpId: prev.icpId === icp.id ? '' : icp.id,
+                            }))
+                          }
+                        >
+                          <Text style={[styles.modalChipText, active && styles.modalChipTextActive]}>{icp.name}</Text>
+                        </TouchableOpacity>
+                      );
+                    })
+                  )}
+                </View>
+
+                <Text style={styles.modalFieldLabel}>Notes</Text>
+                <TextInput
+                  value={leadForm.notes}
+                  onChangeText={(value) => setLeadForm((prev) => ({ ...prev, notes: value }))}
+                  placeholder="Optional context for outreach"
+                  placeholderTextColor={colors.mutedForeground}
+                  style={[styles.modalInput, styles.modalInputMultiline]}
+                  multiline
+                />
+
+                <Text style={styles.modalFieldLabel}>Tags</Text>
+                <TextInput
+                  value={leadForm.tagsText}
+                  onChangeText={(value) => setLeadForm((prev) => ({ ...prev, tagsText: value }))}
+                  placeholder="finance, outbound, priority"
+                  placeholderTextColor={colors.mutedForeground}
+                  style={styles.modalInput}
+                />
+                <Text style={styles.modalHintText}>Use commas or new lines for multiple tags.</Text>
+              </ScrollView>
+              <View style={styles.modalFooter}>
+                <TouchableOpacity style={styles.modalSecondaryButton} onPress={closeLeadModal}>
+                  <Text style={styles.modalSecondaryText}>Cancel</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[
+                    styles.modalPrimaryButton,
+                    (savingLead || (!leadForm.name.trim() && !leadForm.companyName.trim() && !leadForm.email.trim())) &&
+                      styles.modalPrimaryButtonDisabled,
+                  ]}
+                  onPress={() => void saveLead()}
+                  disabled={savingLead || (!leadForm.name.trim() && !leadForm.companyName.trim() && !leadForm.email.trim())}
+                >
+                  <Text style={styles.modalPrimaryText}>{savingLead ? 'Creating…' : 'Create Lead'}</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          </KeyboardAvoidingView>
+        </View>
+      </Modal>
+
+      <Modal visible={icpModalOpen} transparent animationType="fade" onRequestClose={closeIcpModal}>
+        <View style={styles.modalRoot}>
+          <View style={styles.modalBackdropDismiss} />
+          <KeyboardAvoidingView
+            behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+            style={styles.modalKeyboardWrap}
+          >
+            <View style={[styles.modalCard, styles.formModalCard]}>
+              <View style={styles.modalHeader}>
+                <Text style={styles.modalTitle}>Create ICP</Text>
+                <TouchableOpacity style={styles.modalCloseButton} onPress={closeIcpModal}>
+                  <Icon name="x" size={16} color={colors.mutedForeground} />
+                </TouchableOpacity>
+              </View>
+              <ScrollView
+                style={styles.experimentFormScroll}
+                contentContainerStyle={styles.experimentFormScrollContent}
+                showsVerticalScrollIndicator={false}
+                keyboardShouldPersistTaps="handled"
+                keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
+              >
+                <Text style={styles.modalFieldLabel}>Name *</Text>
+                <TextInput
+                  value={icpForm.name}
+                  onChangeText={(value) => setIcpForm((prev) => ({ ...prev, name: value }))}
+                  placeholder="Mid-Market B2B Finance Leader"
+                  placeholderTextColor={colors.mutedForeground}
+                  style={styles.modalInput}
+                />
+
+                <Text style={styles.modalFieldLabel}>Description</Text>
+                <TextInput
+                  value={icpForm.description}
+                  onChangeText={(value) => setIcpForm((prev) => ({ ...prev, description: value }))}
+                  placeholder="Who this ICP is and what they care about"
+                  placeholderTextColor={colors.mutedForeground}
+                  style={[styles.modalInput, styles.modalInputMultiline]}
+                  multiline
+                />
+
+                <Text style={styles.modalFieldLabel}>Industries</Text>
+                <TextInput
+                  value={icpForm.industriesText}
+                  onChangeText={(value) => setIcpForm((prev) => ({ ...prev, industriesText: value }))}
+                  placeholder="SaaS, Fintech"
+                  placeholderTextColor={colors.mutedForeground}
+                  style={styles.modalInput}
+                />
+
+                <Text style={styles.modalFieldLabel}>Company Sizes</Text>
+                <TextInput
+                  value={icpForm.companySizesText}
+                  onChangeText={(value) => setIcpForm((prev) => ({ ...prev, companySizesText: value }))}
+                  placeholder="50-250, 250-1000"
+                  placeholderTextColor={colors.mutedForeground}
+                  style={styles.modalInput}
+                />
+
+                <Text style={styles.modalFieldLabel}>Titles</Text>
+                <TextInput
+                  value={icpForm.titlesText}
+                  onChangeText={(value) => setIcpForm((prev) => ({ ...prev, titlesText: value }))}
+                  placeholder="CFO, VP Finance, Head of Accounting"
+                  placeholderTextColor={colors.mutedForeground}
+                  style={styles.modalInput}
+                />
+
+                <Text style={styles.modalFieldLabel}>Tech Stack</Text>
+                <TextInput
+                  value={icpForm.techStackText}
+                  onChangeText={(value) => setIcpForm((prev) => ({ ...prev, techStackText: value }))}
+                  placeholder="NetSuite, Stripe, QuickBooks"
+                  placeholderTextColor={colors.mutedForeground}
+                  style={styles.modalInput}
+                />
+
+                <Text style={styles.modalFieldLabel}>Trigger Signals</Text>
+                <TextInput
+                  value={icpForm.triggerSignalsText}
+                  onChangeText={(value) => setIcpForm((prev) => ({ ...prev, triggerSignalsText: value }))}
+                  placeholder="manual close, revenue recognition"
+                  placeholderTextColor={colors.mutedForeground}
+                  style={[styles.modalInput, styles.modalInputMultiline]}
+                  multiline
+                />
+
+                <Text style={styles.modalFieldLabel}>Regions</Text>
+                <TextInput
+                  value={icpForm.regionsText}
+                  onChangeText={(value) => setIcpForm((prev) => ({ ...prev, regionsText: value }))}
+                  placeholder="us_west, us_east, uk"
+                  placeholderTextColor={colors.mutedForeground}
+                  style={styles.modalInput}
+                />
+                <Text style={styles.modalHintText}>Use commas or new lines for multiple values.</Text>
+              </ScrollView>
+              <View style={styles.modalFooter}>
+                <TouchableOpacity style={styles.modalSecondaryButton} onPress={closeIcpModal}>
+                  <Text style={styles.modalSecondaryText}>Cancel</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[styles.modalPrimaryButton, (!icpForm.name.trim() || savingIcp) && styles.modalPrimaryButtonDisabled]}
+                  onPress={() => void saveIcp()}
+                  disabled={!icpForm.name.trim() || savingIcp}
+                >
+                  <Text style={styles.modalPrimaryText}>{savingIcp ? 'Creating…' : 'Create ICP'}</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          </KeyboardAvoidingView>
+        </View>
+      </Modal>
+
+      <Modal visible={icpGenerateModalOpen} transparent animationType="fade" onRequestClose={closeIcpGenerateModal}>
+        <View style={styles.modalRoot}>
+          <View style={styles.modalBackdropDismiss} />
+          <KeyboardAvoidingView
+            behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+            style={styles.modalKeyboardWrap}
+          >
+            <View style={[styles.modalCard, styles.formModalCard]}>
+              <View style={styles.modalHeader}>
+                <Text style={styles.modalTitle}>Generate ICP with AI</Text>
+                <TouchableOpacity style={styles.modalCloseButton} onPress={closeIcpGenerateModal}>
+                  <Icon name="x" size={16} color={colors.mutedForeground} />
+                </TouchableOpacity>
+              </View>
+              <ScrollView
+                style={styles.experimentFormScroll}
+                contentContainerStyle={styles.experimentFormScrollContent}
+                showsVerticalScrollIndicator={false}
+                keyboardShouldPersistTaps="handled"
+                keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
+              >
+                <Text style={styles.modalFieldLabel}>Describe the ICP *</Text>
+                <TextInput
+                  value={icpGenerateForm.description}
+                  onChangeText={(value) => setIcpGenerateForm((prev) => ({ ...prev, description: value }))}
+                  placeholder="Finance leaders at mid-market B2B SaaS companies struggling with manual close, reconciliation, and audit risk."
+                  placeholderTextColor={colors.mutedForeground}
+                  style={[styles.modalInput, styles.modalInputMultiline, styles.modalTextAreaLarge]}
+                  multiline
+                />
+
+                <Text style={styles.modalFieldLabel}>Product Context</Text>
+                <TextInput
+                  value={icpGenerateForm.productContext}
+                  onChangeText={(value) => setIcpGenerateForm((prev) => ({ ...prev, productContext: value }))}
+                  placeholder="What your product does and the outcomes it creates"
+                  placeholderTextColor={colors.mutedForeground}
+                  style={[styles.modalInput, styles.modalInputMultiline]}
+                  multiline
+                />
+
+                <Text style={styles.modalFieldLabel}>Industry Focus</Text>
+                <TextInput
+                  value={icpGenerateForm.industryFocus}
+                  onChangeText={(value) => setIcpGenerateForm((prev) => ({ ...prev, industryFocus: value }))}
+                  placeholder="SaaS, Fintech, E-commerce"
+                  placeholderTextColor={colors.mutedForeground}
+                  style={styles.modalInput}
+                />
+              </ScrollView>
+              <View style={styles.modalFooter}>
+                <TouchableOpacity style={styles.modalSecondaryButton} onPress={closeIcpGenerateModal}>
+                  <Text style={styles.modalSecondaryText}>Cancel</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[
+                    styles.modalPrimaryButton,
+                    (!icpGenerateForm.description.trim() || generatingIcp) && styles.modalPrimaryButtonDisabled,
+                  ]}
+                  onPress={() => void saveGeneratedIcp()}
+                  disabled={!icpGenerateForm.description.trim() || generatingIcp}
+                >
+                  <Text style={styles.modalPrimaryText}>{generatingIcp ? 'Generating…' : 'Generate ICP'}</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          </KeyboardAvoidingView>
+        </View>
+      </Modal>
+
+      <Modal visible={playbookModalOpen} transparent animationType="fade" onRequestClose={closePlaybookModal}>
+        <View style={styles.modalRoot}>
+          <View style={styles.modalBackdropDismiss} />
+          <KeyboardAvoidingView
+            behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+            style={styles.modalKeyboardWrap}
+          >
+            <View style={[styles.modalCard, styles.formModalCard]}>
+              <View style={styles.modalHeader}>
+                <Text style={styles.modalTitle}>Create Playbook</Text>
+                <TouchableOpacity style={styles.modalCloseButton} onPress={closePlaybookModal}>
+                  <Icon name="x" size={16} color={colors.mutedForeground} />
+                </TouchableOpacity>
+              </View>
+              <ScrollView
+                style={styles.experimentFormScroll}
+                contentContainerStyle={styles.experimentFormScrollContent}
+                showsVerticalScrollIndicator={false}
+                keyboardShouldPersistTaps="handled"
+                keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
+              >
+                <Text style={styles.modalFieldLabel}>Playbook Name *</Text>
+                <TextInput
+                  value={playbookForm.name}
+                  onChangeText={(value) => setPlaybookForm((prev) => ({ ...prev, name: value }))}
+                  placeholder="Mid-Market B2B Finance Leader"
+                  placeholderTextColor={colors.mutedForeground}
+                  style={styles.modalInput}
+                />
+
+                <Text style={styles.modalFieldLabel}>ICP</Text>
+                <View style={styles.modalChipWrap}>
+                  {growthIcps.length === 0 ? (
+                    <Text style={styles.modalHintText}>No ICPs yet. Create one first or leave this unassigned.</Text>
+                  ) : (
+                    growthIcps.map((icp) => {
+                      const active = playbookForm.icpId === icp.id;
+                      return (
+                        <TouchableOpacity
+                          key={icp.id}
+                          style={[styles.modalChip, active && styles.modalChipActive]}
+                          onPress={() =>
+                            setPlaybookForm((prev) => ({
+                              ...prev,
+                              icpId: prev.icpId === icp.id ? '' : icp.id,
+                            }))
+                          }
+                        >
+                          <Text style={[styles.modalChipText, active && styles.modalChipTextActive]}>{icp.name}</Text>
+                        </TouchableOpacity>
+                      );
+                    })
+                  )}
+                </View>
+
+                <Text style={styles.modalFieldLabel}>Description</Text>
+                <TextInput
+                  value={playbookForm.description}
+                  onChangeText={(value) => setPlaybookForm((prev) => ({ ...prev, description: value }))}
+                  placeholder="Optional context for the playbook"
+                  placeholderTextColor={colors.mutedForeground}
+                  style={[styles.modalInput, styles.modalInputMultiline]}
+                  multiline
+                />
+
+                <Text style={styles.modalFieldLabel}>Positioning Statement</Text>
+                <TextInput
+                  value={playbookForm.positioningStatement}
+                  onChangeText={(value) => setPlaybookForm((prev) => ({ ...prev, positioningStatement: value }))}
+                  placeholder="For finance teams that need to close faster without adding headcount..."
+                  placeholderTextColor={colors.mutedForeground}
+                  style={[styles.modalInput, styles.modalInputMultiline]}
+                  multiline
+                />
+
+                <Text style={styles.modalFieldLabel}>Tagline</Text>
+                <TextInput
+                  value={playbookForm.tagline}
+                  onChangeText={(value) => setPlaybookForm((prev) => ({ ...prev, tagline: value }))}
+                  placeholder="Close faster. Audit easier."
+                  placeholderTextColor={colors.mutedForeground}
+                  style={styles.modalInput}
+                />
+
+                <Text style={styles.modalFieldLabel}>Value Props</Text>
+                <TextInput
+                  value={playbookForm.valuePropsText}
+                  onChangeText={(value) => setPlaybookForm((prev) => ({ ...prev, valuePropsText: value }))}
+                  placeholder={"Outcome headline | Why it matters\nCut close from 15 days to 3 | Reduce manual reconciliation work"}
+                  placeholderTextColor={colors.mutedForeground}
+                  style={[styles.modalInput, styles.modalInputMultiline, styles.modalTextAreaLarge]}
+                  multiline
+                />
+
+                <Text style={styles.modalFieldLabel}>Objection Handlers</Text>
+                <TextInput
+                  value={playbookForm.objectionHandlersText}
+                  onChangeText={(value) => setPlaybookForm((prev) => ({ ...prev, objectionHandlersText: value }))}
+                  placeholder={"We're too busy right now | Implementation can be phased by workflow\nHow does this work with our ERP? | It integrates with your existing stack."}
+                  placeholderTextColor={colors.mutedForeground}
+                  style={[styles.modalInput, styles.modalInputMultiline, styles.modalTextAreaLarge]}
+                  multiline
+                />
+
+                <Text style={styles.modalFieldLabel}>Discovery Questions</Text>
+                <TextInput
+                  value={playbookForm.discoveryQuestionsText}
+                  onChangeText={(value) => setPlaybookForm((prev) => ({ ...prev, discoveryQuestionsText: value }))}
+                  placeholder={"How long does month-end close take today?\nWhere does manual reconciliation create the most risk?"}
+                  placeholderTextColor={colors.mutedForeground}
+                  style={[styles.modalInput, styles.modalInputMultiline]}
+                  multiline
+                />
+
+                <Text style={styles.modalFieldLabel}>Proof Points</Text>
+                <TextInput
+                  value={playbookForm.proofPointsText}
+                  onChangeText={(value) => setPlaybookForm((prev) => ({ ...prev, proofPointsText: value }))}
+                  placeholder={"Case study | Reduced close by 80%\nMetric | Saved 20 hours per month"}
+                  placeholderTextColor={colors.mutedForeground}
+                  style={[styles.modalInput, styles.modalInputMultiline]}
+                  multiline
+                />
+                <Text style={styles.modalHintText}>
+                  Use one line per entry. For structured rows use "label | content".
+                </Text>
+              </ScrollView>
+              <View style={styles.modalFooter}>
+                <TouchableOpacity style={styles.modalSecondaryButton} onPress={closePlaybookModal}>
+                  <Text style={styles.modalSecondaryText}>Cancel</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[
+                    styles.modalPrimaryButton,
+                    (!playbookForm.name.trim() || savingPlaybook) && styles.modalPrimaryButtonDisabled,
+                  ]}
+                  onPress={() => void savePlaybook()}
+                  disabled={!playbookForm.name.trim() || savingPlaybook}
+                >
+                  <Text style={styles.modalPrimaryText}>{savingPlaybook ? 'Creating…' : 'Create Playbook'}</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          </KeyboardAvoidingView>
+        </View>
+      </Modal>
+
+      <Modal
+        visible={playbookGenerateModalOpen}
+        transparent
+        animationType="fade"
+        onRequestClose={closePlaybookGenerateModal}
+      >
+        <View style={styles.modalRoot}>
+          <View style={styles.modalBackdropDismiss} />
+          <KeyboardAvoidingView
+            behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+            style={styles.modalKeyboardWrap}
+          >
+            <View style={[styles.modalCard, styles.formModalCard]}>
+              <View style={styles.modalHeader}>
+                <Text style={styles.modalTitle}>Generate Playbook with AI</Text>
+                <TouchableOpacity style={styles.modalCloseButton} onPress={closePlaybookGenerateModal}>
+                  <Icon name="x" size={16} color={colors.mutedForeground} />
+                </TouchableOpacity>
+              </View>
+              <ScrollView
+                style={styles.experimentFormScroll}
+                contentContainerStyle={styles.experimentFormScrollContent}
+                showsVerticalScrollIndicator={false}
+                keyboardShouldPersistTaps="handled"
+                keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
+              >
+                <Text style={styles.modalFieldLabel}>ICP *</Text>
+                <View style={styles.modalChipWrap}>
+                  {growthIcps.length === 0 ? (
+                    <Text style={styles.modalHintText}>No ICPs available yet. Generate or create an ICP first.</Text>
+                  ) : (
+                    growthIcps.map((icp) => {
+                      const active = playbookGenerateForm.icpId === icp.id;
+                      return (
+                        <TouchableOpacity
+                          key={icp.id}
+                          style={[styles.modalChip, active && styles.modalChipActive]}
+                          onPress={() => setPlaybookGenerateForm((prev) => ({ ...prev, icpId: icp.id }))}
+                        >
+                          <Text style={[styles.modalChipText, active && styles.modalChipTextActive]}>{icp.name}</Text>
+                        </TouchableOpacity>
+                      );
+                    })
+                  )}
+                </View>
+
+                <Text style={styles.modalFieldLabel}>Playbook Name</Text>
+                <TextInput
+                  value={playbookGenerateForm.name}
+                  onChangeText={(value) => setPlaybookGenerateForm((prev) => ({ ...prev, name: value }))}
+                  placeholder="Optional custom playbook name"
+                  placeholderTextColor={colors.mutedForeground}
+                  style={styles.modalInput}
+                />
+
+                <Text style={styles.modalFieldLabel}>Competitors</Text>
+                <TextInput
+                  value={playbookGenerateForm.competitorsText}
+                  onChangeText={(value) => setPlaybookGenerateForm((prev) => ({ ...prev, competitorsText: value }))}
+                  placeholder="FloQast, Numeric, BlackLine"
+                  placeholderTextColor={colors.mutedForeground}
+                  style={styles.modalInput}
+                />
+                <Text style={styles.modalHintText}>Use commas or new lines for multiple competitors.</Text>
+              </ScrollView>
+              <View style={styles.modalFooter}>
+                <TouchableOpacity style={styles.modalSecondaryButton} onPress={closePlaybookGenerateModal}>
+                  <Text style={styles.modalSecondaryText}>Cancel</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[
+                    styles.modalPrimaryButton,
+                    (!playbookGenerateForm.icpId || generatingPlaybook) && styles.modalPrimaryButtonDisabled,
+                  ]}
+                  onPress={() => void saveGeneratedPlaybook()}
+                  disabled={!playbookGenerateForm.icpId || generatingPlaybook}
+                >
+                  <Text style={styles.modalPrimaryText}>{generatingPlaybook ? 'Generating…' : 'Generate Playbook'}</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          </KeyboardAvoidingView>
         </View>
       </Modal>
 
@@ -4303,6 +5277,12 @@ const styles = StyleSheet.create({
     ...StyleSheet.absoluteFillObject,
     backgroundColor: 'transparent',
   },
+  modalKeyboardWrap: {
+    flex: 1,
+    width: '100%',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   modalCard: {
     width: '100%',
     maxWidth: 360,
@@ -4311,6 +5291,10 @@ const styles = StyleSheet.create({
     borderColor: colors.border,
     backgroundColor: colors.card,
     overflow: 'hidden',
+  },
+  formModalCard: {
+    maxHeight: '90%',
+    minHeight: '68%',
   },
   resultsModalCard: {
     maxHeight: '90%',
@@ -4389,6 +5373,9 @@ const styles = StyleSheet.create({
     minHeight: 72,
     textAlignVertical: 'top',
     paddingTop: spacing.sm,
+  },
+  modalTextAreaLarge: {
+    minHeight: 108,
   },
   modalInputSmall: {
     flex: 1,

@@ -5,6 +5,7 @@ import logging
 
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 
@@ -257,7 +258,35 @@ async def sync_user(
     db_user.details_reminder_count = int(db_user.details_reminder_count or 0)
     db_user.admin_nudge_count = int(db_user.admin_nudge_count or 0)
 
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        result = await db.execute(select(User).where(User.id == user_id))
+        db_user = result.scalar_one_or_none()
+        if db_user is None:
+            by_email = await db.execute(select(User).where(func.lower(User.email) == email.lower()))
+            db_user = by_email.scalar_one_or_none()
+        if db_user is None:
+            raise
+
+        db_user.email = email
+        db_user.full_name = full_name
+        db_user.updated_at = datetime.utcnow()
+        db_user.original_avatar_url = original_avatar_url
+        if not db_user.avatar_url and original_avatar_url:
+            db_user.avatar_url = original_avatar_url
+        if signup_business_name is not None:
+            db_user.signup_business_name = signup_business_name
+            db_user.signup_requested_at = db_user.signup_requested_at or datetime.utcnow()
+        if signup_industry is not None:
+            db_user.signup_industry = signup_industry
+        if signup_job_role is not None:
+            db_user.signup_job_role = signup_job_role
+        db_user.details_reminder_count = int(db_user.details_reminder_count or 0)
+        db_user.admin_nudge_count = int(db_user.admin_nudge_count or 0)
+        await db.commit()
+
     await db.refresh(db_user)
 
     # Sync avatar in background (don't block the response)

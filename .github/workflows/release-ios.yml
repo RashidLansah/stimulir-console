@@ -33,6 +33,10 @@ on:
         required: true
         type: choice
         options: [dev, staging, prod]
+      version:
+        description: "Optional release version (semver), usually vX.Y.Z"
+        required: false
+        type: string
 
 permissions:
   id-token: write
@@ -116,6 +120,25 @@ jobs:
           const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
           pkg.version = v;
           fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + '\n');
+
+          // Patch native iOS metadata so checked-in native builds match the same release tag.
+          const infoPlistPath = path.join(process.cwd(), 'ios', 'StimulirConsole', 'Info.plist');
+          let infoPlist = fs.readFileSync(infoPlistPath, 'utf8');
+          infoPlist = infoPlist.replace(
+            /(<key>CFBundleShortVersionString<\/key>\s*<string>)([^<]+)(<\/string>)/,
+            `$1${v}$3`
+          );
+          infoPlist = infoPlist.replace(
+            /(<key>CFBundleVersion<\/key>\s*<string>)([^<]+)(<\/string>)/,
+            `$1${build}$3`
+          );
+          fs.writeFileSync(infoPlistPath, infoPlist);
+
+          const pbxprojPath = path.join(process.cwd(), 'ios', 'StimulirConsole.xcodeproj', 'project.pbxproj');
+          let pbxproj = fs.readFileSync(pbxprojPath, 'utf8');
+          pbxproj = pbxproj.replace(/MARKETING_VERSION = [^;]+;/g, `MARKETING_VERSION = ${v};`);
+          pbxproj = pbxproj.replace(/CURRENT_PROJECT_VERSION = [^;]+;/g, `CURRENT_PROJECT_VERSION = ${build};`);
+          fs.writeFileSync(pbxprojPath, pbxproj);
 
           console.log('Set mobile version to', v, 'build', build);
           NODE

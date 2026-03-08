@@ -125,6 +125,7 @@ async def get_current_user(
 
 
 async def get_current_user_from_token(
+    request: Request,
     token: str,
     auth_service: AuthService = Depends(),
 ):
@@ -137,5 +138,18 @@ async def get_current_user_from_token(
     user = await auth_service.get_current_user(token)
     if not user:
         raise HTTPException(status_code=401, detail="Invalid token")
+
+    local_user = await _resolve_local_user(user)
+    if local_user is not None:
+        normalized = dict(user)
+        normalized["id"] = str(local_user.id)
+        normalized["is_superadmin"] = bool(getattr(local_user, "is_superadmin", False))
+        user = normalized
+
+    await _enforce_signup_approval(
+        request.url.path,
+        user,
+        local_user=local_user,
+    )
 
     return user

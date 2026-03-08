@@ -23,6 +23,8 @@ import {
 } from 'lucide-react';
 import { useToast } from '@/components/ui/toaster';
 import { useAppDialog } from '@/components/ui/app-dialog';
+import { useBusiness } from '@/lib/business-context';
+import { useAuth } from '@/lib/auth/auth-context';
 
 // Fallback prompt templates (used if no templates exist in Overlord)
 const FALLBACK_PROMPT_TEMPLATES = [
@@ -138,6 +140,8 @@ const makePlaybookDraft = (playbook: GrowthPlaybook): PlaybookEditDraft => ({
 });
 
 export function PlaybookBuilder({ onSelectPlaybook, compact = false }: PlaybookBuilderProps) {
+  const { activeProfile, loading: businessLoading } = useBusiness();
+  const { session, loading: authLoading } = useAuth();
   const [playbooks, setPlaybooks] = useState<GrowthPlaybook[]>([]);
   const [icps, setICPs] = useState<GrowthICP[]>([]);
   const [promptTemplates, setPromptTemplates] = useState<PromptTemplate[]>([]);
@@ -153,6 +157,8 @@ export function PlaybookBuilder({ onSelectPlaybook, compact = false }: PlaybookB
   const { addToast } = useToast();
   const { confirm } = useAppDialog();
 
+  const isInitializing = authLoading || businessLoading;
+
   // Generate playbook form state
   const [generateForm, setGenerateForm] = useState({
     icp_id: '',
@@ -163,10 +169,24 @@ export function PlaybookBuilder({ onSelectPlaybook, compact = false }: PlaybookB
   });
 
   useEffect(() => {
-    fetchPlaybooks();
-    fetchICPs();
     fetchPromptTemplates();
   }, []);
+
+  useEffect(() => {
+    if (isInitializing) {
+      setLoading(true);
+      return;
+    }
+    if (!activeProfile?.id || !session?.access_token) {
+      setPlaybooks([]);
+      setICPs([]);
+      setSelectedPlaybook(null);
+      setLoading(false);
+      return;
+    }
+    void fetchPlaybooks();
+    void fetchICPs();
+  }, [isInitializing, activeProfile?.id, session?.access_token]);
 
   useEffect(() => {
     if (!selectedPlaybook) {
@@ -178,6 +198,10 @@ export function PlaybookBuilder({ onSelectPlaybook, compact = false }: PlaybookB
   }, [selectedPlaybook]);
 
   const fetchPlaybooks = async (): Promise<GrowthPlaybook[]> => {
+    if (!activeProfile?.id || !session?.access_token) {
+      setPlaybooks([]);
+      return [];
+    }
     setLoading(true);
     try {
       const data = await playbooksApi.list();
@@ -195,6 +219,10 @@ export function PlaybookBuilder({ onSelectPlaybook, compact = false }: PlaybookB
   };
 
   const fetchICPs = async () => {
+    if (!activeProfile?.id || !session?.access_token) {
+      setICPs([]);
+      return;
+    }
     try {
       const data = await icpsApi.list();
       setICPs(data || []);
@@ -398,10 +426,19 @@ export function PlaybookBuilder({ onSelectPlaybook, compact = false }: PlaybookB
     archived: 'bg-white border border-amber-300 text-amber-700 dark:bg-card dark:border-amber-700 dark:text-amber-300',
   };
 
-  if (loading) {
+  if (loading || isInitializing) {
     return (
       <div className={cn("flex items-center justify-center", compact ? "py-10" : "py-20")}>
         <RefreshCw className="w-8 h-8 animate-spin text-muted-foreground" />
+      </div>
+    );
+  }
+
+  if (!activeProfile?.id) {
+    return (
+      <div className={cn("flex flex-col items-center justify-center text-center", compact ? "py-10" : "py-20")}>
+        <BookOpen className="w-12 h-12 text-muted-foreground mb-4" />
+        <p className="text-muted-foreground">Select a business profile to view playbooks</p>
       </div>
     );
   }

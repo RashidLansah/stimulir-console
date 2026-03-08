@@ -1,5 +1,4 @@
 import { QueryClient } from '@tanstack/react-query';
-import { persistQueryClient } from '@tanstack/react-query-persist-client';
 import { createSyncStoragePersister } from '@tanstack/query-sync-storage-persister';
 
 const QUERY_CACHE_KEY = 'stimulir:rq-cache:v1';
@@ -17,26 +16,26 @@ export const queryClient = new QueryClient({
   },
 });
 
-if (typeof window !== 'undefined') {
-  try {
-    const persister = createSyncStoragePersister({
-      key: QUERY_CACHE_KEY,
-      storage: window.localStorage,
-      throttleTime: 1_000,
-    });
+export const queryPersister = typeof window !== 'undefined'
+  ? (() => {
+      try {
+        return createSyncStoragePersister({
+          key: QUERY_CACHE_KEY,
+          storage: window.localStorage,
+          throttleTime: 1_000,
+        });
+      } catch {
+        return undefined;
+      }
+    })()
+  : undefined;
 
-    persistQueryClient({
-      queryClient,
-      persister,
-      maxAge: QUERY_CACHE_MAX_AGE_MS,
-      dehydrateOptions: {
-        shouldDehydrateQuery: (query) => {
-          const key = query.queryKey?.[0];
-          return key === 'ops-bootstrap';
-        },
-      },
-    });
-  } catch {
-    // Ignore storage failures in private mode/restricted environments.
-  }
-}
+export const queryPersistOptions = {
+  maxAge: QUERY_CACHE_MAX_AGE_MS,
+  dehydrateOptions: {
+    shouldDehydrateQuery: (query: { queryKey?: readonly unknown[] }) => {
+      const key = query.queryKey?.[0];
+      return key === 'ops-bootstrap';
+    },
+  },
+};

@@ -45,6 +45,7 @@ jobs:
     uses: ./.github/workflows/deploy-backend.yml
     with:
       environment: prod
+      version: ${{ github.ref_type == 'tag' && startsWith(github.ref_name, 'v') && github.ref_name || '' }}
     secrets: inherit
 
   deploy-web:

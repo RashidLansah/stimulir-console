@@ -3204,6 +3204,7 @@ async def stream_worker_status(
     business_profile_id: UUID = Query(...),
     x_business_profile_id: Optional[str] = Header(default=None, alias="X-Business-Profile-Id"),
     db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user_from_token),
 ):
     """
     SSE endpoint for real-time worker status updates.
@@ -3211,20 +3212,6 @@ async def stream_worker_status(
 
     Note: Uses token query param because EventSource API doesn't support custom headers.
     """
-    # Manually verify token using AuthService
-    from app.core.auth import AuthService
-    auth_service = AuthService()
-    if not auth_service.is_configured:
-        raise HTTPException(status_code=503, detail=auth_service.init_error or "Auth service not configured")
-
-    try:
-        user = await auth_service.verify_token(token)
-        if not user:
-            raise HTTPException(status_code=401, detail="Invalid token")
-        current_user = user
-    except Exception:
-        raise HTTPException(status_code=401, detail="Invalid token")
-
     scope = await resolve_authorized_business_scope(
         db=db,
         current_user=current_user,

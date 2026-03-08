@@ -1392,17 +1392,25 @@ def _normalize_account_code_catalog(rows: list[dict[str, Any]]) -> list[dict[str
             or row.get("taxName")
             or row.get("TaxName")
         )
-        default_tax_rate = _parse_percent_value(
-            row.get("default_tax_rate")
-            or row.get("defaultTaxRate")
-            or row.get("DefaultTaxRate")
-            or row.get("tax_rate")
-            or row.get("taxRate")
-            or row.get("TaxRate")
-            or row.get("effective_rate")
-            or row.get("effectiveRate")
-            or row.get("EffectiveRate")
+        default_tax_rate_raw = next(
+            (
+                value
+                for value in (
+                    row.get("default_tax_rate"),
+                    row.get("defaultTaxRate"),
+                    row.get("DefaultTaxRate"),
+                    row.get("tax_rate"),
+                    row.get("taxRate"),
+                    row.get("TaxRate"),
+                    row.get("effective_rate"),
+                    row.get("effectiveRate"),
+                    row.get("EffectiveRate"),
+                )
+                if value is not None
+            ),
+            None,
         )
+        default_tax_rate = _parse_percent_value(default_tax_rate_raw)
         key = f"{code}|{platform_record_id}|{name}".strip("|").lower()
         if not key or key in seen:
             continue
@@ -1458,20 +1466,28 @@ def _normalize_tax_code_catalog(rows: list[dict[str, Any]]) -> list[dict[str, An
             or row.get("tax_name")
             or row.get("taxName")
         )
-        rate = _parse_percent_value(
-            row.get("rate")
-            or row.get("tax_rate")
-            or row.get("taxRate")
-            or row.get("effective_rate")
-            or row.get("effectiveRate")
-            or row.get("EffectiveRate")
-            or row.get("display_tax_rate")
-            or row.get("displayTaxRate")
-            or row.get("DisplayTaxRate")
-            or row.get("percentage")
-            or row.get("Rate")
-            or row.get("RateValue")
+        rate_raw = next(
+            (
+                value
+                for value in (
+                    row.get("rate"),
+                    row.get("tax_rate"),
+                    row.get("taxRate"),
+                    row.get("effective_rate"),
+                    row.get("effectiveRate"),
+                    row.get("EffectiveRate"),
+                    row.get("display_tax_rate"),
+                    row.get("displayTaxRate"),
+                    row.get("DisplayTaxRate"),
+                    row.get("percentage"),
+                    row.get("Rate"),
+                    row.get("RateValue"),
+                )
+                if value is not None
+            ),
+            None,
         )
+        rate = _parse_percent_value(rate_raw)
         platform_record_id = _to_text(
             row.get("platform_record_id")
             or row.get("platformRecordId")
@@ -2305,11 +2321,16 @@ def _apply_invoice_fields_to_extracted_data(
             or invoice_details.get("amount_found")
             or extracted.get("amount")
         )
-        tax_code = _pick_tax_code_from_catalog(
-            tax_codes=tax_catalog,
-            tax_value=parsed_tax,
-            amount_value=candidate_amount,
-        ) or ""
+        if (
+            line_items_from_invoice
+            or parsed_tax is not None
+            or candidate_amount is not None
+        ):
+            tax_code = _pick_tax_code_from_catalog(
+                tax_codes=tax_catalog,
+                tax_value=parsed_tax,
+                amount_value=candidate_amount,
+            ) or ""
     if tax_code:
         extracted["tax_code"] = tax_code
 

@@ -1824,29 +1824,38 @@ def get_worker_status() -> Dict[str, Any]:
     }
 
 
-async def get_task_queue_stats() -> Dict[str, Any]:
+async def get_task_queue_stats(business_profile_id: UUID | None = None) -> Dict[str, Any]:
     """Get growth task queue statistics."""
     async with get_async_session() as db:
         # Count by status
         from sqlalchemy import func
 
-        result = await db.execute(
-            select(
-                GrowthWorkerTask.status,
-                func.count(GrowthWorkerTask.id)
+        base_status_query = select(
+            GrowthWorkerTask.status,
+            func.count(GrowthWorkerTask.id)
+        )
+        if business_profile_id is not None:
+            base_status_query = base_status_query.where(
+                GrowthWorkerTask.business_profile_id == business_profile_id
             )
-            .group_by(GrowthWorkerTask.status)
+
+        result = await db.execute(
+            base_status_query.group_by(GrowthWorkerTask.status)
         )
         status_counts = dict(result.fetchall())
 
         # Count by type
-        result = await db.execute(
-            select(
-                GrowthWorkerTask.task_type,
-                func.count(GrowthWorkerTask.id)
+        pending_query = select(
+            GrowthWorkerTask.task_type,
+            func.count(GrowthWorkerTask.id)
+        ).where(GrowthWorkerTask.status == GrowthTaskStatus.PENDING.value)
+        if business_profile_id is not None:
+            pending_query = pending_query.where(
+                GrowthWorkerTask.business_profile_id == business_profile_id
             )
-            .where(GrowthWorkerTask.status == GrowthTaskStatus.PENDING.value)
-            .group_by(GrowthWorkerTask.task_type)
+
+        result = await db.execute(
+            pending_query.group_by(GrowthWorkerTask.task_type)
         )
         pending_by_type = dict(result.fetchall())
 

@@ -9,7 +9,7 @@ Database models for the Growth Engine feature including:
 - Operator Scorecard metrics
 - Experiment Lab (simulations, personas)
 """
-from sqlalchemy import Column, String, Float, DateTime, ForeignKey, Integer, Boolean, Text, Date
+from sqlalchemy import Column, String, Float, DateTime, ForeignKey, Integer, Boolean, Text, Date, UniqueConstraint
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import relationship
 from app.core.database import Base
@@ -556,6 +556,13 @@ class GrowthMetric(Base):
     Aggregated from pipeline activity.
     """
     __tablename__ = "growth_metrics"
+    __table_args__ = (
+        UniqueConstraint(
+            "business_profile_id",
+            "date",
+            name="uq_growth_metrics_business_profile_date",
+        ),
+    )
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     business_profile_id = Column(

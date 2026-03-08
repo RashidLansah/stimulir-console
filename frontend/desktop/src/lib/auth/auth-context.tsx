@@ -1,4 +1,4 @@
-import { createContext, useContext, useState, useEffect, type ReactNode } from 'react'
+import { createContext, useContext, useState, useEffect, useRef, type ReactNode } from 'react'
 import { User, Session } from '@supabase/supabase-js'
 import { supabase } from '../supabase'
 import apiClient from '../api/client'
@@ -328,9 +328,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [session, setSession] = useState<Session | null>(null)
   const [loading, setLoading] = useState(() => !readCachedAuthSnapshot()?.user)
   const [isSynced, setIsSynced] = useState(() => Boolean(readCachedAuthSnapshot()?.user))
+  const lastSyncUserIdRef = useRef<string | null>(null)
+  const lastNotificationRegistrationUserIdRef = useRef<string | null>(null)
 
   // Function to sync user with backend
   const syncUserWithBackend = async () => {
+    if (!session?.user?.id) return
+    if (lastSyncUserIdRef.current === session.user.id) return
+    lastSyncUserIdRef.current = session.user.id
     try {
       const response = await apiClient.post('/api/v1/users/sync', {});
       const syncedUser = response.data as SyncedBackendData;
@@ -344,9 +349,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setIsSynced(true);
     } catch (error) {
       console.error('Failed to sync user with backend:', error);
+      lastSyncUserIdRef.current = null
       setIsSynced(true); // Still mark as synced even on error so we don't block forever
     }
   };
+
+  const registerNotificationEndpointOnce = (nextSession: Session) => {
+    if (lastNotificationRegistrationUserIdRef.current === nextSession.user.id) return
+    lastNotificationRegistrationUserIdRef.current = nextSession.user.id
+    void registerClientNotificationEndpoint(nextSession).catch(() => {
+      lastNotificationRegistrationUserIdRef.current = null
+    })
+  }
 
   useEffect(() => {
     let isMounted = true;
@@ -400,9 +414,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           setUser((prevUser) => buildSyncedUser(session.user, prevUser));
           setLoading(false);
           setIsSynced(false);
-          syncUserWithBackend();
+          void syncUserWithBackend();
           broadcastSessionToExtension(session);
-          registerClientNotificationEndpoint(session);
+          registerNotificationEndpointOnce(session);
           // Clear hash from URL
           window.history.replaceState(null, '', window.location.pathname);
         } else if (isMounted) {
@@ -438,7 +452,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         const hasFreshSyncedCache = Boolean(cached?.user?.id === session.user.id);
         setIsSynced(hasFreshSyncedCache);
         void syncUserWithBackend();
-        registerClientNotificationEndpoint(session);
+        registerNotificationEndpointOnce(session);
       } else {
         setIsSynced(false);
       }
@@ -474,12 +488,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
         // Broadcast session to Stimulir Browser Extension
         broadcastSessionToExtension(session);
-        registerClientNotificationEndpoint(session);
+        registerNotificationEndpointOnce(session);
       } else if (session?.user && event === 'TOKEN_REFRESHED') {
         // Just broadcast to extension on token refresh, don't re-sync
         broadcastSessionToExtension(session);
       } else if (!session?.user) {
         setIsSynced(false);
+        lastSyncUserIdRef.current = null
+        lastNotificationRegistrationUserIdRef.current = null
         clearCachedAuthSnapshot();
       }
 

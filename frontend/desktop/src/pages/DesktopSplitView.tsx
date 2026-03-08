@@ -1180,8 +1180,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
         };
 
         const mapGrowthRows = (signalsRows: any[], leadsRows: any[]) => {
-          const growthTasks = buildGrowthBoardCards(signalsRows || [], leadsRows || []).map(mapGrowthBoardCardToTask);
-          return filterTasksByMonth(growthTasks, monthScope);
+          return buildGrowthBoardCards(signalsRows || [], leadsRows || []).map(mapGrowthBoardCardToTask);
         };
 
         const [firstSignals, firstLeads] = await Promise.all([fetchSignalsPage(0), fetchLeadsPage(0)]);

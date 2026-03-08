@@ -262,6 +262,21 @@ def _normalize_tx_id(value: Any) -> Optional[str]:
     return text.upper()
 
 
+def _is_synthetic_admin_transaction_id(value: Any, extracted: Dict[str, Any]) -> bool:
+    source = _to_text(extracted.get("source")).lower()
+    is_admin_simulated = bool(
+        extracted.get("is_test_data")
+        or extracted.get("is_manual_test")
+        or source in {"admin_test_injection", "admin_manual_injection"}
+    )
+    if not is_admin_simulated:
+        return False
+    normalized = _normalize_tx_id(value)
+    if not normalized:
+        return False
+    return normalized.startswith("TEST-") or normalized.startswith("CUSTOM-")
+
+
 def _extract_task_transaction_id(
     task_data: Dict[str, Any],
     reconciliation_result: Dict[str, Any],
@@ -281,6 +296,8 @@ def _extract_task_transaction_id(
         reconciliation_result.get("transaction_id"),
     )
     for candidate in candidates:
+        if _is_synthetic_admin_transaction_id(candidate, extracted):
+            continue
         normalized = _normalize_tx_id(candidate)
         if normalized:
             return normalized

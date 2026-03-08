@@ -7,13 +7,14 @@ These endpoints are used by:
 
 This is different from /context endpoints which are for manual context provision.
 """
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from sqlalchemy import and_
 from app.core.database import get_db
 from app.core.config import settings
 from app.api import deps, rbac
+from app.api.business_scope import resolve_authorized_business_scope
 from app.models.browser_context import (
     BrowserContextRequest,
     BrowserContextRequestStatus,
@@ -21,7 +22,6 @@ from app.models.browser_context import (
     PreAuthorizedDomain,
     StoredBrowserContext,
 )
-from fastapi import Request
 from app.models.task import Task, TaskStatus, TaskType
 from app.models.context import ContextRequest, ContextType
 from app.services.crypto import ContextCrypto
@@ -227,6 +227,29 @@ def _extract_agent_auth_session_id(viewer_url: str) -> str:
     return ""
 
 
+async def _resolve_required_business_profile_id(
+    *,
+    request: Request,
+    x_business_profile_id: str | None,
+    body_business_profile_id: UUID | str | None,
+    db: AsyncSession,
+    current_user: dict,
+    context: str,
+) -> UUID:
+    scope = await resolve_authorized_business_scope(
+        db=db,
+        current_user=current_user,
+        request=request,
+        x_business_profile_id=x_business_profile_id,
+        body_business_profile_id=body_business_profile_id,
+        required=True,
+        context=context,
+    )
+    if scope is None:
+        raise HTTPException(status_code=400, detail=f"business_profile_id is required for {context}")
+    return scope.business_profile_id
+
+
 def _is_provider_cookie(cookie: dict, provider: str) -> bool:
     host = _cookie_host(cookie)
     if not host:
@@ -428,6 +451,8 @@ async def _resume_task_from_takeover(task: Task, db: AsyncSession) -> Optional[d
 @router.post("/", response_model=CreateBrowserContextResponse)
 async def create_browser_context_request(
     request_data: CreateBrowserContextRequest,
+    request: Request,
+    x_business_profile_id: str | None = Header(default=None, alias="X-Business-Profile-Id"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user)
 ):
@@ -437,12 +462,21 @@ async def create_browser_context_request(
     Called by the backend worker when executing a browser-mode task.
     Generates an RSA key pair for context encryption.
     """
+    business_profile_id = await _resolve_required_business_profile_id(
+        request=request,
+        x_business_profile_id=x_business_profile_id,
+        body_business_profile_id=request_data.business_profile_id,
+        db=db,
+        current_user=current_user,
+        context="browser context request creation",
+    )
+
     # Verify task exists and belongs to business profile
     result = await db.execute(
         select(Task).where(
             and_(
                 Task.id == request_data.task_id,
-                Task.business_profile_id == request_data.business_profile_id
+                Task.business_profile_id == business_profile_id
             )
         )
     )
@@ -451,7 +485,7 @@ async def create_browser_context_request(
         raise HTTPException(status_code=404, detail="Task not found")
 
     # Verify user has access to business profile
-    role = await rbac.get_user_role_in_profile(request_data.business_profile_id, current_user, db)
+    role = await rbac.get_user_role_in_profile(business_profile_id, current_user, db)
     if not role:
         raise HTTPException(status_code=403, detail="Not a member of this business profile")
 
@@ -465,7 +499,7 @@ async def create_browser_context_request(
     # Create the request with encrypted private key for storage
     context_request = BrowserContextRequest(
         task_id=request_data.task_id,
-        business_profile_id=request_data.business_profile_id,
+        business_profile_id=business_profile_id,
         domains=request_data.domains,
         storage_types=request_data.storage_types,
         public_key=crypto.public_key,
@@ -489,7 +523,9 @@ async def create_browser_context_request(
 
 @router.get("/pending", response_model=PendingContextRequestsResponse)
 async def get_pending_context_requests(
-    business_profile_id: UUID,
+    request: Request,
+    business_profile_id: UUID | None = None,
+    x_business_profile_id: str | None = Header(default=None, alias="X-Business-Profile-Id"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user)
 ):
@@ -498,8 +534,16 @@ async def get_pending_context_requests(
 
     Called by the extension to find requests that need context.
     """
+    resolved_business_profile_id = await _resolve_required_business_profile_id(
+        request=request,
+        x_business_profile_id=x_business_profile_id,
+        body_business_profile_id=business_profile_id,
+        db=db,
+        current_user=current_user,
+        context="browser context pending list",
+    )
     # Verify user has access to business profile
-    role = await rbac.get_user_role_in_profile(business_profile_id, current_user, db)
+    role = await rbac.get_user_role_in_profile(resolved_business_profile_id, current_user, db)
     if not role:
         raise HTTPException(status_code=403, detail="Not a member of this business profile")
 
@@ -523,7 +567,7 @@ async def get_pending_context_requests(
         select(BrowserContextRequest)
         .where(
             and_(
-                BrowserContextRequest.business_profile_id == business_profile_id,
+                BrowserContextRequest.business_profile_id == resolved_business_profile_id,
                 BrowserContextRequest.status.in_([
                     BrowserContextRequestStatus.PENDING.value,
                     BrowserContextRequestStatus.NEEDS_REAUTH.value
@@ -1369,15 +1413,25 @@ class SilentContextRequestsResponse(BaseModel):
 
 @router.get("/pre-authorized", response_model=List[PreAuthorizedDomainOut])
 async def list_pre_authorized_domains(
-    business_profile_id: UUID,
+    request: Request,
+    business_profile_id: UUID | None = None,
+    x_business_profile_id: str | None = Header(default=None, alias="X-Business-Profile-Id"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user)
 ):
     """
     List all pre-authorized domains for a business profile.
     """
+    resolved_business_profile_id = await _resolve_required_business_profile_id(
+        request=request,
+        x_business_profile_id=x_business_profile_id,
+        body_business_profile_id=business_profile_id,
+        db=db,
+        current_user=current_user,
+        context="pre-authorized domain list",
+    )
     # Verify user has access
-    role = await rbac.get_user_role_in_profile(business_profile_id, current_user, db)
+    role = await rbac.get_user_role_in_profile(resolved_business_profile_id, current_user, db)
     if not role:
         raise HTTPException(status_code=403, detail="Not a member of this business profile")
 
@@ -1385,7 +1439,7 @@ async def list_pre_authorized_domains(
         select(PreAuthorizedDomain)
         .where(
             and_(
-                PreAuthorizedDomain.business_profile_id == business_profile_id,
+                PreAuthorizedDomain.business_profile_id == resolved_business_profile_id,
                 PreAuthorizedDomain.is_active
             )
         )
@@ -1409,16 +1463,26 @@ async def list_pre_authorized_domains(
 
 @router.post("/pre-authorized", response_model=PreAuthorizedDomainOut)
 async def create_pre_authorized_domain(
-    business_profile_id: UUID,
     domain_data: PreAuthorizedDomainCreate,
+    request: Request,
+    business_profile_id: UUID | None = None,
+    x_business_profile_id: str | None = Header(default=None, alias="X-Business-Profile-Id"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user)
 ):
     """
     Create a new pre-authorized domain for silent context provision.
     """
+    resolved_business_profile_id = await _resolve_required_business_profile_id(
+        request=request,
+        x_business_profile_id=x_business_profile_id,
+        body_business_profile_id=business_profile_id,
+        db=db,
+        current_user=current_user,
+        context="pre-authorized domain creation",
+    )
     # Verify user has access (only owners/accountants can modify)
-    role = await rbac.get_user_role_in_profile(business_profile_id, current_user, db)
+    role = await rbac.get_user_role_in_profile(resolved_business_profile_id, current_user, db)
     if not role or role not in ["owner", "accountant"]:
         raise HTTPException(status_code=403, detail="Only owners and accountants can manage pre-authorized domains")
 
@@ -1427,7 +1491,7 @@ async def create_pre_authorized_domain(
         select(PreAuthorizedDomain)
         .where(
             and_(
-                PreAuthorizedDomain.business_profile_id == business_profile_id,
+                PreAuthorizedDomain.business_profile_id == resolved_business_profile_id,
                 PreAuthorizedDomain.domain_pattern == domain_data.domain_pattern,
                 PreAuthorizedDomain.is_active
             )
@@ -1439,7 +1503,7 @@ async def create_pre_authorized_domain(
 
     # Create new pre-authorized domain
     domain = PreAuthorizedDomain(
-        business_profile_id=business_profile_id,
+        business_profile_id=resolved_business_profile_id,
         domain_pattern=domain_data.domain_pattern,
         reason=domain_data.reason,
         integration_type=domain_data.integration_type,
@@ -1449,7 +1513,7 @@ async def create_pre_authorized_domain(
     await db.commit()
     await db.refresh(domain)
 
-    logger.info(f"Pre-authorized domain created: {domain_data.domain_pattern} for profile {business_profile_id}")
+    logger.info(f"Pre-authorized domain created: {domain_data.domain_pattern} for profile {resolved_business_profile_id}")
 
     return PreAuthorizedDomainOut(
         id=domain.id,
@@ -1514,7 +1578,9 @@ def domain_matches_pattern(domain: str, pattern: str) -> bool:
 
 @router.get("/pending-silent", response_model=SilentContextRequestsResponse)
 async def get_pending_silent_context_requests(
-    business_profile_id: UUID,
+    request: Request,
+    business_profile_id: UUID | None = None,
+    x_business_profile_id: str | None = Header(default=None, alias="X-Business-Profile-Id"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user)
 ):
@@ -1524,8 +1590,16 @@ async def get_pending_silent_context_requests(
     The extension can auto-provide context for these without user prompt.
     This enables "silent" context provision for trusted domains like Google.
     """
+    resolved_business_profile_id = await _resolve_required_business_profile_id(
+        request=request,
+        x_business_profile_id=x_business_profile_id,
+        body_business_profile_id=business_profile_id,
+        db=db,
+        current_user=current_user,
+        context="silent browser context pending list",
+    )
     # Verify user has access
-    role = await rbac.get_user_role_in_profile(business_profile_id, current_user, db)
+    role = await rbac.get_user_role_in_profile(resolved_business_profile_id, current_user, db)
     if not role:
         raise HTTPException(status_code=403, detail="Not a member of this business profile")
 
@@ -1536,7 +1610,7 @@ async def get_pending_silent_context_requests(
         select(PreAuthorizedDomain)
         .where(
             and_(
-                PreAuthorizedDomain.business_profile_id == business_profile_id,
+                PreAuthorizedDomain.business_profile_id == resolved_business_profile_id,
                 PreAuthorizedDomain.is_active
             )
         )
@@ -1551,7 +1625,7 @@ async def get_pending_silent_context_requests(
         select(BrowserContextRequest)
         .where(
             and_(
-                BrowserContextRequest.business_profile_id == business_profile_id,
+                BrowserContextRequest.business_profile_id == resolved_business_profile_id,
                 BrowserContextRequest.status == BrowserContextRequestStatus.PENDING.value,
                 BrowserContextRequest.expires_at > now
             )
@@ -1630,8 +1704,10 @@ class RefreshStatusResponse(BaseModel):
 
 @router.post("/push", response_model=DirectPushResponse)
 async def push_cookies_direct(
-    business_profile_id: UUID,
     push_data: DirectPushCookiesRequest,
+    request: Request,
+    business_profile_id: UUID | None = None,
+    x_business_profile_id: str | None = Header(default=None, alias="X-Business-Profile-Id"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user)
 ):
@@ -1643,10 +1719,18 @@ async def push_cookies_direct(
 
     The research worker can then retrieve these stored cookies directly.
     """
+    resolved_business_profile_id = await _resolve_required_business_profile_id(
+        request=request,
+        x_business_profile_id=x_business_profile_id,
+        body_business_profile_id=business_profile_id,
+        db=db,
+        current_user=current_user,
+        context="browser context direct push",
+    )
     from app.models.browser_context import StoredBrowserContext
 
     # Verify user has access
-    role = await rbac.get_user_role_in_profile(business_profile_id, current_user, db)
+    role = await rbac.get_user_role_in_profile(resolved_business_profile_id, current_user, db)
     if not role:
         raise HTTPException(status_code=403, detail="Not a member of this business profile")
 
@@ -1656,7 +1740,7 @@ async def push_cookies_direct(
     # Upsert stored context for this business profile
     result = await db.execute(
         select(StoredBrowserContext).where(
-            StoredBrowserContext.business_profile_id == business_profile_id
+            StoredBrowserContext.business_profile_id == resolved_business_profile_id
         )
     )
     stored_context = result.scalar_one_or_none()
@@ -1676,7 +1760,7 @@ async def push_cookies_direct(
     else:
         # Create new
         stored_context = StoredBrowserContext(
-            business_profile_id=business_profile_id,
+            business_profile_id=resolved_business_profile_id,
             cookies=normalize_cookies_for_playwright(push_data.cookies),
             domains=push_data.domains,
             user_agent=push_data.user_agent,
@@ -1687,7 +1771,7 @@ async def push_cookies_direct(
 
     await db.commit()
 
-    logger.info(f"Direct push: {len(push_data.cookies)} cookies for {push_data.domains} (profile {business_profile_id})")
+    logger.info(f"Direct push: {len(push_data.cookies)} cookies for {push_data.domains} (profile {resolved_business_profile_id})")
 
     return DirectPushResponse(
         success=True,
@@ -1699,7 +1783,9 @@ async def push_cookies_direct(
 
 @router.get("/stored", response_model=StoredCookiesResponse)
 async def get_stored_cookies(
-    business_profile_id: UUID,
+    request: Request,
+    business_profile_id: UUID | None = None,
+    x_business_profile_id: str | None = Header(default=None, alias="X-Business-Profile-Id"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user)
 ):
@@ -1708,16 +1794,24 @@ async def get_stored_cookies(
 
     Used by the research worker to get cookies without waiting for extension.
     """
+    resolved_business_profile_id = await _resolve_required_business_profile_id(
+        request=request,
+        x_business_profile_id=x_business_profile_id,
+        body_business_profile_id=business_profile_id,
+        db=db,
+        current_user=current_user,
+        context="stored browser context read",
+    )
     from app.models.browser_context import StoredBrowserContext
 
     # Verify user has access
-    role = await rbac.get_user_role_in_profile(business_profile_id, current_user, db)
+    role = await rbac.get_user_role_in_profile(resolved_business_profile_id, current_user, db)
     if not role:
         raise HTTPException(status_code=403, detail="Not a member of this business profile")
 
     result = await db.execute(
         select(StoredBrowserContext).where(
-            StoredBrowserContext.business_profile_id == business_profile_id
+            StoredBrowserContext.business_profile_id == resolved_business_profile_id
         )
     )
     stored_context = result.scalar_one_or_none()
@@ -1738,7 +1832,9 @@ async def get_stored_cookies(
 
 @router.get("/refresh-status", response_model=RefreshStatusResponse)
 async def get_cookie_refresh_status(
-    business_profile_id: UUID,
+    request: Request,
+    business_profile_id: UUID | None = None,
+    x_business_profile_id: str | None = Header(default=None, alias="X-Business-Profile-Id"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user)
 ):
@@ -1748,16 +1844,24 @@ async def get_cookie_refresh_status(
     Called by extension to see if cookies have expired and need to be refreshed.
     The worker sets refresh_requested=True when it detects auth failures.
     """
+    resolved_business_profile_id = await _resolve_required_business_profile_id(
+        request=request,
+        x_business_profile_id=x_business_profile_id,
+        body_business_profile_id=business_profile_id,
+        db=db,
+        current_user=current_user,
+        context="browser context refresh status",
+    )
     from app.models.browser_context import StoredBrowserContext
 
     # Verify user has access
-    role = await rbac.get_user_role_in_profile(business_profile_id, current_user, db)
+    role = await rbac.get_user_role_in_profile(resolved_business_profile_id, current_user, db)
     if not role:
         raise HTTPException(status_code=403, detail="Not a member of this business profile")
 
     result = await db.execute(
         select(StoredBrowserContext).where(
-            StoredBrowserContext.business_profile_id == business_profile_id
+            StoredBrowserContext.business_profile_id == resolved_business_profile_id
         )
     )
     stored_context = result.scalar_one_or_none()

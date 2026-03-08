@@ -30,7 +30,7 @@ class SimulationResponse(BaseModel):
     oasis_available: bool
 
 
-app = FastAPI(title="OASIS Simulation Service", version="1.0.0")
+app = FastAPI(title="OASIS Simulation Service", version=settings.APP_VERSION or "dev")
 
 app.add_middleware(
     CORSMiddleware,
@@ -46,6 +46,8 @@ async def health_check():
     return {
         "status": "ok",
         "service": "oasis-simulation",
+        "version": settings.APP_VERSION or "dev",
+        "commit": settings.APP_COMMIT or None,
         "oasis_available": OASIS_AVAILABLE,
     }
 

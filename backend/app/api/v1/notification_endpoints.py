@@ -5,6 +5,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Header, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import and_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import deps
@@ -111,7 +112,30 @@ async def register_notification_endpoint(
         )
         db.add(endpoint)
 
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        existing_result = await db.execute(
+            select(NotificationEndpoint).where(
+                and_(
+                    NotificationEndpoint.user_id == user_id,
+                    NotificationEndpoint.channel == request.channel,
+                    NotificationEndpoint.token == request.token,
+                )
+            )
+        )
+        endpoint = existing_result.scalar_one_or_none()
+        if endpoint is None:
+            raise
+        endpoint.platform = request.platform
+        endpoint.environment = request.environment
+        endpoint.business_profile_id = resolved_business_profile_id
+        endpoint.endpoint_metadata = request.metadata
+        endpoint.is_active = True
+        endpoint.last_seen_at = datetime.utcnow()
+        await db.commit()
+
     await db.refresh(endpoint)
     return _endpoint_to_out(endpoint)
 

@@ -10,6 +10,7 @@ import type {
   BusinessProfileStats,
   EngineeringIntegrationConfig,
   EngineeringIntegrationProvider,
+  GrowthICP,
   GrowthLead,
   GrowthPlaybook,
   GrowthExperiment,
@@ -598,6 +599,17 @@ export async function fetchGrowthExperiments(params?: {
   return authFetch(`/api/v1/growth/experiments${suffix}`);
 }
 
+export async function fetchGrowthIcps(params?: {
+  activeOnly?: boolean;
+  businessProfileId?: string;
+}): Promise<GrowthICP[]> {
+  const qs = new URLSearchParams({
+    active_only: String(params?.activeOnly ?? true),
+  });
+  if (params?.businessProfileId) qs.set('business_profile_id', params.businessProfileId);
+  return authFetch(`/api/v1/growth/icps?${qs.toString()}`);
+}
+
 export async function fetchGrowthArtifacts(params?: {
   leadId?: string;
   icpId?: string;
@@ -691,6 +703,106 @@ export async function fetchGrowthPlaybooks(params?: {
   if (params?.businessProfileId) qs.set('business_profile_id', params.businessProfileId);
   const suffix = qs.toString() ? `?${qs.toString()}` : '';
   return authFetch(`/api/v1/growth/playbooks${suffix}`);
+}
+
+export async function createGrowthIcp(payload: {
+  name: string;
+  description?: string;
+  industries?: string[];
+  company_sizes?: string[];
+  titles?: string[];
+  tech_stack?: string[];
+  trigger_signals?: string[];
+  regions?: string[];
+  businessProfileId?: string;
+}): Promise<GrowthICP> {
+  const qs = new URLSearchParams();
+  if (payload.businessProfileId) qs.set('business_profile_id', payload.businessProfileId);
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  const { businessProfileId, ...body } = payload;
+  return authFetch(`/api/v1/growth/icps${suffix}`, {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+}
+
+export async function generateGrowthIcp(payload: {
+  description: string;
+  product_context?: string;
+  industry_focus?: string;
+  businessProfileId?: string;
+}): Promise<GrowthICP> {
+  const qs = new URLSearchParams();
+  if (payload.businessProfileId) qs.set('business_profile_id', payload.businessProfileId);
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  const { businessProfileId, ...body } = payload;
+  return authFetch(`/api/v1/growth/icps/generate${suffix}`, {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+}
+
+export async function createGrowthLead(payload: {
+  name?: string;
+  title?: string;
+  company_name?: string;
+  company_url?: string;
+  email?: string;
+  linkedin_url?: string;
+  twitter_handle?: string;
+  notes?: string;
+  tags?: string[];
+  icp_id?: string;
+  stage?: string;
+  businessProfileId?: string;
+}): Promise<GrowthLead> {
+  const qs = new URLSearchParams();
+  if (payload.businessProfileId) qs.set('business_profile_id', payload.businessProfileId);
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  const { businessProfileId, ...body } = payload;
+  return authFetch(`/api/v1/growth/leads${suffix}`, {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+}
+
+export async function createGrowthPlaybook(payload: {
+  name: string;
+  description?: string;
+  icp_id?: string;
+  positioning_statement?: string;
+  tagline?: string;
+  value_props?: Array<Record<string, unknown>>;
+  objection_handlers?: Record<string, unknown>;
+  proof_points?: Array<Record<string, unknown>>;
+  discovery_questions?: string[];
+  businessProfileId?: string;
+}): Promise<GrowthPlaybook> {
+  const qs = new URLSearchParams();
+  if (payload.businessProfileId) qs.set('business_profile_id', payload.businessProfileId);
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  const { businessProfileId, ...body } = payload;
+  return authFetch(`/api/v1/growth/playbooks${suffix}`, {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+}
+
+export async function generateGrowthPlaybook(payload: {
+  icp_id: string;
+  name?: string;
+  competitors?: string[];
+  sections?: string[];
+  businessProfileId?: string;
+}): Promise<GrowthPlaybook> {
+  const qs = new URLSearchParams();
+  if (payload.businessProfileId) qs.set('business_profile_id', payload.businessProfileId);
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  const { businessProfileId, ...body } = payload;
+  return authFetch(`/api/v1/growth/playbooks/generate${suffix}`, {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
 }
 
 export async function fetchGrowthProjects(params?: {

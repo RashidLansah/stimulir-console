@@ -1,7 +1,9 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   Alert,
+  KeyboardAvoidingView,
   Modal,
+  Platform,
   Pressable,
   SafeAreaView,
   ScrollView,
@@ -2328,8 +2330,13 @@ function BusinessProfileEditorModal({
 
   return (
     <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
-      <Pressable style={styles.modalBackdrop} onPress={onClose}>
-        <Pressable style={styles.editorCard} onPress={() => undefined}>
+      <View style={styles.modalBackdrop}>
+        <Pressable style={styles.modalDismissLayer} onPress={onClose} />
+        <KeyboardAvoidingView
+          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          style={styles.modalKeyboardWrap}
+        >
+        <View style={styles.editorCard}>
           <View style={styles.editorHeader}>
             <View style={styles.editorHeaderLeft}>
               <View style={styles.editorIconWrap}>
@@ -2377,7 +2384,11 @@ function BusinessProfileEditorModal({
             </ScrollView>
           </View>
 
-          <ScrollView contentContainerStyle={styles.editorBody}>
+          <ScrollView
+            contentContainerStyle={styles.editorBody}
+            keyboardShouldPersistTaps="handled"
+            keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
+          >
             {activeTab === 'general' ? (
               <>
                 <View style={styles.fieldGroup}>
@@ -3110,8 +3121,9 @@ function BusinessProfileEditorModal({
               </Text>
             </TouchableOpacity>
           </View>
-        </Pressable>
-      </Pressable>
+        </View>
+        </KeyboardAvoidingView>
+      </View>
 
       <OptionPicker
         visible={optionPicker === 'industry'}
@@ -4171,6 +4183,15 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     padding: spacing.md,
+  },
+  modalDismissLayer: {
+    ...StyleSheet.absoluteFillObject,
+  },
+  modalKeyboardWrap: {
+    flex: 1,
+    width: '100%',
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   editorCard: {
     width: '100%',

@@ -81,6 +81,22 @@ export interface GrowthSignalInsight {
   created_at: string;
 }
 
+export interface GrowthICP {
+  id: string;
+  business_profile_id?: string | null;
+  name: string;
+  description?: string | null;
+  industries?: string[];
+  company_sizes?: string[];
+  titles?: string[];
+  tech_stack?: string[];
+  trigger_signals?: string[];
+  regions?: string[];
+  scoring_weights?: Record<string, unknown>;
+  is_active?: boolean;
+  created_at?: string | null;
+}
+
 export interface GrowthLead {
   id: string;
   business_profile_id?: string | null;

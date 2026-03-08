@@ -28,6 +28,7 @@ import {
 } from 'lucide-react';
 import { useToast } from '@/components/ui/toaster';
 import { useBusiness } from '@/lib/business-context';
+import { useAuth } from '@/lib/auth/auth-context';
 import { ExperimentResults } from './ExperimentResults';
 
 const PLATFORMS: { id: SocialPlatform; label: string; icon: string }[] = [
@@ -197,12 +198,19 @@ export function ExperimentLab({ compact = false }: ExperimentLabProps) {
   const [editingExperimentId, setEditingExperimentId] = useState<string | null>(null);
   const [isRunning, setIsRunning] = useState(false);
   const { addToast } = useToast();
-  const { activeProfile } = useBusiness();
+  const { activeProfile, loading: businessLoading } = useBusiness();
+  const { session, loading: authLoading } = useAuth();
 
   const [newExperiment, setNewExperiment] = useState<ExperimentFormState>(DEFAULT_EXPERIMENT_FORM);
 
+  const isInitializing = authLoading || businessLoading;
+
   const fetchData = useCallback(async (options?: { background?: boolean }) => {
-    if (!activeProfile?.id) {
+    if (isInitializing) {
+      setLoading(true);
+      return;
+    }
+    if (!activeProfile?.id || !session?.access_token) {
       setExperiments([]);
       setPersonas([]);
       setArtifacts([]);
@@ -261,7 +269,7 @@ export function ExperimentLab({ compact = false }: ExperimentLabProps) {
         setLoading(false);
       }
     }
-  }, [activeProfile?.id, addToast]);
+  }, [activeProfile?.id, addToast, isInitializing, session?.access_token]);
 
   useEffect(() => {
     void fetchData();
@@ -464,10 +472,19 @@ export function ExperimentLab({ compact = false }: ExperimentLabProps) {
     cancelled: 'bg-white border border-amber-300 text-amber-700 dark:bg-card dark:border-amber-700 dark:text-amber-300',
   };
 
-  if (loading) {
+  if (loading || isInitializing) {
     return (
       <div className={cn("flex items-center justify-center", compact ? "py-10" : "py-20")}>
         <RefreshCw className="w-8 h-8 animate-spin text-muted-foreground" />
+      </div>
+    );
+  }
+
+  if (!activeProfile?.id) {
+    return (
+      <div className={cn("flex flex-col items-center justify-center text-center", compact ? "py-10" : "py-20")}>
+        <FlaskConical className="w-12 h-12 text-muted-foreground mb-4" />
+        <p className="text-muted-foreground">Select a business profile to view experiments</p>
       </div>
     );
   }

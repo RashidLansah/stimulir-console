@@ -135,6 +135,9 @@ AI_FEATURE_DEFAULTS: Dict[str, Dict[str, Any]] = {
 # They are worker-scope controls now, so we merge old persisted values at read-time.
 LEGACY_GROWTH_WORKER_FEATURE_KEYS = ("growth_radar", "market_simulation")
 
+_ADMIN_SYNTHETIC_TX_SOURCES = {"admin_test_injection", "admin_manual_injection"}
+_ADMIN_SYNTHETIC_TX_PREFIXES = ("TEST-", "CUSTOM-")
+
 
 def _is_deprecated_provider(provider: Optional[str]) -> bool:
     return bool(provider) and str(provider).strip().lower() in DEPRECATED_PROVIDER_KEYS
@@ -190,6 +193,160 @@ def _parse_optional_datetime(value: Any) -> Optional[datetime]:
         return value
     if not isinstance(value, str):
         return None
+
+
+def _accountingcli_internal_headers() -> Dict[str, str]:
+    api_key = str(settings.ACCOUNTINGCLI_INTERNAL_API_KEY or "").strip()
+    if not api_key:
+        return {}
+    return {"X-Internal-API-Key": api_key}
+
+
+def _normalize_admin_match_text(value: Any) -> str:
+    raw = str(value or "").strip().lower()
+    if not raw:
+        return ""
+    return "".join(ch for ch in raw if ch.isalnum())
+
+
+def _coerce_admin_amount(value: Any) -> Optional[float]:
+    try:
+        if value is None or value == "":
+            return None
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _extract_provider_bank_transaction_id(row: Dict[str, Any]) -> Optional[str]:
+    candidates = (
+        row.get("provider_transaction_id"),
+        row.get("xero_transaction_id"),
+        row.get("bank_transaction_id"),
+        row.get("transaction_id"),
+        row.get("id"),
+        row.get("bankTransactionId"),
+        row.get("BankTransactionID"),
+    )
+    raw = row.get("raw")
+    raw = raw if isinstance(raw, dict) else {}
+    raw_candidates = (
+        raw.get("provider_transaction_id"),
+        raw.get("xero_transaction_id"),
+        raw.get("bank_transaction_id"),
+        raw.get("transaction_id"),
+        raw.get("id"),
+        raw.get("Id"),
+        raw.get("bankTransactionId"),
+        raw.get("BankTransactionID"),
+    )
+    for candidate in (*candidates, *raw_candidates):
+        text = str(candidate or "").strip()
+        if text:
+            return text
+    return None
+
+
+async def _match_real_bank_transaction_id(
+    *,
+    business_profile_id: uuid.UUID,
+    provider: str,
+    owner_user_id: Optional[uuid.UUID],
+    contact_name: str,
+    amount: float,
+    txn_date: str,
+) -> Optional[str]:
+    if provider.strip().lower() != "xero" or not owner_user_id:
+        return None
+
+    base = resolve_tool_base_url(settings.ACCOUNTINGCLI_URL)
+    headers = _accountingcli_internal_headers()
+    if not base or not headers:
+        return None
+
+    since = txn_date[:10] if txn_date else ""
+    if since:
+        try:
+            since_dt = datetime.fromisoformat(since)
+            since = (since_dt - timedelta(days=7)).date().isoformat()
+        except ValueError:
+            since = ""
+
+    params: Dict[str, Any] = {
+        "business_profile_id": str(business_profile_id),
+        "provider": provider,
+        "user_id": str(owner_user_id),
+    }
+    if since:
+        params["since"] = since
+
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.get(
+                f"{base}/internal/data/bank-transactions",
+                headers=headers,
+                params=params,
+            )
+        resp.raise_for_status()
+        rows = resp.json()
+    except Exception as exc:
+        logger.warning(
+            "Failed resolving real bank transaction id for admin injection business=%s provider=%s error=%s",
+            business_profile_id,
+            provider,
+            exc,
+        )
+        return None
+
+    if not isinstance(rows, list):
+        return None
+
+    target_date = (txn_date or "")[:10]
+    target_amount = _coerce_admin_amount(amount)
+    target_vendor = _normalize_admin_match_text(contact_name)
+    if target_amount is None or not target_date:
+        return None
+
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        row_id = _extract_provider_bank_transaction_id(row)
+        if not row_id:
+            continue
+        row_amount = _coerce_admin_amount(row.get("amount"))
+        row_date = str(row.get("transaction_date") or row.get("date") or "")[:10]
+        if row_amount is None or row_date != target_date or abs(row_amount - target_amount) > 0.01:
+            continue
+
+        vendor_candidates = [
+            row.get("contact_name"),
+            row.get("vendor"),
+            row.get("description"),
+        ]
+        raw = row.get("raw")
+        if isinstance(raw, dict):
+            vendor_candidates.extend(
+                [
+                    raw.get("ContactName"),
+                    raw.get("Contact", {}).get("Name") if isinstance(raw.get("Contact"), dict) else None,
+                    raw.get("Reference"),
+                    raw.get("Description"),
+                ]
+            )
+
+        if target_vendor:
+            matched = False
+            for candidate in vendor_candidates:
+                norm = _normalize_admin_match_text(candidate)
+                if norm and (target_vendor in norm or norm in target_vendor):
+                    matched = True
+                    break
+            if not matched:
+                continue
+
+        return row_id
+
+    return None
     raw = value.strip()
     if not raw:
         return None
@@ -5138,8 +5295,16 @@ async def inject_test_bank_transactions(
         category = txn_data["category"]
         txn_date = txn_data.get("date", datetime.utcnow().isoformat())
 
-        # Generate unique test transaction ID
+        # Synthetic ref for test fixtures. Do not store this as a provider transaction id.
         test_txn_id = f"TEST-{uuid.uuid4().hex[:8].upper()}"
+        provider_tx_id = await _match_real_bank_transaction_id(
+            business_profile_id=business_id,
+            provider="xero",
+            owner_user_id=active_xero_connection.connected_by if active_xero_connection else None,
+            contact_name=contact_name,
+            amount=amount,
+            txn_date=txn_date,
+        )
 
         summary = f"Review bank transaction: {currency} {amount:.2f} - {contact_name}"
         if txn_type == "RECEIVE":
@@ -5157,7 +5322,6 @@ async def inject_test_bank_transactions(
             audit_mode_preference=audit_mode_preference,
             extracted_data={
                 "provider": "xero",
-                "xero_transaction_id": test_txn_id,
                 "transaction_type": txn_type,
                 "contact_name": contact_name,
                 "contact_id": contact_id,
@@ -5181,9 +5345,14 @@ async def inject_test_bank_transactions(
                 "account_code_source": "admin_test_injection",
                 "source": "admin_test_injection",
                 "needs_context": True,
-                "is_test_data": True  # Flag as test data
+                "is_test_data": True,  # Flag as test data
+                "synthetic_transaction_ref": test_txn_id,
             }
         )
+        if provider_tx_id:
+            task.extracted_data["provider_transaction_id"] = provider_tx_id
+            task.extracted_data["bank_transaction_id"] = provider_tx_id
+            task.extracted_data["xero_transaction_id"] = provider_tx_id
         db.add(task)
         created_tasks.append(task)
 
@@ -5233,6 +5402,7 @@ class InjectCustomTaskRequest(BaseModel):
     category: str = Field(default="Software", description="Category")
     description: str = Field(default="", description="Description")
     account_code: str = Field(default="463", description="Account code")
+    provider_transaction_id: str = Field(default="", description="Optional real provider bank transaction ID")
     line_items: list[LineItem] = Field(default=[], description="Line items for the transaction")
     tags: list[str] = Field(default=[], description="Tags for the task")
 
@@ -5267,7 +5437,7 @@ async def inject_custom_bank_transaction(
     if not profile:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Business profile not found")
 
-    # Generate transaction ID and contact ID
+    # Synthetic ref for manual fixtures. Do not store this as a provider transaction id unless explicitly supplied.
     transaction_id = f"CUSTOM-{uuid.uuid4().hex[:8].upper()}"
     contact_id = request.vendor_name.upper().replace(" ", "")[:10] + f"-{uuid.uuid4().hex[:4].upper()}"
 
@@ -5292,7 +5462,6 @@ async def inject_custom_bank_transaction(
 
     # Build extracted_data
     extracted_data = {
-        "xero_transaction_id": transaction_id,
         "transaction_type": "SPEND",
         "contact_name": request.vendor_name,
         "contact_id": contact_id,
@@ -5303,6 +5472,7 @@ async def inject_custom_bank_transaction(
         "reference": request.reference,
         "bank_account": "Mettle",
         "line_items": line_items,
+        "synthetic_transaction_ref": transaction_id,
         "source": "admin_manual_injection",
         "is_manual_test": True,
         "tags": request.tags,
@@ -5314,6 +5484,11 @@ async def inject_custom_bank_transaction(
             "source": "manual_admin_injection"
         }
     }
+    provider_transaction_id = str(request.provider_transaction_id or "").strip()
+    if provider_transaction_id:
+        extracted_data["provider_transaction_id"] = provider_transaction_id
+        extracted_data["bank_transaction_id"] = provider_transaction_id
+        extracted_data["xero_transaction_id"] = provider_transaction_id
 
     # Create the task (bank transaction type for direct reconciliation testing)
     audit_mode_preference = await resolve_audit_mode_for_new_task(db, business_id, "finance")

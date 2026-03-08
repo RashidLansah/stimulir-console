@@ -21,6 +21,7 @@ import { LeadSidePanel } from './LeadSidePanel';
 import { useToast } from '@/components/ui/toaster';
 import { useAppDialog } from '@/components/ui/app-dialog';
 import { useBusiness } from '@/lib/business-context';
+import { useAuth } from '@/lib/auth/auth-context';
 
 interface LeadDiscoveryProps {
   onSelectLead?: (lead: GrowthLead) => void;
@@ -28,11 +29,14 @@ interface LeadDiscoveryProps {
 }
 
 export function LeadDiscovery({ onSelectLead, compact = false }: LeadDiscoveryProps) {
-  const { activeProfile } = useBusiness();
+  const { activeProfile, loading: businessLoading } = useBusiness();
+  const { session, loading: authLoading } = useAuth();
   const [icps, setICPs] = useState<GrowthICP[]>([]);
   const [leads, setLeads] = useState<GrowthLead[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadingLeads, setLoadingLeads] = useState(false);
+
+  const isInitializing = authLoading || businessLoading;
   const [selectedICP, setSelectedICP] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [stageFilter, setStageFilter] = useState<string>('all');
@@ -102,7 +106,11 @@ export function LeadDiscovery({ onSelectLead, compact = false }: LeadDiscoveryPr
   }, [editingICP]);
 
   useEffect(() => {
-    if (!activeProfile?.id) {
+    if (isInitializing) {
+      setLoading(true);
+      return;
+    }
+    if (!activeProfile?.id || !session?.access_token) {
       setICPs([]);
       setLeads([]);
       setLeadArtifactCounts({});
@@ -114,18 +122,21 @@ export function LeadDiscovery({ onSelectLead, compact = false }: LeadDiscoveryPr
     fetchICPs();
     fetchLeads();
     fetchAllArtifactCounts();
-  }, [activeProfile?.id]);
+  }, [isInitializing, activeProfile?.id, session?.access_token]);
 
   useEffect(() => {
-    if (!activeProfile?.id) {
+    if (isInitializing) {
+      return;
+    }
+    if (!activeProfile?.id || !session?.access_token) {
       setLeads([]);
       return;
     }
     fetchLeads();
-  }, [selectedICP, stageFilter, activeProfile?.id]);
+  }, [selectedICP, stageFilter, isInitializing, activeProfile?.id, session?.access_token]);
 
   const fetchICPs = async () => {
-    if (!activeProfile?.id) {
+    if (!activeProfile?.id || !session?.access_token) {
       setICPs([]);
       setLoading(false);
       return;
@@ -143,7 +154,7 @@ export function LeadDiscovery({ onSelectLead, compact = false }: LeadDiscoveryPr
   };
 
   const fetchLeads = async () => {
-    if (!activeProfile?.id) {
+    if (!activeProfile?.id || !session?.access_token) {
       setLeads([]);
       setLoadingLeads(false);
       return;
@@ -167,7 +178,7 @@ export function LeadDiscovery({ onSelectLead, compact = false }: LeadDiscoveryPr
 
   // Fetch artifact counts for all leads to show badges
   const fetchAllArtifactCounts = async () => {
-    if (!activeProfile?.id) {
+    if (!activeProfile?.id || !session?.access_token) {
       setLeadArtifactCounts({});
       return;
     }
@@ -370,10 +381,19 @@ export function LeadDiscovery({ onSelectLead, compact = false }: LeadDiscoveryPr
 
   const stages = ['discovery', 'qualified', 'engaged', 'demo', 'proposal', 'negotiation', 'closed_won', 'closed_lost'];
 
-  if (loading) {
+  if (loading || isInitializing) {
     return (
       <div className={cn("flex items-center justify-center", compact ? "py-10" : "py-20")}>
         <RefreshCw className="w-8 h-8 animate-spin text-muted-foreground" />
+      </div>
+    );
+  }
+
+  if (!activeProfile?.id) {
+    return (
+      <div className={cn("flex flex-col items-center justify-center text-center", compact ? "py-10" : "py-20")}>
+        <Users className="w-12 h-12 text-muted-foreground mb-4" />
+        <p className="text-muted-foreground">Select a business profile to view leads</p>
       </div>
     );
   }

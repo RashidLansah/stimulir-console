@@ -131,6 +131,36 @@ def test_api_reconciliation_rows_detect_not_reconciled_transaction():
     assert out["reason"] == "api_not_reconciled"
 
 
+def test_extract_task_transaction_id_ignores_synthetic_admin_ids():
+    task_data = {
+        "extracted_data": {
+            "source": "admin_test_injection",
+            "is_test_data": True,
+            "xero_transaction_id": "TEST-24222884",
+            "provider_transaction_id": "",
+            "bank_transaction_id": "",
+        }
+    }
+    reconciliation_result = {}
+
+    out = bw._extract_task_transaction_id(task_data, reconciliation_result)
+    assert out is None
+
+
+def test_extract_task_transaction_id_keeps_real_admin_provider_ids():
+    task_data = {
+        "extracted_data": {
+            "source": "admin_test_injection",
+            "is_test_data": True,
+            "xero_transaction_id": "0fcb0f09-7a70-4e4e-b911-11b8c9c11d30",
+        }
+    }
+    reconciliation_result = {}
+
+    out = bw._extract_task_transaction_id(task_data, reconciliation_result)
+    assert out == "0FCB0F09-7A70-4E4E-B911-11B8C9C11D30"
+
+
 def test_success_true_never_sets_policy_login_blocked():
     agent = BookkeeperBrowserAgent()
     formatted = agent._format_result(  # noqa: SLF001

@@ -46,9 +46,14 @@ export function GrowthOverview({ compact = false }: GrowthOverviewProps) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const currency = useCurrency();
-  const { activeProfile } = useBusiness();
+  const { activeProfile, loading: businessLoading } = useBusiness();
+  const isInitializing = businessLoading;
 
   useEffect(() => {
+    if (isInitializing) {
+      setLoading(true);
+      return;
+    }
     if (!activeProfile?.id) {
       setMetrics(null);
       setBottlenecks([]);
@@ -58,9 +63,13 @@ export function GrowthOverview({ compact = false }: GrowthOverviewProps) {
       return;
     }
     fetchData();
-  }, [activeProfile?.id]);
+  }, [activeProfile?.id, isInitializing]);
 
   const fetchData = async () => {
+    if (isInitializing) {
+      setLoading(true);
+      return;
+    }
     if (!activeProfile?.id) {
       setMetrics(null);
       setBottlenecks([]);
@@ -108,7 +117,7 @@ export function GrowthOverview({ compact = false }: GrowthOverviewProps) {
     setBottlenecks(prev => prev.filter(b => b.id !== id));
   };
 
-  if (loading) {
+  if (loading || isInitializing) {
     return (
       <div className="flex items-center justify-center py-20">
         <RefreshCw className="w-8 h-8 animate-spin text-muted-foreground" />

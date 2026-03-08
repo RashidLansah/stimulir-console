@@ -6,7 +6,17 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.api import deps
-from app.api.v1 import engineering_chat, finance_chat, growth, tasks
+from app.api.v1 import (
+    browser_context,
+    engineering_chat,
+    engineering_integrations,
+    finance_chat,
+    growth,
+    notion_tools,
+    tasks,
+    tool_accounting,
+    tool_mail,
+)
 from app.core.database import get_db
 from app.models.growth import GrowthLead
 from app.models.task import BusinessProfile, Task
@@ -176,6 +186,140 @@ def test_task_creation_rejects_conflicting_header_and_body_scope():
                 "extracted_data": {"amount": 125.0},
                 "business_profile_id": str(stimulir_id),
             },
+        )
+
+    assert response.status_code == 409
+    assert "Conflicting tenant scope" in response.json()["detail"]
+
+
+def test_tool_mail_authorize_url_rejects_conflicting_header_and_body_scope():
+    acme_id = uuid4()
+    stimulir_id = uuid4()
+    fake_db = _make_fake_db()
+    app = _build_app(
+        tool_mail.router,
+        "/api/v1/tool-mail",
+        fake_db,
+        {
+            "id": str(uuid4()),
+            "email": "user@example.com",
+            "is_superadmin": False,
+        },
+    )
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/v1/tool-mail/oauth/gmail/authorize-url",
+            headers={"X-Business-Profile-Id": str(acme_id)},
+            json={"business_profile_id": str(stimulir_id)},
+        )
+
+    assert response.status_code == 409
+    assert "Conflicting tenant scope" in response.json()["detail"]
+
+
+def test_tool_accounting_authorize_url_rejects_conflicting_header_and_body_scope():
+    acme_id = uuid4()
+    stimulir_id = uuid4()
+    fake_db = _make_fake_db()
+    app = _build_app(
+        tool_accounting.router,
+        "/api/v1/tool-accounting",
+        fake_db,
+        {
+            "id": str(uuid4()),
+            "email": "user@example.com",
+            "is_superadmin": False,
+        },
+    )
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/v1/tool-accounting/oauth/xero/authorize-url",
+            headers={"X-Business-Profile-Id": str(acme_id)},
+            json={"business_profile_id": str(stimulir_id)},
+        )
+
+    assert response.status_code == 409
+    assert "Conflicting tenant scope" in response.json()["detail"]
+
+
+def test_notion_publish_rejects_conflicting_header_and_body_scope():
+    acme_id = uuid4()
+    stimulir_id = uuid4()
+    fake_db = _make_fake_db()
+    app = _build_app(
+        notion_tools.router,
+        "/api/v1",
+        fake_db,
+        {
+            "id": str(uuid4()),
+            "email": "user@example.com",
+            "is_superadmin": False,
+        },
+    )
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/v1/notion/artifacts/publish",
+            headers={"X-Business-Profile-Id": str(acme_id)},
+            json={
+                "business_profile_id": str(stimulir_id),
+                "domain": "finance_ops",
+                "artifact_title": "Summary",
+                "artifact_type": "text/markdown",
+                "artifact_content": "# Hello",
+            },
+        )
+
+    assert response.status_code == 409
+    assert "Conflicting tenant scope" in response.json()["detail"]
+
+
+def test_engineering_integrations_reject_conflicting_header_and_path_scope():
+    acme_id = uuid4()
+    stimulir_id = uuid4()
+    fake_db = _make_fake_db()
+    app = _build_app(
+        engineering_integrations.router,
+        "/api/v1/engineering-integrations",
+        fake_db,
+        {
+            "id": str(uuid4()),
+            "email": "admin@example.com",
+            "is_superadmin": True,
+        },
+    )
+
+    with TestClient(app) as client:
+        response = client.get(
+            f"/api/v1/engineering-integrations/{stimulir_id}",
+            headers={"X-Business-Profile-Id": str(acme_id)},
+        )
+
+    assert response.status_code == 409
+    assert "Conflicting tenant scope" in response.json()["detail"]
+
+
+def test_browser_context_pending_rejects_conflicting_header_and_query_scope():
+    acme_id = uuid4()
+    stimulir_id = uuid4()
+    fake_db = _make_fake_db()
+    app = _build_app(
+        browser_context.router,
+        "/api/v1/browser-context",
+        fake_db,
+        {
+            "id": str(uuid4()),
+            "email": "user@example.com",
+            "is_superadmin": False,
+        },
+    )
+
+    with TestClient(app) as client:
+        response = client.get(
+            f"/api/v1/browser-context/pending?business_profile_id={stimulir_id}",
+            headers={"X-Business-Profile-Id": str(acme_id)},
         )
 
     assert response.status_code == 409

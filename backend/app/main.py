@@ -185,7 +185,8 @@ async def health_check():
 
     return {
         "status": "ok",
-        "version": "0.1.2",
+        "version": settings.APP_VERSION or "dev",
+        "commit": settings.APP_COMMIT or None,
         "app_role": APP_ROLE,
         "database": {
             "healthy": db_healthy,

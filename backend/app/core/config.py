@@ -13,6 +13,8 @@ class Settings(BaseSettings):
     # Runtime role controls which process responsibilities are enabled.
     # Values: api, worker-research, worker-bookkeeper, worker-growth, scheduler, all
     APP_ROLE: str = "all"
+    APP_VERSION: str = ""
+    APP_COMMIT: str = ""
 
     # Database
     DATABASE_URL: str

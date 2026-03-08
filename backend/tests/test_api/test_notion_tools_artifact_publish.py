@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import pytest
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import UUID
 
@@ -16,6 +17,13 @@ def _fake_user() -> dict:
         "email": "test@example.com",
         "is_superadmin": False,
     }
+
+
+def _scope_for_test() -> SimpleNamespace:
+    return SimpleNamespace(
+        business_profile_id=UUID("11111111-1111-1111-1111-111111111111"),
+        profile=None,
+    )
 
 
 def test_artifact_content_to_markdown_preserves_markdown_source_when_present():
@@ -66,7 +74,11 @@ def test_blocks_from_markdown_parses_table_block():
 def test_publish_artifact_returns_disabled_when_feature_off(monkeypatch):
     from app.api.v1 import notion_tools
 
-    monkeypatch.setattr(notion_tools, "check_business_access", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        notion_tools,
+        "resolve_authorized_business_scope",
+        AsyncMock(return_value=_scope_for_test()),
+    )
     monkeypatch.setattr(
         notion_tools,
         "is_business_ai_feature_accessible",

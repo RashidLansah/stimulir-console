@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
+from uuid import UUID
 
 import httpx
 import pytest
@@ -57,6 +59,10 @@ class _FakeAsyncClient:
 
 def _fake_user() -> dict:
     return {"id": TEST_USER_ID, "email": "test@example.com", "is_superadmin": False}
+
+
+def _scope_for_test(bp_id: str = TEST_BP_ID) -> SimpleNamespace:
+    return SimpleNamespace(business_profile_id=UUID(bp_id), profile=None)
 
 
 def test_internal_media_upload_requires_internal_key(monkeypatch):
@@ -153,7 +159,7 @@ def test_tool_mail_authorize_url_proxies(monkeypatch):
 
     monkeypatch.setattr(tool_mail.settings, "MAILCLI_URL", "http://mailcli:8000")
     monkeypatch.setattr(tool_mail.settings, "MAILCLI_INTERNAL_API_KEY", "mail-key")
-    monkeypatch.setattr(tool_mail, "check_business_access", AsyncMock(return_value=None))
+    monkeypatch.setattr(tool_mail, "resolve_authorized_business_scope", AsyncMock(return_value=_scope_for_test()))
     monkeypatch.setattr(tool_mail, "_assert_mail_provider_access", AsyncMock(return_value=None))
 
     expected = [("POST", "http://mailcli:8000/internal/oauth/gmail/authorize-url")]
@@ -185,7 +191,7 @@ def test_tool_mail_authorize_url_proxies(monkeypatch):
 def test_tool_mail_oauth_status_returns_connected_for_current_user_owner(monkeypatch):
     from app.api.v1 import tool_mail
 
-    monkeypatch.setattr(tool_mail, "check_business_access", AsyncMock(return_value=None))
+    monkeypatch.setattr(tool_mail, "resolve_authorized_business_scope", AsyncMock(return_value=_scope_for_test()))
     monkeypatch.setattr(tool_mail, "_assert_mail_provider_access", AsyncMock(return_value=None))
     monkeypatch.setattr(
         tool_mail,
@@ -224,7 +230,7 @@ def test_tool_mail_oauth_status_returns_connected_for_current_user_owner(monkeyp
 def test_tool_mail_oauth_status_falls_back_to_current_user_when_owner_missing_and_probe_leaks(monkeypatch):
     from app.api.v1 import tool_mail
 
-    monkeypatch.setattr(tool_mail, "check_business_access", AsyncMock(return_value=None))
+    monkeypatch.setattr(tool_mail, "resolve_authorized_business_scope", AsyncMock(return_value=_scope_for_test()))
     monkeypatch.setattr(tool_mail, "_assert_mail_provider_access", AsyncMock(return_value=None))
     mailcli_get = AsyncMock(
         side_effect=[
@@ -264,7 +270,7 @@ def test_tool_mail_oauth_status_falls_back_to_current_user_when_owner_missing_an
 def test_tool_mail_oauth_status_treats_connected_without_owner_as_user_when_probe_clean(monkeypatch):
     from app.api.v1 import tool_mail
 
-    monkeypatch.setattr(tool_mail, "check_business_access", AsyncMock(return_value=None))
+    monkeypatch.setattr(tool_mail, "resolve_authorized_business_scope", AsyncMock(return_value=_scope_for_test()))
     monkeypatch.setattr(tool_mail, "_assert_mail_provider_access", AsyncMock(return_value=None))
     mailcli_get = AsyncMock(
         side_effect=[
@@ -305,7 +311,7 @@ def test_tool_accounting_authorize_url_proxies(monkeypatch):
 
     monkeypatch.setattr(tool_accounting.settings, "ACCOUNTINGCLI_URL", "http://accountingcli:8000")
     monkeypatch.setattr(tool_accounting.settings, "ACCOUNTINGCLI_INTERNAL_API_KEY", "acc-key")
-    monkeypatch.setattr(tool_accounting, "check_business_access", AsyncMock(return_value=None))
+    monkeypatch.setattr(tool_accounting, "resolve_authorized_business_scope", AsyncMock(return_value=_scope_for_test()))
     monkeypatch.setattr(tool_accounting, "_assert_accounting_provider_access", AsyncMock(return_value=None))
 
     expected = [("POST", "http://accountingcli:8000/internal/oauth/xero/authorize-url")]
@@ -343,7 +349,7 @@ def test_tool_accounting_publish_proxies(monkeypatch):
 
     monkeypatch.setattr(tool_accounting.settings, "ACCOUNTINGCLI_URL", "http://accountingcli:8000")
     monkeypatch.setattr(tool_accounting.settings, "ACCOUNTINGCLI_INTERNAL_API_KEY", "acc-key")
-    monkeypatch.setattr(tool_accounting, "check_business_access", AsyncMock(return_value=None))
+    monkeypatch.setattr(tool_accounting, "resolve_authorized_business_scope", AsyncMock(return_value=_scope_for_test()))
     monkeypatch.setattr(tool_accounting, "_assert_accounting_provider_access", AsyncMock(return_value=None))
 
     expected = [("POST", "http://accountingcli:8000/internal/publish/xero")]
@@ -422,7 +428,7 @@ def test_tool_mail_allows_empty_internal_key(monkeypatch):
 
     monkeypatch.setattr(tool_mail.settings, "MAILCLI_URL", "http://mailcli:8000")
     monkeypatch.setattr(tool_mail.settings, "MAILCLI_INTERNAL_API_KEY", "")
-    monkeypatch.setattr(tool_mail, "check_business_access", AsyncMock(return_value=None))
+    monkeypatch.setattr(tool_mail, "resolve_authorized_business_scope", AsyncMock(return_value=_scope_for_test()))
     monkeypatch.setattr(tool_mail, "_assert_mail_provider_access", AsyncMock(return_value=None))
 
     expected = [("POST", "http://mailcli:8000/internal/oauth/gmail/authorize-url")]
@@ -505,7 +511,7 @@ def test_tool_mail_artifact_send_proxies_to_mailcli(monkeypatch):
 
     monkeypatch.setattr(tool_mail.settings, "MAILCLI_URL", "http://mailcli:8000")
     monkeypatch.setattr(tool_mail.settings, "MAILCLI_INTERNAL_API_KEY", "mail-key")
-    monkeypatch.setattr(tool_mail, "check_business_access", AsyncMock(return_value=None))
+    monkeypatch.setattr(tool_mail, "resolve_authorized_business_scope", AsyncMock(return_value=_scope_for_test()))
     monkeypatch.setattr(
         tool_mail,
         "is_business_ai_feature_accessible",
@@ -559,7 +565,7 @@ def test_tool_mail_artifact_send_proxies_to_mailcli(monkeypatch):
 def test_tool_mail_artifact_send_forwards_user_scoped_identity(monkeypatch):
     from app.api.v1 import tool_mail
 
-    monkeypatch.setattr(tool_mail, "check_business_access", AsyncMock(return_value=None))
+    monkeypatch.setattr(tool_mail, "resolve_authorized_business_scope", AsyncMock(return_value=_scope_for_test()))
     monkeypatch.setattr(
         tool_mail,
         "is_business_ai_feature_accessible",
@@ -610,7 +616,7 @@ def test_tool_mail_artifact_send_returns_not_connected_error_code(monkeypatch):
 
     monkeypatch.setattr(tool_mail.settings, "MAILCLI_URL", "http://mailcli:8000")
     monkeypatch.setattr(tool_mail.settings, "MAILCLI_INTERNAL_API_KEY", "mail-key")
-    monkeypatch.setattr(tool_mail, "check_business_access", AsyncMock(return_value=None))
+    monkeypatch.setattr(tool_mail, "resolve_authorized_business_scope", AsyncMock(return_value=_scope_for_test()))
     monkeypatch.setattr(
         tool_mail,
         "is_business_ai_feature_accessible",
@@ -670,7 +676,7 @@ def test_tool_mail_artifact_send_returns_not_connected_error_code(monkeypatch):
 def test_tool_mail_artifact_send_forbidden_when_feature_disabled(monkeypatch):
     from app.api.v1 import tool_mail
 
-    monkeypatch.setattr(tool_mail, "check_business_access", AsyncMock(return_value=None))
+    monkeypatch.setattr(tool_mail, "resolve_authorized_business_scope", AsyncMock(return_value=_scope_for_test()))
     monkeypatch.setattr(
         tool_mail,
         "is_business_ai_feature_accessible",
@@ -734,7 +740,7 @@ def test_tool_endpoints_500_when_not_configured(monkeypatch, module_path: str, a
     # Empty key should force a 500 from _internal_headers.
     monkeypatch.setattr(module.settings, attr, "")
     if module_path.endswith("tool_accounting"):
-        monkeypatch.setattr(module, "check_business_access", AsyncMock(return_value=None))
+        monkeypatch.setattr(module, "resolve_authorized_business_scope", AsyncMock(return_value=_scope_for_test()))
         monkeypatch.setattr(module, "_assert_accounting_provider_access", AsyncMock(return_value=None))
 
     app = FastAPI()

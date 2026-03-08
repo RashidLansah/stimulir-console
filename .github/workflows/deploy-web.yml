@@ -31,6 +31,10 @@ on:
         required: true
         type: choice
         options: [dev, staging, prod]
+      version:
+        description: "Optional release version (semver), usually vX.Y.Z"
+        required: false
+        type: string
 
 permissions:
   id-token: write

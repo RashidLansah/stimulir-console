@@ -12,8 +12,10 @@ Provides endpoints for:
 """
 import json
 import logging
+import uuid
 import re
 from fastapi import APIRouter, Depends, HTTPException, Query, BackgroundTasks, Body, Header, Request
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from sqlalchemy import and_, or_, func, desc
@@ -322,6 +324,144 @@ def build_lead_response(db_lead, icp_name: Optional[str] = None) -> dict:
         "created_at": db_lead.created_at,
         "updated_at": db_lead.updated_at,
     }
+
+
+async def _get_scoped_icp(
+    db: AsyncSession,
+    *,
+    icp_id: Optional[UUID],
+    business_profile_id: UUID,
+) -> Optional[GrowthICP]:
+    if icp_id is None:
+        return None
+
+    result = await db.execute(
+        select(GrowthICP).where(
+            and_(
+                GrowthICP.id == icp_id,
+                GrowthICP.business_profile_id == business_profile_id,
+            )
+        )
+    )
+    icp = result.scalar_one_or_none()
+    if not icp:
+        raise HTTPException(status_code=404, detail="ICP not found")
+    return icp
+
+
+async def _get_scoped_lead(
+    db: AsyncSession,
+    *,
+    lead_id: Optional[UUID],
+    business_profile_id: UUID,
+) -> Optional[GrowthLead]:
+    if lead_id is None:
+        return None
+
+    result = await db.execute(
+        select(GrowthLead).where(
+            and_(
+                GrowthLead.id == lead_id,
+                GrowthLead.business_profile_id == business_profile_id,
+            )
+        )
+    )
+    lead = result.scalar_one_or_none()
+    if not lead:
+        raise HTTPException(status_code=404, detail="Lead not found")
+    return lead
+
+
+async def _get_scoped_playbook(
+    db: AsyncSession,
+    *,
+    playbook_id: Optional[UUID],
+    business_profile_id: UUID,
+) -> Optional[GrowthPlaybook]:
+    if playbook_id is None:
+        return None
+
+    result = await db.execute(
+        select(GrowthPlaybook).where(
+            and_(
+                GrowthPlaybook.id == playbook_id,
+                GrowthPlaybook.business_profile_id == business_profile_id,
+            )
+        )
+    )
+    playbook = result.scalar_one_or_none()
+    if not playbook:
+        raise HTTPException(status_code=404, detail="Playbook not found")
+    return playbook
+
+
+async def _get_scoped_artifact(
+    db: AsyncSession,
+    *,
+    artifact_id: Optional[UUID],
+    business_profile_id: UUID,
+) -> Optional[GrowthArtifact]:
+    if artifact_id is None:
+        return None
+
+    result = await db.execute(
+        select(GrowthArtifact).where(
+            and_(
+                GrowthArtifact.id == artifact_id,
+                GrowthArtifact.business_profile_id == business_profile_id,
+            )
+        )
+    )
+    artifact = result.scalar_one_or_none()
+    if not artifact:
+        raise HTTPException(status_code=404, detail="Artifact not found")
+    return artifact
+
+
+async def _get_scoped_persona(
+    db: AsyncSession,
+    *,
+    persona_id: Optional[UUID],
+    business_profile_id: UUID,
+) -> Optional[GrowthPersona]:
+    if persona_id is None:
+        return None
+
+    result = await db.execute(
+        select(GrowthPersona).where(
+            and_(
+                GrowthPersona.id == persona_id,
+                GrowthPersona.business_profile_id == business_profile_id,
+            )
+        )
+    )
+    persona = result.scalar_one_or_none()
+    if not persona:
+        raise HTTPException(status_code=404, detail="Persona not found")
+    return persona
+
+
+async def _get_scoped_experiment(
+    db: AsyncSession,
+    *,
+    experiment_id: Optional[UUID],
+    business_profile_id: UUID,
+) -> Optional[GrowthExperiment]:
+    if experiment_id is None:
+        return None
+
+    result = await db.execute(
+        select(GrowthExperiment).where(
+            and_(
+                GrowthExperiment.id == experiment_id,
+                GrowthExperiment.business_profile_id == business_profile_id,
+            )
+        )
+    )
+    experiment = result.scalar_one_or_none()
+    if not experiment:
+        raise HTTPException(status_code=404, detail="Experiment not found")
+    return experiment
 
 
 # =============================================================================
@@ -738,8 +878,8 @@ class MetricResponse(BaseModel):
     contacted_to_engaged_rate: Optional[float]
     engaged_to_demo_rate: Optional[float]
     demo_to_conversion_rate: Optional[float]
-    by_channel: dict
-    by_icp: dict
+    by_channel: Optional[dict] = {}
+    by_icp: Optional[dict] = {}
 
     class Config:
         from_attributes = True
@@ -2344,7 +2484,15 @@ async def qualify_signal(
 ):
     """Qualify a signal into a lead."""
     try:
-        result = await db.execute(select(DemandSignal).where(DemandSignal.id == signal_id))
+        business_profile_id = _scoped_business_profile_id(current_user)
+        result = await db.execute(
+            select(DemandSignal).where(
+                and_(
+                    DemandSignal.id == signal_id,
+                    DemandSignal.business_profile_id == business_profile_id,
+                )
+            )
+        )
         signal = result.scalar_one_or_none()
         if not signal:
             raise HTTPException(status_code=404, detail="Signal not found")
@@ -2381,7 +2529,13 @@ async def qualify_signal(
         }
         lead_dict['enrichment_data'] = enrichment_data
 
-        db_lead = GrowthLead(**lead_dict)
+        await _get_scoped_icp(
+            db,
+            icp_id=lead_dict.get("icp_id"),
+            business_profile_id=business_profile_id,
+        )
+
+        db_lead = GrowthLead(**lead_dict, business_profile_id=business_profile_id)
         db.add(db_lead)
         await db.flush()
 
@@ -2463,13 +2617,28 @@ async def unqualify_lead(
     Unqualify a lead - delete the lead and revert associated signal to signal stage.
     """
     # Find the lead
-    lead_result = await db.execute(select(GrowthLead).where(GrowthLead.id == lead_id))
+    business_profile_id = _scoped_business_profile_id(current_user)
+    lead_result = await db.execute(
+        select(GrowthLead).where(
+            and_(
+                GrowthLead.id == lead_id,
+                GrowthLead.business_profile_id == business_profile_id,
+            )
+        )
+    )
     lead = lead_result.scalar_one_or_none()
     if not lead:
         raise HTTPException(status_code=404, detail="Lead not found")
 
     # Find and update associated signal
-    signal_result = await db.execute(select(DemandSignal).where(DemandSignal.lead_id == lead_id))
+    signal_result = await db.execute(
+        select(DemandSignal).where(
+            and_(
+                DemandSignal.lead_id == lead_id,
+                DemandSignal.business_profile_id == business_profile_id,
+            )
+        )
+    )
     signal = signal_result.scalar_one_or_none()
     if signal:
         signal.stage = PipelineStage.SIGNAL.value
@@ -3129,7 +3298,8 @@ async def list_icps(
     current_user: dict = Depends(superadmin_only),
 ):
     """List all ICPs."""
-    query = select(GrowthICP)
+    business_profile_id = _scoped_business_profile_id(current_user)
+    query = select(GrowthICP).where(GrowthICP.business_profile_id == business_profile_id)
     if active_only:
         query = query.where(GrowthICP.is_active)
     query = query.order_by(desc(GrowthICP.created_at))
@@ -3144,7 +3314,11 @@ async def create_icp(
     current_user: dict = Depends(superadmin_only),
 ):
     """Create a new ICP."""
-    db_icp = GrowthICP(**icp.model_dump())
+    business_profile_id = _scoped_business_profile_id(current_user)
+    db_icp = GrowthICP(
+        **icp.model_dump(),
+        business_profile_id=business_profile_id,
+    )
     db.add(db_icp)
     await db.commit()
     await db.refresh(db_icp)
@@ -3159,7 +3333,15 @@ async def update_icp(
     current_user: dict = Depends(superadmin_only),
 ):
     """Update an ICP."""
-    result = await db.execute(select(GrowthICP).where(GrowthICP.id == icp_id))
+    business_profile_id = _scoped_business_profile_id(current_user)
+    result = await db.execute(
+        select(GrowthICP).where(
+            and_(
+                GrowthICP.id == icp_id,
+                GrowthICP.business_profile_id == business_profile_id,
+            )
+        )
+    )
     db_icp = result.scalar_one_or_none()
     if not db_icp:
         raise HTTPException(status_code=404, detail="ICP not found")
@@ -3245,6 +3427,7 @@ Return as JSON with this exact structure:
         icp_data = result.get("content", {})
 
         # Create the ICP in the database
+        business_profile_id = _scoped_business_profile_id(current_user)
         db_icp = GrowthICP(
             name=icp_data.get("name", "Generated ICP"),
             description=icp_data.get("description"),
@@ -3256,6 +3439,7 @@ Return as JSON with this exact structure:
             trigger_signals=icp_data.get("trigger_signals", []),
             scoring_weights={},
             is_active=True,
+            business_profile_id=business_profile_id,
         )
         db.add(db_icp)
         await db.commit()
@@ -3344,12 +3528,19 @@ async def create_lead(
     current_user: dict = Depends(superadmin_only),
 ):
     """Create a new lead."""
+    business_profile_id = _scoped_business_profile_id(current_user)
     # Map frontend field names to model field names
     lead_dict = lead.model_dump(exclude={'company_url', 'title'})
     lead_dict['company_domain'] = lead.company_url or lead.company_domain
     lead_dict['job_title'] = lead.title or lead.job_title
 
-    db_lead = GrowthLead(**lead_dict)
+    await _get_scoped_icp(
+        db,
+        icp_id=lead_dict.get("icp_id"),
+        business_profile_id=business_profile_id,
+    )
+
+    db_lead = GrowthLead(**lead_dict, business_profile_id=business_profile_id)
     append_lead_activity(
         db_lead,
         action="lead_created",
@@ -3370,12 +3561,26 @@ async def update_lead(
     current_user: dict = Depends(superadmin_only),
 ):
     """Update a lead."""
-    result = await db.execute(select(GrowthLead).where(GrowthLead.id == lead_id))
+    business_profile_id = _scoped_business_profile_id(current_user)
+    result = await db.execute(
+        select(GrowthLead).where(
+            and_(
+                GrowthLead.id == lead_id,
+                GrowthLead.business_profile_id == business_profile_id,
+            )
+        )
+    )
     db_lead = result.scalar_one_or_none()
     if not db_lead:
         raise HTTPException(status_code=404, detail="Lead not found")
 
     updates = lead.model_dump(exclude_unset=True)
+    if "icp_id" in updates:
+        await _get_scoped_icp(
+            db,
+            icp_id=updates.get("icp_id"),
+            business_profile_id=business_profile_id,
+        )
     changed_fields: List[str] = []
     for field, value in updates.items():
         if getattr(db_lead, field, None) != value:
@@ -3405,7 +3610,15 @@ async def update_lead_stage(
     current_user: dict = Depends(superadmin_only),
 ):
     """Update a lead's pipeline stage."""
-    result = await db.execute(select(GrowthLead).where(GrowthLead.id == lead_id))
+    business_profile_id = _scoped_business_profile_id(current_user)
+    result = await db.execute(
+        select(GrowthLead).where(
+            and_(
+                GrowthLead.id == lead_id,
+                GrowthLead.business_profile_id == business_profile_id,
+            )
+        )
+    )
     db_lead = result.scalar_one_or_none()
     if not db_lead:
         raise HTTPException(status_code=404, detail="Lead not found")
@@ -3442,7 +3655,15 @@ async def assign_lead(
     current_user: dict = Depends(superadmin_only),
 ):
     """Assign lead to team members (multiple assignees supported)."""
-    result = await db.execute(select(GrowthLead).where(GrowthLead.id == lead_id))
+    business_profile_id = _scoped_business_profile_id(current_user)
+    result = await db.execute(
+        select(GrowthLead).where(
+            and_(
+                GrowthLead.id == lead_id,
+                GrowthLead.business_profile_id == business_profile_id,
+            )
+        )
+    )
     db_lead = result.scalar_one_or_none()
     if not db_lead:
         raise HTTPException(status_code=404, detail="Lead not found")
@@ -3533,11 +3754,12 @@ async def list_playbooks(
     current_user: dict = Depends(superadmin_only),
 ):
     """List all playbooks with optional filters."""
+    business_profile_id = _scoped_business_profile_id(current_user)
     query = select(GrowthPlaybook, GrowthICP.name.label("icp_name")).outerjoin(
         GrowthICP, GrowthPlaybook.icp_id == GrowthICP.id
     )
 
-    conditions = []
+    conditions = [GrowthPlaybook.business_profile_id == business_profile_id]
     if icp_id:
         conditions.append(GrowthPlaybook.icp_id == icp_id)
     if status:
@@ -3585,7 +3807,16 @@ async def create_playbook(
     current_user: dict = Depends(superadmin_only),
 ):
     """Create a new playbook."""
-    db_playbook = GrowthPlaybook(**playbook.model_dump())
+    business_profile_id = _scoped_business_profile_id(current_user)
+    await _get_scoped_icp(
+        db,
+        icp_id=playbook.icp_id,
+        business_profile_id=business_profile_id,
+    )
+    db_playbook = GrowthPlaybook(
+        **playbook.model_dump(),
+        business_profile_id=business_profile_id,
+    )
     db.add(db_playbook)
     await db.commit()
     await db.refresh(db_playbook)
@@ -3600,12 +3831,28 @@ async def update_playbook(
     current_user: dict = Depends(superadmin_only),
 ):
     """Update a playbook."""
-    result = await db.execute(select(GrowthPlaybook).where(GrowthPlaybook.id == playbook_id))
+    business_profile_id = _scoped_business_profile_id(current_user)
+    result = await db.execute(
+        select(GrowthPlaybook).where(
+            and_(
+                GrowthPlaybook.id == playbook_id,
+                GrowthPlaybook.business_profile_id == business_profile_id,
+            )
+        )
+    )
     db_playbook = result.scalar_one_or_none()
     if not db_playbook:
         raise HTTPException(status_code=404, detail="Playbook not found")
 
-    for field, value in playbook.model_dump(exclude_unset=True).items():
+    updates = playbook.model_dump(exclude_unset=True)
+    if "icp_id" in updates:
+        await _get_scoped_icp(
+            db,
+            icp_id=updates.get("icp_id"),
+            business_profile_id=business_profile_id,
+        )
+
+    for field, value in updates.items():
         setattr(db_playbook, field, value)
 
     db_playbook.updated_at = datetime.utcnow()
@@ -3621,7 +3868,15 @@ async def delete_playbook(
     current_user: dict = Depends(superadmin_only),
 ):
     """Delete a playbook. Only archived playbooks can be deleted."""
-    result = await db.execute(select(GrowthPlaybook).where(GrowthPlaybook.id == playbook_id))
+    business_profile_id = _scoped_business_profile_id(current_user)
+    result = await db.execute(
+        select(GrowthPlaybook).where(
+            and_(
+                GrowthPlaybook.id == playbook_id,
+                GrowthPlaybook.business_profile_id == business_profile_id,
+            )
+        )
+    )
     db_playbook = result.scalar_one_or_none()
     if not db_playbook:
         raise HTTPException(status_code=404, detail="Playbook not found")
@@ -3674,7 +3929,15 @@ async def generate_playbook(
     from app.services.playbook_generator import create_or_update_playbook
 
     # Verify ICP exists
-    result = await db.execute(select(GrowthICP).where(GrowthICP.id == request.icp_id))
+    business_profile_id = _scoped_business_profile_id(current_user)
+    result = await db.execute(
+        select(GrowthICP).where(
+            and_(
+                GrowthICP.id == request.icp_id,
+                GrowthICP.business_profile_id == business_profile_id,
+            )
+        )
+    )
     icp = result.scalar_one_or_none()
     if not icp:
         raise HTTPException(status_code=404, detail="ICP not found")
@@ -3717,12 +3980,27 @@ async def regenerate_playbook_section(
     )
 
     # Get playbook and ICP
-    result = await db.execute(select(GrowthPlaybook).where(GrowthPlaybook.id == playbook_id))
+    business_profile_id = _scoped_business_profile_id(current_user)
+    result = await db.execute(
+        select(GrowthPlaybook).where(
+            and_(
+                GrowthPlaybook.id == playbook_id,
+                GrowthPlaybook.business_profile_id == business_profile_id,
+            )
+        )
+    )
     playbook = result.scalar_one_or_none()
     if not playbook:
         raise HTTPException(status_code=404, detail="Playbook not found")
 
-    result = await db.execute(select(GrowthICP).where(GrowthICP.id == playbook.icp_id))
+    result = await db.execute(
+        select(GrowthICP).where(
+            and_(
+                GrowthICP.id == playbook.icp_id,
+                GrowthICP.business_profile_id == business_profile_id,
+            )
+        )
+    )
     icp = result.scalar_one_or_none()
     if not icp:
         raise HTTPException(status_code=404, detail="Associated ICP not found")
@@ -3773,9 +4051,10 @@ async def list_artifacts(
     current_user: dict = Depends(superadmin_only),
 ):
     """List all artifacts with optional filtering by lead, ICP, playbook, type, or status."""
+    business_profile_id = _scoped_business_profile_id(current_user)
     query = select(GrowthArtifact)
 
-    conditions = []
+    conditions = [GrowthArtifact.business_profile_id == business_profile_id]
     if playbook_id:
         conditions.append(GrowthArtifact.playbook_id == playbook_id)
     if lead_id:
@@ -3820,15 +4099,21 @@ async def list_artifacts(
 
         # Get lead name if present
         if artifact.lead_id:
-            lead_result = await db.execute(select(GrowthLead).where(GrowthLead.id == artifact.lead_id))
-            lead = lead_result.scalar_one_or_none()
+            lead = await _get_scoped_lead(
+                db,
+                lead_id=artifact.lead_id,
+                business_profile_id=business_profile_id,
+            )
             if lead:
                 artifact_dict["lead_name"] = lead.name
 
         # Get ICP name if present
         if artifact.icp_id:
-            icp_result = await db.execute(select(GrowthICP).where(GrowthICP.id == artifact.icp_id))
-            icp = icp_result.scalar_one_or_none()
+            icp = await _get_scoped_icp(
+                db,
+                icp_id=artifact.icp_id,
+                business_profile_id=business_profile_id,
+            )
             if icp:
                 artifact_dict["icp_name"] = icp.name
 
@@ -3844,16 +4129,38 @@ async def create_artifact(
     current_user: dict = Depends(superadmin_only),
 ):
     """Create a new artifact manually."""
-    lead: Optional[GrowthLead] = None
-    db_artifact = GrowthArtifact(**artifact.model_dump())
+    business_profile_id = _scoped_business_profile_id(current_user)
+    lead = await _get_scoped_lead(
+        db,
+        lead_id=artifact.lead_id,
+        business_profile_id=business_profile_id,
+    )
+    await _get_scoped_icp(
+        db,
+        icp_id=artifact.icp_id,
+        business_profile_id=business_profile_id,
+    )
+    await _get_scoped_playbook(
+        db,
+        playbook_id=artifact.playbook_id,
+        business_profile_id=business_profile_id,
+    )
+
+    db_artifact = GrowthArtifact(
+        **artifact.model_dump(),
+        business_profile_id=business_profile_id,
+    )
     db_artifact.created_by = current_user.get("email")
     db.add(db_artifact)
     await db.commit()
     await db.refresh(db_artifact)
 
     if db_artifact.lead_id:
-        lead_result = await db.execute(select(GrowthLead).where(GrowthLead.id == db_artifact.lead_id))
-        lead = lead_result.scalar_one_or_none()
+        lead = await _get_scoped_lead(
+            db,
+            lead_id=db_artifact.lead_id,
+            business_profile_id=business_profile_id,
+        )
 
     if lead:
         append_lead_activity(
@@ -3894,14 +4201,20 @@ async def create_artifact(
     if lead:
         response["lead_name"] = lead.name
     elif db_artifact.lead_id:
-        lead_result = await db.execute(select(GrowthLead).where(GrowthLead.id == db_artifact.lead_id))
-        lead = lead_result.scalar_one_or_none()
+        lead = await _get_scoped_lead(
+            db,
+            lead_id=db_artifact.lead_id,
+            business_profile_id=business_profile_id,
+        )
         if lead:
             response["lead_name"] = lead.name
 
     if db_artifact.icp_id:
-        icp_result = await db.execute(select(GrowthICP).where(GrowthICP.id == db_artifact.icp_id))
-        icp = icp_result.scalar_one_or_none()
+        icp = await _get_scoped_icp(
+            db,
+            icp_id=db_artifact.icp_id,
+            business_profile_id=business_profile_id,
+        )
         if icp:
             response["icp_name"] = icp.name
 
@@ -3921,6 +4234,7 @@ async def generate_artifact(
     - lead_id only: Personalized artifact using lead's ICP
     - playbook_id + lead_id: Personalized artifact using specific playbook
     """
+    business_profile_id = _scoped_business_profile_id(current_user)
     playbook = None
     lead = None
     icp = None
@@ -3928,10 +4242,11 @@ async def generate_artifact(
 
     # Get lead if provided
     if request.lead_id:
-        lead_result = await db.execute(select(GrowthLead).where(GrowthLead.id == request.lead_id))
-        lead = lead_result.scalar_one_or_none()
-        if not lead:
-            raise HTTPException(status_code=404, detail="Lead not found")
+        lead = await _get_scoped_lead(
+            db,
+            lead_id=request.lead_id,
+            business_profile_id=business_profile_id,
+        )
 
         # Build lead context snapshot if not provided
         if not lead_context_snapshot:
@@ -3957,19 +4272,28 @@ async def generate_artifact(
 
     # Get ICP if provided
     if request.icp_id:
-        icp_result = await db.execute(select(GrowthICP).where(GrowthICP.id == request.icp_id))
-        icp = icp_result.scalar_one_or_none()
+        icp = await _get_scoped_icp(
+            db,
+            icp_id=request.icp_id,
+            business_profile_id=business_profile_id,
+        )
 
     # Get playbook if provided
     if request.playbook_id:
-        playbook_result = await db.execute(select(GrowthPlaybook).where(GrowthPlaybook.id == request.playbook_id))
-        playbook = playbook_result.scalar_one_or_none()
-        if not playbook:
-            raise HTTPException(status_code=404, detail="Playbook not found")
+        playbook = await _get_scoped_playbook(
+            db,
+            playbook_id=request.playbook_id,
+            business_profile_id=business_profile_id,
+        )
     elif request.icp_id:
         # Try to find a playbook for this ICP
         playbook_result = await db.execute(
-            select(GrowthPlaybook).where(GrowthPlaybook.icp_id == request.icp_id).limit(1)
+            select(GrowthPlaybook).where(
+                and_(
+                    GrowthPlaybook.icp_id == request.icp_id,
+                    GrowthPlaybook.business_profile_id == business_profile_id,
+                )
+            ).limit(1)
         )
         playbook = playbook_result.scalar_one_or_none()
 
@@ -4024,6 +4348,7 @@ async def generate_artifact(
         lead_context=lead_context_snapshot,
         content=content,
         created_by=current_user.get("email", "unknown"),
+        business_profile_id=business_profile_id,
     )
     db.add(db_artifact)
     await db.commit()
@@ -4076,10 +4401,12 @@ async def update_artifact(
     current_user: dict = Depends(superadmin_only),
 ):
     """Update an artifact."""
-    result = await db.execute(select(GrowthArtifact).where(GrowthArtifact.id == artifact_id))
-    db_artifact = result.scalar_one_or_none()
-    if not db_artifact:
-        raise HTTPException(status_code=404, detail="Artifact not found")
+    business_profile_id = _scoped_business_profile_id(current_user)
+    db_artifact = await _get_scoped_artifact(
+        db,
+        artifact_id=artifact_id,
+        business_profile_id=business_profile_id,
+    )
 
     updated_fields: List[str] = []
     for field, value in artifact.model_dump(exclude_unset=True).items():
@@ -4088,8 +4415,11 @@ async def update_artifact(
             updated_fields.append(field)
 
     if db_artifact.lead_id and updated_fields:
-        lead_result = await db.execute(select(GrowthLead).where(GrowthLead.id == db_artifact.lead_id))
-        lead = lead_result.scalar_one_or_none()
+        lead = await _get_scoped_lead(
+            db,
+            lead_id=db_artifact.lead_id,
+            business_profile_id=business_profile_id,
+        )
         if lead:
             append_lead_activity(
                 lead,
@@ -4117,10 +4447,12 @@ async def publish_artifact(
     current_user: dict = Depends(superadmin_only),
 ):
     """Publish an artifact to Notion."""
-    result = await db.execute(select(GrowthArtifact).where(GrowthArtifact.id == artifact_id))
-    db_artifact = result.scalar_one_or_none()
-    if not db_artifact:
-        raise HTTPException(status_code=404, detail="Artifact not found")
+    business_profile_id = _scoped_business_profile_id(current_user)
+    db_artifact = await _get_scoped_artifact(
+        db,
+        artifact_id=artifact_id,
+        business_profile_id=business_profile_id,
+    )
 
     # Publish to Notion
     from app.services.growth_notion_sync import publish_growth_artifact
@@ -4131,8 +4463,11 @@ async def publish_artifact(
     db_artifact.published_at = datetime.utcnow()
     db_artifact.status = ArtifactStatus.PUBLISHED.value
     if db_artifact.lead_id:
-        lead_result = await db.execute(select(GrowthLead).where(GrowthLead.id == db_artifact.lead_id))
-        lead = lead_result.scalar_one_or_none()
+        lead = await _get_scoped_lead(
+            db,
+            lead_id=db_artifact.lead_id,
+            business_profile_id=business_profile_id,
+        )
         if lead:
             append_lead_activity(
                 lead,
@@ -4158,14 +4493,19 @@ async def delete_artifact(
     current_user: dict = Depends(superadmin_only),
 ):
     """Delete an artifact."""
-    result = await db.execute(select(GrowthArtifact).where(GrowthArtifact.id == artifact_id))
-    db_artifact = result.scalar_one_or_none()
-    if not db_artifact:
-        raise HTTPException(status_code=404, detail="Artifact not found")
+    business_profile_id = _scoped_business_profile_id(current_user)
+    db_artifact = await _get_scoped_artifact(
+        db,
+        artifact_id=artifact_id,
+        business_profile_id=business_profile_id,
+    )
 
     if db_artifact.lead_id:
-        lead_result = await db.execute(select(GrowthLead).where(GrowthLead.id == db_artifact.lead_id))
-        lead = lead_result.scalar_one_or_none()
+        lead = await _get_scoped_lead(
+            db,
+            lead_id=db_artifact.lead_id,
+            business_profile_id=business_profile_id,
+        )
         if lead:
             append_lead_activity(
                 lead,
@@ -4263,8 +4603,14 @@ async def bulk_move_leads(
     current_user: dict = Depends(superadmin_only),
 ):
     """Bulk move leads to a new stage."""
+    business_profile_id = _scoped_business_profile_id(current_user)
     result = await db.execute(
-        select(GrowthLead).where(GrowthLead.id.in_(lead_ids))
+        select(GrowthLead).where(
+            and_(
+                GrowthLead.id.in_(lead_ids),
+                GrowthLead.business_profile_id == business_profile_id,
+            )
+        )
     )
     leads = result.scalars().all()
 
@@ -4398,7 +4744,10 @@ async def list_bottlenecks(
     current_user: dict = Depends(superadmin_only),
 ):
     """List identified bottlenecks."""
-    query = select(GrowthBottleneck)
+    business_profile_id = _scoped_business_profile_id(current_user)
+    query = select(GrowthBottleneck).where(
+        GrowthBottleneck.business_profile_id == business_profile_id
+    )
     if status:
         query = query.where(GrowthBottleneck.status == status)
     query = query.order_by(desc(GrowthBottleneck.severity), desc(GrowthBottleneck.detected_at))
@@ -4412,9 +4761,15 @@ async def get_recommendations(
     current_user: dict = Depends(superadmin_only),
 ):
     """Get AI-generated recommendations based on current metrics and bottlenecks."""
+    business_profile_id = _scoped_business_profile_id(current_user)
     # Get open bottlenecks
     result = await db.execute(
-        select(GrowthBottleneck).where(GrowthBottleneck.status == "open")
+        select(GrowthBottleneck).where(
+            and_(
+                GrowthBottleneck.business_profile_id == business_profile_id,
+                GrowthBottleneck.status == "open",
+            )
+        )
     )
     bottlenecks = result.scalars().all()
 
@@ -4422,7 +4777,12 @@ async def get_recommendations(
     today = date.today()
     week_ago = today - timedelta(days=7)
     result = await db.execute(
-        select(GrowthMetric).where(GrowthMetric.date >= week_ago)
+        select(GrowthMetric).where(
+            and_(
+                GrowthMetric.business_profile_id == business_profile_id,
+                GrowthMetric.date >= week_ago,
+            )
+        )
     )
     result.scalars().all()
 
@@ -4452,7 +4812,10 @@ async def list_personas(
     current_user: dict = Depends(superadmin_only),
 ):
     """List all personas."""
-    query = select(GrowthPersona)
+    business_profile_id = _scoped_business_profile_id(current_user)
+    query = select(GrowthPersona).where(
+        GrowthPersona.business_profile_id == business_profile_id
+    )
     if not include_defaults:
         query = query.where(not GrowthPersona.is_default)
     query = query.order_by(GrowthPersona.is_default.desc(), desc(GrowthPersona.created_at))
@@ -4467,7 +4830,10 @@ async def create_persona(
     current_user: dict = Depends(superadmin_only),
 ):
     """Create a new persona."""
-    db_persona = GrowthPersona(**persona.model_dump())
+    db_persona = GrowthPersona(
+        **persona.model_dump(),
+        business_profile_id=_scoped_business_profile_id(current_user),
+    )
     db.add(db_persona)
     await db.commit()
     await db.refresh(db_persona)
@@ -4482,10 +4848,11 @@ async def update_persona(
     current_user: dict = Depends(superadmin_only),
 ):
     """Update a persona."""
-    result = await db.execute(select(GrowthPersona).where(GrowthPersona.id == persona_id))
-    db_persona = result.scalar_one_or_none()
-    if not db_persona:
-        raise HTTPException(status_code=404, detail="Persona not found")
+    db_persona = await _get_scoped_persona(
+        db,
+        persona_id=persona_id,
+        business_profile_id=_scoped_business_profile_id(current_user),
+    )
 
     for field, value in persona.model_dump(exclude_unset=True).items():
         setattr(db_persona, field, value)
@@ -4517,7 +4884,10 @@ async def list_experiments(
     current_user: dict = Depends(superadmin_only),
 ):
     """List all experiments."""
-    query = select(GrowthExperiment)
+    business_profile_id = _scoped_business_profile_id(current_user)
+    query = select(GrowthExperiment).where(
+        GrowthExperiment.business_profile_id == business_profile_id
+    )
     if status:
         query = query.where(GrowthExperiment.status == status)
     query = query.order_by(desc(GrowthExperiment.created_at))
@@ -4532,11 +4902,27 @@ async def create_experiment(
     current_user: dict = Depends(superadmin_only),
 ):
     """Create a new experiment."""
+    business_profile_id = _scoped_business_profile_id(current_user)
     user_email = current_user.get("email")
+    if experiment.artifact_ids:
+        for artifact_id in experiment.artifact_ids:
+            await _get_scoped_artifact(
+                db,
+                artifact_id=artifact_id,
+                business_profile_id=business_profile_id,
+            )
+    if experiment.persona_ids:
+        for persona_id in experiment.persona_ids:
+            await _get_scoped_persona(
+                db,
+                persona_id=persona_id,
+                business_profile_id=business_profile_id,
+            )
     try:
         db_experiment = GrowthExperiment(
             **experiment.model_dump(mode="json"),
             created_by=user_email,
+            business_profile_id=business_profile_id,
         )
         db.add(db_experiment)
         await db.commit()
@@ -4556,10 +4942,12 @@ async def update_experiment(
     current_user: dict = Depends(superadmin_only),
 ):
     """Update an experiment."""
-    result = await db.execute(select(GrowthExperiment).where(GrowthExperiment.id == experiment_id))
-    db_experiment = result.scalar_one_or_none()
-    if not db_experiment:
-        raise HTTPException(status_code=404, detail="Experiment not found")
+    business_profile_id = _scoped_business_profile_id(current_user)
+    db_experiment = await _get_scoped_experiment(
+        db,
+        experiment_id=experiment_id,
+        business_profile_id=business_profile_id,
+    )
 
     if db_experiment.status == ExperimentStatus.RUNNING.value:
         raise HTTPException(status_code=400, detail="Cannot edit an experiment while it is running")
@@ -4567,6 +4955,20 @@ async def update_experiment(
     updates = experiment.model_dump(exclude_unset=True, mode="json")
     if not updates:
         raise HTTPException(status_code=400, detail="No changes provided")
+    if "artifact_ids" in updates and updates["artifact_ids"]:
+        for artifact_id in updates["artifact_ids"]:
+            await _get_scoped_artifact(
+                db,
+                artifact_id=artifact_id,
+                business_profile_id=business_profile_id,
+            )
+    if "persona_ids" in updates and updates["persona_ids"]:
+        for persona_id in updates["persona_ids"]:
+            await _get_scoped_persona(
+                db,
+                persona_id=persona_id,
+                business_profile_id=business_profile_id,
+            )
     try:
         for field, value in updates.items():
             setattr(db_experiment, field, value)
@@ -4653,24 +5055,45 @@ async def generate_society_profile(
 ):
     from app.models.growth import GrowthArtifact, GrowthPersona, DemandSignal, GrowthLead
     from app.services.society_generator import generate_society_profile
+    business_profile_id = _scoped_business_profile_id(current_user)
 
     personas: List[GrowthPersona] = []
     if request.persona_ids:
-        result = await db.execute(select(GrowthPersona).where(GrowthPersona.id.in_(request.persona_ids)))
+        result = await db.execute(
+            select(GrowthPersona).where(
+                and_(
+                    GrowthPersona.id.in_(request.persona_ids),
+                    GrowthPersona.business_profile_id == business_profile_id,
+                )
+            )
+        )
         personas = list(result.scalars().all())
 
     artifacts: List[GrowthArtifact] = []
     if request.artifact_ids:
-        result = await db.execute(select(GrowthArtifact).where(GrowthArtifact.id.in_(request.artifact_ids)))
+        result = await db.execute(
+            select(GrowthArtifact).where(
+                and_(
+                    GrowthArtifact.id.in_(request.artifact_ids),
+                    GrowthArtifact.business_profile_id == business_profile_id,
+                )
+            )
+        )
         artifacts = list(result.scalars().all())
 
     signals_result = await db.execute(
-        select(DemandSignal).order_by(DemandSignal.created_at.desc()).limit(10)
+        select(DemandSignal)
+        .where(DemandSignal.business_profile_id == business_profile_id)
+        .order_by(DemandSignal.created_at.desc())
+        .limit(10)
     )
     signals = list(signals_result.scalars().all())
 
     leads_result = await db.execute(
-        select(GrowthLead).order_by(GrowthLead.created_at.desc()).limit(10)
+        select(GrowthLead)
+        .where(GrowthLead.business_profile_id == business_profile_id)
+        .order_by(GrowthLead.created_at.desc())
+        .limit(10)
     )
     leads = list(leads_result.scalars().all())
 
@@ -4699,10 +5122,11 @@ async def get_experiment_results(
     current_user: dict = Depends(superadmin_only),
 ):
     """Get experiment results."""
-    result = await db.execute(select(GrowthExperiment).where(GrowthExperiment.id == experiment_id))
-    db_experiment = result.scalar_one_or_none()
-    if not db_experiment:
-        raise HTTPException(status_code=404, detail="Experiment not found")
+    db_experiment = await _get_scoped_experiment(
+        db,
+        experiment_id=experiment_id,
+        business_profile_id=_scoped_business_profile_id(current_user),
+    )
 
     return {
         "status": db_experiment.status,
@@ -5078,6 +5502,7 @@ async def get_browser_service_status(
 
 @router.get("/worker/status")
 async def get_growth_worker_status(
+    db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(superadmin_only),
 ):
     """
@@ -5092,8 +5517,9 @@ async def get_growth_worker_status(
     """
     from app.services.growth_worker_executor import get_worker_status, get_task_queue_stats
 
+    business_profile_id = _scoped_business_profile_id(current_user)
     worker_status = get_worker_status()
-    queue_stats = await get_task_queue_stats()
+    queue_stats = await get_task_queue_stats(business_profile_id)
 
     return {
         "success": True,
@@ -5104,13 +5530,15 @@ async def get_growth_worker_status(
 
 @router.get("/worker/activity")
 async def get_growth_worker_activity(
+    db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(superadmin_only),
 ):
     """Normalized activity payload for Live indicators across ops domains."""
     from app.services.growth_worker_executor import get_worker_status, get_task_queue_stats
 
+    business_profile_id = _scoped_business_profile_id(current_user)
     worker_status = get_worker_status()
-    queue_stats = await get_task_queue_stats()
+    queue_stats = await get_task_queue_stats(business_profile_id)
     tasks_pending = int(queue_stats.get("total_pending") or 0)
     tasks_running = int(queue_stats.get("total_running") or 0)
     has_activity = bool(tasks_pending > 0 or tasks_running > 0)
@@ -5930,11 +6358,19 @@ async def _calculate_daily_metrics(
 
     # Create metric record
     metric = GrowthMetric(
+        id=uuid.uuid4(),
         business_profile_id=business_profile_id,
         date=target_date,
         signals_captured=signals_captured or 0,
         signals_dismissed=signals_dismissed or 0,
         leads_qualified=leads_qualified or 0,
+        leads_contacted=0,
+        leads_engaged=0,
+        demos_booked=0,
+        conversions=0,
+        leads_lost=0,
+        by_channel={},
+        by_icp={},
     )
 
     # Calculate conversion rates
@@ -5942,7 +6378,52 @@ async def _calculate_daily_metrics(
         metric.signal_to_qualified_rate = leads_qualified / signals_captured
 
     db.add(metric)
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        try:
+            existing_result = await db.execute(
+                select(GrowthMetric).where(
+                    and_(
+                        GrowthMetric.business_profile_id == business_profile_id,
+                        GrowthMetric.date == target_date,
+                    )
+                )
+            )
+            existing_metric = existing_result.scalar_one_or_none()
+            if existing_metric is not None:
+                return existing_metric
+        except Exception as e:
+            logger.warning(
+                "Failed to query existing metric for business %s on %s: %s; "
+                "returning transient metric payload.",
+                business_profile_id,
+                target_date,
+                str(e),
+            )
+
+        # Legacy local databases may still enforce a global unique(date) index.
+        # Return the computed metric without persisting so the scorecard can render
+        # until the tenant-aware migration is applied.
+        logger.warning(
+            "Unable to persist growth metric for business %s on %s due to integrity conflict; "
+            "returning transient metric payload. Apply the growth metrics tenant index migration.",
+            business_profile_id,
+            target_date,
+        )
+        metric.created_at = datetime.utcnow()
+        return metric
+    except Exception as e:
+        logger.error(
+            "Failed to calculate/save growth metric for business %s on %s: %s; "
+            "returning transient metric payload.",
+            business_profile_id,
+            target_date,
+            str(e),
+        )
+        metric.created_at = datetime.utcnow()
+        return metric
     await db.refresh(metric)
     return metric
 

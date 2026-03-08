@@ -3,6 +3,16 @@ import { supabase } from '../supabase'
 import { normalizeApiBaseUrl } from './base-url'
 
 const ACTIVE_PROFILE_STORAGE_KEY = 'stimulir_active_profile_id'
+let runtimeBusinessProfileId: string | null = null
+
+export function setRuntimeBusinessProfileId(profileId: string | null | undefined): void {
+  const normalized = String(profileId || '').trim()
+  runtimeBusinessProfileId = normalized.length > 0 ? normalized : null
+}
+
+export function getRuntimeBusinessProfileId(): string | undefined {
+  return runtimeBusinessProfileId || undefined
+}
 
 const apiClient = axios.create({
   baseURL: normalizeApiBaseUrl(import.meta.env.VITE_API_URL || 'http://localhost:8000'),
@@ -24,17 +34,15 @@ apiClient.interceptors.request.use(async (config) => {
       : ''
 
   const activeProfileId =
-    typeof window !== 'undefined'
+    getRuntimeBusinessProfileId() ||
+    (typeof window !== 'undefined'
       ? String(window.localStorage.getItem(ACTIVE_PROFILE_STORAGE_KEY) || '').trim()
-      : ''
+      : '')
 
   const resolvedProfileId = explicitProfileId || activeProfileId
 
   if (resolvedProfileId) {
-    const headers = config.headers as Record<string, string> | undefined
-    if (!headers?.['X-Business-Profile-Id'] || explicitProfileId) {
-      ;(config.headers as any)['X-Business-Profile-Id'] = resolvedProfileId
-    }
+    ;(config.headers as any)['X-Business-Profile-Id'] = resolvedProfileId
   }
 
   return config

@@ -3,7 +3,7 @@
  * Provides typed API calls for all Growth Engine endpoints
  */
 
-import apiClient from './client';
+import apiClient, { getRuntimeBusinessProfileId } from './client';
 import type {
   GrowthProject,
   ProjectCreate,
@@ -61,6 +61,8 @@ const ACTIVE_PROFILE_STORAGE_KEY = 'stimulir_active_profile_id';
 
 function resolveGrowthBusinessProfileId(explicit?: string): string | undefined {
   if (explicit && explicit.trim().length > 0) return explicit.trim();
+  const fromRuntime = getRuntimeBusinessProfileId();
+  if (fromRuntime && fromRuntime.trim().length > 0) return fromRuntime.trim();
   if (typeof window === 'undefined') return undefined;
   const fromStorage = String(window.localStorage.getItem(ACTIVE_PROFILE_STORAGE_KEY) || '').trim();
   return fromStorage.length > 0 ? fromStorage : undefined;
@@ -75,44 +77,58 @@ function withGrowthBusinessProfile<T extends Record<string, unknown>>(params?: T
   };
 }
 
+function growthConfig<T extends Record<string, unknown>>(params?: T, explicit?: string) {
+  const scopedParams = withGrowthBusinessProfile(params, explicit);
+  return scopedParams ? { params: scopedParams } : undefined;
+}
+
 // =============================================================================
 // PROJECTS API
 // =============================================================================
 
 export const projectsApi = {
   list: async (activeOnly = true): Promise<GrowthProject[]> => {
-    const res = await apiClient.get(`${GROWTH_BASE}/projects`, {
-      params: { active_only: activeOnly },
-    });
+    const res = await apiClient.get(
+      `${GROWTH_BASE}/projects`,
+      growthConfig({ active_only: activeOnly })
+    );
     return res.data;
   },
 
   get: async (id: string): Promise<GrowthProject> => {
-    const res = await apiClient.get(`${GROWTH_BASE}/projects/${id}`);
+    const res = await apiClient.get(`${GROWTH_BASE}/projects/${id}`, growthConfig());
     return res.data;
   },
 
   create: async (data: ProjectCreate): Promise<GrowthProject> => {
-    const res = await apiClient.post(`${GROWTH_BASE}/projects`, data);
+    const res = await apiClient.post(`${GROWTH_BASE}/projects`, data, growthConfig());
     return res.data;
   },
 
   update: async (id: string, data: ProjectUpdate): Promise<GrowthProject> => {
-    const res = await apiClient.put(`${GROWTH_BASE}/projects/${id}`, data);
+    const res = await apiClient.put(`${GROWTH_BASE}/projects/${id}`, data, growthConfig());
     return res.data;
   },
 
   delete: async (id: string): Promise<void> => {
-    await apiClient.delete(`${GROWTH_BASE}/projects/${id}`);
+    await apiClient.delete(`${GROWTH_BASE}/projects/${id}`, growthConfig());
   },
 
   assignTopics: async (projectId: string, topicIds: string[]): Promise<{ success: boolean; updated_count: number }> => {
-    const res = await apiClient.post(`${GROWTH_BASE}/projects/${projectId}/assign-topics`, topicIds);
+    const res = await apiClient.post(
+      `${GROWTH_BASE}/projects/${projectId}/assign-topics`,
+      topicIds,
+      growthConfig()
+    );
     return res.data;
   },
 
   assignSignals: async (projectId: string, signalIds: string[]): Promise<{ success: boolean; updated_count: number }> => {
-    const res = await apiClient.post(`${GROWTH_BASE}/projects/${projectId}/assign-signals`, signalIds);
+    const res = await apiClient.post(
+      `${GROWTH_BASE}/projects/${projectId}/assign-signals`,
+      signalIds,
+      growthConfig()
+    );
     return res.data;
   },
 };
@@ -128,7 +144,7 @@ export const topicProjectApi = {
     const res = await apiClient.put(
       `${GROWTH_BASE}/topics/${topicId}/move-to-project/${projectId}`,
       null,
-      { params: { move_signals: moveSignals } }
+      growthConfig({ move_signals: moveSignals })
     );
     return res.data;
   },
@@ -140,29 +156,30 @@ export const topicProjectApi = {
 
 export const topicsApi = {
   list: async (activeOnly = true, projectId?: string): Promise<GrowthTopic[]> => {
-    const res = await apiClient.get(`${GROWTH_BASE}/topics`, {
-      params: { active_only: activeOnly, project_id: projectId },
-    });
+    const res = await apiClient.get(
+      `${GROWTH_BASE}/topics`,
+      growthConfig({ active_only: activeOnly, project_id: projectId })
+    );
     return res.data;
   },
 
   get: async (id: string): Promise<GrowthTopic> => {
-    const res = await apiClient.get(`${GROWTH_BASE}/topics/${id}`);
+    const res = await apiClient.get(`${GROWTH_BASE}/topics/${id}`, growthConfig());
     return res.data;
   },
 
   create: async (data: TopicCreate): Promise<GrowthTopic> => {
-    const res = await apiClient.post(`${GROWTH_BASE}/topics`, data);
+    const res = await apiClient.post(`${GROWTH_BASE}/topics`, data, growthConfig());
     return res.data;
   },
 
   update: async (id: string, data: TopicUpdate): Promise<GrowthTopic> => {
-    const res = await apiClient.put(`${GROWTH_BASE}/topics/${id}`, data);
+    const res = await apiClient.put(`${GROWTH_BASE}/topics/${id}`, data, growthConfig());
     return res.data;
   },
 
   delete: async (id: string): Promise<void> => {
-    await apiClient.delete(`${GROWTH_BASE}/topics/${id}`);
+    await apiClient.delete(`${GROWTH_BASE}/topics/${id}`, growthConfig());
   },
 
   runRadar: async (
@@ -246,7 +263,7 @@ export const radarApi = {
     platform: string;
     keywords: string[];
   }> => {
-    const res = await apiClient.post(`${GROWTH_BASE}/radar/search`, request);
+    const res = await apiClient.post(`${GROWTH_BASE}/radar/search`, request, growthConfig());
     return res.data;
   },
 
@@ -254,9 +271,10 @@ export const radarApi = {
    * Check browser context availability for platforms
    */
   getContextStatus: async (platform?: string): Promise<ContextStatusResponse> => {
-    const res = await apiClient.get(`${GROWTH_BASE}/radar/context-status`, {
-      params: platform ? { platform } : undefined,
-    });
+    const res = await apiClient.get(
+      `${GROWTH_BASE}/radar/context-status`,
+      growthConfig(platform ? { platform } : undefined)
+    );
     return res.data;
   },
 
@@ -265,7 +283,7 @@ export const radarApi = {
    * Alternative to Map-of-Reddit, works for any platform
    */
   discoverCommunities: async (request: CommunityDiscoveryRequest): Promise<CommunityDiscoveryResponse> => {
-    const res = await apiClient.post(`${GROWTH_BASE}/radar/discover-communities`, request);
+    const res = await apiClient.post(`${GROWTH_BASE}/radar/discover-communities`, request, growthConfig());
     return res.data;
   },
 };
@@ -417,7 +435,7 @@ export const workerApi = {
    * Start the growth worker if not already running
    */
   start: async (): Promise<{ success: boolean; message: string }> => {
-    const res = await apiClient.post(`${GROWTH_BASE}/worker/start`);
+    const res = await apiClient.post(`${GROWTH_BASE}/worker/start`, null, growthConfig());
     return res.data;
   },
 
@@ -425,7 +443,7 @@ export const workerApi = {
    * Stop the growth worker gracefully
    */
   stop: async (): Promise<{ success: boolean; message: string }> => {
-    const res = await apiClient.post(`${GROWTH_BASE}/worker/stop`);
+    const res = await apiClient.post(`${GROWTH_BASE}/worker/stop`, null, growthConfig());
     return res.data;
   },
 
@@ -438,7 +456,7 @@ export const workerApi = {
     limit?: number;
     offset?: number;
   }): Promise<TaskListResponse> => {
-    const res = await apiClient.get(`${GROWTH_BASE}/worker/tasks`, { params });
+    const res = await apiClient.get(`${GROWTH_BASE}/worker/tasks`, growthConfig(params));
     return res.data;
   },
 
@@ -446,7 +464,7 @@ export const workerApi = {
    * Retry a failed task
    */
   retryTask: async (taskId: string): Promise<{ success: boolean; message: string }> => {
-    const res = await apiClient.post(`${GROWTH_BASE}/worker/tasks/${taskId}/retry`);
+    const res = await apiClient.post(`${GROWTH_BASE}/worker/tasks/${taskId}/retry`, null, growthConfig());
     return res.data;
   },
 
@@ -454,7 +472,7 @@ export const workerApi = {
    * Cancel a pending task
    */
   cancelTask: async (taskId: string, force: boolean = false): Promise<{ success: boolean; message: string }> => {
-    const res = await apiClient.delete(`${GROWTH_BASE}/worker/tasks/${taskId}`, { params: { force } });
+    const res = await apiClient.delete(`${GROWTH_BASE}/worker/tasks/${taskId}`, growthConfig({ force }));
     return res.data;
   },
 
@@ -462,7 +480,7 @@ export const workerApi = {
    * Cancel all pending and running tasks
    */
   cancelAllTasks: async (): Promise<{ success: boolean; message: string; cancelled_count: number }> => {
-    const res = await apiClient.post(`${GROWTH_BASE}/worker/tasks/cancel-all`);
+    const res = await apiClient.post(`${GROWTH_BASE}/worker/tasks/cancel-all`, null, growthConfig());
     return res.data;
   },
 };
@@ -489,7 +507,7 @@ export const growthOpsApi = {
     status?: string;
     limit?: number;
   }): Promise<GrowthOpsWorkerTasksResponse> => {
-    const res = await apiClient.get(`${GROWTH_BASE}/ops/worker-tasks`, { params });
+    const res = await apiClient.get(`${GROWTH_BASE}/ops/worker-tasks`, growthConfig(params));
     return res.data;
   },
 };
@@ -555,40 +573,40 @@ export const signalsApi = {
   },
 
   get: async (id: string): Promise<DemandSignal> => {
-    const res = await apiClient.get(`${GROWTH_BASE}/signals/${id}`);
+    const res = await apiClient.get(`${GROWTH_BASE}/signals/${id}`, growthConfig());
     return res.data;
   },
 
   delete: async (id: string): Promise<void> => {
-    await apiClient.delete(`${GROWTH_BASE}/signals/${id}`);
+    await apiClient.delete(`${GROWTH_BASE}/signals/${id}`, growthConfig());
   },
 
   deleteAll: async (): Promise<{ success: boolean; deleted_count: number }> => {
-    const res = await apiClient.delete(`${GROWTH_BASE}/signals`);
+    const res = await apiClient.delete(`${GROWTH_BASE}/signals`, growthConfig());
     return res.data;
   },
 
   create: async (data: SignalCreate): Promise<DemandSignal> => {
-    const res = await apiClient.post(`${GROWTH_BASE}/signals`, data);
+    const res = await apiClient.post(`${GROWTH_BASE}/signals`, data, growthConfig());
     return res.data;
   },
 
   update: async (id: string, data: SignalUpdate): Promise<DemandSignal> => {
-    const res = await apiClient.put(`${GROWTH_BASE}/signals/${id}`, data);
+    const res = await apiClient.put(`${GROWTH_BASE}/signals/${id}`, data, growthConfig());
     return res.data;
   },
 
   qualify: async (id: string, leadData?: Partial<LeadCreate>): Promise<GrowthLead> => {
-    const res = await apiClient.post(`${GROWTH_BASE}/signals/${id}/qualify`, leadData || {});
+    const res = await apiClient.post(`${GROWTH_BASE}/signals/${id}/qualify`, leadData || {}, growthConfig());
     return res.data;
   },
 
   dismiss: async (id: string, reason?: string): Promise<void> => {
-    await apiClient.post(`${GROWTH_BASE}/signals/${id}/dismiss`, { reason });
+    await apiClient.post(`${GROWTH_BASE}/signals/${id}/dismiss`, { reason }, growthConfig());
   },
 
   unqualify: async (id: string): Promise<{ success: boolean; message: string }> => {
-    const res = await apiClient.post(`${GROWTH_BASE}/signals/${id}/unqualify`);
+    const res = await apiClient.post(`${GROWTH_BASE}/signals/${id}/unqualify`, null, growthConfig());
     return res.data;
   },
 
@@ -598,7 +616,7 @@ export const signalsApi = {
    */
   autoConvert: async (id: string, useBrowser = true): Promise<SignalAutoConvertResponse> => {
     const res = await apiClient.post(`${GROWTH_BASE}/signals/${id}/auto-convert`, null, {
-      params: { use_browser: useBrowser },
+      params: withGrowthBusinessProfile({ use_browser: useBrowser }),
     });
     return res.data;
   },
@@ -608,7 +626,7 @@ export const signalsApi = {
    */
   batchConvert: async (minUrgencyScore = 0.7, limit = 10): Promise<BatchConvertResponse> => {
     const res = await apiClient.post(`${GROWTH_BASE}/signals/batch-convert`, null, {
-      params: { min_urgency_score: minUrgencyScore, limit },
+      params: withGrowthBusinessProfile({ min_urgency_score: minUrgencyScore, limit }),
     });
     return res.data;
   },
@@ -620,6 +638,7 @@ export const signalsApi = {
    */
   fetchContent: async (id: string): Promise<SignalFetchContentResponse> => {
     const res = await apiClient.post(`${GROWTH_BASE}/signals/${id}/fetch-content`, null, {
+      params: withGrowthBusinessProfile(),
       timeout: 120000, // 2 minute timeout for browser automation
     });
     return res.data;
@@ -638,29 +657,27 @@ export interface ICPGenerateRequest {
 
 export const icpsApi = {
   list: async (activeOnly = true): Promise<GrowthICP[]> => {
-    const res = await apiClient.get(`${GROWTH_BASE}/icps`, {
-      params: { active_only: activeOnly },
-    });
+    const res = await apiClient.get(`${GROWTH_BASE}/icps`, growthConfig({ active_only: activeOnly }));
     return res.data;
   },
 
   get: async (id: string): Promise<GrowthICP> => {
-    const res = await apiClient.get(`${GROWTH_BASE}/icps/${id}`);
+    const res = await apiClient.get(`${GROWTH_BASE}/icps/${id}`, growthConfig());
     return res.data;
   },
 
   create: async (data: ICPCreate): Promise<GrowthICP> => {
-    const res = await apiClient.post(`${GROWTH_BASE}/icps`, data);
+    const res = await apiClient.post(`${GROWTH_BASE}/icps`, data, growthConfig());
     return res.data;
   },
 
   update: async (id: string, data: ICPUpdate): Promise<GrowthICP> => {
-    const res = await apiClient.put(`${GROWTH_BASE}/icps/${id}`, data);
+    const res = await apiClient.put(`${GROWTH_BASE}/icps/${id}`, data, growthConfig());
     return res.data;
   },
 
   delete: async (id: string): Promise<void> => {
-    await apiClient.delete(`${GROWTH_BASE}/icps/${id}`);
+    await apiClient.delete(`${GROWTH_BASE}/icps/${id}`, growthConfig());
   },
 
   /**
@@ -668,7 +685,7 @@ export const icpsApi = {
    * The AI will suggest industries, company sizes, titles, regions, and pain points.
    */
   generate: async (data: ICPGenerateRequest): Promise<GrowthICP> => {
-    const res = await apiClient.post(`${GROWTH_BASE}/icps/generate`, data);
+    const res = await apiClient.post(`${GROWTH_BASE}/icps/generate`, data, growthConfig());
     return res.data;
   },
 };
@@ -693,41 +710,41 @@ export const leadsApi = {
   },
 
   get: async (id: string): Promise<GrowthLead> => {
-    const res = await apiClient.get(`${GROWTH_BASE}/leads/${id}`);
+    const res = await apiClient.get(`${GROWTH_BASE}/leads/${id}`, growthConfig());
     return res.data;
   },
 
   create: async (data: LeadCreate): Promise<GrowthLead> => {
-    const res = await apiClient.post(`${GROWTH_BASE}/leads`, data);
+    const res = await apiClient.post(`${GROWTH_BASE}/leads`, data, growthConfig());
     return res.data;
   },
 
   update: async (id: string, data: LeadUpdate): Promise<GrowthLead> => {
-    const res = await apiClient.put(`${GROWTH_BASE}/leads/${id}`, data);
+    const res = await apiClient.put(`${GROWTH_BASE}/leads/${id}`, data, growthConfig());
     return res.data;
   },
 
   delete: async (id: string): Promise<void> => {
-    await apiClient.delete(`${GROWTH_BASE}/leads/${id}`);
+    await apiClient.delete(`${GROWTH_BASE}/leads/${id}`, growthConfig());
   },
 
   updateStage: async (id: string, data: LeadStageUpdate): Promise<GrowthLead> => {
-    const res = await apiClient.post(`${GROWTH_BASE}/leads/${id}/stage`, data);
+    const res = await apiClient.post(`${GROWTH_BASE}/leads/${id}/stage`, data, growthConfig());
     return res.data;
   },
 
   assign: async (id: string, data: LeadAssignUpdate): Promise<GrowthLead> => {
-    const res = await apiClient.post(`${GROWTH_BASE}/leads/${id}/assign`, data);
+    const res = await apiClient.post(`${GROWTH_BASE}/leads/${id}/assign`, data, growthConfig());
     return res.data;
   },
 
   enrich: async (id: string): Promise<{ success: boolean; message: string }> => {
-    const res = await apiClient.post(`${GROWTH_BASE}/leads/${id}/enrich`);
+    const res = await apiClient.post(`${GROWTH_BASE}/leads/${id}/enrich`, null, growthConfig());
     return res.data;
   },
 
   unqualify: async (id: string): Promise<{ success: boolean; message: string }> => {
-    const res = await apiClient.post(`${GROWTH_BASE}/leads/${id}/unqualify`);
+    const res = await apiClient.post(`${GROWTH_BASE}/leads/${id}/unqualify`, null, growthConfig());
     return res.data;
   },
 };
@@ -754,29 +771,30 @@ export interface PlaybookRegenerateSectionResponse {
 
 export const playbooksApi = {
   list: async (icpId?: string): Promise<GrowthPlaybook[]> => {
-    const res = await apiClient.get(`${GROWTH_BASE}/playbooks`, {
-      params: icpId ? { icp_id: icpId } : undefined,
-    });
+    const res = await apiClient.get(
+      `${GROWTH_BASE}/playbooks`,
+      growthConfig(icpId ? { icp_id: icpId } : undefined)
+    );
     return res.data;
   },
 
   get: async (id: string): Promise<GrowthPlaybook> => {
-    const res = await apiClient.get(`${GROWTH_BASE}/playbooks/${id}`);
+    const res = await apiClient.get(`${GROWTH_BASE}/playbooks/${id}`, growthConfig());
     return res.data;
   },
 
   create: async (data: PlaybookCreate): Promise<GrowthPlaybook> => {
-    const res = await apiClient.post(`${GROWTH_BASE}/playbooks`, data);
+    const res = await apiClient.post(`${GROWTH_BASE}/playbooks`, data, growthConfig());
     return res.data;
   },
 
   update: async (id: string, data: PlaybookUpdate): Promise<GrowthPlaybook> => {
-    const res = await apiClient.put(`${GROWTH_BASE}/playbooks/${id}`, data);
+    const res = await apiClient.put(`${GROWTH_BASE}/playbooks/${id}`, data, growthConfig());
     return res.data;
   },
 
   delete: async (id: string): Promise<void> => {
-    await apiClient.delete(`${GROWTH_BASE}/playbooks/${id}`);
+    await apiClient.delete(`${GROWTH_BASE}/playbooks/${id}`, growthConfig());
   },
 
   /**
@@ -784,7 +802,7 @@ export const playbooksApi = {
    * Creates value props, objection handlers, discovery questions, and competitive positioning.
    */
   generate: async (data: PlaybookGenerateRequest): Promise<GrowthPlaybook> => {
-    const res = await apiClient.post(`${GROWTH_BASE}/playbooks/generate`, data);
+    const res = await apiClient.post(`${GROWTH_BASE}/playbooks/generate`, data, growthConfig());
     return res.data;
   },
 
@@ -796,7 +814,7 @@ export const playbooksApi = {
     section: 'value_props' | 'objection_handlers' | 'discovery_questions' | 'competitive_positioning'
   ): Promise<PlaybookRegenerateSectionResponse> => {
     const res = await apiClient.post(`${GROWTH_BASE}/playbooks/${id}/regenerate-section`, null, {
-      params: { section },
+      params: withGrowthBusinessProfile({ section }),
     });
     return res.data;
   },
@@ -816,7 +834,7 @@ export const artifactsApi = {
     limit?: number;
     offset?: number;
   }): Promise<GrowthArtifact[]> => {
-    const res = await apiClient.get(`${GROWTH_BASE}/artifacts`, { params });
+    const res = await apiClient.get(`${GROWTH_BASE}/artifacts`, growthConfig(params));
     return res.data;
   },
 
@@ -824,38 +842,36 @@ export const artifactsApi = {
    * List artifacts for a specific lead
    */
   listForLead: async (leadId: string): Promise<GrowthArtifact[]> => {
-    const res = await apiClient.get(`${GROWTH_BASE}/artifacts`, {
-      params: { lead_id: leadId },
-    });
+    const res = await apiClient.get(`${GROWTH_BASE}/artifacts`, growthConfig({ lead_id: leadId }));
     return res.data;
   },
 
   get: async (id: string): Promise<GrowthArtifact> => {
-    const res = await apiClient.get(`${GROWTH_BASE}/artifacts/${id}`);
+    const res = await apiClient.get(`${GROWTH_BASE}/artifacts/${id}`, growthConfig());
     return res.data;
   },
 
   create: async (data: ArtifactCreate): Promise<GrowthArtifact> => {
-    const res = await apiClient.post(`${GROWTH_BASE}/artifacts`, data);
+    const res = await apiClient.post(`${GROWTH_BASE}/artifacts`, data, growthConfig());
     return res.data;
   },
 
   update: async (id: string, data: ArtifactUpdate): Promise<GrowthArtifact> => {
-    const res = await apiClient.put(`${GROWTH_BASE}/artifacts/${id}`, data);
+    const res = await apiClient.put(`${GROWTH_BASE}/artifacts/${id}`, data, growthConfig());
     return res.data;
   },
 
   delete: async (id: string): Promise<void> => {
-    await apiClient.delete(`${GROWTH_BASE}/artifacts/${id}`);
+    await apiClient.delete(`${GROWTH_BASE}/artifacts/${id}`, growthConfig());
   },
 
   generate: async (data: ArtifactGenerateRequest): Promise<GrowthArtifact> => {
-    const res = await apiClient.post(`${GROWTH_BASE}/artifacts/generate`, data);
+    const res = await apiClient.post(`${GROWTH_BASE}/artifacts/generate`, data, growthConfig());
     return res.data;
   },
 
   publish: async (id: string): Promise<{ success: boolean; notion_page_id?: string }> => {
-    const res = await apiClient.post(`${GROWTH_BASE}/artifacts/${id}/publish`);
+    const res = await apiClient.post(`${GROWTH_BASE}/artifacts/${id}/publish`, null, growthConfig());
     return res.data;
   },
 };
@@ -866,12 +882,12 @@ export const artifactsApi = {
 
 export const pipelineApi = {
   getKanban: async (): Promise<PipelineView> => {
-    const res = await apiClient.get(`${GROWTH_BASE}/pipeline`);
+    const res = await apiClient.get(`${GROWTH_BASE}/pipeline`, growthConfig());
     return res.data;
   },
 
   getStats: async (): Promise<PipelineStats> => {
-    const res = await apiClient.get(`${GROWTH_BASE}/pipeline/stats`);
+    const res = await apiClient.get(`${GROWTH_BASE}/pipeline/stats`, growthConfig());
     return res.data;
   },
 
@@ -879,6 +895,10 @@ export const pipelineApi = {
     const params = new URLSearchParams();
     data.lead_ids.forEach((id) => params.append('lead_ids', id));
     params.set('target_stage', data.target_stage);
+    const businessProfileId = resolveGrowthBusinessProfileId();
+    if (businessProfileId) {
+      params.set('business_profile_id', businessProfileId);
+    }
     const res = await apiClient.post(`${GROWTH_BASE}/pipeline/bulk-move?${params.toString()}`);
     return res.data;
   },
@@ -890,19 +910,17 @@ export const pipelineApi = {
 
 export const metricsApi = {
   list: async (days = 7): Promise<GrowthMetric[]> => {
-    const res = await apiClient.get(`${GROWTH_BASE}/metrics`, {
-      params: { days },
-    });
+    const res = await apiClient.get(`${GROWTH_BASE}/metrics`, growthConfig({ days }));
     return res.data;
   },
 
   getCurrent: async (): Promise<GrowthMetric> => {
-    const res = await apiClient.get(`${GROWTH_BASE}/metrics/current`);
+    const res = await apiClient.get(`${GROWTH_BASE}/metrics/current`, growthConfig());
     return res.data;
   },
 
   getTrends: async (): Promise<MetricTrends> => {
-    const res = await apiClient.get(`${GROWTH_BASE}/metrics/trends`);
+    const res = await apiClient.get(`${GROWTH_BASE}/metrics/trends`, growthConfig());
     return res.data;
   },
 };
@@ -913,20 +931,21 @@ export const metricsApi = {
 
 export const bottlenecksApi = {
   list: async (includeResolved = false): Promise<GrowthBottleneck[]> => {
-    const res = await apiClient.get(`${GROWTH_BASE}/bottlenecks`, {
-      params: { include_resolved: includeResolved },
-    });
+    const res = await apiClient.get(
+      `${GROWTH_BASE}/bottlenecks`,
+      growthConfig({ include_resolved: includeResolved })
+    );
     return res.data;
   },
 
   resolve: async (id: string): Promise<void> => {
-    await apiClient.post(`${GROWTH_BASE}/bottlenecks/${id}/resolve`);
+    await apiClient.post(`${GROWTH_BASE}/bottlenecks/${id}/resolve`, null, growthConfig());
   },
 };
 
 export const recommendationsApi = {
   list: async (): Promise<GrowthRecommendation[]> => {
-    const res = await apiClient.get(`${GROWTH_BASE}/recommendations`);
+    const res = await apiClient.get(`${GROWTH_BASE}/recommendations`, growthConfig());
     return res.data;
   },
 };
@@ -937,33 +956,34 @@ export const recommendationsApi = {
 
 export const personasApi = {
   list: async (includeDefaults = true): Promise<GrowthPersona[]> => {
-    const res = await apiClient.get(`${GROWTH_BASE}/personas`, {
-      params: { include_defaults: includeDefaults },
-    });
+    const res = await apiClient.get(
+      `${GROWTH_BASE}/personas`,
+      growthConfig({ include_defaults: includeDefaults })
+    );
     return res.data;
   },
 
   get: async (id: string): Promise<GrowthPersona> => {
-    const res = await apiClient.get(`${GROWTH_BASE}/personas/${id}`);
+    const res = await apiClient.get(`${GROWTH_BASE}/personas/${id}`, growthConfig());
     return res.data;
   },
 
   create: async (data: PersonaCreate): Promise<GrowthPersona> => {
-    const res = await apiClient.post(`${GROWTH_BASE}/personas`, data);
+    const res = await apiClient.post(`${GROWTH_BASE}/personas`, data, growthConfig());
     return res.data;
   },
 
   update: async (id: string, data: PersonaUpdate): Promise<GrowthPersona> => {
-    const res = await apiClient.put(`${GROWTH_BASE}/personas/${id}`, data);
+    const res = await apiClient.put(`${GROWTH_BASE}/personas/${id}`, data, growthConfig());
     return res.data;
   },
 
   delete: async (id: string): Promise<void> => {
-    await apiClient.delete(`${GROWTH_BASE}/personas/${id}`);
+    await apiClient.delete(`${GROWTH_BASE}/personas/${id}`, growthConfig());
   },
 
   getDefaults: async (): Promise<GrowthPersona[]> => {
-    const res = await apiClient.get(`${GROWTH_BASE}/personas/defaults`);
+    const res = await apiClient.get(`${GROWTH_BASE}/personas/defaults`, growthConfig());
     return res.data;
   },
 };
@@ -974,29 +994,30 @@ export const personasApi = {
 
 export const experimentsApi = {
   list: async (status?: ExperimentStatus): Promise<GrowthExperiment[]> => {
-    const res = await apiClient.get(`${GROWTH_BASE}/experiments`, {
-      params: status ? { status } : undefined,
-    });
+    const res = await apiClient.get(
+      `${GROWTH_BASE}/experiments`,
+      growthConfig(status ? { status } : undefined)
+    );
     return res.data;
   },
 
   get: async (id: string): Promise<GrowthExperiment> => {
-    const res = await apiClient.get(`${GROWTH_BASE}/experiments/${id}`);
+    const res = await apiClient.get(`${GROWTH_BASE}/experiments/${id}`, growthConfig());
     return res.data;
   },
 
   create: async (data: ExperimentCreate): Promise<GrowthExperiment> => {
-    const res = await apiClient.post(`${GROWTH_BASE}/experiments`, data);
+    const res = await apiClient.post(`${GROWTH_BASE}/experiments`, data, growthConfig());
     return res.data;
   },
 
   update: async (id: string, data: ExperimentUpdate): Promise<GrowthExperiment> => {
-    const res = await apiClient.put(`${GROWTH_BASE}/experiments/${id}`, data);
+    const res = await apiClient.put(`${GROWTH_BASE}/experiments/${id}`, data, growthConfig());
     return res.data;
   },
 
   delete: async (id: string): Promise<void> => {
-    await apiClient.delete(`${GROWTH_BASE}/experiments/${id}`);
+    await apiClient.delete(`${GROWTH_BASE}/experiments/${id}`, growthConfig());
   },
 
   run: async (
@@ -1004,7 +1025,7 @@ export const experimentsApi = {
     options?: { businessProfileId?: string }
   ): Promise<{ success: boolean; message: string }> => {
     const res = await apiClient.post(`${GROWTH_BASE}/experiments/${id}/run`, null, {
-      params: options?.businessProfileId ? { business_profile_id: options.businessProfileId } : undefined,
+      params: withGrowthBusinessProfile(undefined, options?.businessProfileId),
     });
     return res.data;
   },
@@ -1018,7 +1039,7 @@ export const experimentsApi = {
     started_at?: string;
     completed_at?: string;
   }> => {
-    const res = await apiClient.get(`${GROWTH_BASE}/experiments/${id}/results`);
+    const res = await apiClient.get(`${GROWTH_BASE}/experiments/${id}/results`, growthConfig());
     return res.data;
   },
   generateSociety: async (data: {
@@ -1030,7 +1051,7 @@ export const experimentsApi = {
     platforms?: SocialPlatform[];
     regions?: NetworkRegion[];
   }): Promise<{ persona_distribution: Record<string, number>; platform_weights: Record<string, number>; society_node_count?: number }> => {
-    const res = await apiClient.post(`${GROWTH_BASE}/experiments/generate-society`, data);
+    const res = await apiClient.post(`${GROWTH_BASE}/experiments/generate-society`, data, growthConfig());
     return res.data;
   },
 };
@@ -1041,12 +1062,12 @@ export const experimentsApi = {
 
 export const notionApi = {
   setup: async (data: NotionSetupRequest): Promise<NotionConfig> => {
-    const res = await apiClient.post(`${GROWTH_BASE}/notion/setup`, data);
+    const res = await apiClient.post(`${GROWTH_BASE}/notion/setup`, data, growthConfig());
     return res.data;
   },
 
   getStatus: async (): Promise<NotionStatus> => {
-    const res = await apiClient.get(`${GROWTH_BASE}/notion/status`);
+    const res = await apiClient.get(`${GROWTH_BASE}/notion/status`, growthConfig());
     return res.data;
   },
 
@@ -1055,7 +1076,7 @@ export const notionApi = {
     sync_artifacts?: boolean;
     sync_playbooks?: boolean;
   }): Promise<NotionSyncResult> => {
-    const res = await apiClient.post(`${GROWTH_BASE}/notion/sync`, options || {});
+    const res = await apiClient.post(`${GROWTH_BASE}/notion/sync`, options || {}, growthConfig());
     return res.data;
   },
 };
@@ -1120,7 +1141,7 @@ export const browserServiceApi = {
    * Check if the growth browser service is running and reachable.
    */
   getStatus: async (): Promise<BrowserServiceStatus> => {
-    const res = await apiClient.get(`${GROWTH_BASE}/browser-service/status`);
+    const res = await apiClient.get(`${GROWTH_BASE}/browser-service/status`, growthConfig());
     return res.data;
   },
 };
@@ -1184,7 +1205,7 @@ export const linkedinApi = {
    * Map of LinkedIn - similar to Map of Reddit but uses browser agent.
    */
   discoverCommunities: async (request: LinkedInDiscoveryRequest): Promise<LinkedInDiscoveryResponse> => {
-    const res = await apiClient.post(`${GROWTH_BASE}/radar/linkedin-discover`, request);
+    const res = await apiClient.post(`${GROWTH_BASE}/radar/linkedin-discover`, request, growthConfig());
     return res.data;
   },
 
@@ -1192,7 +1213,7 @@ export const linkedinApi = {
    * Check if LinkedIn discovery is ready (browser auth status).
    */
   getGraphStatus: async (): Promise<LinkedInGraphStatus> => {
-    const res = await apiClient.get(`${GROWTH_BASE}/radar/linkedin-graph-status`);
+    const res = await apiClient.get(`${GROWTH_BASE}/radar/linkedin-graph-status`, growthConfig());
     return res.data;
   },
 };
@@ -1212,14 +1233,15 @@ export const subredditsApi = {
     min_weight?: number;
     max_results?: number;
   }): Promise<SubredditDiscoverResponse> => {
-    const res = await apiClient.get(`${GROWTH_BASE}/subreddits/discover`, {
-      params: {
+    const res = await apiClient.get(
+      `${GROWTH_BASE}/subreddits/discover`,
+      growthConfig({
         seeds: params.seeds.join(','),
         depth: params.depth ?? 2,
         min_weight: params.min_weight ?? 10.0,
         max_results: params.max_results ?? 30,
-      },
-    });
+      })
+    );
     return res.data;
   },
 
@@ -1232,12 +1254,16 @@ export const subredditsApi = {
     min_weight?: number;
     max_results?: number;
   }): Promise<SubredditDiscoverResponse> => {
-    const res = await apiClient.post(`${GROWTH_BASE}/subreddits/discover`, {
-      seed_subreddits: params.seed_subreddits,
-      depth: params.depth ?? 2,
-      min_weight: params.min_weight ?? 10.0,
-      max_results: params.max_results ?? 30,
-    });
+    const res = await apiClient.post(
+      `${GROWTH_BASE}/subreddits/discover`,
+      {
+        seed_subreddits: params.seed_subreddits,
+        depth: params.depth ?? 2,
+        min_weight: params.min_weight ?? 10.0,
+        max_results: params.max_results ?? 30,
+      },
+      growthConfig()
+    );
     return res.data;
   },
 
@@ -1250,11 +1276,15 @@ export const subredditsApi = {
     existing_subreddits?: string[];
     max_results?: number;
   }): Promise<SubredditSuggestResponse> => {
-    const res = await apiClient.post(`${GROWTH_BASE}/subreddits/suggest`, {
-      keywords: params.keywords,
-      existing_subreddits: params.existing_subreddits ?? [],
-      max_results: params.max_results ?? 20,
-    });
+    const res = await apiClient.post(
+      `${GROWTH_BASE}/subreddits/suggest`,
+      {
+        keywords: params.keywords,
+        existing_subreddits: params.existing_subreddits ?? [],
+        max_results: params.max_results ?? 20,
+      },
+      growthConfig()
+    );
     return res.data;
   },
 
@@ -1262,9 +1292,10 @@ export const subredditsApi = {
    * Search subreddits by name (partial match).
    */
   search: async (query: string, maxResults = 20): Promise<SubredditSearchResponse> => {
-    const res = await apiClient.get(`${GROWTH_BASE}/subreddits/search`, {
-      params: { q: query, max_results: maxResults },
-    });
+    const res = await apiClient.get(
+      `${GROWTH_BASE}/subreddits/search`,
+      growthConfig({ q: query, max_results: maxResults })
+    );
     return res.data;
   },
 
@@ -1277,9 +1308,10 @@ export const subredditsApi = {
     total_subreddits: number;
     subreddits: SubredditResult[];
   }> => {
-    const res = await apiClient.get(`${GROWTH_BASE}/subreddits/popular`, {
-      params: { max_results: maxResults },
-    });
+    const res = await apiClient.get(
+      `${GROWTH_BASE}/subreddits/popular`,
+      growthConfig({ max_results: maxResults })
+    );
     return res.data;
   },
 
@@ -1287,7 +1319,7 @@ export const subredditsApi = {
    * Get the status of the Reddit graph (loaded, node count, etc.)
    */
   getGraphStatus: async (): Promise<GraphStatusResponse> => {
-    const res = await apiClient.get(`${GROWTH_BASE}/subreddits/graph-status`);
+    const res = await apiClient.get(`${GROWTH_BASE}/subreddits/graph-status`, growthConfig());
     return res.data;
   },
 };
@@ -1426,7 +1458,7 @@ export const agentActionsApi = {
     limit?: number;
     offset?: number;
   }): Promise<AgentActionsListResponse> => {
-    const res = await apiClient.get(`${GROWTH_BASE}/agent-actions`, { params });
+    const res = await apiClient.get(`${GROWTH_BASE}/agent-actions`, growthConfig(params));
     return res.data;
   },
 
@@ -1434,7 +1466,7 @@ export const agentActionsApi = {
    * Get a single agent action by ID.
    */
   get: async (id: string): Promise<AgentAction> => {
-    const res = await apiClient.get(`${GROWTH_BASE}/agent-actions/${id}`);
+    const res = await apiClient.get(`${GROWTH_BASE}/agent-actions/${id}`, growthConfig());
     return res.data;
   },
 
@@ -1442,7 +1474,7 @@ export const agentActionsApi = {
    * Approve an agent action.
    */
   approve: async (id: string, notes?: string): Promise<ApproveActionResponse> => {
-    const res = await apiClient.post(`${GROWTH_BASE}/agent-actions/${id}/approve`, { notes });
+    const res = await apiClient.post(`${GROWTH_BASE}/agent-actions/${id}/approve`, { notes }, growthConfig());
     return res.data;
   },
 
@@ -1450,7 +1482,7 @@ export const agentActionsApi = {
    * Reject an agent action.
    */
   reject: async (id: string, reason?: string): Promise<RejectActionResponse> => {
-    const res = await apiClient.post(`${GROWTH_BASE}/agent-actions/${id}/reject`, { reason });
+    const res = await apiClient.post(`${GROWTH_BASE}/agent-actions/${id}/reject`, { reason }, growthConfig());
     return res.data;
   },
 
@@ -1458,7 +1490,7 @@ export const agentActionsApi = {
    * Execute all approved actions.
    */
   executeApproved: async (): Promise<ExecuteActionsResponse> => {
-    const res = await apiClient.post(`${GROWTH_BASE}/agent-actions/execute-approved`);
+    const res = await apiClient.post(`${GROWTH_BASE}/agent-actions/execute-approved`, null, growthConfig());
     return res.data;
   },
 
@@ -1466,7 +1498,7 @@ export const agentActionsApi = {
    * Get AI-suggested actions for a signal.
    */
   suggestForSignal: async (signalId: string): Promise<SuggestActionsResponse> => {
-    const res = await apiClient.post(`${GROWTH_BASE}/signals/${signalId}/suggest-actions`);
+    const res = await apiClient.post(`${GROWTH_BASE}/signals/${signalId}/suggest-actions`, null, growthConfig());
     return res.data;
   },
 
@@ -1474,7 +1506,7 @@ export const agentActionsApi = {
    * Create proposed actions from AI suggestions for a signal.
    */
   createProposedForSignal: async (signalId: string): Promise<CreateProposedActionsResponse> => {
-    const res = await apiClient.post(`${GROWTH_BASE}/signals/${signalId}/create-proposed-actions`);
+    const res = await apiClient.post(`${GROWTH_BASE}/signals/${signalId}/create-proposed-actions`, null, growthConfig());
     return res.data;
   },
 
@@ -1486,10 +1518,14 @@ export const agentActionsApi = {
     approved: number;
     failed: number;
   }> => {
-    const res = await apiClient.post(`${GROWTH_BASE}/agent-actions/batch-approve`, {
-      action_ids: actionIds,
-      notes,
-    });
+    const res = await apiClient.post(
+      `${GROWTH_BASE}/agent-actions/batch-approve`,
+      {
+        action_ids: actionIds,
+        notes,
+      },
+      growthConfig()
+    );
     return res.data;
   },
 
@@ -1501,10 +1537,14 @@ export const agentActionsApi = {
     rejected: number;
     failed: number;
   }> => {
-    const res = await apiClient.post(`${GROWTH_BASE}/agent-actions/batch-reject`, {
-      action_ids: actionIds,
-      reason,
-    });
+    const res = await apiClient.post(
+      `${GROWTH_BASE}/agent-actions/batch-reject`,
+      {
+        action_ids: actionIds,
+        reason,
+      },
+      growthConfig()
+    );
     return res.data;
   },
 };
@@ -1518,9 +1558,10 @@ export const actionBatchesApi = {
    * List action batches.
    */
   list: async (status?: string): Promise<ActionBatch[]> => {
-    const res = await apiClient.get(`${GROWTH_BASE}/action-batches`, {
-      params: status ? { status } : undefined,
-    });
+    const res = await apiClient.get(
+      `${GROWTH_BASE}/action-batches`,
+      growthConfig(status ? { status } : undefined)
+    );
     return res.data;
   },
 
@@ -1528,7 +1569,7 @@ export const actionBatchesApi = {
    * Get a single batch with its actions.
    */
   get: async (id: string): Promise<ActionBatch> => {
-    const res = await apiClient.get(`${GROWTH_BASE}/action-batches/${id}`);
+    const res = await apiClient.get(`${GROWTH_BASE}/action-batches/${id}`, growthConfig());
     return res.data;
   },
 
@@ -1540,7 +1581,7 @@ export const actionBatchesApi = {
     batch_id: string;
     approved_count: number;
   }> => {
-    const res = await apiClient.post(`${GROWTH_BASE}/action-batches/${id}/approve`, { notes });
+    const res = await apiClient.post(`${GROWTH_BASE}/action-batches/${id}/approve`, { notes }, growthConfig());
     return res.data;
   },
 
@@ -1552,7 +1593,7 @@ export const actionBatchesApi = {
     batch_id: string;
     rejected_count: number;
   }> => {
-    const res = await apiClient.post(`${GROWTH_BASE}/action-batches/${id}/reject`, { reason });
+    const res = await apiClient.post(`${GROWTH_BASE}/action-batches/${id}/reject`, { reason }, growthConfig());
     return res.data;
   },
 };
@@ -1573,7 +1614,7 @@ export const workersApi = {
    * List all browser workers and their status.
    */
   list: async (): Promise<WorkerListResponse> => {
-    const res = await apiClient.get(`${GROWTH_BASE}/workers`);
+    const res = await apiClient.get(`${GROWTH_BASE}/workers`, growthConfig());
     return res.data;
   },
 
@@ -1581,7 +1622,7 @@ export const workersApi = {
    * Get a specific worker's status.
    */
   get: async (workerId: string): Promise<WorkerInfo> => {
-    const res = await apiClient.get(`${GROWTH_BASE}/workers/${workerId}`);
+    const res = await apiClient.get(`${GROWTH_BASE}/workers/${workerId}`, growthConfig());
     return res.data;
   },
 
@@ -1589,7 +1630,7 @@ export const workersApi = {
    * Force terminate a worker.
    */
   terminate: async (workerId: string): Promise<{ terminated: boolean; worker_id: string }> => {
-    const res = await apiClient.delete(`${GROWTH_BASE}/workers/${workerId}`);
+    const res = await apiClient.delete(`${GROWTH_BASE}/workers/${workerId}`, growthConfig());
     return res.data;
   },
 
@@ -1620,7 +1661,7 @@ export const workersApi = {
    * Get currently active growth tasks.
    */
   getActiveTasks: async (): Promise<ActiveTasksResponse> => {
-    const res = await apiClient.get(`${GROWTH_BASE}/active-tasks`);
+    const res = await apiClient.get(`${GROWTH_BASE}/active-tasks`, growthConfig());
     return res.data;
   },
 };
@@ -1634,7 +1675,7 @@ export const recordingsApi = {
    * List all growth recordings.
    */
   list: async (): Promise<GrowthRecording[]> => {
-    const res = await apiClient.get(`${GROWTH_BASE}/recordings`);
+    const res = await apiClient.get(`${GROWTH_BASE}/recordings`, growthConfig());
     return res.data;
   },
 
@@ -1642,7 +1683,7 @@ export const recordingsApi = {
    * Get a specific recording's URLs.
    */
   get: async (taskId: string): Promise<{ task_id: string; video_url: string | null; trace_url: string | null }> => {
-    const res = await apiClient.get(`${GROWTH_BASE}/recordings/${taskId}`);
+    const res = await apiClient.get(`${GROWTH_BASE}/recordings/${taskId}`, growthConfig());
     return res.data;
   },
 
@@ -1650,7 +1691,7 @@ export const recordingsApi = {
    * Delete a recording (video + trace).
    */
   delete: async (taskId: string): Promise<{ deleted: boolean; task_id: string }> => {
-    const res = await apiClient.delete(`${GROWTH_BASE}/recordings/${taskId}`);
+    const res = await apiClient.delete(`${GROWTH_BASE}/recordings/${taskId}`, growthConfig());
     return res.data;
   },
 
@@ -1658,9 +1699,7 @@ export const recordingsApi = {
    * Delete all recordings. Requires confirmation.
    */
   deleteAll: async (): Promise<{ deleted: number; failed: number; total: number }> => {
-    const res = await apiClient.delete(`${GROWTH_BASE}/recordings`, {
-      params: { confirm: true },
-    });
+    const res = await apiClient.delete(`${GROWTH_BASE}/recordings`, growthConfig({ confirm: true }));
     return res.data;
   },
 
@@ -1729,9 +1768,17 @@ export const promptTemplatesApi = {
    * Uses type=playbook-template to get playbook generation templates
    */
   list: async (promptType?: string): Promise<PromptTemplate[]> => {
-    const res = await apiClient.get('/api/v1/admin/prompts', {
-      params: promptType ? { prompt_type: promptType } : undefined,
-    });
+    let res;
+    try {
+      res = await apiClient.get('/api/v1/admin/prompts', {
+        params: promptType ? { prompt_type: promptType } : undefined,
+      });
+    } catch (error: any) {
+      if (error?.response?.status === 403) {
+        return [];
+      }
+      throw error;
+    }
     // Filter by prompt_type if specified (in case backend doesn't filter)
     const templates = res.data as PromptTemplate[];
     if (promptType) {
@@ -1751,7 +1798,15 @@ export const promptTemplatesApi = {
    * Get a specific prompt template by key
    */
   get: async (key: string): Promise<PromptTemplate | null> => {
-    const res = await apiClient.get('/api/v1/admin/prompts');
+    let res;
+    try {
+      res = await apiClient.get('/api/v1/admin/prompts');
+    } catch (error: any) {
+      if (error?.response?.status === 403) {
+        return null;
+      }
+      throw error;
+    }
     const templates = res.data as PromptTemplate[];
     return templates.find(t => t.key === key) || null;
   },

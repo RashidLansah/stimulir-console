@@ -867,7 +867,9 @@ def _render_takeover_page_v2(session_id: str, provider: str = "xero") -> str:
     policy_mode_label = "session_only (manual)" if assisted_disabled else "session_only (assisted fill)"
     manual_hint = (
         f"Assisted credential fill is disabled for {provider_label}. "
-        "Use the remote browser to sign in. Run Keyboard test first if key mapping looks off."
+        "Use the remote browser to sign in. Run Keyboard test first if key mapping looks off. "
+        "If Caps Lock or key mapping is unreliable, use Fill in browser (no submit) and then "
+        "click Sign in inside the remote browser."
         if assisted_disabled
         else ""
     )
@@ -916,6 +918,26 @@ def _render_takeover_page_v2(session_id: str, provider: str = "xero") -> str:
       label { font-size: 12px; color: var(--st-muted); }
       input { border: 1px solid var(--st-border); border-radius: 10px; padding: 10px 12px; font-size: 14px; outline: none; }
       input:focus { box-shadow: 0 0 0 4px rgba(201,160,122,0.18); border-color: rgba(201,160,122,0.45); }
+      .password-wrap { position: relative; }
+      .password-wrap input { width: 100%; padding-right: 42px; box-sizing: border-box; }
+      .icon-btn {
+        position: absolute;
+        right: 8px;
+        top: 50%;
+        transform: translateY(-50%);
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 30px;
+        height: 30px;
+        border: 0;
+        border-radius: 8px;
+        background: transparent;
+        color: var(--st-muted);
+        cursor: pointer;
+      }
+      .icon-btn:hover { background: rgba(15, 23, 42, 0.06); }
+      .icon-btn svg { width: 16px; height: 16px; }
       .row { display:grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 8px; align-items:stretch; margin-top: 10px; }
       .row .btn { width: 100%; }
       /* Keep the key auth chips on a single line; allow wrap only on very small screens. */
@@ -1004,10 +1026,25 @@ def _render_takeover_page_v2(session_id: str, provider: str = "xero") -> str:
                 </div>
                 <div class="field">
                   <label for="password">Password</label>
-                  <input id="password" type="password" autocomplete="current-password" placeholder="••••••••"/>
+                  <div class="password-wrap">
+                    <input id="password" type="password" autocomplete="current-password" placeholder="••••••••"/>
+                    <button class="icon-btn" id="btnTogglePassword" type="button" aria-label="Show password" title="Show password" aria-pressed="false">
+                      <svg id="iconEyeOpen" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z"></path>
+                        <circle cx="12" cy="12" r="3"></circle>
+                      </svg>
+                      <svg id="iconEyeOff" class="hide" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="m3 3 18 18"></path>
+                        <path d="M10.6 10.7a3 3 0 0 0 4.2 4.2"></path>
+                        <path d="M9.4 5.1A10.7 10.7 0 0 1 12 5c6.5 0 10 7 10 7a17.7 17.7 0 0 1-2.3 3.2"></path>
+                        <path d="M6.6 6.7C4.1 8.3 2.5 12 2.5 12S6 19 12 19c1.7 0 3.2-.4 4.5-1.1"></path>
+                      </svg>
+                    </button>
+                  </div>
                 </div>
                 <div class="row">
                   <button class="btn primary" id="btnAssistLogin">Sign in</button>
+                  <button class="btn hide" id="btnFillOnly">Fill in browser (no submit)</button>
                 </div>
               </div>
               <div class="row">
@@ -1052,16 +1089,25 @@ def _render_takeover_page_v2(session_id: str, provider: str = "xero") -> str:
       const tagAuthEl = document.getElementById('tagAuth');
       const tagBlockedEl = document.getElementById('tagBlocked');
       const streamStatusEl = document.getElementById('streamStatus');
+      const passwordInputEl = document.getElementById('password');
+      const togglePasswordBtnEl = document.getElementById('btnTogglePassword');
+      const eyeOpenIconEl = document.getElementById('iconEyeOpen');
+      const eyeOffIconEl = document.getElementById('iconEyeOff');
       const baseHost = window.location.hostname;
       const mfaBox = document.getElementById('mfaBox');
       const mfaHint = document.getElementById('mfaHint');
       const credentialControls = document.getElementById('credentialControls');
       const manualHintEl = document.getElementById('manualHint');
+      const assistLoginBtn = document.getElementById('btnAssistLogin');
+      const fillOnlyBtn = document.getElementById('btnFillOnly');
       const assistedDisabled = __ASSISTED_DISABLED__;
       const loginForm = document.getElementById('loginForm');
       const successBox = document.getElementById('successBox');
       let statusTimer = null;
       let streamTimer = null;
+      let autoTriedProviderLogin = false;
+      let autoOpenedProviderLogin = false;
+      let autoOpeningProviderLogin = false;
 
       function stopPolling() {
         if (statusTimer) {
@@ -1072,6 +1118,16 @@ def _render_takeover_page_v2(session_id: str, provider: str = "xero") -> str:
           clearInterval(streamTimer);
           streamTimer = null;
         }
+      }
+
+      function setPasswordVisible(visible) {
+        if (!passwordInputEl || !togglePasswordBtnEl) return;
+        passwordInputEl.type = visible ? 'text' : 'password';
+        togglePasswordBtnEl.setAttribute('aria-pressed', visible ? 'true' : 'false');
+        togglePasswordBtnEl.setAttribute('aria-label', visible ? 'Hide password' : 'Show password');
+        togglePasswordBtnEl.setAttribute('title', visible ? 'Hide password' : 'Show password');
+        if (eyeOpenIconEl) eyeOpenIconEl.classList.toggle('hide', visible);
+        if (eyeOffIconEl) eyeOffIconEl.classList.toggle('hide', !visible);
       }
 
       function setAuthTags(authenticated, blockedReason) {
@@ -1093,10 +1149,14 @@ def _render_takeover_page_v2(session_id: str, provider: str = "xero") -> str:
           if (loginForm) loginForm.classList.remove('hide');
           if (successBox) successBox.classList.add('hide');
           if (assistedDisabled) {
-            if (credentialControls) credentialControls.classList.add('hide');
+            if (credentialControls) credentialControls.classList.remove('hide');
+            if (assistLoginBtn) assistLoginBtn.classList.add('hide');
+            if (fillOnlyBtn) fillOnlyBtn.classList.remove('hide');
             if (mfaBox) mfaBox.classList.add('hide');
             if (manualHintEl) manualHintEl.classList.remove('hide');
           } else if (manualHintEl) {
+            if (assistLoginBtn) assistLoginBtn.classList.remove('hide');
+            if (fillOnlyBtn) fillOnlyBtn.classList.add('hide');
             manualHintEl.classList.add('hide');
           }
         }
@@ -1129,6 +1189,17 @@ def _render_takeover_page_v2(session_id: str, provider: str = "xero") -> str:
           } else {
             setAuthTags(false, data.blocked_reason || null);
             statusEl.textContent = '';
+            if (assistedDisabled && !autoTriedProviderLogin && !autoOpenedProviderLogin) {
+              const finalUrl = String(data.final_url || '').toLowerCase();
+              const shouldPrimeLogin =
+                !finalUrl ||
+                finalUrl.includes('go.xero.com') ||
+                data.blocked_reason === 'login_wall' ||
+                data.blocked_reason === 'invalid_credentials';
+              if (shouldPrimeLogin) {
+                primeProviderLogin();
+              }
+            }
             if (!assistedDisabled && data.blocked_reason === 'mfa_required') {
               mfaBox.classList.remove('hide');
               ensureRemoteOpen();
@@ -1136,6 +1207,37 @@ def _render_takeover_page_v2(session_id: str, provider: str = "xero") -> str:
           }
         } catch (e) {
           statusEl.textContent = 'Status: error (' + String(e) + ')';
+        }
+      }
+
+      async function fillCredentialsNoSubmit() {
+        const email = (document.getElementById('email').value || '').trim();
+        const password = (document.getElementById('password').value || '');
+        if (!email || !password) {
+          statusEl.textContent = 'Enter email and password first.';
+          return;
+        }
+        statusEl.textContent = 'Filling login form in remote browser...';
+        try {
+          const resp = await fetch(`/sessions/${sessionId}/debug/fill-credentials`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ email, password })
+          });
+          const data = await resp.json();
+          if (!resp.ok) {
+            statusEl.textContent = `Fill failed: ${data?.detail || resp.status}`;
+            ensureRemoteOpen();
+            return;
+          }
+          ensureRemoteOpen();
+          statusEl.textContent = 'Filled. Click Sign in in the remote browser.';
+        } catch (e) {
+          statusEl.textContent = 'Fill failed: ' + String(e);
+          ensureRemoteOpen();
+        } finally {
+          document.getElementById('password').value = '';
+          setPasswordVisible(false);
         }
       }
 
@@ -1150,6 +1252,26 @@ def _render_takeover_page_v2(session_id: str, provider: str = "xero") -> str:
           statusEl.textContent = 'Keyboard test opened in remote browser.';
         } catch (e) {
           statusEl.textContent = 'Keyboard test failed: ' + String(e);
+        }
+      }
+
+      async function primeProviderLogin() {
+        if (!assistedDisabled || autoTriedProviderLogin || autoOpenedProviderLogin || autoOpeningProviderLogin) return;
+        autoOpeningProviderLogin = true;
+        autoTriedProviderLogin = true;
+        try {
+          ensureRemoteOpen();
+          const resp = await fetch(`/sessions/${sessionId}/debug/open-provider-login`, { method: 'POST' });
+          if (resp.ok) {
+            autoOpenedProviderLogin = true;
+            statusEl.textContent = 'Opened __PROVIDER_LABEL__ login in remote browser.';
+          } else {
+            statusEl.textContent = `Auto-open __PROVIDER_LABEL__ login failed (${resp.status}).`;
+          }
+        } catch (_e) {
+          // Keep manual Back button available; avoid noisy retries.
+        } finally {
+          autoOpeningProviderLogin = false;
         }
       }
 
@@ -1220,6 +1342,7 @@ def _render_takeover_page_v2(session_id: str, provider: str = "xero") -> str:
           statusEl.textContent = 'Sign-in failed: ' + String(e);
         } finally {
           document.getElementById('password').value = '';
+          setPasswordVisible(false);
         }
       }
 
@@ -1329,14 +1452,25 @@ def _render_takeover_page_v2(session_id: str, provider: str = "xero") -> str:
       document.getElementById('btnKeyboard').addEventListener('click', keyboardTest);
       document.getElementById('btnBack').addEventListener('click', backToProvider);
       document.getElementById('btnAssistLogin').addEventListener('click', assistedLogin);
+      document.getElementById('btnFillOnly').addEventListener('click', fillCredentialsNoSubmit);
       document.getElementById('btnAssistMfa').addEventListener('click', assistedMfa);
       document.getElementById('btnMfaRefresh').addEventListener('click', refreshStatus);
+      if (togglePasswordBtnEl) {
+        togglePasswordBtnEl.addEventListener('click', () => {
+          const visible = passwordInputEl && passwordInputEl.type === 'text';
+          setPasswordVisible(!visible);
+        });
+      }
 
       if (assistedDisabled) {
-        if (credentialControls) credentialControls.classList.add('hide');
+        if (credentialControls) credentialControls.classList.remove('hide');
+        if (assistLoginBtn) assistLoginBtn.classList.add('hide');
+        if (fillOnlyBtn) fillOnlyBtn.classList.remove('hide');
         if (mfaBox) mfaBox.classList.add('hide');
         if (manualHintEl) manualHintEl.classList.remove('hide');
       }
+      setPasswordVisible(false);
+      ensureRemoteOpen();
       refreshStatus();
       refreshStreamStatus();
       statusTimer = setInterval(refreshStatus, 5000);
@@ -1919,6 +2053,11 @@ async def assisted_mfa(session_id: str, req: AssistedMfaRequest) -> AssistedLogi
     raise HTTPException(status_code=400, detail="assisted-mfa is only supported for xero/google sessions")
 
 
+class FillCredentialsRequest(BaseModel):
+    email: str
+    password: str
+
+
 @app.post("/sessions/{session_id}/debug/keyboard-test")
 async def keyboard_test(session_id: str) -> dict:
     """Open a local keyboard test page inside the remote browser.
@@ -1979,6 +2118,63 @@ async def keyboard_test(session_id: str) -> dict:
         await page.goto(data_url)
 
     return {"ok": True}
+
+
+@app.post("/sessions/{session_id}/debug/fill-credentials")
+async def fill_credentials_no_submit(session_id: str, req: FillCredentialsRequest) -> dict:
+    """Fill provider login fields without submitting.
+
+    This is intended for manual takeover flows where VNC key mapping (e.g. Caps Lock)
+    can make password typing unreliable.
+    """
+    sess = _sessions.get(session_id)
+    if not sess:
+        raise HTTPException(status_code=404, detail="session not found")
+    await _ensure_not_expired(sess)
+
+    if sess.provider != "xero":
+        raise HTTPException(
+            status_code=409,
+            detail="fill-credentials is currently enabled for xero only",
+        )
+
+    email = (req.email or "").strip()
+    password = req.password or ""
+    if not email or not password:
+        raise HTTPException(status_code=400, detail="email and password are required")
+
+    login_url = _provider_login_url("xero")
+    try:
+        await sess.page.goto(login_url, wait_until="domcontentloaded")
+    except TypeError:
+        await sess.page.goto(login_url)
+
+    email_loc = sess.page.locator("input[type='email'], input[name*='email' i], input#email").first
+    pass_loc = sess.page.locator("input[type='password'], input[name*='password' i]").first
+
+    try:
+        await email_loc.wait_for(state="visible", timeout=10_000)
+        await email_loc.fill(email)
+    except Exception:
+        try:
+            await sess.page.get_by_label(re.compile("email", re.I)).fill(email)
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"unable to locate email input: {exc}")
+
+    try:
+        await pass_loc.wait_for(state="visible", timeout=10_000)
+        await pass_loc.fill(password)
+        try:
+            await pass_loc.focus()
+        except Exception:
+            pass
+    except Exception:
+        try:
+            await sess.page.get_by_label(re.compile("password", re.I)).fill(password)
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"unable to locate password input: {exc}")
+
+    return {"ok": True, "provider": sess.provider, "login_url": login_url, "submitted": False}
 
 
 @app.post("/sessions/{session_id}/debug/open-provider-login")

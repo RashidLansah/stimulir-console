@@ -58,6 +58,16 @@ variable "image_tag" {
   default = "latest"
 }
 
+variable "release_version" {
+  type    = string
+  default = ""
+}
+
+variable "release_commit" {
+  type    = string
+  default = ""
+}
+
 variable "choreo_image" {
   type    = string
   default = ""
