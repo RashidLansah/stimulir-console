@@ -63,10 +63,12 @@ def _detect_blocked_reason(final_url: str | None, page_html: str | None) -> Opti
     if "your email or password is incorrect" in html or "email or password is incorrect" in html:
         return "invalid_credentials"
 
-    if "login.xero.com" in url or "/identity/user/login" in url:
-        return "login_wall"
     if (
-        "access denied" in html
+        "errors.edgesuite.net" in url
+        or "reference #" in html
+        or "you don't have permission to access" in html
+        or "you do not have permission to access" in html
+        or "access denied" in html
         or "akamai" in html
         or "edgesuite" in html
         or "captcha" in html
@@ -74,6 +76,8 @@ def _detect_blocked_reason(final_url: str | None, page_html: str | None) -> Opti
         or "challenge" in html
     ):
         return "waf_block"
+    if "login.xero.com" in url or "/identity/user/login" in url:
+        return "login_wall"
     return None
 
 
@@ -1186,9 +1190,20 @@ def _render_takeover_page_v2(session_id: str, provider: str = "xero") -> str:
             setAuthTags(true, null);
             statusEl.textContent = '';
             mfaBox.classList.add('hide');
+            if (fillOnlyBtn) fillOnlyBtn.disabled = false;
+            if (assistLoginBtn) assistLoginBtn.disabled = false;
           } else {
             setAuthTags(false, data.blocked_reason || null);
-            statusEl.textContent = '';
+            if (data.blocked_reason === 'waf_block') {
+              statusEl.textContent =
+                '__PROVIDER_LABEL__ blocked this cloud browser (WAF). Credentials will not work in this session.';
+              if (fillOnlyBtn) fillOnlyBtn.disabled = true;
+              if (assistLoginBtn) assistLoginBtn.disabled = true;
+            } else {
+              statusEl.textContent = '';
+              if (fillOnlyBtn) fillOnlyBtn.disabled = false;
+              if (assistLoginBtn) assistLoginBtn.disabled = false;
+            }
             if (assistedDisabled && !autoTriedProviderLogin && !autoOpenedProviderLogin) {
               const finalUrl = String(data.final_url || '').toLowerCase();
               const shouldPrimeLogin =

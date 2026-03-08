@@ -38,7 +38,7 @@ import {
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Link, useNavigate } from 'react-router-dom';
-import { filterTasksByMonth } from '@/lib/tasks/month-filter';
+import { applyMonthScopeToTasks } from '@/lib/tasks/month-filter';
 import { computeNextSelection } from '@/lib/tasks/selection';
 import { isSelectAllShortcut } from '@/lib/tasks/keyboard-shortcuts';
 import { buildContextPack, saveContextPack } from '@/lib/agent-chat/context-pack';
@@ -390,7 +390,7 @@ function mapRowsToScopedTasks(rows: any[], opsDomain: OpsDomain, monthScope: Mon
   const scopedTasks = dedupeTasksById(
     (Array.isArray(rows) ? rows : []).map(mapTask).filter((task) => matchesOpsDomain(task, opsDomain))
   ).sort((a, b) => (b.confidence ?? 0) - (a.confidence ?? 0));
-  return opsDomain === 'finance' ? filterTasksByMonth(scopedTasks, monthScope) : scopedTasks;
+  return applyMonthScopeToTasks(scopedTasks, monthScope, opsDomain);
 }
 
 function readCachedScopedTasks(
@@ -407,7 +407,11 @@ function readCachedScopedTasks(
   const workspaceTasks = readDesktopWorkspaceTasks<Task>(normalizedProfileId, opsDomain, monthKey);
   if (Array.isArray(workspaceTasks) && workspaceTasks.length > 0) {
     return {
-      tasks: dedupeTasksById(workspaceTasks).filter((task) => matchesOpsDomain(task, opsDomain)),
+      tasks: applyMonthScopeToTasks(
+        dedupeTasksById(workspaceTasks).filter((task) => matchesOpsDomain(task, opsDomain)),
+        monthScope,
+        opsDomain
+      ),
       source: 'workspace',
     };
   }
@@ -1180,7 +1184,11 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
         };
 
         const mapGrowthRows = (signalsRows: any[], leadsRows: any[]) => {
-          return buildGrowthBoardCards(signalsRows || [], leadsRows || []).map(mapGrowthBoardCardToTask);
+          return applyMonthScopeToTasks(
+            buildGrowthBoardCards(signalsRows || [], leadsRows || []).map(mapGrowthBoardCardToTask),
+            monthScope,
+            opsDomain
+          );
         };
 
         const [firstSignals, firstLeads] = await Promise.all([fetchSignalsPage(0), fetchLeadsPage(0)]);

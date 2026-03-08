@@ -95,7 +95,11 @@ locals {
     BOOKKEEPER_BROWSER_SERVICE_URL                = local.execution_engine_browser_url
     RESEARCH_BROWSER_SERVICE_URL                  = local.execution_engine_browser_url
     AGENT_AUTH_SERVICE_URL                        = local.agent_auth_internal_url
+    AGENT_AUTH_SERVICE_URL_DESKTOP                = local.agent_auth_internal_url
+    AGENT_AUTH_SERVICE_URL_MOBILE                 = local.agent_auth_internal_url
     AGENT_AUTH_PUBLIC_URL                         = local.agent_auth_public_url
+    AGENT_AUTH_DESKTOP_PUBLIC_URL                 = local.agent_auth_public_url
+    AGENT_AUTH_MOBILE_PUBLIC_URL                  = local.agent_auth_public_url
     MAILCLI_URL                                   = local.execution_engine_mailcli_url
     ACCOUNTINGCLI_URL                             = local.execution_engine_accounting_url
     DOCCLI_URL                                    = local.execution_engine_doccli_url

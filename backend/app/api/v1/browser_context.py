@@ -110,6 +110,8 @@ class TakeoverStartResponse(BaseModel):
     status: str
     expires_at: datetime
     viewer_url: Optional[str] = None
+    viewer_url_desktop: Optional[str] = None
+    viewer_url_mobile: Optional[str] = None
     agent_auth_session_id: Optional[str] = None
 
 
@@ -225,6 +227,45 @@ def _extract_agent_auth_session_id(viewer_url: str) -> str:
     except Exception:
         return ""
     return ""
+
+
+def _build_agent_auth_viewer_url(base_url: str, session_id: str) -> Optional[str]:
+    base = str(base_url or "").strip().rstrip("/")
+    sid = str(session_id or "").strip()
+    if not base or not sid:
+        return None
+    return f"{base}/sessions/{sid}"
+
+
+def _normalize_client_platform(value: Optional[str]) -> str:
+    raw = str(value or "").strip().lower()
+    if raw in {"desktop", "mobile", "web"}:
+        return raw
+    return "web"
+
+
+def _select_agent_auth_service_url(client_platform: str) -> str:
+    if client_platform == "desktop":
+        preferred = str(settings.AGENT_AUTH_SERVICE_URL_DESKTOP or "").strip()
+        if preferred:
+            return preferred
+    if client_platform == "mobile":
+        preferred = str(settings.AGENT_AUTH_SERVICE_URL_MOBILE or "").strip()
+        if preferred:
+            return preferred
+    return str(settings.AGENT_AUTH_SERVICE_URL or "").strip()
+
+
+def _select_agent_auth_public_url(client_platform: str) -> str:
+    if client_platform == "desktop":
+        preferred = str(settings.AGENT_AUTH_DESKTOP_PUBLIC_URL or "").strip()
+        if preferred:
+            return preferred
+    if client_platform == "mobile":
+        preferred = str(settings.AGENT_AUTH_MOBILE_PUBLIC_URL or "").strip()
+        if preferred:
+            return preferred
+    return str(settings.AGENT_AUTH_PUBLIC_URL or "").strip()
 
 
 async def _resolve_required_business_profile_id(
@@ -792,6 +833,7 @@ async def mark_needs_reauth(
 @router.post("/{request_id}/takeover/start", response_model=TakeoverStartResponse)
 async def start_takeover(
     request_id: UUID,
+    x_stimulir_client_platform: Optional[str] = Header(default=None, alias="X-Stimulir-Client-Platform"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user)
 ):
@@ -812,9 +854,26 @@ async def start_takeover(
     existing_takeover_session = str(metadata.get("takeover_session_id") or "").strip()
     takeover_completed_at = metadata.get("takeover_completed_at")
     existing_viewer_url = str(metadata.get("agent_auth_viewer_url") or "").strip()
+    existing_viewer_url_desktop = str(metadata.get("agent_auth_viewer_url_desktop") or "").strip()
+    existing_viewer_url_mobile = str(metadata.get("agent_auth_viewer_url_mobile") or "").strip()
     existing_agent_auth_session_id = str(metadata.get("agent_auth_session_id") or "").strip()
+    client_platform = _normalize_client_platform(x_stimulir_client_platform)
+    selected_service_url = str(metadata.get("agent_auth_service_url") or "").strip() or _select_agent_auth_service_url(
+        client_platform
+    )
+    selected_public_url = str(metadata.get("agent_auth_public_url") or "").strip() or _select_agent_auth_public_url(
+        client_platform
+    )
     if not existing_agent_auth_session_id and existing_viewer_url:
         existing_agent_auth_session_id = _extract_agent_auth_session_id(existing_viewer_url)
+    if existing_agent_auth_session_id and not existing_viewer_url:
+        existing_viewer_url = (
+            _build_agent_auth_viewer_url(selected_public_url, existing_agent_auth_session_id) or ""
+        )
+    if existing_agent_auth_session_id and not existing_viewer_url_desktop:
+        existing_viewer_url_desktop = existing_viewer_url
+    if existing_agent_auth_session_id and not existing_viewer_url_mobile:
+        existing_viewer_url_mobile = existing_viewer_url
 
     task = await db.get(Task, context_request.task_id)
     provider = _infer_managed_auth_provider(
@@ -836,7 +895,7 @@ async def start_takeover(
     # still exists. This avoids returning stale viewer_url/session IDs after service restarts.
     if idempotent_takeover:
         can_reuse_existing = True
-        service_url = (settings.AGENT_AUTH_SERVICE_URL or "").strip()
+        service_url = selected_service_url
         if service_url:
             if existing_agent_auth_session_id:
                 try:
@@ -873,6 +932,8 @@ async def start_takeover(
                 status=context_request.status,
                 expires_at=context_request.expires_at,
                 viewer_url=existing_viewer_url or None,
+                viewer_url_desktop=existing_viewer_url_desktop or None,
+                viewer_url_mobile=existing_viewer_url_mobile or None,
                 agent_auth_session_id=existing_agent_auth_session_id or None,
             )
 
@@ -882,6 +943,10 @@ async def start_takeover(
         )
         metadata.pop("agent_auth_session_id", None)
         metadata.pop("agent_auth_viewer_url", None)
+        metadata.pop("agent_auth_viewer_url_desktop", None)
+        metadata.pop("agent_auth_viewer_url_mobile", None)
+        metadata.pop("agent_auth_service_url", None)
+        metadata.pop("agent_auth_public_url", None)
 
     # If the request expired, re-activate it instead of hard-failing.
     # This keeps the flow robust when the UI user returns after the TTL.
@@ -900,8 +965,10 @@ async def start_takeover(
     # Start a managed auth session (hosted interactive browser) when configured.
     agent_auth_session_id: Optional[str] = None
     viewer_url: Optional[str] = None
+    viewer_url_desktop: Optional[str] = None
+    viewer_url_mobile: Optional[str] = None
     try:
-        service_url = (settings.AGENT_AUTH_SERVICE_URL or "").strip()
+        service_url = selected_service_url
         if service_url:
             seed_cookies: list[dict] = []
             stored = None
@@ -930,11 +997,27 @@ async def start_takeover(
                 resp.raise_for_status()
                 payload = resp.json()
                 agent_auth_session_id = str(payload.get("session_id") or "").strip() or None
-                viewer_url = str(payload.get("viewer_url") or "").strip() or None
+                payload_viewer_url = str(payload.get("viewer_url") or "").strip() or None
+                if agent_auth_session_id:
+                    viewer_url = _build_agent_auth_viewer_url(
+                        selected_public_url,
+                        agent_auth_session_id,
+                    ) or payload_viewer_url
+                else:
+                    viewer_url = payload_viewer_url
+                viewer_url_desktop = str(payload.get("viewer_url_desktop") or "").strip() or viewer_url
+                viewer_url_mobile = str(payload.get("viewer_url_mobile") or "").strip() or viewer_url
                 if agent_auth_session_id:
                     metadata["agent_auth_session_id"] = agent_auth_session_id
+                    metadata["agent_auth_service_url"] = service_url
+                if selected_public_url:
+                    metadata["agent_auth_public_url"] = selected_public_url
                 if viewer_url:
                     metadata["agent_auth_viewer_url"] = viewer_url
+                if viewer_url_desktop:
+                    metadata["agent_auth_viewer_url_desktop"] = viewer_url_desktop
+                if viewer_url_mobile:
+                    metadata["agent_auth_viewer_url_mobile"] = viewer_url_mobile
     except Exception as exc:
         logger.warning("Managed auth session start failed for request %s: %s", request_id, exc)
 
@@ -955,8 +1038,16 @@ async def start_takeover(
         existing["managed_auth_provider"] = provider
         if agent_auth_session_id:
             existing["agent_auth_session_id"] = agent_auth_session_id
+        if selected_service_url:
+            existing["agent_auth_service_url"] = selected_service_url
+        if selected_public_url:
+            existing["agent_auth_public_url"] = selected_public_url
         if viewer_url:
             existing["agent_auth_viewer_url"] = viewer_url
+        if viewer_url_desktop:
+            existing["agent_auth_viewer_url_desktop"] = viewer_url_desktop
+        if viewer_url_mobile:
+            existing["agent_auth_viewer_url_mobile"] = viewer_url_mobile
         task.extracted_data = existing
         # Unify all human intervention under NEEDS_CONTEXT (auth takeover is a context request).
         task.status = TaskStatus.NEEDS_CONTEXT.value
@@ -984,6 +1075,8 @@ async def start_takeover(
         status=BrowserContextRequestStatus.NEEDS_REAUTH.value,
         expires_at=expires_at,
         viewer_url=viewer_url,
+        viewer_url_desktop=viewer_url_desktop,
+        viewer_url_mobile=viewer_url_mobile,
         agent_auth_session_id=agent_auth_session_id,
     )
 
@@ -1041,7 +1134,12 @@ async def complete_takeover(
     fresh_takeover_storage_state: Optional[dict] = None
     if agent_auth_session_id and not already_completed:
         try:
-            service_url = (settings.AGENT_AUTH_SERVICE_URL or "").strip()
+            service_url = str(
+                metadata.get("agent_auth_service_url")
+                or payload_context_metadata.get("agent_auth_service_url")
+                or settings.AGENT_AUTH_SERVICE_URL
+                or ""
+            ).strip()
             if service_url:
                 async with httpx.AsyncClient(timeout=30.0) as client:
                     resp = await client.post(

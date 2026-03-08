@@ -346,6 +346,7 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
       if (action === 'start') {
         const resp = await startBrowserContextTakeover(requestId);
         const viewerUrl: string | undefined =
+          (resp as any)?.data?.viewer_url_desktop ||
           (resp as any)?.data?.viewer_url || (resp as any)?.data?.viewerUrl || (resp as any)?.data?.viewer_url;
         if (viewerUrl) {
           setManagedAuthUrl(viewerUrl);

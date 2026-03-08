@@ -1769,6 +1769,7 @@ export function TaskDetailPanel({
       ? null
       : sourceLabelForWorker(executionFlowWorkerLabel, executionDetail?.timeline_source);
   const authState = executionDetail?.auth_state || 'unknown';
+  const blockedReason = String(executionDetail?.blocked_reason || '').trim();
   const reauthRequired = !!executionDetail?.reauth_handoff_required;
   const authPolicy = executionDetail?.auth_policy || 'session_only';
   const authProfileState = executionDetail?.auth_profile_state || 'unknown';
@@ -1789,7 +1790,7 @@ export function TaskDetailPanel({
     authState === 'unauthenticated' ||
     authProfileState === 'blocked' ||
     authProfileState === 'stale' ||
-    isAuthBlockedReason(executionDetail?.blocked_reason) ||
+    isAuthBlockedReason(blockedReason) ||
     Boolean(reauthRequestedAt || executionDetail?.browser_context_request_id);
   const showAuthStateCard = !!executionDetail && hasAuthHandoffSignal;
   const isBookkeeperFinalized =
@@ -1875,6 +1876,7 @@ export function TaskDetailPanel({
       if (action === 'start') {
         const resp = await startBrowserContextTakeover(requestId);
         const viewerUrl: string | undefined =
+          (resp as any)?.data?.viewer_url_desktop ||
           (resp as any)?.data?.viewer_url || (resp as any)?.data?.viewerUrl || (resp as any)?.data?.viewer_url;
         if (viewerUrl) {
           // Prefer keeping the user in-app; open the managed auth popover.
@@ -2176,7 +2178,9 @@ export function TaskDetailPanel({
                 </p>
                 <p className="mt-1 text-sm text-amber-900">
                   {reauthRequired
-                    ? `Session refresh is required to continue automation. Start takeover to refresh ${managedAuthSessionLabel}.`
+                    ? blockedReason === 'waf_block'
+                      ? `Session refresh is required, but ${managedAuthProviderName} is blocking the cloud browser. Start takeover from desktop/mobile managed auth and retry.`
+                      : `Session refresh is required to continue automation. Start takeover to refresh ${managedAuthSessionLabel}.`
                     : executionDetail?.graduation_reason === 'below_threshold'
                       ? 'Graduation score is below the configured threshold.'
                       : executionDetail?.graduation_reason === 'invoice_found'

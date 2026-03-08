@@ -988,6 +988,8 @@ export type BrowserContextTakeoverStartResponse = {
   status: string;
   expires_at: string;
   viewer_url?: string | null;
+  viewer_url_desktop?: string | null;
+  viewer_url_mobile?: string | null;
   agent_auth_session_id?: string | null;
 };
 
@@ -1018,6 +1020,7 @@ export async function startBrowserContextTakeover(
   return authFetch(`/api/v1/browser-context/${encodeURIComponent(id)}/takeover/start`, {
     method: 'POST',
     body: JSON.stringify({}),
+    headers: { 'X-Stimulir-Client-Platform': 'mobile' },
   });
 }
 
@@ -1032,6 +1035,7 @@ export async function completeBrowserContextTakeover(
     body: JSON.stringify({
       context_metadata: contextMetadata,
     }),
+    headers: { 'X-Stimulir-Client-Platform': 'mobile' },
   });
 }
 

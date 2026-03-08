@@ -155,12 +155,20 @@ class Settings(BaseSettings):
     RESEARCH_BROWSER_SERVICE_URL: str = ""
     # Managed auth overlay service (headed browser + noVNC) used for session refresh takeovers.
     AGENT_AUTH_SERVICE_URL: str = "http://agent-auth-service:8888"
+    # Optional platform-specific managed auth service URLs (session host).
+    # If unset, backend falls back to AGENT_AUTH_SERVICE_URL.
+    AGENT_AUTH_SERVICE_URL_DESKTOP: str = ""
+    AGENT_AUTH_SERVICE_URL_MOBILE: str = ""
     # noVNC URL for Agent Browser (headed mode with live view)
     AGENT_NOVNC_URL: str = "http://localhost:6082/vnc_lite.html?autoconnect=true"
     # noVNC URL for Growth Engine browser view (headless - not typically used)
     GROWTH_NOVNC_URL: str = "http://localhost:6081/vnc_lite.html?autoconnect=true"
     # Public URL for the managed auth overlay (host-reachable).
     AGENT_AUTH_PUBLIC_URL: str = "http://localhost:8893"
+    # Optional platform-specific managed auth viewer URLs.
+    # If unset, backend falls back to AGENT_AUTH_PUBLIC_URL.
+    AGENT_AUTH_DESKTOP_PUBLIC_URL: str = ""
+    AGENT_AUTH_MOBILE_PUBLIC_URL: str = ""
     # Daily batch schedule for demand radar (cron format: hour)
     GROWTH_RADAR_BATCH_HOUR: int = 6  # 6 AM UTC by default
     # Exa API key for web/people/company search in Growth Radar

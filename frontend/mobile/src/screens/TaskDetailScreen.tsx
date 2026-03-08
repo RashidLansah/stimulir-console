@@ -2232,7 +2232,9 @@ export function TaskDetailScreen() {
     Boolean(reauthRequestedAt || executionDetail?.browser_context_request_id);
   const showAuthStateCard = showAuthStateCardBase && hasAuthHandoffSignal;
   const needsContextReasonText = reauthRequired
-    ? `Session refresh is required to continue automation. Start takeover to refresh ${managedAuthSessionLabel}.`
+    ? blockedReason === 'waf_block'
+      ? `Session refresh is required, but ${managedAuthProviderName} is blocking the cloud browser. Start takeover from desktop/mobile managed auth and retry.`
+      : `Session refresh is required to continue automation. Start takeover to refresh ${managedAuthSessionLabel}.`
     : graduationReason === 'below_threshold'
       ? 'Graduation score is below the configured threshold.'
       : graduationReason === 'invoice_found'
@@ -2321,6 +2323,13 @@ export function TaskDetailScreen() {
       const target = String(url || '').trim();
       if (!target) return false;
       try {
+        const deepLink = `stimulir://managed-auth?url=${encodeURIComponent(target)}`;
+        await Linking.openURL(deepLink);
+        return true;
+      } catch {
+        // Fall through to direct navigation.
+      }
+      try {
         navigation.navigate('ManagedAuth', { url: target, title: 'Managed Auth' });
         return true;
       } catch {
@@ -2371,7 +2380,7 @@ export function TaskDetailScreen() {
       try {
         if (action === 'start') {
           const response = await startBrowserContextTakeover(requestId);
-          const viewerUrl = String(response?.viewer_url || '').trim();
+          const viewerUrl = String(response?.viewer_url_mobile || response?.viewer_url || '').trim();
           if (viewerUrl) {
             const openedInApp = await openInAppWebViewViaDeepLink(viewerUrl);
             if (openedInApp) {

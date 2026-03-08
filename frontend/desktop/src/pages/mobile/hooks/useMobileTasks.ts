@@ -3,7 +3,7 @@ import apiClient from '@/lib/api/client';
 import { useBusiness } from '@/lib/business-context';
 import { useAuth } from '@/lib/auth/auth-context';
 import { useScopeStore } from '@/lib/stores/scope-store';
-import { filterTasksByMonth } from '@/lib/tasks/month-filter';
+import { applyMonthScopeToTasks } from '@/lib/tasks/month-filter';
 import type { OpsDomain } from '../MobileOpsShell';
 import type { Task } from '@/components/tasks/TaskCard';
 import { leadsApi, signalsApi } from '@/lib/api/growth';
@@ -254,7 +254,7 @@ export function useMobileTasks({ opsDomain, viewMode }: { opsDomain: OpsDomain; 
 
           const mapGrowthRows = (signalsRows: any[], leadsRows: any[]) => {
             const growthTasks = buildGrowthBoardCards(signalsRows || [], leadsRows || []).map(mapGrowthBoardCardToTask);
-            return filterTasksByMonth(growthTasks, monthScope);
+            return applyMonthScopeToTasks(growthTasks, monthScope, opsDomain);
           };
 
           const [firstSignals, firstLeads] = await Promise.all([fetchSignalsPage(0), fetchLeadsPage(0)]);
@@ -310,7 +310,7 @@ export function useMobileTasks({ opsDomain, viewMode }: { opsDomain: OpsDomain; 
           .map(mapTask)
           .filter((t: Task) => matchesOpsDomain(t, opsDomain))
           .sort((a: Task, b: Task) => (b.confidence ?? 0) - (a.confidence ?? 0));
-        const scoped = opsDomain === 'finance' ? filterTasksByMonth(sortedFirst, monthScope) : sortedFirst;
+        const scoped = applyMonthScopeToTasks(sortedFirst, monthScope, opsDomain);
         if (isStale()) return;
         setAllTasks(scoped);
         if (!manual && firstRows.length >= pageSize) {
@@ -326,7 +326,7 @@ export function useMobileTasks({ opsDomain, viewMode }: { opsDomain: OpsDomain; 
                 .map(mapTask)
                 .filter((t: Task) => matchesOpsDomain(t, opsDomain))
                 .sort((a: Task, b: Task) => (b.confidence ?? 0) - (a.confidence ?? 0));
-              const merged = opsDomain === 'finance' ? filterTasksByMonth(sorted, monthScope) : sorted;
+              const merged = applyMonthScopeToTasks(sorted, monthScope, opsDomain);
               if (isStale()) return;
               setAllTasks(merged);
               if (page.length < pageSize) break;
