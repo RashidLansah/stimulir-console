@@ -45,6 +45,8 @@ class NotificationType(str, enum.Enum):
     # System notifications
     INTEGRATION_CONNECTED = "integration_connected"
     INTEGRATION_DISCONNECTED = "integration_disconnected"
+    INTEGRATION_CONSENT_EXPIRING = "integration_consent_expiring"
+    INTEGRATION_CONSENT_EXPIRED = "integration_consent_expired"
 
 
 class NotificationPriority(str, enum.Enum):

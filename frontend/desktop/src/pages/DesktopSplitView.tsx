@@ -18,6 +18,7 @@ import { useBusiness } from '@/lib/business-context';
 import { useScopeStore, type MonthScope } from '@/lib/stores/scope-store';
 import { cn } from '@/lib/utils';
 import { traceLoad } from '@/lib/debug/load-trace';
+import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
 import {
   readBootstrapTaskPage,
   readDesktopWorkspaceTasks,
@@ -31,6 +32,7 @@ import {
   PanelRightOpen,
   PanelRightClose,
   RefreshCw,
+  Zap,
   LayoutGrid,
   Layers,
   Building2,
@@ -114,6 +116,13 @@ interface QuickFilterConfig {
   id: BoardLane;
   label: string;
   hideWhenZero?: boolean;
+}
+
+interface IntegrationConnectionSummary {
+  id: string;
+  provider?: string | null;
+  source?: string | null;
+  status?: string | null;
 }
 
 const FINANCE_KANBAN_LANES: KanbanLaneConfig[] = [
@@ -787,6 +796,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
   const [filters, setFilters] = useState<TaskFiltersState>(DEFAULT_TASK_FILTERS);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [bankStatementUploadBusy, setBankStatementUploadBusy] = useState(false);
+  const [leasedLaneSyncing, setLeasedLaneSyncing] = useState(false);
   const [keyboardHintPhase, setKeyboardHintPhase] = useState<'show' | 'fade' | 'hidden'>('show');
   const lastVisibleFetchAtRef = useRef(0);
   const didKickoffInitialFetchRef = useRef(false);
@@ -798,6 +808,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
 
   const { session } = useAuth();
   const { activeProfile, loading: businessLoading } = useBusiness();
+  const { data: aiAccessData, loading: aiAccessLoading, getFeature } = useBusinessAiAccess({ businessProfileId: activeProfile?.id ?? null });
   const continuityStateKey = useMemo(
     () => desktopUiStateKey(opsDomain, activeProfile?.id),
     [opsDomain, activeProfile?.id]
@@ -828,6 +839,13 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
       : opsDomain === 'growth'
       ? GROWTH_QUICK_FILTERS
       : FINANCE_QUICK_FILTERS;
+  const quickValidationFeature = getFeature('quick_validation');
+  const voiceModeFeature = getFeature('voice_mode');
+  const quickValidationEnabled = quickValidationFeature ? Boolean(quickValidationFeature.accessible) : true;
+  const voiceModeEnabled = voiceModeFeature ? Boolean(voiceModeFeature.business_enabled || voiceModeFeature.accessible) : false;
+  const voiceModePending = Boolean(activeProfile?.id) && !voiceModeFeature && aiAccessLoading && !aiAccessData;
+  const voiceModeVisible = voiceModeEnabled || voiceModePending;
+  const voiceModePreview = Boolean(voiceModeFeature?.is_preview);
 
   useEffect(() => {
     // Ensure portals (e.g. LiveSessionModal) inherit the Finance Ops theme variables.
@@ -1359,6 +1377,88 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
       }
     }
   }, [activeProfile?.id, addToast, monthScope, opsDomain, businessLoading, taskFetchScopeKey]);
+
+  const handleLeasedLaneSync = useCallback(async () => {
+    if (opsDomain !== 'finance') return;
+    if (!activeProfile?.id) {
+      addToast('Select a business profile before syncing bank feeds.', 'warning');
+      return;
+    }
+    if (leasedLaneSyncing) return;
+
+    setLeasedLaneSyncing(true);
+    try {
+      const integrationsRes = await (async () => {
+        try {
+          return await apiClient.get<IntegrationConnectionSummary[]>('/api/v1/integrations', {
+            params: { business_profile_id: activeProfile.id, scope: 'business' },
+          });
+        } catch (error: any) {
+          if (Number(error?.response?.status || 0) !== 403) {
+            throw error;
+          }
+          return apiClient.get<IntegrationConnectionSummary[]>('/api/v1/integrations', {
+            params: { business_profile_id: activeProfile.id, scope: 'mine' },
+          });
+        }
+      })();
+
+      const integrations = Array.isArray(integrationsRes.data) ? integrationsRes.data : [];
+      const trueLayerIntegrations = integrations.filter((row) => {
+        const provider = String(row?.provider || '').toLowerCase();
+        const source = String(row?.source || '').toLowerCase();
+        const status = String(row?.status || '').toLowerCase();
+        const isTrueLayer = provider === 'truelayer' || source === 'truelayer';
+        const isDisconnected = status === 'disconnected';
+        return isTrueLayer && !isDisconnected;
+      });
+
+      if (trueLayerIntegrations.length === 0) {
+        addToast('Connect TrueLayer in Business Profile integrations first.', 'info');
+        return;
+      }
+
+      const activeTrueLayerIntegrations = trueLayerIntegrations.filter(
+        (row) => String(row?.status || '').toLowerCase() === 'active'
+      );
+
+      if (activeTrueLayerIntegrations.length === 0) {
+        addToast('TrueLayer consent needs renewal before syncing.', 'warning');
+        return;
+      }
+
+      const results = await Promise.allSettled(
+        activeTrueLayerIntegrations.map((row) =>
+          apiClient.post(`/api/v1/integrations/${row.id}/resync`, { month: monthKey })
+        )
+      );
+      const successCount = results.filter((result) => result.status === 'fulfilled').length;
+      if (successCount === 0) {
+        const firstFailure = results.find((result) => result.status === 'rejected') as PromiseRejectedResult | undefined;
+        const detail =
+          (firstFailure?.reason as any)?.response?.data?.detail ||
+          (firstFailure?.reason as any)?.message ||
+          'Failed to start bank feed sync';
+        throw new Error(String(detail));
+      }
+
+      if (successCount === activeTrueLayerIntegrations.length) {
+        addToast(`Bank feed sync started for ${monthKey}.`, 'success');
+      } else {
+        addToast(
+          `Started ${successCount}/${activeTrueLayerIntegrations.length} bank feed sync jobs for ${monthKey}.`,
+          'warning'
+        );
+      }
+
+      await fetchTasks(true, 'ui.leased-lane-sync');
+    } catch (error: any) {
+      const detail = error?.response?.data?.detail || error?.message || 'Failed to start bank feed sync';
+      addToast(String(detail), 'error');
+    } finally {
+      setLeasedLaneSyncing(false);
+    }
+  }, [activeProfile?.id, addToast, fetchTasks, leasedLaneSyncing, monthKey, opsDomain]);
 
 
 
@@ -2436,6 +2536,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
               <InboxPopover
                 fallbackTaskId={null}
                 currentMonthKey={monthKey}
+                currentOpsDomain={opsDomain}
                 onOpenTask={openTaskFromNotification}
               />
               <UserProfile />
@@ -2586,6 +2687,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
             <InboxPopover
               fallbackTaskId={selectedTask?.id || tasks[0]?.id || null}
               currentMonthKey={monthKey}
+              currentOpsDomain={opsDomain}
               onOpenTask={openTaskFromNotification}
             />
 
@@ -2639,6 +2741,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
                     task={currentTask}
                     onSwipe={(dir) => handleSwipe(currentTask.id, dir)}
                     onClick={() => handleTaskSelect(currentTask)}
+                    allowHorizontalSwipe={quickValidationEnabled}
                   />
                 </>
               )}
@@ -2661,6 +2764,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
                   {kanbanLanes.map((lane) => {
                     const laneTasks = kanbanGroups[lane.id] || [];
                     const isDragTarget = dragOverLane === lane.id;
+                    const showLeasedSyncAction = opsDomain === 'finance' && lane.id === 'leased';
                     const draggedTask = draggedTaskId
                       ? allTasks.find(task => task.id === draggedTaskId) || null
                       : null;
@@ -2703,6 +2807,21 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
                               {laneTasks.length}
                             </span>
                           </div>
+                          {showLeasedSyncAction ? (
+                            <button
+                              type="button"
+                              onClick={() => void handleLeasedLaneSync()}
+                              disabled={leasedLaneSyncing}
+                              title={`Sync bank feed tasks for ${monthKey}`}
+                              aria-label={`Sync leased lane tasks for ${monthKey}`}
+                              className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-border bg-card text-muted-foreground transition-colors hover:bg-secondary/60 disabled:cursor-not-allowed disabled:opacity-60"
+                            >
+                              <span className="relative inline-flex h-4 w-4 items-center justify-center">
+                                <RefreshCw className={cn('h-4 w-4', leasedLaneSyncing && 'animate-spin')} />
+                                <Zap className="absolute h-2.5 w-2.5" />
+                              </span>
+                            </button>
+                          ) : null}
                         </div>
                         <p className="mt-1 text-xs text-muted-foreground">{lane.description}</p>
                         {isDragTarget && canDrop && (
@@ -2933,6 +3052,10 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
               onError={(message) => addToast(message, 'error')}
               onAttachBankStatement={opsDomain === 'finance' ? handleAttachBankStatement : undefined}
               bankStatementUploadBusy={bankStatementUploadBusy}
+              voiceModeVisible={voiceModeVisible}
+              voiceModeEnabled={voiceModeEnabled}
+              voiceModePending={voiceModePending}
+              voiceModePreview={voiceModePreview}
             />
           )}
         </div>

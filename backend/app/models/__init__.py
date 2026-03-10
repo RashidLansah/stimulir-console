@@ -18,6 +18,7 @@ from app.models.integration import (
     AlertSeverity,
     AlertStatus
 )
+from app.models.open_banking import OpenBankingConnection, OpenBankingOAuthState
 from app.models.prompt import Prompt, PromptType
 from app.models.agent_trace import (
     AgentChat,
@@ -42,6 +43,11 @@ from app.models.engineering_ops import (
     EngineeringSandboxSession,
 )
 from app.models.engineering_oauth import EngineeringOAuthState
+from app.models.finance_oauth import (
+    FinanceOAuthConnection,
+    FinanceOAuthProvider,
+    FinanceOAuthState,
+)
 from app.models.notification import Notification, NotificationPriority, NotificationType
 from app.models.notification_delivery import (
     NotificationChannel,

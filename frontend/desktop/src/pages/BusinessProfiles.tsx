@@ -8,6 +8,7 @@ import { useToast } from '@/components/ui/toaster';
 import apiClient from '@/lib/api/client';
 import { cn } from '@/lib/utils';
 import { useIsMobile } from '@/lib/hooks/useIsMobile';
+import { resolveBackToAppPath } from '@/lib/navigation/continuity';
 import { MobileBottomTabs } from '@/pages/mobile/components/MobileBottomTabs';
 import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
 import { BillingPlansPanel } from '@/pages/Billing';
@@ -290,11 +291,7 @@ export function BusinessProfiles() {
   );
 
   const handleBack = () => {
-    if (window.history.length > 1) {
-      navigate(-1);
-      return;
-    }
-    navigate(resolveBasePath(), { replace: true });
+    navigate(resolveBackToAppPath(), { replace: true });
   };
 
   const setBusinessViewTab = (nextTab: ProfileViewTab) => {

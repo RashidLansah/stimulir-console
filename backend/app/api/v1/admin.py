@@ -38,6 +38,7 @@ from app.models.integration import (
     AlertStatus,
     AlertSeverity
 )
+from app.models.finance_oauth import FinanceOAuthConnection
 from app.models.platform_access import PlatformAIAccessSetting
 from app.models.engineering_ops import EngineeringIntegrationConfig
 from app.api import deps
@@ -62,6 +63,8 @@ from app.services.autumn_customer_provisioning import (
     ensure_business_customer,
     is_autumn_not_configured_error,
 )
+from app.services.posthog_client import get_posthog_client
+from posthog import new_context, identify_context
 from pydantic import BaseModel, Field
 import logging
 
@@ -69,7 +72,8 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
-ACCOUNTING_PROVIDER_KEYS = ("xero", "quickbooks", "free_agent")
+ACCOUNTING_PROVIDER_KEYS = ("xero", "quickbooks", "free_agent", "truelayer")
+BUSINESS_OPS_PROVIDER_KEYS = ("attio", "stripe")
 MAIL_PROVIDER_KEYS = ("gmail", "outlook")
 MCP_PROVIDER_KEYS = ("github_mcp", "linear_mcp", "notion_mcp")
 DEPRECATED_PROVIDER_KEYS = {"sage", "meta"}
@@ -77,6 +81,9 @@ PLATFORM_PROVIDER_DEFAULTS: Dict[str, Dict[str, bool]] = {
     "xero": {"enabled": True, "is_preview": False, "superadmin_only": False},
     "quickbooks": {"enabled": True, "is_preview": True, "superadmin_only": False},
     "free_agent": {"enabled": True, "is_preview": True, "superadmin_only": False},
+    "truelayer": {"enabled": True, "is_preview": False, "superadmin_only": False},
+    "attio": {"enabled": True, "is_preview": False, "superadmin_only": False},
+    "stripe": {"enabled": True, "is_preview": True, "superadmin_only": False},
     "gmail": {"enabled": True, "is_preview": False, "superadmin_only": False},
     "outlook": {"enabled": False, "is_preview": True, "superadmin_only": False},
     "github_mcp": {"enabled": True, "is_preview": False, "superadmin_only": True},
@@ -122,6 +129,21 @@ AI_WORKER_DEFAULTS: Dict[str, Dict[str, Any]] = {
 
 AI_FEATURE_DEFAULTS: Dict[str, Dict[str, Any]] = {
     "workspace_audit": {"label": "Workspace Audit", "enabled": True, "is_preview": False, "superadmin_only": False},
+    "quick_validation": {
+        "label": "Quick Validation",
+        "enabled": True,
+        "is_preview": False,
+        "superadmin_only": False,
+        "business_admin_toggleable": True,
+    },
+    "voice_mode": {
+        "label": "Voice Mode",
+        "workspace": "finance",
+        "enabled": False,
+        "is_preview": True,
+        "superadmin_only": False,
+        "business_admin_toggleable": True,
+    },
     "context_studio": {"label": "Context Studio", "workspace": "finance", "enabled": True, "is_preview": False, "superadmin_only": False},
     "artifact_generation": {"label": "Artifact Generation", "workspace": "finance", "enabled": True, "is_preview": False, "superadmin_only": False},
     "artifact_download_docx": {"label": "Artifact Download .docx", "workspace": "finance", "enabled": True, "is_preview": True, "superadmin_only": False},
@@ -814,6 +836,11 @@ async def _collect_provider_keys(db: AsyncSession) -> List[str]:
             ordered.append(provider)
             seen.add(provider)
 
+    for provider in (await db.execute(select(FinanceOAuthConnection.provider).distinct())).scalars().all():
+        if provider and not _is_deprecated_provider(provider) and provider not in seen:
+            ordered.append(provider)
+            seen.add(provider)
+
     for provider in (await db.execute(select(EngineeringIntegrationConfig.provider).distinct())).scalars().all():
         if provider and not _is_deprecated_provider(provider) and provider not in seen:
             ordered.append(provider)
@@ -1374,6 +1401,22 @@ async def _apply_signup_approval(
         logger.warning("Failed to queue signup approved notification for user=%s: %s", user.id, exc)
 
     await db.commit()
+
+    try:
+        posthog = get_posthog_client()
+        with new_context():
+            identify_context(str(user.id))
+            posthog.capture(
+                "user_approved",
+                properties={
+                    "$set": {"signup_status": SignupStatus.APPROVED.value},
+                    "profile_id": str(profile.id),
+                    "source": source,
+                },
+            )
+    except Exception:
+        logger.debug("PostHog capture failed in _apply_signup_approval", exc_info=True)
+
     return {
         "status": "approved",
         "user_id": str(user.id),
@@ -2772,8 +2815,11 @@ async def admin_set_platform_ai_business_admin_toggleable(
     _ = admin
     parsed_scope = _parse_ai_scope(scope)
     parsed_key = _validate_ai_key(parsed_scope, key)
-    if parsed_scope != "workspace":
-        raise HTTPException(status_code=400, detail="Business owner control is supported for workspaces only")
+    if parsed_scope not in {"workspace", "feature"}:
+        raise HTTPException(
+            status_code=400,
+            detail="Business owner control is supported for workspaces and features only",
+        )
 
     row_result = await db.execute(
         select(PlatformAIAccessSetting).where(

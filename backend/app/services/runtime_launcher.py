@@ -66,6 +66,8 @@ class RuntimeTasks:
     signup_onboarding_task: Optional[asyncio.Task] = None
     linear_ingestion_task: Optional[asyncio.Task] = None
     ops_outbox_task: Optional[asyncio.Task] = None
+    truelayer_sync_task: Optional[asyncio.Task] = None
+    truelayer_consent_reminder_task: Optional[asyncio.Task] = None
 
     def iter_tasks(self):
         for task in (
@@ -80,6 +82,8 @@ class RuntimeTasks:
             self.signup_onboarding_task,
             self.linear_ingestion_task,
             self.ops_outbox_task,
+            self.truelayer_sync_task,
+            self.truelayer_consent_reminder_task,
         ):
             if task:
                 yield task
@@ -237,6 +241,18 @@ async def start_runtime_tasks(app_role: str) -> RuntimeTasks:
 
         tasks.ops_outbox_task = asyncio.create_task(start_ops_outbox_dispatcher())
         logger.info("Started ops outbox dispatcher")
+
+    if run_scheduler and getattr(settings, "TRUELAYER_SYNC_SCHEDULER_ENABLED", False):
+        from app.services.truelayer_sync_scheduler import run_loop as run_truelayer_sync_loop
+
+        tasks.truelayer_sync_task = asyncio.create_task(run_truelayer_sync_loop())
+        logger.info("Started TrueLayer sync scheduler")
+
+    if run_scheduler and getattr(settings, "TRUELAYER_CONSENT_REMINDER_ENABLED", True):
+        from app.services.truelayer_consent_scheduler import run_loop as run_truelayer_consent_loop
+
+        tasks.truelayer_consent_reminder_task = asyncio.create_task(run_truelayer_consent_loop())
+        logger.info("Started TrueLayer consent reminder scheduler")
 
     return tasks
 

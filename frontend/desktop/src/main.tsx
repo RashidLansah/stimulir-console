@@ -151,6 +151,16 @@ const routes = [
         element: <RequireAuth><ResponsiveOpsRoute opsDomain="finance" /></RequireAuth>,
       },
       {
+        path: "ops/finance/chat",
+        element: withSuspense(
+          <RequireAuth>
+            <ErrorBoundary name="Context Studio">
+              <ContextStudioPage opsDomain="finance" defaultThreadType="workspace" />
+            </ErrorBoundary>
+          </RequireAuth>
+        ),
+      },
+      {
         path: "mobile",
         element: <MobileAppRedirect />,
       },
@@ -193,6 +203,16 @@ const routes = [
         ),
       },
       {
+        path: "ops/engineering/chat",
+        element: withSuspense(
+          <RequireAuth>
+            <ErrorBoundary name="Context Studio">
+              <ContextStudioPage opsDomain="engineering" defaultThreadType="workspace" />
+            </ErrorBoundary>
+          </RequireAuth>
+        ),
+      },
+      {
         path: "ops/engineering/context/:taskId",
         element: withSuspense(
           <RequireAuth>
@@ -207,6 +227,16 @@ const routes = [
         element: (
           <RequireAuth>
             <GrowthOpsRoute />
+          </RequireAuth>
+        ),
+      },
+      {
+        path: "ops/growth/chat",
+        element: withSuspense(
+          <RequireAuth>
+            <ErrorBoundary name="Context Studio">
+              <ContextStudioPage opsDomain="growth" defaultThreadType="workspace" />
+            </ErrorBoundary>
           </RequireAuth>
         ),
       },

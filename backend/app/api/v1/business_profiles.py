@@ -22,6 +22,8 @@ from app.services.autumn_customer_provisioning import (
     ensure_business_customer,
     is_autumn_not_configured_error,
 )
+from app.services.posthog_client import get_posthog_client
+from posthog import new_context, identify_context
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -259,6 +261,23 @@ async def create_business_profile(
 
     await db.commit()
     await db.refresh(db_profile)
+
+    # PostHog analytics
+    try:
+        posthog = get_posthog_client()
+        actor_id = str(user_id)
+        with new_context():
+            identify_context(actor_id)
+            posthog.capture(
+                "business_profile_created",
+                properties={
+                    "profile_id": str(db_profile.id),
+                    "industry": db_profile.industry,
+                },
+            )
+    except Exception:
+        logger.debug("PostHog capture failed in create_business_profile", exc_info=True)
+
     return db_profile
 
 @router.get("/", response_model=List[BusinessProfileOut])
@@ -296,28 +315,34 @@ async def list_business_profiles(
 
     # Batch fetch active integrations for all profiles
     integrations_result = await db.execute(
-        select(NangoConnection)
+        select(
+            NangoConnection.business_profile_id,
+            NangoConnection.provider,
+            NangoConnection.status,
+            NangoConnection.tenant_name,
+            NangoConnection.last_sync_at,
+        )
         .where(
             NangoConnection.business_profile_id.in_(profile_ids),
             NangoConnection.status != ConnectionStatus.DISCONNECTED.value
         )
     )
     integrations_by_profile = {}
-    for conn in integrations_result.scalars().all():
-        if conn.business_profile_id not in integrations_by_profile:
-            integrations_by_profile[conn.business_profile_id] = conn
+    for business_profile_id, provider, status, tenant_name, last_sync_at in integrations_result.all():
+        if business_profile_id not in integrations_by_profile:
+            integrations_by_profile[business_profile_id] = {
+                "provider": provider,
+                "status": status,
+                "tenant_name": tenant_name,
+                "last_sync_at": last_sync_at,
+            }
 
     profile_list = []
     for profile in profiles:
         active_integration = integrations_by_profile.get(profile.id)
         integration_data = None
         if active_integration:
-            integration_data = {
-                "provider": active_integration.provider,
-                "status": active_integration.status,
-                "tenant_name": active_integration.tenant_name,
-                "last_sync_at": active_integration.last_sync_at,
-            }
+            integration_data = active_integration
 
         profile_dict = {
             "id": str(profile.id),
@@ -716,6 +741,23 @@ async def add_profile_member(
             target_user.approval_notes = f"Approved via business invite to {profile_label}"
 
         await db.commit()
+
+        # PostHog analytics
+        try:
+            posthog = get_posthog_client()
+            with new_context():
+                identify_context(str(inviter_id))
+                posthog.capture(
+                    "member_invited",
+                    properties={
+                        "profile_id": str(profile_id),
+                        "role": requested_role,
+                        "method": "direct_add",
+                    },
+                )
+        except Exception:
+            logger.debug("PostHog capture failed in add_profile_member", exc_info=True)
+
         return {"message": f"User {normalized_email} added as {requested_role}", "email_sent": False}
 
     # User doesn't exist yet: create/update pending invite and let them sign up first.
@@ -758,6 +800,24 @@ async def add_profile_member(
 
     await db.commit()
     await db.refresh(pending_invite)
+
+    # PostHog analytics
+    try:
+        posthog = get_posthog_client()
+        with new_context():
+            identify_context(str(inviter_id))
+            posthog.capture(
+                "member_invited",
+                properties={
+                    "profile_id": str(profile_id),
+                    "role": requested_role,
+                    "method": "email_invite",
+                    "email_sent": email_sent,
+                },
+            )
+    except Exception:
+        logger.debug("PostHog capture failed in add_profile_member (invite)", exc_info=True)
+
     return {
         "message": (
             f"Invitation sent to {normalized_email}"

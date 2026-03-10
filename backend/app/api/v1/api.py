@@ -14,6 +14,7 @@ from app.api.v1 import (
     engineering_integrations,
     engineering_oauth,
     finance_chat,
+    finance_oauth,
     growth,
     integrations,
     ops,
@@ -51,6 +52,7 @@ api_router.include_router(growth.router, prefix="/growth", tags=["growth"])
 api_router.include_router(ops.router, prefix="/ops", tags=["ops"])
 api_router.include_router(agent_ping.router, prefix="/agent-ping", tags=["agent-ping"])
 api_router.include_router(finance_chat.router, prefix="/finance-chat", tags=["finance-chat"])
+api_router.include_router(finance_oauth.router, prefix="/finance-oauth", tags=["finance-oauth"])
 api_router.include_router(developer_worker.router, prefix="/developer-worker", tags=["developer-worker"])
 api_router.include_router(engineering_integrations.router, prefix="/engineering-integrations", tags=["engineering-integrations"])
 api_router.include_router(engineering_chat.router, prefix="/engineering-chat", tags=["engineering-chat"])

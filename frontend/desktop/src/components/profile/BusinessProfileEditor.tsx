@@ -25,12 +25,14 @@ import {
   Link2,
   Link2Off,
   RefreshCw,
+  Zap,
   Clock
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { PROVIDER_ICONS, Integration, Provider } from '@/lib/types/integration';
+import { FinanceOAuthConnection, PROVIDER_ICONS, Integration, Provider } from '@/lib/types/integration';
 import { getToolsIntendedForOpsDomain, type IntendedToolTag, type OpsDomain } from '@/lib/context-studio/intended-tools';
 import { storeReturnTo } from '@/lib/navigation/continuity';
+import { useScopeStore } from '@/lib/stores/scope-store';
 import {
   OAUTH_EVENT_KEY,
   isFreshOAuthEvent,
@@ -43,6 +45,7 @@ import {
 
 type McpProvider = 'github_mcp' | 'linear_mcp' | 'notion_mcp';
 type MailProvider = 'gmail' | 'outlook';
+type BusinessOpsProvider = 'attio' | 'stripe';
 type AuditMode = 'timeline' | 'retro_video';
 const WORKSPACE_AUDIT_FEATURE_KEY = 'workspace_audit';
 
@@ -105,11 +108,41 @@ const ACCOUNTING_PROVIDER_META: Record<string, { blurb: string }> = {
   xero: { blurb: 'Bank feeds, bills and invoices' },
   quickbooks: { blurb: 'Banking, bills and invoices' },
   free_agent: { blurb: 'Transactions, bills and expenses' },
+  truelayer: { blurb: 'Open banking bank feeds and consented account access' },
 };
+
+const TRUELAYER_SYNC_OPTIONS = [
+  { value: 'manual', label: 'Manual only' },
+  { value: 'weekly', label: 'Weekly' },
+  { value: 'twice_weekly', label: 'Twice weekly' },
+] as const;
+const TRUELAYER_RENEWAL_PROMPT_DAYS = 14;
 
 const MAIL_PROVIDER_META: Record<MailProvider, { label: string; blurb: string; preview: boolean }> = {
   gmail: { label: 'Gmail', blurb: 'Mailbox sync, attachment capture and ingestion triggers', preview: false },
   outlook: { label: 'Outlook', blurb: 'Mailbox sync, attachment capture and ingestion triggers', preview: true },
+};
+
+const BUSINESS_OPS_PROVIDER_META: Record<
+  BusinessOpsProvider,
+  { label: string; blurb: string; preview: boolean; enabled: boolean; slot: 'crm' | 'revenue'; slotLabel: string }
+> = {
+  attio: {
+    label: 'Attio',
+    blurb: 'Business CRM workspace sync for customer context and operating signals',
+    preview: false,
+    enabled: true,
+    slot: 'crm',
+    slotLabel: 'CRM',
+  },
+  stripe: {
+    label: 'Stripe',
+    blurb: 'Business billing and payments context via Stripe Connect OAuth',
+    preview: true,
+    enabled: true,
+    slot: 'revenue',
+    slotLabel: 'Revenue',
+  },
 };
 
 function MailProviderLogo({ provider }: { provider: MailProvider }) {
@@ -131,6 +164,16 @@ function MailProviderLogo({ provider }: { provider: MailProvider }) {
   return <img src={PROVIDER_ICONS.gmail} alt="Gmail" className="h-7 w-7" />;
 }
 
+function BusinessOpsProviderLogo({ provider }: { provider: BusinessOpsProvider }) {
+  return (
+    <img
+      src={PROVIDER_ICONS[provider]}
+      alt={provider === 'attio' ? 'Attio' : 'Stripe'}
+      className="h-7 w-7 object-contain"
+    />
+  );
+}
+
 interface BusinessProfileEditorProps {
   profile: BusinessProfile | null;
   onSave: (profile: Partial<BusinessProfile>) => Promise<void>;
@@ -138,6 +181,13 @@ interface BusinessProfileEditorProps {
   isCreating?: boolean;
   initialTab?: 'general' | 'vendors' | 'workflows' | 'patterns' | 'team' | 'integrations';
   onTabChange?: (tab: 'general' | 'vendors' | 'workflows' | 'patterns' | 'team' | 'integrations') => void;
+}
+
+function isTrueLayerConsentExpiringSoon(consentExpiresAt?: string | null): boolean {
+  if (!consentExpiresAt) return false;
+  const expiryMs = new Date(consentExpiresAt).getTime();
+  if (!Number.isFinite(expiryMs)) return false;
+  return expiryMs <= Date.now() + (TRUELAYER_RENEWAL_PROMPT_DAYS * 24 * 60 * 60 * 1000);
 }
 
 interface Member {
@@ -213,16 +263,22 @@ export function BusinessProfileEditor({
   const { addToast } = useToast();
   const { confirm } = useAppDialog();
   const { user } = useAuth();
+  const monthScope = useScopeStore((state) => state.monthScope);
+  const workspaceMonthKey = `${monthScope.year}-${String(monthScope.month).padStart(2, '0')}`;
   const isOverlord = Boolean((user as any)?.is_superadmin);
+  const profileId = profile?.id ?? null;
 
   // Integration state
   const [providers, setProviders] = useState<Provider[]>([]);
   const [accountingIntegrations, setAccountingIntegrations] = useState<Integration[]>([]);
+  const [businessOpsIntegrations, setBusinessOpsIntegrations] = useState<FinanceOAuthConnection[]>([]);
   const [loadingIntegration, setLoadingIntegration] = useState(false);
   const [platformProviderToggles, setPlatformProviderToggles] = useState<Record<string, PlatformProviderToggleState>>({});
   const [syncing, setSyncing] = useState(false);
+  const [updatingSyncIntegrationId, setUpdatingSyncIntegrationId] = useState<string | null>(null);
   const [syncingLinear, setSyncingLinear] = useState(false);
   const [connecting, setConnecting] = useState(false);
+  const [connectingBusinessOpsProvider, setConnectingBusinessOpsProvider] = useState<BusinessOpsProvider | null>(null);
   const [connectingMailProvider, setConnectingMailProvider] = useState<MailProvider | null>(null);
   const [mailStatuses, setMailStatuses] = useState<Record<MailProvider, MailOAuthStatus>>({
     gmail: { status: 'not_connected', connected_email: null },
@@ -242,13 +298,21 @@ export function BusinessProfileEditor({
   const [loadingAiWorkspaceAccess, setLoadingAiWorkspaceAccess] = useState(false);
   const [aiWorkspaceAccess, setAiWorkspaceAccess] = useState<BusinessAiAccessState | null>(null);
   const [togglingAiWorkspace, setTogglingAiWorkspace] = useState<string | null>(null);
+  const [togglingAiFeature, setTogglingAiFeature] = useState<string | null>(null);
   const processedOauthEventIdsRef = useRef<Set<string>>(new Set());
   const mailPopupRef = useRef<Window | null>(null);
   const mailStatusPollIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const mailStatusPollTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const businessOpsPopupRef = useRef<Window | null>(null);
+  const businessOpsPollIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const businessOpsPollTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mcpPopupRef = useRef<Window | null>(null);
   const mcpStatusPollIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const mcpStatusPollTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const aiWorkspaceRequestSeqRef = useRef(0);
+  const lastTeamFetchProfileRef = useRef<string | null>(null);
+  const lastIntegrationsFetchProfileRef = useRef<string | null>(null);
+  const lastWorkflowsFetchProfileRef = useRef<string | null>(null);
   const accountingFlowKey = profile?.id
     ? `stimulir:profile_editor_accounting_oauth:v1:${profile.id}`
     : null;
@@ -275,6 +339,29 @@ export function BusinessProfileEditor({
       }
     }
     mailPopupRef.current = null;
+  }, []);
+
+  const clearBusinessOpsOAuthPolling = useCallback(() => {
+    if (businessOpsPollIntervalRef.current) {
+      clearInterval(businessOpsPollIntervalRef.current);
+      businessOpsPollIntervalRef.current = null;
+    }
+    if (businessOpsPollTimeoutRef.current) {
+      clearTimeout(businessOpsPollTimeoutRef.current);
+      businessOpsPollTimeoutRef.current = null;
+    }
+  }, []);
+
+  const closeBusinessOpsPopup = useCallback(() => {
+    const popup = businessOpsPopupRef.current;
+    if (popup && !popup.closed) {
+      try {
+        popup.close();
+      } catch {
+        // ignore
+      }
+    }
+    businessOpsPopupRef.current = null;
   }, []);
 
   const clearMcpOAuthPolling = useCallback(() => {
@@ -317,10 +404,19 @@ export function BusinessProfileEditor({
     return () => {
       clearMailOAuthPolling();
       closeMailPopup();
+      clearBusinessOpsOAuthPolling();
+      closeBusinessOpsPopup();
       clearMcpOAuthPolling();
       closeMcpPopup();
     };
-  }, [clearMailOAuthPolling, closeMailPopup, clearMcpOAuthPolling, closeMcpPopup]);
+  }, [
+    clearMailOAuthPolling,
+    closeMailPopup,
+    clearBusinessOpsOAuthPolling,
+    closeBusinessOpsPopup,
+    clearMcpOAuthPolling,
+    closeMcpPopup,
+  ]);
 
   useEffect(() => {
     if (!accountingFlowKey) return;
@@ -394,8 +490,30 @@ export function BusinessProfileEditor({
     }
   }, [profile?.id]);
 
+  const fetchBusinessOpsIntegrations = useCallback(async (): Promise<FinanceOAuthConnection[]> => {
+    const profileId = profile?.id;
+    if (!profileId) return [];
+    try {
+      const response = await apiClient.get(`/api/v1/finance-oauth/${profileId}/connections`);
+      const rows = Array.isArray(response.data) ? (response.data as FinanceOAuthConnection[]) : [];
+      setBusinessOpsIntegrations(rows);
+      return rows;
+    } catch (error) {
+      console.error('Failed to fetch business ops integrations:', error);
+      setBusinessOpsIntegrations([]);
+      return [];
+    }
+  }, [profile?.id]);
+
   const fetchAuditSettings = useCallback(async () => {
     if (!profile?.id || isCreating) return;
+    const workspaceAuditAccess = aiWorkspaceAccess?.features?.find(
+      (feature) => feature.key === WORKSPACE_AUDIT_FEATURE_KEY,
+    );
+    if (workspaceAuditAccess && (!workspaceAuditAccess.accessible || !workspaceAuditAccess.effective_enabled)) {
+      setAuditSettingsDirty(false);
+      return;
+    }
     setLoadingAuditSettings(true);
     try {
       const response = await apiClient.get(`/api/v1/business-settings/${profile.id}/audit`);
@@ -417,7 +535,7 @@ export function BusinessProfileEditor({
     } finally {
       setLoadingAuditSettings(false);
     }
-  }, [addToast, isCreating, profile?.id]);
+  }, [addToast, aiWorkspaceAccess?.features, isCreating, profile?.id]);
 
   const fetchCurrentMemberRole = useCallback(async () => {
     if (!profile?.id || !user?.id || isCreating) return;
@@ -433,19 +551,26 @@ export function BusinessProfileEditor({
   }, [isCreating, profile?.id, user?.id]);
 
   const fetchAiWorkspaceAccess = useCallback(async () => {
-    if (!profile?.id || isCreating) return;
+    if (!profileId || isCreating) return;
+    const requestSeq = ++aiWorkspaceRequestSeqRef.current;
     setLoadingAiWorkspaceAccess(true);
     try {
-      const response = await apiClient.get(`/api/v1/business-settings/${profile.id}/ai-access`);
-      setAiWorkspaceAccess(response.data as BusinessAiAccessState);
+      const response = await apiClient.get(`/api/v1/business-settings/${profileId}/ai-access`);
+      if (requestSeq === aiWorkspaceRequestSeqRef.current) {
+        setAiWorkspaceAccess(response.data as BusinessAiAccessState);
+      }
     } catch (error) {
       console.error('Failed to fetch business AI access:', error);
-      setAiWorkspaceAccess(null);
-      addToast('Failed to load AI workspace controls', 'error');
+      if (requestSeq === aiWorkspaceRequestSeqRef.current) {
+        setAiWorkspaceAccess(null);
+        addToast('Failed to load AI workspace controls', 'error');
+      }
     } finally {
-      setLoadingAiWorkspaceAccess(false);
+      if (requestSeq === aiWorkspaceRequestSeqRef.current) {
+        setLoadingAiWorkspaceAccess(false);
+      }
     }
-  }, [addToast, isCreating, profile?.id]);
+  }, [addToast, isCreating, profileId]);
 
   const handleToggleAiWorkspace = useCallback(async (workspaceKey: string, enabled: boolean) => {
     if (!profile?.id) return;
@@ -461,6 +586,23 @@ export function BusinessProfileEditor({
       addToast(String(detail), 'error');
     } finally {
       setTogglingAiWorkspace(null);
+    }
+  }, [addToast, fetchAiWorkspaceAccess, profile?.id]);
+
+  const handleToggleAiFeature = useCallback(async (featureKey: string, enabled: boolean) => {
+    if (!profile?.id) return;
+    setTogglingAiFeature(featureKey);
+    try {
+      await apiClient.put(`/api/v1/business-settings/${profile.id}/ai-access/features/${featureKey}/enabled`, {
+        enabled,
+      });
+      await fetchAiWorkspaceAccess();
+      addToast(`Feature ${enabled ? 'enabled' : 'disabled'}`, 'success');
+    } catch (error: any) {
+      const detail = error.response?.data?.detail || 'Failed to update AI feature';
+      addToast(String(detail), 'error');
+    } finally {
+      setTogglingAiFeature(null);
     }
   }, [addToast, fetchAiWorkspaceAccess, profile?.id]);
 
@@ -588,9 +730,23 @@ export function BusinessProfileEditor({
     if (!profile) return;
     setLoadingIntegration(true);
     try {
+      const integrationsPromise = (async () => {
+        try {
+          return await apiClient.get('/api/v1/integrations', {
+            params: { business_profile_id: profile.id, scope: 'business' },
+          });
+        } catch (error: any) {
+          if (Number(error?.response?.status || 0) !== 403) {
+            throw error;
+          }
+          return apiClient.get('/api/v1/integrations', {
+            params: { business_profile_id: profile.id, scope: 'mine' },
+          });
+        }
+      })();
       const [providersRes, integrationsRes, platformProviderRes] = await Promise.allSettled([
         apiClient.get('/api/v1/integrations/providers'),
-        apiClient.get('/api/v1/integrations', { params: { business_profile_id: profile.id, scope: 'mine' } }),
+        integrationsPromise,
         isOverlord
           ? apiClient.get('/api/v1/admin/integrations/providers')
           : Promise.resolve({ data: [] }),
@@ -681,19 +837,35 @@ export function BusinessProfileEditor({
   }, [isOverlord, profile]);
 
   useEffect(() => {
-    if (activeTab === 'team' && profile && !isCreating) {
-      fetchMembers();
-    }
-    if (activeTab === 'integrations' && profile && !isCreating) {
-      fetchIntegrationData();
-      if (isOverlord) {
-        fetchMcpIntegrations();
+    if (activeTab === 'team' && profileId && !isCreating) {
+      if (lastTeamFetchProfileRef.current !== profileId) {
+        lastTeamFetchProfileRef.current = profileId;
+        fetchMembers();
       }
+    } else {
+      lastTeamFetchProfileRef.current = null;
     }
-    if (activeTab === 'workflows' && profile && !isCreating) {
-      fetchAuditSettings();
-      fetchCurrentMemberRole();
-      fetchAiWorkspaceAccess();
+    if (activeTab === 'integrations' && profileId && !isCreating) {
+      if (lastIntegrationsFetchProfileRef.current !== profileId) {
+        lastIntegrationsFetchProfileRef.current = profileId;
+        fetchCurrentMemberRole();
+        fetchIntegrationData();
+        fetchBusinessOpsIntegrations();
+        if (isOverlord) {
+          fetchMcpIntegrations();
+        }
+      }
+    } else {
+      lastIntegrationsFetchProfileRef.current = null;
+    }
+    if (activeTab === 'workflows' && profileId && !isCreating) {
+      if (lastWorkflowsFetchProfileRef.current !== profileId) {
+        lastWorkflowsFetchProfileRef.current = profileId;
+        fetchCurrentMemberRole();
+        fetchAiWorkspaceAccess();
+      }
+    } else {
+      lastWorkflowsFetchProfileRef.current = null;
     }
   }, [
     activeTab,
@@ -701,15 +873,28 @@ export function BusinessProfileEditor({
     isOverlord,
     fetchAiWorkspaceAccess,
     fetchAuditSettings,
+    fetchBusinessOpsIntegrations,
     fetchCurrentMemberRole,
     fetchIntegrationData,
     fetchMcpIntegrations,
-    profile,
+    profileId,
   ]);
+
+  useEffect(() => {
+    if (activeTab !== 'workflows' || !profileId || isCreating) return;
+    if (!aiWorkspaceAccess) return;
+    void fetchAuditSettings();
+  }, [activeTab, aiWorkspaceAccess, fetchAuditSettings, isCreating, profileId]);
 
   const handleConnect = async (provider: Provider) => {
     if (!profile) return;
     setConnecting(true);
+
+    const existingProviderConnectionIds = new Set(
+      accountingIntegrations
+        .filter((row) => row.provider === provider.key && row.status !== 'disconnected')
+        .map((row) => row.id)
+    );
 
     let pollInterval: NodeJS.Timeout | null = null;
     let windowCheck: NodeJS.Timeout | null = null;
@@ -784,9 +969,14 @@ export function BusinessProfileEditor({
           params: { business_profile_id: profile.id, scope: 'mine' }
         });
         const nextRows = (checkRes.data || []) as Integration[];
-        const connected = nextRows.find(
-          (i) => i.provider === provider.key && i.status !== 'disconnected'
-        );
+        const connected = provider.key === 'truelayer'
+          ? nextRows.some(
+              (i) =>
+                i.provider === provider.key &&
+                i.status !== 'disconnected' &&
+                !existingProviderConnectionIds.has(i.id)
+            )
+          : nextRows.some((i) => i.provider === provider.key && i.status !== 'disconnected');
 
         if (connected) {
           setAccountingIntegrations(nextRows);
@@ -804,7 +994,14 @@ export function BusinessProfileEditor({
             params: { business_profile_id: profile.id, scope: 'mine' }
           });
           const nextRows = (checkRes.data || []) as Integration[];
-          const connected = nextRows.find((i) => i.provider === provider.key && i.status !== 'disconnected');
+          const connected = provider.key === 'truelayer'
+            ? nextRows.some(
+                (i) =>
+                  i.provider === provider.key &&
+                  i.status !== 'disconnected' &&
+                  !existingProviderConnectionIds.has(i.id)
+              )
+            : nextRows.some((i) => i.provider === provider.key && i.status !== 'disconnected');
           if (connected) {
             setAccountingIntegrations(nextRows);
             addToast(`Connected to ${provider.display_name}!`, 'success');
@@ -861,9 +1058,14 @@ export function BusinessProfileEditor({
             params: { business_profile_id: profile.id, scope: 'mine' }
           });
           const nextRows = (checkRes.data || []) as Integration[];
-          const connected = nextRows.find(
-            (i) => i.provider === provider.key && i.status !== 'disconnected'
-          );
+          const connected = provider.key === 'truelayer'
+            ? nextRows.some(
+                (i) =>
+                  i.provider === provider.key &&
+                  i.status !== 'disconnected' &&
+                  !existingProviderConnectionIds.has(i.id)
+              )
+            : nextRows.some((i) => i.provider === provider.key && i.status !== 'disconnected');
           if (connected) {
             hasCompleted = true;
             cleanup();
@@ -903,9 +1105,12 @@ export function BusinessProfileEditor({
           return;
         }
         if (oauthWindow?.closed && !hasCompleted) {
-          // Give Nango a moment to process, then finalize
+          // Give OAuth callback handlers a moment to process.
           setTimeout(() => {
             if (!hasCompleted) {
+              if (provider.key === 'truelayer') {
+                return;
+              }
               finalizeConnection(connection_id);
             }
           }, 1500);
@@ -941,13 +1146,140 @@ export function BusinessProfileEditor({
   const handleSync = async (targetIntegration: Integration) => {
     setSyncing(true);
     try {
-      await apiClient.post(`/api/v1/integrations/${targetIntegration.id}/resync`);
+      const payload =
+        targetIntegration.provider === 'truelayer' || targetIntegration.source === 'truelayer'
+          ? { month: workspaceMonthKey }
+          : undefined;
+      await apiClient.post(`/api/v1/integrations/${targetIntegration.id}/resync`, payload);
       addToast('Sync triggered', 'success');
       await fetchIntegrationData();
     } catch (error) {
       addToast('Failed to sync', 'error');
     } finally {
       setSyncing(false);
+    }
+  };
+
+  const handleRenewTrueLayer = async (provider: Provider, targetIntegration: Integration) => {
+    if (!profile) return;
+    const shouldRenew = await confirm({
+      title: 'Renew bank consent',
+      message: 'You are about to extend this TrueLayer bank connection. Continue only if you are authorised by the business to renew bank-feed consent.',
+      confirmText: 'Renew consent',
+    });
+    if (!shouldRenew) return;
+
+    setConnecting(true);
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    let windowCheck: ReturnType<typeof setInterval> | undefined;
+    let settled = false;
+
+    const persistRenewalFlow = (connectionId: string) => {
+      if (!accountingFlowKey) return;
+      try {
+        localStorage.setItem(
+          accountingFlowKey,
+          JSON.stringify({
+            provider: provider.key,
+            business_profile_id: profile.id,
+            connection_id: connectionId,
+            started_at: new Date().toISOString(),
+          })
+        );
+      } catch {
+        // ignore
+      }
+    };
+
+    const clearRenewalFlow = () => {
+      if (!accountingFlowKey) return;
+      try {
+        localStorage.removeItem(accountingFlowKey);
+      } catch {
+        // ignore
+      }
+    };
+
+    const cleanup = () => {
+      if (timeoutId) clearTimeout(timeoutId);
+      if (windowCheck) clearInterval(windowCheck);
+    };
+
+    try {
+      const returnTo = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+      storeReturnTo(returnTo);
+      const callbackParams = new URLSearchParams({
+        source: 'business_profile_editor',
+        business_profile_id: profile.id,
+        provider: provider.key,
+        return_to: returnTo,
+      });
+      const redirectUri = `${window.location.origin}/integrations/callback?${callbackParams.toString()}`;
+      const response = await apiClient.post(`/api/v1/integrations/${targetIntegration.id}/extend`, {
+        redirect_uri: redirectUri,
+        consent_confirmed: true,
+      });
+
+      if (response.data?.status === 'completed') {
+        await fetchIntegrationData();
+        addToast('Bank consent renewed', 'success');
+        setConnecting(false);
+        return;
+      }
+
+      const authUrl = String(response.data?.auth_url || '').trim();
+      if (!authUrl) {
+        throw new Error('No renewal authorization URL returned');
+      }
+
+      persistRenewalFlow(targetIntegration.id);
+      const oauthWindow = window.open(authUrl, '_blank', 'width=600,height=700');
+      if (!oauthWindow) {
+        window.location.assign(authUrl);
+        return;
+      }
+
+      timeoutId = setTimeout(() => {
+        if (settled) return;
+        cleanup();
+        clearRenewalFlow();
+        setConnecting(false);
+        addToast('Consent renewal timed out. Please try again.', 'warning');
+      }, 120000);
+
+      windowCheck = setInterval(() => {
+        if (settled) {
+          cleanup();
+          return;
+        }
+        if (oauthWindow.closed) {
+          settled = true;
+          cleanup();
+          clearRenewalFlow();
+          setConnecting(false);
+        }
+      }, 1000);
+    } catch (error: any) {
+      cleanup();
+      clearRenewalFlow();
+      addToast(error?.response?.data?.detail || error?.message || 'Failed to renew bank consent', 'error');
+      setConnecting(false);
+    }
+  };
+
+  const handleSyncFrequencyChange = async (targetIntegration: Integration, syncFrequency: string) => {
+    setUpdatingSyncIntegrationId(targetIntegration.id);
+    try {
+      await apiClient.patch(`/api/v1/integrations/${targetIntegration.id}`, {
+        sync_frequency: syncFrequency,
+      });
+      await fetchIntegrationData();
+      addToast('Sync schedule updated', 'success');
+    } catch (error: any) {
+      const detail = error?.response?.data?.detail || 'Failed to update sync schedule';
+      addToast(String(detail), 'error');
+    } finally {
+      setUpdatingSyncIntegrationId((current) => (current === targetIntegration.id ? null : current));
     }
   };
 
@@ -969,6 +1301,120 @@ export function BusinessProfileEditor({
       addToast(detail, 'error');
     } finally {
       setConnecting(false);
+    }
+  };
+
+  const handleConnectBusinessOps = async (provider: BusinessOpsProvider) => {
+    if (!profile) return;
+    const { providerEnabled, superadminOnly, providerAccessible } = getBusinessOpsProviderAvailability(provider);
+    const conflictingConnection = getConflictingBusinessOpsIntegration(provider);
+    if (!providerEnabled) {
+      addToast(`${BUSINESS_OPS_PROVIDER_META[provider].label} is disabled by platform controls`, 'warning');
+      return;
+    }
+    if (superadminOnly && !isOverlord) {
+      addToast(`${BUSINESS_OPS_PROVIDER_META[provider].label} is restricted to superadmins`, 'warning');
+      return;
+    }
+    if (!providerAccessible) {
+      addToast(`${BUSINESS_OPS_PROVIDER_META[provider].label} is not available in this workspace`, 'warning');
+      return;
+    }
+    if (conflictingConnection) {
+      const conflictingLabel =
+        BUSINESS_OPS_PROVIDER_META[conflictingConnection.provider as BusinessOpsProvider]?.label ||
+        conflictingConnection.provider;
+      addToast(
+        `${conflictingLabel} already occupies the ${BUSINESS_OPS_PROVIDER_META[provider].slotLabel.toLowerCase()} slot for this business`,
+        'warning',
+      );
+      return;
+    }
+    setConnectingBusinessOpsProvider(provider);
+    try {
+      const returnTo = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+      storeReturnTo(returnTo);
+      const response = await apiClient.post(`/api/v1/finance-oauth/${profile.id}/${provider}/start`);
+      const authUrl = String(response.data?.auth_url || '').trim();
+      if (!authUrl) {
+        addToast('No auth URL returned', 'error');
+        setConnectingBusinessOpsProvider(null);
+        return;
+      }
+
+      const oauthWindow = window.open(authUrl, '_blank', 'popup=yes,width=600,height=800');
+      if (!oauthWindow) {
+        window.location.assign(authUrl);
+        return;
+      }
+
+      clearBusinessOpsOAuthPolling();
+      businessOpsPopupRef.current = oauthWindow;
+      let settled = false;
+
+      const settleFlow = async (opts?: { connected?: boolean }) => {
+        if (settled) return;
+        settled = true;
+        clearBusinessOpsOAuthPolling();
+        if (opts?.connected) {
+          closeBusinessOpsPopup();
+          addToast(`${BUSINESS_OPS_PROVIDER_META[provider].label} connected. Status refreshed.`, 'success');
+        }
+        setConnectingBusinessOpsProvider((current) => (current === provider ? null : current));
+      };
+
+      const pollStatus = async () => {
+        if (settled) return;
+        const rows = await fetchBusinessOpsIntegrations();
+        const connected = rows.some((row) => row.provider === provider && row.status !== 'disconnected');
+        if (connected) {
+          await settleFlow({ connected: true });
+        }
+      };
+
+      businessOpsPollIntervalRef.current = setInterval(() => {
+        void pollStatus();
+      }, 2000);
+      businessOpsPollTimeoutRef.current = setTimeout(() => {
+        if (!settled) {
+          clearBusinessOpsOAuthPolling();
+          setConnectingBusinessOpsProvider((current) => (current === provider ? null : current));
+        }
+      }, 120000);
+
+      void pollStatus();
+      addToast(`Continue ${BUSINESS_OPS_PROVIDER_META[provider].label} OAuth in the new window.`, 'info');
+    } catch (error: any) {
+      const detail = error.response?.data?.detail || `Failed to start ${BUSINESS_OPS_PROVIDER_META[provider].label} OAuth`;
+      addToast(String(detail), 'error');
+      setConnectingBusinessOpsProvider(null);
+    }
+  };
+
+  const handleDisconnectBusinessOps = async (
+    provider: BusinessOpsProvider,
+    connection: FinanceOAuthConnection,
+  ) => {
+    if (!profile) return;
+    const shouldDisconnect = await confirm({
+      title: 'Disconnect Business Integration',
+      message: `Disconnect ${BUSINESS_OPS_PROVIDER_META[provider].label} for this business?`,
+      confirmText: 'Disconnect',
+      cancelText: 'Cancel',
+      destructive: true,
+    });
+    if (!shouldDisconnect) return;
+
+    setConnectingBusinessOpsProvider(provider);
+    try {
+      await apiClient.delete(`/api/v1/finance-oauth/${profile.id}/connections/${provider}`);
+      await fetchBusinessOpsIntegrations();
+      addToast('Disconnected', 'success');
+    } catch (error: any) {
+      const detail = error.response?.data?.detail || `Failed to disconnect ${BUSINESS_OPS_PROVIDER_META[provider].label}`;
+      addToast(String(detail), 'error');
+    } finally {
+      setConnectingBusinessOpsProvider((current) => (current === provider ? null : current));
     }
   };
 
@@ -1119,11 +1565,26 @@ export function BusinessProfileEditor({
       const connId = String(payload.connection_id || flow?.connection_id || '').trim();
 
       if (payload.type === 'OAUTH_SUCCESS') {
+        if (source === 'finance_oauth') {
+          clearBusinessOpsOAuthPolling();
+          closeBusinessOpsPopup();
+          const rows = await fetchBusinessOpsIntegrations();
+          const connected = providerKey
+            ? rows.some((row) => row.provider === providerKey && row.status !== 'disconnected')
+            : false;
+          setConnectingBusinessOpsProvider(null);
+          if (connected) {
+            addToast('Business integration connected. Status refreshed.', 'success');
+          } else {
+            addToast('Connection may have failed. Please try again.', 'error');
+          }
+          return;
+        }
         if (source && source !== 'business_profile_editor') return;
         clearMailOAuthPolling();
         closeMailPopup();
         let callbackErrorMessage: string | null = null;
-        if (providerKey && connId) {
+        if (providerKey && connId && providerKey !== 'truelayer') {
           try {
             await apiClient.post('/api/v1/integrations/callback', null, {
               params: {
@@ -1142,7 +1603,11 @@ export function BusinessProfileEditor({
         const nextRows = (checkRes.data || []) as Integration[];
         setAccountingIntegrations(nextRows);
         const connected = providerKey
-          ? nextRows.some((i) => i.provider === providerKey && i.status !== 'disconnected')
+          ? (
+            providerKey === 'truelayer' && connId
+              ? nextRows.some((i) => i.id === connId && i.status !== 'disconnected')
+              : nextRows.some((i) => i.provider === providerKey && i.status !== 'disconnected')
+          )
           : false;
         setConnecting(false);
         setConnectingMailProvider(null);
@@ -1162,6 +1627,13 @@ export function BusinessProfileEditor({
       }
 
       if (payload.type === 'OAUTH_ERROR') {
+        if (source === 'finance_oauth') {
+          clearBusinessOpsOAuthPolling();
+          closeBusinessOpsPopup();
+          setConnectingBusinessOpsProvider(null);
+          addToast(String(payload.error || 'OAuth authorization failed.'), 'error');
+          return;
+        }
         if (source && source !== 'business_profile_editor') return;
         clearMailOAuthPolling();
         setConnectingMailProvider(null);
@@ -1249,10 +1721,13 @@ export function BusinessProfileEditor({
   }, [
     accountingFlowKey,
     addToast,
+    clearBusinessOpsOAuthPolling,
     clearMcpOAuthPolling,
     clearMailOAuthPolling,
+    closeBusinessOpsPopup,
     closeMcpPopup,
     closeMailPopup,
+    fetchBusinessOpsIntegrations,
     fetchIntegrationData,
     fetchMcpIntegrations,
     isCreating,
@@ -1318,6 +1793,9 @@ export function BusinessProfileEditor({
   const ownerManagedAiWorkspaces = (aiWorkspaceAccess?.workspaces || []).filter(
     (row) => Boolean(row.business_admin_toggleable)
   );
+  const ownerManagedAiFeatures = (aiWorkspaceAccess?.features || []).filter(
+    (row) => Boolean(row.business_admin_toggleable)
+  );
   const workspaceAuditFeature = (aiWorkspaceAccess?.features || []).find(
     (row) => row.key === WORKSPACE_AUDIT_FEATURE_KEY
   ) || null;
@@ -1379,21 +1857,365 @@ export function BusinessProfileEditor({
     return 'Connected';
   };
 
-  const getProviderIntegration = useCallback((providerKey: string) => {
-    return (
-      accountingIntegrations.find(
-        (row) => row.provider === providerKey && row.status !== 'disconnected'
-      ) || null
+  const getProviderIntegrations = useCallback((providerKey: string) => {
+    return accountingIntegrations.filter(
+      (row) => row.provider === providerKey && row.status !== 'disconnected'
     );
   }, [accountingIntegrations]);
 
-  const getAccountingProviderStatus = (providerIntegration: Integration | null) => {
-    if (providerIntegration) {
-      if (providerIntegration.status === 'error') return { label: 'Error', dot: 'bg-red-500' };
-      if (providerIntegration.status === 'expired') return { label: 'Needs Re-auth', dot: 'bg-yellow-500' };
+  const getProviderIntegration = useCallback((providerKey: string) => {
+    return getProviderIntegrations(providerKey)[0] || null;
+  }, [getProviderIntegrations]);
+
+  const getAccountingProviderStatus = (providerIntegrations: Integration[]) => {
+    if (providerIntegrations.length > 0) {
+      if (providerIntegrations.some((row) => row.status === 'error')) return { label: 'Error', dot: 'bg-red-500' };
+      if (providerIntegrations.some((row) => row.status === 'expired')) return { label: 'Needs Re-auth', dot: 'bg-yellow-500' };
       return { label: 'Connected', dot: 'bg-emerald-500' };
     }
     return { label: 'Not Connected', dot: 'bg-muted-foreground/50' };
+  };
+
+  const getBusinessOpsIntegration = useCallback((providerKey: BusinessOpsProvider) => {
+    return (
+      businessOpsIntegrations.find(
+        (row) => row.provider === providerKey && row.status !== 'disconnected'
+      ) || null
+    );
+  }, [businessOpsIntegrations]);
+
+  const getBusinessOpsProviderStatus = (connection: FinanceOAuthConnection | null) => {
+    if (connection) {
+      if (connection.status === 'error') return { label: 'Error', dot: 'bg-red-500' };
+      if (connection.status === 'expired') return { label: 'Needs Re-auth', dot: 'bg-yellow-500' };
+      return { label: 'Connected', dot: 'bg-emerald-500' };
+    }
+    return { label: 'Not connected', dot: 'bg-muted-foreground/50' };
+  };
+
+  const getBusinessOpsProviderAvailability = (provider: BusinessOpsProvider) => {
+    const meta = BUSINESS_OPS_PROVIDER_META[provider];
+    const providerToggle = platformProviderToggles[provider];
+    const isPreview = providerToggle?.is_preview ?? meta.preview;
+    const superadminOnly = providerToggle?.superadmin_only ?? false;
+    const providerEnabled = providerToggle?.enabled ?? meta.enabled;
+    const providerAccessible = providerEnabled && (!superadminOnly || isOverlord);
+    return {
+      isPreview,
+      superadminOnly,
+      providerEnabled,
+      providerAccessible,
+    };
+  };
+
+  const getConflictingBusinessOpsIntegration = useCallback(
+    (providerKey: BusinessOpsProvider) => {
+      const targetSlot = BUSINESS_OPS_PROVIDER_META[providerKey].slot;
+      return (
+        businessOpsIntegrations.find(
+          (row) =>
+            row.provider !== providerKey &&
+            row.status !== 'disconnected' &&
+            BUSINESS_OPS_PROVIDER_META[row.provider as BusinessOpsProvider]?.slot === targetSlot,
+        ) || null
+      );
+    },
+    [businessOpsIntegrations],
+  );
+
+  const accountingProviders = providers.filter((provider) => {
+    const source = provider.source ?? 'nango';
+    return provider.key !== 'truelayer' && source !== 'truelayer';
+  });
+
+  const bankProviders = providers.filter((provider) => {
+    const source = provider.source ?? 'nango';
+    return provider.key === 'truelayer' || source === 'truelayer';
+  });
+
+  const renderFinanceProviderCard = (
+    provider: Provider,
+    options?: { suppressPreviewOverlay?: boolean }
+  ) => {
+    const providerIntegrations = getProviderIntegrations(provider.key);
+    const providerIntegration = getProviderIntegration(provider.key);
+    const providerIntegrationCount = providerIntegrations.length;
+    const isCurrent = providerIntegrationCount > 0;
+    const isPreview = Boolean(provider.is_preview);
+    const superadminOnly = Boolean(provider.superadmin_only);
+    const canUseProvider = !superadminOnly || isOverlord;
+    const providerEnabled = Boolean(provider.available) && canUseProvider;
+    const status = providerEnabled
+      ? getAccountingProviderStatus(providerIntegrations)
+      : {
+          label: superadminOnly && !isOverlord ? 'Superadmin only' : 'Disabled',
+          dot: 'bg-zinc-400',
+        };
+    const providerSource = provider.source ?? 'nango';
+    const isTrueLayer = provider.key === 'truelayer';
+    const isNango = providerSource === 'nango';
+    const canConnect = Boolean(providerEnabled && (isTrueLayer || !providerIntegration));
+    const canSync = Boolean(providerIntegration?.status === 'active');
+    const syncFrequencyValue = TRUELAYER_SYNC_OPTIONS.some(
+      (option) => option.value === providerIntegration?.sync_frequency
+    )
+      ? String(providerIntegration?.sync_frequency)
+      : 'manual';
+    const connectedAt = providerIntegration?.connected_at;
+    const lastSyncAt = providerIntegration?.last_sync_at;
+    const tenantName = providerIntegration?.tenant_name;
+    const ownerEmail = String(providerIntegration?.owner_email || '').trim();
+    const errorMessage = providerIntegration?.error_message;
+    const ownershipScope =
+      providerIntegration?.ownership_scope ||
+      provider.ownership_scope ||
+      (isTrueLayer ? 'business' : 'user');
+    const consentExpiresAt = providerIntegration?.consent_expires_at;
+    const connectedAccountCount = providerIntegration?.connected_account_count;
+    const showRenewConsent =
+      isTrueLayer &&
+      Boolean(providerIntegration) &&
+      providerIntegration?.status !== 'expired' &&
+      isTrueLayerConsentExpiringSoon(consentExpiresAt);
+
+    return (
+      <div
+        key={provider.key}
+        className={cn(
+          "rounded-xl border transition-all p-4",
+          isCurrent
+            ? "bg-card border-primary/40"
+            : "bg-secondary/30 border-border hover:border-primary/30",
+          isPreview && !isCurrent && !options?.suppressPreviewOverlay && "opacity-70 blur-[0.45px]"
+        )}
+      >
+        <div className="flex items-start gap-3">
+          <div className="h-9 w-9 sm:h-10 sm:w-10 rounded-lg border border-border bg-card flex items-center justify-center flex-shrink-0 overflow-hidden">
+            {PROVIDER_ICONS[provider.key] ? (
+              <img
+                src={PROVIDER_ICONS[provider.key]}
+                alt={provider.display_name}
+                className={cn(
+                  "h-7 w-7",
+                  !provider.available && !isCurrent && !isPreview && "grayscale"
+                )}
+              />
+            ) : (
+              <Link2 className="h-4 w-4 text-muted-foreground" />
+            )}
+          </div>
+
+          <div className="min-w-0 flex-1">
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <p className="font-medium text-foreground">{provider.display_name}</p>
+                  <span
+                    className={cn("inline-block h-2.5 w-2.5 rounded-full", status.dot)}
+                    title={status.label}
+                    aria-label={status.label}
+                  />
+                  {isPreview ? (
+                    <span className="rounded-md border border-border bg-secondary/50 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                      Preview
+                    </span>
+                  ) : null}
+                  {superadminOnly ? (
+                    <span className="rounded-md border border-border bg-secondary/50 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                      Superadmin only
+                    </span>
+                  ) : null}
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  {ACCOUNTING_PROVIDER_META[provider.key]?.blurb || 'Accounting integration'}
+                </p>
+                {ownerEmail ? (
+                  <p className="text-xs text-muted-foreground mt-1 truncate">
+                    Connected by {ownerEmail}
+                  </p>
+                ) : null}
+                {tenantName ? (
+                  <p className="text-xs text-muted-foreground mt-1 truncate">
+                    {tenantName}
+                  </p>
+                ) : null}
+              </div>
+            </div>
+
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              <span
+                className="rounded-md border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground"
+                title="Workspace where this tool is intended to be used"
+              >
+                finance
+              </span>
+              <span className="rounded-md border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                source: {providerSource === 'tool_accounting' ? 'tool' : providerSource}
+              </span>
+              <span className="rounded-md border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                {ownershipScope === 'business' ? 'business scope' : 'user scope'}
+              </span>
+              <span className="rounded-md border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                {status.label}
+              </span>
+              {isTrueLayer && providerIntegrationCount > 0 ? (
+                <span className="rounded-md border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                  {providerIntegrationCount} connection{providerIntegrationCount === 1 ? '' : 's'}
+                </span>
+              ) : null}
+              {typeof connectedAccountCount === 'number' ? (
+                <span className="rounded-md border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                  {connectedAccountCount} account{connectedAccountCount === 1 ? '' : 's'}
+                </span>
+              ) : null}
+              {connectedAt ? (
+                <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
+                  <Clock className="h-3 w-3" />
+                  Connected {new Date(connectedAt).toLocaleDateString()}
+                </span>
+              ) : null}
+              {lastSyncAt ? (
+                <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
+                  <RefreshCw className="h-3 w-3" />
+                  Last sync {new Date(lastSyncAt).toLocaleDateString()}
+                </span>
+              ) : null}
+              {consentExpiresAt ? (
+                <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
+                  <Clock className="h-3 w-3" />
+                  Consent until {new Date(consentExpiresAt).toLocaleDateString()}
+                </span>
+              ) : null}
+              {errorMessage ? (
+                <span className="inline-flex items-center gap-1 text-[11px] text-red-600">
+                  <AlertCircle className="h-3 w-3" />
+                  {errorMessage}
+                </span>
+              ) : null}
+            </div>
+            {isTrueLayer && providerIntegrationCount > 1 ? (
+              <div className="mt-2 space-y-1">
+                {providerIntegrations.slice(0, 3).map((row) => (
+                  <p key={row.id} className="text-[11px] text-muted-foreground truncate">
+                    {(row.tenant_name || row.connection_id || row.id)} · {row.status}
+                  </p>
+                ))}
+                {providerIntegrationCount > 3 ? (
+                  <p className="text-[11px] text-muted-foreground">
+                    +{providerIntegrationCount - 3} more connection{providerIntegrationCount - 3 === 1 ? '' : 's'}
+                  </p>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+        </div>
+
+        {isCurrent && isTrueLayer ? (
+          <div className="mt-3 flex flex-col gap-1.5 sm:max-w-[220px]">
+            <label className="text-[11px] font-medium uppercase tracking-[0.08em] text-muted-foreground">
+              Feed sync schedule
+            </label>
+            <select
+              value={syncFrequencyValue}
+              disabled={updatingSyncIntegrationId === providerIntegration?.id}
+              onChange={(event) => {
+                if (!providerIntegration) return;
+                void handleSyncFrequencyChange(providerIntegration, event.target.value);
+              }}
+              className="rounded-lg border border-border bg-card px-3 py-2 text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-primary/30 disabled:opacity-50"
+            >
+              {TRUELAYER_SYNC_OPTIONS.map((option) => (
+                <option key={option.value} value={option.value}>
+                  {option.label}
+                </option>
+              ))}
+            </select>
+          </div>
+        ) : null}
+
+        <div className="mt-3 grid grid-cols-1 gap-2 sm:flex sm:justify-end">
+          {isCurrent ? (
+            <>
+              {isTrueLayer ? (
+                <button
+                  type="button"
+                  onClick={() => handleConnect(provider)}
+                  disabled={connecting}
+                  className="w-full sm:w-auto px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-50"
+                >
+                  {connecting
+                    ? (providerIntegration?.status === 'expired' ? 'Reconnecting...' : 'Connecting...')
+                    : (providerIntegration?.status === 'expired' ? 'Reconnect bank' : 'Add bank')}
+                </button>
+              ) : null}
+              {showRenewConsent && providerIntegration ? (
+                <button
+                  type="button"
+                  onClick={() => void handleRenewTrueLayer(provider, providerIntegration)}
+                  disabled={connecting}
+                  className="w-full sm:w-auto px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-50"
+                >
+                  {connecting ? 'Opening…' : 'Renew consent'}
+                </button>
+              ) : null}
+              <button
+                type="button"
+                onClick={() => void handleSync(providerIntegration!)}
+                disabled={syncing || !canSync}
+                className="w-full sm:w-auto flex items-center justify-center gap-2 px-4 py-2 bg-secondary text-foreground rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-50"
+              >
+                <span className="relative inline-flex h-3.5 w-3.5 items-center justify-center">
+                  <RefreshCw className={cn("w-3.5 h-3.5", syncing && "animate-spin")} />
+                  <Zap className="absolute h-2.5 w-2.5" />
+                </span>
+                {syncing ? 'Syncing…' : 'Sync Now'}
+              </button>
+              {isNango ? (
+                <button
+                  type="button"
+                  onClick={() => handleVerifyNango(provider.key)}
+                  disabled={connecting}
+                  className="w-full sm:w-auto px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-50"
+                  title="Refresh from Nango if OAuth completed externally"
+                >
+                  Verify
+                </button>
+              ) : null}
+              <button
+                type="button"
+                onClick={() => void handleDisconnect(providerIntegration!)}
+                disabled={connecting}
+                className="w-full sm:w-auto flex items-center justify-center gap-2 px-4 py-2 bg-secondary text-muted-foreground rounded-lg font-medium hover:bg-red-100 hover:text-red-700 dark:hover:bg-red-900/30 dark:hover:text-red-400 transition-all disabled:opacity-50"
+              >
+                <Link2Off className="w-4 h-4" />
+                Disconnect
+              </button>
+            </>
+          ) : canConnect ? (
+            <button
+              type="button"
+              onClick={() => handleConnect(provider)}
+              disabled={connecting}
+              className="w-full sm:w-auto px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-50"
+            >
+              {connecting ? 'Connecting...' : (isTrueLayer ? 'Add bank' : 'Connect')}
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled
+              className="w-full sm:w-auto px-4 py-2 bg-secondary text-muted-foreground rounded-lg text-sm font-medium cursor-not-allowed"
+            >
+              {superadminOnly && !isOverlord
+                ? 'Superadmin only'
+                : provider.available
+                  ? 'Connect'
+                  : 'Disabled'}
+            </button>
+          )}
+        </div>
+      </div>
+    );
   };
 
   const tabs = [
@@ -1671,200 +2493,243 @@ export function BusinessProfileEditor({
                     <div className="w-8 h-8 border-2 border-primary border-t-transparent rounded-full animate-spin" />
                   </div>
                 ) : (
-                  <div className="rounded-xl border border-border bg-secondary/20 p-4">
-                    <div className="mb-3 flex items-start justify-between gap-3">
-                      <div>
-                        <h3 className="text-sm font-semibold text-foreground">My Accounting Integrations</h3>
-                        <p className="text-xs text-muted-foreground">
-                          My integrations for this business profile. Each provider is user-scoped.
-                        </p>
+                  <>
+                    <div className="rounded-xl border border-border bg-secondary/20 p-4">
+                      <div className="mb-3 flex items-start justify-between gap-3">
+                        <div>
+                          <h3 className="text-sm font-semibold text-foreground">Accounting Integrations</h3>
+                          <p className="text-xs text-muted-foreground">
+                            Accounting integrations for this business profile. These are typically user-scoped.
+                          </p>
+                        </div>
                       </div>
+
+                      {accountingProviders.length > 0 ? (
+                        <div className="space-y-2">
+                          {accountingProviders.map((provider) => renderFinanceProviderCard(provider))}
+                        </div>
+                      ) : (
+                        <p className="text-xs text-muted-foreground">No accounting providers available.</p>
+                      )}
                     </div>
 
-                    <div className="space-y-2">
-                      {providers.map((provider) => {
-                        const providerIntegration = getProviderIntegration(provider.key);
-                        const isCurrent = Boolean(providerIntegration);
-                        const isPreview = Boolean(provider.is_preview);
-                        const superadminOnly = Boolean(provider.superadmin_only);
-                        const canUseProvider = !superadminOnly || isOverlord;
-                        const providerEnabled = Boolean(provider.available) && canUseProvider;
-                        const status = providerEnabled
-                          ? getAccountingProviderStatus(providerIntegration)
-                          : {
-                              label: superadminOnly && !isOverlord ? 'Superadmin only' : 'Disabled',
-                              dot: 'bg-zinc-400',
-                            };
-                        const isNango = (provider.source ?? 'nango') === 'nango';
-                        const canConnect = Boolean(providerEnabled && !providerIntegration);
-                        const canSync = Boolean(providerIntegration?.status === 'active');
-                        const connectedAt = providerIntegration?.connected_at;
-                        const lastSyncAt = providerIntegration?.last_sync_at;
-                        const tenantName = providerIntegration?.tenant_name;
-                        const ownerEmail = String(providerIntegration?.owner_email || '').trim();
-                        const errorMessage = providerIntegration?.error_message;
+                    {bankProviders.length > 0 ? (
+                      <div className="rounded-xl border border-border bg-secondary/20 p-4">
+                        <div className="mb-3 flex items-start justify-between gap-3">
+                          <div>
+                            <h3 className="text-sm font-semibold text-foreground">Bank Integrations</h3>
+                            <p className="text-xs text-muted-foreground">
+                              Open banking bank-feed integrations for this business profile.
+                            </p>
+                          </div>
+                        </div>
+                        <div className="space-y-2">
+                          {bankProviders.map((provider) => (
+                            renderFinanceProviderCard(provider, { suppressPreviewOverlay: true })
+                          ))}
+                        </div>
+                      </div>
+                    ) : null}
+                  </>
+                )}
 
-                        return (
-                          <div
-                            key={provider.key}
-                            className={cn(
-                              "rounded-xl border transition-all p-4",
-                              isCurrent
-                                ? "bg-card border-primary/40"
-                                : "bg-secondary/30 border-border hover:border-primary/30",
-                              isPreview && !isCurrent && "opacity-70 blur-[0.45px]"
-                            )}
-                          >
-                            <div className="flex items-start gap-3">
-                              <div className="h-9 w-9 sm:h-10 sm:w-10 rounded-lg border border-border bg-card flex items-center justify-center flex-shrink-0 overflow-hidden">
-                                {PROVIDER_ICONS[provider.key] ? (
-                                  <img
-                                    src={PROVIDER_ICONS[provider.key]}
-                                    alt={provider.display_name}
-                                    className={cn(
-                                      "h-7 w-7",
-                                      !provider.available && !isCurrent && !isPreview && "grayscale"
-                                    )}
-                                  />
-                                ) : (
-                                  <Link2 className="h-4 w-4 text-muted-foreground" />
-                                )}
-                              </div>
+                <div className="space-y-4">
+                  {(
+                    [
+                      {
+                        key: 'crm',
+                        title: 'CRM Integration',
+                        description: 'Choose one CRM provider for customer context and operating signals.',
+                        providers: ['attio'] as const,
+                      },
+                      {
+                        key: 'revenue',
+                        title: 'Revenue Integration',
+                        description: 'Choose one revenue provider for billing, payments context and revenue operations.',
+                        providers: ['stripe'] as const,
+                      },
+                    ] as const
+                  ).map((slotSection) => (
+                    <div key={slotSection.key} className="rounded-xl border border-border bg-secondary/20 p-4">
+                      <div className="mb-3 flex items-start justify-between gap-3">
+                        <div>
+                          <h3 className="text-sm font-semibold text-foreground">{slotSection.title}</h3>
+                          <p className="text-xs text-muted-foreground">{slotSection.description}</p>
+                        </div>
+                      </div>
 
-                              <div className="min-w-0 flex-1">
-                                <div className="flex items-start justify-between gap-3">
-                                  <div className="min-w-0">
-                                    <div className="flex items-center gap-2">
-                                      <p className="font-medium text-foreground">{provider.display_name}</p>
-                                      <span
-                                        className={cn("inline-block h-2.5 w-2.5 rounded-full", status.dot)}
-                                        title={status.label}
-                                        aria-label={status.label}
-                                      />
-                                      {isPreview ? (
-                                        <span className="rounded-md border border-border bg-secondary/50 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
-                                          Preview
-                                        </span>
+                      <div className="space-y-2">
+                        {slotSection.providers.map((provider) => {
+                      const meta = BUSINESS_OPS_PROVIDER_META[provider];
+                      const { isPreview, superadminOnly, providerEnabled, providerAccessible } =
+                        getBusinessOpsProviderAvailability(provider);
+                      const connection = getBusinessOpsIntegration(provider);
+                      const conflictingConnection = getConflictingBusinessOpsIntegration(provider);
+                      const status = getBusinessOpsProviderStatus(connection);
+                      const workspaceLabel = connection?.external_workspace_name || connection?.external_workspace_id || null;
+                      const accountLabel = connection?.external_account_name || connection?.external_account_id || null;
+                      const isConnectingBusinessOps = connectingBusinessOpsProvider === provider;
+                      const canConnectBusinessOps =
+                        currentMemberRole === 'owner' &&
+                        providerAccessible &&
+                        !conflictingConnection &&
+                        !connection;
+                      const availabilityLabel = !providerEnabled
+                        ? 'Disabled'
+                        : superadminOnly && !isOverlord
+                          ? 'Superadmin only'
+                          : conflictingConnection
+                            ? `Using ${BUSINESS_OPS_PROVIDER_META[conflictingConnection.provider as BusinessOpsProvider]?.label || conflictingConnection.provider}`
+                          : status.label;
+
+                          return (
+                            <div
+                              key={provider}
+                              className={cn(
+                                "rounded-xl border transition-all p-4",
+                                connection
+                                  ? "bg-card border-primary/40"
+                                  : "bg-secondary/30 border-border hover:border-primary/30"
+                              )}
+                            >
+                              <div className="flex items-start gap-3">
+                                <div className="h-9 w-9 sm:h-10 sm:w-10 rounded-lg border border-border bg-card flex items-center justify-center flex-shrink-0 overflow-hidden">
+                                  <BusinessOpsProviderLogo provider={provider} />
+                                </div>
+
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex items-start justify-between gap-3">
+                                    <div className="min-w-0">
+                                      <div className="flex items-center gap-2">
+                                        <p className="font-medium text-foreground">{meta.label}</p>
+                                        <span
+                                          className={cn(
+                                            "inline-block h-2.5 w-2.5 rounded-full",
+                                            providerAccessible ? status.dot : 'bg-zinc-400',
+                                          )}
+                                          title={availabilityLabel}
+                                          aria-label={availabilityLabel}
+                                        />
+                                        {isPreview ? (
+                                          <span className="rounded-md border border-border bg-secondary/50 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                                            Preview
+                                          </span>
+                                        ) : null}
+                                        {superadminOnly ? (
+                                          <span className="rounded-md border border-border bg-secondary/50 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                                            Superadmin only
+                                          </span>
+                                        ) : null}
+                                      </div>
+                                      <p className="text-xs text-muted-foreground">{meta.blurb}</p>
+                                      {workspaceLabel ? (
+                                        <p className="text-xs text-muted-foreground mt-1 truncate">
+                                          Workspace {workspaceLabel}
+                                        </p>
                                       ) : null}
-                                      {superadminOnly ? (
-                                        <span className="rounded-md border border-border bg-secondary/50 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
-                                          Superadmin only
-                                        </span>
+                                      {accountLabel ? (
+                                        <p className="text-xs text-muted-foreground mt-1 truncate">
+                                          Authorised as {accountLabel}
+                                        </p>
                                       ) : null}
                                     </div>
-                                    <p className="text-xs text-muted-foreground">
-                                      {ACCOUNTING_PROVIDER_META[provider.key]?.blurb || 'Accounting integration'}
-                                    </p>
-                                    {ownerEmail ? (
-                                      <p className="text-xs text-muted-foreground mt-1 truncate">
-                                        Connected by {ownerEmail}
-                                      </p>
+                                  </div>
+
+                                  <div className="mt-2 flex flex-wrap gap-1.5">
+                                    <span className="rounded-md border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                                      {meta.slotLabel}
+                                    </span>
+                                    <span className="rounded-md border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                                      source: finance_oauth
+                                    </span>
+                                    <span className="rounded-md border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                                      business scope
+                                    </span>
+                                    <span className="rounded-md border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                                      {availabilityLabel}
+                                    </span>
+                                    {connection?.connected_at ? (
+                                      <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
+                                        <Clock className="h-3 w-3" />
+                                        Connected {new Date(connection.connected_at).toLocaleDateString()}
+                                      </span>
                                     ) : null}
-                                    {tenantName ? (
-                                      <p className="text-xs text-muted-foreground mt-1 truncate">
-                                        {tenantName}
-                                      </p>
+                                    {connection?.last_validated_at ? (
+                                      <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
+                                        <RefreshCw className="h-3 w-3" />
+                                        Validated {new Date(connection.last_validated_at).toLocaleDateString()}
+                                      </span>
+                                    ) : null}
+                                    {connection?.last_error ? (
+                                      <span className="inline-flex items-center gap-1 text-[11px] text-red-600">
+                                        <AlertCircle className="h-3 w-3" />
+                                        {connection.last_error}
+                                      </span>
+                                    ) : null}
+                                    {conflictingConnection ? (
+                                      <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
+                                        <Clock className="h-3 w-3" />
+                                        {BUSINESS_OPS_PROVIDER_META[conflictingConnection.provider as BusinessOpsProvider]?.label || conflictingConnection.provider}
+                                        {' '}already occupies this {meta.slotLabel.toLowerCase()} slot
+                                      </span>
                                     ) : null}
                                   </div>
                                 </div>
-
-                                <div className="mt-2 flex flex-wrap gap-1.5">
-                                  <span
-                                    className="rounded-md border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground"
-                                    title="Workspace where this tool is intended to be used"
-                                  >
-                                    finance
-                                  </span>
-                                  <span className="rounded-md border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
-                                    source: {isNango ? 'nango' : 'tool'}
-                                  </span>
-                                  <span className="rounded-md border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
-                                    {status.label}
-                                  </span>
-                                  {connectedAt ? (
-                                    <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
-                                      <Clock className="h-3 w-3" />
-                                      Connected {new Date(connectedAt).toLocaleDateString()}
-                                    </span>
-                                  ) : null}
-                                  {lastSyncAt ? (
-                                    <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
-                                      <RefreshCw className="h-3 w-3" />
-                                      Last sync {new Date(lastSyncAt).toLocaleDateString()}
-                                    </span>
-                                  ) : null}
-                                  {errorMessage ? (
-                                    <span className="inline-flex items-center gap-1 text-[11px] text-red-600">
-                                      <AlertCircle className="h-3 w-3" />
-                                      {errorMessage}
-                                    </span>
-                                  ) : null}
-                                </div>
                               </div>
-                            </div>
 
-                            <div className="mt-3 grid grid-cols-1 gap-2 sm:flex sm:justify-end">
-                              {isCurrent ? (
-                                <>
+                              <div className="mt-3 grid grid-cols-1 gap-2 sm:flex sm:justify-end">
+                                {connection ? (
                                   <button
                                     type="button"
-                                    onClick={() => void handleSync(providerIntegration!)}
-                                    disabled={syncing || !canSync}
-                                    className="w-full sm:w-auto flex items-center justify-center gap-2 px-4 py-2 bg-secondary text-foreground rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-50"
-                                  >
-                                    <RefreshCw className={cn("w-3.5 h-3.5", syncing && "animate-spin")} />
-                                    {syncing ? 'Syncing…' : 'Sync Now'}
-                                  </button>
-                                  {isNango ? (
-                                    <button
-                                      type="button"
-                                      onClick={() => handleVerifyNango(provider.key)}
-                                      disabled={connecting}
-                                      className="w-full sm:w-auto px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-50"
-                                      title="Refresh from Nango if OAuth completed externally"
-                                    >
-                                      Verify
-                                    </button>
-                                  ) : null}
-                                  <button
-                                    type="button"
-                                    onClick={() => void handleDisconnect(providerIntegration!)}
-                                    disabled={connecting}
+                                    onClick={() => void handleDisconnectBusinessOps(provider, connection)}
+                                    disabled={Boolean(connectingBusinessOpsProvider)}
                                     className="w-full sm:w-auto flex items-center justify-center gap-2 px-4 py-2 bg-secondary text-muted-foreground rounded-lg font-medium hover:bg-red-100 hover:text-red-700 dark:hover:bg-red-900/30 dark:hover:text-red-400 transition-all disabled:opacity-50"
                                   >
                                     <Link2Off className="w-4 h-4" />
-                                    Disconnect
+                                    {isConnectingBusinessOps ? 'Disconnecting...' : 'Disconnect'}
                                   </button>
-                                </>
-                              ) : canConnect ? (
-                                <button
-                                  type="button"
-                                  onClick={() => handleConnect(provider)}
-                                  disabled={connecting}
-                                  className="w-full sm:w-auto px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-50"
-                                >
-                                  {connecting ? 'Connecting...' : 'Connect'}
-                                </button>
-                              ) : (
-                                <button
-                                  type="button"
-                                  disabled
-                                  className="w-full sm:w-auto px-4 py-2 bg-secondary text-muted-foreground rounded-lg text-sm font-medium cursor-not-allowed"
-                                >
-                                  {superadminOnly && !isOverlord
-                                    ? 'Superadmin only'
-                                    : provider.available
-                                      ? 'Connect'
-                                      : 'Disabled'}
-                                </button>
-                              )}
+                                ) : !providerEnabled ? (
+                                  <button
+                                    type="button"
+                                    disabled
+                                    className="w-full sm:w-auto px-4 py-2 bg-secondary text-muted-foreground rounded-lg text-sm font-medium cursor-not-allowed"
+                                  >
+                                    Disabled
+                                  </button>
+                                ) : superadminOnly && !isOverlord ? (
+                                  <button
+                                    type="button"
+                                    disabled
+                                    className="w-full sm:w-auto px-4 py-2 bg-secondary text-muted-foreground rounded-lg text-sm font-medium cursor-not-allowed"
+                                  >
+                                    Superadmin only
+                                  </button>
+                                ) : conflictingConnection ? (
+                                  <button
+                                    type="button"
+                                    disabled
+                                    className="w-full sm:w-auto px-4 py-2 bg-secondary text-muted-foreground rounded-lg text-sm font-medium cursor-not-allowed"
+                                  >
+                                    Using {BUSINESS_OPS_PROVIDER_META[conflictingConnection.provider as BusinessOpsProvider]?.label || conflictingConnection.provider}
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleConnectBusinessOps(provider)}
+                                    disabled={!canConnectBusinessOps || Boolean(connectingBusinessOpsProvider)}
+                                    className="w-full sm:w-auto px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-50"
+                                  >
+                                    {isConnectingBusinessOps ? 'Connecting...' : currentMemberRole === 'owner' ? 'Connect' : 'Owner only'}
+                                  </button>
+                                )}
+                              </div>
                             </div>
-                          </div>
-                        );
-                      })}
+                          );
+                        })}
+                      </div>
                     </div>
-                  </div>
-                )}
+                  ))}
+                </div>
 
                 <div className="rounded-xl border border-border bg-secondary/20 p-4">
                   <div className="mb-3 flex items-start justify-between gap-3">
@@ -2121,7 +2986,10 @@ export function BusinessProfileEditor({
                                       className="w-full sm:w-auto flex items-center justify-center gap-2 px-4 py-2 bg-secondary text-foreground rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-50"
                                       title="Pull latest issues from Linear into the backlog"
                                     >
-                                      <RefreshCw className={`w-3.5 h-3.5 ${syncingLinear ? 'animate-spin' : ''}`} />
+                                      <span className="relative inline-flex h-3.5 w-3.5 items-center justify-center">
+                                        <RefreshCw className={cn("w-3.5 h-3.5", syncingLinear && "animate-spin")} />
+                                        <Zap className="absolute h-2.5 w-2.5" />
+                                      </span>
                                       {syncingLinear ? 'Syncing…' : 'Sync Issues'}
                                     </button>
                                   )}
@@ -2357,7 +3225,7 @@ export function BusinessProfileEditor({
                   </div>
 
                   {!isCreating ? (
-                    <div className="rounded-lg border border-border bg-card p-4 space-y-3">
+                    <div className="rounded-lg border border-border bg-card p-4 space-y-4">
                       <div>
                         <p className="font-medium">AI Workspace Access</p>
                         <p className="text-sm text-muted-foreground">
@@ -2436,6 +3304,90 @@ export function BusinessProfileEditor({
                           Only owners can change AI workspace availability.
                         </p>
                       ) : null}
+
+                      <div className="border-t border-border pt-4">
+                        <div>
+                          <p className="font-medium">AI Feature Access</p>
+                          <p className="text-sm text-muted-foreground">
+                            Owner-managed workflow features can be toggled here without changing the rest of the workspace.
+                          </p>
+                          <p className="mt-1 text-xs text-muted-foreground">
+                            Quick Validation only affects left/right swipe to approve or reject. Up/down swipe for skip and context stays available.
+                          </p>
+                          <p className="mt-1 text-xs text-muted-foreground">
+                            Voice Mode is desktop-only. On first use in the installed desktop app, the user must explicitly approve local voice runtime installation.
+                          </p>
+                        </div>
+
+                        <div className="mt-3">
+                          {ownerManagedAiFeatures.length > 0 ? (
+                            <div className="space-y-2">
+                              {ownerManagedAiFeatures.map((row) => {
+                                const disabled =
+                                  togglingAiFeature === row.key ||
+                                  !canManageAiWorkspaces ||
+                                  !row.platform_enabled ||
+                                  row.superadmin_only;
+                                const statusLabel = !row.platform_enabled
+                                  ? 'Disabled by platform'
+                                  : row.superadmin_only
+                                    ? 'Superadmin only'
+                                    : row.business_enabled
+                                      ? 'Enabled for this business'
+                                      : 'Available for owner enablement';
+
+                                return (
+                                  <div
+                                    key={row.key}
+                                    className="flex items-center justify-between gap-3 rounded-lg border border-border bg-secondary/30 px-4 py-3"
+                                  >
+                                    <div className="min-w-0">
+                                      <div className="flex items-center gap-2">
+                                        <p className="text-sm font-medium text-foreground">{row.label}</p>
+                                        {row.is_preview ? (
+                                          <span className="rounded-md border border-border bg-secondary/50 px-2 py-0.5 text-[10px] font-medium text-muted-foreground">
+                                            Preview
+                                          </span>
+                                        ) : null}
+                                      </div>
+                                      <p className="text-xs text-muted-foreground">{statusLabel}</p>
+                                      {row.key === 'voice_mode' ? (
+                                        <p className="mt-1 text-xs text-muted-foreground">
+                                          Desktop-only. First use prompts for approval before installing local voice components.
+                                        </p>
+                                      ) : null}
+                                    </div>
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleToggleAiFeature(row.key, !row.business_enabled)}
+                                      disabled={disabled}
+                                      className={cn(
+                                        "relative inline-flex h-7 w-12 shrink-0 rounded-full transition-colors",
+                                        row.business_enabled ? "bg-primary" : "bg-secondary",
+                                        disabled ? "cursor-not-allowed opacity-60" : "cursor-pointer"
+                                      )}
+                                      aria-pressed={row.business_enabled}
+                                      aria-disabled={disabled}
+                                      aria-label={`Toggle ${row.label}`}
+                                    >
+                                      <span
+                                        className={cn(
+                                          "absolute top-1 h-5 w-5 rounded-full bg-white shadow transition-transform",
+                                          row.business_enabled ? "translate-x-6" : "translate-x-1"
+                                        )}
+                                      />
+                                    </button>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          ) : (
+                            <p className="text-xs text-muted-foreground">
+                              No AI features are currently delegated to business owners.
+                            </p>
+                          )}
+                        </div>
+                      </div>
                     </div>
                   ) : null}
                 </div>

@@ -3,6 +3,7 @@ import {
   Bell,
   Check,
   MessageCircle,
+  Plus,
   RefreshCw,
   Trash2,
   X,
@@ -118,10 +119,12 @@ function writeSeenMap(map: SeenMap) {
 export function InboxPopover({
   fallbackTaskId,
   currentMonthKey,
+  currentOpsDomain,
   onOpenTask,
 }: {
   fallbackTaskId: string | null;
   currentMonthKey: string;
+  currentOpsDomain: 'finance' | 'engineering' | 'growth';
   onOpenTask: (taskId: string) => void;
 }) {
   const navigate = useNavigate();
@@ -211,6 +214,20 @@ export function InboxPopover({
   const [loadingContextRequest, setLoadingContextRequest] = useState(false);
 
   const badgeCount = unseenChatCount + unreadCount;
+
+  const resolveOpsBasePath = React.useCallback(
+    (domain?: string) => {
+      if (domain === 'engineering_ops') return '/ops/engineering';
+      if (domain === 'growth_ops') return '/ops/growth';
+      if (domain === 'finance_ops') return '/ops/finance';
+      return currentOpsDomain === 'engineering'
+        ? '/ops/engineering'
+        : currentOpsDomain === 'growth'
+          ? '/ops/growth'
+          : '/ops/finance';
+    },
+    [currentOpsDomain]
+  );
 
   // Close on click outside
   useEffect(() => {
@@ -423,19 +440,45 @@ export function InboxPopover({
   }, [isOpen, activeProfile?.id, allowedDomains]);
 
   const openChatSession = (sessionItem: LocalChatHistorySession) => {
+    const basePath = resolveOpsBasePath(sessionItem.metadata?.domain);
+    const isWorkspaceThread =
+      sessionItem.metadata?.threadType === 'month_workspace' ||
+      String(sessionItem.metadata?.topicId || '').startsWith('workspace:');
+    const monthKey = sessionItem.metadata?.monthKey || currentMonthKey;
+
+    if (isWorkspaceThread) {
+      navigate(`${basePath}/chat?thread=workspace&month=${monthKey}&session=${sessionItem.id}`);
+
+      const nextSeen = { ...seenMap, [sessionItem.id]: new Date().toISOString() };
+      setSeenMap(nextSeen);
+      writeSeenMap(nextSeen);
+
+      setIsOpen(false);
+      return;
+    }
+
     const taskIdFromHistory = sessionItem.metadata?.topicId || fallbackTaskId;
     if (!taskIdFromHistory) {
       addToast('This conversation has no linked task in the current scope.', 'error');
       return;
     }
 
-    const monthKey = sessionItem.metadata?.monthKey || currentMonthKey;
-    navigate(`/ops/finance/context/${taskIdFromHistory}?month=${monthKey}&session=${sessionItem.id}`);
+    navigate(`${basePath}/context/${taskIdFromHistory}?month=${monthKey}&session=${sessionItem.id}`);
 
     const nextSeen = { ...seenMap, [sessionItem.id]: new Date().toISOString() };
     setSeenMap(nextSeen);
     writeSeenMap(nextSeen);
 
+    setIsOpen(false);
+  };
+
+  const triggerNewChat = () => {
+    if (!activeProfile?.id) {
+      addToast('Select a business profile before starting a workspace chat.', 'info');
+      return;
+    }
+    const basePath = resolveOpsBasePath();
+    navigate(`${basePath}/chat?thread=workspace&month=${currentMonthKey}&fresh=${Date.now()}`);
     setIsOpen(false);
   };
 
@@ -498,22 +541,32 @@ export function InboxPopover({
                 )}
 
                 {activeTab === 'chats' && (
-                  <select
-                    value={historyOperationFilter}
-                    onChange={(e) =>
-                      setHistoryOperationFilter(
-                        e.target.value as 'all' | 'month_end_close' | 'reporting' | 'forecasting' | 'board_updates'
-                      )
-                    }
-                    className="rounded-lg border border-border bg-background px-2 py-1 text-[11px] text-foreground"
-                    aria-label="Filter chats by business operation"
-                  >
-                    <option value="all">All ops</option>
-                    <option value="month_end_close">Month-end close</option>
-                    <option value="reporting">Reporting</option>
-                    <option value="forecasting">Forecasting</option>
-                    <option value="board_updates">Board updates</option>
-                  </select>
+                  <>
+                    <button
+                      type="button"
+                      onClick={triggerNewChat}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-primary px-2.5 py-1.5 text-[11px] font-semibold text-primary-foreground transition-colors hover:bg-primary/90"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      New chat
+                    </button>
+                    <select
+                      value={historyOperationFilter}
+                      onChange={(e) =>
+                        setHistoryOperationFilter(
+                          e.target.value as 'all' | 'month_end_close' | 'reporting' | 'forecasting' | 'board_updates'
+                        )
+                      }
+                      className="rounded-lg border border-border bg-background px-2 py-1 text-[11px] text-foreground"
+                      aria-label="Filter chats by business operation"
+                    >
+                      <option value="all">All ops</option>
+                      <option value="month_end_close">Month-end close</option>
+                      <option value="reporting">Reporting</option>
+                      <option value="forecasting">Forecasting</option>
+                      <option value="board_updates">Board updates</option>
+                    </select>
+                  </>
                 )}
               </div>
             </div>

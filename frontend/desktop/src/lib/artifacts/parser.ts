@@ -9,7 +9,8 @@ function normalizeType(type?: string): ArtifactType {
     type === 'text/html' ||
     type === 'application/vnd.ant.react' ||
     type === 'image/svg+xml' ||
-    type === 'application/vnd.ant.mermaid'
+    type === 'application/vnd.ant.mermaid' ||
+    type === 'application/vnd.stimulir.finance+json'
   ) {
     return type;
   }

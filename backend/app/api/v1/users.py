@@ -19,6 +19,8 @@ from app.services.signup_onboarding import (
     has_required_signup_details,
     queue_admin_signup_review_notifications,
 )
+from app.services.posthog_client import get_posthog_client
+from posthog import new_context, identify_context
 from pydantic import BaseModel
 from fastapi import BackgroundTasks
 
@@ -178,6 +180,7 @@ async def sync_user(
         db_user = by_email.scalar_one_or_none()
 
     should_sync_avatar = False
+    _is_new_user = False
 
     if db_user:
         # Update existing user
@@ -240,6 +243,7 @@ async def sync_user(
             db_user.approved_at = datetime.utcnow()
         db.add(db_user)
         should_sync_avatar = bool(original_avatar_url)
+        _is_new_user = True
 
     accepted_invites = await _claim_pending_profile_invites(db, db_user)
 
@@ -292,6 +296,28 @@ async def sync_user(
     # Sync avatar in background (don't block the response)
     if should_sync_avatar and original_avatar_url:
         background_tasks.add_task(_sync_avatar_background, user_id, original_avatar_url)
+
+    # PostHog analytics
+    try:
+        posthog = get_posthog_client()
+        user_id_str = str(user_id)
+        with new_context():
+            identify_context(user_id_str)
+            if _is_new_user:
+                posthog.capture(
+                    "user_registered",
+                    properties={
+                        "$set": {
+                            "signup_status": db_user.signup_status,
+                            "signup_industry": db_user.signup_industry,
+                            "signup_job_role": db_user.signup_job_role,
+                        }
+                    },
+                )
+            else:
+                posthog.capture("user_synced")
+    except Exception:
+        logger.debug("PostHog capture failed in sync_user", exc_info=True)
 
     return db_user
 

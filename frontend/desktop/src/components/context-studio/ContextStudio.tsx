@@ -22,6 +22,7 @@ import {
 import { Group, Panel, Separator } from 'react-resizable-panels';
 import { cn } from '@/lib/utils';
 import { ChatMessage } from '@/components/agent-chat/ChatMessage';
+import { ActionProposalCard } from '@/components/agent-chat/ActionProposalCard';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
   ArtifactContent,
@@ -34,14 +35,16 @@ import {
 import { TaskCardMini } from '@/components/tasks/TaskCardMini';
 import { useAgentChat } from '@/lib/hooks/useAgentChat';
 import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
+import { useBusiness } from '@/lib/business-context';
 import { useContextStudioStore } from '@/lib/stores/context-studio-store';
 import { normalizeArtifactContentForType, parseArtifactsFromText, toArtifactType } from '@/lib/artifacts/parser';
 import type { ParsedArtifactPayload, ArtifactRecord, StudioMode } from '@/lib/types/artifacts';
-import type { ChatAttachment, StreamEvent } from '@/lib/types/agent-chat';
+import type { ActionProposal, ChatAttachment, StreamEvent } from '@/lib/types/agent-chat';
 import type { ContextTaskAttachment } from '@/lib/agent-chat/context-pack';
 import { useAuth } from '@/lib/auth/auth-context';
 import { StimulirLogo } from '@/components/brand/StimulirLogo';
 import { useToast } from '@/components/ui/toaster';
+import { HoverTooltip } from '@/components/ui/hover-tooltip';
 import apiClient from '@/lib/api/client';
 import { AgentInputForm } from '@/components/context/AgentInputForm';
 import { useAppDialog } from '@/components/ui/app-dialog';
@@ -54,6 +57,12 @@ import {
   pollUntilTerminal,
   uploadBankStatement,
 } from '@/lib/api/bank-statements';
+import {
+  speakDesktopVoice,
+} from '@/lib/voice/desktop-voice-runtime';
+import { useDesktopVoiceMode } from '@/lib/voice/use-desktop-voice-mode';
+import { toSpokenResponseText } from '@/lib/voice/voice-text';
+import { coalesceFinanceArtifactRecords, coalesceFinanceParsedArtifacts } from '@/lib/types/finance-artifacts';
 
 function makeArtifactId(scopeKey: string, parsed: ParsedArtifactPayload): string {
   const rawIdentifier = String(parsed.identifier || parsed.id || '').trim().toLowerCase();
@@ -116,23 +125,9 @@ function getDisplayArtifacts(records: ArtifactRecord[]): ArtifactRecord[] {
     return versionScore + statusBonus + safeTimestamp;
   };
 
-  const bySource = new Map<string, ArtifactRecord>();
-  const withoutSource: ArtifactRecord[] = [];
+  const dedupedByBody = new Map<string, ArtifactRecord>();
   for (const record of filtered) {
     if (hasNamedArtifacts && !hasSemanticTitle(record)) continue;
-    const sourceMessageId = String(record.sourceMessageId || '').trim();
-    if (!sourceMessageId) {
-      withoutSource.push(record);
-      continue;
-    }
-    const existing = bySource.get(sourceMessageId);
-    if (!existing || score(record) >= score(existing)) {
-      bySource.set(sourceMessageId, record);
-    }
-  }
-
-  const dedupedByBody = new Map<string, ArtifactRecord>();
-  for (const record of [...bySource.values(), ...withoutSource]) {
     const content = String(record.content || '').trim();
     const sourceMessageId = String(record.sourceMessageId || '').trim();
     const normalizedTitle = String(record.title || '').trim().toLowerCase();
@@ -154,9 +149,10 @@ function getDisplayArtifacts(records: ArtifactRecord[]): ArtifactRecord[] {
     }
   }
 
-  return Array.from(dedupedByBody.values()).sort(
+  const deduped = Array.from(dedupedByBody.values()).sort(
     (a, b) => Date.parse(String(b.updatedAt || b.createdAt || 0)) - Date.parse(String(a.updatedAt || a.createdAt || 0))
   );
+  return coalesceFinanceArtifactRecords(deduped);
 }
 
 function initialsFromUser(user: { email?: string | null; user_metadata?: Record<string, unknown> } | null): string {
@@ -189,6 +185,17 @@ export interface ContextStudioPinnedItem {
 export type ContextStudioTool = 'growth_radar' | 'growth_experiment' | 'growth_apply_lead';
 
 type SoftToolTag = 'github' | 'linear' | 'notion' | 'accounting' | 'radar' | 'leads' | 'experiment_lab';
+
+type VoiceComposerControl = {
+  visible: boolean;
+  actionable: boolean;
+  active: boolean;
+  busy: boolean;
+  preview: boolean;
+  title: string;
+  helperText?: string | null;
+  onToggle: () => void;
+};
 
 type DevWorkerPinnedPayload = {
   tool: 'developer_worker';
@@ -316,6 +323,23 @@ function isContextTaskAttachment(value: any): value is ContextTaskAttachment {
   );
 }
 
+function VoiceModeGlyph({ active, busy }: { active: boolean; busy: boolean }) {
+  return (
+    <span
+      className={cn(
+        'inline-flex h-4 w-4 items-end justify-center gap-0.5',
+        (active || busy) && 'motion-safe:animate-pulse'
+      )}
+      aria-hidden="true"
+    >
+      <span className={cn('w-0.5 rounded-full bg-current', busy ? 'h-2.5' : active ? 'h-2' : 'h-1.5 opacity-75')} />
+      <span className={cn('w-0.5 rounded-full bg-current', busy ? 'h-4' : active ? 'h-3.5' : 'h-2.5 opacity-85')} />
+      <span className={cn('w-0.5 rounded-full bg-current', busy ? 'h-3' : active ? 'h-4' : 'h-3 opacity-90')} />
+      <span className={cn('w-0.5 rounded-full bg-current', busy ? 'h-2' : active ? 'h-2.5' : 'h-2 opacity-80')} />
+    </span>
+  );
+}
+
 /* Shared: pinned context + input compositor (used in both split and chat-only modes) */
 function ChatInputArea({
   pinnedItems,
@@ -336,6 +360,7 @@ function ChatInputArea({
   onInvokeTool,
   activeTool,
   isMobilePlatform,
+  voiceControl,
   onAttachBankStatement,
   bankStatementUploadBusy = false,
 }: {
@@ -357,6 +382,7 @@ function ChatInputArea({
   onInvokeTool?: (tool: ContextStudioTool) => void;
   activeTool?: ContextStudioTool | null;
   isMobilePlatform: boolean;
+  voiceControl?: VoiceComposerControl;
   onAttachBankStatement?: (file: File) => Promise<void>;
   bankStatementUploadBusy?: boolean;
 }) {
@@ -990,7 +1016,7 @@ function ChatInputArea({
 	                <Plus className="h-4 w-4" />
 	              </button>
 	            ) : null}
-	            <textarea
+            <textarea
 	              value={input}
 	              onChange={(e) => {
 	                setInput(e.target.value);
@@ -1030,6 +1056,31 @@ function ChatInputArea({
               className="max-h-40 min-h-[40px] flex-1 resize-none bg-transparent py-1 text-[15px] leading-relaxed text-foreground outline-none placeholder:text-[hsl(var(--chat-muted,30_10%_55%))]/50"
               style={{ fontFamily: 'var(--font-sans)' }}
             />
+            {voiceControl?.visible ? (
+              <HoverTooltip
+                content={voiceControl.helperText || voiceControl.title}
+                align="end"
+                bubbleClassName="max-w-none whitespace-nowrap"
+              >
+                <button
+                  type="button"
+                  onClick={voiceControl.onToggle}
+                  disabled={!voiceControl.actionable || voiceControl.busy}
+                  aria-pressed={voiceControl.active}
+                  aria-label={voiceControl.title}
+                  className={cn(
+                    'inline-flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-xl border transition-all',
+                    voiceControl.active
+                      ? 'border-[hsl(var(--chat-accent,27_55%_63%))] bg-[hsl(var(--chat-accent,27_55%_63%))] text-white shadow-[var(--chat-shadow-sm)]'
+                      : voiceControl.actionable
+                        ? 'border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] text-[hsl(var(--chat-accent,27_55%_63%))] hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))]'
+                        : 'border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] text-[hsl(var(--chat-muted,30_10%_55%))]/60'
+                  )}
+                >
+                  <VoiceModeGlyph active={voiceControl.active} busy={voiceControl.busy} />
+                </button>
+              </HoverTooltip>
+            ) : null}
             <button
               type="button"
               onClick={handleSend}
@@ -1183,28 +1234,32 @@ function ChatInputArea({
 
         {!isMobilePlatform ? (
           developerWorkerEnabled || (availableTools && availableTools.length > 0) || (toolTags && toolTags.length > 0) ? (
-            <p className="mt-2 text-[11px] text-[hsl(var(--chat-muted,30_10%_55%))]/70">
-              Tip: type <code>@developer</code> to attach Developer Worker.
-              {availableTools && availableTools.length > 0 ? (
-                <>
-                  {' '}
-                  Growth tools: <code>@radar</code>, <code>@experiment</code>, <code>@lead</code>.
-                </>
+            <div className="mt-2 space-y-1">
+              {developerWorkerEnabled || (availableTools && availableTools.length > 0) || (toolTags && toolTags.length > 0) ? (
+                <p className="text-[11px] text-[hsl(var(--chat-muted,30_10%_55%))]/70">
+                  Tip: type <code>@developer</code> to attach Developer Worker.
+                  {availableTools && availableTools.length > 0 ? (
+                    <>
+                      {' '}
+                      Growth tools: <code>@radar</code>, <code>@experiment</code>, <code>@lead</code>.
+                    </>
+                  ) : null}
+                  {connectedSoftTools.length > 0 ? (
+                    <>
+                      {' '}
+                      Connected tools:{' '}
+                      {connectedSoftTools.map((cmd, idx) => (
+                        <span key={cmd}>
+                          {idx > 0 ? ', ' : ''}
+                          <code>{cmd}</code>
+                        </span>
+                      ))}
+                      .
+                    </>
+                  ) : null}
+                </p>
               ) : null}
-              {connectedSoftTools.length > 0 ? (
-                <>
-                  {' '}
-                  Connected tools:{' '}
-                  {connectedSoftTools.map((cmd, idx) => (
-                    <span key={cmd}>
-                      {idx > 0 ? ', ' : ''}
-                      <code>{cmd}</code>
-                    </span>
-                  ))}
-                  .
-                </>
-              ) : null}
-            </p>
+            </div>
           ) : null
         ) : null}
         <p className="mt-2 text-center text-[11px] text-[hsl(var(--chat-muted,30_10%_55%))]/40">
@@ -1258,6 +1313,7 @@ export function ContextStudio({
   layout = { variant: 'fullpage', defaultMode: 'chat_only' },
 }: ContextStudioProps) {
   const { user } = useAuth();
+  const { activeProfile } = useBusiness();
   const { addToast } = useToast();
   const { prompt, alert, confirm, select: selectDialog } = useAppDialog();
   const [input, setInput] = useState(chat.initialPrompt || '');
@@ -1313,9 +1369,10 @@ export function ContextStudio({
   }, [artifacts, openArtifactId, openArtifactRecordRaw]);
   const userInitials = useMemo(() => initialsFromUser(user), [user]);
   const developerWorkerAttached = runtimePinnedItems.some((item) => item.id === DEV_WORKER_PIN_ID);
-  const publishBusinessProfileId = String(chat.sessionMetadata?.businessProfileId || '').trim();
+  const publishBusinessProfileId = String(chat.sessionMetadata?.businessProfileId || activeProfile?.id || '').trim();
   const {
     data: aiAccessData,
+    loading: aiAccessLoading,
     getFeature,
   } = useBusinessAiAccess({
     businessProfileId: publishBusinessProfileId || null,
@@ -1341,6 +1398,15 @@ export function ContextStudio({
     },
     [aiAccessData, getFeature, publishBusinessProfileId]
   );
+  const voiceModeFeature = getFeature('voice_mode');
+  const voiceModeConfigured = Boolean(voiceModeFeature?.business_enabled || voiceModeFeature?.accessible);
+  const voiceModeAccessPending = Boolean(publishBusinessProfileId) && !voiceModeFeature && aiAccessLoading;
+  const voiceModeVisible =
+    clientPlatform !== 'mobile' &&
+    chat.transport === 'finance' &&
+    Boolean(publishBusinessProfileId);
+  const voiceModeDesktopOnly = clientPlatform !== 'desktop';
+  const voiceModePreview = Boolean(voiceModeFeature?.is_preview);
   const artifactDownloadActions = useMemo<ArtifactDownloadActions>(() => {
     const docx = getAiFeatureControlState('artifact_download_docx');
     const pdf = getAiFeatureControlState('artifact_download_pdf');
@@ -1709,10 +1775,13 @@ export function ContextStudio({
   }, [chat.pinnedAttachments, runtimePinnedAttachments]);
 
   const businessProfileId = useMemo(() => {
-    const raw = (chat.sessionMetadata as Record<string, any> | undefined)?.businessProfileId;
+    const raw =
+      (chat.sessionMetadata as Record<string, any> | undefined)?.businessProfileId ||
+      activeProfile?.id ||
+      '';
     if (typeof raw !== 'string') return '';
     return raw.trim();
-  }, [chat.sessionMetadata]);
+  }, [activeProfile?.id, chat.sessionMetadata]);
 
   const refreshChatInputRequests = useCallback(async (sessionId?: string) => {
     const sid = String(sessionId || activeChatSessionIdRef.current || '').trim();
@@ -2008,10 +2077,7 @@ export function ContextStudio({
       sourceMessageId?: string,
       options?: { autoOpen?: boolean; artifactIdOverride?: string }
     ) => {
-      const existingBySourceMessage = sourceMessageId
-        ? getArtifactsForScope(scopeKey).find((a) => a.sourceMessageId === sourceMessageId)
-        : undefined;
-      const id = options?.artifactIdOverride || existingBySourceMessage?.id || makeArtifactId(scopeKey, payload);
+      const id = options?.artifactIdOverride || makeArtifactId(scopeKey, payload);
       // IMPORTANT: Don't depend on `artifacts` array identity here. If this callback
       // changes on every artifact upsert, it can cascade into useAgentChat callback
       // churn -> auto-resume effects -> infinite update loops.
@@ -2127,10 +2193,13 @@ export function ContextStudio({
       const artifactData = event.data.artifact;
       if (!artifactData) return;
 
+      const artifactStreamIdentity = String(
+        artifactData.id || artifactData.identifier || artifactData.title || 'artifact'
+      ).trim();
       const streamKey =
         event.messageId && String(event.messageId).trim()
-          ? `message:${String(event.messageId).trim()}`
-          : `artifact:${artifactData.id || artifactData.identifier || 'artifact'}`;
+          ? `message:${String(event.messageId).trim()}:${artifactStreamIdentity || 'artifact'}`
+          : `artifact:${artifactStreamIdentity || 'artifact'}`;
 
       if (event.type === 'artifact_start') {
         const payload: ParsedArtifactPayload = {
@@ -2244,6 +2313,9 @@ export function ContextStudio({
     isLoading,
     isStreaming,
     error,
+    pendingActions,
+    executeAction,
+    dismissAction,
     sendMessage,
     createSession,
     loadSession,
@@ -2253,6 +2325,10 @@ export function ContextStudio({
     autoConnect: true,
     onStreamEvent: handleStreamEvent,
   });
+  const messagesRef = useRef(messages);
+  useEffect(() => {
+    messagesRef.current = messages;
+  }, [messages]);
 
   const activeChatSessionId = session?.id || chat.sessionId || '';
   useEffect(() => {
@@ -2331,7 +2407,7 @@ export function ContextStudio({
 
     for (const msg of messages) {
       if (msg.role !== 'assistant' || msg.status !== 'complete' || nextSeen.has(msg.id)) continue;
-      const parsed = parseArtifactsFromText(msg.content || '');
+      const parsed = coalesceFinanceParsedArtifacts(parseArtifactsFromText(msg.content || ''));
       if (!parsed.length) {
         nextSeen.add(msg.id);
         changed = true;
@@ -2466,11 +2542,11 @@ export function ContextStudio({
     [mergedPinnedAttachments]
   );
 
-  const handleSend = async () => {
-    if (!input.trim()) return;
-    setLocalError(null);
+  const sendContextPrompt = useCallback(
+    async (rawPrompt: string) => {
+      const promptText = String(rawPrompt || '').trim();
+      if (!promptText) return;
 
-    try {
       if (!session) {
         const created = await createSession('chat', {
           topicId: chat.sessionTopicId,
@@ -2483,17 +2559,92 @@ export function ContextStudio({
         chat.onSessionCreated?.(created.id);
       }
 
-      const processed = await processMentionsAndTools(input);
-      const text = processed.text;
-      if (!text) {
-        setInput('');
-        return;
-      }
-      setInput('');
-      await sendMessage(text, buildPinnedAttachmentsForSend(processed.extraPinnedAttachments), {
+      const processed = await processMentionsAndTools(promptText);
+      if (!processed.text) return;
+      await sendMessage(processed.text, buildPinnedAttachmentsForSend(processed.extraPinnedAttachments), {
         attachmentsMode: 'pinned',
-        systemPreamble: messages.length === 0 ? chat.systemPreamble : undefined,
+        systemPreamble: messagesRef.current.length === 0 ? chat.systemPreamble : undefined,
       });
+    },
+    [
+      buildPinnedAttachmentsForSend,
+      chat,
+      createSession,
+      processMentionsAndTools,
+      scopeKey,
+      sendMessage,
+      session,
+    ]
+  );
+
+  const handleVoiceTranscript = useCallback(
+    async (transcript: string) => {
+      const previousAssistantId =
+        [...messagesRef.current].reverse().find((message) => message.role === 'assistant')?.id || ''
+      await sendContextPrompt(transcript)
+
+      if (clientPlatform !== 'desktop') return
+      const latestAssistant = [...messagesRef.current].reverse().find(
+        (message) =>
+          message.role === 'assistant' &&
+          message.status === 'complete' &&
+          message.id !== previousAssistantId
+      )
+      const spoken = toSpokenResponseText(latestAssistant?.content || '')
+      if (!spoken) return
+      const playback = await speakDesktopVoice(spoken)
+      if (!playback.success && playback.error) {
+        addToast(playback.error, 'warning', 2200)
+      }
+    },
+    [addToast, clientPlatform, sendContextPrompt]
+  );
+
+  const {
+    active: voiceActive,
+    busy: voiceBusy,
+    helperText: voiceHelperText,
+    title: voiceButtonTitle,
+    actionable: voiceActionable,
+    toggle: toggleVoiceMode,
+  } = useDesktopVoiceMode({
+    visible: voiceModeVisible,
+    configured: voiceModeConfigured,
+    accessPending: voiceModeAccessPending,
+    desktopOnly: voiceModeDesktopOnly,
+    preview: voiceModePreview,
+    addToast,
+    onTranscript: handleVoiceTranscript,
+    onError: (message) => {
+      setLocalError(message)
+      addToast(message, 'error')
+    },
+  });
+
+  const voiceControl = useMemo<VoiceComposerControl | undefined>(() => {
+    if (!voiceModeVisible) return undefined;
+    return {
+      visible: true,
+      actionable: voiceActionable,
+      active: voiceActive,
+      busy: voiceBusy,
+      preview: voiceModePreview,
+      title: voiceButtonTitle,
+      helperText: voiceHelperText,
+      onToggle: () => {
+        toggleVoiceMode();
+      },
+    };
+  }, [toggleVoiceMode, voiceActionable, voiceActive, voiceBusy, voiceButtonTitle, voiceHelperText, voiceModePreview, voiceModeVisible]);
+
+  const handleSend = async () => {
+    if (!input.trim()) return;
+    setLocalError(null);
+
+    const rawInput = input;
+    setInput('');
+    try {
+      await sendContextPrompt(rawInput);
     } catch (sendErr: any) {
       const msg = sendErr?.message || 'Failed to send message from Context Studio';
       console.error('[ContextStudio] handleSend failed', {
@@ -2503,6 +2654,7 @@ export function ContextStudio({
         message: msg,
       });
       setLocalError(msg);
+      setInput(rawInput);
     }
   };
 
@@ -2563,6 +2715,33 @@ export function ContextStudio({
   ]);
 
   const chatError = localError || error || null;
+
+  const handleConfirmPendingAction = useCallback(
+    async (action: ActionProposal) => {
+      const result = await executeAction(action);
+      if (!result.success) {
+        throw new Error(result.error || result.message || 'Failed to execute action');
+      }
+    },
+    [executeAction]
+  );
+
+  const pendingActionCards =
+    pendingActions.length > 0 ? (
+      <div className="border-t border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] px-4 pt-4">
+        <div className="mx-auto flex w-full max-w-3xl flex-col gap-3">
+          {pendingActions.map((action, index) => (
+            <ActionProposalCard
+              key={`${action.action_type}:${action.target_id || index}:${action.title}`}
+              action={action}
+              onConfirm={handleConfirmPendingAction}
+              onCancel={() => dismissAction(action)}
+              disabled={isLoading || isStreaming}
+            />
+          ))}
+        </div>
+      </div>
+    ) : null;
 
   const handleInlineOpenArtifact = useCallback((payload: ParsedArtifactPayload, sourceMessageId?: string) => {
     // For streaming cards with no content yet, open/create the live artifact shell
@@ -2789,6 +2968,7 @@ export function ContextStudio({
               <Panel id="chat" minSize="22" maxSize="78" className="min-h-0">
                 <div className="flex h-full min-h-0 flex-col">
                   {chatMessages}
+                  {pendingActionCards}
                   <ChatInputArea
                     pinnedItems={mergedPinnedItems}
                     onRemovePinnedItem={handleRemovePinnedItem}
@@ -2808,6 +2988,7 @@ export function ContextStudio({
                     onInvokeTool={handleInvokeTool}
                     activeTool={activeTool}
                     isMobilePlatform={isMobilePlatform}
+                    voiceControl={voiceControl}
                     onAttachBankStatement={chat.transport === 'finance' ? handleAttachBankStatement : undefined}
                     bankStatementUploadBusy={bankStatementUploadBusy}
                   />
@@ -2834,7 +3015,8 @@ export function ContextStudio({
           ) : (
             <div className="flex h-full min-h-0 flex-col">
               {chatMessages}
-                  <ChatInputArea
+              {pendingActionCards}
+              <ChatInputArea
                 pinnedItems={mergedPinnedItems}
                 onRemovePinnedItem={handleRemovePinnedItem}
                 onClearPinnedItems={handleClearPinnedItems}
@@ -2853,6 +3035,7 @@ export function ContextStudio({
                 onInvokeTool={handleInvokeTool}
                 activeTool={activeTool}
                 isMobilePlatform={isMobilePlatform}
+                voiceControl={voiceControl}
                 onAttachBankStatement={chat.transport === 'finance' ? handleAttachBankStatement : undefined}
                 bankStatementUploadBusy={bankStatementUploadBusy}
               />

@@ -12,7 +12,8 @@ import { useAuth } from '@/lib/auth/auth-context';
 import { DeveloperWorker } from '@/components/developer-worker/DeveloperWorker';
 import type { TaskHandoffPayload } from '@/lib/types/developer-worker';
 import { cn } from '@/lib/utils';
-import { X, Wrench } from 'lucide-react';
+import { HoverTooltip } from '@/components/ui/hover-tooltip';
+import { Plus, X, Wrench } from 'lucide-react';
 import { getToolsIntendedForOpsDomain } from '@/lib/context-studio/intended-tools';
 import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
 import { Badge } from '@/components/ui/badge';
@@ -38,6 +39,7 @@ function computeContextKey(input: {
 
 interface ContextStudioProps {
   opsDomain?: 'finance' | 'engineering' | 'growth';
+  defaultThreadType?: 'task' | 'workspace';
 }
 
 /**
@@ -47,10 +49,14 @@ interface ContextStudioProps {
  * task-context semantics onto the generalized, workspace-agnostic Context Studio
  * component in `frontend/desktop/src/components/context-studio/ContextStudio.tsx`.
  */
-export function ContextStudio({ opsDomain = 'finance' }: ContextStudioProps) {
-  const { taskId = 'unknown-task' } = useParams();
+export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task' }: ContextStudioProps) {
+  const { taskId: routeTaskId = '' } = useParams();
   const [searchParams, setSearchParams] = useSearchParams();
 
+  const requestedThreadType = String(searchParams.get('thread') || '').trim();
+  const threadType: 'task' | 'workspace' =
+    defaultThreadType === 'workspace' || requestedThreadType === 'workspace' ? 'workspace' : 'task';
+  const freshToken = String(searchParams.get('fresh') || '').trim();
   const seed = searchParams.get('seed') || '';
   const prompt = searchParams.get('prompt') || '';
   const ctxRef = searchParams.get('ctxRef') || '';
@@ -87,7 +93,16 @@ export function ContextStudio({ opsDomain = 'finance' }: ContextStudioProps) {
   }, []);
 
   const monthKey = useMemo(() => toMonthKey(monthScope.year, monthScope.month), [monthScope.year, monthScope.month]);
-  const scopeKey = useMemo(() => `${taskId}:${monthKey}`, [taskId, monthKey]);
+  const sessionTopicId = useMemo(() => {
+    if (threadType === 'workspace') {
+      return `workspace:${domainTag}:${activeProfile?.id || 'global'}:${monthKey}`;
+    }
+    return routeTaskId || 'unknown-task';
+  }, [activeProfile?.id, domainTag, monthKey, routeTaskId, threadType]);
+  const scopeKey = useMemo(
+    () => (threadType === 'workspace' ? sessionTopicId : `${sessionTopicId}:${monthKey}`),
+    [monthKey, sessionTopicId, threadType]
+  );
   const contextPersistKey = useMemo(() => {
     const profileKey = activeProfile?.id || 'no-profile';
     return `stimulir_context_pins:${opsDomain}:${profileKey}:${scopeKey}`;
@@ -172,21 +187,21 @@ export function ContextStudio({ opsDomain = 'finance' }: ContextStudioProps) {
   const devWorkerChatSessionId = useMemo(() => {
     const userId = session?.user?.id || 'anonymous';
     const profileId = activeProfile?.id || 'no-profile';
-    return `engineering-dev:${userId}:${profileId}:${taskId}`;
-  }, [activeProfile?.id, session?.user?.id, taskId]);
+    return `engineering-dev:${userId}:${profileId}:${sessionTopicId}`;
+  }, [activeProfile?.id, session?.user?.id, sessionTopicId]);
 
   const triggerDevWorkerHandoff = useCallback(() => {
-    if (opsDomain !== 'engineering') return;
+    if (opsDomain !== 'engineering' || threadType !== 'task') return;
     const primary =
-      pinnedTasks.find((t) => t.id === taskId) ||
+      pinnedTasks.find((t) => t.id === routeTaskId) ||
       pinnedTasks[0] ||
       null;
-    const summary = primary?.summary || `Engineering task ${taskId}`;
+    const summary = primary?.summary || `Engineering task ${routeTaskId}`;
     const status = (primary?.status || 'pending') as any;
     const taskType = (primary?.type || 'engineering_linear_issue') as any;
 
     setDevWorkerHandoff({
-      task_id: taskId,
+      task_id: routeTaskId,
       summary,
       status,
       lane: 'executing',
@@ -196,21 +211,22 @@ export function ContextStudio({ opsDomain = 'finance' }: ContextStudioProps) {
     setDevWorkerNonce((v) => v + 1);
     setDevWorkerOpen(true);
     addToast('Sent task context to Developer Worker', 'success', 2000);
-  }, [activeProfile?.id, addToast, opsDomain, pinnedTasks, taskId]);
+  }, [activeProfile?.id, addToast, opsDomain, pinnedTasks, routeTaskId, threadType]);
 
   const contextKey = useMemo(() => {
     return computeContextKey({
       domain: frozenContext?.domain || domainTag,
-      taskId,
+      taskId: sessionTopicId,
       monthKey,
       pinnedTaskIds: pinnedTasks.map((t) => t.id),
       seed,
     });
-  }, [domainTag, frozenContext?.domain, monthKey, pinnedTasks, seed, taskId]);
+  }, [domainTag, frozenContext?.domain, monthKey, pinnedTasks, seed, sessionTopicId]);
 
   // Auto-resume most recent matching session (same logic as legacy ContextStudio).
   const autoResumeSessionId = useMemo(() => {
     if (sessionRef) return '';
+    if (freshToken) return '';
     if (prompt) return ''; // prompt implies "start new run", not resume
     try {
       const raw = localStorage.getItem('stimulir_chat_sessions');
@@ -224,7 +240,7 @@ export function ContextStudio({ opsDomain = 'finance' }: ContextStudioProps) {
         if (!pack || !Array.isArray(pack.tasks)) return '';
         return computeContextKey({
           domain: pack.domain || s?.metadata?.domain || domainTag,
-          taskId: s?.metadata?.topicId || taskId,
+          taskId: s?.metadata?.topicId || sessionTopicId,
           monthKey: pack.monthKey || s?.metadata?.monthKey || monthKey,
           pinnedTaskIds: pack.tasks.map((t: any) => t?.id).filter(Boolean),
           seed: pack.seed,
@@ -234,7 +250,7 @@ export function ContextStudio({ opsDomain = 'finance' }: ContextStudioProps) {
       const matches = sessions
         .filter((s) => s?.id && typeof s.id === 'string')
         .filter((s) => s?.metadata?.domain === domainTag)
-        .filter((s) => s?.metadata?.topicId === taskId)
+        .filter((s) => s?.metadata?.topicId === sessionTopicId)
         .filter((s) => s?.metadata?.monthKey === monthKey)
         .filter((s) => (ctxRef ? sessionContextKey(s) === contextKey : true))
         .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
@@ -242,7 +258,7 @@ export function ContextStudio({ opsDomain = 'finance' }: ContextStudioProps) {
     } catch {
       return '';
     }
-  }, [contextKey, ctxRef, domainTag, monthKey, prompt, sessionRef, taskId]);
+  }, [contextKey, ctxRef, domainTag, freshToken, monthKey, prompt, sessionRef, sessionTopicId]);
 
   useEffect(() => {
     if (sessionRef) return;
@@ -266,7 +282,7 @@ export function ContextStudio({ opsDomain = 'finance' }: ContextStudioProps) {
           contextKey: pack
             ? computeContextKey({
                 domain: pack.domain || sessions[idx]?.metadata?.domain || domainTag,
-                taskId: sessions[idx]?.metadata?.topicId || taskId,
+                taskId: sessions[idx]?.metadata?.topicId || sessionTopicId,
                 monthKey: pack.monthKey || sessions[idx]?.metadata?.monthKey || monthKey,
                 pinnedTaskIds: pack.tasks.map((t) => t.id),
                 seed: pack.seed,
@@ -281,7 +297,7 @@ export function ContextStudio({ opsDomain = 'finance' }: ContextStudioProps) {
     } catch {
       // noop
     }
-  }, [domainTag, monthKey, taskId]);
+  }, [domainTag, monthKey, sessionTopicId]);
 
   const pinnedItems: ContextStudioPinnedItem[] = useMemo(() => {
     return pinnedTasks.map((t) => ({
@@ -332,6 +348,19 @@ export function ContextStudio({ opsDomain = 'finance' }: ContextStudioProps) {
     const origin = window.location.origin && window.location.origin !== 'null' ? window.location.origin : '';
     window.location.assign(`${origin}${opsBasePath}`);
   }, [opsBasePath]);
+
+  const handleStartNewChat = useCallback(() => {
+    const next = new URLSearchParams(searchParams);
+    next.delete('session');
+    next.delete('prompt');
+    next.set('fresh', Date.now().toString());
+    if (threadType === 'workspace') {
+      next.set('thread', 'workspace');
+    } else {
+      next.delete('thread');
+    }
+    setSearchParams(next);
+  }, [searchParams, setSearchParams, threadType]);
 
   const handleInvokeGrowthTool = useCallback(
     async (
@@ -389,10 +418,11 @@ export function ContextStudio({ opsDomain = 'finance' }: ContextStudioProps) {
   return (
     <>
       <WorkspaceContextStudio
+        key={freshToken ? `fresh:${freshToken}` : scopeKey}
         workspace={{
           scopeKey,
           title: activeProfile?.name || 'Stimulir',
-          subtitle: monthKey,
+          subtitle: threadType === 'workspace' ? `${monthKey} · Workspace chat` : monthKey,
           rightControls: (
             <div className="flex items-center gap-2">
               {contextStudioPreview ? (
@@ -403,8 +433,22 @@ export function ContextStudio({ opsDomain = 'finance' }: ContextStudioProps) {
                   Preview
                 </Badge>
               ) : null}
+              <HoverTooltip
+                content="Start a fresh chat in this scope"
+                side="bottom"
+                bubbleClassName="max-w-none whitespace-nowrap"
+              >
+                <button
+                  type="button"
+                  onClick={handleStartNewChat}
+                  aria-label="Start a fresh chat in this scope"
+                  className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-border bg-card text-foreground transition-colors hover:bg-secondary/60"
+                >
+                  <Plus className="h-4 w-4 text-primary" />
+                </button>
+              </HoverTooltip>
               <MonthYearSelector />
-              {opsDomain === 'engineering' ? (
+              {opsDomain === 'engineering' && threadType === 'task' ? (
                 <button
                   type="button"
                   onClick={triggerDevWorkerHandoff}
@@ -425,19 +469,22 @@ export function ContextStudio({ opsDomain = 'finance' }: ContextStudioProps) {
           onSessionCreated: (sessionId) => {
             const next = new URLSearchParams(searchParams);
             next.set('session', sessionId);
+            if (threadType === 'workspace') {
+              next.set('thread', 'workspace');
+            }
             setSearchParams(next, { replace: true });
           },
-          sessionTopicId: taskId,
+          sessionTopicId,
           sessionMetadata: {
             domain: frozenContext?.domain || domainTag,
-            threadType: frozenContext?.threadType || 'task_thread',
+            threadType: frozenContext?.threadType || (threadType === 'workspace' ? 'month_workspace' : 'task_thread'),
             operationType:
               frozenContext?.operationType ||
               (opsDomain === 'engineering' ? 'engineering_delivery' : opsDomain === 'growth' ? 'growth_ops' : 'month_end_close'),
-            modeContext: frozenContext?.mode || (opsDomain === 'engineering' ? 'kanban' : 'swipe'),
+            modeContext: frozenContext?.mode || (threadType === 'workspace' ? undefined : (opsDomain === 'engineering' ? 'kanban' : 'swipe')),
             monthKey,
             contextKey,
-            taskCount: frozenContext?.taskCount ?? (taskId && taskId !== 'unknown-task' ? 1 : 0),
+            taskCount: frozenContext?.taskCount ?? (threadType === 'workspace' ? 0 : (routeTaskId && routeTaskId !== 'unknown-task' ? 1 : 0)),
             businessProfileId: activeProfile?.id,
             businessProfileName: activeProfile?.name,
             businessIndustry: activeProfile?.industry,
@@ -471,7 +518,7 @@ export function ContextStudio({ opsDomain = 'finance' }: ContextStudioProps) {
             <div className="flex items-center justify-between border-b border-border bg-card px-4 py-3">
               <div className="min-w-0">
                 <p className="text-sm font-semibold text-foreground">Developer Worker</p>
-                <p className="text-xs text-muted-foreground truncate">{devWorkerHandoff?.summary || taskId}</p>
+                <p className="text-xs text-muted-foreground truncate">{devWorkerHandoff?.summary || routeTaskId}</p>
               </div>
               <button
                 type="button"

@@ -37,6 +37,7 @@ describe('artifact parser', () => {
   it('normalizes unknown types to markdown', () => {
     expect(toArtifactType('application/unknown')).toBe('text/markdown');
     expect(toArtifactType('application/vnd.ant.react')).toBe('application/vnd.ant.react');
+    expect(toArtifactType('application/vnd.stimulir.finance+json')).toBe('application/vnd.stimulir.finance+json');
   });
 
   it('strips complete artifact markup from visible content', () => {

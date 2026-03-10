@@ -4,7 +4,7 @@
  */
 
 import { useState, useCallback, useEffect, useRef } from 'react';
-import { agentChatApi, createChatStream, simpleChatApi, growthSimpleChatApi, financeChatApi, actionChatApi, autoModeApi, browserModeApi, codeModeApi, SimpleChatMessage } from '../api/agent-chat';
+import { agentChatApi, createChatStream, simpleChatApi, growthSimpleChatApi, financeChatApi, financeActionChatApi, actionChatApi, autoModeApi, browserModeApi, codeModeApi, SimpleChatMessage } from '../api/agent-chat';
 import { formatNotionTargetScope, notionToolsApi, type NotionTarget, type OpsDomainTag } from '../api/notion-tools';
 import type { AutoModeActionProposal, AutoModeResponse, BrowserExecuteResponse, BrowserVncUrlResponse, CodeExecuteResponse } from '../api/agent-chat';
 import type {
@@ -27,6 +27,7 @@ import type { ContextPack } from '../agent-chat/context-pack';
 // Local storage keys for chat history
 const CHAT_SESSIONS_KEY = 'stimulir_chat_sessions';
 const CHAT_MESSAGES_KEY = 'stimulir_chat_messages';
+const FINANCE_ARTIFACT_TYPE = 'application/vnd.stimulir.finance+json' as const;
 
 interface StoredSession {
   id: string;
@@ -137,6 +138,31 @@ function inferArtifactPreferences(
   };
 }
 
+function looksLikeFinanceAttioTaskIntent(message: string, attachments?: ChatAttachment[]): boolean {
+  const text = String(message || '').trim().toLowerCase();
+  if (!text) return false;
+
+  const hasProvider = /\battio\b/.test(text);
+  const hasCreateVerb = /\b(create|add|log|open|make|set up|setup)\b/.test(text);
+  const hasTaskPhrase = /\b(task|follow-up|follow up|todo|action item)\b/.test(text);
+  const mentionsTaskIntent = (hasProvider && hasTaskPhrase) || (hasCreateVerb && hasTaskPhrase) || (hasCreateVerb && hasProvider);
+  if (!mentionsTaskIntent) return false;
+
+  if (!attachments || attachments.length === 0) {
+    return /\battio\b/.test(text);
+  }
+
+  return attachments.some((attachment) => attachment.type === 'task') || /\battio\b/.test(text);
+}
+
+function slugifyArtifactIdentifier(value: string): string {
+  const slug = String(value || 'finance-artifact')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/(^-|-$)/g, '');
+  return slug || 'finance-artifact';
+}
+
 function appendStreamChunk(accumulated: string, incoming: string): string {
   const next = String(incoming || '');
   if (!next) return accumulated;
@@ -230,6 +256,47 @@ function buildArtifactBlock(eventArtifact: {
   const type = eventArtifact.type || 'text/markdown';
   const content = eventArtifact.content || '';
   return `<antArtifact identifier="${identifier}" type="${type}" title="${title}">\n${content}\n</antArtifact>`;
+}
+
+function buildFinanceArtifactBlock(
+  title: string,
+  payload: Record<string, any>,
+  identifier = slugifyArtifactIdentifier(title),
+): string {
+  return buildArtifactBlock({
+    identifier,
+    type: FINANCE_ARTIFACT_TYPE,
+    title,
+    content: JSON.stringify(payload, null, 2),
+  });
+}
+
+function buildAttioPendingConfirmationArtifact(action: ActionProposal): string {
+  return buildFinanceArtifactBlock('Pending approval', {
+    kind: 'pending_confirmation',
+    id: slugifyArtifactIdentifier(`pending-${action.title}`),
+    actionLabel: action.title,
+    summary: action.description,
+    toolName: 'attio',
+    expiresAt: 'when the business owner confirms or cancels',
+  });
+}
+
+function buildAttioActionResultArtifact(
+  action: ActionProposal,
+  status: 'completed' | 'cancelled' | 'failed',
+  detail?: string | null,
+  externalUrl?: string | null,
+): string {
+  return buildFinanceArtifactBlock(`Attio ${status}`, {
+    kind: 'action_result',
+    id: slugifyArtifactIdentifier(`${status}-${action.title}`),
+    status,
+    label: action.title,
+    target: String(action.payload?.company_name || action.payload?.provider || 'attio'),
+    detail: detail || undefined,
+    externalUrl: externalUrl || undefined,
+  });
 }
 
 function composeContentWithArtifact(
@@ -790,13 +857,16 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
       const domain = (String(notionSessionMetadata.domain || 'finance_ops') as OpsDomainTag) || 'finance_ops';
 
       const trimmed = (content || '').trim();
-      const lower = trimmed.toLowerCase();
 
       const currentPendingActions = pendingActionsRef.current || [];
       const hasNotionPending = currentPendingActions.some((a) => String(a.action_type || '').startsWith('notion_'));
       const notionPending = currentPendingActions.find((a) => String(a.action_type || '').startsWith('notion_')) || null;
-      const isConfirm = /^(confirm|yes|yep|ok|okay)\b/i.test(trimmed);
-      const isCancel = /^(cancel|dismiss|no|nope|stop)\b/i.test(trimmed);
+      const financePending =
+        currentPendingActions.length === 1 && String(currentPendingActions[0]?.action_type || '') === 'attio_create_task'
+          ? currentPendingActions[0]
+          : null;
+      const isConfirm = /^(confirm|approve|yes|yep|ok|okay)\b/i.test(trimmed);
+      const isCancel = /^(cancel|dismiss|reject|decline|no|nope|stop)\b/i.test(trimmed);
 
       const appendAssistant = (assistantContent: string) => {
         const msg: ChatMessage = {
@@ -934,6 +1004,23 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
           const res = await executeAction(notionPending);
           if (!res.success) {
             appendAssistant(res.error || 'Failed to execute Notion action.');
+          }
+          setIsLoading(false);
+          return;
+        }
+      }
+
+      if (financePending) {
+        if (isCancel) {
+          setPendingActions((prev) => prev.filter((a) => a !== financePending));
+          appendAssistant(`Cancelled: ${financePending.title}`);
+          setIsLoading(false);
+          return;
+        }
+        if (isConfirm) {
+          const res = await executeAction(financePending);
+          if (!res.success) {
+            appendAssistant(res.error || 'Failed to execute Attio action.');
           }
           setIsLoading(false);
           return;
@@ -1473,6 +1560,10 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
 
       const taskAttachmentCount = (attachments || []).filter((att) => att.type === 'task').length;
       const artifactPreferences = inferArtifactPreferences(content, taskAttachmentCount);
+      const isFinanceChatTurn = transport === 'finance' && initialMode === 'chat';
+      const resolvedArtifactType = isFinanceChatTurn ? undefined : artifactPreferences.artifactType;
+      const resolvedVisualizationRequired = isFinanceChatTurn ? undefined : artifactPreferences.visualizationRequired;
+      const resolvedOutputStyle = isFinanceChatTurn ? undefined : artifactPreferences.outputStyle;
       const sessionMetadata = (currentSession?.context?.metadata || session?.context?.metadata || {}) as Record<string, any>;
       const sessionTopicId = currentSession?.context?.topicId || session?.context?.topicId;
       const sandboxModeRaw = String(sessionMetadata.sandboxMode ?? sessionMetadata.sandbox_mode ?? '').trim();
@@ -1507,9 +1598,11 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
         business_industry: sessionMetadata.businessIndustry,
         chat_session_id: currentSession?.id || session?.id,
         tools_intended: sessionMetadata.toolsIntended,
-        artifact_type: artifactPreferences.artifactType,
-        visualization_required: artifactPreferences.visualizationRequired,
-        output_style: artifactPreferences.outputStyle,
+        ...(resolvedArtifactType ? { artifact_type: resolvedArtifactType } : {}),
+        ...(typeof resolvedVisualizationRequired === 'boolean'
+          ? { visualization_required: resolvedVisualizationRequired }
+          : {}),
+        ...(resolvedOutputStyle ? { output_style: resolvedOutputStyle } : {}),
         task_ids: (attachments || [])
           .filter((att) => att.type === 'task')
           .map((att) => att.id),
@@ -1528,9 +1621,85 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
 
       // Check if we have attachments - use action-aware API for non-chat modes.
       const hasAttachments = attachments && attachments.length > 0;
+      const shouldUseFinanceActionApi =
+        transport === 'finance' &&
+        initialMode === 'chat' &&
+        looksLikeFinanceAttioTaskIntent(content, attachments);
       const shouldUseActionApi = !!hasAttachments && initialMode !== 'chat';
 
-      if (shouldUseActionApi) {
+      if (shouldUseFinanceActionApi) {
+        try {
+          const actionResponse = await financeActionChatApi.chat({
+            messages: conversationRef.current,
+            mode: initialMode,
+            attachments: (attachments || []).map((att) => ({
+              id: att.id,
+              type: att.type,
+              name: att.name,
+              content: att.content,
+            })),
+            context: financeContext,
+          });
+
+          if (actionResponse.success) {
+            accumulatedContent = actionResponse.content || '';
+
+            if (actionResponse.proposed_actions && actionResponse.proposed_actions.length > 0) {
+              setPendingActions(actionResponse.proposed_actions);
+            }
+
+            const completedAssistantMessage: ChatMessage = {
+              ...assistantMessage,
+              content: accumulatedContent,
+              status: 'complete' as MessageStatus,
+            };
+
+            setMessages((prev) => {
+              const withoutStreaming = prev.filter((m) => m.status !== 'streaming');
+              return [...withoutStreaming, completedAssistantMessage];
+            });
+
+            if (accumulatedContent) {
+              conversationRef.current.push({ role: 'assistant', content: accumulatedContent });
+            }
+
+            if (sessionId && sessionId.startsWith('local-') && useSimpleMode) {
+              const existingMessages = getStoredMessages(sessionId);
+              const isFirstResponse = existingMessages.filter((m) => m.role === 'assistant').length === 0;
+              const allMessagesToSave = [...existingMessages, userMessage, completedAssistantMessage];
+              await saveConversationWithGeneratedTitle(
+                sessionId,
+                allMessagesToSave,
+                content,
+                accumulatedContent,
+                isFirstResponse,
+                transport
+              );
+            }
+          } else {
+            throw new Error(actionResponse.error || 'Finance action chat failed');
+          }
+
+          setIsLoading(false);
+          setIsStreaming(false);
+          setStreamingMessageId(null);
+          abortControllerRef.current = null;
+        } catch (err: any) {
+          setError(err.message || 'Finance action chat failed');
+          onError?.(err.message || 'Finance action chat failed');
+          setMessages((prev) =>
+            prev.map((msg) =>
+              msg.id === assistantMsgId
+                ? { ...msg, content: err.message || 'An error occurred', status: 'error' as MessageStatus }
+                : msg
+            )
+          );
+          setIsLoading(false);
+          setIsStreaming(false);
+          setStreamingMessageId(null);
+          abortControllerRef.current = null;
+        }
+      } else if (shouldUseActionApi) {
         // Use action-aware chat API (non-streaming) for messages with attachments
         try {
           const actionResponse = await actionChatApi.chat({
@@ -2323,19 +2492,45 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
         return { success: !!resp.success, message: resp.message, error: resp.error };
       }
 
-      const response = await actionChatApi.executeAction({
-        action,
-        confirmed: true,
-      });
+      const response =
+        actionType === 'attio_create_task'
+          ? await financeActionChatApi.executeAction({
+              action,
+              confirmed: true,
+            })
+          : await actionChatApi.executeAction({
+              action,
+              confirmed: true,
+            });
 
       // Add result message to chat
+      const resultUrl = String(response.result?.url || '').trim();
+      const financeActionArtifact =
+        actionType === 'attio_create_task'
+          ? buildAttioActionResultArtifact(
+              action,
+              response.success ? 'completed' : 'failed',
+              response.success ? (response.message || 'Attio follow-up task created.') : (response.error || 'Attio task creation failed.'),
+              resultUrl || undefined,
+            )
+          : '';
       const resultMessage: ChatMessage = {
         id: `action-result-${Date.now()}`,
         sessionId: session?.id || 'local',
         role: 'assistant',
-        content: response.success
-          ? `Action "${action.title}" executed successfully. ${response.message || ''}`
-          : `Action failed: ${response.error || 'Unknown error'}`,
+        content:
+          actionType === 'attio_create_task'
+            ? [
+                response.success
+                  ? `Action "${action.title}" executed successfully. ${response.message || ''}${resultUrl ? `\n${resultUrl}` : ''}`
+                  : `Action failed: ${response.error || 'Unknown error'}`,
+                financeActionArtifact,
+              ]
+                .filter(Boolean)
+                .join('\n\n')
+            : response.success
+            ? `Action "${action.title}" executed successfully. ${response.message || ''}${resultUrl ? `\n${resultUrl}` : ''}`
+            : `Action failed: ${response.error || 'Unknown error'}`,
         status: 'complete',
         createdAt: new Date().toISOString(),
       };
@@ -2348,6 +2543,21 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
     } catch (err: any) {
       const errorMsg = err?.message || 'Failed to execute action';
       setError(errorMsg);
+      if (String(action.action_type || '') === 'attio_create_task') {
+        const resultMessage: ChatMessage = {
+          id: `action-result-${Date.now()}`,
+          sessionId: session?.id || 'local',
+          role: 'assistant',
+          content: [
+            `Action failed: ${errorMsg}`,
+            buildAttioActionResultArtifact(action, 'failed', errorMsg),
+          ].join('\n\n'),
+          status: 'complete',
+          createdAt: new Date().toISOString(),
+        };
+        setMessages((prev) => [...prev, resultMessage]);
+        setPendingActions((prev) => prev.filter((a) => a !== action));
+      }
       return { success: false, error: errorMsg };
     }
   }, [session]);
@@ -2361,7 +2571,17 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
       id: `action-cancel-${Date.now()}`,
       sessionId: session?.id || 'local',
       role: 'assistant',
-      content: `Action "${action.title}" was cancelled.`,
+      content:
+        action.action_type === 'attio_create_task'
+          ? [
+              `Action "${action.title}" was cancelled.`,
+              buildAttioActionResultArtifact(
+                action,
+                'cancelled',
+                'The finance owner cancelled the Attio follow-up task before execution.',
+              ),
+            ].join('\n\n')
+          : `Action "${action.title}" was cancelled.`,
       status: 'complete',
       createdAt: new Date().toISOString(),
     };

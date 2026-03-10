@@ -64,6 +64,7 @@ PROVIDER_DEFAULTS: Dict[str, Dict[str, bool]] = {
     "xero": {"enabled": True},
     "quickbooks": {"enabled": True},
     "free_agent": {"enabled": True},
+    "truelayer": {"enabled": True},
     "gmail": {"enabled": True},
     "outlook": {"enabled": False},
     "github_mcp": {"enabled": True},

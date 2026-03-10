@@ -7,9 +7,10 @@ interface SwipeAreaProps {
   task: Task;
   onSwipe: (direction: "left" | "right" | "up" | "down") => void;
   onClick?: () => void;
+  allowHorizontalSwipe?: boolean;
 }
 
-export function SwipeArea({ task, onSwipe, onClick }: SwipeAreaProps) {
+export function SwipeArea({ task, onSwipe, onClick, allowHorizontalSwipe = true }: SwipeAreaProps) {
   const x = useMotionValue(0);
   const y = useMotionValue(0);
   const rotate = useTransform(x, [-200, 200], [-15, 15]);
@@ -35,7 +36,7 @@ export function SwipeArea({ task, onSwipe, onClick }: SwipeAreaProps) {
     const absX = Math.abs(offset.x);
     const absY = Math.abs(offset.y);
 
-    if (absX > absY) {
+    if (allowHorizontalSwipe && absX > absY) {
       // Horizontal swipe
       if (offset.x > threshold || (offset.x > 50 && velocity.x > 500)) {
         onSwipe("right");
@@ -55,23 +56,27 @@ export function SwipeArea({ task, onSwipe, onClick }: SwipeAreaProps) {
   return (
     <div className="relative h-full w-full max-w-none flex items-center justify-center">
       {/* Swipe direction indicators (background) */}
-      <motion.div 
-        style={{ opacity: approveOpacity }}
-        className="absolute inset-0 bg-green-500/20 rounded-3xl flex items-center justify-end pr-8 pointer-events-none"
-      >
-        <div className="bg-green-500 text-white p-4 rounded-full">
-          <Check className="w-8 h-8" />
-        </div>
-      </motion.div>
-      
-      <motion.div 
-        style={{ opacity: rejectOpacity }}
-        className="absolute inset-0 bg-red-500/20 rounded-3xl flex items-center justify-start pl-8 pointer-events-none"
-      >
-        <div className="bg-red-500 text-white p-4 rounded-full">
-          <X className="w-8 h-8" />
-        </div>
-      </motion.div>
+      {allowHorizontalSwipe ? (
+        <>
+          <motion.div 
+            style={{ opacity: approveOpacity }}
+            className="absolute inset-0 bg-green-500/20 rounded-3xl flex items-center justify-end pr-8 pointer-events-none"
+          >
+            <div className="bg-green-500 text-white p-4 rounded-full">
+              <Check className="w-8 h-8" />
+            </div>
+          </motion.div>
+          
+          <motion.div 
+            style={{ opacity: rejectOpacity }}
+            className="absolute inset-0 bg-red-500/20 rounded-3xl flex items-center justify-start pl-8 pointer-events-none"
+          >
+            <div className="bg-red-500 text-white p-4 rounded-full">
+              <X className="w-8 h-8" />
+            </div>
+          </motion.div>
+        </>
+      ) : null}
 
       <motion.div 
         style={{ opacity: skipOpacity }}
@@ -96,7 +101,7 @@ export function SwipeArea({ task, onSwipe, onClick }: SwipeAreaProps) {
         <motion.div
           key={task.id}
           style={{ x, y, rotate, opacity: cardOpacity }}
-          drag
+          drag={allowHorizontalSwipe ? true : "y"}
           dragSnapToOrigin
           dragMomentum={false}
           onDragEnd={handleDragEnd}
@@ -120,19 +125,23 @@ export function SwipeArea({ task, onSwipe, onClick }: SwipeAreaProps) {
           </div>
           
           {/* Swipe direction labels on the card */}
-          <motion.div 
-            style={{ opacity: approveOpacity, scale: approveOpacity }}
-            className="absolute top-6 right-6 bg-green-500 text-white font-bold px-4 py-2 rounded-lg rotate-12 shadow-lg pointer-events-none"
-          >
-            APPROVE
-          </motion.div>
-          
-          <motion.div 
-            style={{ opacity: rejectOpacity, scale: rejectOpacity }}
-            className="absolute top-6 left-6 bg-red-500 text-white font-bold px-4 py-2 rounded-lg -rotate-12 shadow-lg pointer-events-none"
-          >
-            REJECT
-          </motion.div>
+          {allowHorizontalSwipe ? (
+            <>
+              <motion.div 
+                style={{ opacity: approveOpacity, scale: approveOpacity }}
+                className="absolute top-6 right-6 bg-green-500 text-white font-bold px-4 py-2 rounded-lg rotate-12 shadow-lg pointer-events-none"
+              >
+                APPROVE
+              </motion.div>
+              
+              <motion.div 
+                style={{ opacity: rejectOpacity, scale: rejectOpacity }}
+                className="absolute top-6 left-6 bg-red-500 text-white font-bold px-4 py-2 rounded-lg -rotate-12 shadow-lg pointer-events-none"
+              >
+                REJECT
+              </motion.div>
+            </>
+          ) : null}
 
           <motion.div 
             style={{ opacity: skipOpacity, scale: skipOpacity }}
@@ -152,8 +161,12 @@ export function SwipeArea({ task, onSwipe, onClick }: SwipeAreaProps) {
 
       {/* Swipe hints (subtle arrows) */}
       <div className="absolute inset-0 pointer-events-none">
-        <div className="absolute left-2 top-1/2 -translate-y-1/2 text-red-300/50 text-2xl">←</div>
-        <div className="absolute right-2 top-1/2 -translate-y-1/2 text-green-300/50 text-2xl">→</div>
+        {allowHorizontalSwipe ? (
+          <>
+            <div className="absolute left-2 top-1/2 -translate-y-1/2 text-red-300/50 text-2xl">←</div>
+            <div className="absolute right-2 top-1/2 -translate-y-1/2 text-green-300/50 text-2xl">→</div>
+          </>
+        ) : null}
         <div className="absolute top-2 left-1/2 -translate-x-1/2 text-gray-300/50 text-2xl">↑</div>
         <div className="absolute bottom-2 left-1/2 -translate-x-1/2 text-[hsl(var(--primary,28_41%_63%))]/40 text-2xl">↓</div>
       </div>

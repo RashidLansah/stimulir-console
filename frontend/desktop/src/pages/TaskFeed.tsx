@@ -4,6 +4,7 @@ import { Task } from '@/components/tasks/TaskCard';
 import apiClient from '@/lib/api/client';
 import { useAuth } from '@/lib/auth/auth-context';
 import { useBusiness } from '@/lib/business-context';
+import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
 import { Check, X, MessageSquare, SkipForward, Filter } from 'lucide-react';
 
 const VISIBILITY_RESUME_REFRESH_MS = 60_000;
@@ -14,6 +15,9 @@ export function TaskFeed() {
   const lastVisibleFetchAtRef = useRef(0);
   const { session } = useAuth();
   const { activeProfile } = useBusiness();
+  const { getFeature } = useBusinessAiAccess({ businessProfileId: activeProfile?.id ?? null });
+  const quickValidationFeature = getFeature('quick_validation');
+  const quickValidationEnabled = quickValidationFeature ? Boolean(quickValidationFeature.accessible) : true;
 
 
 
@@ -208,6 +212,7 @@ export function TaskFeed() {
           key={currentTask.id}
           task={currentTask}
           onSwipe={(dir) => handleSwipe(currentTask.id, dir)}
+          allowHorizontalSwipe={quickValidationEnabled}
         />
       </div>
 

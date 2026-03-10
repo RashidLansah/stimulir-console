@@ -109,6 +109,18 @@ output "secrets_manager_secret_arns" {
   value = module.secrets_manager.secret_arns
 }
 
+output "finance_secret_name" {
+  value = "${local.name_prefix}/backend/finance"
+}
+
+output "finance_secret_arn" {
+  value = try(module.secrets_manager.secret_arns["backend/finance"], null)
+}
+
+output "business_integration_secret_prefix" {
+  value = "${local.name_prefix}/${var.business_integration_secret_prefix}"
+}
+
 output "mail_secret_arn" {
   value = try(module.secrets_manager.secret_arns["backend/mail"], null)
 }

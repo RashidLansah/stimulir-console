@@ -1,0 +1,72 @@
+[
+  {
+    "event": "user_registered",
+    "description": "A new user account is created for the first time (first sync to local DB). Marks top of the onboarding funnel.",
+    "file": "backend/app/api/v1/users.py"
+  },
+  {
+    "event": "user_synced",
+    "description": "An existing user syncs their Supabase identity to the local database (login event). Used to track active sessions.",
+    "file": "backend/app/api/v1/users.py"
+  },
+  {
+    "event": "user_approved",
+    "description": "An admin approves a pending user signup. Critical activation step in the onboarding funnel.",
+    "file": "backend/app/api/v1/admin.py"
+  },
+  {
+    "event": "task_verified",
+    "description": "A human verifier approves or rejects a task (approve/reject/needs_context decision). Core conversion event — measures human-in-the-loop throughput.",
+    "file": "backend/app/api/v1/tasks.py"
+  },
+  {
+    "event": "task_created",
+    "description": "A new task is manually created via the API. Tracks inbound task volume from direct creation (not webhook/sync).",
+    "file": "backend/app/api/v1/tasks.py"
+  },
+  {
+    "event": "context_response_submitted",
+    "description": "A user submits additional context in response to a context request on a task. Indicates engagement depth and task resolution effort.",
+    "file": "backend/app/api/v1/context.py"
+  },
+  {
+    "event": "integration_connected",
+    "description": "A third-party integration (Xero, QuickBooks, etc.) is successfully connected via OAuth. Key activation milestone for the accounting workflow.",
+    "file": "backend/app/api/v1/integrations.py"
+  },
+  {
+    "event": "integration_disconnected",
+    "description": "A user disconnects an integration. Churn signal for integration usage.",
+    "file": "backend/app/api/v1/integrations.py"
+  },
+  {
+    "event": "integration_resync_triggered",
+    "description": "A manual resync of an integration is triggered by the user. Indicates data freshness demand.",
+    "file": "backend/app/api/v1/integrations.py"
+  },
+  {
+    "event": "business_profile_created",
+    "description": "A new business profile is created. Marks account setup completion — a key activation event.",
+    "file": "backend/app/api/v1/business_profiles.py"
+  },
+  {
+    "event": "member_invited",
+    "description": "A team member is invited or added to a business profile. Tracks team growth and collaboration adoption.",
+    "file": "backend/app/api/v1/business_profiles.py"
+  },
+  {
+    "event": "billing_checkout_started",
+    "description": "A billing checkout session is initiated. Top of the payment conversion funnel.",
+    "file": "backend/app/api/v1/billing.py"
+  },
+  {
+    "event": "billing_subscription_attached",
+    "description": "A subscription product is attached to a business profile (free attach/upgrade). Revenue event.",
+    "file": "backend/app/api/v1/billing.py"
+  },
+  {
+    "event": "billing_subscription_cancelled",
+    "description": "A subscription is cancelled. Direct churn signal.",
+    "file": "backend/app/api/v1/billing.py"
+  }
+]

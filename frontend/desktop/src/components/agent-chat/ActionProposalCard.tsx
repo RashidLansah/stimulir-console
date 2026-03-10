@@ -20,6 +20,7 @@ import {
   MessageSquare,
   FileText,
   Sparkles,
+  ListTodo,
 } from 'lucide-react';
 import type { ActionProposal, ActionType } from '@/lib/types/agent-chat';
 
@@ -48,6 +49,7 @@ const ACTION_CONFIG: Record<ActionType, { icon: React.ElementType; color: string
   dismiss_signal: { icon: X, color: 'text-red-500', label: 'Dismiss Signal' },
   generate_artifact: { icon: FileText, color: 'text-purple-500', label: 'Generate Content' },
   update_playbook: { icon: Sparkles, color: 'text-amber-500', label: 'Update Playbook' },
+  attio_create_task: { icon: ListTodo, color: 'text-neutral-700', label: 'Attio Follow-up Task' },
 
   notion_create_page: { icon: FileText, color: 'text-neutral-700', label: 'Notion: Create Page' },
   notion_append_blocks: { icon: MessageSquare, color: 'text-neutral-700', label: 'Notion: Append Blocks' },
@@ -124,6 +126,32 @@ export function ActionProposalCard({ action, onConfirm, onCancel, disabled }: Ac
             )}
             {payload.to_stage && (
               <div><span className="text-muted-foreground">To:</span> {payload.to_stage}</div>
+            )}
+          </div>
+        );
+
+      case 'attio_create_task':
+        return (
+          <div className="space-y-2 text-sm">
+            {payload.company_name && (
+              <div>
+                <span className="text-muted-foreground">Company:</span> {payload.company_name}
+              </div>
+            )}
+            {payload.title && (
+              <div>
+                <span className="text-muted-foreground">Task:</span> {payload.title}
+              </div>
+            )}
+            {payload.due_in_days && (
+              <div>
+                <span className="text-muted-foreground">Due in:</span> {payload.due_in_days} day{Number(payload.due_in_days) === 1 ? '' : 's'}
+              </div>
+            )}
+            {payload.source_task_summary && (
+              <div className="mt-2 p-2 bg-secondary/50 rounded text-xs whitespace-pre-wrap max-h-32 overflow-y-auto">
+                {String(payload.source_task_summary).slice(0, 240)}
+              </div>
             )}
           </div>
         );

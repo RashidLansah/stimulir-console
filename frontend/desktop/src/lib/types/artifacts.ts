@@ -3,7 +3,8 @@ export type ArtifactType =
   | 'text/html'
   | 'application/vnd.ant.react'
   | 'image/svg+xml'
-  | 'application/vnd.ant.mermaid';
+  | 'application/vnd.ant.mermaid'
+  | 'application/vnd.stimulir.finance+json';
 
 export interface ArtifactVersionSnapshot {
   version: number;

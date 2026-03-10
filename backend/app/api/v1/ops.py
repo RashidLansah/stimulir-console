@@ -21,6 +21,24 @@ from app.models.task import Task
 router = APIRouter()
 
 
+def _has_requested_business_scope(
+    request: Request,
+    x_business_profile_id: Optional[str],
+    business_profile_id: Optional[UUID],
+) -> bool:
+    return bool(
+        str(request.query_params.get("business_profile_id") or "").strip()
+        or str(x_business_profile_id or "").strip()
+        or str(business_profile_id or "").strip()
+    )
+
+
+def _should_ignore_bootstrap_scope_error(exc: HTTPException, *, has_requested_scope: bool) -> bool:
+    if not has_requested_scope:
+        return False
+    return exc.status_code in {400, 403, 404, 409, 422}
+
+
 class OpsBootstrapTaskPageOut(BaseModel):
     skip: int
     limit: int
@@ -123,14 +141,24 @@ async def get_ops_bootstrap(
     - AI access for active profile,
     - first page of tasks for active profile.
     """
-    scope = await resolve_authorized_business_scope(
-        db=db,
-        current_user=current_user,
-        request=request,
-        x_business_profile_id=x_business_profile_id,
-        required=False,
-        context="ops bootstrap",
+    has_requested_scope = _has_requested_business_scope(
+        request,
+        x_business_profile_id,
+        business_profile_id,
     )
+    try:
+        scope = await resolve_authorized_business_scope(
+            db=db,
+            current_user=current_user,
+            request=request,
+            x_business_profile_id=x_business_profile_id,
+            required=False,
+            context="ops bootstrap",
+        )
+    except HTTPException as exc:
+        if not _should_ignore_bootstrap_scope_error(exc, has_requested_scope=has_requested_scope):
+            raise
+        scope = None
     profiles, active_profile_id = await _resolve_bootstrap_profile(
         db=db,
         current_user=current_user,

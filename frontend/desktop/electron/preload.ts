@@ -9,5 +9,12 @@ contextBridge.exposeInMainWorld('electron', {
       return () => ipcRenderer.removeListener(channel, subscription)
     },
   },
+  chooseWorkspace: () => ipcRenderer.invoke('desktop:choose-workspace'),
+  openFullDiskAccessSettings: () => ipcRenderer.invoke('desktop:open-full-disk-access-settings'),
+  getVoiceDependencyStatus: () => ipcRenderer.invoke('desktop:voice-dependencies-status'),
+  prepareVoiceDependencies: () => ipcRenderer.invoke('desktop:prepare-voice-dependencies'),
+  getMicrophoneAccessStatus: () => ipcRenderer.invoke('desktop:microphone-access-status'),
+  ensureMicrophoneAccess: () => ipcRenderer.invoke('desktop:ensure-microphone-access'),
+  speakVoiceText: (text: string) => ipcRenderer.invoke('desktop:voice-speak', text),
+  stopVoiceTextPlayback: () => ipcRenderer.invoke('desktop:voice-stop-speaking'),
 })
-

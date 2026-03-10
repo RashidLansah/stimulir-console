@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 """Finance/Accounting chat endpoints isolated from growth engine routes."""
 
 import json
@@ -5,18 +7,33 @@ import inspect
 import logging
 import os
 import re
+from datetime import datetime
 from typing import Any, Dict, List, Optional
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Header, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
+from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import deps
 from app.api.business_scope import resolve_authorized_business_scope
 from app.core.database import get_db
+from app.models.agent_actions import AgentAction, ActionStatus
+from app.models.finance_oauth import FinanceOAuthConnection
+from app.models.integration import ConnectionStatus
+from app.models.task import Task
 from app.services.growth_llm import get_growth_llm
+from app.services.agent_collaboration import execute_action
+from app.services.finance_integrations.attio_client import AttioClientError, get_business_attio_client
+from app.services.finance_integrations.stripe_client import (
+    StripeBalanceSnapshot,
+    StripeChargeSummary,
+    StripeDataClientError,
+    StripeInvoiceSummary,
+    get_business_stripe_client,
+)
 from app.services.persona_router import PersonaSelection, select_persona
 from app.services.trace_logger import ChatTraceLogger
 from app.services.prompt_assembly import assemble_prompt
@@ -100,6 +117,1277 @@ def _context_with_task_ids_from_pins(
         ctx["task_ids"] = pinned_ids
     return ctx
 
+
+ATTIO_TASK_INTENT_PATTERNS = [
+    re.compile(r"\battio\b.*\b(task|follow[- ]?up|todo|action item)\b", re.IGNORECASE),
+    re.compile(r"\b(create|add|log|open|make|set up|setup)\b.*\b(attio)\b", re.IGNORECASE),
+    re.compile(r"\b(create|add|log|open|make|set up|setup)\b.*\b(task|follow[- ]?up|todo|action item)\b", re.IGNORECASE),
+]
+
+GENERIC_COMPANY_REFERENCES = {
+    "this customer",
+    "this client",
+    "this company",
+    "this business",
+    "this vendor",
+    "this supplier",
+    "the company",
+    "the client",
+    "the vendor",
+    "the supplier",
+}
+
+
+def _looks_like_attio_followup_request(message: str) -> bool:
+    text = str(message or "").strip()
+    if not text:
+        return False
+    return any(pattern.search(text) for pattern in ATTIO_TASK_INTENT_PATTERNS)
+
+
+def _parse_action_attachment_content(attachment: ActionChatAttachment) -> Dict[str, Any]:
+    if not attachment.content:
+        return {}
+    try:
+        parsed = json.loads(attachment.content)
+    except Exception:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _extract_due_in_days(message: str) -> int:
+    lower = str(message or "").lower()
+    explicit = re.search(r"\bin\s+(\d{1,2})\s+days?\b", lower)
+    if explicit:
+        return max(1, min(30, int(explicit.group(1))))
+    if "tomorrow" in lower or "today" in lower:
+        return 1
+    if "next week" in lower:
+        return 7
+    if "this week" in lower:
+        return 3
+    return 3
+
+
+def _extract_target_candidate(
+    message: str,
+    attachments: Optional[List[ActionChatAttachment]],
+) -> tuple[Optional[str], Optional[Dict[str, Any]], Optional[str]]:
+    text = str(message or "").strip()
+    explicit_patterns = [
+        r"\bfor\s+([A-Za-z0-9][A-Za-z0-9&.,'’\- ]{1,80})",
+        r"\bwith\s+([A-Za-z0-9][A-Za-z0-9&.,'’\- ]{1,80})",
+        r"\bto\s+([A-Za-z0-9][A-Za-z0-9&.,'’\- ]{1,80})",
+    ]
+
+    for pattern in explicit_patterns:
+        match = re.search(pattern, text, re.IGNORECASE)
+        if not match:
+            continue
+        candidate = re.split(r"\b(?:about|regarding|by|next week|tomorrow|today|please)\b", match.group(1), maxsplit=1, flags=re.IGNORECASE)[0]
+        normalized = " ".join(candidate.split()).strip(" .,")
+        if normalized and normalized.lower() not in GENERIC_COMPANY_REFERENCES:
+            return normalized, None, None
+
+    for attachment in attachments or []:
+        if attachment.type != "task":
+            continue
+        payload = _parse_action_attachment_content(attachment)
+        for key in ("company_domain", "companyDomain", "domain", "vendor_domain"):
+            value = str(payload.get(key) or "").strip()
+            if value:
+                return value, payload, attachment.id
+        for key in ("company_name", "companyName", "vendor", "vendor_name", "contact_name", "payee"):
+            value = str(payload.get(key) or "").strip()
+            if value:
+                return value, payload, attachment.id
+
+    return None, None, None
+
+
+def _derive_followup_title(message: str, company_name: str, source_task: Optional[Dict[str, Any]]) -> str:
+    quoted = re.search(r'"([^"]{4,140})"', message)
+    if quoted:
+        return " ".join(quoted.group(1).split()).strip()
+
+    about_match = re.search(r"\babout\s+(.+)$", message, re.IGNORECASE)
+    if about_match:
+        topic = re.split(r"\b(?:by|next week|tomorrow|today|please)\b", about_match.group(1), maxsplit=1, flags=re.IGNORECASE)[0]
+        cleaned_topic = " ".join(topic.split()).strip(" .")
+        if cleaned_topic:
+            return f"Follow up with {company_name} about {cleaned_topic[:96]}"
+
+    if source_task:
+        summary = str(source_task.get("summary") or "").strip()
+        if summary:
+            return f"Follow up with {company_name} on {summary[:96]}"
+        description = str(source_task.get("description") or "").strip()
+        if description:
+            return f"Follow up with {company_name} on {description[:96]}"
+
+    return f"Follow up with {company_name}"
+
+
+async def _build_attio_followup_proposal(
+    *,
+    db: AsyncSession,
+    business_profile_id: UUID,
+    message: str,
+    attachments: Optional[List[ActionChatAttachment]],
+    context: Optional[Dict[str, Any]],
+) -> tuple[Optional[ActionProposal], str]:
+    if not _looks_like_attio_followup_request(message):
+        return None, "Ask me to create an Attio follow-up task and I will prepare it for approval."
+
+    target_candidate, source_task, source_task_id = _extract_target_candidate(message, attachments)
+    if not target_candidate:
+        return None, "I need a company name/domain or a pinned finance task with vendor context before I can stage an Attio follow-up task."
+
+    client = await get_business_attio_client(db, business_profile_id=business_profile_id)
+    company = await client.lookup_company(target_candidate)
+    due_in_days = _extract_due_in_days(message)
+    title = _derive_followup_title(message, company.name, source_task)
+    source_summary = str((source_task or {}).get("summary") or "").strip()
+    description = f"Create an Attio follow-up task for {company.name}"
+    if source_summary:
+        description = f"{description} based on the pinned finance task: {source_summary[:120]}"
+
+    payload: Dict[str, Any] = {
+        "provider": "attio",
+        "business_profile_id": str(business_profile_id),
+        "record_id": company.record_id,
+        "company_name": company.name,
+        "company_domain": company.domain,
+        "title": title,
+        "due_in_days": due_in_days,
+    }
+    if source_task_id:
+        payload["source_task_id"] = source_task_id
+    if source_summary:
+        payload["source_task_summary"] = source_summary
+    if context and context.get("chat_session_id"):
+        payload["chat_session_id"] = context["chat_session_id"]
+
+    proposal = ActionProposal(
+        action_type="attio_create_task",
+        title=f"Create Attio follow-up task for {company.name}",
+        description=description,
+        target_type="crm_company",
+        target_id=company.record_id,
+        payload=payload,
+        confidence=0.91,
+        reasoning=f"Attio company match resolved to {company.name}. The finance context indicates a follow-up should be logged and routed through approval before writing to CRM.",
+    )
+    response_text = f"I found {company.name} in Attio and prepared a follow-up task for approval. Confirm to create it in the connected CRM workspace."
+    return proposal, response_text
+
+
+def _serialize_finance_ui_artifact(identifier: str, title: str, payload: Dict[str, Any]) -> str:
+    return _serialize_artifact_block(
+        {
+            "identifier": identifier,
+            "title": title,
+            "type": FINANCE_TYPED_ARTIFACT_TYPE,
+            "content": json.dumps(payload, indent=2),
+        }
+    )
+
+
+def _detect_finance_fixture_intent(prompt: str) -> Optional[str]:
+    text = str(prompt or "").strip()
+    if not text:
+        return None
+
+    for intent, patterns in FINANCE_FIXTURE_INTENT_PATTERNS:
+        if any(pattern.search(text) for pattern in patterns):
+            return intent
+    return None
+
+
+def _shift_year_month(year: int, month: int, offset: int) -> tuple[int, int]:
+    raw = (year * 12) + (month - 1) + offset
+    return raw // 12, (raw % 12) + 1
+
+
+def _month_window(month_key: Optional[str]) -> tuple[datetime, datetime]:
+    text = str(month_key or "").strip()
+    if re.fullmatch(r"\d{4}-\d{2}", text):
+        year = int(text[:4])
+        month = int(text[5:7])
+    else:
+        now = datetime.utcnow()
+        year = now.year
+        month = now.month
+
+    start = datetime(year, month, 1)
+    end_year, end_month = _shift_year_month(year, month, 1)
+    end = datetime(end_year, end_month, 1)
+    return start, end
+
+
+def _trend_months(month_key: Optional[str], periods: int = 3) -> List[Dict[str, Any]]:
+    anchor_start, _ = _month_window(month_key)
+    months: List[Dict[str, Any]] = []
+    for offset in range(periods - 1, -1, -1):
+        year, month = _shift_year_month(anchor_start.year, anchor_start.month, -offset)
+        start = datetime(year, month, 1)
+        end_year, end_month = _shift_year_month(year, month, 1)
+        months.append(
+            {
+                "key": f"{year:04d}-{month:02d}",
+                "label": start.strftime("%b"),
+                "start": start,
+                "end": datetime(end_year, end_month, 1),
+            }
+        )
+    return months
+
+
+def _minor_to_major(amount_minor: int | float) -> float:
+    return round(float(amount_minor or 0) / 100.0, 2)
+
+
+def _format_minor_currency(amount_minor: int | float, currency: str) -> str:
+    symbol = _currency_symbol(currency)
+    major = _minor_to_major(amount_minor)
+    return f"{symbol}{major:,.2f}" if symbol in {"£", "$", "€"} else f"{symbol}{major:,.2f}".strip()
+
+
+def _format_timestamp_label(value: datetime | None) -> str:
+    if value is None:
+        return "Recent"
+    return value.strftime("%d %b")
+
+
+def _pick_primary_currency(
+    *,
+    charges: List[StripeChargeSummary],
+    invoices: List[StripeInvoiceSummary],
+    balance: StripeBalanceSnapshot,
+) -> str:
+    counts: Dict[str, int] = {}
+    for item in charges:
+        counts[item.currency] = counts.get(item.currency, 0) + 1
+    for item in invoices:
+        counts[item.currency] = counts.get(item.currency, 0) + 1
+    for currency, amount in balance.available.items():
+        counts[currency] = counts.get(currency, 0) + (2 if amount else 1)
+    for currency, amount in balance.pending.items():
+        counts[currency] = counts.get(currency, 0) + (1 if amount else 0)
+    if not counts:
+        return "GBP"
+    return max(counts.items(), key=lambda item: (item[1], item[0] == "GBP"))[0]
+
+
+def _invoice_source_label(reason: Optional[str]) -> str:
+    value = str(reason or "").strip().lower()
+    if value in {"subscription_cycle", "subscription_create", "subscription_threshold"}:
+        return "Subscriptions"
+    if value in {"manual", "quote_accept"}:
+        return "Manual invoices"
+    if value in {"upcoming", "automatic_pending_invoice_item_invoice"}:
+        return "Scheduled billing"
+    if value in {"subscription_update"}:
+        return "Expansion"
+    return "Other"
+
+
+def _extract_pinned_company_candidate(pinned_tasks: List[Dict[str, Any]]) -> Optional[str]:
+    for task in pinned_tasks:
+        if not isinstance(task, dict):
+            continue
+        for key in ("company_domain", "vendor_domain", "domain"):
+            value = str(task.get(key) or "").strip()
+            if value:
+                return value
+        for key in ("company_name", "vendor", "vendor_name", "payee", "supplier"):
+            value = str(task.get(key) or "").strip()
+            if value and value.lower() not in GENERIC_COMPANY_REFERENCES:
+                return value
+    return None
+
+
+def _extract_task_finance_fields(task: Task) -> Dict[str, Any]:
+    extracted = task.extracted_data if isinstance(task.extracted_data, dict) else {}
+    amount = (
+        _coerce_float(extracted.get("amount"))
+        or _coerce_float(extracted.get("gross_amount"))
+        or _coerce_float(extracted.get("total"))
+        or _coerce_float(extracted.get("amount_value"))
+    )
+    currency = (
+        str(extracted.get("currency") or extracted.get("invoice_currency") or "").strip().upper() or None
+    )
+    vendor = (
+        str(
+            extracted.get("vendor")
+            or extracted.get("vendor_name")
+            or extracted.get("payee")
+            or extracted.get("supplier")
+            or extracted.get("company_name")
+            or ""
+        ).strip()
+        or None
+    )
+    reference = (
+        str(extracted.get("ref") or extracted.get("reference") or extracted.get("invoice_number") or "").strip()
+        or str(task.id)
+    )
+    confidence = task.confidence_score
+    if confidence is None:
+        confidence = _coerce_float(extracted.get("confidence"))
+    return {
+        "amount": amount,
+        "currency": currency,
+        "vendor": vendor,
+        "reference": reference,
+        "confidence": confidence,
+        "domain": str(extracted.get("company_domain") or extracted.get("vendor_domain") or extracted.get("domain") or "").strip() or None,
+    }
+
+
+def _task_timeline_item(task: Task) -> Dict[str, str]:
+    fields = _extract_task_finance_fields(task)
+    status = _normalize_status_key(str(task.status or "unknown"))
+    label = str(task.summary or fields["vendor"] or "Finance task").strip()
+    detail_bits = [status.replace("_", " ")]
+    if fields["amount"] is not None:
+        detail_bits.append(
+            f"{_currency_symbol(fields['currency'])}{float(fields['amount']):,.2f}".strip()
+        )
+    if fields["vendor"] and fields["vendor"] not in label:
+        detail_bits.append(fields["vendor"])
+    return {
+        "label": label[:88],
+        "detail": " · ".join(bit for bit in detail_bits if bit),
+        "timestamp": _format_timestamp_label(task.created_at),
+    }
+
+
+async def _build_revenue_summary_turn(
+    *,
+    stripe_client: Any,
+    month_key: Optional[str],
+) -> Optional[tuple[str, List[Dict[str, Any]]]]:
+    months = _trend_months(month_key, periods=3)
+    start_at = months[0]["start"]
+    invoices = await stripe_client.list_recent_invoices(start_at=start_at, limit=120)
+    charges = await stripe_client.list_recent_charges(start_at=start_at, limit=120)
+    balance = await stripe_client.retrieve_balance()
+    if not invoices and not charges:
+        return None
+
+    currency = _pick_primary_currency(charges=charges, invoices=invoices, balance=balance)
+    billed_by_month = {month["key"]: 0 for month in months}
+    collected_by_month = {month["key"]: 0 for month in months}
+
+    for invoice in invoices:
+        if invoice.currency != currency:
+            continue
+        month_key_for_invoice = invoice.created_at.strftime("%Y-%m")
+        if month_key_for_invoice in billed_by_month:
+            billed_by_month[month_key_for_invoice] += int(invoice.total or 0)
+
+    for charge in charges:
+        if charge.currency != currency:
+            continue
+        month_key_for_charge = charge.created_at.strftime("%Y-%m")
+        if month_key_for_charge in collected_by_month:
+            collected_by_month[month_key_for_charge] += int(charge.amount_captured or charge.amount or 0)
+
+    current_month = months[-1]["key"]
+    current_label = months[-1]["label"]
+    current_billed = billed_by_month.get(current_month, 0)
+    current_collected = collected_by_month.get(current_month, 0)
+    open_exposure = sum(
+        int(invoice.amount_remaining or 0)
+        for invoice in invoices
+        if invoice.currency == currency and int(invoice.amount_remaining or 0) > 0
+    )
+    available_balance = int(balance.available.get(currency) or 0)
+
+    if current_billed <= 0 and current_collected <= 0 and open_exposure <= 0 and available_balance <= 0:
+        return None
+
+    collection_gap = current_billed - current_collected
+    if current_billed > 0 and collection_gap > max(int(current_billed * 0.2), 50_000):
+        stance = "Collections are trailing billed revenue and need active follow-up."
+    elif open_exposure > max(int(current_billed * 0.35), 25_000):
+        stance = "Revenue is landing, but open invoice exposure is still building behind it."
+    else:
+        stance = "Revenue is landing cleanly through Stripe and collections are broadly keeping pace."
+
+    business_stake = (
+        f"{_format_minor_currency(current_billed, currency)} billed and "
+        f"{_format_minor_currency(current_collected, currency)} collected in {current_label}; "
+        f"open exposure sits at {_format_minor_currency(open_exposure, currency)}."
+    )
+    confidence_reason = (
+        "Based on live Stripe invoices, charges, and balance data from the connected revenue account."
+    )
+    next_action = (
+        "Keep pressure on overdue invoices if collections stay below billed revenue for a second consecutive month."
+        if collection_gap > 0
+        else "Publish the current revenue run-rate and continue monitoring the open invoice tail."
+    )
+
+    timeline_items: List[Dict[str, str]] = []
+    latest_invoices = sorted(
+        [invoice for invoice in invoices if invoice.currency == currency],
+        key=lambda item: item.created_at,
+        reverse=True,
+    )[:3]
+    for invoice in latest_invoices:
+        detail = (
+            f"Invoice {invoice.status} at {_format_minor_currency(invoice.total, currency)}"
+        )
+        if int(invoice.amount_remaining or 0) > 0:
+            detail = (
+                f"Invoice {invoice.status} with "
+                f"{_format_minor_currency(invoice.amount_remaining, currency)} remaining"
+            )
+        timeline_items.append(
+            {
+                "label": invoice.customer_name or invoice.invoice_id,
+                "detail": detail,
+                "timestamp": _format_timestamp_label(invoice.due_at or invoice.created_at),
+            }
+        )
+
+    artifacts = [
+        {
+            "identifier": "revenue-live-kpi-billed",
+            "title": "Monthly billed",
+            "payload": {
+                "kind": "kpi",
+                "id": "stripe-monthly-billed",
+                "label": "Monthly billed",
+                "value": _format_minor_currency(current_billed, currency),
+                "trend": "up" if current_billed >= current_collected else "flat",
+                "delta": f"{current_label} billed revenue",
+                "footnote": "Live Stripe invoice totals for the selected accounting window.",
+            },
+        },
+        {
+            "identifier": "revenue-live-kpi-collected",
+            "title": "Cash collected",
+            "payload": {
+                "kind": "kpi",
+                "id": "stripe-cash-collected",
+                "label": "Cash collected",
+                "value": _format_minor_currency(current_collected, currency),
+                "trend": "up" if current_collected >= current_billed else "down",
+                "delta": f"{current_label} charge collections",
+                "footnote": "Live Stripe charge capture totals for the selected accounting window.",
+            },
+        },
+        {
+            "identifier": "revenue-live-kpi-balance",
+            "title": "Available balance",
+            "payload": {
+                "kind": "kpi",
+                "id": "stripe-available-balance",
+                "label": "Available balance",
+                "value": _format_minor_currency(available_balance, currency),
+                "trend": "flat",
+                "delta": "Stripe available balance",
+                "footnote": "Available balance on the connected Stripe account.",
+            },
+        },
+        {
+            "identifier": "revenue-live-trend",
+            "title": "Revenue trend",
+            "payload": {
+                "kind": "chart",
+                "id": "stripe-revenue-trend",
+                "title": "Billed vs collected",
+                "subtitle": "Live Stripe revenue flow across the latest three accounting months",
+                "chartType": "line",
+                "xKey": "month",
+                "series": [
+                    {"key": "billed", "label": "Billed", "color": "hsl(var(--chat-accent))"},
+                    {"key": "collected", "label": "Collected", "color": "hsl(var(--foreground))"},
+                ],
+                "data": [
+                    {
+                        "month": month["label"],
+                        "billed": _minor_to_major(billed_by_month.get(month["key"], 0)),
+                        "collected": _minor_to_major(collected_by_month.get(month["key"], 0)),
+                    }
+                    for month in months
+                ],
+            },
+        },
+        {
+            "identifier": "revenue-live-timeline",
+            "title": "Recent revenue events",
+            "payload": {
+                "kind": "timeline",
+                "id": "stripe-revenue-events",
+                "title": "Recent Stripe revenue events",
+                "items": timeline_items or [
+                    {
+                        "label": "Revenue sync ready",
+                        "detail": "Stripe is connected but there are no recent invoice events in the visible window.",
+                        "timestamp": "Now",
+                    }
+                ],
+            },
+        },
+    ]
+    chat = f"{stance} {business_stake} Confidence reason: {confidence_reason} Next action: {next_action}"
+    return chat, artifacts
+
+
+async def _build_revenue_breakdown_turn(
+    *,
+    stripe_client: Any,
+    month_key: Optional[str],
+) -> Optional[tuple[str, List[Dict[str, Any]]]]:
+    months = _trend_months(month_key, periods=1)
+    current_month = months[-1]["key"]
+    start_at = months[-1]["start"]
+    invoices = await stripe_client.list_recent_invoices(start_at=start_at, limit=120)
+    balance = await stripe_client.retrieve_balance()
+    if not invoices:
+        return None
+
+    currency = _pick_primary_currency(charges=[], invoices=invoices, balance=balance)
+    current_invoices = [
+        invoice for invoice in invoices if invoice.currency == currency and invoice.created_at.strftime("%Y-%m") == current_month
+    ]
+    if not current_invoices:
+        current_invoices = [invoice for invoice in invoices if invoice.currency == currency]
+    if not current_invoices:
+        return None
+
+    totals_by_source: Dict[str, int] = {}
+    for invoice in current_invoices:
+        source = _invoice_source_label(invoice.billing_reason)
+        totals_by_source[source] = totals_by_source.get(source, 0) + int(invoice.total or 0)
+
+    ordered_sources = sorted(totals_by_source.items(), key=lambda item: item[1], reverse=True)
+    total_revenue = sum(totals_by_source.values())
+    primary_source, primary_source_value = ordered_sources[0]
+    share = (primary_source_value / total_revenue) * 100 if total_revenue else 0.0
+
+    stance = f"{primary_source} is carrying most of the visible revenue mix in Stripe."
+    business_stake = (
+        f"{primary_source} contributes {_format_minor_currency(primary_source_value, currency)} "
+        f"({share:.0f}% of visible billed revenue) in the selected month."
+    )
+    confidence_reason = "Based on live Stripe invoice totals grouped by billing reason on the connected revenue account."
+    next_action = "Watch for concentration risk if manual invoices start carrying a larger share of billed revenue."
+
+    artifacts = [
+        {
+            "identifier": "revenue-breakdown-live-chart",
+            "title": "Revenue breakdown",
+            "payload": {
+                "kind": "chart",
+                "id": "stripe-revenue-breakdown",
+                "title": "Revenue mix by source",
+                "subtitle": "Live Stripe invoice totals grouped by billing reason",
+                "chartType": "bar",
+                "xKey": "source",
+                "series": [
+                    {"key": "amount", "label": "Amount", "color": "hsl(var(--chat-accent))"},
+                ],
+                "data": [
+                    {"source": label, "amount": _minor_to_major(amount)}
+                    for label, amount in ordered_sources
+                ],
+            },
+        },
+        {
+            "identifier": "revenue-breakdown-live-kpi",
+            "title": "Primary source share",
+            "payload": {
+                "kind": "kpi",
+                "id": "stripe-primary-source-share",
+                "label": "Primary source share",
+                "value": f"{share:.1f}%",
+                "trend": "flat",
+                "delta": primary_source,
+                "footnote": "Share of billed revenue carried by the largest live Stripe source bucket.",
+            },
+        },
+    ]
+    chat = f"{stance} {business_stake} Confidence reason: {confidence_reason} Next action: {next_action}"
+    return chat, artifacts
+
+
+async def _load_attio_invoice_timeline(
+    *,
+    db: AsyncSession,
+    business_profile_id: UUID,
+    pinned_tasks: List[Dict[str, Any]],
+) -> List[Dict[str, str]]:
+    candidate = _extract_pinned_company_candidate(pinned_tasks)
+    if not candidate:
+        return []
+    try:
+        attio_client = await get_business_attio_client(db, business_profile_id=business_profile_id)
+        company = await attio_client.lookup_company(candidate)
+        company_tasks = await attio_client.list_company_tasks(record_id=company.record_id, limit=3)
+    except AttioClientError:
+        return []
+
+    items: List[Dict[str, str]] = []
+    for task in company_tasks:
+        detail = "Completed CRM follow-up" if task.is_completed else "Open CRM follow-up"
+        if task.deadline_at is not None:
+            detail = f"{detail} · due {_format_timestamp_label(task.deadline_at)}"
+        items.append(
+            {
+                "label": task.title,
+                "detail": detail,
+                "timestamp": _format_timestamp_label(task.created_at or task.deadline_at),
+            }
+        )
+    return items
+
+
+async def _build_invoice_health_turn(
+    *,
+    db: AsyncSession,
+    business_profile_id: UUID,
+    stripe_client: Any,
+    month_key: Optional[str],
+    pinned_tasks: List[Dict[str, Any]],
+) -> Optional[tuple[str, List[Dict[str, Any]]]]:
+    start_at, end_at = _month_window(month_key)
+    invoices = await stripe_client.list_recent_invoices(start_at=start_at, limit=150)
+    balance = await stripe_client.retrieve_balance()
+    if not invoices:
+        return None
+
+    currency = _pick_primary_currency(charges=[], invoices=invoices, balance=balance)
+    reference_point = end_at
+    open_invoices = [
+        invoice for invoice in invoices if invoice.currency == currency and int(invoice.amount_remaining or 0) > 0
+    ]
+    aging = {"Current": 0, "1-30": 0, "31-60": 0, "60+": 0}
+    for invoice in open_invoices:
+        due_at = invoice.due_at or invoice.created_at
+        days_overdue = (reference_point.date() - due_at.date()).days
+        bucket = "Current"
+        if days_overdue > 60:
+            bucket = "60+"
+        elif days_overdue > 30:
+            bucket = "31-60"
+        elif days_overdue > 0:
+            bucket = "1-30"
+        aging[bucket] += int(invoice.amount_remaining or 0)
+
+    aged_exposure = aging["31-60"] + aging["60+"]
+    total_open = sum(aging.values())
+    if total_open <= 0 and not open_invoices:
+        stance = "Invoice health is clear; there is no open invoice exposure in the connected Stripe window."
+    elif aging["60+"] > 0:
+        stance = "Invoice health is at risk because a portion of the open book is now 60+ days overdue."
+    elif aged_exposure > 0:
+        stance = "Invoice health is manageable, but the 31-60 day bucket is building and needs coordinated follow-up."
+    else:
+        stance = "Invoice health is clean; most open exposure is still current."
+
+    business_stake = (
+        f"Open exposure is {_format_minor_currency(total_open, currency)}, with "
+        f"{_format_minor_currency(aged_exposure, currency)} already sitting 31+ days overdue."
+    )
+    confidence_reason = "Based on live Stripe invoice status, due-date, and amount-remaining fields."
+    next_action = (
+        "Use CRM follow-ups for the oldest invoice owners first, then clear the current bucket before it rolls forward."
+        if total_open > 0
+        else "Keep the current collections rhythm; there is no overdue invoice tail to escalate right now."
+    )
+
+    timeline_items = await _load_attio_invoice_timeline(
+        db=db,
+        business_profile_id=business_profile_id,
+        pinned_tasks=pinned_tasks,
+    )
+    if not timeline_items:
+        for invoice in sorted(open_invoices, key=lambda item: item.due_at or item.created_at)[:3]:
+            timeline_items.append(
+                {
+                    "label": invoice.customer_name or invoice.invoice_id,
+                    "detail": (
+                        f"{invoice.status} · {_format_minor_currency(invoice.amount_remaining, currency)} remaining"
+                    ),
+                    "timestamp": _format_timestamp_label(invoice.due_at or invoice.created_at),
+                }
+            )
+
+    artifacts = [
+        {
+            "identifier": "invoice-health-live-kpi",
+            "title": "Aged exposure",
+            "payload": {
+                "kind": "kpi",
+                "id": "stripe-aged-exposure",
+                "label": "Aged exposure",
+                "value": _format_minor_currency(aged_exposure, currency),
+                "trend": "down" if aging["60+"] == 0 else "up",
+                "delta": "31+ day overdue balance",
+                "footnote": "Live Stripe open invoice exposure that is already 31 days past due.",
+            },
+        },
+        {
+            "identifier": "invoice-health-live-chart",
+            "title": "Invoice aging",
+            "payload": {
+                "kind": "chart",
+                "id": "stripe-invoice-aging",
+                "title": "Invoice aging buckets",
+                "subtitle": "Live Stripe open invoice balance by days overdue",
+                "chartType": "bar",
+                "xKey": "bucket",
+                "series": [
+                    {"key": "balance", "label": "Balance", "color": "hsl(var(--chat-accent))"},
+                ],
+                "data": [
+                    {"bucket": bucket, "balance": _minor_to_major(amount)}
+                    for bucket, amount in aging.items()
+                ],
+            },
+        },
+        {
+            "identifier": "invoice-health-live-timeline",
+            "title": "Collection actions",
+            "payload": {
+                "kind": "timeline",
+                "id": "stripe-collection-actions",
+                "title": "Collection actions in flight",
+                "items": timeline_items or [
+                    {
+                        "label": "No overdue follow-up required",
+                        "detail": "Stripe shows no overdue invoices in the visible accounting window.",
+                        "timestamp": "Now",
+                    }
+                ],
+            },
+        },
+    ]
+    chat = f"{stance} {business_stake} Confidence reason: {confidence_reason} Next action: {next_action}"
+    return chat, artifacts
+
+
+async def _load_live_approval_tasks(
+    *,
+    db: AsyncSession,
+    business_profile_id: UUID,
+    month_key: Optional[str],
+) -> List[Task]:
+    start_at, end_at = _month_window(month_key)
+    result = await db.execute(
+        select(Task)
+        .where(
+            Task.business_profile_id == business_profile_id,
+            Task.deleted_at.is_(None),
+            Task.created_at >= start_at,
+            Task.created_at < end_at,
+        )
+        .order_by(desc(Task.created_at))
+        .limit(250)
+    )
+    return list(result.scalars().all())
+
+
+def _build_live_approval_state_turn(
+    *,
+    tasks: List[Task],
+    month_key: Optional[str],
+) -> tuple[str, List[Dict[str, Any]]]:
+    status_counts: Dict[str, int] = {}
+    pending_amount = 0.0
+    pending_currency: Optional[str] = None
+    pending_count = 0
+    recent_timeline = [_task_timeline_item(task) for task in tasks[:5]]
+
+    for task in tasks:
+        status = _normalize_status_key(str(task.status or "unknown"))
+        status_counts[status] = status_counts.get(status, 0) + 1
+        if status != "pending":
+            continue
+        pending_count += 1
+        fields = _extract_task_finance_fields(task)
+        if fields["amount"] is not None:
+            pending_amount += float(fields["amount"])
+        if not pending_currency and fields["currency"]:
+            pending_currency = str(fields["currency"])
+
+    failed = status_counts.get("failed", 0)
+    needs_context = status_counts.get("needs_context", 0)
+    if failed > 0 or needs_context > 0:
+        stance = (
+            f"Approval flow is at risk with {failed} failed and {needs_context} needs-context tasks still open."
+        )
+    elif pending_count > 0:
+        stance = f"Approval flow is active with {pending_count} finance actions still waiting for sign-off."
+    elif tasks:
+        stance = "Approval flow is clear; there are no unresolved finance actions in the selected month."
+    else:
+        stance = "Approval flow is clear; there are no finance tasks in the selected month."
+
+    if pending_amount > 0:
+        business_stake = (
+            f"{_currency_symbol(pending_currency)}{pending_amount:,.2f} is still pending approval before Stimulir can finish the writeback path."
+        ).strip()
+    elif pending_count > 0:
+        business_stake = f"{pending_count} finance actions remain blocked on approval before the month can be closed cleanly."
+    elif tasks:
+        business_stake = "There is no blocked approval queue in the visible finance task set."
+    else:
+        business_stake = f"No finance tasks were created in {month_key or datetime.utcnow().strftime('%Y-%m')}."
+
+    confidence_reason = "Based on live finance task status, amount, and vendor fields in the current business workspace."
+    next_action = (
+        f"Clear the {pending_count} pending approvals, then resolve any needs-context items before close."
+        if pending_count > 0 or needs_context > 0
+        else "Keep the queue clear and move the close process to the next checklist stage."
+    )
+
+    artifacts: List[Dict[str, Any]] = [
+        {
+            "identifier": "approval-state-live-kpi",
+            "title": "Pending approvals",
+            "payload": {
+                "kind": "kpi",
+                "id": "finance-pending-approvals",
+                "label": "Pending approvals",
+                "value": str(pending_count),
+                "trend": "down" if pending_count == 0 else "flat",
+                "delta": month_key or datetime.utcnow().strftime("%Y-%m"),
+                "footnote": "Live approval queue size from finance tasks in the selected month window.",
+            },
+        },
+        {
+            "identifier": "approval-state-live-chart",
+            "title": "Approval state",
+            "payload": {
+                "kind": "chart",
+                "id": "finance-approval-state",
+                "title": "Approval queue status",
+                "subtitle": "Live finance task status distribution in the selected month",
+                "chartType": "bar",
+                "xKey": "status",
+                "series": [
+                    {"key": "count", "label": "Tasks", "color": "hsl(var(--chat-accent))"},
+                ],
+                "data": [
+                    {"status": status.replace("_", " ").title(), "count": count}
+                    for status, count in sorted(status_counts.items())
+                ]
+                or [{"status": "No tasks", "count": 0}],
+            },
+        },
+        {
+            "identifier": "approval-state-live-timeline",
+            "title": "Recent finance tasks",
+            "payload": {
+                "kind": "timeline",
+                "id": "finance-approval-timeline",
+                "title": "Recent finance task activity",
+                "items": recent_timeline or [
+                    {
+                        "label": "No finance tasks",
+                        "detail": "No finance tasks were created in the selected month window.",
+                        "timestamp": "Now",
+                    }
+                ],
+            },
+        },
+    ]
+    if pending_count > 0:
+        artifacts.append(
+            {
+                "identifier": "approval-state-live-pending",
+                "title": "Pending approval",
+                "payload": {
+                    "kind": "pending_confirmation",
+                    "id": "finance-approval-gate",
+                    "actionLabel": f"{pending_count} finance actions awaiting approval",
+                    "summary": "Approval is still required before Stimulir can complete the remaining finance actions.",
+                    "toolName": "finance",
+                    "expiresAt": "when the business owner confirms or dismisses the pending actions",
+                },
+            }
+        )
+
+    chat = f"{stance} Business stake: {business_stake} Confidence reason: {confidence_reason} Next action: {next_action}"
+    return chat, artifacts
+
+
+async def _build_live_finance_turn(
+    *,
+    db: AsyncSession,
+    business_profile_id: UUID,
+    intent: str,
+    month_key: Optional[str],
+    pinned_tasks: List[Dict[str, Any]],
+) -> Optional[tuple[str, List[Dict[str, Any]]]]:
+    if intent == "approval_state":
+        tasks = await _load_live_approval_tasks(
+            db=db,
+            business_profile_id=business_profile_id,
+            month_key=month_key,
+        )
+        return _build_live_approval_state_turn(tasks=tasks, month_key=month_key)
+
+    stripe_client = await get_business_stripe_client(db, business_profile_id=business_profile_id)
+    if intent == "revenue_summary":
+        return await _build_revenue_summary_turn(
+            stripe_client=stripe_client,
+            month_key=month_key,
+        )
+    if intent == "revenue_breakdown":
+        return await _build_revenue_breakdown_turn(
+            stripe_client=stripe_client,
+            month_key=month_key,
+        )
+    if intent == "invoice_health":
+        return await _build_invoice_health_turn(
+            db=db,
+            business_profile_id=business_profile_id,
+            stripe_client=stripe_client,
+            month_key=month_key,
+            pinned_tasks=pinned_tasks,
+        )
+    return None
+
+
+async def _load_connected_finance_connections(
+    *,
+    db: AsyncSession,
+    business_profile_id: UUID,
+) -> List[FinanceOAuthConnection]:
+    result = await db.execute(
+        select(FinanceOAuthConnection).where(
+            FinanceOAuthConnection.business_profile_id == business_profile_id,
+            FinanceOAuthConnection.status == ConnectionStatus.ACTIVE.value,
+            FinanceOAuthConnection.enabled.is_(True),
+        )
+    )
+    return list(result.scalars().all())
+
+
+def _format_connected_finance_providers(connections: List[FinanceOAuthConnection]) -> str:
+    if not connections:
+        return "none"
+
+    lines: List[str] = []
+    for connection in sorted(connections, key=lambda item: str(item.provider or "")):
+        provider = str(connection.provider or "").strip() or "unknown"
+        slot = "revenue" if provider == "stripe" else "crm" if provider == "attio" else "finance"
+        label = (
+            str(connection.external_account_name or "").strip()
+            or str(connection.external_workspace_name or "").strip()
+            or str(connection.external_account_id or "").strip()
+            or str(connection.external_workspace_id or "").strip()
+            or "connected"
+        )
+        mode = "live" if connection.is_livemode else "test"
+        lines.append(
+            f"- provider={provider}; slot={slot}; status=connected; label={label}; mode={mode}"
+        )
+    return "\n".join(lines)
+
+
+def _serialize_live_finance_snapshot(intent: str, artifacts: List[Dict[str, Any]]) -> str:
+    payload = {
+        "intent": intent,
+        "artifacts": [artifact.get("payload") for artifact in artifacts if isinstance(artifact, dict)],
+    }
+    return json.dumps(payload, indent=2)
+
+
+async def _augment_finance_prompt_context(
+    *,
+    db: AsyncSession,
+    business_profile_id: UUID,
+    context: Optional[Dict[str, Any]],
+    user_prompt: str,
+    pinned_tasks: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    ctx: Dict[str, Any] = dict(context or {})
+    connections = await _load_connected_finance_connections(
+        db=db,
+        business_profile_id=business_profile_id,
+    )
+    ctx["connected_finance_providers"] = _format_connected_finance_providers(connections)
+
+    intent = _detect_finance_fixture_intent(user_prompt)
+    if not intent:
+        return ctx
+
+    try:
+        live_turn = await _build_live_finance_turn(
+            db=db,
+            business_profile_id=business_profile_id,
+            intent=intent,
+            month_key=str(ctx.get("month_key") or "").strip() or None,
+            pinned_tasks=pinned_tasks,
+        )
+    except (StripeDataClientError, AttioClientError) as exc:
+        logger.info(
+            "Finance prompt context snapshot unavailable intent=%s business_profile_id=%s reason=%s",
+            intent,
+            business_profile_id,
+            exc.message,
+        )
+        ctx["live_finance_snapshot_status"] = f"provider_snapshot_error:{exc.message}"
+        return ctx
+    except Exception:
+        logger.exception(
+            "Unexpected finance prompt context failure intent=%s business_profile_id=%s",
+            intent,
+            business_profile_id,
+        )
+        ctx["live_finance_snapshot_status"] = "provider_snapshot_error:unexpected"
+        return ctx
+
+    if live_turn is None:
+        ctx["live_finance_snapshot_status"] = f"connected_providers_returned_no_visible_data_for:{intent}"
+        return ctx
+
+    _chat_text, artifacts = live_turn
+    if artifacts:
+        ctx["live_finance_snapshot_intent"] = intent
+        ctx["live_finance_snapshot"] = _serialize_live_finance_snapshot(intent, artifacts)
+    else:
+        ctx["live_finance_snapshot_status"] = f"connected_providers_returned_no_artifacts_for:{intent}"
+    return ctx
+
+
+def _build_finance_fixture_turn(intent: str) -> tuple[str, List[Dict[str, Any]]]:
+    if intent == "revenue_summary":
+        return (
+            "Revenue is trending up with collections holding steady behind it. The useful read is that momentum is coming from subscription growth rather than one-off recoveries, so the current run-rate looks durable.",
+            [
+                {
+                    "identifier": "revenue-kpi-mrr",
+                    "title": "Monthly recurring revenue",
+                    "payload": {
+                        "kind": "kpi",
+                        "id": "mrr",
+                        "label": "Monthly recurring revenue",
+                        "value": "£184.2k",
+                        "trend": "up",
+                        "delta": "+8.4% vs last month",
+                        "footnote": "Expansion revenue is carrying most of the lift.",
+                    },
+                },
+                {
+                    "identifier": "revenue-kpi-collections",
+                    "title": "Cash collected",
+                    "payload": {
+                        "kind": "kpi",
+                        "id": "cash-collected",
+                        "label": "Cash collected",
+                        "value": "£171.9k",
+                        "trend": "up",
+                        "delta": "+5.1%",
+                        "footnote": "Collections are lagging revenue slightly but still improving.",
+                    },
+                },
+                {
+                    "identifier": "revenue-trend-chart",
+                    "title": "Revenue trend",
+                    "payload": {
+                        "kind": "chart",
+                        "id": "revenue-trend",
+                        "title": "Revenue vs collections",
+                        "subtitle": "Quarter-to-date run-rate across closed accounting months",
+                        "chartType": "line",
+                        "xKey": "month",
+                        "series": [
+                            {"key": "revenue", "label": "Revenue", "color": "hsl(var(--chat-accent))"},
+                            {"key": "collections", "label": "Collections", "color": "hsl(var(--foreground))"},
+                        ],
+                        "data": [
+                            {"month": "Jan", "revenue": 158.4, "collections": 149.1},
+                            {"month": "Feb", "revenue": 169.7, "collections": 161.6},
+                            {"month": "Mar", "revenue": 184.2, "collections": 171.9},
+                        ],
+                    },
+                },
+                {
+                    "identifier": "revenue-close-timeline",
+                    "title": "Close checkpoints",
+                    "payload": {
+                        "kind": "timeline",
+                        "id": "close-checkpoints",
+                        "title": "Revenue close checkpoints",
+                        "items": [
+                            {
+                                "label": "Collections sweep",
+                                "detail": "Collections team cleared two late enterprise invoices before cutoff.",
+                                "timestamp": "Today",
+                            },
+                            {
+                                "label": "Renewal variance review",
+                                "detail": "Variance is concentrated in one annual prepay cohort; monitor but no immediate blocker.",
+                                "timestamp": "Tomorrow",
+                            },
+                            {
+                                "label": "Board pack snapshot",
+                                "detail": "Current trend line is stable enough to publish into the monthly pack.",
+                                "timestamp": "This week",
+                            },
+                        ],
+                    },
+                },
+            ],
+        )
+
+    if intent == "revenue_breakdown":
+        return (
+            "The revenue mix is still healthy, but the dependency on core subscriptions is obvious. If one of the larger recurring accounts slips, services revenue will not cover the gap on its own.",
+            [
+                {
+                    "identifier": "revenue-breakdown-chart",
+                    "title": "Revenue breakdown",
+                    "payload": {
+                        "kind": "chart",
+                        "id": "revenue-breakdown",
+                        "title": "Revenue mix by source",
+                        "subtitle": "Current month recognized revenue",
+                        "chartType": "bar",
+                        "xKey": "source",
+                        "series": [
+                            {"key": "amount", "label": "Amount (£k)", "color": "hsl(var(--chat-accent))"},
+                        ],
+                        "data": [
+                            {"source": "Subscriptions", "amount": 132.4},
+                            {"source": "Services", "amount": 29.8},
+                            {"source": "Recoveries", "amount": 12.1},
+                            {"source": "Usage overages", "amount": 9.9},
+                        ],
+                    },
+                },
+                {
+                    "identifier": "revenue-breakdown-kpi",
+                    "title": "Subscription share",
+                    "payload": {
+                        "kind": "kpi",
+                        "id": "subscription-share",
+                        "label": "Subscription share",
+                        "value": "71.9%",
+                        "trend": "flat",
+                        "delta": "+0.4 pts",
+                        "footnote": "Services contribution remains useful but non-core.",
+                    },
+                },
+            ],
+        )
+
+    if intent == "invoice_health":
+        return (
+            "Invoice health is manageable, but the aging stack is starting to bunch in the 31-60 day bucket. That usually means collections needs one coordinated push rather than more one-off chasing.",
+            [
+                {
+                    "identifier": "invoice-health-kpi",
+                    "title": "Aged exposure",
+                    "payload": {
+                        "kind": "kpi",
+                        "id": "aged-exposure",
+                        "label": "Aged exposure",
+                        "value": "£42.6k",
+                        "trend": "down",
+                        "delta": "-6.8% vs last month",
+                        "footnote": "Improving, but still above the internal comfort threshold.",
+                    },
+                },
+                {
+                    "identifier": "invoice-health-chart",
+                    "title": "Invoice aging",
+                    "payload": {
+                        "kind": "chart",
+                        "id": "invoice-aging",
+                        "title": "Invoice aging buckets",
+                        "subtitle": "Open invoice balance by days overdue",
+                        "chartType": "bar",
+                        "xKey": "bucket",
+                        "series": [
+                            {"key": "balance", "label": "Balance (£k)", "color": "hsl(var(--chat-accent))"},
+                        ],
+                        "data": [
+                            {"bucket": "Current", "balance": 54.2},
+                            {"bucket": "1-30", "balance": 24.8},
+                            {"bucket": "31-60", "balance": 15.9},
+                            {"bucket": "60+", "balance": 2.7},
+                        ],
+                    },
+                },
+                {
+                    "identifier": "invoice-health-timeline",
+                    "title": "Collection actions",
+                    "payload": {
+                        "kind": "timeline",
+                        "id": "invoice-actions",
+                        "title": "Collection actions in flight",
+                        "items": [
+                            {
+                                "label": "Customer follow-up queued",
+                                "detail": "Three accounts in 31-60 have follow-up tasks pending approval.",
+                                "timestamp": "Today",
+                            },
+                            {
+                                "label": "Statement resend",
+                                "detail": "AP contact changed on one enterprise account; resend scheduled.",
+                                "timestamp": "Tomorrow",
+                            },
+                            {
+                                "label": "Escalation review",
+                                "detail": "If 60+ stays above £3k by Friday, escalate to account owner.",
+                                "timestamp": "Friday",
+                            },
+                        ],
+                    },
+                },
+            ],
+        )
+
+    return (
+        "Approvals are flowing, but there is still a small queue waiting on explicit confirmation before Stimulir writes anything back into the connected systems.",
+        [
+            {
+                "identifier": "approval-state-chart",
+                "title": "Approval state",
+                "payload": {
+                    "kind": "chart",
+                    "id": "approval-state",
+                    "title": "Approval queue status",
+                    "subtitle": "Current pending vs completed actions",
+                    "chartType": "bar",
+                    "xKey": "status",
+                    "series": [
+                        {"key": "count", "label": "Actions", "color": "hsl(var(--chat-accent))"},
+                    ],
+                    "data": [
+                        {"status": "Awaiting approval", "count": 3},
+                        {"status": "Completed", "count": 9},
+                        {"status": "Cancelled", "count": 1},
+                        {"status": "Failed", "count": 0},
+                    ],
+                },
+            },
+            {
+                "identifier": "approval-state-pending",
+                "title": "Pending approval",
+                "payload": {
+                    "kind": "pending_confirmation",
+                    "id": "approval-pending",
+                    "actionLabel": "Create Attio follow-up task",
+                    "summary": "Approval is still required before Stimulir creates the CRM follow-up task.",
+                    "toolName": "attio",
+                    "expiresAt": "when the finance owner dismisses or confirms it",
+                },
+            },
+        ],
+    )
+
 MANDATORY_OPERATION_TYPES = {
     "month_end_close",
     "reporting",
@@ -126,7 +1414,46 @@ SUPPORTED_ARTIFACT_TYPES = {
     "application/vnd.ant.react",
     "image/svg+xml",
     "application/vnd.ant.mermaid",
+    "application/vnd.stimulir.finance+json",
 }
+
+FINANCE_TYPED_ARTIFACT_TYPE = "application/vnd.stimulir.finance+json"
+FINANCE_TYPED_ARTIFACT_KINDS = {
+    "kpi",
+    "chart",
+    "timeline",
+    "action_result",
+    "pending_confirmation",
+}
+
+FINANCE_FIXTURE_INTENT_PATTERNS = [
+    (
+        "approval_state",
+        [
+            re.compile(r"\b(approval|approve|approval state|permission state|permission)\b", re.IGNORECASE),
+        ],
+    ),
+    (
+        "invoice_health",
+        [
+            re.compile(r"\b(invoice health|aging|aged receivables|unpaid invoices?|overdue invoices?)\b", re.IGNORECASE),
+        ],
+    ),
+    (
+        "revenue_breakdown",
+        [
+            re.compile(r"\b(revenue|billing|payments?)\b.*\b(breakdown|mix|composition|by category)\b", re.IGNORECASE),
+            re.compile(r"\b(bar chart|stacked chart)\b", re.IGNORECASE),
+        ],
+    ),
+    (
+        "revenue_summary",
+        [
+            re.compile(r"\b(revenue|billing|payments?)\b.*\b(summary|trend|overview|chart|graph|dashboard)\b", re.IGNORECASE),
+            re.compile(r"\b(chart|graph|trend|dashboard)\b.*\b(revenue|billing|payments?)\b", re.IGNORECASE),
+        ],
+    ),
+]
 
 
 class ChatMessage(BaseModel):
@@ -149,6 +1476,51 @@ class ChatResponse(BaseModel):
     trace_id: Optional[str] = None
     provider: Optional[str] = None
     quality_failures: Optional[List[str]] = None
+
+
+class ActionChatAttachment(BaseModel):
+    id: str
+    type: str
+    name: str
+    content: Optional[str] = None
+
+
+class ActionProposal(BaseModel):
+    action_type: str
+    title: str
+    description: str
+    target_type: Optional[str] = None
+    target_id: Optional[str] = None
+    payload: Dict[str, Any]
+    confidence: float = 0.8
+    reasoning: str
+
+
+class ActionChatRequest(BaseModel):
+    messages: List[ChatMessage]
+    mode: str = "chat"
+    attachments: Optional[List[ActionChatAttachment]] = None
+    context: Optional[Dict[str, Any]] = None
+
+
+class ActionChatResponse(BaseModel):
+    success: bool
+    content: Optional[str] = None
+    proposed_actions: Optional[List[ActionProposal]] = None
+    error: Optional[str] = None
+    model: Optional[str] = None
+
+
+class ExecuteActionRequest(BaseModel):
+    action: ActionProposal
+    confirmed: bool = True
+
+
+class ExecuteActionResponse(BaseModel):
+    success: bool
+    message: Optional[str] = None
+    result: Optional[Dict[str, Any]] = None
+    error: Optional[str] = None
 
 
 class SessionSummaryRequest(BaseModel):
@@ -272,6 +1644,152 @@ def _sanitize_session_summary(value: str) -> str:
         cleaned = f"{cleaned}."
 
     return cleaned
+
+
+@router.post("/chat/action", response_model=ActionChatResponse)
+async def finance_action_chat(
+    request: ActionChatRequest,
+    http_request: Request,
+    x_business_profile_id: Optional[str] = Header(default=None, alias="X-Business-Profile-Id"),
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+):
+    """Finance action endpoint for deterministic approval-gated CRM writes."""
+
+    try:
+        scope = await resolve_authorized_business_scope(
+            db=db,
+            current_user=current_user,
+            request=http_request,
+            x_business_profile_id=x_business_profile_id,
+            body_context=request.context,
+            required=True,
+            context="finance action chat",
+        )
+    except HTTPException as exc:
+        return ActionChatResponse(success=False, error=str(exc.detail or "You do not have access to this business profile"))
+
+    if scope is None:
+        return ActionChatResponse(success=False, error="Missing business scope")
+
+    user_messages = [message for message in request.messages if message.role == "user"]
+    if not user_messages:
+        return ActionChatResponse(success=False, error="No user message provided")
+
+    last_user_message = user_messages[-1].content
+    try:
+        proposal, content = await _build_attio_followup_proposal(
+            db=db,
+            business_profile_id=scope.business_profile_id,
+            message=last_user_message,
+            attachments=request.attachments,
+            context=request.context,
+        )
+    except AttioClientError as exc:
+        return ActionChatResponse(success=False, error=exc.message)
+    except Exception as exc:
+        logger.exception("Failed to build finance action proposal")
+        return ActionChatResponse(success=False, error=str(exc))
+
+    if proposal:
+        pending_confirmation_payload = {
+            "kind": "pending_confirmation",
+            "id": "attio-pending-confirmation",
+            "actionLabel": proposal.title,
+            "summary": proposal.description,
+            "toolName": "attio",
+            "expiresAt": "when the business owner confirms or cancels",
+        }
+        content = (
+            f"{content}\n\n"
+            f"{_serialize_finance_ui_artifact('attio-pending-confirmation', 'Pending approval', pending_confirmation_payload)}"
+        ).strip()
+
+    return ActionChatResponse(
+        success=True,
+        content=content,
+        proposed_actions=[proposal] if proposal else None,
+    )
+
+
+@router.post("/chat/action/execute", response_model=ExecuteActionResponse)
+async def execute_finance_chat_action(
+    request: ExecuteActionRequest,
+    http_request: Request,
+    x_business_profile_id: Optional[str] = Header(default=None, alias="X-Business-Profile-Id"),
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+):
+    """Execute a confirmed finance action proposal."""
+
+    if not request.confirmed:
+        return ExecuteActionResponse(success=False, error="Action not confirmed by user")
+
+    action = request.action
+    action_context = dict(action.payload or {})
+
+    try:
+        scope = await resolve_authorized_business_scope(
+            db=db,
+            current_user=current_user,
+            request=http_request,
+            x_business_profile_id=x_business_profile_id,
+            body_context=action_context,
+            required=True,
+            context="finance action execution",
+        )
+    except HTTPException as exc:
+        return ExecuteActionResponse(success=False, error=str(exc.detail or "You do not have access to this business profile"))
+
+    if scope is None:
+        return ExecuteActionResponse(success=False, error="Missing business scope")
+
+    target_id: Optional[UUID] = None
+    if action.target_id:
+        try:
+            target_id = UUID(action.target_id)
+        except Exception:
+            target_id = None
+
+    agent_action = AgentAction(
+        action_type=action.action_type,
+        title=action.title,
+        description=action.description,
+        target_type=action.target_type,
+        target_id=target_id,
+        payload={**(action.payload or {}), "business_profile_id": str(scope.business_profile_id)},
+        reasoning=action.reasoning,
+        confidence=action.confidence,
+        status=ActionStatus.APPROVED.value,
+        reviewed_by=current_user.get("email", "unknown"),
+        reviewed_at=datetime.utcnow(),
+        context={
+            "source": "finance_chat_action",
+            "business_profile_id": str(scope.business_profile_id),
+            "chat_session_id": (action.payload or {}).get("chat_session_id"),
+        },
+    )
+    db.add(agent_action)
+
+    try:
+        await db.flush()
+        result = await execute_action(db, agent_action)
+        agent_action.status = ActionStatus.EXECUTED.value
+        agent_action.executed_at = datetime.utcnow()
+        agent_action.execution_result = result
+        await db.commit()
+        return ExecuteActionResponse(
+            success=True,
+            message=f"Action '{action.title}' executed successfully",
+            result=result,
+        )
+    except Exception as exc:
+        logger.exception("Finance action execution failed")
+        agent_action.status = ActionStatus.FAILED.value
+        agent_action.executed_at = datetime.utcnow()
+        agent_action.error_message = str(exc)
+        await db.commit()
+        return ExecuteActionResponse(success=False, error=str(exc))
 
 
 def _parse_session_summary_json(raw: str) -> Dict[str, str]:
@@ -437,6 +1955,31 @@ def _artifact_is_valid(artifact_type: str, content: str) -> tuple[bool, str]:
     if not body:
         return False, "empty"
 
+    if artifact_type == FINANCE_TYPED_ARTIFACT_TYPE:
+        try:
+            payload = json.loads(body)
+        except Exception:
+            return False, "invalid_json"
+
+        if not isinstance(payload, dict):
+            return False, "json_not_object"
+
+        kind = str(payload.get("kind") or "").strip()
+        if kind not in FINANCE_TYPED_ARTIFACT_KINDS:
+            return False, "invalid_kind"
+
+        required_fields = {
+            "kpi": ("id", "label", "value"),
+            "chart": ("id", "title", "chartType", "xKey", "series", "data"),
+            "timeline": ("id", "title", "items"),
+            "action_result": ("id", "status", "label", "target"),
+            "pending_confirmation": ("id", "actionLabel", "summary", "toolName"),
+        }
+        missing = [field for field in required_fields[kind] if payload.get(field) in (None, "", [])]
+        if missing:
+            return False, f"missing_fields:{','.join(missing)}"
+        return True, "ok"
+
     if artifact_type == "text/html":
         markdown_patterns = [
             r"(?m)^#{1,6}\s",  # headings
@@ -469,6 +2012,9 @@ def _artifact_is_valid(artifact_type: str, content: str) -> tuple[bool, str]:
 def _artifact_required(context: Optional[Dict[str, Any]], user_prompt: str, model_content: str = "") -> bool:
     ctx = context or {}
 
+    if str(ctx.get("artifact_type") or "").strip() == FINANCE_TYPED_ARTIFACT_TYPE:
+        return True
+
     # Explicit override from the caller (UI or other service).
     for key in ("artifact_required", "artifactRequired", "require_artifact", "requireArtifact"):
         if key in ctx:
@@ -482,6 +2028,8 @@ def _artifact_required(context: Optional[Dict[str, Any]], user_prompt: str, mode
     if re.search(r"\b(no|without)\s+(an?\s+)?artifact\b", text, flags=re.IGNORECASE):
         return False
     if re.search(r"\bartifact\b", text, flags=re.IGNORECASE):
+        return True
+    if _detect_finance_fixture_intent(text):
         return True
 
     # Visualizations require an artifact container (HTML).
@@ -589,6 +2137,9 @@ def _preferred_artifact_type(
     explicit_type = str(ctx.get("artifact_type") or "").strip()
     if explicit_type in SUPPORTED_ARTIFACT_TYPES:
         return explicit_type
+
+    if _detect_finance_fixture_intent(user_prompt):
+        return FINANCE_TYPED_ARTIFACT_TYPE
 
     if ctx.get("visualization_required") is True:
         return "text/html"
@@ -801,18 +2352,40 @@ def _finance_artifact_augmentation(
         "</engagement_contract>"
     )
 
-    artifact_wrapper = (
-        f"For this request, artifact type MUST be {preferred_artifact_type}\n"
-        "Artifact wrapper contract (do not repeat these rules in your answer):\n"
-        "- Output exactly ONE <antArtifact identifier=\"...\" type=\"...\" title=\"...\"> block.\n"
-        "- Required attributes: identifier, type, title (double-quoted).\n"
-        "- Always include the closing </antArtifact> tag.\n"
-        "- No antArtifactContent tags. No ``` code fences.\n"
-        "- If type=\"text/html\": raw HTML with inline CSS only. "
-        "FORBIDDEN: markdown (##, **, |---|).\n"
-        "- If type=\"text/markdown\": markdown only. "
-        "FORBIDDEN: HTML tags (<div>, <style>, <table>).\n"
-    )
+    if preferred_artifact_type == FINANCE_TYPED_ARTIFACT_TYPE:
+        artifact_wrapper = (
+            f"For this request, artifact type MUST be {preferred_artifact_type}\n"
+            "Finance UI artifact contract (do not repeat these rules in your answer):\n"
+            "- Output exactly ONE <antArtifact identifier=\"...\" type=\"application/vnd.stimulir.finance+json\" title=\"...\"> block.\n"
+            "- Required attributes: identifier, type, title (double-quoted).\n"
+            "- Always include the closing </antArtifact> tag.\n"
+            "- The body of each finance artifact must be a raw JSON object. No prose, no markdown, no code fences.\n"
+            "- Valid single-artifact shapes:\n"
+            "  1. A single finance UI object with `kind` in {`kpi`, `chart`, `timeline`, `action_result`, `pending_confirmation`}.\n"
+            "  2. A bundled dashboard object with optional `intent` and an `artifacts` array of finance UI objects.\n"
+            "- When the request asks for a dashboard, multi-panel visualization, KPI set, or chart + timeline combination, you MUST use the bundled dashboard object shape inside that single artifact block.\n"
+            "- Prefer one bundled dashboard artifact over multiple top-level artifacts.\n"
+            "- `kpi` objects require: `id`, `label`, `value`.\n"
+            "- `chart` objects require: `id`, `title`, `chartType`, `xKey`, `series`, `data`.\n"
+            "- `timeline` objects require: `id`, `title`, `items`.\n"
+            "- `action_result` objects require: `id`, `status`, `label`, `target`.\n"
+            "- `pending_confirmation` objects require: `id`, `actionLabel`, `summary`, `toolName`.\n"
+            "- Ground every metric, label, and series in `live_finance_snapshot` when it is provided.\n"
+            "- Do not claim Stripe or Attio are unavailable when `connected_finance_providers` lists them as connected.\n"
+        )
+    else:
+        artifact_wrapper = (
+            f"For this request, artifact type MUST be {preferred_artifact_type}\n"
+            "Artifact wrapper contract (do not repeat these rules in your answer):\n"
+            "- Output exactly ONE <antArtifact identifier=\"...\" type=\"...\" title=\"...\"> block.\n"
+            "- Required attributes: identifier, type, title (double-quoted).\n"
+            "- Always include the closing </antArtifact> tag.\n"
+            "- No antArtifactContent tags. No ``` code fences.\n"
+            "- If type=\"text/html\": raw HTML with inline CSS only. "
+            "FORBIDDEN: markdown (##, **, |---|).\n"
+            "- If type=\"text/markdown\": markdown only. "
+            "FORBIDDEN: HTML tags (<div>, <style>, <table>).\n"
+        )
 
     if require_artifact:
         parts.append(
@@ -909,6 +2482,14 @@ async def _build_finance_assembled_prompt(
         value = str(calibration_vars.get(key) or "").strip()
         if value and value.lower() != "unspecified":
             runtime_context[key] = value
+    connected_finance_providers = str(ctx.get("connected_finance_providers") or "").strip()
+    live_finance_snapshot = str(ctx.get("live_finance_snapshot") or "").strip()
+    live_finance_snapshot_intent = str(ctx.get("live_finance_snapshot_intent") or "").strip()
+    live_finance_snapshot_status = str(ctx.get("live_finance_snapshot_status") or "").strip()
+    if connected_finance_providers:
+        runtime_context["connected_finance_providers"] = connected_finance_providers.replace("\n", " | ")
+    if live_finance_snapshot_status:
+        runtime_context["live_finance_snapshot_status"] = live_finance_snapshot_status
 
     assembled = await assemble_prompt(
         db,
@@ -924,8 +2505,32 @@ async def _build_finance_assembled_prompt(
         preferred_artifact_type=preferred_artifact_type,
         visualization_required=visualization_required,
     )
+    extra_sections: List[str] = []
+    if connected_finance_providers:
+        extra_sections.append(
+            "<connected_finance_providers>\n"
+            f"{connected_finance_providers}\n"
+            "</connected_finance_providers>"
+        )
+    if live_finance_snapshot:
+        intent_attr = f' intent="{live_finance_snapshot_intent}"' if live_finance_snapshot_intent else ""
+        extra_sections.append(
+            f"<live_finance_snapshot{intent_attr}>\n"
+            f"{live_finance_snapshot}\n"
+            "</live_finance_snapshot>"
+        )
+    elif live_finance_snapshot_status:
+        extra_sections.append(
+            "<live_finance_snapshot_status>\n"
+            f"{live_finance_snapshot_status}\n"
+            "</live_finance_snapshot_status>"
+        )
 
-    return f"{assembled}\n\n{augmentation}"
+    parts = [assembled]
+    if extra_sections:
+        parts.append("\n\n".join(extra_sections))
+    parts.append(augmentation)
+    return "\n\n".join(parts)
 
 
 def _serialize_artifact_block(artifact: Dict[str, Any]) -> str:
@@ -1532,6 +3137,11 @@ async def finance_chat_completion(
     ctx_for_policy = _context_with_task_ids_from_pins(ctx, pinned_tasks)
     require_artifact = _artifact_required(ctx_for_policy, last_user_message)
     preferred_artifact_type = _preferred_artifact_type(ctx_for_policy, last_user_message)
+    finance_fixture_intent = (
+        _detect_finance_fixture_intent(last_user_message)
+        if preferred_artifact_type == FINANCE_TYPED_ARTIFACT_TYPE
+        else None
+    )
     artifact_allowed = require_artifact
     visualization_required = bool(ctx_for_policy.get("visualization_required"))
     persona_selection = select_persona(
@@ -1544,6 +3154,74 @@ async def finance_chat_completion(
     await trace.start()
     await trace.log_user_message(last_user_message)
     trace_id = str(trace.chat.id) if trace.chat else None
+
+    if finance_fixture_intent:
+        final_chat: str
+        final_artifacts: List[Dict[str, Any]]
+        final_model = "deterministic-finance-fixture"
+        final_provider = "stimulir"
+
+        try:
+            live_turn = await _build_live_finance_turn(
+                db=db,
+                business_profile_id=scope.business_profile_id,
+                intent=finance_fixture_intent,
+                month_key=str(ctx.get("month_key") or "").strip() or None,
+                pinned_tasks=pinned_tasks,
+            )
+        except (StripeDataClientError, AttioClientError) as exc:
+            logger.info(
+                "Falling back to finance fixture intent=%s business_profile_id=%s reason=%s",
+                finance_fixture_intent,
+                scope.business_profile_id,
+                exc.message,
+            )
+            live_turn = None
+        except Exception:
+            logger.exception(
+                "Unexpected live finance artifact failure intent=%s business_profile_id=%s",
+                finance_fixture_intent,
+                scope.business_profile_id,
+            )
+            live_turn = None
+
+        if live_turn is not None:
+            final_chat, final_artifacts = live_turn
+            final_model = "live-finance-snapshot"
+            final_provider = "stimulir"
+        else:
+            final_chat, final_artifacts = _build_finance_fixture_turn(finance_fixture_intent)
+
+        final_content = final_chat
+        if require_artifact:
+            final_content = "\n\n".join(
+                [
+                    final_chat,
+                    *[
+                        _serialize_finance_ui_artifact(
+                            artifact["identifier"],
+                            artifact["title"],
+                            artifact["payload"],
+                        )
+                        for artifact in final_artifacts
+                    ],
+                ]
+            ).strip()
+
+        await track_cloud_query_credits(
+            charge=charge,
+            route_label="finance_chat",
+        )
+        trace.set_model(final_model, final_provider)
+        await trace.log_assistant_message(final_content)
+        await trace.complete(success=True)
+        return ChatResponse(
+            success=True,
+            content=final_content,
+            model=final_model,
+            provider=final_provider,
+            trace_id=trace_id,
+        )
 
     if not _is_llm_ready():
         error_msg = "LLM unavailable: HYBRIE provider is not configured."
@@ -1790,10 +3468,17 @@ async def finance_chat_stream(
     require_artifact = _artifact_required(ctx_for_policy, last_user_message)
     preferred_artifact_type = _preferred_artifact_type(ctx_for_policy, last_user_message)
     visualization_required = bool(ctx_for_policy.get("visualization_required"))
+    ctx_for_prompt = await _augment_finance_prompt_context(
+        db=db,
+        business_profile_id=scope.business_profile_id,
+        context=ctx_for_policy,
+        user_prompt=last_user_message,
+        pinned_tasks=pinned_tasks,
+    )
     persona_selection = select_persona(
         "finance_ops",
         user_prompt=last_user_message,
-        context=ctx_for_policy,
+        context=ctx_for_prompt,
     )
     lane_decision = workspace_tool_runtime_orchestrator.resolve_lane(
         domain="finance",
@@ -1824,8 +3509,8 @@ async def finance_chat_stream(
         pass
     chat_system_prompt = await _build_finance_assembled_prompt(
         db,
-        ctx_for_policy,
-        require_artifact=False if require_artifact else require_artifact,
+        ctx_for_prompt,
+        require_artifact=require_artifact,
         preferred_artifact_type=preferred_artifact_type,
         visualization_required=visualization_required,
         persona_selection=persona_selection,
@@ -1833,32 +3518,16 @@ async def finance_chat_stream(
     if require_artifact:
         chat_system_prompt = (
             f"{chat_system_prompt}\n\n"
-            "<chat_response_phase>\n"
-            "You are in chat response phase.\n"
-            "- Output chat lane only in plain markdown.\n"
-            "- Do NOT emit <antArtifact>, HTML, XML tags, or code fences.\n"
-            "- Chat response is mandatory. Provide substantial chat analysis before artifact generation (avoid one-line handoff).\n"
-            "- Chat lane should provide interpretation/recommendation and may include stance, business stake, confidence reason, and next action.\n"
-            "</chat_response_phase>"
-        )
-    artifact_system_prompt: Optional[str] = None
-    if require_artifact:
-        artifact_system_prompt = await _build_finance_assembled_prompt(
-            db,
-            ctx_for_policy,
-            require_artifact=True,
-            preferred_artifact_type=preferred_artifact_type,
-            visualization_required=visualization_required,
-            persona_selection=persona_selection,
-        )
-        artifact_system_prompt = (
-            f"{artifact_system_prompt}\n\n"
-            "<artifact_generation_phase>\n"
-            "You are in artifact generation phase.\n"
-            "- Output ONLY one canonical <antArtifact ...>...</antArtifact> block.\n"
-            "- Do NOT output chat summary lines, prose, or explanations.\n"
-            "- Do NOT output anything before <antArtifact> or after </antArtifact>.\n"
-            "</artifact_generation_phase>"
+            "<stream_delivery_contract>\n"
+            "This is a finance streaming turn with artifact output required.\n"
+            "- Output substantial chat commentary first in plain markdown.\n"
+            "- After the chat commentary, emit the required finance artifact block(s).\n"
+            "- For finance dashboards, it is valid to emit multiple finance JSON artifacts in sequence.\n"
+            "- Use `live_finance_snapshot` as the authoritative source when it is present.\n"
+            "- Do not claim Stripe or Attio are unavailable when `connected_finance_providers` lists them as connected.\n"
+            "- If a connected provider has no visible data for the requested intent, say that clearly; do not ask the user to connect another source first.\n"
+            "- Never output text after the final </antArtifact> tag.\n"
+            "</stream_delivery_contract>"
         )
 
     if lane_decision.use_sandbox:

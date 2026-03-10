@@ -16,6 +16,8 @@ from app.models.task import BusinessProfile
 from app.models.user import ProfileMember, UserRole
 from app.models.user import User
 from app.services.autumn import AutumnError, autumn_service
+from app.services.posthog_client import get_posthog_client
+from posthog import new_context, identify_context
 
 router = APIRouter()
 
@@ -853,6 +855,21 @@ async def billing_checkout(
     except AutumnError as exc:
         _raise_autumn_error(exc)
 
+    try:
+        posthog = get_posthog_client()
+        actor_id = str(current_user.get("id") or "")
+        with new_context():
+            identify_context(actor_id)
+            posthog.capture(
+                "billing_checkout_started",
+                properties={
+                    "product_id": payload.product_id,
+                    "profile_id": str(payload.business_profile_id) if payload.business_profile_id else None,
+                },
+            )
+    except Exception:
+        pass
+
     url = autumn_service.checkout_url(data)
     if url:
         data["url"] = url
@@ -892,6 +909,21 @@ async def billing_attach(
     except AutumnError as exc:
         _raise_autumn_error(exc)
 
+    try:
+        posthog = get_posthog_client()
+        actor_id = str(current_user.get("id") or "")
+        with new_context():
+            identify_context(actor_id)
+            posthog.capture(
+                "billing_subscription_attached",
+                properties={
+                    "product_id": payload.product_id,
+                    "profile_id": str(payload.business_profile_id) if payload.business_profile_id else None,
+                },
+            )
+    except Exception:
+        pass
+
     return BillingActionResponse(url=autumn_service.checkout_url(data), data=data)
 
 
@@ -918,6 +950,22 @@ async def billing_cancel(
         data = await autumn_service.cancel(request_payload)
     except AutumnError as exc:
         _raise_autumn_error(exc)
+
+    try:
+        posthog = get_posthog_client()
+        actor_id = str(current_user.get("id") or "")
+        with new_context():
+            identify_context(actor_id)
+            posthog.capture(
+                "billing_subscription_cancelled",
+                properties={
+                    "product_id": payload.product_id,
+                    "profile_id": str(payload.business_profile_id) if payload.business_profile_id else None,
+                    "cancel_immediately": payload.cancel_immediately,
+                },
+            )
+    except Exception:
+        pass
 
     return BillingActionResponse(url=autumn_service.checkout_url(data), data=data)
 

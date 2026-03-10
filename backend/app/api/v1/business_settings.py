@@ -296,7 +296,7 @@ async def check_business_owner_access(
     if member.role != UserRole.OWNER.value:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Only owners can change AI workspace availability",
+            detail="Only owners can change owner-managed AI access",
         )
     return member
 
@@ -758,6 +758,93 @@ async def update_business_ai_workspace_enabled(
         scope="workspace",
         key=str(row.get("key") or workspace_key),
         label=str(row.get("label") or str(workspace_key).replace("_", " ").title()),
+        workspace=row.get("workspace"),
+        business_enabled=bool(row.get("business_enabled", False)),
+        platform_enabled=bool(row.get("platform_enabled", False)),
+        effective_enabled=bool(row.get("effective_enabled", False)),
+        is_preview=bool(row.get("is_preview", False)),
+        superadmin_only=superadmin_only,
+        business_admin_toggleable=bool(row.get("business_admin_toggleable", False)),
+        accessible=accessible,
+    )
+
+
+@router.put("/{business_profile_id}/ai-access/features/{feature_key}/enabled", response_model=AiAccessToggleOut)
+async def update_business_ai_feature_enabled(
+    business_profile_id: UUID,
+    feature_key: str,
+    request: AiWorkspaceEnabledRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+):
+    """Allow business owners to toggle feature availability when platform permits it."""
+    await check_business_access(db, business_profile_id, current_user["id"])
+    await check_business_owner_access(db, business_profile_id, current_user["id"])
+    settings = await get_or_create_settings(db, business_profile_id)
+    is_superadmin = _is_superadmin_claim(current_user)
+
+    from app.api.v1 import admin as admin_api
+
+    normalized_feature_key = str(feature_key or "").strip()
+    platform_settings = await admin_api._get_platform_ai_settings_map(db, "feature")
+    current_rows = admin_api._compute_business_ai_scope_rows(
+        "feature",
+        admin_api._resolve_business_ai_overrides(settings, "feature"),
+        platform_settings,
+    )
+    current_row = next((row for row in current_rows if row.get("key") == normalized_feature_key), None)
+    if not current_row:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Unknown AI feature")
+    if not bool(current_row.get("business_admin_toggleable", False)):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Feature availability is controlled by Overlord",
+        )
+
+    overrides = admin_api._resolve_business_ai_overrides(settings, "feature")
+    overrides[normalized_feature_key] = bool(request.enabled)
+    settings.ai_feature_overrides = overrides
+    settings.updated_at = datetime.utcnow()
+    await db.commit()
+    await db.refresh(settings)
+
+    workspace_platform = await admin_api._get_platform_ai_settings_map(db, "workspace")
+    workspace_rows = admin_api._compute_business_ai_scope_rows(
+        "workspace",
+        admin_api._resolve_business_ai_overrides(settings, "workspace"),
+        workspace_platform,
+    )
+    workspace_access_map: Dict[str, bool] = {}
+    for workspace_row in workspace_rows:
+        workspace_key = str(workspace_row.get("key") or "").strip()
+        if not workspace_key:
+            continue
+        role_access = (not bool(workspace_row.get("superadmin_only", False))) or is_superadmin
+        workspace_access_map[workspace_key] = bool(workspace_row.get("effective_enabled", False)) and role_access
+
+    feature_rows = admin_api._compute_business_ai_scope_rows(
+        "feature",
+        admin_api._resolve_business_ai_overrides(settings, "feature"),
+        platform_settings,
+    )
+    row = next((item for item in feature_rows if item.get("key") == normalized_feature_key), None)
+    if not row:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to resolve AI feature")
+
+    superadmin_only = bool(row.get("superadmin_only", False))
+    role_access = (not superadmin_only) or is_superadmin
+    workspace_key = _coerce_workspace_key(row.get("workspace"))
+    parent_workspace_access = (
+        workspace_access_map.get(workspace_key, False)
+        if workspace_key is not None
+        else True
+    )
+    accessible = bool(row.get("effective_enabled", False)) and role_access and parent_workspace_access
+
+    return AiAccessToggleOut(
+        scope="feature",
+        key=str(row.get("key") or normalized_feature_key),
+        label=str(row.get("label") or normalized_feature_key.replace("_", " ").title()),
         workspace=row.get("workspace"),
         business_enabled=bool(row.get("business_enabled", False)),
         platform_enabled=bool(row.get("platform_enabled", False)),

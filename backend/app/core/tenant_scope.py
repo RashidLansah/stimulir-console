@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from uuid import UUID
 
 from sqlalchemy import event
-from sqlalchemy.orm import Session, with_loader_criteria
+from sqlalchemy.orm import Session
 
 from app.models.growth import (
     DemandSignal,
@@ -78,24 +78,6 @@ _TENANT_SCOPED_GROWTH_MODELS = (
     GrowthAnalysisTask,
     GrowthNotionConfig,
 )
-
-
-@event.listens_for(Session, "do_orm_execute")
-def _apply_growth_profile_scope(execute_state) -> None:  # noqa: ANN001 - SQLAlchemy callback signature
-    profile_id = get_growth_scope_profile_id()
-    if profile_id is None or not execute_state.is_select:
-        return
-
-    statement = execute_state.statement
-    for model in _TENANT_SCOPED_GROWTH_MODELS:
-        statement = statement.options(
-            with_loader_criteria(
-                model,
-                lambda cls, _profile_id=profile_id: cls.business_profile_id == _profile_id,
-                include_aliases=True,
-            )
-        )
-    execute_state.statement = statement
 
 
 @event.listens_for(Session, "before_flush")

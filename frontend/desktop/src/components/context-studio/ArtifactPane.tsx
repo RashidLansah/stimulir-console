@@ -8,6 +8,7 @@ import { Check, ChevronDown, Copy, Download, Expand, Minimize2, PanelRightClose,
 import type { ArtifactRecord, ArtifactVersionSnapshot } from '@/lib/types/artifacts';
 import { normalizeArtifactContentForType, normalizeMarkdownForDisplay } from '@/lib/artifacts/parser';
 import { ReactArtifactSandbox } from './ReactArtifactSandbox';
+import { FinanceArtifactPanel } from './finance-artifacts/FinanceArtifactPanel';
 
 type MermaidModule = typeof import('mermaid')['default'];
 
@@ -121,6 +122,7 @@ export function ArtifactContent({ artifact, showSource = false }: { artifact: Ar
     artifact.status !== 'streaming' &&
     artifact.type === 'text/html' &&
     !looksLikeMarkdownInHtml(artifact.content);
+  const rendersFinanceArtifact = !showSource && artifact.type === 'application/vnd.stimulir.finance+json';
   const sanitizedSvg = useMemo(
     () => DOMPurify.sanitize(artifact.content, { USE_PROFILES: { svg: true, svgFilters: true } }),
     [artifact.content]
@@ -215,7 +217,16 @@ export function ArtifactContent({ artifact, showSource = false }: { artifact: Ar
         </div>
       )}
 
-      {!['text/markdown', 'text/html', 'image/svg+xml', 'application/vnd.ant.mermaid', 'application/vnd.ant.react'].includes(
+      {rendersFinanceArtifact && <FinanceArtifactPanel artifact={artifact} />}
+
+      {![
+        'text/markdown',
+        'text/html',
+        'image/svg+xml',
+        'application/vnd.ant.mermaid',
+        'application/vnd.ant.react',
+        'application/vnd.stimulir.finance+json',
+      ].includes(
         artifact.type
       ) && (
         <pre className="overflow-x-auto rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-bg,30_25%_98%))] p-4 text-xs text-foreground">
@@ -238,6 +249,8 @@ function getHumanReadableType(type: string): string {
       return 'Diagram';
     case 'application/vnd.ant.react':
       return 'Interactive';
+    case 'application/vnd.stimulir.finance+json':
+      return 'Finance widget';
     default:
       return type;
   }
@@ -255,6 +268,8 @@ function artifactFileExtension(type: string): string {
       return 'mmd';
     case 'application/vnd.ant.react':
       return 'tsx';
+    case 'application/vnd.stimulir.finance+json':
+      return 'json';
     default:
       return 'txt';
   }
@@ -266,6 +281,8 @@ function artifactMimeType(type: string): string {
       return 'text/plain;charset=utf-8';
     case 'application/vnd.ant.react':
       return 'text/plain;charset=utf-8';
+    case 'application/vnd.stimulir.finance+json':
+      return 'application/json;charset=utf-8';
     default:
       return `${type};charset=utf-8`;
   }
@@ -282,6 +299,16 @@ function slugifyArtifactTitle(title: string): string {
 function renderArtifactTextForClipboard(artifact: ArtifactRecord): string {
   if (artifact.type === 'text/markdown') {
     return normalizeArtifactContentForType('text/markdown', artifact.content || '');
+  }
+
+  if (artifact.type === 'application/vnd.stimulir.finance+json') {
+    return (() => {
+      try {
+        return JSON.stringify(JSON.parse(artifact.content || '{}'), null, 2);
+      } catch {
+        return artifact.content || '';
+      }
+    })();
   }
 
   if (artifact.type !== 'text/html') {
@@ -344,6 +371,9 @@ async function buildArtifactRenderSnapshot(artifact: ArtifactRecord): Promise<Ar
     renderedHtml = looksLikeMarkdownInHtml(rawContent)
       ? await renderMarkdownToHtml(normalizedMarkdown)
       : rawContent;
+  } else if (normalizedType === 'application/vnd.stimulir.finance+json') {
+    const renderedText = renderArtifactTextForClipboard(artifact);
+    renderedHtml = `<pre>${escapeHtml(renderedText)}</pre>`;
   } else {
     renderedHtml = `<pre>${escapeHtml(rawContent)}</pre>`;
   }

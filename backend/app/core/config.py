@@ -50,6 +50,27 @@ class Settings(BaseSettings):
     NANGO_BASE_URL: str = "https://api.nango.dev"
     NANGO_WEBHOOK_SECRET: str = ""
 
+    # TrueLayer Open Banking
+    TRUELAYER_ENV: str = "sandbox"  # sandbox | live
+    TRUELAYER_CLIENT_ID: str = ""
+    TRUELAYER_CLIENT_SECRET: str = ""
+    TRUELAYER_AUTH_BASE_URL: str = ""
+    TRUELAYER_API_BASE_URL: str = ""
+    TRUELAYER_REDIRECT_URI: str = ""
+    TRUELAYER_WEBHOOK_SECRET: str = ""
+    TRUELAYER_PROVIDERS: str = ""
+    TRUELAYER_SCOPES: str = "info accounts balance transactions offline_access"
+    TRUELAYER_OAUTH_STATE_TTL_SECONDS: int = 900
+    TRUELAYER_SYNC_SCHEDULER_ENABLED: bool = False
+    TRUELAYER_SYNC_POLL_INTERVAL_SECONDS: int = 900
+    TRUELAYER_SYNC_MAX_CONNECTIONS_PER_PASS: int = 25
+    TRUELAYER_SYNC_LEADER_LOCK_ID: int = 438723
+    TRUELAYER_CONSENT_REMINDER_ENABLED: bool = True
+    TRUELAYER_CONSENT_REMINDER_POLL_INTERVAL_SECONDS: int = 3600
+    TRUELAYER_CONSENT_REMINDER_MAX_CONNECTIONS_PER_PASS: int = 250
+    TRUELAYER_CONSENT_REMINDER_LEADER_LOCK_ID: int = 438724
+    TRUELAYER_CONSENT_REMINDER_DAYS: str = "14 7 3 1"
+
     # Autumn Billing
     AUTUMN_SECRET_KEY: str = ""
     AUTUMN_BASE_URL: str = "https://api.useautumn.com/v1"
@@ -217,6 +238,23 @@ class Settings(BaseSettings):
     # Notion OAuth App (for notion_mcp token acquisition)
     NOTION_OAUTH_CLIENT_ID: str = ""
     NOTION_OAUTH_CLIENT_SECRET: str = ""
+
+    # ============================================
+    # Finance OAuth (business-scoped)
+    # ============================================
+    FINANCE_OAUTH_STATE_TTL_SECONDS: int = 900
+    BUSINESS_INTEGRATION_SECRET_PREFIX: str = "business-integrations"
+
+    ATTIO_OAUTH_CLIENT_ID: str = ""
+    ATTIO_OAUTH_CLIENT_SECRET: str = ""
+    ATTIO_OAUTH_SCOPES: str = ""
+
+    STRIPE_CONNECT_CLIENT_ID: str = ""
+    # Deprecated name retained for backward compatibility with existing secrets.
+    STRIPE_CONNECT_CLIENT_SECRET: str = ""
+    STRIPE_CONNECT_SECRET_API_KEY: str = ""
+    STRIPE_CONNECT_SCOPES: str = ""
+
     # Default experiment configuration
     GROWTH_EXPERIMENT_DEFAULT_PERSONAS: int = 50
     GROWTH_EXPERIMENT_DEFAULT_ROUNDS: int = 5
@@ -259,6 +297,14 @@ class Settings(BaseSettings):
             return ""
         return s.rstrip("/")
 
+    @field_validator("TRUELAYER_AUTH_BASE_URL", "TRUELAYER_API_BASE_URL", "TRUELAYER_REDIRECT_URI", mode="before")
+    @classmethod
+    def _normalize_optional_url(cls, v: object) -> str:
+        s = ("" if v is None else str(v)).strip()
+        if not s or s == "REPLACE_ME":
+            return ""
+        return s.rstrip("/")
+
     @field_validator("APP_BASE_URL", mode="before")
     @classmethod
     def _normalize_app_base_url(cls, v: object) -> str:
@@ -288,6 +334,8 @@ class Settings(BaseSettings):
                 self.BACKEND_PUBLIC_ORIGIN = "http://localhost:8000"
         if not self.APP_BASE_URL:
             self.APP_BASE_URL = self.CONSOLE_PUBLIC_ORIGIN or "http://localhost:5174"
+        if not self.STRIPE_CONNECT_SECRET_API_KEY and self.STRIPE_CONNECT_CLIENT_SECRET:
+            self.STRIPE_CONNECT_SECRET_API_KEY = self.STRIPE_CONNECT_CLIENT_SECRET
         return self
     # ============================================
     # Choreo server URL for durable workflow orchestration
@@ -477,6 +525,10 @@ class Settings(BaseSettings):
     LIGHTPANDA_URL: str = "ws://lightpanda:9222"
     # Fallback to Chrome headless if Lightpanda fails
     CHROME_URL: str = "ws://browser-service:9222"
+
+    # PostHog Analytics
+    POSTHOG_API_KEY: str = ""
+    POSTHOG_HOST: str = "https://eu.i.posthog.com"
 
     # Environment
     ENVIRONMENT: str = "development"

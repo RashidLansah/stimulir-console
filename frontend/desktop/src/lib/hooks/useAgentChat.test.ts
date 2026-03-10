@@ -266,4 +266,36 @@ describe('useAgentChat pinned attachments', () => {
     expect(assistant?.content).toContain('| Metric | Value |\n| --- | --- |');
     expect(assistant?.content).toContain('| Total Exposure | £267.11 |');
   });
+
+  it('does not hardcode finance artifact contract in the browser for chart asks', async () => {
+    streamEvents = [{ type: 'content', content: 'Working on the finance artifact.' }];
+
+    const { result } = renderHook(() =>
+      useAgentChat({
+        mode: 'chat',
+        transport: 'finance',
+        autoConnect: false,
+      })
+    );
+
+    await act(async () => {
+      await result.current.sendMessage(
+        'Show me a revenue trend chart and dashboard',
+        [
+          {
+            id: 'task-1',
+            type: 'task',
+            name: 'Review Supabase invoice',
+            content: JSON.stringify({ id: 'task-1', summary: 'Review Supabase invoice mismatch', status: 'pending' }),
+          },
+        ],
+        { attachmentsMode: 'pinned' }
+      );
+    });
+
+    expect(capturedRequests.length).toBe(1);
+    expect(capturedRequests[0]?.context?.artifact_type).toBeUndefined();
+    expect(capturedRequests[0]?.context?.visualization_required).toBeUndefined();
+    expect(capturedRequests[0]?.context?.output_style).toBeUndefined();
+  });
 });

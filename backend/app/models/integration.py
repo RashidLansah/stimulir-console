@@ -1,6 +1,6 @@
 from sqlalchemy import Column, String, Integer, DateTime, ForeignKey, Boolean, Text, JSON, Index, text
 from sqlalchemy.dialects.postgresql import UUID
-from sqlalchemy.orm import relationship
+from sqlalchemy.orm import deferred, relationship
 from app.core.database import Base
 import uuid
 from datetime import datetime
@@ -15,6 +15,13 @@ class IntegrationProvider(str, enum.Enum):
     XERO = "xero"
     QUICKBOOKS = "quickbooks"
     FREE_AGENT = "free_agent"
+    TRUELAYER = "truelayer"
+
+
+class ConnectionSource(str, enum.Enum):
+    NANGO = "nango"
+    TOOL_ACCOUNTING = "tool_accounting"
+    TRUELAYER = "truelayer"
 
 
 class ConnectionStatus(str, enum.Enum):
@@ -100,6 +107,9 @@ class NangoConnection(Base):
     # Nango identifiers
     provider = Column(String, nullable=False)  # "xero", "quickbooks", "free_agent"
     connection_id = Column(String, nullable=False, unique=True)  # From Nango
+    # Some legacy databases do not yet have this column. Keep it deferred so
+    # read paths that load NangoConnection rows do not fail by selecting it.
+    _source = deferred(Column("source", String, nullable=True))
 
     # Multi-tenant support (e.g., Xero organizations)
     tenant_id = Column(String, nullable=True)
@@ -133,6 +143,12 @@ class NangoConnection(Base):
     sync_telemetry = relationship("SyncTelemetry", back_populates="connection", cascade="all, delete-orphan")
     alerts = relationship("IntegrationAlert", back_populates="connection", cascade="all, delete-orphan")
     tasks = relationship("Task", back_populates="source_connection")
+    open_banking_connection = relationship(
+        "OpenBankingConnection",
+        back_populates="integration_connection",
+        cascade="all, delete-orphan",
+        uselist=False,
+    )
 
     __table_args__ = (
         Index(
@@ -141,16 +157,27 @@ class NangoConnection(Base):
             "provider",
             "connected_by",
             unique=True,
-            postgresql_where=text("status <> 'disconnected'"),
+            postgresql_where=text("status <> 'disconnected' AND provider <> 'truelayer'"),
         ),
     )
 
     @property
     def source(self) -> str:
-        """Connection source (nango or tool_accounting) derived from connection_id."""
+        """Connection source, falling back to legacy connection_id prefixes."""
+        # Access __dict__ directly so deferred column load is not triggered on
+        # deployments where the `source` column does not exist yet.
+        raw = str(self.__dict__.get("_source", "") or "").strip().lower()
+        if raw:
+            return raw
         if (self.connection_id or "").startswith("tool_accounting:"):
-            return "tool_accounting"
-        return "nango"
+            return ConnectionSource.TOOL_ACCOUNTING.value
+        if (self.connection_id or "").startswith("truelayer:"):
+            return ConnectionSource.TRUELAYER.value
+        return ConnectionSource.NANGO.value
+
+    @source.setter
+    def source(self, value: str) -> None:
+        self.__dict__["_source"] = value
 
 
 # =============================================================================

@@ -83,6 +83,41 @@ describe('context-studio-store artifact dedupe', () => {
     expect(records[0].content).toBe('# final');
   });
 
+  it('keeps distinct titled artifacts from the same source message', () => {
+    const store = useContextStudioStore.getState();
+    store.upsertArtifact(
+      'scope',
+      makeArtifact({
+        id: 'scope:revenue-dashboard',
+        title: 'Revenue Dashboard - March 2026',
+        content: '{"kind":"chart"}',
+        type: 'application/vnd.stimulir.finance+json',
+        status: 'complete',
+        sourceMessageId: 'assistant-1',
+        updatedAt: '2026-03-03T00:00:01.000Z',
+      })
+    );
+    store.upsertArtifact(
+      'scope',
+      makeArtifact({
+        id: 'scope:cash-collected',
+        title: 'Cash Collected - March 2026',
+        content: '{"kind":"kpi"}',
+        type: 'application/vnd.stimulir.finance+json',
+        status: 'complete',
+        sourceMessageId: 'assistant-1',
+        updatedAt: '2026-03-03T00:00:02.000Z',
+      })
+    );
+
+    const records = useContextStudioStore.getState().getArtifactsForScope('scope');
+    expect(records).toHaveLength(2);
+    expect(records.map((record) => record.title)).toEqual([
+      'Cash Collected - March 2026',
+      'Revenue Dashboard - March 2026',
+    ]);
+  });
+
   it('dedupes artifacts with same semantic title across different source messages', () => {
     const store = useContextStudioStore.getState();
     store.upsertArtifact(

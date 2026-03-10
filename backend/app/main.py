@@ -45,10 +45,24 @@ async def lifespan(app: FastAPI):
 
     runtime_tasks = await start_runtime_tasks(APP_ROLE)
 
+    # Initialize PostHog client on startup (warms the LRU cache)
+    try:
+        from app.services.posthog_client import get_posthog_client
+        get_posthog_client()
+    except Exception as _ph_err:
+        logger.warning("PostHog client init failed: %s", _ph_err)
+
     yield
 
     logger.info("Stopping runtime tasks for APP_ROLE=%s", APP_ROLE)
     await stop_runtime_tasks(runtime_tasks)
+
+    # Flush PostHog events before shutdown
+    try:
+        from app.services.posthog_client import get_posthog_client
+        get_posthog_client().flush()
+    except Exception as _ph_err:
+        logger.warning("PostHog flush failed: %s", _ph_err)
 
     # Shutdown: close database connections
     logger.info("Closing database connections...")

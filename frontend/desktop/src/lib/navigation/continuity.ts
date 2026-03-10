@@ -121,8 +121,16 @@ function resolveDomainFallbackPath(): string {
   return '/ops/finance';
 }
 
+function readLastAppRoute(): string | null {
+  const lastRoute = readLastRoute();
+  if (lastRoute && isOpsOrMobileRoute(lastRoute)) {
+    return lastRoute;
+  }
+  return null;
+}
+
 export function resolveLaunchPath(): string {
-  return readLastRoute() || resolveDomainFallbackPath();
+  return readLastAppRoute() || resolveDomainFallbackPath();
 }
 
 export function resolvePostAuthPath(state: unknown): string {
@@ -132,9 +140,5 @@ export function resolvePostAuthPath(state: unknown): string {
 }
 
 export function resolveBackToAppPath(): string {
-  const lastRoute = readLastRoute();
-  if (lastRoute && isOpsOrMobileRoute(lastRoute)) {
-    return lastRoute;
-  }
-  return resolveDomainFallbackPath();
+  return readLastAppRoute() || resolveDomainFallbackPath();
 }

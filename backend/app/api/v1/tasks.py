@@ -30,6 +30,8 @@ from app.services.audit_mode import infer_task_audit_domain, resolve_audit_mode_
 from app.services.autumn import AutumnError, autumn_service
 from app.services.confidence_scale import normalize_confidence_to_percent
 from app.api.v1.business_profiles import _resolve_current_user_id
+from app.services.posthog_client import get_posthog_client
+from posthog import new_context, identify_context
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -632,6 +634,22 @@ async def create_task(
     # if db_task.business_profile_id:
     #     await broadcast_task_created(str(db_task.business_profile_id), task_to_dict(db_task))
 
+    # PostHog analytics
+    try:
+        posthog = get_posthog_client()
+        actor_id = str(current_user.get("id") or "")
+        with new_context():
+            identify_context(actor_id)
+            posthog.capture(
+                "task_created",
+                properties={
+                    "task_type": db_task.task_type,
+                    "profile_id": str(db_task.business_profile_id) if db_task.business_profile_id else None,
+                },
+            )
+    except Exception:
+        logger.debug("PostHog capture failed in create_task", exc_info=True)
+
     return db_task
 
 @router.get("/{task_id}", response_model=TaskOut)
@@ -774,6 +792,29 @@ async def update_task(
             await db.commit()
     except Exception:
         pass
+
+    # PostHog analytics — track human task verification decisions
+    if db_task.status != previous_status and db_task.status in (
+        TaskStatus.APPROVED.value,
+        TaskStatus.REJECTED.value,
+        TaskStatus.NEEDS_CONTEXT.value,
+    ):
+        try:
+            posthog = get_posthog_client()
+            actor_id = str(current_user.get("id") or "")
+            with new_context():
+                identify_context(actor_id)
+                posthog.capture(
+                    "task_verified",
+                    properties={
+                        "decision": db_task.status,
+                        "task_type": db_task.task_type,
+                        "profile_id": str(db_task.business_profile_id) if db_task.business_profile_id else None,
+                        "confidence_score": db_task.confidence_score,
+                    },
+                )
+        except Exception:
+            logger.debug("PostHog capture failed in update_task", exc_info=True)
 
     # Trigger bookkeeper worker on high-confidence approval
     if (previous_status != TaskStatus.APPROVED.value and

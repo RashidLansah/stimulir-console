@@ -57,6 +57,12 @@ resource "aws_iam_role_policy" "task_inline" {
         Effect = "Allow"
         Action = [
           "secretsmanager:GetSecretValue",
+          "secretsmanager:DescribeSecret",
+          "secretsmanager:CreateSecret",
+          "secretsmanager:PutSecretValue",
+          "secretsmanager:UpdateSecret",
+          "secretsmanager:TagResource",
+          "secretsmanager:DeleteSecret",
           "kms:Decrypt",
           "logs:CreateLogStream",
           "logs:PutLogEvents",

@@ -58,8 +58,10 @@ locals {
   runtime_secret_arns = compact([
     try(module.secrets_manager.secret_arns["backend/supabase"], null),
     try(module.secrets_manager.secret_arns["backend/nango"], null),
+    try(module.secrets_manager.secret_arns["backend/finance"], null),
     try(module.secrets_manager.secret_arns["backend/hybrie"], null),
     try(module.secrets_manager.secret_arns["backend/growth"], null),
+    try(module.secrets_manager.secret_arns["backend/truelayer"], null),
     try(module.secrets_manager.secret_arns["backend/notification"], null),
   ])
   choreo_image_effective = trimspace(var.choreo_image) != "" ? trimspace(var.choreo_image) : "${try(module.ecr.repository_urls["stimulir-choreo"], "")}:${var.image_tag}"
@@ -73,6 +75,7 @@ locals {
     AWS_SES_FROM_NAME                             = "Stimulir Team"
     CONSOLE_PUBLIC_ORIGIN                         = var.enable_custom_domains ? "https://${local.app_domain}" : "https://${module.cloudfront.distribution_domain_name}"
     BACKEND_PUBLIC_ORIGIN                         = var.enable_custom_domains ? "https://${local.api_domain}" : "http://${module.alb.alb_dns_name}"
+    BUSINESS_INTEGRATION_SECRET_PREFIX            = "${local.name_prefix}/${var.business_integration_secret_prefix}"
     USE_AWS_SECRETS_MANAGER                       = "true"
     AWS_SECRETS_MANAGER_SECRET_IDS                = join(",", local.runtime_secret_arns)
     CHOREO_ENABLED                                = var.enable_choreo ? "true" : "false"
@@ -83,6 +86,8 @@ locals {
     BOOKKEEPER_ENABLED                            = var.enable_bookkeeper_worker ? "true" : "false"
     GROWTH_WORKER_ENABLED                         = var.enable_growth_worker ? "true" : "false"
     EXPERIMENT_SCHEDULER_ENABLED                  = var.enable_experiment_scheduler ? "true" : "false"
+    TRUELAYER_SYNC_SCHEDULER_ENABLED              = var.enable_truelayer_sync_scheduler ? "true" : "false"
+    TRUELAYER_CONSENT_REMINDER_ENABLED            = var.enable_truelayer_consent_reminder ? "true" : "false"
     ENGINEERING_OPS_ENABLED                       = "true"
     SANDBOX_AGENT_BASE_URL                        = local.sandbox_agent_internal_url
     HYBRIE_API_URL                                = local.hybrie_internal_url
@@ -848,9 +853,11 @@ module "secrets_manager" {
   secret_names = [
     "backend/supabase",
     "backend/nango",
+    "backend/finance",
     # Do not manage legacy provider secrets.
     "backend/hybrie",
     "backend/growth",
+    "backend/truelayer",
     "backend/notification",
     "backend/mail",
     "backend/accounting",
@@ -859,8 +866,24 @@ module "secrets_manager" {
     "apple/signing",
   ]
   secret_values = {
+    "backend/finance" = {
+      ATTIO_OAUTH_CLIENT_ID        = "REPLACE_ME"
+      ATTIO_OAUTH_CLIENT_SECRET    = "REPLACE_ME"
+      ATTIO_OAUTH_SCOPES           = "offline_access"
+      STRIPE_CONNECT_CLIENT_ID     = "REPLACE_ME"
+      STRIPE_CONNECT_CLIENT_SECRET = "REPLACE_ME"
+      STRIPE_CONNECT_SCOPES        = "read_write"
+    }
     "backend/growth" = {
       EXA_API_KEY = "REPLACE_ME"
+    }
+    "backend/truelayer" = {
+      INTEGRATION_ENCRYPTION_KEY = "REPLACE_ME_BASE64_32_BYTE_FERNET_KEY"
+      TRUELAYER_ENV              = "sandbox"
+      TRUELAYER_CLIENT_ID        = "REPLACE_ME"
+      TRUELAYER_CLIENT_SECRET    = "REPLACE_ME"
+      TRUELAYER_REDIRECT_URI     = "REPLACE_ME_CALLBACK_URL"
+      TRUELAYER_WEBHOOK_SECRET   = "REPLACE_ME"
     }
     "backend/mail" = {
       MAILCLI_TOKEN_ENCRYPTION_KEY = "REPLACE_ME_BASE64_32_BYTE_FERNET_KEY"

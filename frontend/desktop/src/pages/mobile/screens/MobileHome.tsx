@@ -43,7 +43,7 @@ export function MobileHome({ opsDomain }: { opsDomain: OpsDomain }) {
   const navigate = useNavigate();
   const basePath = useMobileBasePath();
   const { activeProfile, profiles, setActiveProfile } = useBusiness();
-  const { availableWorkspaceDomains, getWorkspace } = useBusinessAiAccess();
+  const { availableWorkspaceDomains, getFeature, getWorkspace } = useBusinessAiAccess();
   const monthScope = useScopeStore((s) => s.monthScope);
   const setMonthScope = useScopeStore((s) => s.setMonthScope);
 
@@ -242,6 +242,8 @@ export function MobileHome({ opsDomain }: { opsDomain: OpsDomain }) {
       })),
     [availableWorkspaceDomains, getWorkspace]
   );
+  const quickValidationFeature = getFeature('quick_validation');
+  const quickValidationEnabled = quickValidationFeature ? Boolean(quickValidationFeature.accessible) : true;
 
   useEffect(() => {
     try {
@@ -350,6 +352,7 @@ export function MobileHome({ opsDomain }: { opsDomain: OpsDomain }) {
                     task={currentTask}
                     onSwipe={(dir) => handleSwipe(currentTask.id, dir)}
                     onClick={() => navigate(`${basePath}/task/${currentTask.id}`)}
+                    allowHorizontalSwipe={quickValidationEnabled}
                   />
                 </div>
               ) : (

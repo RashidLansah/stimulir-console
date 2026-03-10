@@ -15,7 +15,7 @@ from sqlalchemy import and_, or_, select, update
 from app.core.config import settings
 from app.core.database import get_async_session
 from app.models.finance_documents import FinanceDocument
-from app.models.integration import NangoConnection
+from app.models.integration import ConnectionSource, NangoConnection
 from app.models.task import Task, TaskStatus, TaskType
 from app.services import durable_sessions as ds
 from app.services.choreo_runtime import choreo
@@ -503,15 +503,27 @@ async def _resolve_task_connection_context(task: Task) -> tuple[str | None, str 
     owner_user_id = None
 
     extracted = dict(task.extracted_data) if isinstance(task.extracted_data, dict) else {}
-    provider = _to_text(extracted.get("provider")).lower() or None
-    owner_user_id = _to_text(extracted.get("source_connection_user_id") or extracted.get("source_connection_owner_user_id")) or None
+    provider = _to_text(extracted.get("accounting_provider") or extracted.get("provider")).lower() or None
+    owner_user_id = _to_text(
+        extracted.get("accounting_connection_owner_user_id")
+        or extracted.get("source_connection_user_id")
+        or extracted.get("source_connection_owner_user_id")
+    ) or None
 
     if task.source_connection_id:
         async with get_async_session() as db:
             connection = await db.get(NangoConnection, task.source_connection_id)
             if connection:
-                provider = _to_text(connection.provider).lower() or provider
-                owner_user_id = str(connection.connected_by) if connection.connected_by else owner_user_id
+                connection_source = _to_text(connection.source).lower() or ConnectionSource.NANGO.value
+                if (
+                    connection_source == ConnectionSource.TRUELAYER.value
+                    and provider
+                    and provider in {"xero", "quickbooks", "free_agent"}
+                ):
+                    owner_user_id = owner_user_id or (str(connection.connected_by) if connection.connected_by else None)
+                else:
+                    provider = _to_text(connection.provider).lower() or provider
+                    owner_user_id = str(connection.connected_by) if connection.connected_by else owner_user_id
 
     return provider, owner_user_id
 

@@ -539,16 +539,38 @@ async def oauth_status(
         context=f"{provider} mail status",
     )
     business_profile_id_str = str(business_uuid)
-    await _assert_mail_provider_access(db, provider, business_uuid, current_user)
+    try:
+        await _assert_mail_provider_access(db, provider, business_uuid, current_user)
+    except HTTPException as exc:
+        if exc.status_code == 403:
+            return {
+                "status": "disabled",
+                "connected_email": None,
+                "owner_user_id": None,
+                "owner_email": None,
+                "ownership_scope": MAIL_SCOPE_USER,
+            }
+        raise
 
-    out = await _mailcli_get(
-        f"/internal/oauth/{provider}/status",
-        params={
-            "business_profile_id": business_profile_id_str,
-            "user_id": str(current_user["id"]),
-            "ownership_scope": MAIL_SCOPE_USER,
-        },
-    )
+    try:
+        out = await _mailcli_get(
+            f"/internal/oauth/{provider}/status",
+            params={
+                "business_profile_id": business_profile_id_str,
+                "user_id": str(current_user["id"]),
+                "ownership_scope": MAIL_SCOPE_USER,
+            },
+        )
+    except HTTPException as exc:
+        if exc.status_code in {403, 404}:
+            return {
+                "status": "disabled",
+                "connected_email": None,
+                "owner_user_id": None,
+                "owner_email": None,
+                "ownership_scope": MAIL_SCOPE_USER,
+            }
+        raise
     normalized_status = _normalize_mail_status(out.get("status"))
     current_user_id = _normalize_optional_uuid(current_user.get("id"))
     owner_user_id = _extract_mail_owner_user_id(out)

@@ -73,23 +73,9 @@ function dedupeArtifacts(records: ArtifactRecord[]): ArtifactRecord[] {
   if (!filtered.length) return EMPTY_ARTIFACTS;
   const hasNamedArtifacts = filtered.some((record) => hasSemanticTitle(record));
 
-  const bySource = new Map<string, ArtifactRecord>();
-  const withoutSource: ArtifactRecord[] = [];
+  const byBody = new Map<string, ArtifactRecord>();
   for (const record of filtered) {
     if (hasNamedArtifacts && !hasSemanticTitle(record)) continue;
-    const sourceMessageId = String(record.sourceMessageId || '').trim();
-    if (!sourceMessageId) {
-      withoutSource.push(record);
-      continue;
-    }
-    const existing = bySource.get(sourceMessageId);
-    if (!existing || artifactScore(record) >= artifactScore(existing)) {
-      bySource.set(sourceMessageId, record);
-    }
-  }
-
-  const byBody = new Map<string, ArtifactRecord>();
-  for (const record of [...bySource.values(), ...withoutSource]) {
     const content = String(record.content || '').trim();
     const sourceMessageId = String(record.sourceMessageId || '').trim();
     const normalizedTitle = String(record.title || '').trim().toLowerCase();

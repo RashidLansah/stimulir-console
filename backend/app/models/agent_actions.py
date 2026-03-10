@@ -41,6 +41,9 @@ class ActionType(str, enum.Enum):
     GENERATE_ARTIFACT = "generate_artifact"
     UPDATE_PLAYBOOK = "update_playbook"
 
+    # Finance / CRM actions
+    ATTIO_CREATE_TASK = "attio_create_task"
+
 
 class ActionStatus(str, enum.Enum):
     """Status of an agent-proposed action."""

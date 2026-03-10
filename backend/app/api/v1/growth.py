@@ -5857,6 +5857,7 @@ async def get_growth_ops_worker_tasks(
     Lightweight worker-task feed for GrowthOps popover tabs.
     """
     worker_key = (worker or "").strip().lower()
+    business_profile_id = _scoped_business_profile_id(current_user)
     task_type_map = {
         "radar": ["radar_scan"],
         "experiment": ["experiment_run"],
@@ -5866,7 +5867,12 @@ async def get_growth_ops_worker_tasks(
     if not task_types:
         raise HTTPException(status_code=400, detail="Invalid worker. Expected one of: radar, experiment, monitor")
 
-    query = select(GrowthWorkerTask).where(GrowthWorkerTask.task_type.in_(task_types))
+    query = select(GrowthWorkerTask).where(
+        and_(
+            GrowthWorkerTask.business_profile_id == business_profile_id,
+            GrowthWorkerTask.task_type.in_(task_types),
+        )
+    )
     if status:
         query = query.where(GrowthWorkerTask.status == status)
 
@@ -5954,8 +5960,9 @@ async def list_growth_worker_tasks(
     - offset: Pagination offset
     """
     from app.models.growth import GrowthWorkerTask
+    business_profile_id = _scoped_business_profile_id(current_user)
 
-    query = select(GrowthWorkerTask)
+    query = select(GrowthWorkerTask).where(GrowthWorkerTask.business_profile_id == business_profile_id)
 
     if status:
         query = query.where(GrowthWorkerTask.status == status)

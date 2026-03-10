@@ -17,6 +17,11 @@ export interface ContextTaskAttachment {
   summary: string;
   status: Task['status'];
   type: Task['type'];
+  vendor?: string | null;
+  company_name?: string | null;
+  company_domain?: string | null;
+  description?: string | null;
+  reference?: string | null;
   amount?: number;
   currency?: string;
   confidence?: number | null;
@@ -51,6 +56,12 @@ export function buildContextPack(params: {
   seed?: string;
   domain?: 'finance_ops' | 'engineering_ops' | 'growth_ops';
 }): ContextPack {
+  const pickString = (value: unknown): string | null => {
+    if (typeof value !== 'string') return null;
+    const trimmed = value.trim();
+    return trimmed ? trimmed : null;
+  };
+
   const tasks = params.tasks.map((task) => ({
     ...(function () {
       const p = deriveTaskPriority({
@@ -74,6 +85,34 @@ export function buildContextPack(params: {
         growth_recommended_action: typeof src.recommended_action === 'string' ? src.recommended_action : null,
         growth_pain_points_count: painPointsCount,
         growth_playbook_used: typeof src.playbook_used === 'boolean' ? src.playbook_used : undefined,
+      };
+    })(),
+    ...(function () {
+      const extracted = (task.extractedData || {}) as Record<string, any>;
+      const vendor =
+        pickString(extracted.vendor) ||
+        pickString(extracted.vendor_name) ||
+        pickString(extracted.contact_name) ||
+        pickString(extracted.payee);
+      const companyName =
+        pickString(extracted.company_name) ||
+        pickString(extracted.companyName) ||
+        vendor;
+      const companyDomain =
+        pickString(extracted.company_domain) ||
+        pickString(extracted.companyDomain) ||
+        pickString(extracted.domain) ||
+        pickString(extracted.vendor_domain) ||
+        pickString(extracted.website);
+      return {
+        vendor,
+        company_name: companyName,
+        company_domain: companyDomain,
+        description: pickString(extracted.description),
+        reference:
+          pickString(extracted.reference) ||
+          pickString(extracted.invoice_number) ||
+          pickString(extracted.invoiceNumber),
       };
     })(),
     id: task.id,

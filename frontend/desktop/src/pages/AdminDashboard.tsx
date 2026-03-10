@@ -79,7 +79,7 @@ interface BusinessIntegration {
   tenant_name: string | null;
   last_sync_at: string | null;
 }
-const ACCOUNTING_PROVIDER_SET = new Set(['xero', 'quickbooks', 'free_agent']);
+const ACCOUNTING_PROVIDER_SET = new Set(['xero', 'quickbooks', 'free_agent', 'truelayer']);
 
 interface BusinessSummary {
   id: string;
@@ -285,17 +285,23 @@ const PROVIDER_LABELS: Record<string, string> = {
   xero: 'Xero',
   quickbooks: 'QuickBooks',
   free_agent: 'FreeAgent',
+  truelayer: 'TrueLayer',
+  attio: 'Attio',
+  stripe: 'Stripe',
   gmail: 'Gmail',
   outlook: 'Outlook',
   github_mcp: 'GitHub',
   linear_mcp: 'Linear',
   notion_mcp: 'Notion',
 };
-const PROVIDER_ORDER = ['xero', 'quickbooks', 'free_agent', 'gmail', 'outlook', 'github_mcp', 'linear_mcp', 'notion_mcp'] as const;
+const PROVIDER_ORDER = ['xero', 'quickbooks', 'free_agent', 'truelayer', 'attio', 'stripe', 'gmail', 'outlook', 'github_mcp', 'linear_mcp', 'notion_mcp'] as const;
 const PLATFORM_PROVIDER_DEFAULTS: Record<string, { enabled: boolean; is_preview: boolean; superadmin_only: boolean }> = {
   xero: { enabled: true, is_preview: false, superadmin_only: false },
   quickbooks: { enabled: true, is_preview: true, superadmin_only: false },
   free_agent: { enabled: true, is_preview: true, superadmin_only: false },
+  truelayer: { enabled: true, is_preview: false, superadmin_only: false },
+  attio: { enabled: true, is_preview: false, superadmin_only: false },
+  stripe: { enabled: true, is_preview: true, superadmin_only: false },
   gmail: { enabled: true, is_preview: false, superadmin_only: false },
   outlook: { enabled: false, is_preview: true, superadmin_only: false },
   github_mcp: { enabled: true, is_preview: false, superadmin_only: true },
@@ -384,6 +390,8 @@ const PLATFORM_AI_SCOPE_DEFAULTS: Record<
     { key: 'market_simulation', label: 'Market Simulation', workspace: 'growth', enabled: false, is_preview: true, superadmin_only: false },
   ],
   feature: [
+    { key: 'quick_validation', label: 'Quick Validation', enabled: true, is_preview: false, superadmin_only: false, business_admin_toggleable: true },
+    { key: 'voice_mode', label: 'Voice Mode', workspace: 'finance', enabled: false, is_preview: true, superadmin_only: false, business_admin_toggleable: true },
     { key: 'context_studio', label: 'Context Studio', workspace: 'finance', enabled: true, is_preview: false, superadmin_only: false },
     { key: 'artifact_generation', label: 'Artifact Generation', workspace: 'finance', enabled: true, is_preview: false, superadmin_only: false },
     { key: 'artifact_download_docx', label: 'Artifact Download .docx', workspace: 'finance', enabled: true, is_preview: true, superadmin_only: false },
@@ -1015,7 +1023,7 @@ export function AdminDashboard() {
         await fetchBusinessAiSummary(selectedBusiness.id);
       }
       addToast(
-        `Business owner control ${businessAdminToggleable ? 'enabled' : 'disabled'} for workspace`,
+        `Business owner control ${businessAdminToggleable ? 'enabled' : 'disabled'} for ${scope}`,
         'success'
       );
     } catch (error: any) {
@@ -1892,7 +1900,7 @@ export function AdminDashboard() {
                                   Superadmin only
                                 </span>
                               ) : null}
-                              {group.scope === 'workspace' && row.business_admin_toggleable ? (
+                              {(group.scope === 'workspace' || group.scope === 'feature') && row.business_admin_toggleable ? (
                                 <span className="rounded-md border border-border bg-secondary/50 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
                                   Owner toggle
                                 </span>
@@ -1935,7 +1943,7 @@ export function AdminDashboard() {
                                   ariaLabel={`Toggle superadmin access for ${row.label}`}
                                 />
                               </div>
-                              {group.scope === 'workspace' ? (
+                              {group.scope !== 'worker' ? (
                                 <div className="flex items-center justify-between">
                                   <span className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
                                     Business Owner Toggle
@@ -2101,7 +2109,7 @@ export function AdminDashboard() {
                                 <img
                                   src={PROVIDER_ICONS[biz.integration.provider]}
                                   alt={biz.integration.provider}
-                                  className="w-5 h-5"
+                                  className="w-5 h-5 object-contain"
                                 />
                               ) : (
                                 <Link2 className="w-4 h-4 text-muted-foreground" />
@@ -2271,7 +2279,7 @@ export function AdminDashboard() {
                             {provider === 'github_mcp' || provider === 'linear_mcp' || provider === 'notion_mcp' ? (
                               <McpProviderLogo provider={provider} />
                             ) : PROVIDER_ICONS[provider] ? (
-                              <img src={PROVIDER_ICONS[provider]} alt={provider} className="w-6 h-6" />
+                              <img src={PROVIDER_ICONS[provider]} alt={provider} className="w-6 h-6 object-contain" />
                             ) : (
                               <div className="w-6 h-6 bg-secondary rounded flex items-center justify-center">
                                 <Link2 className="w-4 h-4 text-muted-foreground" />
@@ -2384,7 +2392,7 @@ export function AdminDashboard() {
                           {providerToggle.provider === 'github_mcp' || providerToggle.provider === 'linear_mcp' || providerToggle.provider === 'notion_mcp' ? (
                             <McpProviderLogo provider={providerToggle.provider} />
                           ) : PROVIDER_ICONS[providerToggle.provider] ? (
-                            <img src={PROVIDER_ICONS[providerToggle.provider]} alt={providerToggle.provider} className="h-5 w-5" />
+                            <img src={PROVIDER_ICONS[providerToggle.provider]} alt={providerToggle.provider} className="h-5 w-5 object-contain" />
                           ) : (
                             <Link2 className="h-4 w-4 text-muted-foreground" />
                           )}
@@ -2520,7 +2528,7 @@ export function AdminDashboard() {
                                   {connection.provider === 'github_mcp' || connection.provider === 'linear_mcp' || connection.provider === 'notion_mcp' ? (
                                     <McpProviderLogo provider={connection.provider} />
                                   ) : PROVIDER_ICONS[connection.provider] ? (
-                                    <img src={PROVIDER_ICONS[connection.provider]} alt={connection.provider} className="w-5 h-5" />
+                                    <img src={PROVIDER_ICONS[connection.provider]} alt={connection.provider} className="w-5 h-5 object-contain" />
                                   ) : (
                                     <Link2 className="w-4 h-4 text-muted-foreground" />
                                   )}
@@ -3240,11 +3248,11 @@ export function AdminDashboard() {
                     )}>
                       <div className="flex items-center gap-3 mb-3">
                         {PROVIDER_ICONS[selectedBusiness.integration.provider] ? (
-                          <img
-                            src={PROVIDER_ICONS[selectedBusiness.integration.provider]}
-                            alt={selectedBusiness.integration.provider}
-                            className="w-12 h-12 rounded-xl"
-                          />
+                            <img
+                              src={PROVIDER_ICONS[selectedBusiness.integration.provider]}
+                              alt={selectedBusiness.integration.provider}
+                              className="w-12 h-12 rounded-xl object-contain"
+                            />
                         ) : (
                           <div className="w-12 h-12 bg-secondary rounded-xl flex items-center justify-center">
                             <Link2 className="w-6 h-6 text-muted-foreground" />
@@ -3332,7 +3340,7 @@ export function AdminDashboard() {
                               {providerToggle.provider === 'github_mcp' || providerToggle.provider === 'linear_mcp' || providerToggle.provider === 'notion_mcp' ? (
                                 <McpProviderLogo provider={providerToggle.provider} />
                               ) : PROVIDER_ICONS[providerToggle.provider] ? (
-                                <img src={PROVIDER_ICONS[providerToggle.provider]} alt={providerToggle.provider} className="h-5 w-5" />
+                                <img src={PROVIDER_ICONS[providerToggle.provider]} alt={providerToggle.provider} className="h-5 w-5 object-contain" />
                               ) : (
                                 <Link2 className="h-4 w-4 text-muted-foreground" />
                               )}
@@ -3427,7 +3435,7 @@ export function AdminDashboard() {
                                           Superadmin only
                                         </span>
                                       ) : null}
-                                      {group.scope === 'workspace' && row.business_admin_toggleable ? (
+                                      {(group.scope === 'workspace' || group.scope === 'feature') && row.business_admin_toggleable ? (
                                         <span className="rounded-md border border-border bg-secondary/50 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
                                           Owner toggle
                                         </span>

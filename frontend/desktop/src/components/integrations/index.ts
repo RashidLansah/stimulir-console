@@ -1,2 +1,0 @@
-export { ConnectIntegrationModal } from './ConnectIntegrationModal';
-

@@ -32,6 +32,10 @@ from app.models.growth import (
     GrowthArtifact,
     PipelineStage,
 )
+from app.services.finance_integrations.attio_client import (
+    AttioClientError,
+    get_business_attio_client,
+)
 from app.services.trace_logger import ChatTraceLogger
 
 logger = logging.getLogger(__name__)
@@ -475,9 +479,58 @@ async def _execute_action(session: AsyncSession, action: AgentAction) -> Dict[st
     # Playbook actions
     elif action_type == ActionType.GENERATE_ARTIFACT.value:
         return await _execute_generate_artifact(session, action)
+
+    elif action_type == ActionType.ATTIO_CREATE_TASK.value:
+        return await _execute_attio_create_task(session, action)
     
     else:
         raise ValueError(f"Unknown action type: {action_type}")
+
+
+async def execute_action(session: AsyncSession, action: AgentAction) -> Dict[str, Any]:
+    """Public wrapper for executing a single action."""
+    return await _execute_action(session, action)
+
+
+async def _execute_attio_create_task(session: AsyncSession, action: AgentAction) -> Dict[str, Any]:
+    """Create a follow-up task in Attio for the connected business workspace."""
+    payload = action.payload or {}
+    raw_business_profile_id = (
+        payload.get("business_profile_id")
+        or (action.context or {}).get("business_profile_id")
+        or (action.context or {}).get("businessProfileId")
+    )
+    if not raw_business_profile_id:
+        raise ValueError("Attio task action is missing business_profile_id")
+
+    try:
+        business_profile_id = UUID(str(raw_business_profile_id))
+    except Exception as exc:
+        raise ValueError("Attio task action has an invalid business_profile_id") from exc
+
+    record_id = str(payload.get("record_id") or payload.get("attio_record_id") or "").strip()
+    title = str(payload.get("title") or payload.get("task_title") or "").strip()
+    due_in_days = int(payload.get("due_in_days") or 3)
+    company_name = str(payload.get("company_name") or payload.get("target_name") or "").strip() or None
+
+    client = await get_business_attio_client(session, business_profile_id=business_profile_id)
+    try:
+        task = await client.create_followup_task(
+            record_id=record_id,
+            title=title,
+            due_in_days=due_in_days,
+        )
+    except AttioClientError as exc:
+        raise ValueError(exc.message) from exc
+
+    return {
+        "provider": "attio",
+        "task_id": task.task_id,
+        "title": task.title,
+        "url": task.url,
+        "record_id": record_id,
+        "company_name": company_name,
+    }
 
 
 async def _execute_update_lead_stage(session: AsyncSession, action: AgentAction) -> Dict[str, Any]:

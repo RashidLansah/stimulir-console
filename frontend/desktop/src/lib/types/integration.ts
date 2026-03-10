@@ -9,7 +9,8 @@ export interface Provider {
   is_preview?: boolean;
   superadmin_only?: boolean;
   scopes: string[];
-  source?: 'nango' | 'tool_accounting';
+  source?: 'nango' | 'tool_accounting' | 'truelayer' | 'finance_oauth';
+  ownership_scope?: 'user' | 'business';
 }
 
 export interface Integration {
@@ -19,16 +20,42 @@ export interface Integration {
   connection_id: string;
   owner_user_id: string;
   owner_email?: string | null;
-  ownership_scope?: 'user';
+  ownership_scope?: 'user' | 'business';
   tenant_id?: string;
   tenant_name?: string;
   status: 'active' | 'expired' | 'error' | 'disconnected';
   error_message?: string;
   connected_at?: string;
   last_sync_at?: string;
+  consent_expires_at?: string | null;
+  credentials_status?: string | null;
+  connected_account_count?: number | null;
   sync_frequency: string;
   enabled_syncs: string[];
-  source?: 'nango' | 'tool_accounting';
+  source?: 'nango' | 'tool_accounting' | 'truelayer' | 'finance_oauth';
+}
+
+export interface FinanceOAuthConnection {
+  id: string;
+  business_profile_id: string;
+  provider: 'attio' | 'stripe' | string;
+  status: 'active' | 'expired' | 'error' | 'disconnected' | string;
+  enabled: boolean;
+  scopes: string[];
+  owner_user_id?: string | null;
+  external_account_id?: string | null;
+  external_account_name?: string | null;
+  external_workspace_id?: string | null;
+  external_workspace_name?: string | null;
+  is_livemode?: boolean | null;
+  access_token_expires_at?: string | null;
+  refresh_token_expires_at?: string | null;
+  last_validated_at?: string | null;
+  last_error?: string | null;
+  connected_at?: string | null;
+  disconnected_at?: string | null;
+  updated_at?: string | null;
+  metadata?: Record<string, unknown>;
 }
 
 export interface SyncTelemetry {
@@ -67,6 +94,9 @@ export const PROVIDER_ICONS: Record<string, string> = {
   xero: '/assets/integrations/xero.svg',
   quickbooks: '/assets/integrations/quickbooks.svg',
   free_agent: '/assets/integrations/free-agent.svg',
+  truelayer: '/assets/integrations/truelayer.png',
+  attio: '/assets/integrations/attio.svg',
+  stripe: '/assets/integrations/stripe.svg',
   gmail: '/assets/integrations/gmail.svg',
   outlook: '/assets/integrations/outlook.svg',
 };

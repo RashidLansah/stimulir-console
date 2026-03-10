@@ -17,6 +17,8 @@ from app.services.browser_context_rules import get_required_domains, get_require
 from app.services.crypto import ContextCrypto
 from app.services.graduation import graduate_to_reconciliation
 from app.services.sandbox_agent_service import sandbox_agent_service
+from app.services.posthog_client import get_posthog_client
+from posthog import new_context, identify_context
 from pydantic import BaseModel
 from typing import List, Optional
 from datetime import datetime, timedelta
@@ -283,6 +285,21 @@ async def create_context_response(
 
     await db.commit()
     await db.refresh(context_response)
+
+    try:
+        posthog = get_posthog_client()
+        actor_id = str(current_user.get("id") or "")
+        with new_context():
+            identify_context(actor_id)
+            posthog.capture(
+                "context_response_submitted",
+                properties={
+                    "request_type": context_request.request_type,
+                    "action": response_data.action if hasattr(response_data, "action") else None,
+                },
+            )
+    except Exception:
+        pass
 
     # Developer Worker HITL: if this ContextRequest was created from sandbox-agent
     # /opencode question/permission, relay the response upstream (best-effort).

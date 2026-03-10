@@ -64,6 +64,7 @@ export type ActionType =
   | 'dismiss_signal'
   | 'generate_artifact'
   | 'update_playbook'
+  | 'attio_create_task'
   // Notion (chat-driven, confirm-before-write)
   | 'notion_create_page'
   | 'notion_append_blocks'

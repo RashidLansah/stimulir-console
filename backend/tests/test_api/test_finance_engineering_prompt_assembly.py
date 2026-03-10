@@ -84,6 +84,38 @@ async def test_finance_prompt_assembly_fails_fast_when_assembly_is_empty(monkeyp
 
 
 @pytest.mark.asyncio
+async def test_finance_prompt_assembly_includes_connected_provider_snapshot(monkeypatch):
+    assemble_mock = AsyncMock(return_value="<stimulir_prompt>\nfinance\n</stimulir_prompt>")
+    monkeypatch.setattr("app.api.v1.finance_chat.assemble_prompt", assemble_mock)
+
+    prompt = await _build_finance_assembled_prompt(
+        db=AsyncMock(),
+        context={
+            "domain": "finance_ops",
+            "connected_finance_providers": "- provider=stripe; slot=revenue; status=connected; label=Acme Stripe; mode=test",
+            "live_finance_snapshot_intent": "revenue_summary",
+            "live_finance_snapshot": '{"intent":"revenue_summary","artifacts":[{"kind":"chart","title":"Billed vs collected"}]}',
+        },
+        require_artifact=True,
+        preferred_artifact_type="application/vnd.stimulir.finance+json",
+        visualization_required=True,
+        persona_selection=PersonaSelection(
+            mode="close_controller",
+            focus="focus",
+            goal="goal",
+            selection_reason="reason",
+        ),
+    )
+
+    assert "<connected_finance_providers>" in prompt
+    assert "<live_finance_snapshot intent=\"revenue_summary\">" in prompt
+    assert "Finance UI artifact contract" in prompt
+    assert "Do not claim Stripe or Attio are unavailable" in prompt
+    kwargs = assemble_mock.await_args.kwargs
+    assert "connected_finance_providers" in kwargs["runtime_context"]
+
+
+@pytest.mark.asyncio
 async def test_engineering_prompt_assembly_uses_tool_tags(monkeypatch):
     assemble_mock = AsyncMock(return_value="<stimulir_prompt>\neng\n</stimulir_prompt>")
     monkeypatch.setattr("app.api.v1.engineering_chat.assemble_prompt", assemble_mock)

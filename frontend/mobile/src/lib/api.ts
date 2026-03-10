@@ -1245,10 +1245,51 @@ export async function verifyNangoIntegration(params: {
   });
 }
 
-export async function resyncIntegration(connectionId: string): Promise<{ message?: string; sync_id?: string }> {
+export async function resyncIntegration(
+  connectionId: string,
+  payload?: { month?: string; sync_types?: string[] }
+): Promise<{ message?: string; sync_id?: string }> {
+  const body: Record<string, unknown> = {};
+  if (payload?.month) body.month = payload.month;
+  if (Array.isArray(payload?.sync_types) && payload?.sync_types.length > 0) {
+    body.sync_types = payload.sync_types;
+  }
   return authFetch(`/api/v1/integrations/${encodeURIComponent(connectionId)}/resync`, {
     method: 'POST',
-    body: JSON.stringify({}),
+    body: JSON.stringify(body),
+  });
+}
+
+export async function updateIntegration(
+  connectionId: string,
+  payload: {
+    sync_frequency?: 'manual' | 'weekly' | 'twice_weekly' | string;
+  }
+): Promise<{ message?: string }> {
+  return authFetch(`/api/v1/integrations/${encodeURIComponent(connectionId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function extendTrueLayerIntegration(
+  connectionId: string,
+  payload?: {
+    redirect_uri?: string;
+    consent_confirmed?: boolean;
+  }
+): Promise<{
+  status: 'completed' | 'authentication_required' | string;
+  connection_id?: string;
+  auth_url?: string | null;
+  consent_expires_at?: string | null;
+}> {
+  return authFetch(`/api/v1/integrations/${encodeURIComponent(connectionId)}/extend`, {
+    method: 'POST',
+    body: JSON.stringify({
+      redirect_uri: payload?.redirect_uri,
+      consent_confirmed: payload?.consent_confirmed ?? true,
+    }),
   });
 }
 
@@ -1418,6 +1459,34 @@ export async function updateBusinessAuditSettings(
 
 export async function fetchBusinessAiAccess(profileId: string): Promise<BusinessAiAccess> {
   return authFetch(`/api/v1/business-settings/${encodeURIComponent(profileId)}/ai-access`);
+}
+
+export async function updateBusinessAiWorkspaceEnabled(
+  profileId: string,
+  workspaceKey: string,
+  enabled: boolean
+): Promise<BusinessAiAccess['workspaces'][number]> {
+  return authFetch(
+    `/api/v1/business-settings/${encodeURIComponent(profileId)}/ai-access/workspaces/${encodeURIComponent(workspaceKey)}/enabled`,
+    {
+      method: 'PUT',
+      body: JSON.stringify({ enabled }),
+    }
+  );
+}
+
+export async function updateBusinessAiFeatureEnabled(
+  profileId: string,
+  featureKey: string,
+  enabled: boolean
+): Promise<BusinessAiAccess['features'][number]> {
+  return authFetch(
+    `/api/v1/business-settings/${encodeURIComponent(profileId)}/ai-access/features/${encodeURIComponent(featureKey)}/enabled`,
+    {
+      method: 'PUT',
+      body: JSON.stringify({ enabled }),
+    }
+  );
 }
 
 export async function addBusinessProfileMember(

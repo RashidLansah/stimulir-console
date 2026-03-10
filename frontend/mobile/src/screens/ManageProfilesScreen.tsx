@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   Alert,
+  Image,
   KeyboardAvoidingView,
   Modal,
   Platform,
@@ -29,6 +30,7 @@ import {
   completeIntegrationCallback,
   createBusinessProfile,
   disconnectMailOAuth,
+  extendTrueLayerIntegration,
   disconnectIntegration,
   fetchBillingCustomer,
   fetchBillingProducts,
@@ -49,6 +51,7 @@ import {
   startEngineeringOAuth,
   syncEngineeringLinear,
   startMailOAuth,
+  updateIntegration,
   type BillingCheckoutResult,
   type BillingCustomerResponse,
   type BillingOption,
@@ -56,6 +59,8 @@ import {
   type BusinessProfileMutation,
   type BusinessAuditSettingsMutation,
   updateBusinessProfile,
+  updateBusinessAiFeatureEnabled,
+  updateBusinessAiWorkspaceEnabled,
   updateBusinessAuditSettings,
   updateEngineeringIntegration,
   validateEngineeringIntegration,
@@ -67,6 +72,7 @@ import { Icon } from '../components/mobile/Icon';
 import type { MoreStackParamList } from '../navigation/types';
 import { useAuth } from '../state/auth';
 import { useProfiles } from '../state/profile';
+import { monthScopeKey, useMonthScope } from '../state/month-scope';
 import type {
   BusinessAuditSettings,
   BusinessAiAccess,
@@ -100,6 +106,7 @@ const BILLING_SCENARIO_TEXT: Record<string, string> = {
   cancel: 'Cancel Plan',
 };
 const WORKSPACE_AUDIT_FEATURE_KEY = 'workspace_audit';
+const QUICK_VALIDATION_FEATURE_KEY = 'quick_validation';
 
 const INDUSTRY_OPTIONS = [
   'Technology',
@@ -150,7 +157,15 @@ const ACCOUNTING_PROVIDER_META: Record<string, { blurb: string }> = {
   xero: { blurb: 'Bank feeds, bills and invoices' },
   quickbooks: { blurb: 'Banking, bills and invoices' },
   free_agent: { blurb: 'Transactions, bills and expenses' },
+  truelayer: { blurb: 'Open banking bank feeds and consented account access' },
 };
+
+const TRUELAYER_SYNC_OPTIONS = [
+  { value: 'manual', label: 'Manual only' },
+  { value: 'weekly', label: 'Weekly' },
+  { value: 'twice_weekly', label: 'Twice weekly' },
+] as const;
+const TRUELAYER_RENEWAL_PROMPT_DAYS = 14;
 
 const MAIL_PROVIDER_META: Record<MailProvider, { label: string; blurb: string; preview: boolean }> = {
   gmail: { label: 'Gmail', blurb: 'Mailbox sync, attachment capture and ingestion triggers', preview: false },
@@ -167,6 +182,7 @@ const PROVIDER_LOGO_URI: Record<string, string> = {
   xero: 'https://console.stimulir.com/assets/integrations/xero.svg',
   quickbooks: 'https://console.stimulir.com/assets/integrations/quickbooks.svg',
   free_agent: 'https://console.stimulir.com/assets/integrations/free-agent.svg',
+  truelayer: 'https://console.stimulir.com/assets/integrations/truelayer.png',
   gmail: 'https://console.stimulir.com/assets/integrations/gmail.svg',
   outlook: 'https://console.stimulir.com/assets/integrations/outlook.svg',
 };
@@ -177,6 +193,13 @@ async function openInAppAuthUrl(url: string): Promise<void> {
   await WebBrowser.openBrowserAsync(target, {
     controlsColor: colors.primary,
   });
+}
+
+function isTrueLayerConsentExpiringSoon(consentExpiresAt?: string | null): boolean {
+  if (!consentExpiresAt) return false;
+  const expiryMs = new Date(consentExpiresAt).getTime();
+  if (!Number.isFinite(expiryMs)) return false;
+  return expiryMs <= Date.now() + (TRUELAYER_RENEWAL_PROMPT_DAYS * 24 * 60 * 60 * 1000);
 }
 
 function sortBillingProducts(products: BillingProduct[]): BillingProduct[] {
@@ -1437,6 +1460,8 @@ function BusinessProfileEditorModal({
 }) {
   const isCreating = mode === 'create';
   const { isOverlord, user } = useAuth();
+  const { monthScope } = useMonthScope();
+  const currentMonthKey = monthScopeKey(monthScope);
   const tabs = isCreating ? CREATE_TABS : EDIT_TABS;
 
   const [activeTab, setActiveTab] = useState<EditorTab>('general');
@@ -1466,11 +1491,14 @@ function BusinessProfileEditorModal({
   const [auditSettingsDirty, setAuditSettingsDirty] = useState(false);
   const [loadingAiWorkspaceAccess, setLoadingAiWorkspaceAccess] = useState(false);
   const [aiWorkspaceAccess, setAiWorkspaceAccess] = useState<BusinessAiAccess | null>(null);
+  const [togglingAiWorkspace, setTogglingAiWorkspace] = useState<string | null>(null);
+  const [togglingAiFeature, setTogglingAiFeature] = useState<string | null>(null);
   const [integrationProviders, setIntegrationProviders] = useState<IntegrationProvider[]>([]);
   const [platformProviderToggles, setPlatformProviderToggles] = useState<Record<string, PlatformProviderToggleState>>({});
   const [accountingIntegrations, setAccountingIntegrations] = useState<IntegrationConnection[]>([]);
   const [loadingIntegrations, setLoadingIntegrations] = useState(false);
   const [syncingIntegration, setSyncingIntegration] = useState(false);
+  const [updatingSyncIntegrationId, setUpdatingSyncIntegrationId] = useState<string | null>(null);
   const [connectingIntegration, setConnectingIntegration] = useState(false);
   const [connectingMailProvider, setConnectingMailProvider] = useState<MailProvider | null>(null);
   const [mailStatuses, setMailStatuses] = useState<Record<MailProvider, MailOAuthStatus>>({
@@ -1536,6 +1564,8 @@ function BusinessProfileEditorModal({
     });
     setAuditSettingsDirty(false);
     setAiWorkspaceAccess(null);
+    setTogglingAiWorkspace(null);
+    setTogglingAiFeature(null);
   }, [profile, visible]);
 
   useEffect(() => {
@@ -1560,6 +1590,7 @@ function BusinessProfileEditorModal({
     setAccountingIntegrations([]);
     setLoadingIntegrations(false);
     setSyncingIntegration(false);
+    setUpdatingSyncIntegrationId(null);
     setConnectingIntegration(false);
     setConnectingMailProvider(null);
     setMailStatuses({
@@ -1644,6 +1675,7 @@ function BusinessProfileEditorModal({
         { key: 'xero', display_name: 'Xero', logo: '', available: true, scopes: [], source: 'nango' },
         { key: 'quickbooks', display_name: 'QuickBooks', logo: '', available: false, scopes: [], source: 'nango' },
         { key: 'free_agent', display_name: 'FreeAgent', logo: '', available: false, scopes: [], source: 'nango' },
+        { key: 'truelayer', display_name: 'TrueLayer', logo: '', available: true, scopes: [], source: 'truelayer', ownership_scope: 'business' },
       ]);
       setAccountingIntegrations(fixtureRows);
       return fixtureRows;
@@ -1651,9 +1683,19 @@ function BusinessProfileEditorModal({
 
     setLoadingIntegrations(true);
     try {
+      const integrationsPromise = (async () => {
+        try {
+          return await fetchIntegrations({ businessProfileId: profile.id, scope: 'business' });
+        } catch (error: any) {
+          const raw = String(error?.message || '').toLowerCase();
+          const isForbidden = raw.includes('403') || raw.includes('forbidden');
+          if (!isForbidden) throw error;
+          return fetchIntegrations({ businessProfileId: profile.id, scope: 'mine' });
+        }
+      })();
       const [providers, integrations, platformToggles] = await Promise.all([
         fetchIntegrationProviders(),
-        fetchIntegrations({ businessProfileId: profile.id, scope: 'mine' }),
+        integrationsPromise,
         isOverlord ? fetchAdminIntegrationProviderToggles() : Promise.resolve([]),
       ]);
       setIntegrationProviders(providers || []);
@@ -1815,7 +1857,20 @@ function BusinessProfileEditorModal({
         is_superadmin: false,
         default_workspace: 'finance',
         available_workspaces: ['finance'],
-        workspaces: [],
+        workspaces: [
+          {
+            scope: 'workspace',
+            key: 'growth',
+            label: 'Growth Ops',
+            business_enabled: false,
+            platform_enabled: true,
+            effective_enabled: false,
+            is_preview: false,
+            superadmin_only: false,
+            business_admin_toggleable: true,
+            accessible: false,
+          },
+        ],
         workers: [],
         features: [
           {
@@ -1828,6 +1883,18 @@ function BusinessProfileEditorModal({
             is_preview: false,
             superadmin_only: false,
             business_admin_toggleable: false,
+            accessible: true,
+          },
+          {
+            scope: 'feature',
+            key: QUICK_VALIDATION_FEATURE_KEY,
+            label: 'Quick Validation',
+            business_enabled: true,
+            platform_enabled: true,
+            effective_enabled: true,
+            is_preview: false,
+            superadmin_only: false,
+            business_admin_toggleable: true,
             accessible: true,
           },
         ],
@@ -1869,6 +1936,38 @@ function BusinessProfileEditorModal({
     }
   };
 
+  const handleToggleAiWorkspace = async (workspaceKey: string, enabled: boolean) => {
+    if (!profile?.id || fixturesEnabled) return;
+    setTogglingAiWorkspace(workspaceKey);
+    try {
+      await updateBusinessAiWorkspaceEnabled(profile.id, workspaceKey, enabled);
+      const refreshed = await fetchBusinessAiAccess(profile.id);
+      setAiWorkspaceAccess(refreshed);
+      Alert.alert('Updated', `Workspace ${enabled ? 'enabled' : 'disabled'}.`);
+    } catch (error: any) {
+      const message = typeof error?.message === 'string' ? error.message : 'Failed to update AI workspace';
+      Alert.alert('Update failed', message);
+    } finally {
+      setTogglingAiWorkspace(null);
+    }
+  };
+
+  const handleToggleAiFeature = async (featureKey: string, enabled: boolean) => {
+    if (!profile?.id || fixturesEnabled) return;
+    setTogglingAiFeature(featureKey);
+    try {
+      await updateBusinessAiFeatureEnabled(profile.id, featureKey, enabled);
+      const refreshed = await fetchBusinessAiAccess(profile.id);
+      setAiWorkspaceAccess(refreshed);
+      Alert.alert('Updated', `Feature ${enabled ? 'enabled' : 'disabled'}.`);
+    } catch (error: any) {
+      const message = typeof error?.message === 'string' ? error.message : 'Failed to update AI feature';
+      Alert.alert('Update failed', message);
+    } finally {
+      setTogglingAiFeature(null);
+    }
+  };
+
   useEffect(() => {
     if (!visible || isCreating || activeTab !== 'integrations' || !profile?.id) return;
     void loadIntegrationData();
@@ -1876,22 +1975,30 @@ function BusinessProfileEditorModal({
     void loadMcpIntegrationData();
   }, [activeTab, isCreating, profile?.id, visible, isOverlord]);
 
-  const getProviderIntegration = (providerKey: string): IntegrationConnection | null => {
-    return (
-      accountingIntegrations.find(
-        (row) => row.provider === providerKey && row.status !== 'disconnected'
-      ) || null
+  const getProviderIntegrations = (providerKey: string): IntegrationConnection[] => {
+    return accountingIntegrations.filter(
+      (row) => row.provider === providerKey && row.status !== 'disconnected'
     );
   };
 
-  const getAccountingProviderStatus = (providerIntegration: IntegrationConnection | null) => {
-    if (providerIntegration) {
-      if (providerIntegration.status === 'error') return { label: 'Error', dotColor: colors.reject };
-      if (providerIntegration.status === 'expired') return { label: 'Needs Re-auth', dotColor: colors.warning };
+  const getAccountingProviderStatus = (providerIntegrations: IntegrationConnection[]) => {
+    if (providerIntegrations.length > 0) {
+      if (providerIntegrations.some((row) => row.status === 'error')) return { label: 'Error', dotColor: colors.reject };
+      if (providerIntegrations.some((row) => row.status === 'expired')) return { label: 'Needs Re-auth', dotColor: colors.warning };
       return { label: 'Connected', dotColor: colors.success };
     }
     return { label: 'Not Connected', dotColor: colors.mutedForeground };
   };
+
+  const accountingProviders = integrationProviders.filter((provider) => {
+    const source = provider.source || 'nango';
+    return provider.key !== 'truelayer' && source !== 'truelayer';
+  });
+
+  const bankProviders = integrationProviders.filter((provider) => {
+    const source = provider.source || 'nango';
+    return provider.key === 'truelayer' || source === 'truelayer';
+  });
 
   const isMailConnectedForCurrentUser = (mailStatus: MailOAuthStatus | null | undefined): boolean => {
     if (!mailStatus) return false;
@@ -1926,6 +2033,12 @@ function BusinessProfileEditorModal({
       return;
     }
 
+    const existingProviderConnectionIds = new Set(
+      accountingIntegrations
+        .filter((row) => row.provider === provider.key && row.status !== 'disconnected')
+        .map((row) => row.id)
+    );
+
     setConnectingIntegration(true);
     try {
       const callbackParams = new URLSearchParams({
@@ -1949,7 +2062,15 @@ function BusinessProfileEditorModal({
         // OAuth callback may still be propagating; we refresh state below.
       }
       const rows = await loadIntegrationData();
-      const connected = rows.find((row) => row.provider === provider.key && row.status !== 'disconnected');
+      const connected =
+        provider.key === 'truelayer'
+          ? rows.find(
+              (row) =>
+                row.provider === provider.key &&
+                row.status !== 'disconnected' &&
+                !existingProviderConnectionIds.has(row.id)
+            )
+          : rows.find((row) => row.provider === provider.key && row.status !== 'disconnected');
       if (connected) {
         Alert.alert('Connected', `${provider.display_name} connected. Status refreshed.`);
       } else {
@@ -1961,6 +2082,45 @@ function BusinessProfileEditorModal({
     } catch (error: any) {
       const message = typeof error?.message === 'string' ? error.message : 'Failed to start connection';
       Alert.alert('Connect failed', message);
+    } finally {
+      setConnectingIntegration(false);
+    }
+  };
+
+  const renewTrueLayerConsent = async (
+    provider: IntegrationProvider,
+    targetIntegration: IntegrationConnection
+  ) => {
+    if (!profile?.id || !targetIntegration?.id || fixturesEnabled) return;
+
+    setConnectingIntegration(true);
+    try {
+      const callbackParams = new URLSearchParams({
+        source: 'mobile_manage_profiles',
+        business_profile_id: profile.id,
+        provider: provider.key,
+      });
+      const renewal = await extendTrueLayerIntegration(targetIntegration.id, {
+        redirect_uri: `https://console.stimulir.com/integrations/callback?${callbackParams.toString()}`,
+        consent_confirmed: true,
+      });
+
+      if (renewal.status === 'completed') {
+        await loadIntegrationData();
+        Alert.alert('Renewed', 'Bank consent renewed successfully.');
+        return;
+      }
+
+      const authUrl = String(renewal.auth_url || '').trim();
+      if (!authUrl) {
+        throw new Error('No renewal authorization URL returned');
+      }
+      await openInAppAuthUrl(authUrl);
+      await loadIntegrationData();
+      Alert.alert('OAuth complete', 'Consent renewal flow completed. Status refreshed.');
+    } catch (error: any) {
+      const message = typeof error?.message === 'string' ? error.message : 'Failed to renew consent';
+      Alert.alert('Renew failed', message);
     } finally {
       setConnectingIntegration(false);
     }
@@ -2071,7 +2231,12 @@ function BusinessProfileEditorModal({
     if (!targetIntegration?.id || fixturesEnabled) return;
     setSyncingIntegration(true);
     try {
-      await resyncIntegration(targetIntegration.id);
+      const isTrueLayer =
+        targetIntegration.provider === 'truelayer' || targetIntegration.source === 'truelayer';
+      await resyncIntegration(
+        targetIntegration.id,
+        isTrueLayer ? { month: currentMonthKey } : undefined
+      );
       await loadIntegrationData();
       Alert.alert('Sync started', 'A fresh sync has been queued.');
     } catch (error: any) {
@@ -2079,6 +2244,26 @@ function BusinessProfileEditorModal({
       Alert.alert('Sync failed', message);
     } finally {
       setSyncingIntegration(false);
+    }
+  };
+
+  const updateIntegrationSyncFrequency = async (
+    targetIntegration: IntegrationConnection,
+    syncFrequency: 'manual' | 'weekly' | 'twice_weekly'
+  ) => {
+    if (!targetIntegration?.id || fixturesEnabled) return;
+    setUpdatingSyncIntegrationId(targetIntegration.id);
+    try {
+      await updateIntegration(targetIntegration.id, { sync_frequency: syncFrequency });
+      await loadIntegrationData();
+      Alert.alert('Updated', 'Sync schedule updated.');
+    } catch (error: any) {
+      const message = typeof error?.message === 'string' ? error.message : 'Failed to update sync schedule';
+      Alert.alert('Update failed', message);
+    } finally {
+      setUpdatingSyncIntegrationId((current) =>
+        current === targetIntegration.id ? null : current
+      );
     }
   };
 
@@ -2184,6 +2369,13 @@ function BusinessProfileEditorModal({
   };
 
   const normalizedMemberRole = String(currentMemberRole || '').toLowerCase();
+  const canManageAiWorkspaces = normalizedMemberRole === 'owner';
+  const ownerManagedAiWorkspaces = (aiWorkspaceAccess?.workspaces || []).filter((row) =>
+    Boolean(row.business_admin_toggleable)
+  );
+  const ownerManagedAiFeatures = (aiWorkspaceAccess?.features || []).filter((row) =>
+    Boolean(row.business_admin_toggleable)
+  );
   const workspaceAuditFeature =
     aiWorkspaceAccess?.features?.find((row) => row.key === WORKSPACE_AUDIT_FEATURE_KEY) || null;
   const isWorkspaceAuditAccessible = workspaceAuditFeature ? workspaceAuditFeature.accessible : true;
@@ -2518,24 +2710,32 @@ function BusinessProfileEditorModal({
             {activeTab === 'integrations' ? (
               <>
                 <View style={styles.inlineSection}>
-                  <Text style={styles.inlineSectionTitle}>My Accounting Integrations</Text>
+                  <Text style={styles.inlineSectionTitle}>Accounting Integrations</Text>
                   <Text style={styles.tabPlaceholderBody}>
-                    My integrations for this business profile. Each provider is user-scoped.
+                    Accounting software connections for this business profile.
                   </Text>
 
                   {loadingIntegrations ? (
                     <Text style={styles.tabPlaceholderBody}>Loading integrations...</Text>
                   ) : (
                     <View style={styles.integrationCardsStack}>
-                      {integrationProviders.map((provider) => {
-                        const providerIntegration = getProviderIntegration(provider.key);
-                        const isCurrent = Boolean(providerIntegration);
+                      {accountingProviders.map((provider) => {
+                        const providerIntegrations = getProviderIntegrations(provider.key);
+                        const providerIntegration = providerIntegrations[0] || null;
+                        const isCurrent = providerIntegrations.length > 0;
                         const isPreview = Boolean(provider.is_preview);
-                        const status = provider.available
-                          ? getAccountingProviderStatus(providerIntegration)
-                          : { label: 'Disabled', dotColor: colors.mutedForeground };
-                        const isNango = (provider.source || 'nango') === 'nango';
-                        const canConnect = Boolean(provider.available && !providerIntegration);
+                        const superadminOnly = Boolean(provider.superadmin_only);
+                        const canUseProvider = !superadminOnly || isOverlord;
+                        const providerEnabled = Boolean(provider.available) && canUseProvider;
+                        const status = providerEnabled
+                          ? getAccountingProviderStatus(providerIntegrations)
+                          : {
+                              label: superadminOnly && !isOverlord ? 'Superadmin only' : 'Disabled',
+                              dotColor: colors.mutedForeground,
+                            };
+                        const providerSource = provider.source || 'nango';
+                        const isNango = providerSource === 'nango';
+                        const canConnect = Boolean(providerEnabled && !providerIntegration);
                         const canSync = Boolean(providerIntegration?.status === 'active');
                         const ownerEmail = String(providerIntegration?.owner_email || '').trim();
 
@@ -2562,6 +2762,11 @@ function BusinessProfileEditorModal({
                                       <Text style={styles.integrationPreviewBadgeText}>Preview</Text>
                                     </View>
                                   ) : null}
+                                  {superadminOnly ? (
+                                    <View style={styles.integrationPreviewBadge}>
+                                      <Text style={styles.integrationPreviewBadgeText}>Superadmin only</Text>
+                                    </View>
+                                  ) : null}
                                 </View>
                                 <Text style={styles.integrationProviderBlurb}>
                                   {ACCOUNTING_PROVIDER_META[provider.key]?.blurb || 'Accounting integration'}
@@ -2581,7 +2786,7 @@ function BusinessProfileEditorModal({
 
                             <View style={styles.integrationChipRow}>
                               <IntegrationChip label="finance" />
-                              <IntegrationChip label={`source: ${isNango ? 'nango' : 'tool'}`} />
+                              <IntegrationChip label={`source: ${providerSource === 'tool_accounting' ? 'tool' : providerSource}`} />
                               <IntegrationChip label={status.label} />
                             </View>
 
@@ -2657,7 +2862,266 @@ function BusinessProfileEditorModal({
                                   disabled
                                 >
                                   <Text style={styles.integrationActionDisabledText}>
-                                    {provider.available ? 'Connect' : 'Disabled'}
+                                    {superadminOnly && !isOverlord ? 'Superadmin only' : provider.available ? 'Connect' : 'Disabled'}
+                                  </Text>
+                                </TouchableOpacity>
+                              )}
+                            </View>
+                          </View>
+                        );
+                      })}
+                    </View>
+                  )}
+                </View>
+
+                <View style={styles.inlineSection}>
+                  <Text style={styles.inlineSectionTitle}>Bank Integrations</Text>
+                  <Text style={styles.tabPlaceholderBody}>
+                    Open banking feeds for month-scoped reconciliation task creation.
+                  </Text>
+
+                  {loadingIntegrations ? (
+                    <Text style={styles.tabPlaceholderBody}>Loading integrations...</Text>
+                  ) : (
+                    <View style={styles.integrationCardsStack}>
+                      {bankProviders.map((provider) => {
+                        const providerIntegrations = getProviderIntegrations(provider.key);
+                        const providerIntegration = providerIntegrations[0] || null;
+                        const providerIntegrationCount = providerIntegrations.length;
+                        const isCurrent = providerIntegrationCount > 0;
+                        const isPreview = Boolean(provider.is_preview);
+                        const providerSource = provider.source || 'nango';
+                        const isTrueLayer = provider.key === 'truelayer' || providerSource === 'truelayer';
+                        const superadminOnly = Boolean(provider.superadmin_only);
+                        const canUseProvider = !superadminOnly || isOverlord;
+                        const providerEnabled = Boolean(provider.available) && canUseProvider;
+                        const status = providerEnabled
+                          ? getAccountingProviderStatus(providerIntegrations)
+                          : {
+                              label: superadminOnly && !isOverlord ? 'Superadmin only' : 'Disabled',
+                              dotColor: colors.mutedForeground,
+                            };
+                        const canConnect = Boolean(providerEnabled && (isTrueLayer || !providerIntegration));
+                        const canSync = Boolean(providerIntegration?.status === 'active');
+                        const ownerEmail = String(providerIntegration?.owner_email || '').trim();
+                        const ownershipScope =
+                          providerIntegration?.ownership_scope ||
+                          provider.ownership_scope ||
+                          (isTrueLayer ? 'business' : 'user');
+                        const connectedAccountCount = providerIntegration?.connected_account_count;
+                        const syncFrequencyValue = TRUELAYER_SYNC_OPTIONS.some(
+                          (option) => option.value === providerIntegration?.sync_frequency
+                        )
+                          ? String(providerIntegration?.sync_frequency)
+                          : 'manual';
+                        const showRenewConsent =
+                          isTrueLayer &&
+                          Boolean(providerIntegration) &&
+                          providerIntegration?.status !== 'expired' &&
+                          isTrueLayerConsentExpiringSoon(providerIntegration?.consent_expires_at);
+
+                        return (
+                          <View
+                            key={provider.key}
+                            style={[
+                              styles.integrationProviderCard,
+                              isCurrent && styles.integrationProviderCardCurrent,
+                              isPreview && !isCurrent && styles.integrationProviderCardPreview,
+                            ]}
+                          >
+                            <View style={styles.integrationProviderTopRow}>
+                              <View style={styles.integrationLogoWrap}>
+                                <ProviderLogo provider={provider.key} />
+                              </View>
+
+                              <View style={styles.integrationProviderMain}>
+                                <View style={styles.integrationProviderTitleRow}>
+                                  <Text style={styles.integrationProviderName}>{provider.display_name}</Text>
+                                  <View style={[styles.integrationStatusDot, { backgroundColor: status.dotColor }]} />
+                                  {isPreview ? (
+                                    <View style={styles.integrationPreviewBadge}>
+                                      <Text style={styles.integrationPreviewBadgeText}>Preview</Text>
+                                    </View>
+                                  ) : null}
+                                  {superadminOnly ? (
+                                    <View style={styles.integrationPreviewBadge}>
+                                      <Text style={styles.integrationPreviewBadgeText}>Superadmin only</Text>
+                                    </View>
+                                  ) : null}
+                                </View>
+                                <Text style={styles.integrationProviderBlurb}>
+                                  {ACCOUNTING_PROVIDER_META[provider.key]?.blurb || 'Bank integration'}
+                                </Text>
+                                {ownerEmail ? (
+                                  <Text style={styles.integrationSubtleText} numberOfLines={1}>
+                                    Connected by {ownerEmail}
+                                  </Text>
+                                ) : null}
+                                {providerIntegration?.tenant_name ? (
+                                  <Text style={styles.integrationSubtleText} numberOfLines={1}>
+                                    {providerIntegration.tenant_name}
+                                  </Text>
+                                ) : null}
+                              </View>
+                            </View>
+
+                            <View style={styles.integrationChipRow}>
+                              <IntegrationChip label="finance" />
+                              <IntegrationChip label={`source: ${providerSource === 'tool_accounting' ? 'tool' : providerSource}`} />
+                              <IntegrationChip label={ownershipScope === 'business' ? 'business scope' : 'user scope'} />
+                              <IntegrationChip label={status.label} />
+                              {providerIntegrationCount > 0 ? (
+                                <IntegrationChip
+                                  label={`${providerIntegrationCount} connection${providerIntegrationCount === 1 ? '' : 's'}`}
+                                />
+                              ) : null}
+                              {typeof connectedAccountCount === 'number' ? (
+                                <IntegrationChip
+                                  label={`${connectedAccountCount} account${connectedAccountCount === 1 ? '' : 's'}`}
+                                />
+                              ) : null}
+                            </View>
+
+                            {providerIntegration?.connected_at ? (
+                              <View style={styles.integrationMetaRow}>
+                                <Icon name="clock" size={12} color={colors.mutedForeground} />
+                                <Text style={styles.integrationMetaText}>
+                                  Connected {new Date(providerIntegration.connected_at).toLocaleDateString()}
+                                </Text>
+                              </View>
+                            ) : null}
+                            {providerIntegration?.last_sync_at ? (
+                              <View style={styles.integrationMetaRow}>
+                                <Icon name="refresh-cw" size={12} color={colors.mutedForeground} />
+                                <Text style={styles.integrationMetaText}>
+                                  Last sync {new Date(providerIntegration.last_sync_at).toLocaleDateString()}
+                                </Text>
+                              </View>
+                            ) : null}
+                            {providerIntegration?.consent_expires_at ? (
+                              <View style={styles.integrationMetaRow}>
+                                <Icon name="clock" size={12} color={colors.mutedForeground} />
+                                <Text style={styles.integrationMetaText}>
+                                  Consent until {new Date(providerIntegration.consent_expires_at).toLocaleDateString()}
+                                </Text>
+                              </View>
+                            ) : null}
+                            {providerIntegration?.error_message ? (
+                              <View style={styles.integrationMetaRow}>
+                                <Icon name="x" size={12} color={colors.reject} />
+                                <Text style={[styles.integrationMetaText, styles.integrationMetaTextDanger]}>
+                                  {providerIntegration.error_message}
+                                </Text>
+                              </View>
+                            ) : null}
+
+                            {isCurrent && isTrueLayer && providerIntegration ? (
+                              <View style={styles.integrationScheduleWrap}>
+                                <Text style={styles.integrationScheduleLabel}>Feed sync schedule</Text>
+                                <View style={styles.integrationScheduleOptions}>
+                                  {TRUELAYER_SYNC_OPTIONS.map((option) => {
+                                    const active = syncFrequencyValue === option.value;
+                                    const disabled =
+                                      updatingSyncIntegrationId === providerIntegration.id || connectingIntegration;
+                                    return (
+                                      <TouchableOpacity
+                                        key={option.value}
+                                        style={[
+                                          styles.integrationScheduleOption,
+                                          active && styles.integrationScheduleOptionActive,
+                                          disabled && styles.integrationScheduleOptionDisabled,
+                                        ]}
+                                        onPress={() =>
+                                          void updateIntegrationSyncFrequency(
+                                            providerIntegration,
+                                            option.value
+                                          )
+                                        }
+                                        disabled={disabled}
+                                      >
+                                        <Text
+                                          style={[
+                                            styles.integrationScheduleOptionText,
+                                            active && styles.integrationScheduleOptionTextActive,
+                                          ]}
+                                        >
+                                          {option.label}
+                                        </Text>
+                                      </TouchableOpacity>
+                                    );
+                                  })}
+                                </View>
+                              </View>
+                            ) : null}
+
+                            <View style={styles.integrationActionsWrap}>
+                              {isCurrent ? (
+                                <>
+                                  {isTrueLayer ? (
+                                    <TouchableOpacity
+                                      style={[styles.integrationActionBtn, styles.integrationActionBtnPrimary]}
+                                      onPress={() => void connectAccountingProvider(provider)}
+                                      disabled={connectingIntegration}
+                                    >
+                                      <Text style={styles.integrationActionPrimaryText}>
+                                        {connectingIntegration
+                                          ? providerIntegration?.status === 'expired'
+                                            ? 'Reconnecting…'
+                                            : 'Connecting…'
+                                          : providerIntegration?.status === 'expired'
+                                            ? 'Reconnect bank'
+                                            : 'Add bank'}
+                                      </Text>
+                                    </TouchableOpacity>
+                                  ) : null}
+                                  {showRenewConsent ? (
+                                    <TouchableOpacity
+                                      style={[styles.integrationActionBtn, styles.integrationActionBtnGhost]}
+                                      onPress={() => {
+                                        if (!providerIntegration) return;
+                                        void renewTrueLayerConsent(provider, providerIntegration);
+                                      }}
+                                      disabled={connectingIntegration}
+                                    >
+                                      <Text style={styles.integrationActionGhostText}>Renew consent</Text>
+                                    </TouchableOpacity>
+                                  ) : null}
+                                  <TouchableOpacity
+                                    style={[styles.integrationActionBtn, styles.integrationActionBtnGhost]}
+                                    onPress={() => void syncAccountingProvider(providerIntegration!)}
+                                    disabled={syncingIntegration || !canSync}
+                                  >
+                                    <Icon name="refresh-cw" size={13} color={colors.foreground} />
+                                    <Text style={styles.integrationActionGhostText}>
+                                      {syncingIntegration ? 'Syncing…' : `Sync ${currentMonthKey}`}
+                                    </Text>
+                                  </TouchableOpacity>
+                                  <TouchableOpacity
+                                    style={[styles.integrationActionBtn, styles.integrationActionBtnGhost]}
+                                    onPress={() => void disconnectAccountingProvider(providerIntegration!)}
+                                    disabled={connectingIntegration}
+                                  >
+                                    <Icon name="link-off" size={13} color={colors.mutedForeground} />
+                                    <Text style={styles.integrationActionGhostText}>Disconnect</Text>
+                                  </TouchableOpacity>
+                                </>
+                              ) : canConnect ? (
+                                <TouchableOpacity
+                                  style={[styles.integrationActionBtn, styles.integrationActionBtnPrimary]}
+                                  onPress={() => void connectAccountingProvider(provider)}
+                                  disabled={connectingIntegration}
+                                >
+                                  <Text style={styles.integrationActionPrimaryText}>
+                                    {connectingIntegration ? 'Connecting…' : 'Add bank'}
+                                  </Text>
+                                </TouchableOpacity>
+                              ) : (
+                                <TouchableOpacity
+                                  style={[styles.integrationActionBtn, styles.integrationActionBtnDisabled]}
+                                  disabled
+                                >
+                                  <Text style={styles.integrationActionDisabledText}>
+                                    {superadminOnly && !isOverlord ? 'Superadmin only' : provider.available ? 'Connect' : 'Disabled'}
                                   </Text>
                                 </TouchableOpacity>
                               )}
@@ -3058,6 +3522,139 @@ function BusinessProfileEditorModal({
                     <Text style={styles.auditHintText}>Only owner/accountant can change audit mode.</Text>
                   ) : null}
                 </View>
+
+                {!isCreating ? (
+                  <View style={styles.inlineSection}>
+                    <Text style={styles.inlineSectionTitle}>AI Workspace Access</Text>
+                    <Text style={styles.tabPlaceholderBody}>
+                      Workspaces marked by Overlord for owner control can be turned on or off here for this business.
+                    </Text>
+
+                    {loadingAiWorkspaceAccess ? (
+                      <Text style={styles.tabPlaceholderBody}>Loading AI access...</Text>
+                    ) : ownerManagedAiWorkspaces.length > 0 ? (
+                      ownerManagedAiWorkspaces.map((row) => {
+                        const disabled =
+                          togglingAiWorkspace === row.key ||
+                          !canManageAiWorkspaces ||
+                          !row.platform_enabled ||
+                          row.superadmin_only;
+                        const statusLabel = !row.platform_enabled
+                          ? 'Disabled by platform'
+                          : row.superadmin_only
+                            ? 'Superadmin only'
+                            : row.business_enabled
+                              ? 'Enabled for this business'
+                              : 'Available for owner enablement';
+                        return (
+                          <View key={row.key} style={styles.aiAccessRow}>
+                            <View style={styles.rowWithActionText}>
+                              <View style={styles.inlineSectionTitleRow}>
+                                <Text style={styles.rowPrimaryText}>{row.label}</Text>
+                                {row.is_preview ? (
+                                  <View style={styles.inlinePreviewBadge}>
+                                    <Text style={styles.inlinePreviewBadgeText}>Preview</Text>
+                                  </View>
+                                ) : null}
+                              </View>
+                              <Text style={styles.rowSecondaryText}>{statusLabel}</Text>
+                            </View>
+                            <TouchableOpacity
+                              style={[
+                                styles.aiAccessToggle,
+                                row.business_enabled && styles.aiAccessToggleActive,
+                                disabled && styles.aiAccessToggleDisabled,
+                              ]}
+                              disabled={disabled}
+                              onPress={() => void handleToggleAiWorkspace(row.key, !row.business_enabled)}
+                            >
+                              <View
+                                style={[
+                                  styles.aiAccessToggleThumb,
+                                  row.business_enabled && styles.aiAccessToggleThumbActive,
+                                ]}
+                              />
+                            </TouchableOpacity>
+                          </View>
+                        );
+                      })
+                    ) : (
+                      <Text style={styles.auditHintText}>No AI workspaces are currently delegated to business owners.</Text>
+                    )}
+
+                    {!canManageAiWorkspaces ? (
+                      <Text style={styles.auditHintText}>Only owners can change AI workspace availability.</Text>
+                    ) : null}
+                  </View>
+                ) : null}
+
+                {!isCreating ? (
+                  <View style={styles.inlineSection}>
+                    <Text style={styles.inlineSectionTitle}>AI Feature Access</Text>
+                    <Text style={styles.tabPlaceholderBody}>
+                      Owner-managed workflow features can be turned on or off here for this business.
+                    </Text>
+                    <Text style={styles.auditHintText}>
+                      Quick Validation only affects left/right swipe to approve or reject. Up/down swipe for skip and context stays available.
+                    </Text>
+
+                    {loadingAiWorkspaceAccess ? (
+                      <Text style={styles.tabPlaceholderBody}>Loading AI access...</Text>
+                    ) : ownerManagedAiFeatures.length > 0 ? (
+                      ownerManagedAiFeatures.map((row) => {
+                        const disabled =
+                          togglingAiFeature === row.key ||
+                          !canManageAiWorkspaces ||
+                          !row.platform_enabled ||
+                          row.superadmin_only;
+                        const statusLabel = !row.platform_enabled
+                          ? 'Disabled by platform'
+                          : row.superadmin_only
+                            ? 'Superadmin only'
+                            : row.business_enabled
+                              ? 'Enabled for this business'
+                              : 'Available for owner enablement';
+                        return (
+                          <View key={row.key} style={styles.aiAccessRow}>
+                            <View style={styles.rowWithActionText}>
+                              <View style={styles.inlineSectionTitleRow}>
+                                <Text style={styles.rowPrimaryText}>{row.label}</Text>
+                                {row.is_preview ? (
+                                  <View style={styles.inlinePreviewBadge}>
+                                    <Text style={styles.inlinePreviewBadgeText}>Preview</Text>
+                                  </View>
+                                ) : null}
+                              </View>
+                              <Text style={styles.rowSecondaryText}>{statusLabel}</Text>
+                            </View>
+                            <TouchableOpacity
+                              style={[
+                                styles.aiAccessToggle,
+                                row.business_enabled && styles.aiAccessToggleActive,
+                                disabled && styles.aiAccessToggleDisabled,
+                              ]}
+                              disabled={disabled}
+                              onPress={() => void handleToggleAiFeature(row.key, !row.business_enabled)}
+                            >
+                              <View
+                                style={[
+                                  styles.aiAccessToggleThumb,
+                                  row.business_enabled && styles.aiAccessToggleThumbActive,
+                                ]}
+                              />
+                            </TouchableOpacity>
+                          </View>
+                        );
+                      })
+                    ) : (
+                      <Text style={styles.auditHintText}>No AI features are currently delegated to business owners.</Text>
+                    )}
+
+                    {!canManageAiWorkspaces ? (
+                      <Text style={styles.auditHintText}>Only owners can change AI feature availability.</Text>
+                    ) : null}
+                  </View>
+                ) : null}
               </>
             ) : null}
 
@@ -3237,6 +3834,7 @@ function ProviderLogo({ provider }: { provider: string }) {
   const [errored, setErrored] = useState(false);
   const uri = PROVIDER_LOGO_URI[provider];
   const fallback = provider.replace(/[_-]/g, ' ').slice(0, 2).toUpperCase();
+  const isRaster = /\.png($|\?)/i.test(String(uri || ''));
 
   if (provider === 'outlook') {
     return (
@@ -3262,12 +3860,21 @@ function ProviderLogo({ provider }: { provider: string }) {
 
   return (
     <View style={styles.integrationLogoInner}>
-      <SvgUri
-        uri={uri}
-        width="100%"
-        height="100%"
-        onError={() => setErrored(true)}
-      />
+      {isRaster ? (
+        <Image
+          source={{ uri }}
+          style={styles.integrationLogoImage}
+          resizeMode="contain"
+          onError={() => setErrored(true)}
+        />
+      ) : (
+        <SvgUri
+          uri={uri}
+          width="100%"
+          height="100%"
+          onError={() => setErrored(true)}
+        />
+      )}
     </View>
   );
 }
@@ -4438,6 +5045,45 @@ const styles = StyleSheet.create({
     color: colors.mutedForeground,
     fontWeight: '500',
   },
+  aiAccessRow: {
+    minHeight: 44,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: radii.sm,
+    backgroundColor: colors.card,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: spacing.xs,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+  },
+  aiAccessToggle: {
+    width: 44,
+    height: 26,
+    borderRadius: radii.pill,
+    backgroundColor: colors.secondarySoft,
+    borderWidth: 1,
+    borderColor: colors.border,
+    justifyContent: 'center',
+    paddingHorizontal: 2,
+  },
+  aiAccessToggleActive: {
+    backgroundColor: colors.primary,
+    borderColor: colors.primary,
+  },
+  aiAccessToggleDisabled: {
+    opacity: 0.6,
+  },
+  aiAccessToggleThumb: {
+    width: 20,
+    height: 20,
+    borderRadius: 10,
+    backgroundColor: colors.card,
+  },
+  aiAccessToggleThumbActive: {
+    alignSelf: 'flex-end',
+  },
   integrationCardsStack: {
     gap: spacing.sm,
   },
@@ -4478,6 +5124,10 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     overflow: 'hidden',
+  },
+  integrationLogoImage: {
+    width: '100%',
+    height: '100%',
   },
   integrationLogoFallback: {
     ...typography.caption,
@@ -4585,6 +5235,50 @@ const styles = StyleSheet.create({
   },
   integrationActionsWrap: {
     gap: spacing.xs,
+  },
+  integrationScheduleWrap: {
+    gap: spacing.xs,
+  },
+  integrationScheduleLabel: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    fontSize: 10,
+    lineHeight: 12,
+    letterSpacing: 0.6,
+    textTransform: 'uppercase',
+    fontWeight: '700',
+  },
+  integrationScheduleOptions: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: spacing.xs,
+  },
+  integrationScheduleOption: {
+    minHeight: 28,
+    borderRadius: radii.pill,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.secondarySoft,
+    paddingHorizontal: spacing.sm,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  integrationScheduleOptionActive: {
+    borderColor: colors.primary,
+    backgroundColor: colors.accent,
+  },
+  integrationScheduleOptionDisabled: {
+    opacity: 0.6,
+  },
+  integrationScheduleOptionText: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    fontSize: 11,
+    lineHeight: 14,
+    fontWeight: '600',
+  },
+  integrationScheduleOptionTextActive: {
+    color: colors.foreground,
   },
   integrationActionBtn: {
     minHeight: 34,

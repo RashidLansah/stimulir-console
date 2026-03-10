@@ -714,6 +714,18 @@ export const actionChatApi = {
   },
 };
 
+export const financeActionChatApi = {
+  chat: async (request: ActionChatRequest): Promise<ActionChatResponse> => {
+    const res = await apiClient.post(`${FINANCE_CHAT_BASE}/chat/action`, request);
+    return res.data;
+  },
+
+  executeAction: async (request: ExecuteActionRequest): Promise<ExecuteActionResponse> => {
+    const res = await apiClient.post(`${FINANCE_CHAT_BASE}/chat/action/execute`, request);
+    return res.data;
+  },
+};
+
 // =============================================================================
 // AUTO MODE API
 // =============================================================================

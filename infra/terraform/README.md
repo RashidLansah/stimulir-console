@@ -46,6 +46,40 @@ terraform plan
 
 Repeat for `staging` and `prod`.
 
+## Finance OAuth secrets
+
+`dev` and `prod` already provision a managed Secrets Manager secret for finance integrations:
+
+- `stimulir-dev/backend/finance`
+- `stimulir-prod/backend/finance`
+
+Terraform bootstraps those secrets with placeholder JSON and intentionally ignores later value changes, matching the existing mail/accounting pattern. That means the normal flow is:
+
+1. Apply Terraform so the secret exists.
+2. Read the secret name from Terraform output:
+
+```bash
+terraform output -raw finance_secret_name
+terraform output -raw business_integration_secret_prefix
+```
+
+3. Update the secret value in AWS Secrets Manager with the provider credentials:
+
+```bash
+aws secretsmanager put-secret-value \
+  --secret-id "$(terraform output -raw finance_secret_name)" \
+  --secret-string '{
+    "ATTIO_OAUTH_CLIENT_ID":"REPLACE_ME",
+    "ATTIO_OAUTH_CLIENT_SECRET":"REPLACE_ME",
+    "ATTIO_OAUTH_SCOPES":"offline_access",
+    "STRIPE_CONNECT_CLIENT_ID":"REPLACE_ME",
+    "STRIPE_CONNECT_CLIENT_SECRET":"REPLACE_ME",
+    "STRIPE_CONNECT_SCOPES":"read_write"
+  }'
+```
+
+The backend reads `backend/finance` through `AWS_SECRETS_MANAGER_SECRET_IDS`, and business-specific connection tokens are written at runtime under the emitted `business_integration_secret_prefix`.
+
 ## Notes
 
 - Fill in production values via `.tfvars` or CI variables before apply.

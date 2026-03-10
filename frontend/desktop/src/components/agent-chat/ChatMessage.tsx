@@ -30,6 +30,7 @@ import { ThinkingBlock } from './ThinkingBlock';
 import { normalizeMarkdownForDisplay, parseArtifactsFromText, stripArtifactMarkupFromText } from '@/lib/artifacts/parser';
 import type { ParsedArtifactPayload } from '@/lib/types/artifacts';
 import { StimulirLogo } from '@/components/brand/StimulirLogo';
+import { coalesceFinanceParsedArtifacts } from '@/lib/types/finance-artifacts';
 
 type SyntaxHighlighterModule = {
   SyntaxHighlighter: typeof import('react-syntax-highlighter/dist/esm/prism-light')['default'];
@@ -168,7 +169,7 @@ export function ChatMessage({
   const activityLabel = String(message.activity || '').trim();
   const inlineArtifacts = useMemo(() => {
     if (!isAssistant) return [];
-    const parsed = parseArtifactsFromText(message.content || '');
+    const parsed = coalesceFinanceParsedArtifacts(parseArtifactsFromText(message.content || ''));
     const artifactStreamingNow = isStreaming && /artifact/i.test(String(message.activity || ''));
     const visible = parsed.filter((artifact) => {
       const content = String(artifact.content || '').trim();

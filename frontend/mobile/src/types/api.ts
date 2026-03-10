@@ -235,8 +235,10 @@ export interface IntegrationProvider {
   available: boolean;
   platform_enabled?: boolean;
   is_preview?: boolean;
+  superadmin_only?: boolean;
   scopes: string[];
-  source?: 'nango' | 'tool_accounting' | string;
+  source?: 'nango' | 'tool_accounting' | 'truelayer' | 'finance_oauth' | string;
+  ownership_scope?: 'user' | 'business' | string;
 }
 
 export interface IntegrationConnection {
@@ -246,16 +248,19 @@ export interface IntegrationConnection {
   connection_id: string;
   owner_user_id?: string;
   owner_email?: string | null;
-  ownership_scope?: 'user' | string;
+  ownership_scope?: 'user' | 'business' | string;
   tenant_id?: string | null;
   tenant_name?: string | null;
   status: 'active' | 'expired' | 'error' | 'disconnected' | string;
   error_message?: string | null;
   connected_at?: string | null;
   last_sync_at?: string | null;
+  consent_expires_at?: string | null;
+  credentials_status?: string | null;
+  connected_account_count?: number | null;
   sync_frequency?: string | null;
   enabled_syncs?: string[];
-  source?: 'nango' | 'tool_accounting' | string;
+  source?: 'nango' | 'tool_accounting' | 'truelayer' | 'finance_oauth' | string;
 }
 
 export type EngineeringIntegrationProvider = 'github_mcp' | 'linear_mcp' | 'notion_mcp';

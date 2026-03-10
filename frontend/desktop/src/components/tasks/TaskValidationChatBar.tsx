@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
-import { Beaker, Camera, FileText, Image, Link2, Monitor, Plus, Radar, Send, Terminal, UserPlus } from 'lucide-react';
+import { Beaker, Camera, ChevronDown, ChevronUp, FileText, Image, Link2, Monitor, Plus, Radar, Send, Terminal, UserPlus } from 'lucide-react';
 import type { Task } from './TaskCard';
 import { buildSeedContext, parseAgentIntent, type ViewMode } from '@/lib/tasks/agent-intent';
 import { cn } from '@/lib/utils';
 import { getToolsIntendedForOpsDomain } from '@/lib/context-studio/intended-tools';
+import { useToast } from '@/components/ui/toaster';
+import { HoverTooltip } from '@/components/ui/hover-tooltip';
+import { useDesktopVoiceMode } from '@/lib/voice/use-desktop-voice-mode';
 
 interface TaskValidationChatBarProps {
   opsDomain?: 'finance' | 'engineering' | 'growth';
@@ -20,11 +23,16 @@ interface TaskValidationChatBarProps {
   onError: (message: string) => void;
   onAttachBankStatement?: (file: File) => Promise<void> | void;
   bankStatementUploadBusy?: boolean;
+  voiceModeVisible?: boolean;
+  voiceModeEnabled?: boolean;
+  voiceModePending?: boolean;
+  voiceModePreview?: boolean;
   extraActions?: Array<{
     id: string;
     label: string;
     onClick: () => Promise<void> | void;
     disabled?: boolean;
+    tone?: 'default' | 'approve' | 'reject' | 'neutral' | 'accent';
   }>;
 }
 
@@ -55,6 +63,23 @@ function appendCommand(text: string, command: string): string {
   return `${text} ${command} `;
 }
 
+function VoiceModeGlyph({ active, busy }: { active: boolean; busy: boolean }) {
+  return (
+    <span
+      className={cn(
+        'inline-flex h-4 w-4 items-end justify-center gap-0.5',
+        (active || busy) && 'motion-safe:animate-pulse'
+      )}
+      aria-hidden="true"
+    >
+      <span className={cn('w-0.5 rounded-full bg-current', busy ? 'h-2.5' : active ? 'h-2' : 'h-1.5 opacity-75')} />
+      <span className={cn('w-0.5 rounded-full bg-current', busy ? 'h-4' : active ? 'h-3.5' : 'h-2.5 opacity-85')} />
+      <span className={cn('w-0.5 rounded-full bg-current', busy ? 'h-3' : active ? 'h-4' : 'h-3 opacity-90')} />
+      <span className={cn('w-0.5 rounded-full bg-current', busy ? 'h-2' : active ? 'h-2.5' : 'h-2 opacity-80')} />
+    </span>
+  );
+}
+
 export function TaskValidationChatBar({
   opsDomain = 'finance',
   viewMode,
@@ -70,8 +95,13 @@ export function TaskValidationChatBar({
   onError,
   onAttachBankStatement,
   bankStatementUploadBusy = false,
+  voiceModeVisible = false,
+  voiceModeEnabled = false,
+  voiceModePending = false,
+  voiceModePreview = false,
   extraActions,
 }: TaskValidationChatBarProps) {
+  const { addToast } = useToast();
   const [input, setInput] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -79,6 +109,7 @@ export function TaskValidationChatBar({
   const [mentionSelectedIndex, setMentionSelectedIndex] = useState(0);
   const [mentionDismissed, setMentionDismissed] = useState(false);
   const [toolsMenuOpen, setToolsMenuOpen] = useState(false);
+  const [composerCollapsed, setComposerCollapsed] = useState(false);
   const composerRef = useRef<HTMLDivElement | null>(null);
   const suppressNextSuggestionClickRef = useRef(false);
   const statementFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -113,6 +144,8 @@ export function TaskValidationChatBar({
   const canAttachStatement = Boolean(onAttachBankStatement) && !bankStatementUploadBusy;
   const cameraCaptureEnabled = false;
   const primaryAttachLabel = isMobileClient ? 'Camera' : 'Screenshot';
+  const shouldRenderVoiceMode = opsDomain === 'finance' && !isMobileClient && voiceModeVisible;
+  const voiceModeDesktopOnly = clientPlatform !== 'desktop';
 
   const openStatementPicker = useCallback(
     (mode: 'camera' | 'photos' | 'files') => {
@@ -144,16 +177,6 @@ export function TaskValidationChatBar({
     if (viewMode === 'swipe') return currentTask;
     return selectedTask || visibleTasks[0] || null;
   }, [viewMode, currentTask, selectedTask, visibleTasks]);
-
-  const contextHint = useMemo(() => {
-    if (viewMode === 'swipe') {
-      return currentTask ? `Active task: ${currentTask.summary}` : 'No active task';
-    }
-    if (viewMode === 'list') {
-      return `${visibleTasks.length} tasks in current list scope`;
-    }
-    return `Board overview: ${laneCounts.pending} pending · ${laneCounts.needs_context} needs context`;
-  }, [viewMode, currentTask, visibleTasks.length, laneCounts.pending, laneCounts.needs_context]);
 
   const executionHint = useMemo(() => {
     if (executionTarget !== 'local_project') return 'Cloud runtime';
@@ -375,8 +398,8 @@ export function TaskValidationChatBar({
     };
   }, [suggestionsOpen, toolsOpen]);
 
-  const submit = async () => {
-    const text = input.trim();
+  const submitCommand = useCallback(async (rawText: string) => {
+    const text = rawText.trim();
     if (!text || isSubmitting) return;
     setIsSubmitting(true);
 
@@ -408,13 +431,38 @@ export function TaskValidationChatBar({
           const baseSeed = buildSeedContext(viewMode, targetTask, visibleTasks, laneCounts);
           const seed = `${baseSeed}\nExecution preference: target=${executionTarget}; permission_profile=${permissionProfile}.`;
           await onAsk(seed, text, targetTask?.id);
-          setInput('');
           return;
         }
       }
     } finally {
       setIsSubmitting(false);
     }
+  }, [executionTarget, isSubmitting, laneCounts, onApprove, onAsk, onContext, onError, onReject, onSkip, permissionProfile, targetTask, viewMode, visibleTasks]);
+
+  const {
+    active: voiceActive,
+    busy: voiceBusy,
+    helperText: voiceHelperText,
+    title: voiceButtonTitle,
+    actionable: voiceActionable,
+    toggle: toggleVoiceMode,
+  } = useDesktopVoiceMode({
+    visible: shouldRenderVoiceMode,
+    configured: voiceModeEnabled,
+    accessPending: voiceModePending,
+    desktopOnly: voiceModeDesktopOnly,
+    preview: voiceModePreview,
+    addToast,
+    onTranscript: async (transcript) => {
+      await submitCommand(transcript);
+      setInput('');
+    },
+    onError,
+  });
+
+  const submit = async () => {
+    await submitCommand(input);
+    setInput('');
   };
 
   const setTarget = (value: ExecutionTarget) => {
@@ -436,9 +484,22 @@ export function TaskValidationChatBar({
     }
   };
 
+  const toggleComposerCollapsed = useCallback(() => {
+    setComposerCollapsed((prev) => {
+      const next = !prev;
+      if (next) {
+        setToolsMenuOpen(false);
+        setMentionDismissed(true);
+      } else {
+        requestAnimationFrame(() => textareaRef.current?.focus());
+      }
+      return next;
+    });
+  }, []);
+
   return (
-    <div className="border-t border-border bg-card px-4 py-4">
-      <div className="mx-auto flex w-full max-w-5xl flex-col gap-2">
+    <div className="border-t border-border bg-card px-4 py-3">
+      <div className="mx-auto flex w-full max-w-5xl flex-col gap-1.5">
         {extraActions && extraActions.length > 0 && (
           <div className="flex flex-wrap items-center gap-2">
             {extraActions.map((action) => (
@@ -451,7 +512,15 @@ export function TaskValidationChatBar({
                   'rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition-colors',
                   action.disabled || isSubmitting
                     ? 'border-border bg-secondary/50 text-muted-foreground cursor-not-allowed'
-                    : 'border-border bg-card text-foreground hover:bg-secondary/70'
+                    : action.tone === 'approve'
+                      ? 'border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
+                      : action.tone === 'reject'
+                        ? 'border-red-200 bg-red-50 text-red-700 hover:bg-red-100'
+                        : action.tone === 'neutral'
+                          ? 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100'
+                          : action.tone === 'accent'
+                            ? 'border-[hsl(var(--primary,28_41%_63%)/0.25)] bg-[hsl(var(--accent,28_30%_95%))] text-[hsl(var(--primary,28_41%_63%))] hover:bg-secondary/70'
+                            : 'border-border bg-card text-foreground hover:bg-secondary/70'
                 )}
               >
                 {action.label}
@@ -459,38 +528,63 @@ export function TaskValidationChatBar({
             ))}
           </div>
         )}
-        <div className="flex items-center justify-between gap-3">
-          <div className="text-[11px] text-muted-foreground/80">{contextHint}</div>
-          <div className="text-[11px] text-muted-foreground/80">Esc to exit chat</div>
+        <div className="flex min-h-7 flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[11px]">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-muted-foreground/80">Continue in</span>
+            <select
+              value={executionTarget}
+              onChange={(e) => setTarget(e.target.value as ExecutionTarget)}
+              className="h-8 rounded-md border border-border bg-background px-2.5 text-[11px] text-foreground"
+            >
+              <option value="cloud">Cloud</option>
+              <option value="local_project" disabled={!localModeAllowed}>
+                Local
+              </option>
+            </select>
+            {executionTarget === 'local_project' ? (
+              <>
+                <span className="text-muted-foreground/80">Permissions</span>
+                <select
+                  value={permissionProfile}
+                  onChange={(e) => setPermission(e.target.value as PermissionProfile)}
+                  className="h-8 rounded-md border border-border bg-background px-2.5 text-[11px] text-foreground"
+                >
+                  <option value="default">Partial access</option>
+                  <option value="full">Full access</option>
+                </select>
+              </>
+            ) : null}
+            <span className="text-muted-foreground/65">{executionHint}</span>
+          </div>
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={toggleComposerCollapsed}
+              className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[11px] font-medium text-muted-foreground/85 transition-colors hover:bg-secondary/50 hover:text-foreground"
+              aria-expanded={!composerCollapsed}
+              aria-label={composerCollapsed ? 'Show validation chat box' : 'Hide validation chat box'}
+              title={composerCollapsed ? 'Show chat' : 'Hide chat'}
+            >
+              {composerCollapsed ? (
+                <>
+                  <ChevronUp className="h-3.5 w-3.5" />
+                  <span>Show chat</span>
+                </>
+              ) : (
+                <>
+                  <ChevronDown className="h-3.5 w-3.5" />
+                  <span>Hide chat</span>
+                </>
+              )}
+            </button>
+            <span className="text-muted-foreground/80">Esc to exit chat</span>
+          </div>
         </div>
-        <div className="flex flex-wrap items-center gap-2 text-[11px]">
-          <span className="text-muted-foreground/80">Continue in</span>
-          <select
-            value={executionTarget}
-            onChange={(e) => setTarget(e.target.value as ExecutionTarget)}
-            className="h-7 rounded-md border border-border bg-background px-2 text-[11px] text-foreground"
+        {!composerCollapsed ? (
+          <div
+            ref={composerRef}
+            className="flex items-end gap-2.5 rounded-2xl border border-border bg-card px-3 py-2.5 shadow-sm transition-shadow focus-within:border-primary/40 focus-within:shadow-[0_0_0_3px_hsl(var(--primary)/0.10)]"
           >
-            <option value="cloud">Cloud</option>
-            <option value="local_project" disabled={!localModeAllowed}>
-              Local
-            </option>
-          </select>
-          {executionTarget === 'local_project' ? (
-            <>
-              <span className="text-muted-foreground/80">Permissions</span>
-              <select
-                value={permissionProfile}
-                onChange={(e) => setPermission(e.target.value as PermissionProfile)}
-                className="h-7 rounded-md border border-border bg-background px-2 text-[11px] text-foreground"
-              >
-                <option value="default">Partial access</option>
-                <option value="full">Full access</option>
-              </select>
-            </>
-          ) : null}
-          <span className="text-muted-foreground/70">{executionHint}</span>
-        </div>
-          <div ref={composerRef} className="flex items-end gap-3 rounded-2xl border border-border bg-card px-4 py-3 shadow-sm transition-shadow focus-within:border-primary/40 focus-within:shadow-[0_0_0_3px_hsl(var(--primary)/0.10)]">
             <div className="flex min-w-0 flex-1 items-center gap-2">
               <button
                 type="button"
@@ -499,7 +593,7 @@ export function TaskValidationChatBar({
                   setMentionDismissed(false);
                   requestAnimationFrame(() => textareaRef.current?.focus());
                 }}
-                className="inline-flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-xl border border-border bg-card text-muted-foreground hover:bg-secondary/60 hover:text-foreground transition-colors"
+                className="inline-flex h-9 w-9 flex-shrink-0 items-center justify-center rounded-xl border border-border bg-card text-muted-foreground transition-colors hover:bg-secondary/60 hover:text-foreground"
                 aria-label="Open tools"
                 title="Tools"
               >
@@ -673,17 +767,45 @@ export function TaskValidationChatBar({
                 }}
                 rows={1}
                 placeholder="Ask about active task, or type approve/reject/skip/context..."
-                className="max-h-40 min-h-[40px] w-full flex-1 resize-none bg-transparent py-1 text-[15px] leading-relaxed text-foreground outline-none placeholder:text-muted-foreground/50"
-                style={{ fontFamily: 'var(--font-sans)' }}
+                className="max-h-32 min-h-[36px] w-full flex-1 resize-none bg-transparent py-0.5 text-[14px] leading-relaxed text-foreground outline-none placeholder:text-muted-foreground/50"
               />
             </div>
           </div>
+          <HoverTooltip
+            content={shouldRenderVoiceMode ? voiceHelperText || voiceButtonTitle : undefined}
+            align="end"
+            bubbleClassName="max-w-none whitespace-nowrap"
+          >
+            <button
+              type="button"
+              onClick={() => {
+                toggleVoiceMode();
+              }}
+              aria-pressed={voiceActive}
+              aria-disabled={!shouldRenderVoiceMode || !voiceActionable || voiceBusy}
+              disabled={!shouldRenderVoiceMode || !voiceActionable}
+              className={cn(
+                'inline-flex h-9 w-9 flex-shrink-0 items-center justify-center rounded-xl border transition-all',
+                !shouldRenderVoiceMode
+                  ? 'hidden'
+                  : voiceActive
+                    ? 'border-[hsl(var(--primary,28_41%_63%))] bg-[hsl(var(--primary,28_41%_63%))] text-white shadow-sm'
+                    : voiceModePending || !voiceActionable
+                      ? 'border-border bg-card text-muted-foreground/60 cursor-not-allowed'
+                      : voiceActionable
+                        ? 'border-border bg-card text-[hsl(var(--primary,28_41%_63%))] hover:bg-secondary/60'
+                        : 'border-border bg-card text-muted-foreground/60 cursor-not-allowed'
+              )}
+            >
+              <VoiceModeGlyph active={voiceActive} busy={voiceBusy} />
+            </button>
+          </HoverTooltip>
           <button
             type="button"
             onClick={submit}
             disabled={!input.trim() || isSubmitting}
             className={cn(
-              'inline-flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-xl transition-all',
+              'inline-flex h-9 w-9 flex-shrink-0 items-center justify-center rounded-xl transition-all',
               input.trim() && !isSubmitting
                 ? 'bg-[hsl(var(--primary,28_41%_63%))] text-white shadow-sm hover:shadow-md hover:-translate-y-px active:translate-y-0'
                 : 'bg-[hsl(var(--accent,28_30%_95%))] text-[hsl(var(--primary,28_41%_63%)/0.40)] cursor-not-allowed'
@@ -692,7 +814,8 @@ export function TaskValidationChatBar({
           >
             <Send className="h-4 w-4" />
           </button>
-        </div>
+          </div>
+        ) : null}
         <input
           ref={statementCameraInputRef}
           type="file"

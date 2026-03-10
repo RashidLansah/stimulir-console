@@ -16,6 +16,10 @@ cloudfront_certificate_arn = ""
 
 # Container release tag used by ECS task definitions
 image_tag = "latest"
+# Prefix under the environment namespace for runtime-created business OAuth secrets.
+business_integration_secret_prefix = "business-integrations"
+# Terraform creates stimulir-dev/backend/finance with placeholder values.
+# After apply, update that Secrets Manager JSON with ATTIO_* and STRIPE_CONNECT_* keys.
 # Optional override for Choreo server image (full image URI)
 choreo_image = ""
 # Optional overrides for tool-service images (full image URI)
@@ -48,5 +52,7 @@ enable_choreo               = true
 enable_bookkeeper_worker    = true
 enable_growth_worker        = true
 enable_experiment_scheduler = false
+enable_truelayer_sync_scheduler = false
+enable_truelayer_consent_reminder = true
 enable_agent_ping           = true
 agent_ping_token            = ""

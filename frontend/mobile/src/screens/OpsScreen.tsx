@@ -354,7 +354,7 @@ export function OpsScreen() {
   const { profiles, selectedProfileId, setSelectedProfileId, loading: profilesLoading } = useProfiles();
   const { opsDomain, setOpsDomain } = useOpsDomain();
   const { monthScope, setMonthScope } = useMonthScope();
-  const { availableWorkspaces, defaultWorkspace, isWorkspaceAccessible, getWorkspace } = useBusinessAiAccess(selectedProfileId);
+  const { availableWorkspaces, defaultWorkspace, getFeature, isWorkspaceAccessible, getWorkspace } = useBusinessAiAccess(selectedProfileId);
   const { width: screenWidth, height: screenHeight } = useWindowDimensions();
 
   // Baseline visuals should match the original compact webview look on iPhone sizes.
@@ -364,6 +364,8 @@ export function OpsScreen() {
   const compactUi = compactWidth || shortHeight;
   const topChevronSize = compactUi ? 12 : 14;
   const toolbarIconSize = compactUi ? 18 : 20;
+  const quickValidationFeature = getFeature('quick_validation');
+  const quickValidationEnabled = quickValidationFeature ? Boolean(quickValidationFeature.accessible) : true;
 
   const [viewMode, setViewMode] = useState<MobileViewMode>(defaultViewModeForDomain(opsDomain));
   const [businessOpen, setBusinessOpen] = useState(false);
@@ -623,10 +625,10 @@ export function OpsScreen() {
           panStartTsRef.current = Date.now();
         },
         onPanResponderMove: (_evt, gesture) => {
-          pan.setValue({ x: gesture.dx, y: gesture.dy });
+          pan.setValue({ x: quickValidationEnabled ? gesture.dx : 0, y: gesture.dy });
           const absX = Math.abs(gesture.dx);
           const absY = Math.abs(gesture.dy);
-          if (absX > absY) {
+          if (quickValidationEnabled && absX > absY) {
             if (gesture.dx > 24) setSwipeHint('Approve');
             else if (gesture.dx < -24) setSwipeHint('Reject');
             else setSwipeHint(null);
@@ -644,7 +646,7 @@ export function OpsScreen() {
           const absY = Math.abs(gesture.dy);
           const elapsed = Date.now() - panStartTsRef.current;
 
-          if (absX > absY) {
+          if (quickValidationEnabled && absX > absY) {
             if (gesture.dx > threshold || (gesture.dx > fastDistance && gesture.vx > velocityThreshold)) {
               void commitSwipe('right');
               return;
@@ -676,7 +678,7 @@ export function OpsScreen() {
         },
         onPanResponderTerminationRequest: () => false,
       }),
-    [commitSwipe, currentTask, navigation, opsDomain, pan, resetSwipeCard]
+    [commitSwipe, currentTask, navigation, opsDomain, pan, quickValidationEnabled, resetSwipeCard]
   );
 
   const swipeTask = currentTask;
@@ -781,17 +783,21 @@ export function OpsScreen() {
           {swipeTask ? (
             <View style={[styles.swipeCardArea, compactUi && styles.swipeCardAreaCompact, shortHeight && styles.swipeCardAreaShort]}>
                 <View style={styles.swipeStage}>
-                  <Animated.View pointerEvents="none" style={[styles.swipeOverlay, styles.swipeOverlayApprove, { opacity: approveOpacity }]}>
-                    <View style={[styles.swipeOverlayBubble, styles.swipeOverlayBubbleApprove]}>
-                      <Icon name="check" size={compactUi ? 18 : 22} color="#ffffff" />
-                    </View>
-                  </Animated.View>
+                  {quickValidationEnabled ? (
+                    <>
+                      <Animated.View pointerEvents="none" style={[styles.swipeOverlay, styles.swipeOverlayApprove, { opacity: approveOpacity }]}>
+                        <View style={[styles.swipeOverlayBubble, styles.swipeOverlayBubbleApprove]}>
+                          <Icon name="check" size={compactUi ? 18 : 22} color="#ffffff" />
+                        </View>
+                      </Animated.View>
 
-                  <Animated.View pointerEvents="none" style={[styles.swipeOverlay, styles.swipeOverlayReject, { opacity: rejectOpacity }]}>
-                    <View style={[styles.swipeOverlayBubble, styles.swipeOverlayBubbleReject]}>
-                      <Icon name="x" size={compactUi ? 18 : 22} color="#ffffff" />
-                    </View>
-                  </Animated.View>
+                      <Animated.View pointerEvents="none" style={[styles.swipeOverlay, styles.swipeOverlayReject, { opacity: rejectOpacity }]}>
+                        <View style={[styles.swipeOverlayBubble, styles.swipeOverlayBubbleReject]}>
+                          <Icon name="x" size={compactUi ? 18 : 22} color="#ffffff" />
+                        </View>
+                      </Animated.View>
+                    </>
+                  ) : null}
 
                   <Animated.View pointerEvents="none" style={[styles.swipeOverlay, styles.swipeOverlaySkip, { opacity: skipOpacity }]}>
                     <View style={[styles.swipeOverlayBubble, styles.swipeOverlayBubbleSkip]}>

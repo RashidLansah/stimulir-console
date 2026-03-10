@@ -739,7 +739,7 @@ def _doc_headers() -> dict[str, str]:
 
 
 def _provider_for_accounting(extracted: dict[str, Any]) -> str | None:
-    provider = _to_text(extracted.get("provider")).lower()
+    provider = _to_text(extracted.get("accounting_provider") or extracted.get("provider")).lower()
     if provider in {"xero", "quickbooks", "free_agent", "sage"}:
         return provider
 

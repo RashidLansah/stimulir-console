@@ -68,6 +68,11 @@ variable "release_commit" {
   default = ""
 }
 
+variable "business_integration_secret_prefix" {
+  type    = string
+  default = "business-integrations"
+}
+
 variable "choreo_image" {
   type    = string
   default = ""
@@ -241,6 +246,16 @@ variable "enable_growth_worker" {
 variable "enable_experiment_scheduler" {
   type    = bool
   default = false
+}
+
+variable "enable_truelayer_sync_scheduler" {
+  type    = bool
+  default = false
+}
+
+variable "enable_truelayer_consent_reminder" {
+  type    = bool
+  default = true
 }
 
 variable "enable_agent_ping" {

@@ -294,19 +294,16 @@ export function useBusinessAiAccess(options?: { businessProfileId?: string | nul
   );
 
   useEffect(() => {
-    const skipBootstrapFresh =
-      Boolean(businessProfileId) &&
-      isBootstrapFreshForProfile(String(businessProfileId)) &&
-      Boolean(dataRef.current?.business_profile_id === businessProfileId);
-    const skipFreshCache =
-      Boolean(businessProfileId) &&
-      Boolean(dataRef.current?.business_profile_id === businessProfileId);
     traceLoad('ai_access.fetch.initial_effect', {
       businessProfileId: businessProfileId || null,
-      skipBootstrapFresh,
-      skipFreshCache,
+      bootstrapFresh:
+        Boolean(businessProfileId) &&
+        isBootstrapFreshForProfile(String(businessProfileId)) &&
+        Boolean(dataRef.current?.business_profile_id === businessProfileId),
+      hasCachedProfileData:
+        Boolean(businessProfileId) &&
+        Boolean(dataRef.current?.business_profile_id === businessProfileId),
     });
-    if (skipBootstrapFresh || skipFreshCache) return;
     void fetchAccess({ background: true });
   }, [businessProfileId, fetchAccess]);
 

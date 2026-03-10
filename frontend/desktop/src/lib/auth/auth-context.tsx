@@ -197,7 +197,7 @@ interface AuthContextType {
   completePlanOnboarding: (selectedPlanId?: string | null) => Promise<void>
   signInWithGoogle: () => Promise<void>
   signInWithMagicLink: (email: string) => Promise<void>
-  syncUserWithBackend: () => Promise<void>
+  syncUserWithBackend: (sessionOverride?: Session | null) => Promise<void>
   signOut: () => Promise<void>
   getToken: () => Promise<string | null>
 }
@@ -332,10 +332,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const lastNotificationRegistrationUserIdRef = useRef<string | null>(null)
 
   // Function to sync user with backend
-  const syncUserWithBackend = async () => {
-    if (!session?.user?.id) return
-    if (lastSyncUserIdRef.current === session.user.id) return
-    lastSyncUserIdRef.current = session.user.id
+  const syncUserWithBackend = async (sessionOverride?: Session | null) => {
+    const activeSession = sessionOverride ?? session
+    if (!activeSession?.user?.id) return
+    if (lastSyncUserIdRef.current === activeSession.user.id) return
+    lastSyncUserIdRef.current = activeSession.user.id
     try {
       const response = await apiClient.post('/api/v1/users/sync', {});
       const syncedUser = response.data as SyncedBackendData;
@@ -395,9 +396,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           setUser((prevUser) => buildSyncedUser(data.session.user, prevUser));
           setLoading(false);
           setIsSynced(false);
-          syncUserWithBackend();
+          void syncUserWithBackend(data.session);
           broadcastSessionToExtension(data.session);
-          registerClientNotificationEndpoint(data.session);
+          registerNotificationEndpointOnce(data.session);
           window.history.replaceState(null, '', window.location.pathname);
         } else if (isMounted) {
           setLoading(false);
@@ -414,7 +415,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           setUser((prevUser) => buildSyncedUser(session.user, prevUser));
           setLoading(false);
           setIsSynced(false);
-          void syncUserWithBackend();
+          void syncUserWithBackend(session);
           broadcastSessionToExtension(session);
           registerNotificationEndpointOnce(session);
           // Clear hash from URL
@@ -451,7 +452,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (session?.user) {
         const hasFreshSyncedCache = Boolean(cached?.user?.id === session.user.id);
         setIsSynced(hasFreshSyncedCache);
-        void syncUserWithBackend();
+        void syncUserWithBackend(session);
         registerNotificationEndpointOnce(session);
       } else {
         setIsSynced(false);
@@ -484,7 +485,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (session?.user && event === 'SIGNED_IN') {
         // Only sync on initial sign-in, not on token refresh
         setIsSynced(Boolean(cached?.user?.id === session.user.id));
-        void syncUserWithBackend();
+        void syncUserWithBackend(session);
 
         // Broadcast session to Stimulir Browser Extension
         broadcastSessionToExtension(session);
@@ -554,7 +555,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setUser(prevUser => buildSyncedUser(data.session.user, prevUser));
     setLoading(false);
     setIsSynced(false);
-    void syncUserWithBackend();
+    void syncUserWithBackend(data.session);
     broadcastSessionToExtension(data.session);
   }
 
@@ -623,7 +624,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setUser(prevUser => (nextSession?.user ? buildSyncedUser(nextSession.user, prevUser) : null))
     setLoading(false)
     setIsSynced(false)
-    await syncUserWithBackend()
+    await syncUserWithBackend(nextSession)
 
     // Broadcast updated session to the extension.
     if (nextSession) {
@@ -668,7 +669,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
     setLoading(false)
     setIsSynced(false)
-    await syncUserWithBackend()
+    await syncUserWithBackend(nextSession)
   }
 
   const signInWithGoogle = async () => {

@@ -1,0 +1,70 @@
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+
+from app.services.runtime_launcher import start_runtime_tasks, stop_runtime_tasks
+
+
+@pytest.mark.asyncio
+async def test_start_runtime_tasks_starts_truelayer_scheduler(monkeypatch):
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def _fake_run_loop():
+        started.set()
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    monkeypatch.setattr("app.services.runtime_launcher.settings.TRUELAYER_SYNC_SCHEDULER_ENABLED", True, raising=False)
+    monkeypatch.setattr("app.services.runtime_launcher.settings.EXPERIMENT_SCHEDULER_ENABLED", False, raising=False)
+    monkeypatch.setattr("app.services.runtime_launcher.settings.NOTIFICATION_DISPATCHER_ENABLED", False, raising=False)
+    monkeypatch.setattr("app.services.runtime_launcher.settings.SIGNUP_ONBOARDING_SCHEDULER_ENABLED", False, raising=False)
+    monkeypatch.setattr("app.services.runtime_launcher.settings.LINEAR_INGESTION_ENABLED", False, raising=False)
+    monkeypatch.setattr("app.services.runtime_launcher.settings.OPS_OUTBOX_DISPATCHER_ENABLED", False, raising=False)
+    monkeypatch.setattr("app.services.truelayer_sync_scheduler.run_loop", _fake_run_loop)
+
+    tasks = await start_runtime_tasks("scheduler")
+    try:
+        assert tasks.truelayer_sync_task is not None
+        await asyncio.wait_for(started.wait(), timeout=1)
+    finally:
+        await stop_runtime_tasks(tasks)
+
+    assert cancelled.is_set()
+
+
+@pytest.mark.asyncio
+async def test_start_runtime_tasks_starts_truelayer_consent_scheduler(monkeypatch):
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def _fake_run_loop():
+        started.set()
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    monkeypatch.setattr("app.services.runtime_launcher.settings.TRUELAYER_SYNC_SCHEDULER_ENABLED", False, raising=False)
+    monkeypatch.setattr("app.services.runtime_launcher.settings.TRUELAYER_CONSENT_REMINDER_ENABLED", True, raising=False)
+    monkeypatch.setattr("app.services.runtime_launcher.settings.EXPERIMENT_SCHEDULER_ENABLED", False, raising=False)
+    monkeypatch.setattr("app.services.runtime_launcher.settings.NOTIFICATION_DISPATCHER_ENABLED", False, raising=False)
+    monkeypatch.setattr("app.services.runtime_launcher.settings.SIGNUP_ONBOARDING_SCHEDULER_ENABLED", False, raising=False)
+    monkeypatch.setattr("app.services.runtime_launcher.settings.LINEAR_INGESTION_ENABLED", False, raising=False)
+    monkeypatch.setattr("app.services.runtime_launcher.settings.OPS_OUTBOX_DISPATCHER_ENABLED", False, raising=False)
+    monkeypatch.setattr("app.services.truelayer_consent_scheduler.run_loop", _fake_run_loop)
+
+    tasks = await start_runtime_tasks("scheduler")
+    try:
+        assert tasks.truelayer_consent_reminder_task is not None
+        await asyncio.wait_for(started.wait(), timeout=1)
+    finally:
+        await stop_runtime_tasks(tasks)
+
+    assert cancelled.is_set()

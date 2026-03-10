@@ -32,5 +32,58 @@ interface Window {
     };
     chooseWorkspace?: () => Promise<string | null>;
     openFullDiskAccessSettings?: () => Promise<boolean>;
+    getVoiceDependencyStatus?: () => Promise<{
+      supported: boolean;
+      approved: boolean;
+      installed: boolean;
+      installerAvailable: boolean;
+      installState:
+        | 'ready'
+        | 'approval_required'
+        | 'approval_declined'
+        | 'not_installed'
+        | 'installer_unavailable'
+        | 'install_failed'
+        | 'unsupported';
+      installPath: string | null;
+      runtimePath: string;
+      approvedAt: string | null;
+      installedAt: string | null;
+      lastError: string | null;
+    }>;
+    prepareVoiceDependencies?: () => Promise<{
+      supported: boolean;
+      approved: boolean;
+      installed: boolean;
+      installerAvailable: boolean;
+      installState:
+        | 'ready'
+        | 'approval_required'
+        | 'approval_declined'
+        | 'not_installed'
+        | 'installer_unavailable'
+        | 'install_failed'
+        | 'unsupported';
+      installPath: string | null;
+      runtimePath: string;
+      approvedAt: string | null;
+      installedAt: string | null;
+      lastError: string | null;
+    }>;
+    getMicrophoneAccessStatus?: () => Promise<{
+      status: 'not-determined' | 'granted' | 'denied' | 'restricted' | 'unknown' | 'unsupported';
+      granted: boolean;
+    }>;
+    ensureMicrophoneAccess?: () => Promise<{
+      status: 'not-determined' | 'granted' | 'denied' | 'restricted' | 'unknown' | 'unsupported';
+      granted: boolean;
+      error?: string | null;
+    }>;
+    speakVoiceText?: (text: string) => Promise<{
+      success: boolean;
+      spokenText?: string;
+      error?: string | null;
+    }>;
+    stopVoiceTextPlayback?: () => Promise<boolean>;
   };
 }
