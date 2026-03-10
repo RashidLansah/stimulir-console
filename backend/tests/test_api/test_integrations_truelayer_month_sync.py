@@ -62,4 +62,3 @@ def test_compute_truelayer_sync_windows_returns_empty_for_future_month():
         until=date(2026, 4, 30),
     )
     assert windows == []
-

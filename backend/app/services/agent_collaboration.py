@@ -65,7 +65,7 @@ async def propose_action(
 ) -> AgentAction:
     """
     Propose an action for human review.
-    
+
     Args:
         action_type: Type of action (from ActionType enum)
         title: Human-readable title
@@ -79,7 +79,7 @@ async def propose_action(
         expires_in_hours: Hours until action expires
         batch_id: Optional batch ID for grouping related actions
         sequence: Order within a batch
-    
+
     Returns:
         Created AgentAction
     """
@@ -98,12 +98,12 @@ async def propose_action(
         sequence=sequence,
         status=ActionStatus.PENDING.value,
     )
-    
+
     session.add(action)
     await session.flush()
-    
+
     logger.info(f"Agent proposed action: {action_type.value} - {title} (confidence: {confidence})")
-    
+
     # Log trace for agent action proposal
     try:
         trace = ChatTraceLogger(
@@ -129,7 +129,7 @@ async def propose_action(
         await trace.complete(success=True)
     except Exception as e:
         logger.warning(f"Failed to log agent action trace: {e}")
-    
+
     return action
 
 
@@ -164,14 +164,14 @@ async def get_pending_actions(
     query = select(AgentAction).where(
         AgentAction.status == ActionStatus.PENDING.value
     )
-    
+
     if action_type:
         query = query.where(AgentAction.action_type == action_type.value)
     if target_type:
         query = query.where(AgentAction.target_type == target_type)
     if priority:
         query = query.where(AgentAction.priority == priority)
-    
+
     # Order by priority (urgent first) and creation time
     priority_order = {
         "urgent": 0,
@@ -180,7 +180,7 @@ async def get_pending_actions(
         "low": 3,
     }
     query = query.order_by(AgentAction.created_at.desc()).limit(limit)
-    
+
     result = await session.execute(query)
     return result.scalars().all()
 
@@ -196,24 +196,24 @@ async def approve_action(
         select(AgentAction).where(AgentAction.id == action_id)
     )
     action = result.scalar_one_or_none()
-    
+
     if not action:
         raise ValueError(f"Action {action_id} not found")
-    
+
     if action.status != ActionStatus.PENDING.value:
         raise ValueError(f"Action is not pending (status: {action.status})")
-    
+
     action.status = ActionStatus.APPROVED.value
     action.reviewed_by = reviewer
     action.reviewed_at = datetime.utcnow()
     action.review_notes = notes
-    
+
     # Update batch counts if part of a batch
     if action.batch_id:
         await _update_batch_counts(session, action.batch_id)
-    
+
     logger.info(f"Action {action_id} approved by {reviewer}")
-    
+
     # Log trace for action approval
     try:
         trace = ChatTraceLogger(
@@ -236,7 +236,7 @@ async def approve_action(
         await trace.complete(success=True)
     except Exception as e:
         logger.warning(f"Failed to log action approval trace: {e}")
-    
+
     return action
 
 
@@ -251,24 +251,24 @@ async def reject_action(
         select(AgentAction).where(AgentAction.id == action_id)
     )
     action = result.scalar_one_or_none()
-    
+
     if not action:
         raise ValueError(f"Action {action_id} not found")
-    
+
     if action.status != ActionStatus.PENDING.value:
         raise ValueError(f"Action is not pending (status: {action.status})")
-    
+
     action.status = ActionStatus.REJECTED.value
     action.reviewed_by = reviewer
     action.reviewed_at = datetime.utcnow()
     action.review_notes = notes
-    
+
     # Update batch counts if part of a batch
     if action.batch_id:
         await _update_batch_counts(session, action.batch_id)
-    
+
     logger.info(f"Action {action_id} rejected by {reviewer}")
-    
+
     # Log trace for action rejection
     try:
         trace = ChatTraceLogger(
@@ -291,7 +291,7 @@ async def reject_action(
         await trace.complete(success=True)
     except Exception as e:
         logger.warning(f"Failed to log action rejection trace: {e}")
-    
+
     return action
 
 
@@ -311,13 +311,13 @@ async def approve_batch(
         )
     )
     actions = result.scalars().all()
-    
+
     for action in actions:
         action.status = ActionStatus.APPROVED.value
         action.reviewed_by = reviewer
         action.reviewed_at = datetime.utcnow()
         action.review_notes = notes
-    
+
     # Update batch
     result = await session.execute(
         select(ActionBatch).where(ActionBatch.id == batch_id)
@@ -327,9 +327,9 @@ async def approve_batch(
         batch.status = "approved"
         batch.reviewed_by = reviewer
         batch.reviewed_at = datetime.utcnow()
-    
+
     logger.info(f"Batch {batch_id} approved by {reviewer} ({len(actions)} actions)")
-    
+
     return batch
 
 
@@ -339,21 +339,21 @@ async def _update_batch_counts(session: AsyncSession, batch_id: UUID):
         select(ActionBatch).where(ActionBatch.id == batch_id)
     )
     batch = result.scalar_one_or_none()
-    
+
     if not batch:
         return
-    
+
     # Count actions by status
     result = await session.execute(
         select(AgentAction).where(AgentAction.batch_id == batch_id)
     )
     actions = result.scalars().all()
-    
+
     batch.action_count = len(actions)
     batch.pending_count = sum(1 for a in actions if a.status == ActionStatus.PENDING.value)
     batch.approved_count = sum(1 for a in actions if a.status == ActionStatus.APPROVED.value)
     batch.rejected_count = sum(1 for a in actions if a.status == ActionStatus.REJECTED.value)
-    
+
     # Update batch status
     if batch.pending_count == 0:
         if batch.approved_count == batch.action_count:
@@ -377,7 +377,7 @@ async def execute_approved_actions(session: AsyncSession, limit: int = 10) -> Li
         .limit(limit)
     )
     actions = result.scalars().all()
-    
+
     results = []
     for action in actions:
         # Create trace for execution
@@ -390,7 +390,7 @@ async def execute_approved_actions(session: AsyncSession, limit: int = 10) -> Li
             )
             await trace.start()
             trace.set_title(f"Executing: {action.title}")
-            
+
             await trace.log_info(
                 f"Starting execution of {action.action_type}",
                 {
@@ -400,7 +400,7 @@ async def execute_approved_actions(session: AsyncSession, limit: int = 10) -> Li
                     "approved_by": action.reviewed_by,
                 }
             )
-            
+
             execution_result = await _execute_action(session, action)
             action.status = ActionStatus.EXECUTED.value
             action.executed_at = datetime.utcnow()
@@ -412,13 +412,13 @@ async def execute_approved_actions(session: AsyncSession, limit: int = 10) -> Li
                 "result": execution_result,
             })
             logger.info(f"Executed action {action.id}: {action.action_type}")
-            
+
             await trace.log_info(
                 f"Successfully executed {action.action_type}",
                 {"result": execution_result}
             )
             await trace.complete(success=True)
-            
+
         except Exception as e:
             action.status = ActionStatus.FAILED.value
             action.executed_at = datetime.utcnow()
@@ -430,14 +430,14 @@ async def execute_approved_actions(session: AsyncSession, limit: int = 10) -> Li
                 "error": str(e),
             })
             logger.error(f"Failed to execute action {action.id}: {e}")
-            
+
             if trace:
                 await trace.log_error(
                     f"Failed to execute {action.action_type}: {str(e)}",
                     {"action_id": str(action.id), "error": str(e)}
                 )
                 await trace.complete(success=False, error=str(e))
-    
+
     return results
 
 
@@ -445,24 +445,24 @@ async def _execute_action(session: AsyncSession, action: AgentAction) -> Dict[st
     """Execute a single action based on its type."""
     action_type = action.action_type
     payload = action.payload or {}
-    
+
     # Lead-related actions
     if action_type == ActionType.UPDATE_LEAD_STAGE.value:
         return await _execute_update_lead_stage(session, action)
-    
+
     elif action_type == ActionType.CREATE_LEAD.value:
         return await _execute_create_lead(session, action)
-    
+
     elif action_type == ActionType.ENRICH_LEAD.value:
         return await _execute_enrich_lead(session, action)
-    
+
     # Signal-related actions
     elif action_type == ActionType.QUALIFY_SIGNAL.value:
         return await _execute_qualify_signal(session, action)
-    
+
     elif action_type == ActionType.DISMISS_SIGNAL.value:
         return await _execute_dismiss_signal(session, action)
-    
+
     # Content/outreach actions (these would integrate with browser-use)
     elif action_type in [
         ActionType.SEND_EMAIL.value,
@@ -475,14 +475,14 @@ async def _execute_action(session: AsyncSession, action: AgentAction) -> Dict[st
     ]:
         # These would execute via browser-use
         return await _execute_browser_action(session, action)
-    
+
     # Playbook actions
     elif action_type == ActionType.GENERATE_ARTIFACT.value:
         return await _execute_generate_artifact(session, action)
 
     elif action_type == ActionType.ATTIO_CREATE_TASK.value:
         return await _execute_attio_create_task(session, action)
-    
+
     else:
         raise ValueError(f"Unknown action type: {action_type}")
 
@@ -538,18 +538,18 @@ async def _execute_update_lead_stage(session: AsyncSession, action: AgentAction)
     payload = action.payload
     lead_id = action.target_id
     new_stage = payload.get("stage")
-    
+
     result = await session.execute(
         select(GrowthLead).where(GrowthLead.id == lead_id)
     )
     lead = result.scalar_one_or_none()
-    
+
     if not lead:
         raise ValueError(f"Lead {lead_id} not found")
-    
+
     old_stage = lead.stage
     lead.stage = new_stage
-    
+
     # Add to activity log
     activity = lead.activity_log or []
     activity.append({
@@ -559,7 +559,7 @@ async def _execute_update_lead_stage(session: AsyncSession, action: AgentAction)
         "notes": f"Stage changed from {old_stage} to {new_stage}. Reason: {action.reasoning}",
     })
     lead.activity_log = activity
-    
+
     return {"lead_id": str(lead_id), "old_stage": old_stage, "new_stage": new_stage}
 
 
@@ -586,29 +586,29 @@ async def _execute_create_lead(session: AsyncSession, action: AgentAction) -> Di
         notes=f"Created by agent. Reason: {action.reasoning}",
         tags=["agent-created"],
     )
-    
+
     session.add(lead)
     await session.flush()
-    
+
     return {"lead_id": str(lead.id), "name": lead.name}
 
 
 async def _execute_enrich_lead(session: AsyncSession, action: AgentAction) -> Dict[str, Any]:
     """Trigger lead enrichment."""
     from app.services.signal_to_lead import search_linkedin_profile
-    
+
     lead_id = action.target_id
     result = await session.execute(
         select(GrowthLead).where(GrowthLead.id == lead_id)
     )
     lead = result.scalar_one_or_none()
-    
+
     if not lead:
         raise ValueError(f"Lead {lead_id} not found")
-    
+
     # Trigger enrichment (simplified - would use full enrichment service)
     lead.enrichment_status = "in_progress"
-    
+
     return {"lead_id": str(lead_id), "status": "enrichment_started"}
 
 
@@ -619,12 +619,12 @@ async def _execute_qualify_signal(session: AsyncSession, action: AgentAction) ->
         select(DemandSignal).where(DemandSignal.id == signal_id)
     )
     signal = result.scalar_one_or_none()
-    
+
     if not signal:
         raise ValueError(f"Signal {signal_id} not found")
-    
+
     signal.stage = PipelineStage.QUALIFIED.value
-    
+
     return {"signal_id": str(signal_id), "stage": "qualified"}
 
 
@@ -635,27 +635,27 @@ async def _execute_dismiss_signal(session: AsyncSession, action: AgentAction) ->
         select(DemandSignal).where(DemandSignal.id == signal_id)
     )
     signal = result.scalar_one_or_none()
-    
+
     if not signal:
         raise ValueError(f"Signal {signal_id} not found")
-    
+
     signal.dismissed = True
     signal.dismissed_reason = action.reasoning
-    
+
     return {"signal_id": str(signal_id), "dismissed": True}
 
 
 async def _execute_browser_action(session: AsyncSession, action: AgentAction) -> Dict[str, Any]:
     """Execute an action via browser-use."""
     from app.services.growth_worker import execute_growth_browser_task
-    
+
     payload = action.payload
     action_type = action.action_type
-    
+
     # Build prompt based on action type
     if action_type == ActionType.SEND_LINKEDIN_MESSAGE.value:
         prompt = f"""Send a LinkedIn message:
-        
+
 To: {payload.get('to')}
 Profile URL: {payload.get('profile_url')}
 
@@ -669,7 +669,7 @@ Instructions:
 4. Confirm message was sent
 """
         platform = "linkedin"
-    
+
     elif action_type == ActionType.POST_LINKEDIN.value:
         prompt = f"""Post to LinkedIn:
 
@@ -684,7 +684,7 @@ Instructions:
 5. Confirm post was published
 """
         platform = "linkedin"
-    
+
     elif action_type == ActionType.REPLY_TO_THREAD.value:
         prompt = f"""Reply to a thread:
 
@@ -701,11 +701,11 @@ Instructions:
 5. Confirm reply was posted
 """
         platform = payload.get("platform", "reddit")
-    
+
     else:
         prompt = f"Execute action: {action_type}\nPayload: {payload}"
         platform = "general"
-    
+
     # Execute via browser
     result = await execute_growth_browser_task(
         prompt=prompt,
@@ -713,7 +713,7 @@ Instructions:
         platform=platform,
         use_auth=True,
     )
-    
+
     return {"browser_result": result}
 
 
@@ -721,7 +721,7 @@ async def _execute_generate_artifact(session: AsyncSession, action: AgentAction)
     """Generate a GTM artifact."""
     # This would integrate with artifact generation service
     payload = action.payload
-    
+
     return {
         "artifact_type": payload.get("artifact_type"),
         "status": "generation_queued",
@@ -738,19 +738,19 @@ async def suggest_actions_for_signal(
 ) -> List[Dict[str, Any]]:
     """
     Use AI to suggest actions for a signal.
-    
+
     Returns list of suggested actions with reasoning.
     """
     from app.services.playbook_generator import call_kimi_k2
-    
+
     result = await session.execute(
         select(DemandSignal).where(DemandSignal.id == signal_id)
     )
     signal = result.scalar_one_or_none()
-    
+
     if not signal:
         return []
-    
+
     system_prompt = """You are a B2B sales strategist analyzing demand signals.
 Your task is to suggest the best actions to take on this signal.
 
@@ -789,14 +789,14 @@ Return as JSON:
 
     try:
         result = await call_kimi_k2(system_prompt, user_prompt, temperature=0.5)
-        
+
         if isinstance(result, list):
             return result
         elif isinstance(result, dict) and "actions" in result:
             return result["actions"]
         else:
             return []
-            
+
     except Exception as e:
         logger.error(f"Failed to suggest actions: {e}")
         return []

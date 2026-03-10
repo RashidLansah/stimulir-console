@@ -85,7 +85,7 @@ export function ActionProposalCard({ action, onConfirm, onCancel, disabled }: Ac
   // Render payload details based on action type
   const renderPayloadDetails = () => {
     const { payload } = action;
-    
+
     switch (action.action_type) {
       case 'send_email':
         return (
@@ -103,7 +103,7 @@ export function ActionProposalCard({ action, onConfirm, onCancel, disabled }: Ac
             )}
           </div>
         );
-      
+
       case 'send_linkedin_message':
         return (
           <div className="space-y-2 text-sm">
@@ -117,7 +117,7 @@ export function ActionProposalCard({ action, onConfirm, onCancel, disabled }: Ac
             )}
           </div>
         );
-      
+
       case 'update_lead_stage':
         return (
           <div className="space-y-1 text-sm">
@@ -180,7 +180,7 @@ export function ActionProposalCard({ action, onConfirm, onCancel, disabled }: Ac
             )}
           </div>
         );
-      
+
       default:
         // Generic payload display
         return (
