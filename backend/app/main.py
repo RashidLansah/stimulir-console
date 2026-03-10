@@ -21,7 +21,7 @@ from app.services.runtime_launcher import (
     sync_prompts,
 )
 from asyncpg.exceptions import CannotConnectNowError
-from sqlalchemy.exc import DisconnectionError, OperationalError
+from sqlalchemy.exc import DisconnectionError, OperationalError, TimeoutError as SQLAlchemyTimeoutError
 
 # Configure logging so app/choreo loggers output to stderr (visible in uvicorn)
 logging.basicConfig(
@@ -85,7 +85,7 @@ class DevExceptionMiddleware(BaseHTTPMiddleware):
             return await call_next(request)
         except HTTPException:
             raise
-        except (CannotConnectNowError, DisconnectionError, OperationalError) as e:
+        except (CannotConnectNowError, DisconnectionError, OperationalError, SQLAlchemyTimeoutError) as e:
             logger.error(
                 "Database connection error while handling %s %s: %s",
                 request.method,
@@ -103,6 +103,29 @@ class DevExceptionMiddleware(BaseHTTPMiddleware):
                 },
             )
         except Exception as e:
+            message = str(e)
+            if (
+                "MaxClientsInSessionMode" in message
+                or "Max client connections reached" in message
+                or "max clients reached" in message
+            ):
+                logger.error(
+                    "Database max-clients error while handling %s %s: %s",
+                    request.method,
+                    request.url.path,
+                    message,
+                )
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "success": False,
+                        "error": {
+                            "code": "service_unavailable",
+                            "message": "Database connection capacity reached, please retry",
+                        },
+                    },
+                )
+
             logger.error(
                 "Unhandled error while handling %s %s",
                 request.method,

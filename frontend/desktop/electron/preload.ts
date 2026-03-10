@@ -22,6 +22,11 @@ contextBridge.exposeInMainWorld('electron', {
   ensureMicrophoneAccess: () => ipcRenderer.invoke('desktop:ensure-microphone-access'),
   speakVoiceText: (text: string) => ipcRenderer.invoke('desktop:voice-speak', text),
   stopVoiceTextPlayback: () => ipcRenderer.invoke('desktop:voice-stop-speaking'),
+  managedAuth: {
+    openLocalSession: (payload: unknown) => ipcRenderer.invoke('desktop:managed-auth-open-local', payload),
+    snapshotLocalSession: (payload: unknown) => ipcRenderer.invoke('desktop:managed-auth-snapshot-local', payload),
+    closeLocalSession: (payload: unknown) => ipcRenderer.invoke('desktop:managed-auth-close-local', payload),
+  },
   localDevWorker: {
     getCapabilities: () => ipcRenderer.invoke('desktop:local-dev-worker-capabilities'),
     listSessions: (params: unknown) => ipcRenderer.invoke('desktop:local-dev-worker-list-sessions', params),

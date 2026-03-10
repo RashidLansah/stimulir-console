@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { cn } from '@/lib/utils';
 import { BusinessProfile } from './BusinessProfileCard';
 import apiClient from '@/lib/api/client';
@@ -102,6 +102,51 @@ interface BusinessAiAccessState {
   workspaces: BusinessAiWorkspaceToggleState[];
   workers: BusinessAiWorkspaceToggleState[];
   features: BusinessAiWorkspaceToggleState[];
+}
+
+interface ProfileFormState {
+  name: string;
+  industry: string;
+  metadata: {
+    size?: string;
+    location?: string;
+    [key: string]: any;
+  };
+  vendor_patterns: Record<string, string | object>;
+  approval_workflows: {
+    threshold?: number;
+    requires_approval?: boolean;
+    approvers?: string[];
+    auto_approve_categories?: string[];
+    [key: string]: any;
+  };
+}
+
+function sortJsonValue(value: any): any {
+  if (Array.isArray(value)) {
+    return value.map(sortJsonValue);
+  }
+  if (value && typeof value === 'object') {
+    return Object.keys(value)
+      .sort()
+      .reduce<Record<string, any>>((acc, key) => {
+        acc[key] = sortJsonValue(value[key]);
+        return acc;
+      }, {});
+  }
+  return value;
+}
+
+function buildProfileFormState(profile?: BusinessProfile | null): ProfileFormState {
+  return {
+    name: profile?.name || '',
+    industry: profile?.industry || '',
+    metadata: sortJsonValue(profile?.metadata || { size: '', location: '' }),
+    vendor_patterns: sortJsonValue(profile?.vendor_patterns || {}),
+    approval_workflows: sortJsonValue(
+      profile?.approval_workflows || { threshold: 1000, requires_approval: true }
+    ),
+  };
 }
 
 const ACCOUNTING_PROVIDER_META: Record<string, { blurb: string }> = {
@@ -438,16 +483,19 @@ export function BusinessProfileEditor({
     }
   }, [ACCOUNTING_FLOW_STALE_MS, accountingFlowKey, isCreating, onTabChange]);
 
-  const [formData, setFormData] = useState({
-    name: profile?.name || '',
-    industry: profile?.industry || '',
-    metadata: profile?.metadata || { size: '', location: '' },
-    vendor_patterns: profile?.vendor_patterns || {},
-    approval_workflows: profile?.approval_workflows || { threshold: 1000, requires_approval: true },
-  });
+  const initialFormData = useMemo(() => buildProfileFormState(profile), [profile]);
+  const [formData, setFormData] = useState<ProfileFormState>(initialFormData);
 
   // New vendor form
   const [newVendor, setNewVendor] = useState({ name: '', category: '' });
+
+  useEffect(() => {
+    setFormData(initialFormData);
+    setNewVendor({ name: '', category: '' });
+  }, [initialFormData]);
+
+  const profileSettingsDirty =
+    JSON.stringify(sortJsonValue(formData)) !== JSON.stringify(sortJsonValue(initialFormData));
 
   // Note: this must be defined before any hook dependency arrays reference it.
   const fetchMcpIntegrations = useCallback(async (): Promise<Record<McpProvider, McpConfig> | null> => {
@@ -1815,14 +1863,20 @@ export function BusinessProfileEditor({
   const handleSave = async () => {
     setSaving(true);
     try {
-      await onSave(formData);
+      if (isCreating || profileSettingsDirty) {
+        await onSave(formData);
+      }
       if (profile && !isCreating && auditSettingsDirty && canEditAuditSettings) {
         await apiClient.put(`/api/v1/business-settings/${profile.id}/audit`, auditSettings);
       }
       onClose();
-    } catch (error) {
+    } catch (error: any) {
       console.error('Failed to save profile:', error);
-      addToast('Failed to save business profile changes', 'error');
+      const detail =
+        error?.response?.data?.detail ||
+        error?.response?.data?.message ||
+        'Failed to save business profile changes';
+      addToast(String(detail), 'error');
     } finally {
       setSaving(false);
     }
@@ -3306,13 +3360,7 @@ export function BusinessProfileEditor({
                         <div>
                           <p className="font-medium">AI Feature Access</p>
                           <p className="text-sm text-muted-foreground">
-                            Owner-managed workflow features can be toggled here without changing the rest of the workspace.
-                          </p>
-                          <p className="mt-1 text-xs text-muted-foreground">
-                            Quick Validation only affects left/right swipe to approve or reject. Up/down swipe for skip and context stays available.
-                          </p>
-                          <p className="mt-1 text-xs text-muted-foreground">
-                            Voice Mode is desktop-only. On first use in the installed desktop app, the user must explicitly approve local voice runtime installation.
+                            Quick Validation controls swipe approvals; Voice Mode is desktop-only and installs locally on first use.
                           </p>
                         </div>
 

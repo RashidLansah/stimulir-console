@@ -13,13 +13,13 @@ import { MobileBottomTabs } from '@/pages/mobile/components/MobileBottomTabs';
 import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
 import { BillingPlansPanel } from '@/pages/Billing';
 import {
+  ArrowLeft,
   Plus,
   Building2,
   Search,
   TrendingUp,
   Activity,
   PieChart,
-  ArrowLeft,
   Link2,
   Link2Off,
   CheckCircle2
@@ -265,9 +265,13 @@ export function BusinessProfiles() {
       setProfiles(prev => prev.map(p => p.id === selectedProfile.id ? response.data : p));
       setSelectedProfile(response.data);
       addToast('Profile updated successfully', 'success');
-    } catch (error) {
+    } catch (error: any) {
       console.error('Failed to update profile:', error);
-      addToast('Failed to update profile', 'error');
+      const detail =
+        error?.response?.data?.detail ||
+        error?.response?.data?.message ||
+        'Failed to update profile';
+      addToast(String(detail), 'error');
       throw error;
     }
   };
@@ -289,10 +293,6 @@ export function BusinessProfiles() {
     p.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
     p.industry?.toLowerCase().includes(searchQuery.toLowerCase())
   );
-
-  const handleBack = () => {
-    navigate(resolveBackToAppPath(), { replace: true });
-  };
 
   const setBusinessViewTab = (nextTab: ProfileViewTab) => {
     setProfileViewTab(nextTab);
@@ -319,7 +319,7 @@ export function BusinessProfiles() {
   return (
     <div className={cn('finance-ops-theme bg-background', isMobile ? 'h-[100dvh] flex flex-col overflow-hidden' : 'min-h-screen')}>
       {/* Header */}
-      <header className="bg-card border-b border-border px-3 py-3 sm:px-6 sm:py-4 sticky top-0 z-10">
+      <header className="fixed inset-x-0 top-0 z-30 border-b border-border bg-card/95 px-3 py-3 backdrop-blur sm:px-4 sm:py-3 lg:px-6 lg:py-4">
         <div className="max-w-7xl mx-auto">
           {/* Mobile header: company dropdown + + button */}
           <div className="flex sm:hidden items-center justify-between gap-3">
@@ -340,29 +340,28 @@ export function BusinessProfiles() {
           </div>
 
           {/* Desktop header */}
-          <div className="hidden sm:flex items-center justify-between gap-3">
-            <div className="flex min-w-0 items-center gap-4">
+          <div className="hidden sm:flex items-center justify-between gap-4">
+            <div className="flex min-w-0 items-center gap-3">
               <button
                 type="button"
-                onClick={handleBack}
-                className="p-2 hover:bg-secondary rounded-lg transition-colors"
-                aria-label="Go back"
+                onClick={() => navigate(resolveBackToAppPath())}
+                className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-border bg-card text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
+                aria-label="Back"
+                title="Back"
               >
-                <ArrowLeft className="w-5 h-5 text-muted-foreground" />
+                <ArrowLeft className="h-4 w-4" />
               </button>
-              <div className="flex items-center gap-3">
-                <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-card shadow-sm ring-1 ring-border">
-                  <StimulirLogo size={22} />
-                </div>
-                <div>
-                  <h1 className="text-xl font-bold text-foreground">Business Profiles</h1>
-                  <p className="text-sm text-muted-foreground">Manage your organization contexts</p>
-                </div>
+              <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-card shadow-sm ring-1 ring-border">
+                <StimulirLogo size={22} />
+              </div>
+              <div className="min-w-0">
+                <p className="text-[28px] font-semibold leading-none text-foreground">Business Profiles</p>
+                <p className="mt-1 text-sm text-muted-foreground">Manage your organization contexts</p>
               </div>
             </div>
 
             <div className="flex items-center gap-3">
-              <BusinessSwitcher />
+              <BusinessSwitcher variant="header" />
               <div className="h-6 w-px bg-border" />
               <button
                 onClick={() => { setEditorTab('general'); setIsCreating(true); setIsEditorOpen(true); }}
@@ -380,7 +379,7 @@ export function BusinessProfiles() {
 
       <div
         className={cn(
-          'max-w-7xl mx-auto px-3 sm:px-6 py-4 sm:py-6',
+          'max-w-7xl mx-auto px-3 pt-24 sm:px-6 sm:pt-28 lg:pt-32 py-4 sm:py-6',
           isMobile ? 'flex-1 min-h-0 overflow-y-auto pb-[calc(4rem+env(safe-area-inset-bottom)+12px)]' : ''
         )}
       >
@@ -455,29 +454,31 @@ export function BusinessProfiles() {
                   </div>
                 </div>
 
-                <div className="mb-5 flex items-center gap-2">
-                  <button
-                    onClick={() => setBusinessViewTab('overview')}
-                    className={cn(
-                      'rounded-lg px-3 py-1.5 text-sm font-medium transition-colors',
-                      profileViewTab === 'overview'
-                        ? 'bg-accent text-foreground ring-1 ring-primary/25'
-                        : 'text-muted-foreground hover:bg-secondary/60 hover:text-foreground',
-                    )}
-                  >
-                    Overview
-                  </button>
-                  <button
-                    onClick={() => setBusinessViewTab('billing')}
-                    className={cn(
-                      'rounded-lg px-3 py-1.5 text-sm font-medium transition-colors',
-                      profileViewTab === 'billing'
-                        ? 'bg-accent text-foreground ring-1 ring-primary/25'
-                        : 'text-muted-foreground hover:bg-secondary/60 hover:text-foreground',
-                    )}
-                  >
-                    Billing
-                  </button>
+                <div className="mb-5">
+                  <div className="inline-flex rounded-xl border border-border bg-secondary/35 p-1">
+                    <button
+                      onClick={() => setBusinessViewTab('overview')}
+                      className={cn(
+                        'min-w-[108px] rounded-lg px-4 py-2 text-sm font-semibold transition-colors',
+                        profileViewTab === 'overview'
+                          ? 'bg-card text-foreground shadow-sm ring-1 ring-primary/20'
+                          : 'text-muted-foreground hover:bg-card/70 hover:text-foreground',
+                      )}
+                    >
+                      Overview
+                    </button>
+                    <button
+                      onClick={() => setBusinessViewTab('billing')}
+                      className={cn(
+                        'min-w-[108px] rounded-lg px-4 py-2 text-sm font-semibold transition-colors',
+                        profileViewTab === 'billing'
+                          ? 'bg-card text-foreground shadow-sm ring-1 ring-primary/20'
+                          : 'text-muted-foreground hover:bg-card/70 hover:text-foreground',
+                      )}
+                    >
+                      Billing
+                    </button>
+                  </div>
                 </div>
 
                 {profileViewTab === 'billing' ? (

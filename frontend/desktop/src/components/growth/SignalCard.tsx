@@ -155,9 +155,13 @@ export function SignalCard({
   const handleAnalyze = async () => {
     setIsAnalyzing(true);
     try {
-      await apiClient.post('/api/v1/growth/insights/analyze', {
+      const response = await apiClient.post('/api/v1/growth/insights/analyze', {
         signal_ids: [id],
+        mode: 'inline',
       });
+      if (response?.data?.success === false) {
+        throw new Error(response?.data?.message || 'Analysis failed');
+      }
       onAnalyze?.(id);
     } catch (err) {
       console.error('Analysis trigger failed:', err);

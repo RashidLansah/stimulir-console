@@ -11,6 +11,9 @@ import { useThumbnailStream } from '@/lib/hooks';
 import { useEffect, useState } from 'react';
 import apiClient from '@/lib/api/client';
 
+const ACTIVE_POLL_MS = 5_000;
+const IDLE_POLL_MS = 15_000;
+
 interface AnalysisWorkerStatus {
   is_running: boolean;
   current_step: string | null;
@@ -54,14 +57,42 @@ export function WorkerStatusBar({ isRunning }: WorkerStatusBarProps) {
         // Silently fail - analysis worker might not be active
       }
     };
-    
-    // Initial fetch
-    fetchStatus();
-    
-    // Poll every 3 seconds
-    const interval = setInterval(fetchStatus, 3000);
-    return () => clearInterval(interval);
-  }, []);
+
+    let interval: ReturnType<typeof setInterval> | null = null;
+
+    const startPolling = (pollMs: number) => {
+      if (interval) {
+        clearInterval(interval);
+      }
+      interval = setInterval(fetchStatus, pollMs);
+    };
+
+    const stopPolling = () => {
+      if (interval) {
+        clearInterval(interval);
+        interval = null;
+      }
+    };
+
+    const hasActiveAnalysis = Boolean(analysisStatus?.is_running || (analysisStatus?.queued_count ?? 0) > 0);
+    const pollMs = hasActiveAnalysis ? ACTIVE_POLL_MS : IDLE_POLL_MS;
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void fetchStatus();
+        startPolling(pollMs);
+      } else {
+        stopPolling();
+      }
+    };
+
+    handleVisibility();
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      stopPolling();
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [analysisStatus?.is_running, analysisStatus?.queued_count]);
   
   const busyWorkers = thumbnails.filter(w => w.status === 'busy');
   const totalWorkers = thumbnails.length;

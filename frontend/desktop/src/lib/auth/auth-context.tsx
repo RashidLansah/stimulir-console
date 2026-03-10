@@ -136,6 +136,14 @@ const CLIENT_ENDPOINT_TOKEN_KEY = 'stimulir_client_endpoint_token';
 const ACTIVE_PROFILE_STORAGE_KEY = 'stimulir_active_profile_id';
 const AUTH_CACHE_STORAGE_KEY = 'stimulir_auth_cache_v1';
 const AUTH_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const AUTH_SYNC_RETRY_COOLDOWN_MS = 60_000;
+
+const syncInFlightByUserId = new Set<string>();
+const syncLastAttemptAtByUserId = new Map<string, number>();
+const syncCompletedByUserId = new Set<string>();
+const notificationInFlightByUserId = new Set<string>();
+const notificationLastAttemptAtByUserId = new Map<string, number>();
+const notificationCompletedByUserId = new Set<string>();
 
 const getOrCreateClientEndpointToken = (): string => {
   try {
@@ -335,8 +343,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const syncUserWithBackend = async (sessionOverride?: Session | null) => {
     const activeSession = sessionOverride ?? session
     if (!activeSession?.user?.id) return
+    const userId = activeSession.user.id
+    const now = Date.now()
+    const lastAttemptAt = syncLastAttemptAtByUserId.get(userId) ?? 0
+    if (syncCompletedByUserId.has(userId)) return
+    if (syncInFlightByUserId.has(userId)) return
+    if (now - lastAttemptAt < AUTH_SYNC_RETRY_COOLDOWN_MS) return
     if (lastSyncUserIdRef.current === activeSession.user.id) return
-    lastSyncUserIdRef.current = activeSession.user.id
+    syncInFlightByUserId.add(userId)
+    syncLastAttemptAtByUserId.set(userId, now)
+    lastSyncUserIdRef.current = userId
     try {
       const response = await apiClient.post('/api/v1/users/sync', {});
       const syncedUser = response.data as SyncedBackendData;
@@ -348,18 +364,33 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         return merged;
       });
       setIsSynced(true);
+      syncCompletedByUserId.add(userId)
     } catch (error) {
       console.error('Failed to sync user with backend:', error);
       lastSyncUserIdRef.current = null
       setIsSynced(true); // Still mark as synced even on error so we don't block forever
+    } finally {
+      syncInFlightByUserId.delete(userId)
     }
   };
 
   const registerNotificationEndpointOnce = (nextSession: Session) => {
-    if (lastNotificationRegistrationUserIdRef.current === nextSession.user.id) return
-    lastNotificationRegistrationUserIdRef.current = nextSession.user.id
-    void registerClientNotificationEndpoint(nextSession).catch(() => {
+    const userId = nextSession.user.id
+    const now = Date.now()
+    const lastAttemptAt = notificationLastAttemptAtByUserId.get(userId) ?? 0
+    if (notificationCompletedByUserId.has(userId)) return
+    if (notificationInFlightByUserId.has(userId)) return
+    if (now - lastAttemptAt < AUTH_SYNC_RETRY_COOLDOWN_MS) return
+    if (lastNotificationRegistrationUserIdRef.current === userId) return
+    notificationInFlightByUserId.add(userId)
+    notificationLastAttemptAtByUserId.set(userId, now)
+    lastNotificationRegistrationUserIdRef.current = userId
+    void registerClientNotificationEndpoint(nextSession).then(() => {
+      notificationCompletedByUserId.add(userId)
+    }).catch(() => {
       lastNotificationRegistrationUserIdRef.current = null
+    }).finally(() => {
+      notificationInFlightByUserId.delete(userId)
     })
   }
 
@@ -497,6 +528,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setIsSynced(false);
         lastSyncUserIdRef.current = null
         lastNotificationRegistrationUserIdRef.current = null
+        syncInFlightByUserId.clear()
+        syncLastAttemptAtByUserId.clear()
+        syncCompletedByUserId.clear()
+        notificationInFlightByUserId.clear()
+        notificationLastAttemptAtByUserId.clear()
+        notificationCompletedByUserId.clear()
         clearCachedAuthSnapshot();
       }
 

@@ -1,7 +1,7 @@
 import { QueryClient } from '@tanstack/react-query';
 import { createSyncStoragePersister } from '@tanstack/query-sync-storage-persister';
 
-const QUERY_CACHE_KEY = 'stimulir:rq-cache:v1';
+const QUERY_CACHE_KEY = 'stimulir:rq-cache:v2';
 const QUERY_CACHE_MAX_AGE_MS = 15 * 60 * 1000;
 
 export const queryClient = new QueryClient({
@@ -33,9 +33,10 @@ export const queryPersister = typeof window !== 'undefined'
 export const queryPersistOptions = {
   maxAge: QUERY_CACHE_MAX_AGE_MS,
   dehydrateOptions: {
-    shouldDehydrateQuery: (query: { queryKey?: readonly unknown[] }) => {
+    shouldDehydrateQuery: (query: { queryKey?: readonly unknown[]; state?: { status?: string } }) => {
       const key = query.queryKey?.[0];
-      return key === 'ops-bootstrap';
+      const status = query.state?.status;
+      return key === 'ops-bootstrap' && status === 'success';
     },
   },
 };

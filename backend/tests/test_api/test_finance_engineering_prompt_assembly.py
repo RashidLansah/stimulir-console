@@ -146,6 +146,36 @@ async def test_engineering_prompt_assembly_uses_tool_tags(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_engineering_prompt_assembly_includes_connected_provider_snapshot(monkeypatch):
+    assemble_mock = AsyncMock(return_value="<stimulir_prompt>\neng\n</stimulir_prompt>")
+    monkeypatch.setattr("app.api.v1.engineering_chat.assemble_prompt", assemble_mock)
+
+    prompt = await _build_engineering_assembled_prompt(
+        db=AsyncMock(),
+        business_profile_id="bp-123",
+        context={
+            "connected_business_providers": (
+                "- provider=attio; slot=crm; status=connected; label=Acme CRM; mode=test; capabilities=crm,companies,accounts,tasks\n"
+                "- provider=stripe; slot=revenue; status=connected; label=Acme Stripe; mode=test; capabilities=revenue,billing,invoices,balance"
+            ),
+            "live_business_provider_snapshot": '{"providers":[{"provider":"stripe","month_key":"2026-03"}]}',
+        },
+        persona_selection=PersonaSelection(
+            mode="delivery_architect",
+            focus="focus",
+            goal="goal",
+            selection_reason="reason",
+        ),
+    )
+
+    assert "<connected_business_providers>" in prompt
+    assert "<live_business_provider_snapshot>" in prompt
+    assert "Do not tell the operator to reconnect Stripe or Attio" in prompt
+    kwargs = assemble_mock.await_args.kwargs
+    assert "connected_business_providers" in kwargs["runtime_context"]
+
+
+@pytest.mark.asyncio
 async def test_engineering_prompt_assembly_fails_fast_when_assembly_errors(monkeypatch):
     assemble_mock = AsyncMock(side_effect=RuntimeError("assembly failed"))
     monkeypatch.setattr("app.api.v1.engineering_chat.assemble_prompt", assemble_mock)

@@ -28,7 +28,11 @@ import { BookkeeperFlowDiagram } from './BookkeeperFlowDiagram';
 import { ExecutionTimeline } from './ExecutionTimeline';
 import { ResearchTimeline } from './ResearchTimeline';
 import { ScreenshotViewer } from './ScreenshotViewer';
-import { completeBrowserContextTakeover, startBrowserContextTakeover } from '@/lib/api/browser-context';
+import {
+  completeBrowserContextTakeover,
+  pushBrowserContextCookiesDirect,
+  startBrowserContextTakeover,
+} from '@/lib/api/browser-context';
 
 type ManagedAuthProvider = 'xero' | 'google' | 'unknown';
 
@@ -70,6 +74,14 @@ function providerDisplayName(provider: ManagedAuthProvider): string {
   if (provider === 'google') return 'Google';
   if (provider === 'xero') return 'Xero';
   return 'Session';
+}
+
+function canUseDesktopLocalManagedAuth(provider: ManagedAuthProvider): provider is 'xero' | 'google' {
+  if (provider === 'unknown') return false;
+  return Boolean(
+    window.electron?.managedAuth?.openLocalSession &&
+      window.electron?.managedAuth?.snapshotLocalSession
+  );
 }
 
 interface ExecutionDetail {
@@ -348,7 +360,22 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
         const viewerUrl: string | undefined =
           (resp as any)?.data?.viewer_url_desktop ||
           (resp as any)?.data?.viewer_url || (resp as any)?.data?.viewerUrl || (resp as any)?.data?.viewer_url;
-        if (viewerUrl) {
+        const useDesktopLocalManagedAuth = canUseDesktopLocalManagedAuth(managedAuthProvider);
+        if (useDesktopLocalManagedAuth) {
+          const localResult = await window.electron!.managedAuth!.openLocalSession({
+            provider: managedAuthProvider,
+            forceReload: true,
+            navigate: true,
+          });
+          if (!localResult?.success) {
+            throw new Error(localResult?.error || 'Unable to open desktop managed auth window.');
+          }
+          setManagedAuthOpen(false);
+          setManagedAuthUrl(null);
+          setTakeoverMessage(
+            `Takeover started in desktop ${managedAuthProviderName} window. Complete login there, then press Resume Automation.`
+          );
+        } else if (viewerUrl) {
           setManagedAuthUrl(viewerUrl);
           setManagedAuthOpen(true);
           setTakeoverMessage('Takeover started. Complete login in the embedded session, then press Resume Automation.');
@@ -356,7 +383,40 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
           setTakeoverMessage('Takeover started. Open the managed auth session, then press Resume Automation.');
         }
       } else {
-        await completeBrowserContextTakeover(requestId, {});
+        const metadata: Record<string, unknown> = {};
+        if (canUseDesktopLocalManagedAuth(managedAuthProvider)) {
+          const snapshotResult = await window.electron!.managedAuth!.snapshotLocalSession({
+            provider: managedAuthProvider,
+            closeWindow: false,
+          });
+          if (!snapshotResult?.success) {
+            throw new Error(snapshotResult?.error || 'Unable to capture desktop managed auth session.');
+          }
+          const cookies = Array.isArray(snapshotResult.cookies) ? snapshotResult.cookies : [];
+          if (cookies.length === 0) {
+            throw new Error(
+              `No ${managedAuthProviderName} cookies were captured from desktop session. Complete login and retry Resume Automation.`
+            );
+          }
+          await pushBrowserContextCookiesDirect({
+            cookies,
+            domains: Array.isArray(snapshotResult.domains) ? snapshotResult.domains : [],
+            provider: managedAuthProvider,
+            user_agent: snapshotResult.userAgent,
+          });
+          metadata.context_refreshed = true;
+          metadata.managed_auth_provider = managedAuthProvider;
+          metadata.auth_handoff_source = 'desktop_local_session';
+          metadata.desktop_local_snapshot_cookie_count = Number(snapshotResult.cookieCount || cookies.length);
+          metadata.desktop_local_snapshot_at = new Date().toISOString();
+          if (snapshotResult.currentUrl) {
+            metadata.auth_probe_final_url = snapshotResult.currentUrl;
+          }
+        }
+        await completeBrowserContextTakeover(requestId, metadata);
+        if (canUseDesktopLocalManagedAuth(managedAuthProvider)) {
+          void window.electron?.managedAuth?.closeLocalSession?.({ provider: managedAuthProvider });
+        }
         setTakeoverMessage('Resume requested. Automation will re-queue if fresh session is detected.');
         setManagedAuthOpen(false);
       }

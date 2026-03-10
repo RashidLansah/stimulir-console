@@ -200,6 +200,7 @@ class GrowthTopic(Base):
     twitter_hashtags = Column(JSONB, default=[])  # ["#fintech", "#accounting"]
     linkedin_keywords = Column(JSONB, default=[])
     people_filters = Column(JSONB, default=[])  # ["all", "web_search", "linkedin", "other"]
+    exa_max_results = Column(Integer, nullable=False, default=10, server_default="10")
     linkedin_groups = Column(JSONB, default=[])  # [{"name": "Accounting Professionals", "url": "..."}]
     substack_publications = Column(JSONB, default=[])  # ["fintech-weekly", "cfo-insights"]
 

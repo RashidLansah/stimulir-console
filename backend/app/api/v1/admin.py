@@ -729,16 +729,44 @@ async def _get_platform_ai_settings_map(
         }
         for key, cfg in defaults.items()
     }
-    result = await db.execute(
-        select(
-            PlatformAIAccessSetting.key,
-            PlatformAIAccessSetting.enabled,
-            PlatformAIAccessSetting.is_preview,
-            PlatformAIAccessSetting.superadmin_only,
-            PlatformAIAccessSetting.business_admin_toggleable,
-        ).where(PlatformAIAccessSetting.scope == scope)
-    )
-    rows = result.all()
+    try:
+        result = await db.execute(
+            select(
+                PlatformAIAccessSetting.key,
+                PlatformAIAccessSetting.enabled,
+                PlatformAIAccessSetting.is_preview,
+                PlatformAIAccessSetting.superadmin_only,
+                PlatformAIAccessSetting.business_admin_toggleable,
+            ).where(PlatformAIAccessSetting.scope == scope)
+        )
+        rows = result.all()
+    except Exception as exc:
+        message = str(exc).lower()
+        # Backward compatibility for environments where migration wrkspctgl001
+        # has not been applied yet.
+        if "business_admin_toggleable" not in message:
+            raise
+        legacy_result = await db.execute(
+            select(
+                PlatformAIAccessSetting.key,
+                PlatformAIAccessSetting.enabled,
+                PlatformAIAccessSetting.is_preview,
+                PlatformAIAccessSetting.superadmin_only,
+            ).where(PlatformAIAccessSetting.scope == scope)
+        )
+        legacy_rows = legacy_result.all()
+        if inspect.isawaitable(legacy_rows):
+            legacy_rows = await legacy_rows
+        rows = [
+            (
+                key,
+                enabled,
+                is_preview,
+                superadmin_only,
+                bool(_default_ai_business_admin_toggleable(scope, str(key or ""))),
+            )
+            for key, enabled, is_preview, superadmin_only in legacy_rows
+        ]
     if inspect.isawaitable(rows):
         rows = await rows
     scope_keys_with_explicit_row: set[str] = set()
@@ -755,19 +783,48 @@ async def _get_platform_ai_settings_map(
 
     # Backward compatibility: these keys were previously persisted under feature scope.
     if scope == "worker":
-        legacy_result = await db.execute(
-            select(
-                PlatformAIAccessSetting.key,
-                PlatformAIAccessSetting.enabled,
-                PlatformAIAccessSetting.is_preview,
-                PlatformAIAccessSetting.superadmin_only,
-                PlatformAIAccessSetting.business_admin_toggleable,
-            ).where(
-                PlatformAIAccessSetting.scope == "feature",
-                PlatformAIAccessSetting.key.in_(list(LEGACY_GROWTH_WORKER_FEATURE_KEYS)),
+        try:
+            legacy_result = await db.execute(
+                select(
+                    PlatformAIAccessSetting.key,
+                    PlatformAIAccessSetting.enabled,
+                    PlatformAIAccessSetting.is_preview,
+                    PlatformAIAccessSetting.superadmin_only,
+                    PlatformAIAccessSetting.business_admin_toggleable,
+                ).where(
+                    PlatformAIAccessSetting.scope == "feature",
+                    PlatformAIAccessSetting.key.in_(list(LEGACY_GROWTH_WORKER_FEATURE_KEYS)),
+                )
             )
-        )
-        legacy_rows = legacy_result.all()
+            legacy_rows = legacy_result.all()
+        except Exception as exc:
+            message = str(exc).lower()
+            if "business_admin_toggleable" not in message:
+                raise
+            legacy_result = await db.execute(
+                select(
+                    PlatformAIAccessSetting.key,
+                    PlatformAIAccessSetting.enabled,
+                    PlatformAIAccessSetting.is_preview,
+                    PlatformAIAccessSetting.superadmin_only,
+                ).where(
+                    PlatformAIAccessSetting.scope == "feature",
+                    PlatformAIAccessSetting.key.in_(list(LEGACY_GROWTH_WORKER_FEATURE_KEYS)),
+                )
+            )
+            legacy_rows_raw = legacy_result.all()
+            if inspect.isawaitable(legacy_rows_raw):
+                legacy_rows_raw = await legacy_rows_raw
+            legacy_rows = [
+                (
+                    key,
+                    enabled,
+                    is_preview,
+                    superadmin_only,
+                    bool(_default_ai_business_admin_toggleable("worker", str(key or ""))),
+                )
+                for key, enabled, is_preview, superadmin_only in legacy_rows_raw
+            ]
         if inspect.isawaitable(legacy_rows):
             legacy_rows = await legacy_rows
         for key, enabled, is_preview, superadmin_only, business_admin_toggleable in legacy_rows:

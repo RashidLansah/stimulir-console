@@ -41,6 +41,36 @@ async def test_growth_context_prompt_uses_modular_assembly_for_chat(monkeypatch)
 
 
 @pytest.mark.asyncio
+async def test_growth_context_prompt_includes_connected_provider_snapshot(monkeypatch):
+    assemble_mock = AsyncMock(return_value="<assembled_growth_prompt>")
+    monkeypatch.setattr("app.services.prompt_assembly.assemble_prompt", assemble_mock)
+
+    prompt = await growth.get_context_studio_system_prompt(
+        db=AsyncMock(),
+        mode="chat",
+        persona_selection=PersonaSelection(
+            mode="pipeline_strategist",
+            focus="focus",
+            goal="goal",
+            selection_reason="reason",
+        ),
+        context={
+            "connected_business_providers": (
+                "- provider=attio; slot=crm; status=connected; label=Acme CRM; mode=test; capabilities=crm,companies,accounts,tasks\n"
+                "- provider=stripe; slot=revenue; status=connected; label=Acme Stripe; mode=test; capabilities=revenue,billing,invoices,balance"
+            ),
+            "live_business_provider_snapshot": '{"providers":[{"provider":"stripe","month_key":"2026-03"}]}',
+        },
+    )
+
+    assert "<connected_business_providers>" in prompt
+    assert "<live_business_provider_snapshot>" in prompt
+    assert "Do not tell the operator to reconnect Stripe or Attio" in prompt
+    kwargs = assemble_mock.await_args.kwargs
+    assert "connected_business_providers" in kwargs["runtime_context"]
+
+
+@pytest.mark.asyncio
 async def test_growth_context_prompt_appends_mode_addendum_for_browser(monkeypatch):
     assemble_mock = AsyncMock(return_value="<assembled_growth_prompt>")
     monkeypatch.setattr("app.services.prompt_assembly.assemble_prompt", assemble_mock)

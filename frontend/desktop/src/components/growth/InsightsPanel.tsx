@@ -121,9 +121,13 @@ export function InsightsPanel({ signalId, className, onTriggerAnalysis }: Insigh
   const handleTriggerAnalysis = async () => {
     setAnalyzing(true);
     try {
-      await apiClient.post('/api/v1/growth/insights/analyze', {
+      const response = await apiClient.post('/api/v1/growth/insights/analyze', {
         signal_ids: [signalId],
+        mode: 'inline',
       });
+      if (response?.data?.success === false) {
+        throw new Error(response?.data?.message || 'Failed to analyze signal');
+      }
       // Poll for result
       setTimeout(fetchInsight, 3000);
       onTriggerAnalysis?.();

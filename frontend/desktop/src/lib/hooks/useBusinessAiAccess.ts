@@ -434,12 +434,13 @@ export function useBusinessAiAccess(options?: { businessProfileId?: string | nul
   const getFeature = useCallback((featureKey: string) => featureMap.get(featureKey) || null, [featureMap]);
   const getWorkspace = useCallback((workspace: OpsWorkspace) => workspaceMap.get(workspace) || null, [workspaceMap]);
   const getWorker = useCallback((workerKey: string) => workerMap.get(workerKey) || null, [workerMap]);
+  const refresh = useCallback(() => fetchAccess(), [fetchAccess]);
 
   return {
     data,
     loading,
     error,
-    refresh: () => fetchAccess(),
+    refresh,
     availableWorkspaceDomains,
     defaultWorkspace,
     isWorkspaceAccessible,

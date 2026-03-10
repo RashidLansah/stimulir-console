@@ -225,7 +225,7 @@ export interface ContextStatusResponse {
 }
 
 export interface CommunityDiscoveryRequest {
-  platform: 'reddit' | 'linkedin' | 'twitter' | 'instagram';
+  platform: 'reddit' | 'linkedin' | 'twitter' | 'instagram' | 'producthunt' | 'substack' | 'hackernews';
   keywords: string[];
   seed_communities?: string[];
   use_auth?: boolean;

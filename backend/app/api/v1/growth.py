@@ -35,6 +35,7 @@ from app.core.config import settings
 from app.core.tenant_scope import pop_growth_scope, push_growth_scope
 from app.core.database import get_db
 from app.services.persona_router import PersonaSelection, select_persona
+from app.services.business_provider_context import augment_business_provider_prompt_context
 from app.services.prompt_calibration import build_prompt_calibration_variables
 from app.services.response_quality_gate import (
     QualityFailureCode,
@@ -174,6 +175,7 @@ def build_topic_response(db_topic, signal_count: int = 0) -> dict:
         "twitter_hashtags": db_topic.twitter_hashtags or [],
         "linkedin_keywords": db_topic.linkedin_keywords or [],
         "people_filters": db_topic.people_filters or [],
+        "exa_max_results": int(getattr(db_topic, "exa_max_results", 10) or 10),
         "linkedin_groups": db_topic.linkedin_groups or [],
         "substack_publications": db_topic.substack_publications or [],
         "is_active": db_topic.is_active,
@@ -187,6 +189,8 @@ def build_topic_response(db_topic, signal_count: int = 0) -> dict:
 
 ALLOWED_LOOKBACK_WINDOWS = {"24h", "3d", "7d", "30d"}
 ALLOWED_PEOPLE_FILTERS = {"all", "web_search", "linkedin", "other"}
+EXA_MAX_RESULTS_MIN = 1
+EXA_MAX_RESULTS_MAX = 25
 
 
 def normalize_lookback_window(value: Optional[str]) -> str:
@@ -223,6 +227,29 @@ def normalize_people_filters(values: Optional[List[str]], *, default_all: bool =
     if "all" in cleaned:
         return ["all"]
     return cleaned
+
+
+def normalize_exa_max_results(value: Optional[int]) -> int:
+    try:
+        normalized = int(value) if value is not None else 10
+    except Exception as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"Invalid exa_max_results '{value}'. Allowed range: "
+                f"{EXA_MAX_RESULTS_MIN}-{EXA_MAX_RESULTS_MAX}"
+            ),
+        ) from exc
+
+    if normalized < EXA_MAX_RESULTS_MIN or normalized > EXA_MAX_RESULTS_MAX:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"Invalid exa_max_results '{value}'. Allowed range: "
+                f"{EXA_MAX_RESULTS_MIN}-{EXA_MAX_RESULTS_MAX}"
+            ),
+        )
+    return normalized
 
 
 def _to_iso_now() -> str:
@@ -510,6 +537,7 @@ class TopicCreate(BaseModel):
     twitter_hashtags: List[str] = []
     linkedin_keywords: List[str] = []
     people_filters: List[str] = []
+    exa_max_results: int = Field(10, ge=EXA_MAX_RESULTS_MIN, le=EXA_MAX_RESULTS_MAX)
     linkedin_groups: List[dict] = []
     substack_publications: List[str] = []
     is_active: bool = True
@@ -526,6 +554,7 @@ class TopicUpdate(BaseModel):
     twitter_hashtags: Optional[List[str]] = None
     linkedin_keywords: Optional[List[str]] = None
     people_filters: Optional[List[str]] = None
+    exa_max_results: Optional[int] = Field(None, ge=EXA_MAX_RESULTS_MIN, le=EXA_MAX_RESULTS_MAX)
     linkedin_groups: Optional[List[dict]] = None
     substack_publications: Optional[List[str]] = None
     is_active: Optional[bool] = None
@@ -543,6 +572,7 @@ class TopicResponse(BaseModel):
     twitter_hashtags: List[str]
     linkedin_keywords: List[str]
     people_filters: List[str] = []
+    exa_max_results: int = 10
     linkedin_groups: List[dict] = []
     substack_publications: List[str] = []
     is_active: bool
@@ -563,10 +593,14 @@ class RadarRunRequest(BaseModel):
 
 class PlatformSearchRequest(BaseModel):
     """Request for direct platform search without pre-defined topics."""
-    platform: str = Field(..., description="Platform to search: reddit, linkedin, web_search, twitter, hackernews, instagram, producthunt")
+    platform: str = Field(
+        ...,
+        description="Platform to search: reddit, linkedin, web_search, twitter, hackernews, instagram, producthunt, substack",
+    )
     keywords: List[str] = Field(..., description="Keywords to search for")
     subreddits: Optional[List[str]] = Field(None, description="Subreddits to search (Reddit only)")
     hashtags: Optional[List[str]] = Field(None, description="Hashtags to include (Twitter/Instagram)")
+    publications: Optional[List[str]] = Field(None, description="Substack publications to scope search")
     use_auth: bool = Field(False, description="Use authenticated browser context if available")
     max_results: int = Field(10, description="Maximum results to return", ge=1, le=50)
 
@@ -1166,6 +1200,10 @@ class AnalysisTaskResponse(BaseModel):
 
 class AnalyzeSignalsRequest(BaseModel):
     signal_ids: List[UUID]
+    mode: str = Field(
+        default="inline",
+        description="Execution mode: 'inline' (default) or 'queue'",
+    )
 
 class AnalysisWorkerStatusResponse(BaseModel):
     """Status of the analysis worker for UI display."""
@@ -1566,6 +1604,7 @@ async def create_topic(
         payload.get("people_filters"),
         default_all=payload.get("platform") == "web_search",
     )
+    payload["exa_max_results"] = normalize_exa_max_results(payload.get("exa_max_results"))
     db_topic = GrowthTopic(**payload)
     db.add(db_topic)
     await db.commit()
@@ -1600,6 +1639,8 @@ async def update_topic(
                     value,
                     default_all=next_platform == "web_search",
                 )
+            if field == "exa_max_results":
+                value = normalize_exa_max_results(value)
             setattr(db_topic, field, value)
 
         db_topic.updated_at = datetime.utcnow()
@@ -1769,13 +1810,14 @@ async def search_platform_direct(
     - hackernews: Search HN stories and comments
     - instagram: Search hashtags (auth required)
     - producthunt: Search products and discussions
+    - substack: Search publications and notes
 
     The search runs in the background and results are stored as signals.
     """
     from app.services.growth_worker import execute_growth_browser_task, parse_browser_result
     from app.services.growth_prompt_loader import get_prompt_loader
 
-    valid_platforms = ['reddit', 'linkedin', 'web_search', 'twitter', 'hackernews', 'instagram', 'producthunt']
+    valid_platforms = ['reddit', 'linkedin', 'web_search', 'twitter', 'hackernews', 'instagram', 'producthunt', 'substack']
     if request.platform not in valid_platforms:
         raise HTTPException(
             status_code=400,
@@ -1910,6 +1952,43 @@ async def search_platform_direct(
                     )
                     results.append(parse_browser_result(result))
 
+            elif request.platform == 'substack':
+                publications = [str(p).strip() for p in (request.publications or []) if str(p).strip()]
+                if publications:
+                    for publication in publications[:3]:
+                        cleaned_publication = re.sub(r'^https?://', '', publication.strip().lower())
+                        cleaned_publication = cleaned_publication.split('/')[0]
+                        if cleaned_publication.endswith('.substack.com'):
+                            cleaned_publication = cleaned_publication[:-len('.substack.com')]
+                        cleaned_publication = cleaned_publication.strip('.')
+                        if not cleaned_publication:
+                            continue
+
+                        prompt = loader.get_prompt(
+                            'substack',
+                            'publication_search',
+                            publication=cleaned_publication,
+                            keyword=keyword,
+                        )
+                        if prompt:
+                            result = await execute_growth_browser_task(
+                                prompt=prompt.prompt,
+                                task_name=prompt.name,
+                                platform='substack',
+                                use_auth=False,
+                            )
+                            results.append(parse_browser_result(result))
+                else:
+                    prompt = loader.get_prompt('substack', 'signal_search', keyword=keyword)
+                    if prompt:
+                        result = await execute_growth_browser_task(
+                            prompt=prompt.prompt,
+                            task_name=prompt.name,
+                            platform='substack',
+                            use_auth=False,
+                        )
+                        results.append(parse_browser_result(result))
+
         # Store results as signals
         async with get_async_session() as session:
             for parsed in results:
@@ -1986,6 +2065,7 @@ async def get_browser_context_status(
         'hackernews': ['.ycombinator.com'],
         'instagram': ['.instagram.com'],
         'producthunt': ['.producthunt.com'],
+        'substack': ['.substack.com'],
     }
 
     # Get stored context
@@ -2029,7 +2109,10 @@ async def get_browser_context_status(
 
 class CommunityDiscoveryRequest(BaseModel):
     """Request for browser-based community discovery."""
-    platform: str = Field(..., description="Platform to discover communities: reddit, linkedin, twitter")
+    platform: str = Field(
+        ...,
+        description="Platform to discover communities: reddit, linkedin, twitter, instagram, producthunt, substack, hackernews",
+    )
     keywords: List[str] = Field(..., description="Keywords to search for communities")
     seed_communities: Optional[List[str]] = Field(None, description="Existing communities to find related ones")
     use_auth: bool = Field(True, description="Use authenticated browser context")
@@ -2066,12 +2149,15 @@ async def discover_communities_browser(
     - linkedin: Discover LinkedIn groups, company pages, influencers
     - twitter: Discover hashtags, influential accounts, lists
     - instagram: Discover hashtags, influential accounts
+    - producthunt: Discover Product Hunt topics, makers, and collections
+    - substack: Discover newsletters/publications and writers
+    - hackernews: Discover HN threads and recurring themes
 
     Results are returned immediately via WebSocket or can be polled.
     """
     from app.services.growth_worker import execute_growth_browser_task, parse_browser_result
 
-    valid_platforms = ['reddit', 'linkedin', 'twitter', 'instagram']
+    valid_platforms = ['reddit', 'linkedin', 'twitter', 'instagram', 'producthunt', 'substack', 'hackernews']
     if request.platform not in valid_platforms:
         raise HTTPException(
             status_code=400,
@@ -2194,6 +2280,72 @@ Return JSON array:
   ...
 ]
 </output_format>
+""",
+        'producthunt': f"""You are discovering Product Hunt communities for market research.
+
+<task>
+Find relevant Product Hunt topics, collections, makers, and active products related to: {keywords_str}
+</task>
+
+<instructions>
+1. Go to https://www.producthunt.com/search?q={request.keywords[0]}
+2. Identify relevant products and topic pages
+3. Search related topic hubs on Product Hunt
+4. Note makers/communities with strong engagement
+5. Return up to {request.max_results} relevant items
+</instructions>
+
+<output_format>
+Return JSON array:
+[
+  {{"name": "AI for Accounting", "type": "topic", "url": "...", "description": "...", "follower_count": 12000, "relevance_score": 0.9}},
+  {{"name": "Maker Community", "type": "community", "url": "...", "description": "...", "member_count": 3500, "relevance_score": 0.8}}
+]
+</output_format>
+""",
+        'substack': f"""You are discovering Substack communities for market research.
+
+<task>
+Find Substack publications, writers, and discussion threads related to: {keywords_str}
+</task>
+
+<instructions>
+1. Go to https://substack.com/search/{request.keywords[0]}
+2. Identify relevant publications and recurring authors
+3. Open top publications and review recent posts/notes
+4. Capture subscriber/follower signals where available
+5. Return up to {request.max_results} relevant publications/voices
+</instructions>
+
+<output_format>
+Return JSON array:
+[
+  {{"name": "Finance Ops Weekly", "type": "publication", "url": "...", "description": "...", "subscriber_count": 25000, "relevance_score": 0.9}},
+  {{"name": "Jane Writer", "type": "author", "url": "...", "description": "...", "follower_count": 8000, "relevance_score": 0.82}}
+]
+</output_format>
+""",
+        'hackernews': f"""You are discovering Hacker News communities for market research.
+
+<task>
+Find Hacker News threads, recurring topics, and influential posters related to: {keywords_str}
+</task>
+
+<instructions>
+1. Go to https://news.ycombinator.com/
+2. Search for relevant stories/comments using HN search
+3. Identify recurring threads and keywords with high engagement
+4. Capture top posters or linked communities where relevant
+5. Return up to {request.max_results} relevant items
+</instructions>
+
+<output_format>
+Return JSON array:
+[
+  {{"name": "Ask HN: Accounting automation tools", "type": "thread", "url": "...", "description": "...", "score": 450, "relevance_score": 0.88}},
+  {{"name": "HN Fintech Builders", "type": "community", "url": "...", "description": "...", "member_count": 1200, "relevance_score": 0.74}}
+]
+</output_format>
 """
     }
 
@@ -2223,7 +2375,7 @@ Return JSON array:
     if isinstance(parsed, list):
         communities = parsed
     elif isinstance(parsed, dict):
-        for key in ["communities", "results", "groups", "accounts", "hashtags"]:
+        for key in ["communities", "results", "groups", "accounts", "hashtags", "publications", "threads", "topics"]:
             if key in parsed and isinstance(parsed[key], list):
                 communities = parsed[key]
                 break
@@ -2236,7 +2388,7 @@ Return JSON array:
             "platform": request.platform,
             "url": c.get("url"),
             "description": c.get("description"),
-            "member_count": c.get("member_count") or c.get("follower_count") or c.get("post_count"),
+            "member_count": c.get("member_count") or c.get("follower_count") or c.get("post_count") or c.get("subscriber_count") or c.get("score"),
             "relevance_score": c.get("relevance_score"),
             "type": c.get("type", "community"),
             "discovery_method": "browser",
@@ -7295,13 +7447,13 @@ async def analyze_signals(
     """
     Enqueue signals for analysis.
 
-    Uses a DB-based queue for reliable processing:
-    - Creates GrowthAnalysisTask with status='pending'
-    - Separate worker process polls and processes tasks
-    - More reliable than background tasks
+    Two execution modes:
+    - inline (default): process immediately in request flow
+    - queue: enqueue GrowthAnalysisTask rows for queue worker
     """
-    from app.services.analysis_queue_worker import enqueue_analysis
-    from app.models.growth import GrowthAnalysisTask, QueueStatus
+    mode = (request.mode or "inline").strip().lower()
+    if mode not in {"inline", "queue"}:
+        raise HTTPException(status_code=400, detail="Invalid mode. Expected 'inline' or 'queue'.")
 
     # Validate signals exist
     result = await db.execute(
@@ -7312,37 +7464,81 @@ async def analyze_signals(
     if not signals:
         raise HTTPException(status_code=404, detail="No signals found")
 
-    # Check for existing pending/processing tasks to avoid duplicates
-    existing_result = await db.execute(
-        select(GrowthAnalysisTask.signal_id)
-        .where(
-            GrowthAnalysisTask.signal_id.in_([s.id for s in signals]),
-            GrowthAnalysisTask.status.in_([QueueStatus.PENDING.value, QueueStatus.PROCESSING.value])
-        )
-    )
-    existing_signal_ids = {row[0] for row in existing_result}
+    if mode == "queue":
+        from app.services.analysis_queue_worker import enqueue_analysis
+        from app.models.growth import GrowthAnalysisTask, QueueStatus
 
-    # Enqueue tasks for signals not already queued
-    tasks_created = []
-    for signal in signals:
-        if signal.id not in existing_signal_ids:
-            task = enqueue_analysis(
-                db,
-                signal_id=signal.id,
-                project_id=signal.project_id,
-                priority=0,
-                business_profile_id=signal.business_profile_id,
+        # Check for existing pending/processing tasks to avoid duplicates
+        existing_result = await db.execute(
+            select(GrowthAnalysisTask.signal_id)
+            .where(
+                GrowthAnalysisTask.signal_id.in_([s.id for s in signals]),
+                GrowthAnalysisTask.status.in_([QueueStatus.PENDING.value, QueueStatus.PROCESSING.value])
             )
-            tasks_created.append(task)
+        )
+        existing_signal_ids = {row[0] for row in existing_result}
+
+        # Enqueue tasks for signals not already queued
+        tasks_created = []
+        for signal in signals:
+            if signal.id not in existing_signal_ids:
+                task = enqueue_analysis(
+                    db,
+                    signal_id=signal.id,
+                    project_id=signal.project_id,
+                    priority=0,
+                    business_profile_id=signal.business_profile_id,
+                )
+                tasks_created.append(task)
+
+        await db.commit()
+
+        return {
+            "success": True,
+            "mode": "queue",
+            "message": f"Enqueued {len(tasks_created)} signals for analysis",
+            "signal_count": len(signals),
+            "tasks_created": len(tasks_created),
+            "already_queued": len(existing_signal_ids),
+        }
+
+    # Inline mode (default): run analysis now so the UI can reflect results immediately.
+    from app.services.growth_analysis_worker import trigger_realtime_analysis
+
+    signal_ids = [s.id for s in signals]
+    existing_insights_result = await db.execute(
+        select(GrowthInsight.signal_id).where(GrowthInsight.signal_id.in_(signal_ids))
+    )
+    existing_insight_ids = {row[0] for row in existing_insights_result}
+
+    insights_created = 0
+    failed_signal_ids: List[str] = []
+
+    for signal in signals:
+        if signal.id in existing_insight_ids:
+            continue
+        insight = await trigger_realtime_analysis(signal, db)
+        if insight:
+            insights_created += 1
+        else:
+            failed_signal_ids.append(str(signal.id))
 
     await db.commit()
 
+    already_analyzed = len(existing_insight_ids)
+    failed_count = len(failed_signal_ids)
     return {
-        "success": True,
-        "message": f"Enqueued {len(tasks_created)} signals for analysis",
+        "success": failed_count == 0,
+        "mode": "inline",
+        "message": (
+            f"Analyzed {insights_created} signal(s), "
+            f"{already_analyzed} already had insights, {failed_count} failed"
+        ),
         "signal_count": len(signals),
-        "tasks_created": len(tasks_created),
-        "already_queued": len(existing_signal_ids),
+        "insights_created": insights_created,
+        "already_analyzed": already_analyzed,
+        "failed": failed_count,
+        "failed_signal_ids": failed_signal_ids,
     }
 
 
@@ -7640,6 +7836,14 @@ def _growth_response_augmentation(
             "This request needs visual output. Include funnel/distribution view plus at least one ranked table."
         )
 
+    parts.append(
+        "<business_provider_contract>\n"
+        "- When `connected_business_providers` lists Stripe or Attio as connected, treat those providers as available.\n"
+        "- Use `live_business_provider_snapshot` as the authoritative source for provider-backed revenue or CRM facts when it is present.\n"
+        "- Do not tell the operator to reconnect Stripe or Attio unless `live_business_provider_snapshot_status` explicitly reports an availability error.\n"
+        "</business_provider_contract>"
+    )
+
     return "\n\n".join(parts)
 
 
@@ -7753,6 +7957,13 @@ async def get_context_studio_system_prompt(
         value = str(calibration_vars.get(key) or "").strip()
         if value and value.lower() != "unspecified":
             runtime_context[key] = value
+    connected_business_providers = str(ctx.get("connected_business_providers") or "").strip()
+    live_business_provider_snapshot = str(ctx.get("live_business_provider_snapshot") or "").strip()
+    live_business_provider_snapshot_status = str(ctx.get("live_business_provider_snapshot_status") or "").strip()
+    if connected_business_providers:
+        runtime_context["connected_business_providers"] = connected_business_providers.replace("\n", " | ")
+    if live_business_provider_snapshot_status:
+        runtime_context["live_business_provider_snapshot_status"] = live_business_provider_snapshot_status
 
     base = (
         await assemble_prompt(
@@ -7774,8 +7985,31 @@ async def get_context_studio_system_prompt(
         preferred_artifact_type=preferred_artifact_type,
         visualization_required=visualization_required,
     )
+    extra_sections: List[str] = []
+    if connected_business_providers:
+        extra_sections.append(
+            "<connected_business_providers>\n"
+            f"{connected_business_providers}\n"
+            "</connected_business_providers>"
+        )
+    if live_business_provider_snapshot:
+        extra_sections.append(
+            "<live_business_provider_snapshot>\n"
+            f"{live_business_provider_snapshot}\n"
+            "</live_business_provider_snapshot>"
+        )
+    elif live_business_provider_snapshot_status:
+        extra_sections.append(
+            "<live_business_provider_snapshot_status>\n"
+            f"{live_business_provider_snapshot_status}\n"
+            "</live_business_provider_snapshot_status>"
+        )
     if not addendum:
+        if extra_sections:
+            return f"{base}\n\n{augmentation}\n\n" + "\n\n".join(extra_sections)
         return f"{base}\n\n{augmentation}"
+    if extra_sections:
+        return f"{base}\n\n{augmentation}\n\n" + "\n\n".join(extra_sections) + f"\n\n{addendum}"
     return f"{base}\n\n{augmentation}\n\n{addendum}"
 
 
@@ -7880,6 +8114,12 @@ async def chat_completion(
         )
 
     last_user_message = user_messages[-1].content
+    billing_context = await augment_business_provider_prompt_context(
+        db=db,
+        business_profile_id=scope.business_profile_id,
+        context=billing_context,
+        user_prompt=last_user_message,
+    )
     prompt = _build_prompt_from_messages(request.messages) or last_user_message
     logger.info(f"User message: {last_user_message[:100]}...")
     persona_selection = select_persona(
@@ -8079,6 +8319,12 @@ async def chat_completion_stream(
         return StreamingResponse(error_stream(), media_type="text/event-stream", headers=sse_headers)
 
     last_user_message = user_messages[-1].content
+    billing_context = await augment_business_provider_prompt_context(
+        db=db,
+        business_profile_id=scope.business_profile_id,
+        context=billing_context,
+        user_prompt=last_user_message,
+    )
     logger.info(f"User message (stream): {last_user_message[:100]}...")
     persona_selection = select_persona(
         "growth",

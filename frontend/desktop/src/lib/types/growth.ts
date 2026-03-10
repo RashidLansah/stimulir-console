@@ -114,6 +114,7 @@ export interface GrowthTopic {
   twitter_hashtags: string[];
   linkedin_keywords: string[];
   people_filters?: string[];
+  exa_max_results?: number;
   linkedin_groups?: Array<{ name: string; url?: string; members?: number }>;
   substack_publications?: string[];
   lookback_window?: '24h' | '3d' | '7d' | '30d';
@@ -135,6 +136,7 @@ export interface TopicCreate {
   twitter_hashtags?: string[];
   linkedin_keywords?: string[];
   people_filters?: string[];
+  exa_max_results?: number;
   linkedin_groups?: Array<{ name: string; url?: string; members?: number }>;
   substack_publications?: string[];
   lookback_window?: '24h' | '3d' | '7d' | '30d';
@@ -151,6 +153,7 @@ export interface TopicUpdate {
   twitter_hashtags?: string[];
   linkedin_keywords?: string[];
   people_filters?: string[];
+  exa_max_results?: number;
   substack_publications?: string[];
   lookback_window?: '24h' | '3d' | '7d' | '30d';
   is_active?: boolean;

@@ -1784,7 +1784,8 @@ async def get_pending_silent_context_requests(
 class DirectPushCookiesRequest(BaseModel):
     """Simple request to push cookies directly - like Precision does."""
     cookies: List[dict]  # Chrome cookie objects
-    domains: List[str]   # Which domains these cookies are for
+    domains: List[str] = Field(default_factory=list)  # Which domains these cookies are for
+    provider: Optional[str] = None
     user_agent: Optional[str] = None
 
 
@@ -1845,6 +1846,12 @@ async def push_cookies_direct(
 
     user_id = UUID(current_user["id"])
     now = datetime.utcnow()
+    requested_provider = str(push_data.provider or "").strip().lower()
+    provider = requested_provider if requested_provider in _SUPPORTED_MANAGED_AUTH_PROVIDERS else None
+    normalized_cookies = normalize_cookies_for_playwright(push_data.cookies)
+    seed_domains = _provider_seed_domains(provider) if provider else []
+    requested_domains = _iter_domains(push_data.domains)
+    merged_domains = list({*requested_domains, *seed_domains})
 
     # Upsert stored context for this business profile
     result = await db.execute(
@@ -1855,9 +1862,20 @@ async def push_cookies_direct(
     stored_context = result.scalar_one_or_none()
 
     if stored_context:
-        # Update existing
-        stored_context.cookies = normalize_cookies_for_playwright(push_data.cookies)
-        stored_context.domains = push_data.domains
+        # Update existing.
+        # If provider is present, preserve non-provider cookies so one auth refresh
+        # doesn't clobber sessions for other providers.
+        if provider:
+            merged_cookie_jar = _merge_provider_cookies(
+                stored_context.cookies or [],
+                normalized_cookies,
+                provider,
+            )
+            stored_context.cookies = normalize_cookies_for_playwright(merged_cookie_jar)
+            stored_context.domains = list({*(stored_context.domains or []), *merged_domains})
+        else:
+            stored_context.cookies = normalized_cookies
+            stored_context.domains = merged_domains
         stored_context.user_agent = push_data.user_agent
         stored_context.updated_at = now
         stored_context.updated_by = user_id
@@ -1870,8 +1888,8 @@ async def push_cookies_direct(
         # Create new
         stored_context = StoredBrowserContext(
             business_profile_id=resolved_business_profile_id,
-            cookies=normalize_cookies_for_playwright(push_data.cookies),
-            domains=push_data.domains,
+            cookies=normalized_cookies,
+            domains=merged_domains,
             user_agent=push_data.user_agent,
             created_by=user_id,
             updated_by=user_id,
@@ -1880,13 +1898,19 @@ async def push_cookies_direct(
 
     await db.commit()
 
-    logger.info(f"Direct push: {len(push_data.cookies)} cookies for {push_data.domains} (profile {resolved_business_profile_id})")
+    logger.info(
+        "Direct push: %s cookies for %s (provider=%s profile %s)",
+        len(push_data.cookies),
+        merged_domains,
+        provider or "none",
+        resolved_business_profile_id,
+    )
 
     return DirectPushResponse(
         success=True,
         cookie_count=len(push_data.cookies),
-        domains=push_data.domains,
-        message=f"Stored {len(push_data.cookies)} cookies for {len(push_data.domains)} domains"
+        domains=merged_domains,
+        message=f"Stored {len(push_data.cookies)} cookies for {len(merged_domains)} domains"
     )
 
 

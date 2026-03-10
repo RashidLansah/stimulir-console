@@ -408,30 +408,80 @@ async def analyze_signal(
 
         prompt = build_analysis_prompt(signal, playbook_context, config)
 
-        # Call OpenCode - uses HybrIE Kimi K2 by default if HYBRIE_API_KEY is set
-        adapter = OpenCodeAdapter(model=config.model_name)  # None = auto-select best model
-        result = await adapter.run(prompt)
+        analysis_data: Optional[Dict[str, Any]] = None
+        model_used: Optional[str] = None
+        tokens_used: Optional[int] = None
 
-        if not result.success:
-            logger.error(f"OpenCode analysis failed: {result.error}")
-            if task:
-                task.current_step = AnalysisStep.FAILED.value
-                task.error_message = result.error
-                await session.flush()
-            return None
+        # Primary path: OpenCode. Fallback path: runtime LLM.
+        try:
+            adapter = OpenCodeAdapter(model=config.model_name)  # None = auto-select best model
+            result = await adapter.run(prompt)
 
-        # Parse result
-        analysis_data = adapter.parse_json_output(result.output)
+            if not result.success:
+                raise RuntimeError(result.error or "OpenCode analysis failed")
 
-        if not analysis_data:
-            logger.warning(f"Could not parse analysis output for signal {signal.id}")
-            # Try to extract what we can
-            analysis_data = {
-                "intent_score": 50,
-                "recommended_action": "monitor",
-                "action_rationale": "Could not parse full analysis",
-                "raw_output": result.output,
-            }
+            analysis_data = adapter.parse_json_output(result.output)
+            model_used = result.model_used
+            tokens_used = result.tokens_used
+
+            if not analysis_data:
+                raise RuntimeError(
+                    f"OpenCode returned non-JSON output for signal {signal.id}: {str(result.output)[:160]}"
+                )
+        except Exception as opencode_error:
+            fallback_reason = str(opencode_error)
+            logger.warning(
+                "OpenCode analysis unavailable, falling back to runtime LLM for signal %s: %s",
+                signal.id,
+                fallback_reason,
+            )
+
+            from app.services.growth_llm import get_growth_llm
+
+            # Use the GrowthLLM default model for fallback. Project analysis config
+            # model names (e.g. anthropic/*) are tuned for OpenCode, not runtime adapters.
+            fallback_client = get_growth_llm()
+            fallback_result = await fallback_client.generate(
+                prompt=prompt,
+                system_prompt=(
+                    "You are a GTM signal analyst. "
+                    "Return only valid JSON matching the schema requested in the prompt."
+                ),
+                temperature=config.temperature,
+                max_tokens=config.max_tokens,
+                response_format="json",
+            )
+
+            if not fallback_result.get("success"):
+                fallback_error = (
+                    fallback_result.get("message")
+                    or fallback_result.get("error")
+                    or fallback_reason
+                )
+                logger.error("Fallback analysis failed for signal %s: %s", signal.id, fallback_error)
+                if task:
+                    task.current_step = AnalysisStep.FAILED.value
+                    task.error_message = fallback_error
+                    await session.flush()
+                return None
+
+            fallback_content = fallback_result.get("content")
+            if isinstance(fallback_content, dict):
+                analysis_data = fallback_content
+            else:
+                analysis_data = {
+                    "intent_score": 50,
+                    "recommended_action": "monitor",
+                    "action_rationale": "Fallback analysis returned non-JSON payload",
+                    "raw_output": str(fallback_content),
+                }
+
+            model_used = fallback_result.get("model")
+            usage = fallback_result.get("usage") or {}
+            if isinstance(usage, dict):
+                tokens_used_raw = usage.get("total_tokens") or usage.get("total")
+                if isinstance(tokens_used_raw, int):
+                    tokens_used = tokens_used_raw
 
         # Step 4: Generate response (already included in analysis)
         await update_step(AnalysisStep.GENERATING_RESPONSE, "Processing response draft")
@@ -459,8 +509,8 @@ async def analyze_signal(
             trend_tags=analysis_data.get("trend_tags", []),
             playbook_used=playbook_context is not None,
             playbook_id=UUID(playbook_id) if playbook_id else None,
-            model_used=result.model_used,
-            tokens_used=result.tokens_used,
+            model_used=model_used,
+            tokens_used=tokens_used,
             analysis_duration_ms=duration_ms,
             raw_analysis=analysis_data,
             status=AnalysisStep.COMPLETED.value,

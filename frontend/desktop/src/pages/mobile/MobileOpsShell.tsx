@@ -14,6 +14,7 @@ import { useBusiness } from '@/lib/business-context';
 
 export type OpsDomain = 'finance' | 'engineering' | 'growth';
 const VISIBILITY_RESUME_REFRESH_MS = 60_000;
+const LIVE_STATUS_POLL_MS = 15_000;
 
 export function MobileOpsShell({ opsDomain, basePath }: { opsDomain: OpsDomain; basePath?: string }) {
   const location = useLocation();
@@ -21,6 +22,7 @@ export function MobileOpsShell({ opsDomain, basePath }: { opsDomain: OpsDomain; 
   const [liveActive, setLiveActive] = useState(false);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const lastVisibleCheckAtRef = useRef(0);
+  const refreshInFlightRef = useRef(false);
   const { session } = useAuth();
   const { activeProfile } = useBusiness();
 
@@ -91,6 +93,8 @@ export function MobileOpsShell({ opsDomain, basePath }: { opsDomain: OpsDomain; 
     }
 
     const refresh = async () => {
+      if (refreshInFlightRef.current) return;
+      refreshInFlightRef.current = true;
       try {
         const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';
         const headers = {
@@ -136,12 +140,14 @@ export function MobileOpsShell({ opsDomain, basePath }: { opsDomain: OpsDomain; 
         setLiveActive(researchActive || bookkeeperActive || growthQueueActive);
       } catch {
         setLiveActive(false);
+      } finally {
+        refreshInFlightRef.current = false;
       }
     };
 
     const startPolling = () => {
       if (pollRef.current) return;
-      pollRef.current = setInterval(refresh, 5000);
+      pollRef.current = setInterval(refresh, LIVE_STATUS_POLL_MS);
     };
 
     const stopPolling = () => {

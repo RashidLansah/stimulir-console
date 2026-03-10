@@ -78,6 +78,17 @@ const PEOPLE_FILTER_OPTIONS = [
   { value: 'other', label: 'Other' },
 ] as const;
 
+const COMMUNITY_DISCOVERY_PLATFORMS = ['reddit', 'linkedin', 'twitter', 'instagram', 'producthunt', 'substack', 'hackernews'] as const;
+type CommunityDiscoveryPlatform = (typeof COMMUNITY_DISCOVERY_PLATFORMS)[number];
+const PROFILE_BOOTSTRAP_COOLDOWN_MS = 5000;
+const GRAPH_STATUS_COOLDOWN_MS = 30_000;
+const profileBootstrapAtById = new globalThis.Map<string, number>();
+const graphStatusFetchAtById = new globalThis.Map<string, number>();
+
+function isCommunityDiscoveryPlatform(value: string): value is CommunityDiscoveryPlatform {
+  return COMMUNITY_DISCOVERY_PLATFORMS.includes(value as CommunityDiscoveryPlatform);
+}
+
 const DEFAULT_TOPIC_FORM_STATE = {
   name: '',
   platform: '' as string,  // reddit, linkedin, web_search, twitter, hackernews, etc.
@@ -86,8 +97,15 @@ const DEFAULT_TOPIC_FORM_STATE = {
   twitter_hashtags: '',
   linkedin_keywords: '',
   people_filters: ['all'] as string[],
+  exa_max_results: 10,
   lookback_window: '30d' as '24h' | '3d' | '7d' | '30d',
 };
+
+function clampExaMaxResults(value: unknown): number {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) return 10;
+  return Math.max(1, Math.min(25, Math.trunc(parsed)));
+}
 
 // Platform icon component for filter buttons
 function PlatformFilterIcon({ platform }: { platform: typeof PLATFORMS[number] }) {
@@ -165,6 +183,7 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
     platform: string;
     results: Array<{ name: string; description?: string; url?: string; followers?: number; type?: string }>;
   } | null>(null);
+  const [lastDiscoveryPlatform, setLastDiscoveryPlatform] = useState<CommunityDiscoveryPlatform | null>(null);
 
   // Browser service status
   const [browserStatus, setBrowserStatus] = useState<BrowserServiceStatus | null>(null);
@@ -184,6 +203,10 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
   const [showRadarTasks, setShowRadarTasks] = useState(true);
   const pollIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const pollTickRef = useRef(0);
+  const workerStatusInFlightRef = useRef(false);
+  const signalsInFlightRef = useRef(false);
+  const pollCycleInFlightRef = useRef(false);
+  const graphStatusInFlightRef = useRef(false);
 
   // Signal detail modal
   const [selectedSignal, setSelectedSignal] = useState<DemandSignal | null>(null);
@@ -219,6 +242,8 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
       setWorkerStatus(null);
       return null;
     }
+    if (workerStatusInFlightRef.current) return null;
+    workerStatusInFlightRef.current = true;
     try {
       const status = await workerApi.getStatus();
       setWorkerStatus(status);
@@ -245,6 +270,8 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
     } catch (err) {
       console.error('Failed to fetch worker status:', err);
       return null;
+    } finally {
+      workerStatusInFlightRef.current = false;
     }
   };
 
@@ -253,32 +280,38 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
     if (pollIntervalRef.current) return; // Already polling
 
     const interval = setInterval(async () => {
-      const status = await fetchWorkerStatus();
-      await fetchRadarTasks();
+      if (pollCycleInFlightRef.current) return;
+      pollCycleInFlightRef.current = true;
+      try {
+        const status = await fetchWorkerStatus();
+        await fetchRadarTasks();
 
-      // Keep UI responsive during polling: avoid heavy list refresh every tick.
-      pollTickRef.current += 1;
-      if (pollTickRef.current % 3 === 0) {
-        await fetchSignals(selectedTopic);
-        await fetchTopics(selectedProject || undefined);
-      }
+        // Keep UI responsive during polling: avoid heavy list refresh every tick.
+        pollTickRef.current += 1;
+        if (pollTickRef.current % 3 === 0) {
+          await fetchSignals(selectedTopic);
+          await fetchTopics(selectedProject || undefined);
+        }
 
-      // Check if all tasks are done
-      if (status && status.queue.total_pending === 0 && status.queue.total_running === 0) {
-        setIsRunningRadar(false);
-        setRadarTasks([]);
-        clearInterval(interval);
-        pollIntervalRef.current = null;
-        pollTickRef.current = 0;
+        // Check if all tasks are done
+        if (status && status.queue.total_pending === 0 && status.queue.total_running === 0) {
+          setIsRunningRadar(false);
+          setRadarTasks([]);
+          clearInterval(interval);
+          pollIntervalRef.current = null;
+          pollTickRef.current = 0;
 
-        // Final refresh of all data after scan completes
-        await Promise.all([
-          fetchTopics(selectedProject || undefined),
-          fetchProjects(),
-          fetchSignals(selectedTopic),
-        ]);
+          // Final refresh of all data after scan completes
+          await Promise.all([
+            fetchTopics(selectedProject || undefined),
+            fetchProjects(),
+            fetchSignals(selectedTopic),
+          ]);
 
-        addToast('Radar scan completed. Check signals below for new findings.', 'success');
+          addToast('Radar scan completed. Check signals below for new findings.', 'success');
+        }
+      } finally {
+        pollCycleInFlightRef.current = false;
       }
     }, 5000); // Poll every 5 seconds (faster feedback)
 
@@ -311,10 +344,12 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
   }, [showProjectDropdown, topicMenuOpen]);
 
   useEffect(() => {
+    const profileId = activeProfile?.id;
     if (pollIntervalRef.current) {
       clearInterval(pollIntervalRef.current);
       pollIntervalRef.current = null;
     }
+    pollCycleInFlightRef.current = false;
     pollTickRef.current = 0;
     setIsRunningRadar(false);
     setProjects([]);
@@ -324,10 +359,16 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
     setSelectedTopic(null);
     setRadarTasks([]);
     setWorkerStatus(null);
-    if (!activeProfile?.id) {
+    if (!profileId) {
       setLoading(false);
       return;
     }
+    const now = Date.now();
+    const lastBootAt = profileBootstrapAtById.get(profileId) ?? 0;
+    if (now - lastBootAt < PROFILE_BOOTSTRAP_COOLDOWN_MS) {
+      return;
+    }
+    profileBootstrapAtById.set(profileId, now);
     fetchProjects();
     fetchTopics();
     fetchBrowserStatus();
@@ -456,6 +497,8 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
       setLoadingSignals(false);
       return;
     }
+    if (signalsInFlightRef.current) return;
+    signalsInFlightRef.current = true;
     setLoadingSignals(true);
     try {
       const params: any = {};
@@ -483,6 +526,7 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
       setSignals([]);
     } finally {
       setLoadingSignals(false);
+      signalsInFlightRef.current = false;
     }
   };
 
@@ -592,6 +636,12 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
         activeProfile.id,
       );
 
+      if (!result?.success) {
+        addToast(result?.message || 'No radar tasks were created for the selected topic/platform.', 'warning');
+        setIsRunningRadar(false);
+        return;
+      }
+
       // Show task count if available
       const taskCount = (result as any).task_count || 'multiple';
       addToast(
@@ -686,6 +736,10 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
         request.hashtags = newTopic.twitter_hashtags.split(',').map(h => h.trim()).filter(Boolean);
       }
 
+      if (platform === 'substack' && newTopic.subreddits) {
+        request.publications = newTopic.subreddits.split(',').map((p) => p.trim()).filter(Boolean);
+      }
+
       await radarApi.searchPlatform(request);
       addToast(
         `Search started on ${platformConfig?.label}. Results will appear below.`,
@@ -735,9 +789,13 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
         platform: newTopic.platform,
         keywords: newTopic.keywords.split(',').map(k => k.trim()).filter(Boolean),
         subreddits: newTopic.subreddits.split(',').map(s => s.trim()).filter(Boolean),
+        substack_publications: newTopic.platform === 'substack'
+          ? newTopic.subreddits.split(',').map((s) => s.trim()).filter(Boolean)
+          : [],
         twitter_hashtags: newTopic.twitter_hashtags.split(',').map(h => h.trim()).filter(Boolean),
         linkedin_keywords: newTopic.linkedin_keywords.split(',').map(k => k.trim()).filter(Boolean),
         people_filters: newTopic.people_filters,
+        exa_max_results: clampExaMaxResults(newTopic.exa_max_results),
         lookback_window: newTopic.lookback_window,
       });
       addToast('Topic created successfully', 'success');
@@ -745,6 +803,7 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
       setNewTopic({ ...DEFAULT_TOPIC_FORM_STATE });
       setDiscoveredSubreddits([]);
       setSelectedSuggestions(new Set());
+      setLastDiscoveryPlatform(null);
       fetchTopics(selectedProject || undefined);
       fetchProjects(); // Refresh project counts
     } catch (err: any) {
@@ -758,10 +817,15 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
       name: topic.name,
       platform: topic.platform || '',
       keywords: (topic.keywords || []).join(', '),
-      subreddits: (topic.subreddits || []).join(', '),
+      subreddits: ((
+        topic.platform === 'substack'
+          ? (topic.substack_publications?.length ? topic.substack_publications : topic.subreddits)
+          : topic.subreddits
+      ) || []).join(', '),
       twitter_hashtags: (topic.twitter_hashtags || []).join(', '),
       linkedin_keywords: (topic.linkedin_keywords || []).join(', '),
       people_filters: topic.people_filters && topic.people_filters.length > 0 ? topic.people_filters : ['all'],
+      exa_max_results: clampExaMaxResults(topic.exa_max_results),
       lookback_window: (topic.lookback_window || '30d') as '24h' | '3d' | '7d' | '30d',
     });
     setEditingTopicId(topic.id);
@@ -791,9 +855,13 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
         // Platform is locked, don't update
         keywords: newTopic.keywords.split(',').map(k => k.trim()).filter(Boolean),
         subreddits: newTopic.subreddits.split(',').map(s => s.trim()).filter(Boolean),
+        substack_publications: newTopic.platform === 'substack'
+          ? newTopic.subreddits.split(',').map((s) => s.trim()).filter(Boolean)
+          : [],
         twitter_hashtags: newTopic.twitter_hashtags.split(',').map(h => h.trim()).filter(Boolean),
         linkedin_keywords: newTopic.linkedin_keywords.split(',').map(k => k.trim()).filter(Boolean),
         people_filters: newTopic.people_filters,
+        exa_max_results: clampExaMaxResults(newTopic.exa_max_results),
         lookback_window: newTopic.lookback_window,
       });
 
@@ -805,9 +873,13 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
               name: newTopic.name,
               keywords: newTopic.keywords.split(',').map(k => k.trim()).filter(Boolean),
               subreddits: newTopic.subreddits.split(',').map(s => s.trim()).filter(Boolean),
+              substack_publications: newTopic.platform === 'substack'
+                ? newTopic.subreddits.split(',').map((s) => s.trim()).filter(Boolean)
+                : [],
               twitter_hashtags: newTopic.twitter_hashtags.split(',').map(h => h.trim()).filter(Boolean),
               linkedin_keywords: newTopic.linkedin_keywords.split(',').map(k => k.trim()).filter(Boolean),
               people_filters: newTopic.people_filters,
+              exa_max_results: clampExaMaxResults(newTopic.exa_max_results),
               lookback_window: newTopic.lookback_window,
             }
           : t
@@ -819,6 +891,7 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
       setNewTopic({ ...DEFAULT_TOPIC_FORM_STATE });
       setDiscoveredSubreddits([]);
       setSelectedSuggestions(new Set());
+      setLastDiscoveryPlatform(null);
     } catch (err: any) {
       console.error('Topic update error:', err.response?.status, err.response?.data);
       const errorMessage = err.response?.data?.detail
@@ -837,10 +910,11 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
     setDiscoveredSubreddits([]);
     setSelectedSuggestions(new Set());
     setShowSubredditDiscovery(false);
+    setLastDiscoveryPlatform(null);
   };
 
   // Discover communities - supports Map of Reddit, Map of LinkedIn, and browser-based methods
-  const handleDiscoverCommunities = async (platform: 'reddit' | 'linkedin' | 'twitter' | 'instagram' = 'reddit') => {
+  const handleDiscoverCommunities = async (platform: CommunityDiscoveryPlatform = 'reddit') => {
     const keywords = newTopic.keywords.split(',').map(k => k.trim()).filter(Boolean);
     const existingSubs = newTopic.subreddits.split(',').map(s => s.trim()).filter(Boolean);
     const linkedinKeywords = newTopic.linkedin_keywords.split(',').map(k => k.trim()).filter(Boolean);
@@ -858,6 +932,7 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
     setIsDiscovering(true);
     setShowSubredditDiscovery(true);
     setBrowserDiscoveryResults(null);
+    setLastDiscoveryPlatform(platform);
 
     try {
       // Map of Reddit (graph-based, fast)
@@ -1001,22 +1076,38 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
   const addSelectedSubreddits = () => {
     if (selectedSuggestions.size === 0) return;
 
-    const currentSubs = newTopic.subreddits
-      .split(',')
-      .map(s => s.trim().toLowerCase())
-      .filter(Boolean);
+    const discoveryPlatform = (lastDiscoveryPlatform ||
+      (discoveryMethod === 'linkedin-graph'
+        ? 'linkedin'
+        : discoveryMethod === 'reddit-graph'
+          ? 'reddit'
+          : null)) as CommunityDiscoveryPlatform | null;
 
-    const newSubs = Array.from(selectedSuggestions).filter(
-      s => !currentSubs.includes(s.toLowerCase())
+    const targetField = discoveryPlatform === 'linkedin' ? 'linkedin_keywords' : 'subreddits';
+    const currentValue = targetField === 'linkedin_keywords' ? newTopic.linkedin_keywords : newTopic.subreddits;
+    const currentItems = currentValue
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const currentItemsLower = new Set(currentItems.map((s) => s.toLowerCase()));
+    const additions = Array.from(selectedSuggestions).filter(
+      (item) => !currentItemsLower.has(item.trim().toLowerCase())
     );
 
-    if (newSubs.length > 0) {
-      const updatedSubs = currentSubs.length > 0
-        ? `${newTopic.subreddits}, ${newSubs.join(', ')}`
-        : newSubs.join(', ');
+    if (additions.length > 0) {
+      const updated = currentItems.length > 0
+        ? `${currentValue}, ${additions.join(', ')}`
+        : additions.join(', ');
 
-      setNewTopic({ ...newTopic, subreddits: updatedSubs });
-      addToast(`Added ${newSubs.length} subreddit${newSubs.length > 1 ? 's' : ''}`, 'success');
+      if (targetField === 'linkedin_keywords') {
+        setNewTopic({ ...newTopic, linkedin_keywords: updated });
+      } else {
+        setNewTopic({ ...newTopic, subreddits: updated });
+      }
+
+      const singular = discoveryPlatform === 'linkedin' ? 'LinkedIn community' : 'community';
+      const plural = discoveryPlatform === 'linkedin' ? 'LinkedIn communities' : 'communities';
+      addToast(`Added ${additions.length} ${additions.length > 1 ? plural : singular} to topic`, 'success');
     }
 
     setSelectedSuggestions(new Set());
@@ -1025,16 +1116,27 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
 
   // Fetch graph status on mount
   useEffect(() => {
+    const profileId = activeProfile?.id;
+    if (!profileId) return;
+
     const fetchGraphStatus = async () => {
+      if (graphStatusInFlightRef.current) return;
+      const now = Date.now();
+      const lastFetchAt = graphStatusFetchAtById.get(profileId) ?? 0;
+      if (now - lastFetchAt < GRAPH_STATUS_COOLDOWN_MS) return;
+      graphStatusInFlightRef.current = true;
+      graphStatusFetchAtById.set(profileId, now);
       try {
         const status = await subredditsApi.getGraphStatus();
         setGraphStatus(status);
       } catch (err) {
         console.error('Failed to fetch graph status:', err);
+      } finally {
+        graphStatusInFlightRef.current = false;
       }
     };
-    fetchGraphStatus();
-  }, []);
+    void fetchGraphStatus();
+  }, [activeProfile?.id]);
 
   // Auto-suggest subreddits when keywords change (debounced)
   useEffect(() => {
@@ -1294,6 +1396,16 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
 
   const browserReady = browserStatus?.running === true;
   const selectedPlatformRequiresBrowser = selectedPlatform !== 'all' && selectedPlatform !== 'web_search';
+  const normalizedTopicPlatform = String(newTopic.platform || '').trim().toLowerCase();
+  const browserDiscoveryPlatform = isCommunityDiscoveryPlatform(normalizedTopicPlatform)
+    ? normalizedTopicPlatform
+    : null;
+  const primaryDiscoveryPlatform: CommunityDiscoveryPlatform | null = discoveryMethod === 'linkedin-graph'
+    ? 'linkedin'
+    : discoveryMethod === 'reddit-graph'
+      ? 'reddit'
+      : browserDiscoveryPlatform;
+  const canRunPrimaryDiscover = Boolean(primaryDiscoveryPlatform);
 
   return (
     <div className={cn("space-y-6", compact && "space-y-4")}>
@@ -1742,6 +1854,7 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
                         setShowSubredditDiscovery(false);
                         setDiscoveredSubreddits([]);
                         setSelectedSuggestions(new Set());
+                        setLastDiscoveryPlatform(null);
                       }
                       // Auto-set discovery method based on platform
                       if (platform.id === 'linkedin') {
@@ -1813,6 +1926,28 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
                     );
                   })}
                 </div>
+              </div>
+            )}
+
+            {newTopic.platform === 'web_search' && (
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-muted-foreground">
+                  Results Per Query (1-25)
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={25}
+                  step={1}
+                  value={newTopic.exa_max_results}
+                  onChange={(e) =>
+                    setNewTopic({
+                      ...newTopic,
+                      exa_max_results: clampExaMaxResults(e.target.value),
+                    })
+                  }
+                  className="w-full px-3 py-2 bg-background border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+                />
               </div>
             )}
 
@@ -1913,8 +2048,17 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
                   className="min-w-0 flex-1 px-3 py-2 bg-background border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
                 />
                 <button
-                  onClick={() => handleDiscoverCommunities(discoveryMethod === 'linkedin-graph' ? 'linkedin' : 'reddit')}
-                  disabled={isDiscovering || (discoveryMethod === 'browser' && !browserStatus?.running)}
+                  onClick={() => {
+                    if (!primaryDiscoveryPlatform) {
+                      addToast(
+                        'Community discovery is supported for Reddit, LinkedIn, Twitter/X, Instagram, Product Hunt, Substack, and Hacker News topics.',
+                        'warning'
+                      );
+                      return;
+                    }
+                    handleDiscoverCommunities(primaryDiscoveryPlatform);
+                  }}
+                  disabled={isDiscovering || (discoveryMethod === 'browser' && !browserStatus?.running) || !canRunPrimaryDiscover}
                   className={cn(
                     "flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-sm font-medium transition-all min-w-0",
                     discoveryMethod === 'reddit-graph'
@@ -1930,7 +2074,9 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
                       ? "Discover via Map of Reddit"
                       : discoveryMethod === 'linkedin-graph'
                       ? "Discover via Map of LinkedIn"
-                      : "Discover via Browser Agent"
+                      : primaryDiscoveryPlatform
+                      ? `Discover via Browser Agent on ${primaryDiscoveryPlatform}`
+                      : "Select a supported topic platform to discover communities"
                   }
                 >
                   {isDiscovering ? (
@@ -1958,7 +2104,9 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
               {discoveryMethod === 'browser' && (
                 <p className="text-xs text-muted-foreground flex items-center gap-1">
                   <Globe className="w-3 h-3" />
-                  Live search via browser agent - works for any platform
+                  {primaryDiscoveryPlatform
+                    ? 'Live search via browser agent'
+                    : 'Select a supported topic platform to enable community discovery'}
                 </p>
               )}
             </div>
@@ -2019,7 +2167,9 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
               // Determine which platform we're discovering for
               const discoveryPlatform = browserDiscoveryResults?.platform ||
                 (discoveryMethod === 'linkedin-graph' ? 'linkedin' :
-                 discoveryMethod === 'reddit-graph' ? 'reddit' : 'reddit');
+                 discoveryMethod === 'reddit-graph'
+                   ? 'reddit'
+                   : (lastDiscoveryPlatform || primaryDiscoveryPlatform || 'reddit'));
 
               const platformConfig: Record<string, { title: string; icon: string; color: string; prefix: string; emptyMsg: string }> = {
                 reddit: {
@@ -2042,6 +2192,34 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
                   color: 'text-gray-800',
                   prefix: '#',
                   emptyMsg: 'No Twitter communities found. Try different keywords.'
+                },
+                instagram: {
+                  title: 'Instagram Communities',
+                  icon: '📸',
+                  color: 'text-pink-500',
+                  prefix: '#',
+                  emptyMsg: 'No Instagram communities found. Try different keywords.'
+                },
+                producthunt: {
+                  title: 'Product Hunt Communities',
+                  icon: '🚀',
+                  color: 'text-orange-500',
+                  prefix: '',
+                  emptyMsg: 'No Product Hunt communities found. Try different keywords.'
+                },
+                substack: {
+                  title: 'Substack Publications',
+                  icon: '📝',
+                  color: 'text-amber-600',
+                  prefix: '',
+                  emptyMsg: 'No Substack publications found. Try different keywords.'
+                },
+                hackernews: {
+                  title: 'Hacker News Communities',
+                  icon: '🟠',
+                  color: 'text-orange-600',
+                  prefix: '',
+                  emptyMsg: 'No Hacker News communities found. Try different keywords.'
                 },
               };
 
@@ -2068,6 +2246,16 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
                       <span className="ml-2 text-sm text-muted-foreground">
                         {discoveryPlatform === 'linkedin'
                           ? 'Discovering LinkedIn groups, companies, influencers...'
+                          : discoveryPlatform === 'twitter'
+                          ? 'Discovering Twitter/X accounts and hashtags...'
+                          : discoveryPlatform === 'instagram'
+                          ? 'Discovering Instagram accounts and hashtags...'
+                          : discoveryPlatform === 'producthunt'
+                          ? 'Discovering Product Hunt topics and makers...'
+                          : discoveryPlatform === 'substack'
+                          ? 'Discovering Substack publications and writers...'
+                          : discoveryPlatform === 'hackernews'
+                          ? 'Discovering Hacker News threads and themes...'
                           : 'Analyzing community relationships...'}
                       </span>
                     </div>
@@ -2085,7 +2273,19 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
                               className={cn(
                                 "flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-all",
                                 isSelected
-                                  ? discoveryPlatform === 'linkedin' ? "bg-blue-600 text-white" : "bg-orange-500 text-white"
+                                  ? discoveryPlatform === 'linkedin'
+                                    ? "bg-blue-600 text-white"
+                                    : discoveryPlatform === 'twitter'
+                                    ? "bg-sky-600 text-white"
+                                    : discoveryPlatform === 'instagram'
+                                    ? "bg-pink-600 text-white"
+                                    : discoveryPlatform === 'substack'
+                                    ? "bg-amber-600 text-white"
+                                    : discoveryPlatform === 'producthunt'
+                                    ? "bg-orange-500 text-white"
+                                    : discoveryPlatform === 'hackernews'
+                                    ? "bg-orange-600 text-white"
+                                    : "bg-orange-500 text-white"
                                   : "bg-secondary hover:bg-secondary/80"
                               )}
                               title={extraInfo?.type
@@ -2124,6 +2324,12 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
                               "flex items-center gap-1.5 px-3 py-1.5 text-white rounded-lg text-xs font-medium transition-colors",
                               discoveryPlatform === 'linkedin'
                                 ? "bg-blue-600 hover:bg-blue-700"
+                                : discoveryPlatform === 'twitter'
+                                ? "bg-sky-600 hover:bg-sky-700"
+                                : discoveryPlatform === 'instagram'
+                                ? "bg-pink-600 hover:bg-pink-700"
+                                : discoveryPlatform === 'substack'
+                                ? "bg-amber-600 hover:bg-amber-700"
                                 : "bg-orange-500 hover:bg-orange-600"
                             )}
                           >
@@ -2370,7 +2576,7 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
                   onDismiss={handleDismissSignal}
                   onDelete={handleDeleteSignal}
                   onAutoConvert={handleAutoConvertSignal}
-                  onAnalyze={(id) => selectedTopic && fetchSignals(selectedTopic)}
+                  onAnalyze={() => fetchSignals(selectedTopic)}
                   compact={compact}
                   onClick={() => {
                     setSelectedSignal(signal);

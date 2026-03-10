@@ -118,6 +118,52 @@ interface Window {
       error?: string | null;
     }>;
     stopVoiceTextPlayback?: () => Promise<boolean>;
+    managedAuth?: {
+      openLocalSession: (payload: {
+        provider: 'xero' | 'google';
+        url?: string;
+        forceReload?: boolean;
+        navigate?: boolean;
+      }) => Promise<{
+        success: boolean;
+        error?: string;
+        provider?: 'xero' | 'google';
+        providerLabel?: string;
+        targetUrl?: string;
+        currentUrl?: string;
+      }>;
+      snapshotLocalSession: (payload: {
+        provider: 'xero' | 'google';
+        closeWindow?: boolean;
+      }) => Promise<{
+        success: boolean;
+        error?: string;
+        provider?: 'xero' | 'google';
+        providerLabel?: string;
+        cookies?: Array<{
+          name: string;
+          value: string;
+          domain: string;
+          path: string;
+          secure: boolean;
+          httpOnly: boolean;
+          expires: number;
+          sameSite: string;
+          url?: string;
+        }>;
+        domains?: string[];
+        cookieCount?: number;
+        userAgent?: string;
+        currentUrl?: string;
+      }>;
+      closeLocalSession: (payload: {
+        provider: 'xero' | 'google';
+      }) => Promise<{
+        success: boolean;
+        error?: string;
+        closed?: boolean;
+      }>;
+    };
     localDevWorker?: {
       getCapabilities: () => Promise<{
         enabled: boolean;

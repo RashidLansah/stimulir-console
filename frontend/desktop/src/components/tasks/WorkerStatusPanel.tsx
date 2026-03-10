@@ -16,6 +16,7 @@ import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
 // View modes for the popover
 type ViewMode = 'overview' | 'researched' | 'failed' | 'task-detail';
 const VISIBILITY_RESUME_REFRESH_MS = 60_000;
+const GROWTH_STATUS_POLL_MS = 15_000;
 
 // Extended research task with more details
 interface ResearchedTask {
@@ -197,6 +198,7 @@ export function WorkerStatusPopover({
   const [handoffNonce, setHandoffNonce] = useState(0);
   const [growthStatus, setGrowthStatus] = useState<GrowthOpsStatusResponse | null>(null);
   const [growthActivity, setGrowthActivity] = useState<GrowthWorkerActivityResponse | null>(null);
+  const growthStatusInFlightRef = useRef(false);
   const [growthWorkerTab, setGrowthWorkerTab] = useState<GrowthWorkerTab>('overview');
   const panelRef = useRef<HTMLDivElement | null>(null);
   const { alert } = useAppDialog();
@@ -393,6 +395,8 @@ export function WorkerStatusPopover({
   };
 
   const fetchGrowthStatus = async (isManualRefresh = false) => {
+    if (growthStatusInFlightRef.current) return;
+    growthStatusInFlightRef.current = true;
     if (isManualRefresh) setRefreshing(true);
     try {
       const businessProfileId = activeProfile?.id;
@@ -406,6 +410,7 @@ export function WorkerStatusPopover({
     } catch (_err) {
       // Keep panel resilient; embedded modules have their own data/error surfaces.
     } finally {
+      growthStatusInFlightRef.current = false;
       if (isManualRefresh) setRefreshing(false);
     }
   };
@@ -549,10 +554,38 @@ export function WorkerStatusPopover({
 
   useEffect(() => {
     if (!isGrowthOps || !isOpen || !growthWorkerEnabled) return;
-    fetchGrowthStatus();
-    const interval = setInterval(() => fetchGrowthStatus(), 5000);
-    return () => clearInterval(interval);
-  }, [growthWorkerEnabled, isGrowthOps, isOpen, session?.access_token]);
+    let interval: ReturnType<typeof setInterval> | null = null;
+
+    const startPolling = () => {
+      if (interval) return;
+      interval = setInterval(() => {
+        void fetchGrowthStatus();
+      }, GROWTH_STATUS_POLL_MS);
+    };
+
+    const stopPolling = () => {
+      if (interval) {
+        clearInterval(interval);
+        interval = null;
+      }
+    };
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void fetchGrowthStatus();
+        startPolling();
+      } else {
+        stopPolling();
+      }
+    };
+
+    handleVisibility();
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      stopPolling();
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [activeProfile?.id, growthWorkerEnabled, isGrowthOps, isOpen, session?.access_token]);
 
   const formatTimeAgo = (dateString: string) => {
     const date = new Date(dateString);
@@ -1763,24 +1796,28 @@ export function LiveButton({ onClick, isActive }: { onClick: () => void; isActiv
   const { activeProfile } = useBusiness();
   const [hasActivity, setHasActivity] = useState(false);
   const lastVisibleCheckAtRef = useRef(0);
+  const checkInFlightRef = useRef(false);
 
   useEffect(() => {
     if (!session?.access_token || !activeProfile?.id) return;
 
     const checkActivity = async () => {
+      if (checkInFlightRef.current) return;
+      checkInFlightRef.current = true;
       try {
         const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';
+        const pathname = String(window.location?.pathname || '');
+        const isGrowthRoute = pathname.includes('/growth');
         const headers = {
           'Authorization': `Bearer ${session.access_token}`,
           'Content-Type': 'application/json',
           'X-Business-Profile-Id': activeProfile.id,
         };
 
-        const [ingestionRes, researchRes, bookkeeperRes, growthRes] = await Promise.allSettled([
+        const [ingestionRes, researchRes, bookkeeperRes] = await Promise.allSettled([
           fetch(`${API_URL}/api/v1/worker/ingestion/status?business_profile_id=${activeProfile.id}`, { headers }),
           fetch(`${API_URL}/api/v1/worker/status?business_profile_id=${activeProfile.id}`, { headers }),
           fetch(`${API_URL}/api/v1/worker/bookkeeper/status?business_profile_id=${activeProfile.id}`, { headers }),
-          fetch(`${API_URL}/api/v1/growth/worker/activity`, { headers }),
         ]);
 
         let ingestionActive = false;
@@ -1819,14 +1856,19 @@ export function LiveButton({ onClick, isActive }: { onClick: () => void; isActiv
         }
 
         let growthActive = false;
-        if (growthRes.status === 'fulfilled' && growthRes.value.ok) {
-          const data = await growthRes.value.json();
-          growthActive = Boolean(data?.has_activity);
+        if (isGrowthRoute) {
+          const growthRes = await fetch(`${API_URL}/api/v1/growth/worker/activity?business_profile_id=${activeProfile.id}`, { headers });
+          if (growthRes.ok) {
+            const data = await growthRes.json();
+            growthActive = Boolean(data?.has_activity);
+          }
         }
 
         setHasActivity(ingestionActive || researchActive || bookkeeperActive || growthActive);
       } catch (e) {
         // Ignore errors
+      } finally {
+        checkInFlightRef.current = false;
       }
     };
 
@@ -1836,7 +1878,7 @@ export function LiveButton({ onClick, isActive }: { onClick: () => void; isActiv
       if (interval) return;
       // Bookkeeper tasks can complete quickly; use a slightly tighter poll so the Live
       // indicator catches short-lived "pending/executing" windows.
-      interval = setInterval(checkActivity, 5000);
+      interval = setInterval(checkActivity, 15000);
     };
 
     const stopPolling = () => {

@@ -139,6 +139,66 @@ async def test_takeover_start_idempotent(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_direct_push_merges_provider_cookie_scope(monkeypatch):
+    business_profile_id = uuid4()
+    stored_context = SimpleNamespace(
+        business_profile_id=business_profile_id,
+        cookies=[
+            {"name": "xero_sid", "value": "x1", "domain": ".xero.com", "path": "/", "sameSite": "Lax"},
+            {"name": "SID", "value": "old", "domain": ".google.com", "path": "/", "sameSite": "Lax"},
+        ],
+        domains=[".xero.com"],
+        user_agent="UA/old",
+        updated_at=datetime.utcnow() - timedelta(minutes=2),
+        updated_by=uuid4(),
+        refresh_requested=True,
+        refresh_requested_at=datetime.utcnow() - timedelta(minutes=2),
+        refresh_reason="stale_context",
+        refresh_domains=[".google.com"],
+    )
+
+    db = AsyncMock()
+    db.execute = AsyncMock(return_value=_ScalarResult(stored_context))
+    db.commit = AsyncMock()
+    db.add = AsyncMock()
+
+    monkeypatch.setattr(
+        browser_context,
+        "_resolve_required_business_profile_id",
+        AsyncMock(return_value=business_profile_id),
+    )
+    monkeypatch.setattr(browser_context.rbac, "get_user_role_in_profile", AsyncMock(return_value="admin"))
+
+    response = await browser_context.push_cookies_direct(
+        browser_context.DirectPushCookiesRequest(
+            cookies=[{"name": "SID", "value": "new", "domain": ".google.com", "path": "/", "sameSite": "no_restriction"}],
+            domains=[".google.com"],
+            provider="google",
+            user_agent="UA/new",
+        ),
+        request=SimpleNamespace(),
+        business_profile_id=business_profile_id,
+        x_business_profile_id=None,
+        db=db,
+        current_user={"id": str(uuid4())},
+    )
+
+    cookie_by_key = {
+        (cookie.get("name"), cookie.get("domain"), cookie.get("path")): cookie
+        for cookie in stored_context.cookies
+    }
+    assert ("xero_sid", ".xero.com", "/") in cookie_by_key
+    assert cookie_by_key[("SID", ".google.com", "/")]["value"] == "new"
+    assert ".xero.com" in stored_context.domains
+    assert ".google.com" in stored_context.domains
+    assert "mail.google.com" in stored_context.domains
+    assert response.success is True
+    assert response.cookie_count == 1
+    db.add.assert_not_called()
+    db.commit.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_takeover_complete_persists_context_and_resumes(monkeypatch):
     request_id = uuid4()
     context_request = SimpleNamespace(

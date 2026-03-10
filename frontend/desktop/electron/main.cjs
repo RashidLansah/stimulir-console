@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog, ipcMain, shell, systemPreferences } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, shell, systemPreferences, session: electronSession } = require('electron');
 const { autoUpdater } = require('electron-updater');
 const { randomUUID } = require('crypto');
 const fs = require('fs');
@@ -15,6 +15,20 @@ const LOCAL_RUNTIME_PREFS_FILE = 'local-runtime.json';
 const LOCAL_PERMISSIONS_FILE = 'permissions.json';
 const LOCAL_DEV_EVENT_CHANNEL = 'desktop:local-dev-worker-event';
 const LOCAL_DEV_SESSION_EXPIRY_MS = 30 * 60 * 1000;
+const MANAGED_AUTH_PROVIDER_CONFIG = {
+  xero: {
+    loginUrl: 'https://login.xero.com/identity/user/login',
+    displayName: 'Xero',
+    seedDomains: ['.xero.com', 'login.xero.com', 'go.xero.com'],
+    cookieDomainTokens: ['xero.com'],
+  },
+  google: {
+    loginUrl: 'https://accounts.google.com/signin/v2/identifier?service=mail',
+    displayName: 'Google',
+    seedDomains: ['.google.com', 'mail.google.com', 'calendar.google.com'],
+    cookieDomainTokens: ['google.com', 'gmail.com'],
+  },
+};
 const LOCAL_DEV_SUPPORTED_ACTIONS = [
   'run_command',
   'task_handoff',
@@ -40,6 +54,7 @@ let stimulirHomeReadyPromise = null;
 let voiceRuntimeMigrationPromise = null;
 const localDevSessions = new Map();
 const localDevActions = new Map();
+const managedAuthWindows = new Map();
 
 if (process.platform === 'win32') {
   try {
@@ -1321,21 +1336,6 @@ async function promptForVoiceDependencyApproval() {
   return result.response === 0;
 }
 
-async function promptForMicrophoneAccessApproval() {
-  const windowRef = mainWindow || BrowserWindow.getFocusedWindow() || undefined;
-  const result = await dialog.showMessageBox(windowRef, {
-    type: 'question',
-    buttons: ['Continue', 'Cancel'],
-    defaultId: 0,
-    cancelId: 1,
-    noLink: true,
-    title: 'Allow Microphone Access',
-    message: 'Voice Mode needs microphone access on this Mac.',
-    detail: 'Stimulir will ask macOS for microphone permission so Voice Mode can listen for your instructions.',
-  });
-  return result.response === 0;
-}
-
 async function promptForMicrophoneSettings() {
   const windowRef = mainWindow || BrowserWindow.getFocusedWindow() || undefined;
   const result = await dialog.showMessageBox(windowRef, {
@@ -1383,6 +1383,187 @@ async function runVoiceInstaller(installerPath) {
       reject(new Error((stderr || `Installer exited with code ${code}`).trim()));
     });
   });
+}
+
+function normalizeManagedAuthProvider(value) {
+  const provider = String(value || '').trim().toLowerCase();
+  if (provider in MANAGED_AUTH_PROVIDER_CONFIG) {
+    return provider;
+  }
+  return null;
+}
+
+function resolveManagedAuthTargetUrl(provider, maybeUrl) {
+  const providerConfig = MANAGED_AUTH_PROVIDER_CONFIG[provider];
+  if (!providerConfig) {
+    return null;
+  }
+  const raw = String(maybeUrl || '').trim();
+  if (raw && /^https?:\/\//i.test(raw)) {
+    return raw;
+  }
+  return providerConfig.loginUrl;
+}
+
+function getManagedAuthPartition(provider) {
+  return `persist:stimulir-managed-auth-${provider}`;
+}
+
+function mapElectronSameSite(sameSite) {
+  const normalized = String(sameSite || '').trim().toLowerCase();
+  if (normalized === 'strict') return 'strict';
+  if (normalized === 'lax') return 'lax';
+  if (normalized === 'none' || normalized === 'no_restriction') return 'no_restriction';
+  return 'unspecified';
+}
+
+function mapElectronCookieToBrowserCookie(cookie) {
+  if (!cookie || typeof cookie !== 'object') return null;
+  const name = String(cookie.name || '').trim();
+  const value = String(cookie.value || '');
+  const domain = String(cookie.domain || '').trim();
+  if (!name || !domain) return null;
+  const host = domain.replace(/^\./, '');
+  return {
+    name,
+    value,
+    domain,
+    path: String(cookie.path || '/'),
+    secure: Boolean(cookie.secure),
+    httpOnly: Boolean(cookie.httpOnly),
+    expires:
+      Number.isFinite(Number(cookie.expirationDate)) && Number(cookie.expirationDate) > 0
+        ? Math.floor(Number(cookie.expirationDate))
+        : -1,
+    sameSite: mapElectronSameSite(cookie.sameSite),
+    url: host ? `https://${host}/` : undefined,
+  };
+}
+
+async function openManagedAuthLocalWindow(payload = {}) {
+  const provider = normalizeManagedAuthProvider(payload.provider);
+  if (!provider) {
+    throw new Error('Managed auth provider is required (xero/google).');
+  }
+  const providerConfig = MANAGED_AUTH_PROVIDER_CONFIG[provider];
+  const targetUrl = resolveManagedAuthTargetUrl(provider, payload.url);
+  if (!targetUrl) {
+    throw new Error('Unable to resolve managed auth target URL.');
+  }
+
+  let authWindow = managedAuthWindows.get(provider);
+  if (!authWindow || authWindow.isDestroyed()) {
+    authWindow = new BrowserWindow({
+      width: 1480,
+      height: 980,
+      minWidth: 1200,
+      minHeight: 760,
+      show: false,
+      parent: mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined,
+      webPreferences: {
+        partition: getManagedAuthPartition(provider),
+        nodeIntegration: false,
+        contextIsolation: true,
+        sandbox: true,
+      },
+    });
+    authWindow.setMenuBarVisibility(false);
+    authWindow.on('closed', () => {
+      if (managedAuthWindows.get(provider) === authWindow) {
+        managedAuthWindows.delete(provider);
+      }
+    });
+    authWindow.webContents.setWindowOpenHandler(({ url }) => {
+      if (/^https?:\/\//i.test(String(url || ''))) {
+        try {
+          authWindow.loadURL(url);
+        } catch (_error) {
+          // Ignore load failures; caller can retry via button.
+        }
+      } else if (url) {
+        void shell.openExternal(url);
+      }
+      return { action: 'deny' };
+    });
+    authWindow.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL) => {
+      console.warn('[electron] managed-auth did-fail-load', { provider, errorCode, errorDescription, validatedURL });
+    });
+    managedAuthWindows.set(provider, authWindow);
+  }
+
+  const currentUrl = authWindow.webContents.getURL();
+  if (!currentUrl || String(payload.forceReload || '').toLowerCase() === 'true' || payload.forceReload === true) {
+    await authWindow.loadURL(targetUrl);
+  } else if (targetUrl && currentUrl !== targetUrl && payload.navigate === true) {
+    await authWindow.loadURL(targetUrl);
+  }
+  authWindow.show();
+  authWindow.focus();
+  return {
+    provider,
+    providerLabel: providerConfig.displayName,
+    targetUrl,
+    currentUrl: authWindow.webContents.getURL() || targetUrl,
+  };
+}
+
+async function snapshotManagedAuthLocalSession(payload = {}) {
+  const provider = normalizeManagedAuthProvider(payload.provider);
+  if (!provider) {
+    throw new Error('Managed auth provider is required (xero/google).');
+  }
+  const providerConfig = MANAGED_AUTH_PROVIDER_CONFIG[provider];
+  const authWindow = managedAuthWindows.get(provider);
+  const managedSession = electronSession.fromPartition(getManagedAuthPartition(provider));
+  const allCookies = await managedSession.cookies.get({});
+  const filteredCookies = allCookies.filter((cookie) => {
+    const domain = String(cookie?.domain || '').toLowerCase();
+    return providerConfig.cookieDomainTokens.some((token) => domain.includes(token));
+  });
+  const sourceCookies = filteredCookies.length > 0 ? filteredCookies : allCookies;
+  const cookies = sourceCookies
+    .map(mapElectronCookieToBrowserCookie)
+    .filter((cookie) => cookie && cookie.name && cookie.domain);
+
+  const domains = new Set(providerConfig.seedDomains || []);
+  for (const cookie of cookies) {
+    const domain = String(cookie.domain || '').trim();
+    if (domain) domains.add(domain);
+  }
+
+  if (payload.closeWindow) {
+    if (authWindow && !authWindow.isDestroyed()) {
+      authWindow.close();
+    }
+  } else if (authWindow && !authWindow.isDestroyed()) {
+    authWindow.focus();
+  }
+
+  return {
+    provider,
+    providerLabel: providerConfig.displayName,
+    cookies,
+    domains: [...domains],
+    cookieCount: cookies.length,
+    userAgent:
+      authWindow && !authWindow.isDestroyed() ? authWindow.webContents.getUserAgent() : undefined,
+    currentUrl: authWindow && !authWindow.isDestroyed() ? authWindow.webContents.getURL() : undefined,
+  };
+}
+
+async function closeManagedAuthLocalWindow(payload = {}) {
+  const provider = normalizeManagedAuthProvider(payload.provider);
+  if (!provider) {
+    return { closed: false };
+  }
+  const authWindow = managedAuthWindows.get(provider);
+  if (!authWindow || authWindow.isDestroyed()) {
+    managedAuthWindows.delete(provider);
+    return { closed: false };
+  }
+  authWindow.close();
+  managedAuthWindows.delete(provider);
+  return { closed: true };
 }
 
 app.on('ready', () => {
@@ -1655,17 +1836,6 @@ ipcMain.handle('desktop:ensure-microphone-access', async () => {
       };
     }
 
-    const approved = await promptForMicrophoneAccessApproval();
-    if (!approved) {
-      return {
-        status: initialStatus,
-        granted: false,
-        error: 'Microphone access was not approved.',
-        settingsOpened: false,
-        promptDeclined: true,
-      };
-    }
-
     const granted = await systemPreferences.askForMediaAccess('microphone');
     const status = getMicrophoneAccessStatus();
     if (!granted || status !== 'granted') {
@@ -1753,4 +1923,40 @@ ipcMain.handle('desktop:voice-speak', async (_event, text) => {
 
 ipcMain.handle('desktop:voice-stop-speaking', async () => {
   return stopActiveVoiceSpeech();
+});
+
+ipcMain.handle('desktop:managed-auth-open-local', async (_event, payload) => {
+  try {
+    const result = await openManagedAuthLocalWindow(payload || {});
+    return { success: true, ...result };
+  } catch (error) {
+    return {
+      success: false,
+      error: error instanceof Error ? error.message : 'Unable to open local managed auth window.',
+    };
+  }
+});
+
+ipcMain.handle('desktop:managed-auth-snapshot-local', async (_event, payload) => {
+  try {
+    const result = await snapshotManagedAuthLocalSession(payload || {});
+    return { success: true, ...result };
+  } catch (error) {
+    return {
+      success: false,
+      error: error instanceof Error ? error.message : 'Unable to snapshot local managed auth session.',
+    };
+  }
+});
+
+ipcMain.handle('desktop:managed-auth-close-local', async (_event, payload) => {
+  try {
+    const result = await closeManagedAuthLocalWindow(payload || {});
+    return { success: true, ...result };
+  } catch (error) {
+    return {
+      success: false,
+      error: error instanceof Error ? error.message : 'Unable to close local managed auth window.',
+    };
+  }
 });

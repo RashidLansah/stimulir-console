@@ -109,3 +109,84 @@ dig +short @ns69.domaincontrol.com downloads.stimulir.com CNAME
 After certificate validation is complete in ACM, set:
 
 - `enable_custom_domains=true`
+
+## ECS Backend Deploy Checklist (Schema Drift Guard)
+
+Use this checklist after every backend ECS deploy to prevent repeating 500 storms caused by unapplied migrations.
+
+### 1) Pre-deploy checks
+
+From repo root:
+
+```bash
+cd backend
+alembic heads
+alembic current
+```
+
+- Confirm `current` is at `heads` in the target DB before/after deploy orchestration.
+- If multiple heads appear, resolve them before release.
+
+### 2) Deploy backend workflow
+
+Run `.github/workflows/deploy-backend.yml` for the target env (`dev|staging|prod`).
+
+The workflow builds immutable images and applies Terraform with `image_tag`.
+
+### 3) Immediate post-deploy smoke checks
+
+Run these checks against the target API domain using a valid bearer token and a known business profile id:
+
+```bash
+API_BASE="https://api.stimulir.com"
+TOKEN="<jwt>"
+BPID="<business_profile_id>"
+
+curl -fsS -H "Authorization: Bearer $TOKEN" \
+  "$API_BASE/api/v1/business-settings/$BPID/ai-access"
+
+curl -fsS -H "Authorization: Bearer $TOKEN" \
+  "$API_BASE/api/v1/growth/topics?active_only=false&business_profile_id=$BPID"
+
+curl -fsS -H "Authorization: Bearer $TOKEN" \
+  "$API_BASE/api/v1/growth/worker/status?business_profile_id=$BPID"
+
+curl -fsS -H "Authorization: Bearer $TOKEN" \
+  "$API_BASE/api/v1/growth/worker/activity?business_profile_id=$BPID"
+
+curl -fsS -H "Authorization: Bearer $TOKEN" \
+  "$API_BASE/api/v1/worker/status?business_profile_id=$BPID"
+```
+
+If any return `500`, stop rollout and inspect logs before retrying.
+
+### 4) Log triage commands (CloudWatch)
+
+Use ECS task logs to identify migration/schema drift quickly:
+
+```bash
+aws logs tail "/ecs/stimulir-prod-api" --since 30m --follow
+```
+
+Watch for signatures like:
+
+- `UndefinedColumnError`
+- `relation ... does not exist`
+- `column ... does not exist`
+
+### 5) Fast failure playbook
+
+If post-deploy 500s appear across multiple endpoints (`/business-settings/*/ai-access`, `/growth/*`, `/worker/*`):
+
+1. Verify DB revision state (`alembic current`, `alembic heads`).
+2. Apply pending migrations on target DB: `alembic upgrade head`.
+3. Re-run smoke checks above.
+4. Only then continue rollout.
+
+### 6) Known migration set tied to recent incidents
+
+When these are missing, expect cross-endpoint 500s in Growth/Worker/AI access:
+
+- `a1w0rkspc001_add_ai_access_controls.py`
+- `wrkspctgl001_add_business_admin_toggleable_to_platform_ai_access.py`
+- `grwthmtnt001_add_business_profile_scope_to_growth_tables.py`

@@ -24,6 +24,7 @@ from app.core.database import get_db
 from app.models.engineering_ops import EngineeringSandboxSession
 from app.services.persona_router import PersonaSelection, select_persona
 from app.services.prompt_assembly import assemble_prompt
+from app.services.business_provider_context import augment_business_provider_prompt_context
 from app.services.prompt_calibration import build_prompt_calibration_variables
 from app.services.response_quality_gate import (
     QualityFailureCode,
@@ -321,6 +322,14 @@ def _engineering_response_augmentation(
             "This request needs visual output. Include status distribution and at least one ranked issue/PR table."
         )
 
+    parts.append(
+        "<business_provider_contract>\n"
+        "- When `connected_business_providers` lists Stripe or Attio as connected, treat those providers as available.\n"
+        "- Use `live_business_provider_snapshot` as the authoritative source for provider-backed revenue or CRM facts when it is present.\n"
+        "- Do not tell the operator to reconnect Stripe or Attio unless `live_business_provider_snapshot_status` explicitly reports an availability error.\n"
+        "</business_provider_contract>"
+    )
+
     return "\n\n".join(parts)
 
 
@@ -404,6 +413,13 @@ async def _build_engineering_assembled_prompt(
         value = str(calibration_vars.get(key) or "").strip()
         if value and value.lower() != "unspecified":
             runtime_context[key] = value
+    connected_business_providers = str(ctx.get("connected_business_providers") or "").strip()
+    live_business_provider_snapshot = str(ctx.get("live_business_provider_snapshot") or "").strip()
+    live_business_provider_snapshot_status = str(ctx.get("live_business_provider_snapshot_status") or "").strip()
+    if connected_business_providers:
+        runtime_context["connected_business_providers"] = connected_business_providers.replace("\n", " | ")
+    if live_business_provider_snapshot_status:
+        runtime_context["live_business_provider_snapshot_status"] = live_business_provider_snapshot_status
     assembled = await assemble_prompt(
         db,
         domain="engineering_ops",
@@ -417,6 +433,27 @@ async def _build_engineering_assembled_prompt(
         preferred_artifact_type=preferred_artifact_type,
         visualization_required=visualization_required,
     )
+    extra_sections: List[str] = []
+    if connected_business_providers:
+        extra_sections.append(
+            "<connected_business_providers>\n"
+            f"{connected_business_providers}\n"
+            "</connected_business_providers>"
+        )
+    if live_business_provider_snapshot:
+        extra_sections.append(
+            "<live_business_provider_snapshot>\n"
+            f"{live_business_provider_snapshot}\n"
+            "</live_business_provider_snapshot>"
+        )
+    elif live_business_provider_snapshot_status:
+        extra_sections.append(
+            "<live_business_provider_snapshot_status>\n"
+            f"{live_business_provider_snapshot_status}\n"
+            "</live_business_provider_snapshot_status>"
+        )
+    if extra_sections:
+        return f"{assembled}\n\n{augmentation}\n\n" + "\n\n".join(extra_sections)
     return f"{assembled}\n\n{augmentation}"
 
 
@@ -454,6 +491,12 @@ async def engineering_chat(
         )
     ctx = dict(request.context or {})
     ctx["business_profile_id"] = str(scope.business_profile_id)
+    ctx = await augment_business_provider_prompt_context(
+        db=db,
+        business_profile_id=scope.business_profile_id,
+        context=ctx,
+        user_prompt=user_messages[-1].content if user_messages else "",
+    )
 
     charge = prepare_cloud_query_charge(
         context=ctx,
@@ -690,6 +733,12 @@ async def engineering_chat_stream(
 
     ctx = dict(request.context or {})
     ctx["business_profile_id"] = str(scope.business_profile_id)
+    ctx = await augment_business_provider_prompt_context(
+        db=db,
+        business_profile_id=scope.business_profile_id,
+        context=ctx,
+        user_prompt=user_messages[-1].content if user_messages else "",
+    )
     use_unified_runtime = bool(getattr(settings, "ENGINEERING_SANDBOX_CHAT_ENABLED", True))
     if not use_unified_runtime:
         async def _sandbox_required_stream() -> AsyncGenerator[str, None]:
@@ -698,13 +747,22 @@ async def engineering_chat_stream(
             yield "data: [DONE]\n\n"
 
         return StreamingResponse(_sandbox_required_stream(), media_type="text/event-stream", headers=sse_headers)
+    profile = scope.profile
+    assembled_system = await _build_engineering_assembled_prompt(
+        db,
+        business_profile_id=str(scope.business_profile_id),
+        context=ctx,
+        persona_selection=persona_selection,
+        profile_name=str(profile.name or ""),
+        profile_industry=str(profile.industry or ""),
+    )
 
     return StreamingResponse(
         workspace_tool_runtime_orchestrator.stream_chat_turn(
             domain="engineering",
             context=ctx,
             messages=[message.model_dump() for message in request.messages],
-            system_prompt=None,
+            system_prompt=assembled_system,
             db=db,
             current_user=current_user,
         ),

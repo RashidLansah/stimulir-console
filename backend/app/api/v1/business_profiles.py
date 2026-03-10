@@ -85,6 +85,29 @@ def _require_role(role: str, allowed_roles: List[str]) -> None:
             detail=f"Insufficient role. Required one of: {allowed_roles}",
         )
 
+
+def _serialize_business_profile(
+    profile: BusinessProfile,
+    *,
+    task_count: Optional[int] = None,
+    integration: Optional[dict] = None,
+) -> dict:
+    return {
+        "id": str(profile.id),
+        "name": profile.name,
+        "industry": profile.industry,
+        "metadata": profile.metadata_ or {},
+        "vendor_patterns": profile.vendor_patterns or {},
+        "approval_workflows": profile.approval_workflows or {},
+        "entity_mappings": profile.entity_mappings or {},
+        "context_patterns": profile.context_patterns or {},
+        "created_at": profile.created_at,
+        "updated_at": profile.updated_at,
+        "version": profile.version,
+        "task_count": task_count,
+        "integration": integration,
+    }
+
 # Pydantic models
 class MemberOut(BaseModel):
     id: uuid.UUID
@@ -278,7 +301,7 @@ async def create_business_profile(
     except Exception:
         logger.debug("PostHog capture failed in create_business_profile", exc_info=True)
 
-    return db_profile
+    return _serialize_business_profile(db_profile)
 
 @router.get("/", response_model=List[BusinessProfileOut])
 async def list_business_profiles(
@@ -344,22 +367,13 @@ async def list_business_profiles(
         if active_integration:
             integration_data = active_integration
 
-        profile_dict = {
-            "id": str(profile.id),
-            "name": profile.name,
-            "industry": profile.industry,
-            "metadata": profile.metadata_,
-            "vendor_patterns": profile.vendor_patterns,
-            "approval_workflows": profile.approval_workflows,
-            "entity_mappings": profile.entity_mappings,
-            "context_patterns": profile.context_patterns,
-            "created_at": profile.created_at,
-            "updated_at": profile.updated_at,
-            "version": profile.version,
-            "task_count": task_counts.get(profile.id, 0),
-            "integration": integration_data,
-        }
-        profile_list.append(profile_dict)
+        profile_list.append(
+            _serialize_business_profile(
+                profile,
+                task_count=task_counts.get(profile.id, 0),
+                integration=integration_data,
+            )
+        )
 
     return profile_list
 
@@ -372,7 +386,7 @@ async def get_business_profile(
     """Get a specific business profile by ID"""
     profile_uuid = uuid.UUID(profile_id)
     profile, _ = await _get_member_profile_or_403(profile_uuid, current_user, db)
-    return profile
+    return _serialize_business_profile(profile)
 
 @router.put("/{profile_id}", response_model=BusinessProfileOut)
 async def update_business_profile(
@@ -396,7 +410,7 @@ async def update_business_profile(
 
     await db.commit()
     await db.refresh(db_profile)
-    return db_profile
+    return _serialize_business_profile(db_profile)
 
 @router.delete("/{profile_id}")
 async def delete_business_profile(

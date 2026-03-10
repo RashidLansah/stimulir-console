@@ -99,6 +99,99 @@ GROWTH_SIGNAL_CONTEXT = "growth_signal"
 GROWTH_ARTIFACT_CONTEXT = "growth_artifact"
 GROWTH_EXPERIMENT_CONTEXT = "growth_experiment"
 
+_ACCESS_BLOCK_INDICATORS = (
+    "blocked by network security",
+    "you've been blocked",
+    "access denied",
+    "request blocked",
+    "too many requests",
+    "security check",
+    "verify you are human",
+    "captcha",
+    "cloudflare",
+    "rate limit",
+)
+
+
+def _looks_like_signal_row(row: Any) -> bool:
+    """Heuristic guard to distinguish extracted signals from browser step logs."""
+    if not isinstance(row, dict):
+        return False
+
+    # Canonical growth signal fields.
+    if any(key in row for key in ("source_id", "source_url", "title", "content")):
+        return True
+
+    # Browser-use step/action payloads are not signal records.
+    if ("step" in row or "action" in row) and "description" in row:
+        return False
+
+    # Secondary schema occasionally returned by search prompts.
+    if "url" in row and any(key in row for key in ("snippet", "summary", "name")):
+        return True
+
+    # Sparse but still signal-like metadata.
+    signal_hint_keys = (
+        "posted_ago",
+        "pain_points",
+        "buying_triggers",
+        "author",
+        "author_title",
+        "num_comments",
+        "score",
+    )
+    hint_hits = sum(1 for key in signal_hint_keys if key in row)
+    return hint_hits >= 2
+
+
+def _signal_candidate_count(data: Any) -> int:
+    """Best-effort count of signal-like entries in parsed browser output."""
+    if isinstance(data, list):
+        return sum(1 for row in data if _looks_like_signal_row(row))
+    if isinstance(data, dict):
+        for key in ("signals", "results", "posts", "items"):
+            rows = data.get(key)
+            if isinstance(rows, list):
+                return sum(1 for row in rows if _looks_like_signal_row(row))
+        if _looks_like_signal_row(data):
+            return 1
+    return 0
+
+
+def _result_indicates_access_block(payload: Any, *, max_strings: int = 300) -> bool:
+    """
+    Detect platform blocks/captcha/login walls in browser outputs/history.
+
+    This prevents treating blocked scans as successful zero-signal runs.
+    """
+    stack: List[Any] = [payload]
+    strings_scanned = 0
+
+    while stack and strings_scanned < max_strings:
+        current = stack.pop()
+        if current is None:
+            continue
+
+        if isinstance(current, str):
+            strings_scanned += 1
+            lowered = current.lower()
+            if any(marker in lowered for marker in _ACCESS_BLOCK_INDICATORS):
+                return True
+            continue
+
+        if isinstance(current, dict):
+            for key, value in current.items():
+                key_name = str(key).lower()
+                if key_name in {"screenshot", "image", "image_base64", "data_url"}:
+                    continue
+                stack.append(value)
+            continue
+
+        if isinstance(current, list):
+            stack.extend(current[:100])
+
+    return False
+
 
 # =============================================================================
 # GROWTH WORKER EXECUTOR CLASS
@@ -171,6 +264,11 @@ class GrowthWorkerExecutor:
                         except Exception as e:
                             logger.error(f"Task raised exception: {e}")
 
+                    # Always reconcile stale DB task state, even when at max local concurrency.
+                    # Without this, a saturated worker can leave stale RUNNING tasks forever.
+                    async with get_async_session() as stale_db:
+                        await self._reconcile_stale_tasks(stale_db)
+
                     # Calculate available slots
                     available_slots = self._max_parallel - len(self._running_tasks)
 
@@ -225,10 +323,12 @@ class GrowthWorkerExecutor:
                 )
                 self._running_tasks.add(asyncio_task)
 
-    async def _lease_multiple_tasks(self, db: AsyncSession, max_tasks: int) -> List[GrowthWorkerTask]:
-        """Lease multiple pending tasks atomically."""
+    async def _reconcile_stale_tasks(self, db: AsyncSession) -> None:
+        """Requeue/expire stale leased or running tasks."""
+        now = datetime.utcnow()
+
         # Requeue leased tasks that never actually started running.
-        leased_start_timeout = datetime.utcnow() - timedelta(seconds=LEASED_START_TIMEOUT_SECONDS)
+        leased_start_timeout = now - timedelta(seconds=LEASED_START_TIMEOUT_SECONDS)
         stalled_leased = await db.execute(
             update(GrowthWorkerTask)
             .where(
@@ -244,21 +344,22 @@ class GrowthWorkerExecutor:
                 leased_by=None,
                 leased_at=None,
                 lease_expires_at=None,
-                updated_at=datetime.utcnow(),
+                updated_at=now,
             )
         )
         if stalled_leased.rowcount > 0:
             logger.warning(
-                f"Requeued {stalled_leased.rowcount} LEASED tasks that never started"
+                "Requeued %s LEASED tasks that never started",
+                stalled_leased.rowcount,
             )
 
-        # Release any expired leases first (LEASED tasks that timed out)
-        await db.execute(
+        # Release expired leases (LEASED tasks that timed out).
+        expired_leases = await db.execute(
             update(GrowthWorkerTask)
             .where(
                 and_(
                     GrowthWorkerTask.status == GrowthTaskStatus.LEASED,
-                    GrowthWorkerTask.lease_expires_at < datetime.utcnow()
+                    GrowthWorkerTask.lease_expires_at < now,
                 )
             )
             .values(
@@ -267,13 +368,17 @@ class GrowthWorkerExecutor:
                 leased_by=None,
                 leased_at=None,
                 lease_expires_at=None,
-                updated_at=datetime.utcnow(),
+                updated_at=now,
             )
         )
+        if expired_leases.rowcount > 0:
+            logger.warning(
+                "Requeued %s expired LEASED tasks",
+                expired_leases.rowcount,
+            )
 
-        # Also handle stuck RUNNING tasks (started but never completed)
-        # These are tasks where the worker crashed mid-execution
-        running_timeout = datetime.utcnow() - timedelta(seconds=RUNNING_TIMEOUT_SECONDS)
+        # Fail stuck RUNNING tasks that exceeded timeout.
+        running_timeout = now - timedelta(seconds=RUNNING_TIMEOUT_SECONDS)
         stuck_result = await db.execute(
             update(GrowthWorkerTask)
             .where(
@@ -288,14 +393,24 @@ class GrowthWorkerExecutor:
             .values(
                 status=GrowthTaskStatus.FAILED,
                 last_error=f"Task timed out after {RUNNING_TIMEOUT_SECONDS}s in RUNNING state",
-                completed_at=datetime.utcnow(),
-                updated_at=datetime.utcnow(),
+                completed_at=now,
+                lease_id=None,
+                leased_by=None,
+                lease_expires_at=None,
+                updated_at=now,
             )
         )
         if stuck_result.rowcount > 0:
-            logger.warning(f"Marked {stuck_result.rowcount} stuck RUNNING tasks as FAILED (timeout)")
+            logger.warning(
+                "Marked %s stuck RUNNING tasks as FAILED (timeout)",
+                stuck_result.rowcount,
+            )
 
         await db.commit()
+
+    async def _lease_multiple_tasks(self, db: AsyncSession, max_tasks: int) -> List[GrowthWorkerTask]:
+        """Lease multiple pending tasks atomically."""
+        await self._reconcile_stale_tasks(db)
 
         # Select and lock multiple pending tasks
         result = await db.execute(
@@ -360,6 +475,7 @@ class GrowthWorkerExecutor:
 
     async def _process_single_task(self, task_id: UUID):
         """Process a single task (runs as background asyncio task)."""
+        global GROWTH_WORKER_TASKS_PROCESSED, GROWTH_WORKER_TASKS_FAILED
         task: Optional[GrowthWorkerTask] = None
         try:
             async with get_async_session() as db:
@@ -426,14 +542,33 @@ class GrowthWorkerExecutor:
                     )
 
                     # Execute based on task type
-                    result = await self._execute_task(db, task, trace, fork=None)
+                    try:
+                        result = await asyncio.wait_for(
+                            self._execute_task(db, task, trace, fork=None),
+                            timeout=RUNNING_TIMEOUT_SECONDS,
+                        )
+                    except asyncio.TimeoutError:
+                        timeout_error = (
+                            f"Task timed out after {RUNNING_TIMEOUT_SECONDS}s in RUNNING state"
+                        )
+                        await self._release_task(
+                            db,
+                            task,
+                            error=timeout_error,
+                            recoverable=True,
+                        )
+                        await trace.log_error(timeout_error)
+                        await trace.complete(success=False, error=timeout_error)
+
+                        GROWTH_WORKER_TASKS_FAILED += 1
+                        logger.warning("Growth task %s timed out", task.id)
+                        return
 
                     if result.get("success"):
                         await self._complete_task(db, task, result)
                         await trace.log_info("Task completed successfully", result)
                         await trace.complete(success=True)
 
-                        global GROWTH_WORKER_TASKS_PROCESSED
                         GROWTH_WORKER_TASKS_PROCESSED += 1
                         logger.info(f"Growth task {task.id} completed successfully")
                     else:
@@ -443,7 +578,6 @@ class GrowthWorkerExecutor:
                         await trace.log_error(f"Task failed: {error}", result)
                         await trace.complete(success=False, error=error)
 
-                        global GROWTH_WORKER_TASKS_FAILED
                         GROWTH_WORKER_TASKS_FAILED += 1
                         logger.warning(f"Growth task {task.id} failed: {error}")
 
@@ -940,6 +1074,31 @@ class GrowthWorkerExecutor:
                 "output_preview": preview,
             }
 
+        candidate_count = _signal_candidate_count(parsed)
+        block_payload = {
+            "platform": platform,
+            "output": browser_result.get("output") if isinstance(browser_result, dict) else None,
+            "history": browser_history,
+            "detail": browser_result.get("detail") if isinstance(browser_result, dict) else None,
+        }
+        if candidate_count == 0 and _result_indicates_access_block(block_payload):
+            await trace.log_error(
+                "Platform access blocked during radar scan",
+                {
+                    "platform": platform,
+                    "candidate_count": candidate_count,
+                    "error_code": "platform_access_blocked",
+                },
+            )
+            await trace.log_browser_completed(success=False, history_count=len(browser_history))
+            return {
+                "success": False,
+                "error": "platform_access_blocked",
+                "error_code": "platform_access_blocked",
+                "platform": platform,
+                "recoverable": True,
+            }
+
         await trace.log_browser_completed(success=True, history_count=len(parsed) if isinstance(parsed, list) else 1)
 
         # Store signals
@@ -1208,6 +1367,16 @@ class GrowthWorkerExecutor:
 
     async def _complete_task(self, db: AsyncSession, task: GrowthWorkerTask, result: Dict[str, Any]):
         """Mark a task as completed."""
+        # Respect external cancellation/failure decisions.
+        await db.refresh(task)
+        if task.status in {GrowthTaskStatus.CANCELLED.value, GrowthTaskStatus.FAILED.value}:
+            logger.warning(
+                "Skipping completion for task %s because status is already %s",
+                task.id,
+                task.status,
+            )
+            return
+
         task.status = GrowthTaskStatus.COMPLETED.value
         task.completed_at = datetime.utcnow()
         task.last_error = None
@@ -1399,6 +1568,26 @@ async def create_radar_scan_tasks(
         if "all" in normalized:
             return ["all"]
         return normalized
+
+    def _normalize_exa_max_results(value: Any) -> int:
+        try:
+            parsed = int(value)
+        except Exception:
+            return 10
+        return max(1, min(parsed, 25))
+
+    def _normalize_substack_publication(value: str) -> str:
+        cleaned = str(value or "").strip().lower()
+        if not cleaned:
+            return ""
+        if cleaned.startswith("http://"):
+            cleaned = cleaned[len("http://"):]
+        elif cleaned.startswith("https://"):
+            cleaned = cleaned[len("https://"):]
+        cleaned = cleaned.split("/")[0].strip()
+        if cleaned.endswith(".substack.com"):
+            cleaned = cleaned[:-len(".substack.com")]
+        return cleaned.strip(".")
 
     def _lookback_days(lookback_window: str) -> int:
         if lookback_window == "24h":
@@ -1650,6 +1839,180 @@ async def create_radar_scan_tasks(
                                     "lookback_days": lookback_days,
                                 },
                             )
+                elif platform == "twitter":
+                    keywords = [k for k in _normalize_string_list(topic.keywords) if _is_sane_keyword(k)]
+                    hashtags = [
+                        tag.lstrip("#")
+                        for tag in _normalize_string_list(topic.twitter_hashtags)
+                        if tag.lstrip("#")
+                    ]
+                    if not keywords and not hashtags:
+                        _log_task_skip(topic, platform, "missing_keywords_and_hashtags")
+                        continue
+
+                    hashtags_param = " ".join(f"#{tag}" for tag in hashtags)
+                    for keyword in keywords:
+                        prompt_obj = loader.get_prompt(
+                            "twitter",
+                            "signal_search",
+                            keyword=keyword,
+                            hashtags=hashtags_param,
+                        )
+
+                        await _create_task(
+                            topic=topic,
+                            platform=platform,
+                            prompt_name=f"radar_twitter_{keyword[:20]}",
+                            config={
+                                "prompt": prompt_obj.prompt,
+                                "use_auth": True,
+                                "keyword": keyword,
+                                "hashtags": hashtags,
+                                "lookback_window": lookback_window,
+                                "lookback_days": lookback_days,
+                            },
+                        )
+
+                    if not keywords:
+                        for hashtag in hashtags:
+                            prompt_obj = loader.get_prompt(
+                                "twitter",
+                                "hashtag_search",
+                                hashtag=hashtag,
+                            )
+
+                            await _create_task(
+                                topic=topic,
+                                platform=platform,
+                                prompt_name=f"radar_twitter_tag_{hashtag[:20]}",
+                                config={
+                                    "prompt": prompt_obj.prompt,
+                                    "use_auth": True,
+                                    "keyword": hashtag,
+                                    "hashtags": [hashtag],
+                                    "lookback_window": lookback_window,
+                                    "lookback_days": lookback_days,
+                                },
+                            )
+                elif platform == "instagram":
+                    hashtags = [
+                        tag.lstrip("#")
+                        for tag in _normalize_string_list(topic.twitter_hashtags)
+                        if tag.lstrip("#")
+                    ]
+                    if not hashtags:
+                        hashtags = [
+                            keyword.replace(" ", "")
+                            for keyword in _normalize_string_list(topic.keywords)
+                            if _is_sane_keyword(keyword)
+                        ]
+                    if not hashtags:
+                        _log_task_skip(topic, platform, "missing_hashtags_or_keywords")
+                        continue
+
+                    for hashtag in hashtags:
+                        prompt_obj = loader.get_prompt(
+                            "instagram",
+                            "hashtag_search",
+                            hashtag=hashtag,
+                        )
+
+                        await _create_task(
+                            topic=topic,
+                            platform=platform,
+                            prompt_name=f"radar_instagram_{hashtag[:20]}",
+                            config={
+                                "prompt": prompt_obj.prompt,
+                                "use_auth": True,
+                                "keyword": hashtag,
+                                "hashtags": [hashtag],
+                                "lookback_window": lookback_window,
+                                "lookback_days": lookback_days,
+                            },
+                        )
+                elif platform == "producthunt":
+                    keywords = [k for k in _normalize_string_list(topic.keywords) if _is_sane_keyword(k)]
+                    if not keywords:
+                        _log_task_skip(topic, platform, "missing_keywords")
+                        continue
+
+                    for keyword in keywords:
+                        prompt_obj = loader.get_prompt(
+                            "producthunt",
+                            "signal_search",
+                            keyword=keyword,
+                            category="saas",
+                        )
+
+                        await _create_task(
+                            topic=topic,
+                            platform=platform,
+                            prompt_name=f"radar_producthunt_{keyword[:20]}",
+                            config={
+                                "prompt": prompt_obj.prompt,
+                                "use_auth": False,
+                                "keyword": keyword,
+                                "lookback_window": lookback_window,
+                                "lookback_days": lookback_days,
+                            },
+                        )
+                elif platform == "substack":
+                    keywords = [k for k in _normalize_string_list(topic.keywords) if _is_sane_keyword(k)]
+                    if not keywords:
+                        _log_task_skip(topic, platform, "missing_keywords")
+                        continue
+
+                    raw_publications = _normalize_string_list(getattr(topic, "substack_publications", None))
+                    if not raw_publications:
+                        # Backward-compatible fallback: older UI stores "communities" in subreddits.
+                        raw_publications = _normalize_string_list(topic.subreddits)
+                    publications = [
+                        pub for pub in (_normalize_substack_publication(item) for item in raw_publications) if pub
+                    ]
+
+                    if publications:
+                        for publication in publications:
+                            for keyword in keywords:
+                                prompt_obj = loader.get_prompt(
+                                    "substack",
+                                    "publication_search",
+                                    publication=publication,
+                                    keyword=keyword,
+                                )
+
+                                await _create_task(
+                                    topic=topic,
+                                    platform=platform,
+                                    prompt_name=f"radar_substack_{publication[:12]}_{keyword[:12]}",
+                                    config={
+                                        "prompt": prompt_obj.prompt,
+                                        "use_auth": False,
+                                        "keyword": keyword,
+                                        "publication": publication,
+                                        "lookback_window": lookback_window,
+                                        "lookback_days": lookback_days,
+                                    },
+                                )
+                    else:
+                        for keyword in keywords:
+                            prompt_obj = loader.get_prompt(
+                                "substack",
+                                "signal_search",
+                                keyword=keyword,
+                            )
+
+                            await _create_task(
+                                topic=topic,
+                                platform=platform,
+                                prompt_name=f"radar_substack_{keyword[:20]}",
+                                config={
+                                    "prompt": prompt_obj.prompt,
+                                    "use_auth": False,
+                                    "keyword": keyword,
+                                    "lookback_window": lookback_window,
+                                    "lookback_days": lookback_days,
+                                },
+                            )
                 elif platform == "web_search":
                     keywords = [k for k in _normalize_string_list(topic.keywords) if _is_sane_keyword(k)]
                     if not keywords:
@@ -1658,6 +2021,7 @@ async def create_radar_scan_tasks(
 
                     people_filters = _normalize_people_filters(getattr(topic, "people_filters", None))
                     selected_filters = ["web_search", "linkedin", "other"] if "all" in people_filters else people_filters
+                    exa_max_results = _normalize_exa_max_results(getattr(topic, "exa_max_results", 10))
 
                     for keyword in keywords:
                         if "web_search" in selected_filters:
@@ -1672,7 +2036,7 @@ async def create_radar_scan_tasks(
                                     "keyword": keyword,
                                     "people_filter": "web_search",
                                     "search_type": "auto",
-                                    "max_results": 10,
+                                    "max_results": exa_max_results,
                                     "lookback_window": lookback_window,
                                     "lookback_days": lookback_days,
                                 },
@@ -1691,7 +2055,7 @@ async def create_radar_scan_tasks(
                                     "people_filter": "linkedin",
                                     "search_type": "auto",
                                     "include_domains": ["linkedin.com", "www.linkedin.com"],
-                                    "max_results": 10,
+                                    "max_results": exa_max_results,
                                     "lookback_window": lookback_window,
                                     "lookback_days": lookback_days,
                                 },
@@ -1709,7 +2073,7 @@ async def create_radar_scan_tasks(
                                     "keyword": keyword,
                                     "people_filter": "other",
                                     "search_type": "auto",
-                                    "max_results": 10,
+                                    "max_results": exa_max_results,
                                     "lookback_window": lookback_window,
                                     "lookback_days": lookback_days,
                                 },
