@@ -33,6 +33,7 @@ import type { PinnedItem } from '../types/pinned';
 import { toDomainTag } from '../navigation/domain-routing';
 import { fixturesEnabled, getFixtureTaskById } from '../lib/parity-fixtures';
 import { useBusinessAiAccess } from '../hooks/useBusinessAiAccess';
+import { FinanceArtifactPanel, isFinanceArtifact } from '../components/mobile/FinanceArtifactPanel';
 
 type R = RouteProp<RootStackParamList, 'ContextStudio'>;
 
@@ -43,8 +44,21 @@ type UiMessage = {
   artifacts?: ParsedArtifact[];
 };
 
+const LEGACY_CONTEXT_STUDIO_SYSTEM_PROMPT =
+  'Pinned context: this chat is scoped to the selected task. Ask for missing details and propose next actions.';
+
 function makeId(prefix: string) {
   return `${prefix}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+}
+
+function sanitizeContextStudioMessages(messages: UiMessage[]): UiMessage[] {
+  return messages.filter(
+    (message) =>
+      !(
+        message.role === 'system' &&
+        String(message.content || '').trim() === LEGACY_CONTEXT_STUDIO_SYSTEM_PROMPT
+      )
+  );
 }
 
 export function ContextStudioScreen() {
@@ -59,15 +73,7 @@ export function ContextStudioScreen() {
   const [task, setTask] = useState<Task | null>(null);
   const [taskError, setTaskError] = useState<string | null>(null);
 
-  const [messages, setMessages] = useState<UiMessage[]>(() => {
-    return [
-      {
-        id: makeId('system'),
-        role: 'system',
-        content: 'Pinned context: this chat is scoped to the selected task. Ask for missing details and propose next actions.',
-      },
-    ];
-  });
+  const [messages, setMessages] = useState<UiMessage[]>([]);
 
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
@@ -135,7 +141,7 @@ export function ContextStudioScreen() {
       if (!raw) return;
       const parsed = JSON.parse(raw) as { messages?: UiMessage[] };
       if (parsed.messages && Array.isArray(parsed.messages) && parsed.messages.length > 0) {
-        setMessages(parsed.messages);
+        setMessages(sanitizeContextStudioMessages(parsed.messages));
       }
     } catch {
       // ignore
@@ -144,7 +150,7 @@ export function ContextStudioScreen() {
 
   const persistConversation = useCallback(async (next: UiMessage[]) => {
     try {
-      await AsyncStorage.setItem(storageKey, JSON.stringify({ messages: next }));
+      await AsyncStorage.setItem(storageKey, JSON.stringify({ messages: sanitizeContextStudioMessages(next) }));
     } catch {
       // ignore
     }
@@ -348,14 +354,7 @@ export function ContextStudioScreen() {
             <TouchableOpacity
               style={styles.clearButton}
               onPress={async () => {
-                const reset: UiMessage[] = [
-                  {
-                    id: makeId('system'),
-                    role: 'system',
-                    content:
-                      'Pinned context: this chat is scoped to the selected task. Ask for missing details and propose next actions.',
-                  },
-                ];
+                const reset: UiMessage[] = [];
                 setMessages(reset);
                 await persistConversation(reset);
               }}
@@ -458,15 +457,26 @@ export function ContextStudioScreen() {
               style={[styles.bubble, m.role === 'user' ? styles.bubbleUser : styles.bubbleAssistant]}
             >
               <Text style={styles.bubbleRole}>{m.role === 'user' ? 'You' : m.role === 'assistant' ? 'Stimulir' : 'System'}</Text>
-              <Text style={styles.bubbleText}>{m.content}</Text>
+              {m.content ? <Text style={styles.bubbleText}>{m.content}</Text> : null}
 
               {m.artifacts && m.artifacts.length > 0 ? (
                 <View style={styles.artifacts}>
                   {m.artifacts.map((a) => (
-                    <TouchableOpacity key={a.identifier} style={styles.artifactCard} onPress={() => setOpenArtifact(a)}>
-                      <Text style={styles.artifactTitle} numberOfLines={1}>{a.title}</Text>
-                      <Text style={styles.artifactMeta} numberOfLines={1}>{a.type}</Text>
-                    </TouchableOpacity>
+                    isFinanceArtifact(a) ? (
+                      <TouchableOpacity
+                        key={a.identifier}
+                        style={styles.financeArtifactCard}
+                        onPress={() => setOpenArtifact(a)}
+                        activeOpacity={0.92}
+                      >
+                        <FinanceArtifactPanel artifact={a} compact />
+                      </TouchableOpacity>
+                    ) : (
+                      <TouchableOpacity key={a.identifier} style={styles.artifactCard} onPress={() => setOpenArtifact(a)}>
+                        <Text style={styles.artifactTitle} numberOfLines={1}>{a.title}</Text>
+                        <Text style={styles.artifactMeta} numberOfLines={1}>{a.type}</Text>
+                      </TouchableOpacity>
+                    )
                   ))}
                 </View>
               ) : null}
@@ -507,7 +517,11 @@ export function ContextStudioScreen() {
               <Text style={styles.modalCloseText}>Close</Text>
             </TouchableOpacity>
           </View>
-          {openArtifact?.type === 'text/markdown' ? (
+          {openArtifact && isFinanceArtifact(openArtifact) ? (
+            <ScrollView contentContainerStyle={styles.modalBody}>
+              <FinanceArtifactPanel artifact={openArtifact} />
+            </ScrollView>
+          ) : openArtifact?.type === 'text/markdown' ? (
             <ScrollView contentContainerStyle={styles.modalBody}>
               <Markdown style={markdownStyles}>{openArtifact?.content || ''}</Markdown>
             </ScrollView>
@@ -691,6 +705,13 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: 'rgba(51, 65, 85, 0.9)',
     backgroundColor: 'rgba(15, 23, 42, 0.6)',
+    padding: 10,
+  },
+  financeArtifactCard: {
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: 'rgba(51, 65, 85, 0.9)',
+    backgroundColor: 'rgba(15, 23, 42, 0.45)',
     padding: 10,
   },
   artifactTitle: { color: '#f8fafc', fontWeight: '900' },

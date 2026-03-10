@@ -42,6 +42,7 @@ import { useProfiles } from '../state/profile';
 import type { Task } from '../types/api';
 import { mapGrowthBoardCardToTask, mapLeadToGrowthBoardCard, mapSignalToGrowthBoardCard } from '../lib/growth-board-mapper';
 import { useBusinessAiAccess } from '../hooks/useBusinessAiAccess';
+import { FinanceArtifactPanel, isFinanceArtifact } from '../components/mobile/FinanceArtifactPanel';
 
 type Nav = NativeStackNavigationProp<RootStackParamList>;
 
@@ -1249,23 +1250,34 @@ export function ChatThreadScreen() {
                     {visibleArtifacts.length > 0 ? (
                       <View style={styles.inlineArtifacts}>
                         {visibleArtifacts.map((artifact, idx) => (
-                          <TouchableOpacity
-                            key={`${msg.id}-${artifact.identifier}-${idx}`}
-                            style={styles.inlineArtifactCard}
-                            onPress={() => setOpenArtifact(artifact)}
-                          >
-                            <View style={styles.inlineArtifactIcon}>
-                              <Icon name="file-text" size={14} color={colors.primary} />
-                            </View>
-                            <View style={styles.inlineArtifactBody}>
-                              <Text style={styles.inlineArtifactTitle} numberOfLines={1}>
-                                {String(artifact.title || artifact.identifier || 'Generated artifact')}
-                              </Text>
-                              <Text style={styles.inlineArtifactMeta} numberOfLines={1}>
-                                {String(artifact.type || 'text/markdown')}
-                              </Text>
-                            </View>
-                          </TouchableOpacity>
+                          isFinanceArtifact(artifact) ? (
+                            <TouchableOpacity
+                              key={`${msg.id}-${artifact.identifier}-${idx}`}
+                              style={styles.inlineFinanceArtifactCard}
+                              onPress={() => setOpenArtifact(artifact)}
+                              activeOpacity={0.92}
+                            >
+                              <FinanceArtifactPanel artifact={artifact} compact />
+                            </TouchableOpacity>
+                          ) : (
+                            <TouchableOpacity
+                              key={`${msg.id}-${artifact.identifier}-${idx}`}
+                              style={styles.inlineArtifactCard}
+                              onPress={() => setOpenArtifact(artifact)}
+                            >
+                              <View style={styles.inlineArtifactIcon}>
+                                <Icon name="file-text" size={14} color={colors.primary} />
+                              </View>
+                              <View style={styles.inlineArtifactBody}>
+                                <Text style={styles.inlineArtifactTitle} numberOfLines={1}>
+                                  {String(artifact.title || artifact.identifier || 'Generated artifact')}
+                                </Text>
+                                <Text style={styles.inlineArtifactMeta} numberOfLines={1}>
+                                  {String(artifact.type || 'text/markdown')}
+                                </Text>
+                              </View>
+                            </TouchableOpacity>
+                          )
                         ))}
                       </View>
                     ) : null}
@@ -1439,7 +1451,11 @@ export function ChatThreadScreen() {
                   </TouchableOpacity>
                 </View>
 
-                {openArtifact?.type === 'text/markdown' ? (
+                {openArtifact && isFinanceArtifact(openArtifact) ? (
+                  <ScrollView style={styles.artifactModalScroll} contentContainerStyle={styles.artifactModalBody}>
+                    <FinanceArtifactPanel artifact={openArtifact} />
+                  </ScrollView>
+                ) : openArtifact?.type === 'text/markdown' ? (
                   <ScrollView style={styles.artifactModalScroll} contentContainerStyle={styles.artifactModalBody}>
                     <Markdown style={artifactMarkdownStyles}>{openArtifact?.content || ''}</Markdown>
                   </ScrollView>
@@ -1622,6 +1638,13 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     paddingHorizontal: spacing.sm,
     gap: spacing.sm,
+  },
+  inlineFinanceArtifactCard: {
+    borderRadius: radii.md,
+    borderWidth: 1,
+    borderColor: colors.borderSoft,
+    backgroundColor: colors.card,
+    padding: spacing.sm,
   },
   inlineArtifactIcon: {
     width: 28,

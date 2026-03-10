@@ -164,7 +164,10 @@ def test_finance_oauth_start_attio_returns_authorize_url():
         patch.object(finance_oauth.settings, "BACKEND_PUBLIC_ORIGIN", "http://localhost:8000", create=True),
         TestClient(app) as client,
     ):
-        response = client.post(f"/api/v1/finance-oauth/{business_profile_id}/attio/start")
+        response = client.post(
+            f"/api/v1/finance-oauth/{business_profile_id}/attio/start",
+            json={"redirect_uri": "stimulir://integrations/callback"},
+        )
 
     assert response.status_code == 200
     body = response.json()
@@ -177,6 +180,7 @@ def test_finance_oauth_start_attio_returns_authorize_url():
     assert isinstance(added_state, FinanceOAuthState)
     assert added_state.provider == "attio"
     assert added_state.business_profile_id == business_profile_id
+    assert added_state.redirect_uri == "stimulir://integrations/callback"
 
 
 def test_finance_oauth_start_stripe_returns_authorize_url():
@@ -248,6 +252,7 @@ def test_finance_oauth_callback_attio_persists_connection_and_redirects():
         provider="attio",
         business_profile_id=business_profile_id,
         created_by=owner_user_id,
+        redirect_uri="stimulir://integrations/callback?source=finance_oauth",
     )
 
     with (
@@ -288,6 +293,7 @@ def test_finance_oauth_callback_attio_persists_connection_and_redirects():
 
     assert response.status_code in {302, 307}
     location = response.headers["location"]
+    assert location.startswith("stimulir://integrations/callback?")
     assert "provider=attio" in location
     assert "source=finance_oauth" in location
     assert "status=success" in location
@@ -323,6 +329,7 @@ def test_finance_oauth_callback_stripe_persists_connection_and_redirects():
         provider="stripe",
         business_profile_id=business_profile_id,
         created_by=owner_user_id,
+        redirect_uri="stimulir://integrations/callback",
     )
 
     with (
@@ -371,6 +378,7 @@ def test_finance_oauth_callback_stripe_persists_connection_and_redirects():
 
     assert response.status_code in {302, 307}
     location = response.headers["location"]
+    assert location.startswith("stimulir://integrations/callback?")
     assert "provider=stripe" in location
     assert "source=finance_oauth" in location
     assert "status=success" in location

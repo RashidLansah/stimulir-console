@@ -32,7 +32,7 @@ export function useNativeDeepLinks(params: {
 
   const routeUrl = useCallback(
     async (url: string) => {
-      if (!url || url.startsWith('stimulir://auth/callback')) return;
+      if (!url || url.startsWith('stimulir://auth/callback') || url.startsWith('stimulir://integrations/callback')) return;
       const parsed = parseDeepLink(url);
       if (!parsed) return;
 
@@ -92,10 +92,9 @@ export function useNativeDeepLinks(params: {
       }
       if (parsed.kind === 'context') {
         await setOpsDomain(parsed.opsDomain);
-        navigationRef.navigate('TaskDetail', {
+        navigationRef.navigate('ContextStudio', {
           taskId: parsed.taskId,
           opsDomain: parsed.opsDomain,
-          focusAsk: true,
         });
         return;
       }

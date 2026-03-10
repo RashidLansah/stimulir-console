@@ -1,6 +1,6 @@
 # Native Mobile Parity Spec (iOS)
 
-This spec defines exact parity requirements between native iOS and mobile webview for Home + Task Detail.
+This spec defines exact parity requirements between native iOS and mobile webview for Home, Task Detail, Context Studio, and Business Profile integrations.
 
 Source-of-truth order:
 1. Figma node/screenshot
@@ -100,11 +100,59 @@ Notes:
 - Keep ask bar + tools sheet
 - Keep confidence block and extracted data hierarchy consistent with Figma mobile visual order
 
+## Context Studio Parity Checklist
+
+### Routing and deep links
+- Native `ContextStudio` must be registered in the root stack.
+- `stimulir://context/{id}` and `/mobile/{domain}/context/{id}` must land in native Context Studio, not Task Detail.
+- Finance home swipe/context actions and notification context links must open native Context Studio.
+
+### Prompt and context contract
+- Context Studio must not seed a local hardcoded system prompt as the source of behavior.
+- The request must send structured pinned task + pinned items context to the backend and let prompt assembly/personality engineering drive the response.
+- Context Studio clear/reset must preserve the pinned task chrome while clearing the conversation transcript.
+
+### Artifact rendering
+- `application/vnd.stimulir.finance+json` must render natively for:
+  - KPI cards
+  - chart cards
+  - timeline cards
+  - approval / action state cards
+- Finance artifacts must render inline in the thread and in the artifact detail sheet.
+- Generic markdown/html artifacts must continue to render correctly.
+
+## Business Profile Integrations Parity Checklist
+
+### Section structure
+- Native integrations tab must expose:
+  - `CRM Integration`
+  - `Revenue Integration`
+  - existing mail integrations
+  - existing MCP integrations for Overlord
+- CRM and Revenue are separate slots; they may coexist.
+- Providers in the same slot are mutually exclusive.
+
+### Finance OAuth
+- Native business integrations must use the business `finance-oauth` endpoints for Attio and Stripe.
+- Connect/disconnect actions must refresh native connection state after the browser auth flow returns.
+- Connection state must surface:
+  - provider status
+  - preview label
+  - business scope
+  - connected workspace/account metadata when available
+
+### Provider rules
+- `Attio` belongs to the CRM slot.
+- `Stripe` belongs to the Revenue slot.
+- Owner-only control for business-scoped finance OAuth must be enforced in the native UI.
+
 ## Screenshot Baseline Manifest
 
 Naming convention:
 - `home-{domain}-{mode}-{state}-{device}.png`
 - `task-detail-{domain}-{entity}-{state}-{device}.png`
+- `context-studio-{domain}-{state}-{device}.png`
+- `integrations-{state}-{device}.png`
 - `sheet-{name}-{domain}-{device}.png`
 
 Examples:
@@ -112,6 +160,8 @@ Examples:
 - `home-engineering-board-backlog-iphone15.png`
 - `home-growth-list-signals-iphone15.png`
 - `task-detail-growth-growth-signal-default-iphone15.png`
+- `context-studio-finance-dashboard-iphone15.png`
+- `integrations-business-profile-iphone15.png`
 - `sheet-business-finance-iphone15.png`
 - `sheet-filter-finance-iphone15.png`
 
@@ -128,10 +178,11 @@ npm run parity:diff -- ./parity-artifacts/figma ./parity-artifacts/ios ./parity-
 
 ## Release Gates
 
-1. Home/Task flows verified for finance, engineering, growth.
+1. Home/Task/Context Studio flows verified for finance, engineering, growth.
 2. No `limit=100` truncation path in Home loading.
-3. Screenshot diff under approved threshold for baseline set.
-4. Deep links remain stable:
+3. Native business profile integrations verified for Attio and Stripe connect/disconnect state.
+4. Screenshot diff under approved threshold for baseline set.
+5. Deep links remain stable:
    - `stimulir://ops/{domain}`
    - `stimulir://task/{id}`
    - `stimulir://context/{id}`

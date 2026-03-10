@@ -2,6 +2,7 @@ import { fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { TaskValidationChatBar } from './TaskValidationChatBar';
 import type { Task } from './TaskCard';
+import { ToastProvider } from '@/components/ui/toaster';
 
 function makeTask(overrides: Partial<Task> = {}): Task {
   return {
@@ -25,27 +26,29 @@ function renderChatBar(inputTask?: Task | null) {
   const onError = vi.fn();
 
   render(
-    <TaskValidationChatBar
-      opsDomain="finance"
-      viewMode="swipe"
-      currentTask={task}
-      selectedTask={task}
-      visibleTasks={task ? [task] : []}
-      laneCounts={{
-        pending: 1,
-        needs_context: 0,
-        approved: 0,
-        rejected: 0,
-        leased: 0,
-        failed: 0,
-      }}
-      onApprove={onApprove}
-      onReject={onReject}
-      onSkip={onSkip}
-      onContext={onContext}
-      onAsk={onAsk}
-      onError={onError}
-    />
+    <ToastProvider>
+      <TaskValidationChatBar
+        opsDomain="finance"
+        viewMode="swipe"
+        currentTask={task}
+        selectedTask={task}
+        visibleTasks={task ? [task] : []}
+        laneCounts={{
+          pending: 1,
+          needs_context: 0,
+          approved: 0,
+          rejected: 0,
+          leased: 0,
+          failed: 0,
+        }}
+        onApprove={onApprove}
+        onReject={onReject}
+        onSkip={onSkip}
+        onContext={onContext}
+        onAsk={onAsk}
+        onError={onError}
+      />
+    </ToastProvider>
   );
 }
 

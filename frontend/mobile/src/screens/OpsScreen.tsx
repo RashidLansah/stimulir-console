@@ -603,7 +603,7 @@ export function OpsScreen() {
       }
 
       if (direction === 'down') {
-        navigation.navigate('TaskDetail', { taskId: task.id, opsDomain, focusAsk: true });
+        navigation.navigate('ContextStudio', { taskId: task.id, opsDomain });
         resetSwipeCard();
         return;
       }

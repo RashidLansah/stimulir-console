@@ -12,6 +12,9 @@ vi.mock('@/lib/hooks/useAgentChat', () => ({
     isLoading: false,
     isStreaming: false,
     error: null,
+    pendingActions: [],
+    executeAction: vi.fn(async () => ({ ok: true })),
+    dismissAction: vi.fn(async () => ({ ok: true })),
     sendMessage: vi.fn(),
     createSession: vi.fn(async () => ({ id: 'sess-1' })),
     loadSession: vi.fn(async () => ({})),
@@ -39,6 +42,16 @@ vi.mock('@/lib/stores/context-studio-store', () => ({
 vi.mock('@/lib/auth/auth-context', () => ({
   useAuth: vi.fn(() => ({
     user: { email: 'user@example.com', user_metadata: { full_name: 'Test User' } },
+  })),
+}));
+
+vi.mock('@/lib/business-context', () => ({
+  useBusiness: vi.fn(() => ({
+    activeProfile: { id: '24c7a1f8-485e-4053-ad69-5adacc95e6d1', name: 'Acme Corporation' },
+    profiles: [{ id: '24c7a1f8-485e-4053-ad69-5adacc95e6d1', name: 'Acme Corporation' }],
+    loading: false,
+    setActiveProfile: vi.fn(),
+    refreshProfiles: vi.fn(async () => undefined),
   })),
 }));
 

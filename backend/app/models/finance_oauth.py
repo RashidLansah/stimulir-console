@@ -36,6 +36,7 @@ class FinanceOAuthState(Base):
         nullable=True,
         index=True,
     )
+    redirect_uri = Column(String(1024), nullable=True)
     expires_at = Column(
         DateTime,
         nullable=False,

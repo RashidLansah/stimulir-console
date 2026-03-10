@@ -263,6 +263,29 @@ export interface IntegrationConnection {
   source?: 'nango' | 'tool_accounting' | 'truelayer' | 'finance_oauth' | string;
 }
 
+export interface FinanceOAuthConnection {
+  id: string;
+  business_profile_id: string;
+  provider: 'attio' | 'stripe' | string;
+  status: 'active' | 'expired' | 'error' | 'disconnected' | string;
+  enabled: boolean;
+  scopes: string[];
+  owner_user_id?: string | null;
+  external_account_id?: string | null;
+  external_account_name?: string | null;
+  external_workspace_id?: string | null;
+  external_workspace_name?: string | null;
+  is_livemode?: boolean | null;
+  access_token_expires_at?: string | null;
+  refresh_token_expires_at?: string | null;
+  last_validated_at?: string | null;
+  last_error?: string | null;
+  connected_at?: string | null;
+  disconnected_at?: string | null;
+  updated_at?: string | null;
+  metadata?: Record<string, unknown>;
+}
+
 export type EngineeringIntegrationProvider = 'github_mcp' | 'linear_mcp' | 'notion_mcp';
 
 export interface EngineeringIntegrationConfig {

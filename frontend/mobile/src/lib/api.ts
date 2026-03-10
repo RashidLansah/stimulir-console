@@ -10,6 +10,7 @@ import type {
   BusinessProfileStats,
   EngineeringIntegrationConfig,
   EngineeringIntegrationProvider,
+  FinanceOAuthConnection,
   GrowthICP,
   GrowthLead,
   GrowthPlaybook,
@@ -1110,6 +1111,38 @@ export async function fetchIntegrations(params?: {
   qs.set('scope', params?.scope || 'mine');
   const suffix = qs.toString() ? `?${qs.toString()}` : '';
   return authFetch(`/api/v1/integrations${suffix}`);
+}
+
+export async function fetchFinanceOAuthConnections(params: {
+  businessProfileId: string;
+  provider?: 'attio' | 'stripe';
+}): Promise<FinanceOAuthConnection[]> {
+  const qs = new URLSearchParams();
+  if (params.provider) qs.set('provider', params.provider);
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  return authFetch(`/api/v1/finance-oauth/${encodeURIComponent(params.businessProfileId)}/connections${suffix}`);
+}
+
+export async function startFinanceOAuth(params: {
+  businessProfileId: string;
+  provider: 'attio' | 'stripe';
+  redirectUri?: string;
+}): Promise<{ auth_url: string; state: string }> {
+  return authFetch(`/api/v1/finance-oauth/${encodeURIComponent(params.businessProfileId)}/${encodeURIComponent(params.provider)}/start`, {
+    method: 'POST',
+    body: JSON.stringify({
+      redirect_uri: params.redirectUri,
+    }),
+  });
+}
+
+export async function disconnectFinanceOAuth(params: {
+  businessProfileId: string;
+  provider: 'attio' | 'stripe';
+}): Promise<FinanceOAuthConnection> {
+  return authFetch(`/api/v1/finance-oauth/${encodeURIComponent(params.businessProfileId)}/connections/${encodeURIComponent(params.provider)}`, {
+    method: 'DELETE',
+  });
 }
 
 export async function connectIntegration(params: {

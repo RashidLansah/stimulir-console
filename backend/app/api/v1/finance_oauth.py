@@ -4,7 +4,7 @@ import logging
 import secrets
 from datetime import datetime, timezone
 from typing import Any, Literal, Optional
-from urllib.parse import urlencode
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
@@ -58,6 +58,10 @@ SLOT_PROVIDERS: dict[str, tuple[str, ...]] = {
 class OAuthStartResponse(BaseModel):
     auth_url: str
     state: str
+
+
+class OAuthStartRequest(BaseModel):
+    redirect_uri: str | None = Field(default=None, max_length=1024)
 
 
 class FinanceOAuthConnectionOut(BaseModel):
@@ -137,6 +141,62 @@ def _frontend_callback_redirect(
     if error:
         params["error"] = error[:200]
     return f"{origin}/integrations/callback?{urlencode(params)}"
+
+
+def _is_allowed_post_auth_redirect(redirect_uri: str | None) -> bool:
+    target = str(redirect_uri or "").strip()
+    if not target:
+        return False
+    try:
+        parsed = urlparse(target)
+    except Exception:
+        return False
+    if parsed.scheme == "stimulir":
+        return True
+    if parsed.scheme not in {"http", "https"}:
+        return False
+    allowed_origin = (getattr(settings, "CONSOLE_PUBLIC_ORIGIN", "") or "").strip().rstrip("/")
+    if not allowed_origin:
+        return False
+    try:
+        allowed = urlparse(allowed_origin)
+    except Exception:
+        return False
+    return parsed.scheme == allowed.scheme and parsed.netloc == allowed.netloc
+
+
+def _redirect_with_params(base_url: str, params: dict[str, str]) -> str:
+    parsed = urlparse(base_url)
+    query = dict(parse_qsl(parsed.query, keep_blank_values=True))
+    query.update({key: value for key, value in params.items() if value})
+    return urlunparse(parsed._replace(query=urlencode(query)))
+
+
+def _post_auth_redirect(
+    provider: str,
+    *,
+    ok: bool,
+    business_profile_id: UUID | str | None = None,
+    error: Optional[str] = None,
+    redirect_uri: str | None = None,
+) -> str:
+    params = {
+        "provider": provider,
+        "source": "finance_oauth",
+        "status": "success" if ok else "error",
+    }
+    if business_profile_id:
+        params["business_profile_id"] = str(business_profile_id)
+    if error:
+        params["error"] = error[:200]
+    if _is_allowed_post_auth_redirect(redirect_uri):
+        return _redirect_with_params(str(redirect_uri), params)
+    return _frontend_callback_redirect(
+        provider,
+        ok=ok,
+        business_profile_id=business_profile_id,
+        error=error,
+    )
 
 
 def _split_scopes(raw_scope: Any) -> list[str]:
@@ -417,6 +477,7 @@ async def start_finance_oauth(
     business_profile_id: UUID,
     provider: Provider,
     request: Request,
+    payload: OAuthStartRequest | None = None,
     x_business_profile_id: str | None = Header(default=None, alias="X-Business-Profile-Id"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user),
@@ -443,6 +504,7 @@ async def start_finance_oauth(
         provider=provider,
         business_profile_id=resolved_business_profile_id,
         created_by=created_by,
+        redirect_uri=(payload.redirect_uri.strip() if payload and payload.redirect_uri else None),
     )
     db.add(row)
     await db.commit()
@@ -475,32 +537,46 @@ async def finance_oauth_callback(
     db: AsyncSession = Depends(get_db),
 ):
     if error:
+        redirect_uri = None
+        business_profile_id: UUID | None = None
+        if state:
+            try:
+                oauth_state = await _consume_state(db, provider, state)
+                redirect_uri = oauth_state.redirect_uri
+                business_profile_id = oauth_state.business_profile_id
+            except Exception:
+                redirect_uri = None
         return RedirectResponse(
-            _frontend_callback_redirect(
+            _post_auth_redirect(
                 provider,
                 ok=False,
+                business_profile_id=business_profile_id,
                 error=error_description or error,
+                redirect_uri=redirect_uri,
             )
         )
     if not code:
-        return RedirectResponse(_frontend_callback_redirect(provider, ok=False, error="missing_code"))
+        return RedirectResponse(_post_auth_redirect(provider, ok=False, error="missing_code"))
 
     business_profile_id: UUID | None = None
+    redirect_uri: str | None = None
     try:
         oauth_state = await _consume_state(db, provider, state or "")
         business_profile_id = oauth_state.business_profile_id
         owner_user_id = oauth_state.created_by
+        redirect_uri = oauth_state.redirect_uri
         if not owner_user_id:
             return RedirectResponse(
-                _frontend_callback_redirect(
+                _post_auth_redirect(
                     provider,
                     ok=False,
                     business_profile_id=business_profile_id,
                     error="invalid_state_owner",
+                    redirect_uri=redirect_uri,
                 )
             )
     except Exception as exc:
-        return RedirectResponse(_frontend_callback_redirect(provider, ok=False, error=str(exc)))
+        return RedirectResponse(_post_auth_redirect(provider, ok=False, error=str(exc)))
 
     try:
         await _ensure_slot_available(
@@ -598,39 +674,43 @@ async def finance_oauth_callback(
     except AttioOAuthError as exc:
         logger.warning("Attio OAuth callback failed: %s", exc.message)
         return RedirectResponse(
-            _frontend_callback_redirect(
+            _post_auth_redirect(
                 provider,
                 ok=False,
                 business_profile_id=business_profile_id,
                 error=exc.message,
+                redirect_uri=redirect_uri,
             )
         )
     except StripeConnectOAuthError as exc:
         logger.warning("Stripe Connect OAuth callback failed: %s", exc.message)
         return RedirectResponse(
-            _frontend_callback_redirect(
+            _post_auth_redirect(
                 provider,
                 ok=False,
                 business_profile_id=business_profile_id,
                 error=exc.message,
+                redirect_uri=redirect_uri,
             )
         )
     except Exception as exc:
         logger.exception("Unexpected finance OAuth callback failure for %s", provider)
         return RedirectResponse(
-            _frontend_callback_redirect(
+            _post_auth_redirect(
                 provider,
                 ok=False,
                 business_profile_id=business_profile_id,
                 error=str(exc),
+                redirect_uri=redirect_uri,
             )
         )
 
     return RedirectResponse(
-        _frontend_callback_redirect(
+        _post_auth_redirect(
             provider,
             ok=True,
             business_profile_id=business_profile_id,
+            redirect_uri=redirect_uri,
         )
     )
 

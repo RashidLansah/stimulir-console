@@ -29,11 +29,13 @@ import {
   connectIntegration,
   completeIntegrationCallback,
   createBusinessProfile,
+  disconnectFinanceOAuth,
   disconnectMailOAuth,
   extendTrueLayerIntegration,
   disconnectIntegration,
   fetchBillingCustomer,
   fetchBillingProducts,
+  fetchFinanceOAuthConnections,
   fetchEngineeringIntegrations,
   fetchAdminIntegrationProviderToggles,
   fetchBusinessAiAccess,
@@ -49,6 +51,7 @@ import {
   removeBusinessProfileMember,
   resyncIntegration,
   startEngineeringOAuth,
+  startFinanceOAuth,
   syncEngineeringLinear,
   startMailOAuth,
   updateIntegration,
@@ -81,6 +84,7 @@ import type {
   BusinessProfileStats,
   EngineeringIntegrationConfig,
   EngineeringIntegrationProvider,
+  FinanceOAuthConnection,
   IntegrationConnection,
   IntegrationProvider,
 } from '../types/api';
@@ -91,6 +95,9 @@ type ScreenRoute = RouteProp<MoreStackParamList, 'ManageProfiles'>;
 type EditorMode = 'create' | 'edit';
 type EditorTab = 'general' | 'team' | 'integrations' | 'vendors' | 'workflows' | 'patterns';
 type ProfileViewTab = 'overview' | 'billing';
+type BusinessOpsProvider = 'attio' | 'stripe';
+
+WebBrowser.maybeCompleteAuthSession();
 
 const PRO_MONTHLY_PRODUCT_ID = 'pro';
 const PRO_ANNUAL_PRODUCT_ID = 'pro-annual';
@@ -151,6 +158,7 @@ interface PlatformProviderToggleState {
   provider: string;
   enabled: boolean;
   is_preview: boolean;
+  superadmin_only?: boolean;
 }
 
 const ACCOUNTING_PROVIDER_META: Record<string, { blurb: string }> = {
@@ -172,6 +180,28 @@ const MAIL_PROVIDER_META: Record<MailProvider, { label: string; blurb: string; p
   outlook: { label: 'Outlook', blurb: 'Mailbox sync, attachment capture and ingestion triggers', preview: true },
 };
 
+const BUSINESS_OPS_PROVIDER_META: Record<
+  BusinessOpsProvider,
+  { label: string; blurb: string; preview: boolean; enabled: boolean; slot: 'crm' | 'revenue'; slotLabel: string }
+> = {
+  attio: {
+    label: 'Attio',
+    blurb: 'Business CRM workspace sync for customer context and operating signals',
+    preview: false,
+    enabled: true,
+    slot: 'crm',
+    slotLabel: 'CRM',
+  },
+  stripe: {
+    label: 'Stripe',
+    blurb: 'Business billing and payments context via Stripe Connect OAuth',
+    preview: true,
+    enabled: true,
+    slot: 'revenue',
+    slotLabel: 'Revenue',
+  },
+};
+
 const MCP_ITEMS: Array<{ key: McpProvider; label: string; blurb: string; domains: string[] }> = [
   { key: 'github_mcp', label: 'GitHub', blurb: 'Repos and pull requests', domains: ['engineering'] },
   { key: 'linear_mcp', label: 'Linear', blurb: 'Issues and project workflow', domains: ['engineering'] },
@@ -183,6 +213,8 @@ const PROVIDER_LOGO_URI: Record<string, string> = {
   quickbooks: 'https://console.stimulir.com/assets/integrations/quickbooks.svg',
   free_agent: 'https://console.stimulir.com/assets/integrations/free-agent.svg',
   truelayer: 'https://console.stimulir.com/assets/integrations/truelayer.png',
+  attio: 'https://console.stimulir.com/assets/integrations/attio.svg',
+  stripe: 'https://console.stimulir.com/assets/integrations/stripe.svg',
   gmail: 'https://console.stimulir.com/assets/integrations/gmail.svg',
   outlook: 'https://console.stimulir.com/assets/integrations/outlook.svg',
 };
@@ -193,6 +225,50 @@ async function openInAppAuthUrl(url: string): Promise<void> {
   await WebBrowser.openBrowserAsync(target, {
     controlsColor: colors.primary,
   });
+}
+
+function makeFinanceOAuthRedirectUri(params: {
+  businessProfileId: string;
+  provider: BusinessOpsProvider;
+}): string {
+  const search = new URLSearchParams({
+    source: 'finance_oauth',
+    provider: params.provider,
+    business_profile_id: params.businessProfileId,
+  });
+  return `stimulir://integrations/callback?${search.toString()}`;
+}
+
+function parseFinanceOAuthCallback(url: string): {
+  status?: string;
+  error?: string;
+} {
+  try {
+    const parsed = new URL(url);
+    return {
+      status: parsed.searchParams.get('status') || undefined,
+      error: parsed.searchParams.get('error') || undefined,
+    };
+  } catch {
+    return {};
+  }
+}
+
+async function openInAppAuthSession(
+  url: string,
+  redirectUri: string,
+): Promise<{ type: 'success'; url: string } | { type: 'cancel' }> {
+  const target = String(url || '').trim();
+  const redirectTarget = String(redirectUri || '').trim();
+  if (!target) throw new Error('Missing OAuth URL');
+  if (!redirectTarget) throw new Error('Missing OAuth redirect URI');
+  const result = await WebBrowser.openAuthSessionAsync(target, redirectTarget, {
+    preferEphemeralSession: true,
+  });
+  if (result.type !== 'success' || !result.url) {
+    return { type: 'cancel' };
+  }
+  return { type: 'success', url: result.url };
 }
 
 function isTrueLayerConsentExpiringSoon(consentExpiresAt?: string | null): boolean {
@@ -1496,10 +1572,12 @@ function BusinessProfileEditorModal({
   const [integrationProviders, setIntegrationProviders] = useState<IntegrationProvider[]>([]);
   const [platformProviderToggles, setPlatformProviderToggles] = useState<Record<string, PlatformProviderToggleState>>({});
   const [accountingIntegrations, setAccountingIntegrations] = useState<IntegrationConnection[]>([]);
+  const [businessOpsIntegrations, setBusinessOpsIntegrations] = useState<FinanceOAuthConnection[]>([]);
   const [loadingIntegrations, setLoadingIntegrations] = useState(false);
   const [syncingIntegration, setSyncingIntegration] = useState(false);
   const [updatingSyncIntegrationId, setUpdatingSyncIntegrationId] = useState<string | null>(null);
   const [connectingIntegration, setConnectingIntegration] = useState(false);
+  const [connectingBusinessOpsProvider, setConnectingBusinessOpsProvider] = useState<BusinessOpsProvider | null>(null);
   const [connectingMailProvider, setConnectingMailProvider] = useState<MailProvider | null>(null);
   const [mailStatuses, setMailStatuses] = useState<Record<MailProvider, MailOAuthStatus>>({
     gmail: { status: 'not_connected', connected_email: null, owner_user_id: null, owner_email: null, ownership_scope: 'user' },
@@ -1588,10 +1666,12 @@ function BusinessProfileEditorModal({
     setIntegrationProviders([]);
     setPlatformProviderToggles({});
     setAccountingIntegrations([]);
+    setBusinessOpsIntegrations([]);
     setLoadingIntegrations(false);
     setSyncingIntegration(false);
     setUpdatingSyncIntegrationId(null);
     setConnectingIntegration(false);
+    setConnectingBusinessOpsProvider(null);
     setConnectingMailProvider(null);
     setMailStatuses({
       gmail: { status: 'not_connected', connected_email: null, owner_user_id: null, owner_email: null, ownership_scope: 'user' },
@@ -1644,10 +1724,13 @@ function BusinessProfileEditorModal({
         .finally(() => setLoadingStats(false));
     }
 
+    if (activeTab === 'integrations' || activeTab === 'workflows') {
+      void loadCurrentMemberRole();
+    }
+
     if (activeTab === 'workflows') {
       void loadAiWorkspaceAccessData();
       void loadAuditSettingsData();
-      void loadCurrentMemberRole();
     }
   }, [activeTab, isCreating, profile?.id, stats, user?.email, user?.id, visible]);
 
@@ -1708,6 +1791,7 @@ function BusinessProfileEditorModal({
             provider,
             enabled: Boolean((row as any)?.enabled),
             is_preview: Boolean((row as any)?.is_preview),
+            superadmin_only: Boolean((row as any)?.superadmin_only),
           };
         }
         setPlatformProviderToggles(next);
@@ -1723,6 +1807,41 @@ function BusinessProfileEditorModal({
       return [];
     } finally {
       setLoadingIntegrations(false);
+    }
+  };
+
+  const loadBusinessOpsIntegrationData = async (): Promise<FinanceOAuthConnection[]> => {
+    if (!profile?.id) return [];
+    if (fixturesEnabled) {
+      const fixtureRows: FinanceOAuthConnection[] = [
+        {
+          id: 'fixture-attio-business-oauth',
+          business_profile_id: profile.id,
+          provider: 'attio',
+          status: 'active',
+          enabled: true,
+          scopes: ['records:read', 'tasks:write'],
+          owner_user_id: 'fixture-user',
+          external_workspace_id: 'workspace_fixture',
+          external_workspace_name: 'Attio Demo Workspace',
+          connected_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+          metadata: {},
+        },
+      ];
+      setBusinessOpsIntegrations(fixtureRows);
+      return fixtureRows;
+    }
+    try {
+      const rows = await fetchFinanceOAuthConnections({ businessProfileId: profile.id });
+      const nextRows = Array.isArray(rows) ? rows : [];
+      setBusinessOpsIntegrations(nextRows);
+      return nextRows;
+    } catch (error: any) {
+      const message = typeof error?.message === 'string' ? error.message : 'Unable to load business integrations';
+      Alert.alert('Unable to load business integrations', message);
+      setBusinessOpsIntegrations([]);
+      return [];
     }
   };
 
@@ -1971,6 +2090,7 @@ function BusinessProfileEditorModal({
   useEffect(() => {
     if (!visible || isCreating || activeTab !== 'integrations' || !profile?.id) return;
     void loadIntegrationData();
+    void loadBusinessOpsIntegrationData();
     void loadMailIntegrationData();
     void loadMcpIntegrationData();
   }, [activeTab, isCreating, profile?.id, visible, isOverlord]);
@@ -1990,14 +2110,58 @@ function BusinessProfileEditorModal({
     return { label: 'Not Connected', dotColor: colors.mutedForeground };
   };
 
+  const getBusinessOpsIntegration = (providerKey: BusinessOpsProvider): FinanceOAuthConnection | null => {
+    return (
+      businessOpsIntegrations.find(
+        (row) => row.provider === providerKey && row.status !== 'disconnected'
+      ) || null
+    );
+  };
+
+  const getBusinessOpsProviderStatus = (connection: FinanceOAuthConnection | null) => {
+    if (connection) {
+      if (connection.status === 'error') return { label: 'Error', dotColor: colors.reject };
+      if (connection.status === 'expired') return { label: 'Needs Re-auth', dotColor: colors.warning };
+      return { label: 'Connected', dotColor: colors.success };
+    }
+    return { label: 'Not connected', dotColor: colors.mutedForeground };
+  };
+
+  const getBusinessOpsProviderAvailability = (provider: BusinessOpsProvider) => {
+    const meta = BUSINESS_OPS_PROVIDER_META[provider];
+    const providerToggle = platformProviderToggles[provider];
+    const isPreview = providerToggle?.is_preview ?? meta.preview;
+    const superadminOnly = Boolean(providerToggle?.superadmin_only);
+    const providerEnabled = providerToggle?.enabled ?? meta.enabled;
+    const providerAccessible = providerEnabled && (!superadminOnly || isOverlord);
+    return {
+      isPreview,
+      superadminOnly,
+      providerEnabled,
+      providerAccessible,
+    };
+  };
+
+  const getConflictingBusinessOpsIntegration = (providerKey: BusinessOpsProvider): FinanceOAuthConnection | null => {
+    const targetSlot = BUSINESS_OPS_PROVIDER_META[providerKey].slot;
+    return (
+      businessOpsIntegrations.find(
+        (row) =>
+          row.provider !== providerKey &&
+          row.status !== 'disconnected' &&
+          BUSINESS_OPS_PROVIDER_META[row.provider as BusinessOpsProvider]?.slot === targetSlot
+      ) || null
+    );
+  };
+
   const accountingProviders = integrationProviders.filter((provider) => {
     const source = provider.source || 'nango';
-    return provider.key !== 'truelayer' && source !== 'truelayer';
+    return provider.key !== 'truelayer' && source !== 'truelayer' && source !== 'finance_oauth';
   });
 
   const bankProviders = integrationProviders.filter((provider) => {
     const source = provider.source || 'nango';
-    return provider.key === 'truelayer' || source === 'truelayer';
+    return (provider.key === 'truelayer' || source === 'truelayer') && source !== 'finance_oauth';
   });
 
   const isMailConnectedForCurrentUser = (mailStatus: MailOAuthStatus | null | undefined): boolean => {
@@ -2124,6 +2288,104 @@ function BusinessProfileEditorModal({
     } finally {
       setConnectingIntegration(false);
     }
+  };
+
+  const connectBusinessOpsProvider = async (provider: BusinessOpsProvider) => {
+    if (!profile?.id) return;
+    if (fixturesEnabled) {
+      Alert.alert('Fixture mode', 'Business OAuth is disabled in fixture mode.');
+      return;
+    }
+
+    const conflictingConnection = getConflictingBusinessOpsIntegration(provider);
+    if (conflictingConnection) {
+      const conflictingLabel =
+        BUSINESS_OPS_PROVIDER_META[conflictingConnection.provider as BusinessOpsProvider]?.label ||
+        conflictingConnection.provider;
+      Alert.alert(
+        'Provider already in use',
+        `${conflictingLabel} already occupies this ${BUSINESS_OPS_PROVIDER_META[provider].slotLabel.toLowerCase()} slot.`,
+      );
+      return;
+    }
+
+    setConnectingBusinessOpsProvider(provider);
+    try {
+      const redirectUri = makeFinanceOAuthRedirectUri({
+        businessProfileId: profile.id,
+        provider,
+      });
+      const result = await startFinanceOAuth({
+        businessProfileId: profile.id,
+        provider,
+        redirectUri,
+      });
+      const authUrl = String((result as any)?.auth_url || '').trim();
+      if (!authUrl) {
+        throw new Error(`No auth URL returned for ${BUSINESS_OPS_PROVIDER_META[provider].label}`);
+      }
+      const authResult = await openInAppAuthSession(authUrl, redirectUri);
+      if (authResult.type !== 'success') {
+        return;
+      }
+      const callback = parseFinanceOAuthCallback(authResult.url);
+      if (callback.status === 'error') {
+        throw new Error(callback.error || `Failed to connect ${BUSINESS_OPS_PROVIDER_META[provider].label}`);
+      }
+      const rows = await loadBusinessOpsIntegrationData();
+      const connected = rows.find((row) => row.provider === provider && row.status !== 'disconnected');
+      if (connected) {
+        Alert.alert('Connected', `${BUSINESS_OPS_PROVIDER_META[provider].label} connected. Status refreshed.`);
+      } else {
+        Alert.alert(
+          'OAuth complete',
+          `${BUSINESS_OPS_PROVIDER_META[provider].label} OAuth finished. Status refreshed and awaiting connection confirmation.`,
+        );
+      }
+    } catch (error: any) {
+      const message = typeof error?.message === 'string'
+        ? error.message
+        : `Failed to start ${BUSINESS_OPS_PROVIDER_META[provider].label} OAuth`;
+      Alert.alert('Connect failed', message);
+    } finally {
+      setConnectingBusinessOpsProvider(null);
+    }
+  };
+
+  const disconnectBusinessOpsProvider = async (
+    provider: BusinessOpsProvider,
+    connection: FinanceOAuthConnection,
+  ) => {
+    if (!profile?.id) return;
+    Alert.alert(
+      'Disconnect business integration',
+      `This will disconnect ${BUSINESS_OPS_PROVIDER_META[provider].label} for this business.`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Disconnect',
+          style: 'destructive',
+          onPress: () => {
+            void (async () => {
+              setConnectingBusinessOpsProvider(provider);
+              try {
+                await disconnectFinanceOAuth({
+                  businessProfileId: profile.id,
+                  provider,
+                });
+                await loadBusinessOpsIntegrationData();
+                Alert.alert('Disconnected', `${BUSINESS_OPS_PROVIDER_META[provider].label} disconnected.`);
+              } catch (error: any) {
+                const message = typeof error?.message === 'string' ? error.message : 'Disconnect failed';
+                Alert.alert('Disconnect failed', message);
+              } finally {
+                setConnectingBusinessOpsProvider(null);
+              }
+            })();
+          },
+        },
+      ]
+    );
   };
 
   const connectMailProvider = async (provider: MailProvider) => {
@@ -2709,6 +2971,177 @@ function BusinessProfileEditorModal({
 
             {activeTab === 'integrations' ? (
               <>
+                {(
+                  [
+                    {
+                      key: 'crm',
+                      title: 'CRM Integration',
+                      description: 'Choose one CRM provider for customer context and operating signals.',
+                      providers: ['attio'] as const,
+                    },
+                    {
+                      key: 'revenue',
+                      title: 'Revenue Integration',
+                      description: 'Choose one revenue provider for billing, payments context and revenue operations.',
+                      providers: ['stripe'] as const,
+                    },
+                  ] as const
+                ).map((slotSection) => (
+                  <View key={slotSection.key} style={styles.inlineSection}>
+                    <Text style={styles.inlineSectionTitle}>{slotSection.title}</Text>
+                    <Text style={styles.tabPlaceholderBody}>{slotSection.description}</Text>
+
+                    <View style={styles.integrationCardsStack}>
+                      {slotSection.providers.map((provider) => {
+                        const meta = BUSINESS_OPS_PROVIDER_META[provider];
+                        const { isPreview, superadminOnly, providerEnabled, providerAccessible } =
+                          getBusinessOpsProviderAvailability(provider);
+                        const connection = getBusinessOpsIntegration(provider);
+                        const conflictingConnection = getConflictingBusinessOpsIntegration(provider);
+                        const status = getBusinessOpsProviderStatus(connection);
+                        const availabilityLabel = !providerEnabled
+                          ? 'Disabled'
+                          : superadminOnly && !isOverlord
+                            ? 'Superadmin only'
+                            : conflictingConnection
+                              ? `Using ${BUSINESS_OPS_PROVIDER_META[conflictingConnection.provider as BusinessOpsProvider]?.label || conflictingConnection.provider}`
+                              : status.label;
+                        const workspaceLabel =
+                          connection?.external_workspace_name || connection?.external_workspace_id || null;
+                        const accountLabel =
+                          connection?.external_account_name || connection?.external_account_id || null;
+                        const isConnecting = connectingBusinessOpsProvider === provider;
+                        const canConnect =
+                          currentMemberRole === 'owner' &&
+                          providerAccessible &&
+                          !conflictingConnection &&
+                          !connection;
+
+                        return (
+                          <View
+                            key={provider}
+                            style={[
+                              styles.integrationProviderCard,
+                              connection ? styles.integrationProviderCardCurrent : null,
+                            ]}
+                          >
+                            <View style={styles.integrationProviderTopRow}>
+                              <View style={styles.integrationLogoWrap}>
+                                <ProviderLogo provider={provider} />
+                              </View>
+
+                              <View style={styles.integrationProviderMain}>
+                                <View style={styles.integrationProviderTitleRow}>
+                                  <Text style={styles.integrationProviderName}>{meta.label}</Text>
+                                  <View
+                                    style={[
+                                      styles.integrationStatusDot,
+                                      {
+                                        backgroundColor: providerAccessible
+                                          ? status.dotColor
+                                          : colors.mutedForeground,
+                                      },
+                                    ]}
+                                  />
+                                  {isPreview ? (
+                                    <View style={styles.integrationPreviewBadge}>
+                                      <Text style={styles.integrationPreviewBadgeText}>Preview</Text>
+                                    </View>
+                                  ) : null}
+                                  {superadminOnly ? (
+                                    <View style={styles.integrationPreviewBadge}>
+                                      <Text style={styles.integrationPreviewBadgeText}>Superadmin only</Text>
+                                    </View>
+                                  ) : null}
+                                </View>
+                                <Text style={styles.integrationProviderBlurb}>{meta.blurb}</Text>
+                                {workspaceLabel ? (
+                                  <Text style={styles.integrationSubtleText} numberOfLines={1}>
+                                    Workspace {workspaceLabel}
+                                  </Text>
+                                ) : null}
+                                {accountLabel ? (
+                                  <Text style={styles.integrationSubtleText} numberOfLines={1}>
+                                    Authorised as {accountLabel}
+                                  </Text>
+                                ) : null}
+                              </View>
+                            </View>
+
+                            <View style={styles.integrationChipRow}>
+                              <IntegrationChip label={meta.slotLabel} />
+                              <IntegrationChip label="source: finance_oauth" />
+                              <IntegrationChip label="business scope" />
+                              <IntegrationChip label={availabilityLabel} />
+                            </View>
+
+                            {connection?.connected_at ? (
+                              <View style={styles.integrationMetaRow}>
+                                <Icon name="clock" size={12} color={colors.mutedForeground} />
+                                <Text style={styles.integrationMetaText}>
+                                  Connected {new Date(connection.connected_at).toLocaleDateString()}
+                                </Text>
+                              </View>
+                            ) : null}
+                            {connection?.last_validated_at ? (
+                              <View style={styles.integrationMetaRow}>
+                                <Icon name="refresh-cw" size={12} color={colors.mutedForeground} />
+                                <Text style={styles.integrationMetaText}>
+                                  Validated {new Date(connection.last_validated_at).toLocaleDateString()}
+                                </Text>
+                              </View>
+                            ) : null}
+                            {connection?.last_error ? (
+                              <View style={styles.integrationMetaRow}>
+                                <Icon name="x" size={12} color={colors.reject} />
+                                <Text style={[styles.integrationMetaText, styles.integrationMetaTextDanger]}>
+                                  {connection.last_error}
+                                </Text>
+                              </View>
+                            ) : null}
+
+                            <View style={styles.integrationActionsWrap}>
+                              {connection ? (
+                                <TouchableOpacity
+                                  style={[styles.integrationActionBtn, styles.integrationActionBtnGhost]}
+                                  onPress={() => void disconnectBusinessOpsProvider(provider, connection)}
+                                  disabled={isConnecting}
+                                >
+                                  <Icon name="link-off" size={13} color={colors.mutedForeground} />
+                                  <Text style={styles.integrationActionGhostText}>
+                                    {isConnecting ? 'Disconnecting…' : 'Disconnect'}
+                                  </Text>
+                                </TouchableOpacity>
+                              ) : canConnect ? (
+                                <TouchableOpacity
+                                  style={[styles.integrationActionBtn, styles.integrationActionBtnPrimary]}
+                                  onPress={() => void connectBusinessOpsProvider(provider)}
+                                  disabled={isConnecting}
+                                >
+                                  <Text style={styles.integrationActionPrimaryText}>
+                                    {isConnecting ? 'Connecting…' : 'Connect'}
+                                  </Text>
+                                </TouchableOpacity>
+                              ) : (
+                                <TouchableOpacity
+                                  style={[styles.integrationActionBtn, styles.integrationActionBtnDisabled]}
+                                  disabled
+                                >
+                                  <Text style={styles.integrationActionDisabledText}>
+                                    {currentMemberRole !== 'owner'
+                                      ? 'Owner only'
+                                      : availabilityLabel}
+                                  </Text>
+                                </TouchableOpacity>
+                              )}
+                            </View>
+                          </View>
+                        );
+                      })}
+                    </View>
+                  </View>
+                ))}
+
                 <View style={styles.inlineSection}>
                   <Text style={styles.inlineSectionTitle}>Accounting Integrations</Text>
                   <Text style={styles.tabPlaceholderBody}>
