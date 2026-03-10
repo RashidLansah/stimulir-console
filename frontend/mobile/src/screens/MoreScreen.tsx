@@ -22,7 +22,14 @@ export function MoreScreen() {
   const { profiles, selectedProfileId, setSelectedProfileId } = useProfiles();
   const { opsDomain, setOpsDomain } = useOpsDomain();
   const { monthScope, setMonthScope } = useMonthScope();
-  const { availableWorkspaces, defaultWorkspace, isWorkspaceAccessible, getWorkspace } = useBusinessAiAccess();
+  const {
+    availableWorkspaces,
+    defaultWorkspace,
+    isWorkspaceAccessible,
+    getWorkspace,
+    loading: aiAccessLoading,
+    data: aiAccessData,
+  } = useBusinessAiAccess();
 
   const monthTitle = useMemo(
     () => new Date(monthScope.year, monthScope.month - 1, 1).toLocaleString(undefined, { month: 'long', year: 'numeric' }),
@@ -39,9 +46,10 @@ export function MoreScreen() {
   );
 
   useEffect(() => {
+    if (aiAccessLoading || !aiAccessData) return;
     if (isWorkspaceAccessible(opsDomain)) return;
     void setOpsDomain(defaultWorkspace);
-  }, [defaultWorkspace, isWorkspaceAccessible, opsDomain, setOpsDomain]);
+  }, [aiAccessData, aiAccessLoading, defaultWorkspace, isWorkspaceAccessible, opsDomain, setOpsDomain]);
 
   return (
     <SafeAreaView style={styles.safe}>

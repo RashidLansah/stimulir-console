@@ -163,21 +163,46 @@ async def _require_growth_business_access_or_superadmin(
 
 def build_topic_response(db_topic, signal_count: int = 0) -> dict:
     """Build a properly formatted topic response with defaults for list fields."""
+    def _list_of_strings(value: Any) -> List[str]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            trimmed = value.strip()
+            return [trimmed] if trimmed else []
+        if isinstance(value, (list, tuple, set)):
+            out: List[str] = []
+            for item in value:
+                if item is None:
+                    continue
+                text = str(item).strip()
+                if text:
+                    out.append(text)
+            return out
+        text = str(value).strip()
+        return [text] if text else []
+
+    def _list_of_dicts(value: Any) -> List[dict]:
+        if value is None:
+            return []
+        if isinstance(value, list):
+            return [item for item in value if isinstance(item, dict)]
+        return []
+
     return {
         "id": db_topic.id,
         "project_id": db_topic.project_id,
         "name": db_topic.name,
         "description": db_topic.description,
         "platform": db_topic.platform,
-        "keywords": db_topic.keywords or [],
-        "subreddits": db_topic.subreddits or [],
-        "hn_tags": db_topic.hn_tags or [],
-        "twitter_hashtags": db_topic.twitter_hashtags or [],
-        "linkedin_keywords": db_topic.linkedin_keywords or [],
-        "people_filters": db_topic.people_filters or [],
+        "keywords": _list_of_strings(db_topic.keywords),
+        "subreddits": _list_of_strings(db_topic.subreddits),
+        "hn_tags": _list_of_strings(db_topic.hn_tags),
+        "twitter_hashtags": _list_of_strings(db_topic.twitter_hashtags),
+        "linkedin_keywords": _list_of_strings(db_topic.linkedin_keywords),
+        "people_filters": _list_of_strings(db_topic.people_filters),
         "exa_max_results": int(getattr(db_topic, "exa_max_results", 10) or 10),
-        "linkedin_groups": db_topic.linkedin_groups or [],
-        "substack_publications": db_topic.substack_publications or [],
+        "linkedin_groups": _list_of_dicts(db_topic.linkedin_groups),
+        "substack_publications": _list_of_strings(db_topic.substack_publications),
         "is_active": db_topic.is_active,
         "lookback_window": db_topic.lookback_window or "30d",
         "last_run_at": db_topic.last_run_at,
@@ -1624,10 +1649,14 @@ async def update_topic(
         update_data = topic.model_dump(exclude_unset=True)
         logger.info(f"Updating topic {topic_id} with data: {update_data}")
 
+        business_profile_id = _scoped_business_profile_id(current_user)
+
         result = await db.execute(select(GrowthTopic).where(GrowthTopic.id == topic_id))
         db_topic = result.scalar_one_or_none()
         if not db_topic:
             raise HTTPException(status_code=404, detail="Topic not found")
+        if db_topic.business_profile_id and db_topic.business_profile_id != business_profile_id:
+            raise HTTPException(status_code=403, detail="Topic is outside your scoped business profile")
 
         next_platform = update_data.get("platform", db_topic.platform)
 
@@ -1656,6 +1685,9 @@ async def update_topic(
         return build_topic_response(db_topic, signal_count_result.scalar() or 0)
     except HTTPException:
         raise
+    except IntegrityError as e:
+        logger.error(f"Integrity error updating topic {topic_id}: {str(e)}")
+        raise HTTPException(status_code=422, detail="Failed to update topic due to invalid related data")
     except Exception as e:
         logger.error(f"Error updating topic {topic_id}: {str(e)}")
         raise HTTPException(status_code=500, detail=f"Failed to update topic: {str(e)}")
@@ -1675,14 +1707,13 @@ async def delete_topic(
     db_topic = result.scalar_one_or_none()
     if not db_topic:
         raise HTTPException(status_code=404, detail="Topic not found")
+    if db_topic.business_profile_id and db_topic.business_profile_id != business_profile_id:
+        raise HTTPException(status_code=403, detail="Topic is outside your scoped business profile")
 
     # Get all signal IDs for this topic (needed for cascading deletes)
     signal_result = await db.execute(
         select(DemandSignal.id).where(
-            and_(
-                DemandSignal.topic_id == topic_id,
-                DemandSignal.business_profile_id == business_profile_id,
-            )
+            DemandSignal.topic_id == topic_id
         )
     )
     signal_ids = [row[0] for row in signal_result.fetchall()]
@@ -1692,10 +1723,7 @@ async def delete_topic(
     if signal_ids:
         await db.execute(
             sql_delete(GrowthAnalysisTask).where(
-                and_(
-                    GrowthAnalysisTask.business_profile_id == business_profile_id,
-                    GrowthAnalysisTask.signal_id.in_(signal_ids),
-                )
+                GrowthAnalysisTask.signal_id.in_(signal_ids)
             )
         )
 
@@ -1703,30 +1731,21 @@ async def delete_topic(
     if signal_ids:
         await db.execute(
             sql_delete(GrowthInsight).where(
-                and_(
-                    GrowthInsight.business_profile_id == business_profile_id,
-                    GrowthInsight.signal_id.in_(signal_ids),
-                )
+                GrowthInsight.signal_id.in_(signal_ids)
             )
         )
 
     # 3. Signals (have FK to topic)
     await db.execute(
         sql_delete(DemandSignal).where(
-            and_(
-                DemandSignal.business_profile_id == business_profile_id,
-                DemandSignal.topic_id == topic_id,
-            )
+            DemandSignal.topic_id == topic_id
         )
     )
 
     # 4. Worker tasks (have FK to topic)
     await db.execute(
         sql_delete(GrowthWorkerTask).where(
-            and_(
-                GrowthWorkerTask.business_profile_id == business_profile_id,
-                GrowthWorkerTask.topic_id == topic_id,
-            )
+            GrowthWorkerTask.topic_id == topic_id
         )
     )
 

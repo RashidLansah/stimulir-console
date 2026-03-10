@@ -660,6 +660,8 @@ export function LiveScreen() {
     isWorkspaceAccessible,
     isWorkerAccessible,
     getWorker,
+    loading: aiAccessLoading,
+    data: aiAccessData,
   } = useBusinessAiAccess(selectedProfileId);
 
   const [workerTab, setWorkerTab] = useState<WorkerTab>('ingestion');
@@ -685,6 +687,7 @@ export function LiveScreen() {
   const [growthProjects, setGrowthProjects] = useState<GrowthProject[]>([]);
   const [growthTopics, setGrowthTopics] = useState<GrowthTopic[]>([]);
   const [selectedGrowthProjectId, setSelectedGrowthProjectId] = useState<string | null>(null);
+  const [selectedGrowthTopicId, setSelectedGrowthTopicId] = useState<string | null>(null);
   const [topicSearchQuery, setTopicSearchQuery] = useState('');
   const [topicModalOpen, setTopicModalOpen] = useState(false);
   const [projectModalOpen, setProjectModalOpen] = useState(false);
@@ -743,9 +746,10 @@ export function LiveScreen() {
   );
 
   useEffect(() => {
+    if (aiAccessLoading || !aiAccessData) return;
     if (isWorkspaceAccessible(opsDomain)) return;
     void setOpsDomain(defaultWorkspace);
-  }, [defaultWorkspace, isWorkspaceAccessible, opsDomain, setOpsDomain]);
+  }, [aiAccessData, aiAccessLoading, defaultWorkspace, isWorkspaceAccessible, opsDomain, setOpsDomain]);
 
   useEffect(() => {
     if (opsDomain !== 'growth') return;
@@ -1143,6 +1147,22 @@ export function LiveScreen() {
     () => growthProjects.find((project) => project.id === selectedGrowthProjectId) || null,
     [growthProjects, selectedGrowthProjectId]
   );
+
+  const selectedGrowthTopic = useMemo(
+    () => growthTopics.find((topic) => topic.id === selectedGrowthTopicId) || null,
+    [growthTopics, selectedGrowthTopicId]
+  );
+
+  useEffect(() => {
+    if (opsDomain !== 'growth' || growthTopics.length === 0) {
+      setSelectedGrowthTopicId(null);
+      return;
+    }
+    setSelectedGrowthTopicId((current) => {
+      if (current && growthTopics.some((topic) => topic.id === current)) return current;
+      return growthTopics[0]?.id || null;
+    });
+  }, [growthTopics, opsDomain]);
 
   useEffect(() => {
     setExpandedExperimentHypotheses((previous) => {
@@ -1734,10 +1754,17 @@ export function LiveScreen() {
       Alert.alert('Select a business profile', 'Choose a business profile before running Growth Radar.');
       return;
     }
+    const topicToRun = selectedGrowthTopicId && growthTopics.some((topic) => topic.id === selectedGrowthTopicId)
+      ? selectedGrowthTopicId
+      : growthTopics[0]?.id;
+    if (!topicToRun) {
+      Alert.alert('No topic selected', 'Select at least one topic before running Growth Radar.');
+      return;
+    }
     setRunningRadar(true);
     try {
       await runGrowthRadar({
-        topic_ids: growthTopics.map((topic) => topic.id),
+        topic_ids: [topicToRun],
         business_profile_id: selectedProfileId,
       });
       await onRefresh();
@@ -1747,7 +1774,7 @@ export function LiveScreen() {
     } finally {
       setRunningRadar(false);
     }
-  }, [growthTopics, onRefresh, selectedProfileId]);
+  }, [growthTopics, onRefresh, selectedGrowthTopicId, selectedProfileId]);
 
   const runExperimentNow = useCallback(async (experimentId: string) => {
     if (!selectedProfileId) {
@@ -2394,6 +2421,9 @@ export function LiveScreen() {
                       {runningRadar ? 'Radar running...' : `Agent Ready${selectedGrowthProject ? ` · ${selectedGrowthProject.name}` : ''}`}
                     </Text>
                   </View>
+                  {selectedGrowthTopic ? (
+                    <Text style={styles.readyText}>Selected topic: {selectedGrowthTopic.name}</Text>
+                  ) : null}
 
                   <TouchableOpacity
                     style={[
@@ -2469,14 +2499,22 @@ export function LiveScreen() {
                       />
                     </View>
                     <View style={styles.projectChipWrap}>
-                      {filteredGrowthTopics.map((topic) => (
-                        <View key={topic.id} style={styles.topicChip}>
-                          <Text style={styles.topicChipText} numberOfLines={1}>
-                            {topic.name}
-                            {Number(topic.signal_count || 0) > 0 ? ` (${topic.signal_count})` : ''}
-                          </Text>
-                        </View>
-                      ))}
+                      {filteredGrowthTopics.map((topic) => {
+                        const active = topic.id === selectedGrowthTopicId;
+                        return (
+                          <TouchableOpacity
+                            key={topic.id}
+                            style={[styles.topicChip, active && styles.topicChipActive]}
+                            onPress={() => setSelectedGrowthTopicId(topic.id)}
+                            accessibilityRole="button"
+                          >
+                            <Text style={[styles.topicChipText, active && styles.topicChipTextActive]} numberOfLines={1}>
+                              {topic.name}
+                              {Number(topic.signal_count || 0) > 0 ? ` (${topic.signal_count})` : ''}
+                            </Text>
+                          </TouchableOpacity>
+                        );
+                      })}
                     </View>
                     {filteredGrowthTopics.length === 0 ? (
                       <Text style={styles.subPanelEmptyText}>No topics found for this project.</Text>
@@ -2491,24 +2529,31 @@ export function LiveScreen() {
                     {growthSignals.length === 0 ? (
                       <Text style={styles.subPanelEmptyText}>No signals captured yet. Run radar to fetch new signals.</Text>
                     ) : (
-                      growthSignals.slice(0, 5).map((signal, index) => (
-                        <View
-                          key={signal.id}
-                          style={[styles.signalRow, index > 0 && styles.signalRowBorder]}
-                        >
-                          <View style={styles.signalRowBody}>
-                            <Text style={styles.signalTitle} numberOfLines={1}>
-                              {signal.title || signal.content || 'Untitled signal'}
-                            </Text>
-                            <Text style={styles.signalMeta}>
-                              {formatTitleCase(signal.source)} · {formatAgo(signal.created_at)}
+                      <ScrollView
+                        style={styles.signalsList}
+                        contentContainerStyle={styles.signalsListContent}
+                        showsVerticalScrollIndicator
+                        nestedScrollEnabled
+                      >
+                        {growthSignals.map((signal, index) => (
+                          <View
+                            key={signal.id}
+                            style={[styles.signalRow, index > 0 && styles.signalRowBorder]}
+                          >
+                            <View style={styles.signalRowBody}>
+                              <Text style={styles.signalTitle} numberOfLines={1}>
+                                {signal.title || signal.content || 'Untitled signal'}
+                              </Text>
+                              <Text style={styles.signalMeta}>
+                                {formatTitleCase(signal.source)} · {formatAgo(signal.created_at)}
+                              </Text>
+                            </View>
+                            <Text style={styles.signalConfidence}>
+                              {Math.round(Number(signal.confidence_score || signal.score || 0) * 100)}%
                             </Text>
                           </View>
-                          <Text style={styles.signalConfidence}>
-                            {Math.round(Number(signal.confidence_score || signal.score || 0) * 100)}%
-                          </Text>
-                        </View>
-                      ))
+                        ))}
+                      </ScrollView>
                     )}
                   </View>
                 </View>
@@ -4905,6 +4950,12 @@ const styles = StyleSheet.create({
     fontSize: 13,
     lineHeight: 18,
     paddingVertical: spacing.xs,
+  },
+  signalsList: {
+    maxHeight: 280,
+  },
+  signalsListContent: {
+    paddingBottom: spacing.xs,
   },
   signalRow: {
     minHeight: 48,

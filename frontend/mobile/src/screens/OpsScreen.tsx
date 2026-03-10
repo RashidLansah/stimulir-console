@@ -356,7 +356,15 @@ export function OpsScreen() {
   const { profiles, selectedProfileId, setSelectedProfileId, loading: profilesLoading } = useProfiles();
   const { opsDomain, setOpsDomain } = useOpsDomain();
   const { monthScope, setMonthScope } = useMonthScope();
-  const { availableWorkspaces, defaultWorkspace, getFeature, isWorkspaceAccessible, getWorkspace } = useBusinessAiAccess(selectedProfileId);
+  const {
+    availableWorkspaces,
+    defaultWorkspace,
+    getFeature,
+    isWorkspaceAccessible,
+    getWorkspace,
+    loading: aiAccessLoading,
+    data: aiAccessData,
+  } = useBusinessAiAccess(selectedProfileId);
   const { width: screenWidth, height: screenHeight } = useWindowDimensions();
 
   // Baseline visuals should match the original compact webview look on iPhone sizes.
@@ -494,9 +502,10 @@ export function OpsScreen() {
   );
 
   useEffect(() => {
+    if (aiAccessLoading || !aiAccessData) return;
     if (isWorkspaceAccessible(opsDomain)) return;
     void setOpsDomain(defaultWorkspace);
-  }, [defaultWorkspace, isWorkspaceAccessible, opsDomain, setOpsDomain]);
+  }, [aiAccessData, aiAccessLoading, defaultWorkspace, isWorkspaceAccessible, opsDomain, setOpsDomain]);
 
   const headerStats = useMemo(
     () => buildHeaderStats(opsDomain, attentionCounts, board.counts as Record<string, number>),

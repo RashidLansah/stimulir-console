@@ -47,6 +47,7 @@ const LOCAL_DEV_SUPPORTED_ACTIONS = [
   'docker_build',
   'docker_run',
 ];
+const STIMULIR_BUNDLE_ID = 'com.stimulir.console';
 
 let mainWindow = null;
 let activeVoiceSpeechProcess = null;
@@ -327,6 +328,18 @@ async function openMicrophoneSettings() {
   } catch (_error) {
     return false;
   }
+}
+
+async function resetMicrophoneAccessPermission() {
+  if (process.platform !== 'darwin') return false;
+  return await new Promise((resolve) => {
+    const child = spawn('/usr/bin/tccutil', ['reset', 'Microphone', STIMULIR_BUNDLE_ID], {
+      stdio: 'ignore',
+    });
+
+    child.on('error', () => resolve(false));
+    child.on('close', (code) => resolve(code === 0));
+  });
 }
 
 async function requestLocalSystemAccessApproval(workspacePath) {
@@ -1336,22 +1349,40 @@ async function promptForVoiceDependencyApproval() {
   return result.response === 0;
 }
 
-async function promptForMicrophoneSettings() {
+async function promptForMicrophoneSettings(status = 'denied') {
   const windowRef = mainWindow || BrowserWindow.getFocusedWindow() || undefined;
   const result = await dialog.showMessageBox(windowRef, {
     type: 'warning',
-    buttons: ['Open Settings', 'Cancel'],
+    buttons: status === 'denied' ? ['Try Again', 'Open Settings', 'Cancel'] : ['Open Settings', 'Cancel'],
     defaultId: 0,
-    cancelId: 1,
+    cancelId: status === 'denied' ? 2 : 1,
     noLink: true,
     title: 'Microphone Access Needed',
     message: 'Microphone access is not available for Stimulir.',
-    detail: 'Open macOS System Settings and enable microphone access for Stimulir to use Voice Mode.',
+    detail:
+      status === 'denied'
+        ? 'Stimulir can try to reset microphone permission and request it again, or you can enable microphone access in macOS System Settings.'
+        : 'Open macOS System Settings and enable microphone access for Stimulir to use Voice Mode.',
   });
-  if (result.response !== 0) {
-    return false;
+
+  if (status === 'denied' && result.response === 0) {
+    return 'retry';
   }
-  return openMicrophoneSettings();
+  const shouldOpenSettings = status === 'denied' ? result.response === 1 : result.response === 0;
+  if (!shouldOpenSettings) {
+    return 'cancel';
+  }
+  const opened = await openMicrophoneSettings();
+  return opened ? 'settings' : 'cancel';
+}
+
+async function requestNativeMicrophoneAccess() {
+  const granted = await systemPreferences.askForMediaAccess('microphone');
+  const status = getMicrophoneAccessStatus();
+  return {
+    granted: Boolean(granted) && status === 'granted',
+    status,
+  };
 }
 
 async function runVoiceInstaller(installerPath) {
@@ -1823,7 +1854,38 @@ ipcMain.handle('desktop:ensure-microphone-access', async () => {
 
   try {
     if (initialStatus === 'denied' || initialStatus === 'restricted') {
-      const settingsOpened = await promptForMicrophoneSettings();
+      const action = await promptForMicrophoneSettings(initialStatus);
+      if (initialStatus === 'denied' && action === 'retry') {
+        const reset = await resetMicrophoneAccessPermission();
+        if (reset) {
+          const retried = await requestNativeMicrophoneAccess();
+          if (retried.granted) {
+            return {
+              status: retried.status,
+              granted: true,
+              error: null,
+              settingsOpened: false,
+              promptDeclined: false,
+            };
+          }
+          const followupAction =
+            retried.status === 'denied' || retried.status === 'restricted'
+              ? await promptForMicrophoneSettings(retried.status)
+              : 'cancel';
+          return {
+            status: retried.status,
+            granted: false,
+            error:
+              retried.status === 'denied'
+                ? 'Microphone access is denied for Stimulir. Enable it in System Settings to use Voice Mode.'
+                : retried.status === 'restricted'
+                  ? 'Microphone access is restricted on this Mac.'
+                  : 'Microphone permission is required to use Voice Mode.',
+            settingsOpened: followupAction === 'settings',
+            promptDeclined: followupAction === 'cancel',
+          };
+        }
+      }
       return {
         status: initialStatus,
         granted: false,
@@ -1831,31 +1893,32 @@ ipcMain.handle('desktop:ensure-microphone-access', async () => {
           initialStatus === 'denied'
             ? 'Microphone access is denied for Stimulir. Enable it in System Settings to use Voice Mode.'
             : 'Microphone access is restricted on this Mac.',
-        settingsOpened,
-        promptDeclined: false,
+        settingsOpened: action === 'settings',
+        promptDeclined: action === 'cancel',
       };
     }
 
-    const granted = await systemPreferences.askForMediaAccess('microphone');
-    const status = getMicrophoneAccessStatus();
-    if (!granted || status !== 'granted') {
-      const settingsOpened =
-        status === 'denied' || status === 'restricted' ? await promptForMicrophoneSettings() : false;
+    const prompted = await requestNativeMicrophoneAccess();
+    if (!prompted.granted) {
+      const action =
+        prompted.status === 'denied' || prompted.status === 'restricted'
+          ? await promptForMicrophoneSettings(prompted.status)
+          : 'cancel';
       return {
-        status,
+        status: prompted.status,
         granted: false,
         error:
-          status === 'denied'
+          prompted.status === 'denied'
             ? 'Microphone access is denied for Stimulir. Enable it in System Settings to use Voice Mode.'
-            : status === 'restricted'
+            : prompted.status === 'restricted'
               ? 'Microphone access is restricted on this Mac.'
               : 'Microphone permission is required to use Voice Mode.',
-        settingsOpened,
-        promptDeclined: false,
+        settingsOpened: action === 'settings',
+        promptDeclined: action === 'cancel',
       };
     }
     return {
-      status,
+      status: prompted.status,
       granted: true,
       error: null,
       settingsOpened: false,
