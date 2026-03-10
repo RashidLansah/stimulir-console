@@ -1,15 +1,45 @@
 const { app, BrowserWindow, dialog, ipcMain, shell, systemPreferences } = require('electron');
 const { autoUpdater } = require('electron-updater');
+const { randomUUID } = require('crypto');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
 
-const VOICE_RUNTIME_DIR_NAME = 'voice-runtime';
+const STIMULIR_HOME_DIR_NAME = '.stimulir';
+const STIMULIR_HOME_SUBDIRS = ['config', 'runtime', 'voice', 'skills', 'plugins', 'logs'];
+const VOICE_RUNTIME_DIR_NAME = 'runtime';
 const VOICE_RUNTIME_STATE_FILE = 'state.json';
 const VOICE_RUNTIME_STATE_VERSION = 1;
+const LOCAL_RUNTIME_PREFS_FILE = 'local-runtime.json';
+const LOCAL_PERMISSIONS_FILE = 'permissions.json';
+const LOCAL_DEV_EVENT_CHANNEL = 'desktop:local-dev-worker-event';
+const LOCAL_DEV_SESSION_EXPIRY_MS = 30 * 60 * 1000;
+const LOCAL_DEV_SUPPORTED_ACTIONS = [
+  'run_command',
+  'task_handoff',
+  'write_file',
+  'read_file',
+  'edit_file',
+  'delete_file',
+  'list_files',
+  'search_files',
+  'git_status',
+  'git_commit',
+  'git_push',
+  'npm_install',
+  'npm_run',
+  'python_run',
+  'docker_build',
+  'docker_run',
+];
 
 let mainWindow = null;
 let activeVoiceSpeechProcess = null;
+let stimulirHomeReadyPromise = null;
+let voiceRuntimeMigrationPromise = null;
+const localDevSessions = new Map();
+const localDevActions = new Map();
 
 if (process.platform === 'win32') {
   try {
@@ -86,12 +116,1074 @@ function stopActiveVoiceSpeech() {
   return true;
 }
 
+function getStimulirHomeRoot() {
+  return path.join(os.homedir(), STIMULIR_HOME_DIR_NAME);
+}
+
+function getStimulirConfigRoot() {
+  return path.join(getStimulirHomeRoot(), 'config');
+}
+
+function getLegacyVoiceRuntimeRoot() {
+  return path.join(app.getPath('userData'), 'voice-runtime');
+}
+
+function getLegacyVoiceRuntimeStatePath() {
+  return path.join(getLegacyVoiceRuntimeRoot(), VOICE_RUNTIME_STATE_FILE);
+}
+
 function getVoiceRuntimeRoot() {
-  return path.join(app.getPath('userData'), VOICE_RUNTIME_DIR_NAME);
+  return path.join(getStimulirHomeRoot(), 'voice', VOICE_RUNTIME_DIR_NAME);
 }
 
 function getVoiceRuntimeStatePath() {
-  return path.join(getVoiceRuntimeRoot(), VOICE_RUNTIME_STATE_FILE);
+  return path.join(getStimulirHomeRoot(), 'voice', VOICE_RUNTIME_STATE_FILE);
+}
+
+function getLocalRuntimePrefsPath() {
+  return path.join(getStimulirConfigRoot(), LOCAL_RUNTIME_PREFS_FILE);
+}
+
+function getLocalPermissionsPath() {
+  return path.join(getStimulirConfigRoot(), LOCAL_PERMISSIONS_FILE);
+}
+
+function getDefaultLocalWorkspacePath() {
+  const candidates = [
+    String(process.env.STIMULIR_DEFAULT_WORKSPACE || '').trim(),
+    process.cwd(),
+    app.isReady() ? app.getPath('documents') : path.join(os.homedir(), 'Documents'),
+    os.homedir(),
+  ].filter(Boolean);
+
+  for (const candidate of candidates) {
+    try {
+      const resolved = path.resolve(candidate);
+      if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
+        return resolved;
+      }
+    } catch (_error) {
+      // Ignore invalid workspace candidates.
+    }
+  }
+
+  return os.homedir();
+}
+
+function normalizeLocalWorkspacePath(value) {
+  const raw = typeof value === 'string' ? value.trim() : '';
+  if (!raw) return getDefaultLocalWorkspacePath();
+  if (raw === '/workspace' && !fs.existsSync('/workspace')) {
+    return getDefaultLocalWorkspacePath();
+  }
+  try {
+    return path.resolve(raw);
+  } catch (_error) {
+    return getDefaultLocalWorkspacePath();
+  }
+}
+
+function nowIso() {
+  return new Date().toISOString();
+}
+
+function getLocalDevShell() {
+  const candidate = String(process.env.SHELL || '').trim();
+  if (candidate && fs.existsSync(candidate)) {
+    return candidate;
+  }
+  return process.platform === 'win32' ? 'cmd.exe' : '/bin/zsh';
+}
+
+function emitLocalDevEvent(event) {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  mainWindow.webContents.send(LOCAL_DEV_EVENT_CHANNEL, event);
+}
+
+function createLocalDevCapabilities() {
+  return {
+    enabled: true,
+    streaming: true,
+    files: true,
+    search: true,
+    executionTargetsSupported: ['local_project'],
+    permissionProfilesSupported: ['default', 'full'],
+    platformLocalExecutionAllowed: true,
+    supportedActions: [...LOCAL_DEV_SUPPORTED_ACTIONS],
+    availabilityState: 'ready',
+    lastCheckedAt: nowIso(),
+  };
+}
+
+function cloneJson(value) {
+  return JSON.parse(JSON.stringify(value));
+}
+
+function toLocalDevSessionSummary(session) {
+  return {
+    id: session.id,
+    chatSessionId: session.chatSessionId,
+    status: session.status,
+    workingDirectory: session.environment.workingDirectory,
+    executionTarget: session.environment.executionTarget,
+    permissionProfile: session.environment.permissionProfile,
+    clientPlatform: session.environment.clientPlatform,
+    gitBranch: session.environment.gitStatus?.branch,
+    lastActivityAt: session.lastActivityAt,
+  };
+}
+
+function getPublicLocalDevSession(session) {
+  return cloneJson({
+    id: session.id,
+    chatSessionId: session.chatSessionId,
+    status: session.status,
+    environment: session.environment,
+    currentAction: session.currentAction || undefined,
+    actionHistory: session.actionHistory || [],
+    errorMessage: session.errorMessage || undefined,
+    createdAt: session.createdAt,
+    lastActivityAt: session.lastActivityAt,
+    expiresAt: session.expiresAt,
+  });
+}
+
+function requireLocalDevSession(sessionId) {
+  const session = localDevSessions.get(String(sessionId || '').trim());
+  if (!session) {
+    throw new Error('Developer worker session not found');
+  }
+  return session;
+}
+
+function touchLocalDevSession(session) {
+  session.lastActivityAt = nowIso();
+  session.expiresAt = new Date(Date.now() + LOCAL_DEV_SESSION_EXPIRY_MS).toISOString();
+}
+
+async function readLocalPermissionState() {
+  const defaults = { version: 1, workspaces: {} };
+  try {
+    await ensureStimulirHomeLayout();
+    const raw = await fs.promises.readFile(getLocalPermissionsPath(), 'utf8');
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') {
+      return defaults;
+    }
+    return {
+      version: 1,
+      workspaces: parsed.workspaces && typeof parsed.workspaces === 'object' ? parsed.workspaces : {},
+    };
+  } catch (_error) {
+    return defaults;
+  }
+}
+
+async function writeLocalPermissionState(nextState) {
+  await ensureStimulirHomeLayout();
+  const payload = {
+    version: 1,
+    workspaces: nextState?.workspaces && typeof nextState.workspaces === 'object' ? nextState.workspaces : {},
+  };
+  await fs.promises.writeFile(getLocalPermissionsPath(), JSON.stringify(payload, null, 2), 'utf8');
+  return payload;
+}
+
+async function openFullDiskAccessSettings() {
+  try {
+    await shell.openExternal('x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles');
+    return true;
+  } catch (_error) {
+    return false;
+  }
+}
+
+async function requestLocalSystemAccessApproval(workspacePath) {
+  const normalizedWorkspace = normalizeLocalWorkspacePath(workspacePath);
+  const state = await readLocalPermissionState();
+  const existing = state.workspaces[normalizedWorkspace];
+  if (existing?.fullAccessApprovedAt) {
+    return {
+      approved: true,
+      workspacePath: normalizedWorkspace,
+      settingsOpened: false,
+      approvedAt: existing.fullAccessApprovedAt,
+    };
+  }
+
+  const windowRef = mainWindow || BrowserWindow.getFocusedWindow() || undefined;
+  const result = await dialog.showMessageBox(windowRef, {
+    type: 'question',
+    buttons: ['Cancel', 'Allow full access', 'Open Settings'],
+    defaultId: 1,
+    cancelId: 0,
+    noLink: true,
+    title: 'Approve Local System Access',
+    message: 'Allow Stimulir local full access for this workspace?',
+    detail: `Workspace: ${normalizedWorkspace}\n\nThis allows Stimulir to run local commands and file changes with full desktop scope for this workspace. macOS may still require Full Disk Access in System Settings.`,
+  });
+
+  if (result.response === 2) {
+    const opened = await openFullDiskAccessSettings();
+    return {
+      approved: false,
+      workspacePath: normalizedWorkspace,
+      settingsOpened: opened,
+      approvedAt: null,
+    };
+  }
+
+  if (result.response !== 1) {
+    return {
+      approved: false,
+      workspacePath: normalizedWorkspace,
+      settingsOpened: false,
+      approvedAt: null,
+    };
+  }
+
+  const approvedAt = nowIso();
+  await writeLocalPermissionState({
+    ...state,
+    workspaces: {
+      ...state.workspaces,
+      [normalizedWorkspace]: {
+        fullAccessApprovedAt: approvedAt,
+        approvedByAppVersion: app.getVersion(),
+      },
+    },
+  });
+
+  return {
+    approved: true,
+    workspacePath: normalizedWorkspace,
+    settingsOpened: false,
+    approvedAt,
+  };
+}
+
+async function promptForLocalActionApproval(session, action) {
+  const permissionProfile = session.environment.permissionProfile || 'default';
+  if (permissionProfile === 'full') {
+    const approval = await requestLocalSystemAccessApproval(session.environment.workingDirectory);
+    if (!approval.approved) {
+      throw new Error('Local full access was not approved.');
+    }
+    return;
+  }
+
+  const riskyActions = new Set([
+    'run_command',
+    'git_commit',
+    'git_push',
+    'npm_install',
+    'npm_run',
+    'python_run',
+    'docker_build',
+    'docker_run',
+    'write_file',
+    'edit_file',
+    'delete_file',
+  ]);
+  if (!riskyActions.has(action.type)) return;
+
+  let detail = `Workspace: ${session.environment.workingDirectory}`;
+  if (action.type === 'run_command') {
+    detail += `\n\nCommand:\n${String(action.params?.command || '').trim()}`;
+  } else if (action.type === 'write_file' || action.type === 'edit_file' || action.type === 'delete_file') {
+    detail += `\n\nPath:\n${String(action.params?.path || '').trim()}`;
+  }
+
+  const windowRef = mainWindow || BrowserWindow.getFocusedWindow() || undefined;
+  const result = await dialog.showMessageBox(windowRef, {
+    type: 'question',
+    buttons: ['Cancel', 'Approve'],
+    defaultId: 1,
+    cancelId: 0,
+    noLink: true,
+    title: 'Approve Local Action',
+    message: `Allow Stimulir to ${action.type.replace(/_/g, ' ')} in local mode?`,
+    detail,
+  });
+
+  if (result.response !== 1) {
+    throw new Error('Local action was not approved.');
+  }
+}
+
+function assertPathWithinWorkspace(workspacePath, candidatePath) {
+  const relative = path.relative(workspacePath, candidatePath);
+  if (relative.startsWith('..') || path.isAbsolute(relative)) {
+    throw new Error('Path is outside the approved local workspace.');
+  }
+}
+
+function resolveLocalPathForSession(session, requestedPath) {
+  const workspacePath = normalizeLocalWorkspacePath(session.environment.workingDirectory);
+  const raw = typeof requestedPath === 'string' && requestedPath.trim() ? requestedPath.trim() : workspacePath;
+  const resolved = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(workspacePath, raw);
+  if (session.environment.permissionProfile !== 'full') {
+    assertPathWithinWorkspace(workspacePath, resolved);
+  }
+  return resolved;
+}
+
+function getLocalDevActionRecord(actionId) {
+  const record = localDevActions.get(String(actionId || '').trim());
+  if (!record) {
+    throw new Error('Developer worker action not found');
+  }
+  return record;
+}
+
+function updateLocalSessionEnvironment(session, nextEnvironment) {
+  session.environment = {
+    ...session.environment,
+    ...nextEnvironment,
+  };
+  touchLocalDevSession(session);
+  emitLocalDevEvent({
+    type: 'environment_update',
+    sessionId: session.id,
+    data: { environment: cloneJson(nextEnvironment) },
+    timestamp: nowIso(),
+  });
+}
+
+function buildLocalAction(sessionId, actionType, params) {
+  const startedAt = nowIso();
+  return {
+    id: `local-action-${randomUUID()}`,
+    type: actionType,
+    params: cloneJson(params || {}),
+    status: 'executing',
+    startedAt,
+  };
+}
+
+function startLocalAction(session, action) {
+  touchLocalDevSession(session);
+  session.status = 'executing';
+  session.currentAction = action;
+  session.errorMessage = undefined;
+  localDevActions.set(action.id, {
+    sessionId: session.id,
+    action,
+    output: '',
+    errorOutput: '',
+    child: null,
+    cancelled: false,
+    timer: null,
+  });
+  emitLocalDevEvent({
+    type: 'action_start',
+    sessionId: session.id,
+    data: { action: cloneJson(action) },
+    timestamp: nowIso(),
+  });
+}
+
+async function finalizeLocalAction(session, actionId, updates) {
+  const record = getLocalDevActionRecord(actionId);
+  if (record.timer) {
+    clearTimeout(record.timer);
+    record.timer = null;
+  }
+  const action = {
+    ...record.action,
+    output: record.output || undefined,
+    errorOutput: record.errorOutput || undefined,
+    completedAt: nowIso(),
+    durationMs:
+      record.action.startedAt
+        ? Date.now() - new Date(record.action.startedAt).getTime()
+        : undefined,
+    ...updates,
+  };
+  record.action = action;
+  session.currentAction = undefined;
+  session.status = action.status === 'failed' ? 'error' : 'ready';
+  session.errorMessage = action.status === 'failed' ? (action.error || action.errorOutput || 'Developer worker action failed') : undefined;
+  session.actionHistory = [...(session.actionHistory || []), action].slice(-50);
+  touchLocalDevSession(session);
+  localDevActions.set(action.id, record);
+  emitLocalDevEvent({
+    type: action.status === 'failed' ? 'action_error' : 'action_complete',
+    sessionId: session.id,
+    data: action.status === 'failed'
+      ? {
+          action: cloneJson(action),
+          error: action.error || action.errorOutput || 'Developer worker action failed',
+        }
+      : { action: cloneJson(action) },
+    timestamp: nowIso(),
+  });
+
+  try {
+    const gitStatus = await detectGitStatus(session.environment.workingDirectory);
+    updateLocalSessionEnvironment(session, { gitStatus });
+  } catch (_error) {
+    // Ignore git refresh failures.
+  }
+
+  return action;
+}
+
+function appendLocalActionOutput(sessionId, actionId, chunk, errorStream = false) {
+  if (!chunk) return;
+  const record = getLocalDevActionRecord(actionId);
+  const text = String(chunk);
+  if (errorStream) {
+    record.errorOutput += text;
+  } else {
+    record.output += text;
+  }
+  localDevActions.set(actionId, record);
+  emitLocalDevEvent({
+    type: errorStream ? 'action_error' : 'action_output',
+    sessionId,
+    data: errorStream ? { error: text } : { output: text },
+    timestamp: nowIso(),
+  });
+}
+
+async function runProcessCapture(command, args, options = {}) {
+  return await new Promise((resolve, reject) => {
+    const child = spawn(command, args, {
+      cwd: options.cwd,
+      env: options.env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    let timedOut = false;
+    let timer = null;
+
+    if (options.timeoutMs) {
+      timer = setTimeout(() => {
+        timedOut = true;
+        try {
+          child.kill('SIGTERM');
+        } catch (_error) {
+          // Ignore kill failures.
+        }
+      }, options.timeoutMs);
+    }
+
+    child.stdout.on('data', (chunk) => {
+      stdout += String(chunk || '');
+    });
+    child.stderr.on('data', (chunk) => {
+      stderr += String(chunk || '');
+    });
+    child.on('error', (error) => {
+      if (timer) clearTimeout(timer);
+      reject(error);
+    });
+    child.on('close', (code, signal) => {
+      if (timer) clearTimeout(timer);
+      resolve({
+        code: timedOut ? 124 : (typeof code === 'number' ? code : 1),
+        signal,
+        stdout,
+        stderr,
+      });
+    });
+  });
+}
+
+async function runShellCapture(command, options = {}) {
+  const shellPath = getLocalDevShell();
+  const shellArgs = process.platform === 'win32' ? ['/d', '/s', '/c', command] : ['-lc', command];
+  return runProcessCapture(shellPath, shellArgs, options);
+}
+
+function resolveLocalCommand(actionType, params = {}) {
+  if (actionType === 'run_command') {
+    const command = String(params.command || '').trim();
+    if (!command) {
+      throw new Error('Command is required');
+    }
+    return command;
+  }
+  if (actionType === 'git_status') return 'git status --short --branch';
+  if (actionType === 'git_commit') {
+    const message = String(params.message || '').trim() || 'chore: update files';
+    const files = Array.isArray(params.files) ? params.files.filter(Boolean) : [];
+    const fileSuffix = files.length ? ` ${files.map((file) => `"${String(file)}"`).join(' ')}` : '';
+    return `git commit${fileSuffix} -m ${JSON.stringify(message)}`;
+  }
+  if (actionType === 'git_push') return 'git push';
+  if (actionType === 'npm_install') {
+    const packages = Array.isArray(params.packages) ? params.packages.filter(Boolean) : [];
+    return `npm install${packages.length ? ` ${packages.join(' ')}` : ''}`;
+  }
+  if (actionType === 'npm_run') {
+    const script = String(params.script || '').trim();
+    if (!script) throw new Error('Script is required for npm_run');
+    return `npm run ${script}`;
+  }
+  if (actionType === 'python_run') {
+    const script = String(params.script || '').trim();
+    if (!script) throw new Error('Script is required for python_run');
+    return `python3 -c ${JSON.stringify(script)}`;
+  }
+  if (actionType === 'docker_build') {
+    const dockerfile = String(params.dockerfile || 'Dockerfile').trim();
+    const tag = String(params.tag || '').trim();
+    const contextPath = String(params.context || '.').trim();
+    return `docker build -f ${dockerfile}${tag ? ` -t ${tag}` : ''} ${contextPath}`;
+  }
+  if (actionType === 'docker_run') {
+    const image = String(params.image || '').trim();
+    if (!image) throw new Error('Image is required for docker_run');
+    const extraArgs = String(params.args || '').trim();
+    return `docker run ${extraArgs ? `${extraArgs} ` : ''}${image}`;
+  }
+  throw new Error(`Unsupported action type: ${actionType}`);
+}
+
+async function detectGitStatus(workingDirectory) {
+  try {
+    const cwd = normalizeLocalWorkspacePath(workingDirectory);
+    const branchResult = await runProcessCapture('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
+      cwd,
+      timeoutMs: 4000,
+      env: process.env,
+    });
+    if (branchResult.code !== 0) return undefined;
+    const statusResult = await runProcessCapture('git', ['status', '--porcelain', '--branch'], {
+      cwd,
+      timeoutMs: 4000,
+      env: process.env,
+    });
+    const lines = String(statusResult.stdout || '').trim().split('\n').filter(Boolean);
+    const first = lines[0] || '';
+    const aheadMatch = first.match(/ahead (\d+)/i);
+    const behindMatch = first.match(/behind (\d+)/i);
+    return {
+      branch: String(branchResult.stdout || '').trim() || 'HEAD',
+      hasChanges: lines.slice(1).length > 0,
+      ahead: aheadMatch ? Number(aheadMatch[1]) : 0,
+      behind: behindMatch ? Number(behindMatch[1]) : 0,
+    };
+  } catch (_error) {
+    return undefined;
+  }
+}
+
+async function detectLocalRuntimes(workingDirectory) {
+  const runtimes = {};
+  runtimes.node = String(process.versions.node || '').trim() || undefined;
+  try {
+    const python = await runProcessCapture('python3', ['--version'], {
+      cwd: workingDirectory,
+      timeoutMs: 4000,
+      env: process.env,
+    });
+    const raw = String(python.stdout || python.stderr || '').trim();
+    if (python.code === 0 && raw) {
+      runtimes.python = raw.replace(/^Python\s+/i, '');
+    }
+  } catch (_error) {
+    // Ignore missing python.
+  }
+  return runtimes;
+}
+
+async function createLocalDevSession(request) {
+  const workingDirectory = normalizeLocalWorkspacePath(request.workspacePath || request.workingDirectory);
+  await ensureStimulirHomeLayout();
+  await fs.promises.mkdir(workingDirectory, { recursive: true });
+  const runtimes = await detectLocalRuntimes(workingDirectory);
+  const gitStatus = await detectGitStatus(workingDirectory);
+  const createdAt = nowIso();
+  const session = {
+    id: `local-${randomUUID()}`,
+    chatSessionId: request.chatSessionId,
+    status: 'ready',
+    environment: {
+      workingDirectory,
+      envVars: {},
+      runtimes,
+      gitStatus,
+      resources: {
+        cpuLimit: 'host',
+        memoryLimit: 'host',
+        diskLimit: 'host',
+      },
+      executionTarget: 'local_project',
+      permissionProfile: request.permissionProfile || 'default',
+      clientPlatform: 'desktop',
+    },
+    actionHistory: [],
+    createdAt,
+    lastActivityAt: createdAt,
+    expiresAt: new Date(Date.now() + LOCAL_DEV_SESSION_EXPIRY_MS).toISOString(),
+  };
+  localDevSessions.set(session.id, session);
+  emitLocalDevEvent({
+    type: 'session_created',
+    sessionId: session.id,
+    data: { environment: cloneJson(session.environment) },
+    timestamp: createdAt,
+  });
+  emitLocalDevEvent({
+    type: 'session_ready',
+    sessionId: session.id,
+    data: { environment: cloneJson(session.environment) },
+    timestamp: createdAt,
+  });
+  return { session: getPublicLocalDevSession(session) };
+}
+
+async function listLocalFiles(sessionId, requestedPath, options = {}) {
+  const session = requireLocalDevSession(sessionId);
+  const rootPath = resolveLocalPathForSession(session, requestedPath);
+  const recursive = Boolean(options.recursive);
+  const maxDepth = Number.isFinite(Number(options.maxDepth)) ? Number(options.maxDepth) : 2;
+  const pattern = typeof options.pattern === 'string' && options.pattern.trim() ? options.pattern.trim() : null;
+  const results = [];
+
+  async function walk(currentPath, depth) {
+    const dirents = await fs.promises.readdir(currentPath, { withFileTypes: true });
+    for (const dirent of dirents) {
+      if (pattern && !dirent.name.includes(pattern)) continue;
+      const fullPath = path.join(currentPath, dirent.name);
+      const stat = await fs.promises.lstat(fullPath);
+      results.push({
+        name: dirent.name,
+        path: fullPath,
+        type: dirent.isSymbolicLink() ? 'symlink' : dirent.isDirectory() ? 'directory' : 'file',
+        size: stat.size,
+        modifiedAt: stat.mtime.toISOString(),
+        permissions: (stat.mode & 0o777).toString(8),
+        isHidden: dirent.name.startsWith('.'),
+      });
+      if (recursive && dirent.isDirectory() && depth < maxDepth) {
+        await walk(fullPath, depth + 1);
+      }
+    }
+  }
+
+  await walk(rootPath, 0);
+  return results;
+}
+
+async function readLocalFile(sessionId, requestedPath) {
+  const session = requireLocalDevSession(sessionId);
+  const resolvedPath = resolveLocalPathForSession(session, requestedPath);
+  const content = await fs.promises.readFile(resolvedPath, 'utf8');
+  return {
+    path: resolvedPath,
+    content,
+    encoding: 'utf8',
+    size: Buffer.byteLength(content, 'utf8'),
+    language: path.extname(resolvedPath).replace(/^\./, '') || undefined,
+    lineCount: content ? content.split(/\r?\n/).length : 0,
+  };
+}
+
+async function searchLocalFiles(sessionId, pattern, options = {}) {
+  const session = requireLocalDevSession(sessionId);
+  const searchRoot = resolveLocalPathForSession(session, options.path || session.environment.workingDirectory);
+  try {
+    const args = ['--json', '--line-number', '--column', String(pattern || ''), searchRoot];
+    if (typeof options.include === 'string' && options.include.trim()) {
+      args.unshift('--glob', options.include.trim());
+    }
+    const result = await runProcessCapture('rg', args, {
+      cwd: searchRoot,
+      timeoutMs: 15000,
+      env: process.env,
+    });
+    const rows = [];
+    for (const line of String(result.stdout || '').split('\n')) {
+      if (!line.trim()) continue;
+      try {
+        const parsed = JSON.parse(line);
+        if (parsed.type !== 'match') continue;
+        const match = parsed.data?.submatches?.[0];
+        rows.push({
+          path: parsed.data?.path?.text,
+          line: Number(parsed.data?.line_number || 0),
+          column: Number(match?.start || 0) + 1,
+          match: match?.match?.text || '',
+          context: parsed.data?.lines?.text || '',
+        });
+      } catch (_error) {
+        // Ignore malformed rg lines.
+      }
+    }
+    return rows;
+  } catch (_error) {
+    return [];
+  }
+}
+
+async function writeLocalFile(sessionId, filePath, content, createDirs = true) {
+  const session = requireLocalDevSession(sessionId);
+  const resolvedPath = resolveLocalPathForSession(session, filePath);
+  if (createDirs) {
+    await fs.promises.mkdir(path.dirname(resolvedPath), { recursive: true });
+  }
+  await fs.promises.writeFile(resolvedPath, String(content ?? ''), 'utf8');
+  const stat = await fs.promises.stat(resolvedPath);
+  return {
+    name: path.basename(resolvedPath),
+    path: resolvedPath,
+    type: 'file',
+    size: stat.size,
+    modifiedAt: stat.mtime.toISOString(),
+    permissions: (stat.mode & 0o777).toString(8),
+    isHidden: path.basename(resolvedPath).startsWith('.'),
+  };
+}
+
+async function editLocalFile(sessionId, filePath, edits) {
+  const session = requireLocalDevSession(sessionId);
+  const resolvedPath = resolveLocalPathForSession(session, filePath);
+  let content = await fs.promises.readFile(resolvedPath, 'utf8');
+  const safeEdits = Array.isArray(edits) ? edits : [];
+  for (const edit of safeEdits) {
+    const oldText = String(edit?.oldText || '');
+    const newText = String(edit?.newText || '');
+    if (!oldText) continue;
+    if (edit?.replaceAll) {
+      content = content.split(oldText).join(newText);
+    } else {
+      content = content.replace(oldText, newText);
+    }
+  }
+  await fs.promises.writeFile(resolvedPath, content, 'utf8');
+  const stat = await fs.promises.stat(resolvedPath);
+  return {
+    name: path.basename(resolvedPath),
+    path: resolvedPath,
+    type: 'file',
+    size: stat.size,
+    modifiedAt: stat.mtime.toISOString(),
+    permissions: (stat.mode & 0o777).toString(8),
+    isHidden: path.basename(resolvedPath).startsWith('.'),
+  };
+}
+
+async function deleteLocalPath(sessionId, targetPath) {
+  const session = requireLocalDevSession(sessionId);
+  const resolvedPath = resolveLocalPathForSession(session, targetPath);
+  await fs.promises.rm(resolvedPath, { recursive: true, force: true });
+  return {
+    name: path.basename(resolvedPath),
+    path: resolvedPath,
+    type: 'file',
+  };
+}
+
+async function executeImmediateLocalAction(session, action, executor) {
+  startLocalAction(session, action);
+  try {
+    await promptForLocalActionApproval(session, action);
+    const result = await executor();
+    if (result && typeof result === 'object' && typeof result.path === 'string') {
+      emitLocalDevEvent({
+        type: 'file_changed',
+        sessionId: session.id,
+        data: { file: cloneJson(result) },
+        timestamp: nowIso(),
+      });
+    }
+    await finalizeLocalAction(session, action.id, {
+      status: 'completed',
+      result,
+    });
+    return { actionId: action.id, status: 'executing' };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Developer worker action failed';
+    await finalizeLocalAction(session, action.id, {
+      status: 'failed',
+      error: message,
+      exitCode: 1,
+    });
+    throw new Error(message);
+  }
+}
+
+async function executeLocalCommandAction(session, action, command, options = {}) {
+  startLocalAction(session, action);
+  try {
+    await promptForLocalActionApproval(session, action);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Local action was not approved.';
+    await finalizeLocalAction(session, action.id, {
+      status: 'failed',
+      error: message,
+      exitCode: 1,
+    });
+    throw new Error(message);
+  }
+
+  const cwd = resolveLocalPathForSession(session, options.cwd || session.environment.workingDirectory);
+  const timeoutMs = Math.max(5_000, Math.min(Number(options.timeout || 120_000), 900_000));
+  const env = {
+    ...process.env,
+    ...(options.env && typeof options.env === 'object' ? options.env : {}),
+    STIMULIR_HOME: getStimulirHomeRoot(),
+    STIMULIR_WORKSPACE: session.environment.workingDirectory,
+  };
+  const shellPath = getLocalDevShell();
+  const shellArgs = process.platform === 'win32' ? ['/d', '/s', '/c', command] : ['-lc', command];
+
+  await new Promise((resolve, reject) => {
+    const child = spawn(shellPath, shellArgs, {
+      cwd,
+      env,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const record = getLocalDevActionRecord(action.id);
+    record.child = child;
+    record.cwd = cwd;
+    localDevActions.set(action.id, record);
+
+    record.timer = setTimeout(() => {
+      record.timedOut = true;
+      try {
+        child.kill('SIGTERM');
+      } catch (_error) {
+        // Ignore kill failures.
+      }
+    }, timeoutMs);
+
+    child.stdout.on('data', (chunk) => appendLocalActionOutput(session.id, action.id, chunk, false));
+    child.stderr.on('data', (chunk) => appendLocalActionOutput(session.id, action.id, chunk, true));
+    child.on('error', async (error) => {
+      try {
+        await finalizeLocalAction(session, action.id, {
+          status: 'failed',
+          error: error instanceof Error ? error.message : 'Command execution failed',
+          exitCode: 1,
+        });
+      } catch (_inner) {
+        // Ignore finalize failure.
+      }
+      reject(error);
+    });
+    child.on('close', async (code, signal) => {
+      const current = getLocalDevActionRecord(action.id);
+      const cancelled = Boolean(current.cancelled);
+      const exitCode =
+        current.timedOut
+          ? 124
+          : typeof code === 'number'
+            ? code
+            : cancelled
+              ? 130
+              : 1;
+      const status =
+        cancelled
+          ? 'cancelled'
+          : exitCode === 0
+            ? 'completed'
+            : 'failed';
+
+      const result = {
+        cwd,
+        signal: signal || null,
+      };
+      const finalError =
+        status === 'failed'
+          ? (current.errorOutput || `Command exited with code ${exitCode}`).trim()
+          : status === 'cancelled'
+            ? 'Command cancelled'
+            : undefined;
+
+      await finalizeLocalAction(session, action.id, {
+        status,
+        exitCode,
+        result,
+        error: finalError,
+      });
+
+      if (status === 'failed') {
+        reject(new Error(finalError || 'Command failed'));
+        return;
+      }
+      resolve();
+    });
+  });
+
+  return { actionId: action.id, status: 'executing' };
+}
+
+async function executeLocalDevAction(sessionId, actionPayload) {
+  const session = requireLocalDevSession(sessionId);
+  const actionType = String(actionPayload?.type || '').trim();
+  const params = actionPayload?.params && typeof actionPayload.params === 'object' ? actionPayload.params : {};
+  if (!LOCAL_DEV_SUPPORTED_ACTIONS.includes(actionType)) {
+    throw new Error(`Unsupported local action type: ${actionType}`);
+  }
+
+  const action = buildLocalAction(session.id, actionType, params);
+  touchLocalDevSession(session);
+
+  if (['run_command', 'git_status', 'git_commit', 'git_push', 'npm_install', 'npm_run', 'python_run', 'docker_build', 'docker_run'].includes(actionType)) {
+    const command = resolveLocalCommand(actionType, params);
+    return executeLocalCommandAction(session, action, command, params);
+  }
+
+  if (actionType === 'task_handoff') {
+    return executeImmediateLocalAction(session, action, async () => ({
+      handoffAccepted: true,
+      summary: String(params.summary || '').trim() || 'Task handoff received',
+      taskId: String(params.task_id || '').trim() || null,
+    }));
+  }
+
+  if (actionType === 'write_file') {
+    return executeImmediateLocalAction(session, action, async () =>
+      writeLocalFile(session.id, params.path, params.content, params.createDirs !== false)
+    );
+  }
+
+  if (actionType === 'read_file') {
+    return executeImmediateLocalAction(session, action, async () =>
+      readLocalFile(session.id, params.path)
+    );
+  }
+
+  if (actionType === 'edit_file') {
+    return executeImmediateLocalAction(session, action, async () =>
+      editLocalFile(session.id, params.path, params.edits)
+    );
+  }
+
+  if (actionType === 'delete_file') {
+    return executeImmediateLocalAction(session, action, async () =>
+      deleteLocalPath(session.id, params.path)
+    );
+  }
+
+  if (actionType === 'list_files') {
+    return executeImmediateLocalAction(session, action, async () =>
+      listLocalFiles(session.id, params.path || session.environment.workingDirectory, params)
+    );
+  }
+
+  if (actionType === 'search_files') {
+    return executeImmediateLocalAction(session, action, async () =>
+      searchLocalFiles(session.id, params.pattern, params)
+    );
+  }
+
+  throw new Error(`Unsupported local action type: ${actionType}`);
+}
+
+async function ensureStimulirHomeLayout() {
+  if (!stimulirHomeReadyPromise) {
+    stimulirHomeReadyPromise = (async () => {
+      await fs.promises.mkdir(getStimulirHomeRoot(), { recursive: true });
+      await Promise.all(
+        STIMULIR_HOME_SUBDIRS.map((subdir) =>
+          fs.promises.mkdir(path.join(getStimulirHomeRoot(), subdir), { recursive: true })
+        )
+      );
+    })();
+  }
+  return stimulirHomeReadyPromise;
+}
+
+async function migrateLegacyVoiceRuntimeIfNeeded() {
+  if (!voiceRuntimeMigrationPromise) {
+    voiceRuntimeMigrationPromise = (async () => {
+      await ensureStimulirHomeLayout();
+      const legacyRoot = getLegacyVoiceRuntimeRoot();
+      const legacyStatePath = getLegacyVoiceRuntimeStatePath();
+      const nextRoot = getVoiceRuntimeRoot();
+      const nextStatePath = getVoiceRuntimeStatePath();
+
+      const legacyRootExists = fs.existsSync(legacyRoot);
+      const legacyStateExists = fs.existsSync(legacyStatePath);
+      const nextRootExists = fs.existsSync(nextRoot);
+      const nextStateExists = fs.existsSync(nextStatePath);
+
+      if (!legacyRootExists && !legacyStateExists) return;
+
+      if (legacyRootExists && !nextRootExists) {
+        await fs.promises.cp(legacyRoot, nextRoot, { recursive: true });
+      }
+      if (legacyStateExists && !nextStateExists) {
+        await fs.promises.copyFile(legacyStatePath, nextStatePath);
+      }
+    })().catch((error) => {
+      console.warn('[electron] failed to migrate legacy voice runtime:', error?.message || error);
+    });
+  }
+  return voiceRuntimeMigrationPromise;
+}
+
+async function readLocalRuntimePrefs() {
+  const defaults = {
+    executionTarget: 'local_project',
+    permissionProfile: 'default',
+    workspacePath: getDefaultLocalWorkspacePath(),
+  };
+
+  try {
+    await ensureStimulirHomeLayout();
+    const raw = await fs.promises.readFile(getLocalRuntimePrefsPath(), 'utf8');
+    const parsed = JSON.parse(raw);
+    return {
+      executionTarget:
+        parsed?.executionTarget === 'cloud' || parsed?.executionTarget === 'local_project'
+          ? parsed.executionTarget
+          : defaults.executionTarget,
+      permissionProfile:
+        parsed?.permissionProfile === 'default' || parsed?.permissionProfile === 'full'
+          ? parsed.permissionProfile
+          : defaults.permissionProfile,
+      workspacePath:
+        typeof parsed?.workspacePath === 'string' && parsed.workspacePath.trim()
+          ? normalizeLocalWorkspacePath(parsed.workspacePath)
+          : defaults.workspacePath,
+    };
+  } catch (_error) {
+    return defaults;
+  }
+}
+
+async function writeLocalRuntimePrefs(nextPrefs) {
+  const current = await readLocalRuntimePrefs();
+  const merged = {
+    executionTarget:
+      nextPrefs?.executionTarget === 'cloud' || nextPrefs?.executionTarget === 'local_project'
+        ? nextPrefs.executionTarget
+        : current.executionTarget,
+    permissionProfile:
+      nextPrefs?.permissionProfile === 'default' || nextPrefs?.permissionProfile === 'full'
+        ? nextPrefs.permissionProfile
+        : current.permissionProfile,
+    workspacePath:
+      typeof nextPrefs?.workspacePath === 'string' && nextPrefs.workspacePath.trim()
+        ? normalizeLocalWorkspacePath(nextPrefs.workspacePath)
+        : current.workspacePath,
+  };
+
+  await ensureStimulirHomeLayout();
+  await fs.promises.writeFile(getLocalRuntimePrefsPath(), JSON.stringify(merged, null, 2), 'utf8');
+  return merged;
+}
+
+function getStimulirDesktopPaths() {
+  return {
+    home: getStimulirHomeRoot(),
+    config: getStimulirConfigRoot(),
+    runtime: path.join(getStimulirHomeRoot(), 'runtime'),
+    voice: path.join(getStimulirHomeRoot(), 'voice'),
+    skills: path.join(getStimulirHomeRoot(), 'skills'),
+    plugins: path.join(getStimulirHomeRoot(), 'plugins'),
+    logs: path.join(getStimulirHomeRoot(), 'logs'),
+    localRuntimePrefs: getLocalRuntimePrefsPath(),
+    permissions: getLocalPermissionsPath(),
+  };
 }
 
 function resolveVoiceInstallerPath() {
@@ -115,6 +1207,8 @@ function resolveVoiceInstallerPath() {
 }
 
 async function readVoiceRuntimeState() {
+  await ensureStimulirHomeLayout();
+  await migrateLegacyVoiceRuntimeIfNeeded();
   const defaults = {
     stateVersion: VOICE_RUNTIME_STATE_VERSION,
     approvedAt: null,
@@ -142,6 +1236,8 @@ async function readVoiceRuntimeState() {
 }
 
 async function writeVoiceRuntimeState(nextState) {
+  await ensureStimulirHomeLayout();
+  await migrateLegacyVoiceRuntimeIfNeeded();
   const payload = {
     stateVersion: VOICE_RUNTIME_STATE_VERSION,
     approvedAt: nextState.approvedAt || null,
@@ -150,6 +1246,7 @@ async function writeVoiceRuntimeState(nextState) {
     lastError: nextState.lastError || null,
   };
   await fs.promises.mkdir(getVoiceRuntimeRoot(), { recursive: true });
+  await fs.promises.mkdir(path.dirname(getVoiceRuntimeStatePath()), { recursive: true });
   await fs.promises.writeFile(getVoiceRuntimeStatePath(), JSON.stringify(payload, null, 2), 'utf8');
   return payload;
 }
@@ -240,6 +1337,8 @@ async function runVoiceInstaller(installerPath) {
 }
 
 app.on('ready', () => {
+  void ensureStimulirHomeLayout();
+  void migrateLegacyVoiceRuntimeIfNeeded();
   createWindow();
   if (app.isPackaged) {
     setupAutoUpdate();
@@ -274,14 +1373,146 @@ ipcMain.handle('desktop:choose-workspace', async () => {
   return result.filePaths[0];
 });
 
+ipcMain.handle('desktop:get-local-runtime-prefs', async () => {
+  return readLocalRuntimePrefs();
+});
+
+ipcMain.handle('desktop:set-local-runtime-prefs', async (_event, nextPrefs) => {
+  return writeLocalRuntimePrefs(nextPrefs || {});
+});
+
+ipcMain.handle('desktop:get-stimulir-home-paths', async () => {
+  await ensureStimulirHomeLayout();
+  return getStimulirDesktopPaths();
+});
+
 ipcMain.handle('desktop:open-full-disk-access-settings', async () => {
-  try {
-    // Apple-supported deep link for Privacy settings.
-    await shell.openExternal('x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles');
-    return true;
-  } catch (_error) {
-    return false;
+  return openFullDiskAccessSettings();
+});
+
+ipcMain.handle('desktop:request-local-system-access', async (_event, payload) => {
+  return requestLocalSystemAccessApproval(payload?.workspacePath);
+});
+
+ipcMain.handle('desktop:local-dev-worker-capabilities', async () => {
+  return createLocalDevCapabilities();
+});
+
+ipcMain.handle('desktop:local-dev-worker-list-sessions', async (_event, params) => {
+  const chatSessionId = typeof params?.chatSessionId === 'string' ? params.chatSessionId.trim() : '';
+  const statusFilter = typeof params?.status === 'string' ? params.status.trim() : '';
+  const limit = Number.isFinite(Number(params?.limit)) ? Number(params.limit) : 20;
+  return [...localDevSessions.values()]
+    .filter((session) => {
+      if (chatSessionId && session.chatSessionId !== chatSessionId) return false;
+      if (statusFilter && session.status !== statusFilter) return false;
+      return true;
+    })
+    .sort((a, b) => new Date(b.lastActivityAt).getTime() - new Date(a.lastActivityAt).getTime())
+    .slice(0, Math.max(1, Math.min(limit, 100)))
+    .map(toLocalDevSessionSummary);
+});
+
+ipcMain.handle('desktop:local-dev-worker-get-session', async (_event, sessionId) => {
+  return getPublicLocalDevSession(requireLocalDevSession(sessionId));
+});
+
+ipcMain.handle('desktop:local-dev-worker-create-session', async (_event, request) => {
+  const payload = request && typeof request === 'object' ? request : {};
+  return createLocalDevSession({
+    chatSessionId: String(payload.chatSessionId || '').trim(),
+    workingDirectory: payload.workingDirectory,
+    workspacePath: payload.workspacePath,
+    permissionProfile: payload.permissionProfile === 'full' ? 'full' : 'default',
+  });
+});
+
+ipcMain.handle('desktop:local-dev-worker-terminate-session', async (_event, sessionId) => {
+  const session = requireLocalDevSession(sessionId);
+  if (session.currentAction?.id) {
+    const record = localDevActions.get(session.currentAction.id);
+    if (record?.child) {
+      record.cancelled = true;
+      try {
+        record.child.kill('SIGTERM');
+      } catch (_error) {
+        // Ignore child termination failures.
+      }
+    }
   }
+  session.status = 'terminated';
+  session.currentAction = undefined;
+  touchLocalDevSession(session);
+  emitLocalDevEvent({
+    type: 'session_terminated',
+    sessionId: session.id,
+    data: {},
+    timestamp: nowIso(),
+  });
+  localDevSessions.delete(session.id);
+  return { success: true };
+});
+
+ipcMain.handle('desktop:local-dev-worker-keepalive', async (_event, sessionId) => {
+  const session = requireLocalDevSession(sessionId);
+  touchLocalDevSession(session);
+  return { expiresAt: session.expiresAt };
+});
+
+ipcMain.handle('desktop:local-dev-worker-get-environment', async (_event, sessionId) => {
+  return cloneJson(requireLocalDevSession(sessionId).environment);
+});
+
+ipcMain.handle('desktop:local-dev-worker-execute-action', async (_event, request) => {
+  const payload = request && typeof request === 'object' ? request : {};
+  return executeLocalDevAction(String(payload.sessionId || '').trim(), payload.action || {});
+});
+
+ipcMain.handle('desktop:local-dev-worker-get-action', async (_event, actionId) => {
+  return cloneJson(getLocalDevActionRecord(actionId).action);
+});
+
+ipcMain.handle('desktop:local-dev-worker-cancel-action', async (_event, actionId) => {
+  const record = getLocalDevActionRecord(actionId);
+  if (record.child) {
+    record.cancelled = true;
+    try {
+      record.child.kill('SIGTERM');
+    } catch (_error) {
+      // Ignore kill failures.
+    }
+  } else {
+    const session = requireLocalDevSession(record.sessionId);
+    await finalizeLocalAction(session, record.action.id, {
+      status: 'cancelled',
+      exitCode: 130,
+      error: 'Action cancelled',
+    });
+  }
+  return { success: true };
+});
+
+ipcMain.handle('desktop:local-dev-worker-get-action-output', async (_event, actionId, offset = 0) => {
+  const record = getLocalDevActionRecord(actionId);
+  const combined = `${record.output || ''}${record.errorOutput || ''}`;
+  const safeOffset = Math.max(0, Number(offset) || 0);
+  const actionStatus = record.action?.status;
+  return {
+    output: combined.slice(safeOffset),
+    isComplete: ['completed', 'failed', 'cancelled'].includes(actionStatus),
+  };
+});
+
+ipcMain.handle('desktop:local-dev-worker-list-files', async (_event, sessionId, requestedPath, options) => {
+  return listLocalFiles(sessionId, requestedPath, options || {});
+});
+
+ipcMain.handle('desktop:local-dev-worker-read-file', async (_event, sessionId, requestedPath) => {
+  return readLocalFile(sessionId, requestedPath);
+});
+
+ipcMain.handle('desktop:local-dev-worker-search-files', async (_event, sessionId, pattern, options) => {
+  return searchLocalFiles(sessionId, pattern, options || {});
 });
 
 ipcMain.handle('desktop:voice-dependencies-status', async () => {

@@ -1,6 +1,6 @@
 import { API_URL } from './config';
 import { supabase } from './supabase';
-import AsyncStorage from '@react-native-async-storage/async-storage';
+import { readSelectedBusinessProfileId } from './profile-storage';
 import type {
   AuditMode,
   BusinessAiAccess,
@@ -356,9 +356,14 @@ export async function getAccessToken(): Promise<string> {
 }
 
 async function authFetch(path: string, init?: RequestInit) {
-  const token = await getAccessToken();
+  const { data } = await supabase.auth.getSession();
+  const session = data.session;
+  const token = session?.access_token;
+  if (!token) {
+    throw new Error('Not authenticated');
+  }
   const selectedProfileId = String(
-    (await AsyncStorage.getItem('stimulir:selected_business_profile_id')) || ''
+    (await readSelectedBusinessProfileId(session?.user?.id || null)) || ''
   ).trim();
   let explicitProfileId = '';
   try {

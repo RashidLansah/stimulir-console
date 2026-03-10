@@ -35,6 +35,15 @@ import type {
 } from '@/lib/types/developer-worker';
 import { useToast } from '@/components/ui/toaster';
 import { useAuth } from '@/lib/auth/auth-context';
+import {
+  defaultExecutionTarget,
+  defaultWorkspacePath,
+  getDesktopStimulirHomePaths,
+  hydrateDesktopLocalRuntimePrefs,
+  persistDesktopLocalRuntimePrefs,
+  readDeveloperWorkerPrefs,
+  requestDesktopLocalSystemAccessApproval,
+} from '@/lib/local-runtime/preferences';
 
 interface DeveloperWorkerProps {
   chatSessionId: string;
@@ -58,19 +67,19 @@ export function DeveloperWorker({
   const [isMobileViewport, setIsMobileViewport] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth < 768 : false
   );
-  const DESKTOP_PREFS_KEY = 'stimulir_dev_worker_prefs_v1';
   const { session: authSession } = useAuth();
   const [activeTab, setActiveTab] = useState<'terminal' | 'files'>('terminal');
   const [commandInput, setCommandInput] = useState('');
   const [files, setFiles] = useState<FileInfo[]>([]);
-  const [currentPath, setCurrentPath] = useState('/workspace');
+  const [currentPath, setCurrentPath] = useState(() => readDeveloperWorkerPrefs().workspacePath);
   const [showSidebar, setShowSidebar] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 768 : true
   );
   const [isMaximized, setIsMaximized] = useState(false);
-  const [executionTarget, setExecutionTarget] = useState<DevExecutionTarget>('cloud');
+  const [executionTarget, setExecutionTarget] = useState<DevExecutionTarget>(() => defaultExecutionTarget());
   const [permissionProfile, setPermissionProfile] = useState<DevPermissionProfile>('default');
-  const [workspacePath, setWorkspacePath] = useState('/workspace');
+  const [workspacePath, setWorkspacePath] = useState(() => readDeveloperWorkerPrefs().workspacePath);
+  const [stimulirHomePath, setStimulirHomePath] = useState<string | null>(null);
   const [autoRetryExhausted, setAutoRetryExhausted] = useState(false);
   const [autoRetryAttempts, setAutoRetryAttempts] = useState(0);
   const [bootstrapTick, setBootstrapTick] = useState(0);
@@ -108,43 +117,30 @@ export function DeveloperWorker({
 
   useEffect(() => {
     if (!localModeAllowed) return;
-    try {
-      const raw = localStorage.getItem(DESKTOP_PREFS_KEY);
-      if (!raw) return;
-      const parsed = JSON.parse(raw) as {
-        executionTarget?: DevExecutionTarget;
-        permissionProfile?: DevPermissionProfile;
-        workspacePath?: string;
-      };
-      if (parsed.executionTarget === 'cloud' || parsed.executionTarget === 'local_project') {
-        setExecutionTarget(parsed.executionTarget);
-      }
-      if (parsed.permissionProfile === 'default' || parsed.permissionProfile === 'full') {
-        setPermissionProfile(parsed.permissionProfile);
-      }
-      if (typeof parsed.workspacePath === 'string' && parsed.workspacePath.trim()) {
-        setWorkspacePath(parsed.workspacePath.trim());
-      }
-    } catch {
-      // Ignore malformed local preference payloads.
-    }
+    void hydrateDesktopLocalRuntimePrefs().then((parsed) => {
+      if (!parsed) return;
+      setExecutionTarget(parsed.executionTarget);
+      setPermissionProfile(parsed.permissionProfile);
+      setWorkspacePath(parsed.workspacePath);
+    });
   }, [localModeAllowed]);
 
   useEffect(() => {
     if (!localModeAllowed) return;
-    try {
-      localStorage.setItem(
-        DESKTOP_PREFS_KEY,
-        JSON.stringify({
-          executionTarget,
-          permissionProfile,
-          workspacePath,
-        }),
-      );
-    } catch {
-      // Ignore storage write failures.
-    }
+    void persistDesktopLocalRuntimePrefs({
+      executionTarget,
+      permissionProfile,
+      workspacePath,
+    });
   }, [localModeAllowed, executionTarget, permissionProfile, workspacePath]);
+
+  useEffect(() => {
+    if (!localModeAllowed) return;
+    void getDesktopStimulirHomePaths().then((paths) => {
+      if (!paths?.home) return;
+      setStimulirHomePath(paths.home);
+    });
+  }, [localModeAllowed]);
 
   const notifyError = useCallback(
     (err: string) => {
@@ -230,8 +226,8 @@ export function DeveloperWorker({
     }
     const desiredWorkspace =
       executionTarget === 'local_project'
-        ? (workspacePath.trim() || '/workspace')
-        : '/workspace';
+        ? (workspacePath.trim() || defaultWorkspacePath())
+        : defaultWorkspacePath();
     void createSession({
       workingDirectory: desiredWorkspace,
       workspacePath: executionTarget === 'local_project' ? desiredWorkspace : undefined,
@@ -698,7 +694,28 @@ export function DeveloperWorker({
               {executionTarget === 'local_project' ? (
                 <select
                   value={permissionProfile}
-                  onChange={(event) => setPermissionProfile(event.target.value as DevPermissionProfile)}
+                  onChange={(event) => {
+                    const next = event.target.value as DevPermissionProfile
+                    const apply = async () => {
+                      if (next === 'full' && localModeAllowed) {
+                        const approval = await requestDesktopLocalSystemAccessApproval(workspacePath)
+                        if (approval && !approval.approved) {
+                          if (approval.settingsOpened) {
+                            addToast('Review Full Disk Access in System Settings, then enable Full access again.', 'info')
+                          } else {
+                            addToast('Full local access was not approved.', 'warning')
+                          }
+                          setPermissionProfile('default')
+                          return
+                        }
+                        if (approval?.approved) {
+                          await handleOpenFullDiskAccessSettings()
+                        }
+                      }
+                      setPermissionProfile(next)
+                    }
+                    void apply()
+                  }}
                   className="h-8 rounded-md border border-border bg-background px-2 text-xs"
                 >
                   <option value="default">Partial access</option>
@@ -775,6 +792,14 @@ export function DeveloperWorker({
                   Full Disk Access help
                 </button>
               </div>
+              {stimulirHomePath ? (
+                <div className="mt-2 flex flex-wrap items-center gap-2">
+                  <span>Desktop home:</span>
+                  <code className="rounded bg-secondary px-1.5 py-0.5 text-[11px] text-foreground">
+                    {stimulirHomePath}
+                  </code>
+                </div>
+              ) : null}
             </div>
           ) : null}
           {isLoading ? (

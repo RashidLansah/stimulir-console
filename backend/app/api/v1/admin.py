@@ -131,7 +131,7 @@ AI_FEATURE_DEFAULTS: Dict[str, Dict[str, Any]] = {
     "workspace_audit": {"label": "Workspace Audit", "enabled": True, "is_preview": False, "superadmin_only": False},
     "quick_validation": {
         "label": "Quick Validation",
-        "enabled": True,
+        "enabled": False,
         "is_preview": False,
         "superadmin_only": False,
         "business_admin_toggleable": True,

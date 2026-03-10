@@ -10,11 +10,41 @@ contextBridge.exposeInMainWorld('electron', {
     },
   },
   chooseWorkspace: () => ipcRenderer.invoke('desktop:choose-workspace'),
+  getLocalRuntimePrefs: () => ipcRenderer.invoke('desktop:get-local-runtime-prefs'),
+  setLocalRuntimePrefs: (prefs) => ipcRenderer.invoke('desktop:set-local-runtime-prefs', prefs),
+  getStimulirHomePaths: () => ipcRenderer.invoke('desktop:get-stimulir-home-paths'),
   openFullDiskAccessSettings: () => ipcRenderer.invoke('desktop:open-full-disk-access-settings'),
+  requestLocalSystemAccessApproval: (workspacePath) =>
+    ipcRenderer.invoke('desktop:request-local-system-access', { workspacePath }),
   getVoiceDependencyStatus: () => ipcRenderer.invoke('desktop:voice-dependencies-status'),
   prepareVoiceDependencies: () => ipcRenderer.invoke('desktop:prepare-voice-dependencies'),
   getMicrophoneAccessStatus: () => ipcRenderer.invoke('desktop:microphone-access-status'),
   ensureMicrophoneAccess: () => ipcRenderer.invoke('desktop:ensure-microphone-access'),
   speakVoiceText: (text) => ipcRenderer.invoke('desktop:voice-speak', text),
   stopVoiceTextPlayback: () => ipcRenderer.invoke('desktop:voice-stop-speaking'),
+  localDevWorker: {
+    getCapabilities: () => ipcRenderer.invoke('desktop:local-dev-worker-capabilities'),
+    listSessions: (params) => ipcRenderer.invoke('desktop:local-dev-worker-list-sessions', params),
+    getSession: (sessionId) => ipcRenderer.invoke('desktop:local-dev-worker-get-session', sessionId),
+    createSession: (request) => ipcRenderer.invoke('desktop:local-dev-worker-create-session', request),
+    terminateSession: (sessionId) => ipcRenderer.invoke('desktop:local-dev-worker-terminate-session', sessionId),
+    keepAlive: (sessionId) => ipcRenderer.invoke('desktop:local-dev-worker-keepalive', sessionId),
+    getEnvironment: (sessionId) => ipcRenderer.invoke('desktop:local-dev-worker-get-environment', sessionId),
+    executeAction: (request) => ipcRenderer.invoke('desktop:local-dev-worker-execute-action', request),
+    getAction: (actionId) => ipcRenderer.invoke('desktop:local-dev-worker-get-action', actionId),
+    cancelAction: (actionId) => ipcRenderer.invoke('desktop:local-dev-worker-cancel-action', actionId),
+    getActionOutput: (actionId, offset = 0) =>
+      ipcRenderer.invoke('desktop:local-dev-worker-get-action-output', actionId, offset),
+    listFiles: (sessionId, requestedPath, options) =>
+      ipcRenderer.invoke('desktop:local-dev-worker-list-files', sessionId, requestedPath, options),
+    readFile: (sessionId, requestedPath) =>
+      ipcRenderer.invoke('desktop:local-dev-worker-read-file', sessionId, requestedPath),
+    searchFiles: (sessionId, pattern, options) =>
+      ipcRenderer.invoke('desktop:local-dev-worker-search-files', sessionId, pattern, options),
+    onEvent: (handler) => {
+      const subscription = (_event, payload) => handler(payload);
+      ipcRenderer.on('desktop:local-dev-worker-event', subscription);
+      return () => ipcRenderer.removeListener('desktop:local-dev-worker-event', subscription);
+    },
+  },
 });

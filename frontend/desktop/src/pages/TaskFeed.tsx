@@ -17,7 +17,7 @@ export function TaskFeed() {
   const { activeProfile } = useBusiness();
   const { getFeature } = useBusinessAiAccess({ businessProfileId: activeProfile?.id ?? null });
   const quickValidationFeature = getFeature('quick_validation');
-  const quickValidationEnabled = quickValidationFeature ? Boolean(quickValidationFeature.accessible) : true;
+  const quickValidationEnabled = Boolean(quickValidationFeature?.accessible);
 
 
 

@@ -207,7 +207,7 @@ export function useDesktopVoiceMode({
     if (accessPending) return 'Loading Voice Mode access for this business...'
     if (processing && lastTranscript) return `Working on: "${lastTranscript}"`
     if (interimTranscript) return `Listening: "${interimTranscript}"`
-    if (listening) return 'Listening for your next finance instruction...'
+    if (listening) return 'Listening for your next instruction...'
     if (active) return 'Voice Mode is armed locally on this machine.'
     if (!configured) return 'Enable Voice Mode in Business Profile settings to use it in the desktop app.'
     if (desktopOnly) return 'Voice Mode is available in the desktop app only'

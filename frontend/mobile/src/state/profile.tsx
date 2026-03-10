@@ -1,6 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
-import AsyncStorage from '@react-native-async-storage/async-storage';
-import { keepPreviousData, useQuery } from '@tanstack/react-query';
+import { useQuery } from '@tanstack/react-query';
 
 import type { BusinessProfile, OpsWorkspace } from '../types/api';
 import { fetchOpsBootstrap } from '../lib/api';
@@ -10,9 +9,12 @@ import {
   readCurrentOpsDomainFromStorage,
   writeOpsBootstrapCaches,
 } from '../lib/ops/bootstrap-cache';
+import {
+  clearLegacySelectedBusinessProfileId,
+  readSelectedBusinessProfileId,
+  writeSelectedBusinessProfileId,
+} from '../lib/profile-storage';
 import { useAuth } from './auth';
-
-const STORAGE_KEY = 'stimulir:selected_business_profile_id';
 
 type ProfileContextValue = {
   loading: boolean;
@@ -29,7 +31,8 @@ type BootstrapSeed = {
 };
 
 export function ProfileProvider({ children }: { children: React.ReactNode }) {
-  const { isAuthenticated } = useAuth();
+  const { isAuthenticated, session, user } = useAuth();
+  const authUserId = String(user?.id || session?.user?.id || '').trim() || null;
   const [profiles, setProfiles] = useState<BusinessProfile[]>([]);
   const [selectedProfileId, setSelectedProfileIdState] = useState<string | null>(null);
   const [requestedProfileId, setRequestedProfileId] = useState<string | null>(null);
@@ -37,9 +40,9 @@ export function ProfileProvider({ children }: { children: React.ReactNode }) {
   const [selectionReady, setSelectionReady] = useState(false);
 
   const loadSelected = useCallback(async () => {
+    await clearLegacySelectedBusinessProfileId();
     try {
-      const raw = await AsyncStorage.getItem(STORAGE_KEY);
-      const normalized = String(raw || '').trim();
+      const normalized = await readSelectedBusinessProfileId(authUserId);
       setSelectedProfileIdState(normalized || null);
       setRequestedProfileId(normalized || null);
     } catch {
@@ -48,7 +51,7 @@ export function ProfileProvider({ children }: { children: React.ReactNode }) {
     } finally {
       setSelectionReady(true);
     }
-  }, []);
+  }, [authUserId]);
 
   const loadBootstrapSeed = useCallback(async () => {
     const [opsDomain, monthKey] = await Promise.all([
@@ -62,27 +65,19 @@ export function ProfileProvider({ children }: { children: React.ReactNode }) {
     const normalized = String(id || '').trim() || null;
     setSelectedProfileIdState(normalized);
     setRequestedProfileId(normalized);
-    try {
-      if (!normalized) {
-        await AsyncStorage.removeItem(STORAGE_KEY);
-      } else {
-        await AsyncStorage.setItem(STORAGE_KEY, normalized);
-      }
-    } catch {
-      // ignore
-    }
-  }, []);
+    await writeSelectedBusinessProfileId(authUserId, normalized);
+  }, [authUserId]);
 
   const bootstrapQuery = useQuery({
     queryKey: [
       'ops-bootstrap-native',
+      String(authUserId || 'anon'),
       String(bootstrapSeed?.opsDomain || 'finance'),
       String(bootstrapSeed?.monthKey || ''),
       String(requestedProfileId || 'auto'),
       isAuthenticated ? 'auth' : 'anon',
     ],
     enabled: Boolean(isAuthenticated && selectionReady && bootstrapSeed && !fixturesEnabled),
-    placeholderData: keepPreviousData,
     queryFn: async () => {
       if (!bootstrapSeed) {
         throw new Error('Missing bootstrap query seed');
@@ -138,9 +133,9 @@ export function ProfileProvider({ children }: { children: React.ReactNode }) {
     const preferredId = String(payload.active_profile_id || selectedProfileId || rows[0]?.id || '').trim();
     if (preferredId && preferredId !== selectedProfileId) {
       setSelectedProfileIdState(preferredId);
-      AsyncStorage.setItem(STORAGE_KEY, preferredId).catch(() => undefined);
+      writeSelectedBusinessProfileId(authUserId, preferredId).catch(() => undefined);
     }
-  }, [bootstrapQuery.data, isAuthenticated, selectedProfileId]);
+  }, [authUserId, bootstrapQuery.data, isAuthenticated, selectedProfileId]);
 
   useEffect(() => {
     if (!isAuthenticated) {
@@ -151,9 +146,13 @@ export function ProfileProvider({ children }: { children: React.ReactNode }) {
       setBootstrapSeed(null);
       return;
     }
+    setProfiles([]);
+    setSelectedProfileIdState(null);
+    setRequestedProfileId(null);
+    setSelectionReady(false);
     void loadSelected();
     void loadBootstrapSeed();
-  }, [isAuthenticated, loadBootstrapSeed, loadSelected]);
+  }, [authUserId, isAuthenticated, loadBootstrapSeed, loadSelected]);
 
   useEffect(() => {
     if (!isAuthenticated || !fixturesEnabled) return;

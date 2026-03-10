@@ -477,6 +477,154 @@ export function createDevStream(options: DevStreamOptions): {
   return { connect, disconnect, isConnected, sendInput };
 }
 
+function hasLocalDevWorkerBridge(): boolean {
+  return Boolean(window.electron?.localDevWorker)
+}
+
+export const localDeveloperWorkerApi = {
+  isAvailable: hasLocalDevWorkerBridge,
+  sessions: {
+    list: async (params?: {
+      chatSessionId?: string
+      status?: string
+      limit?: number
+    }): Promise<DevSessionSummary[]> => {
+      const api = window.electron?.localDevWorker
+      if (!api) throw new Error('Local developer worker is unavailable')
+      return (await api.listSessions(params)) as DevSessionSummary[]
+    },
+    get: async (sessionId: string): Promise<DevSession> => {
+      const api = window.electron?.localDevWorker
+      if (!api) throw new Error('Local developer worker is unavailable')
+      return (await api.getSession(sessionId)) as DevSession
+    },
+    create: async (data: CreateDevSessionRequest): Promise<CreateDevSessionResponse> => {
+      const api = window.electron?.localDevWorker
+      if (!api) throw new Error('Local developer worker is unavailable')
+      return (await api.createSession(data)) as CreateDevSessionResponse
+    },
+    terminate: async (sessionId: string): Promise<void> => {
+      const api = window.electron?.localDevWorker
+      if (!api) throw new Error('Local developer worker is unavailable')
+      await api.terminateSession(sessionId)
+    },
+    keepAlive: async (sessionId: string): Promise<{ expiresAt: string }> => {
+      const api = window.electron?.localDevWorker
+      if (!api) throw new Error('Local developer worker is unavailable')
+      return await api.keepAlive(sessionId)
+    },
+    getEnvironment: async (sessionId: string): Promise<DevEnvironment> => {
+      const api = window.electron?.localDevWorker
+      if (!api) throw new Error('Local developer worker is unavailable')
+      return (await api.getEnvironment(sessionId)) as DevEnvironment
+    },
+  },
+  actions: {
+    execute: async (data: ExecuteDevActionRequest): Promise<ExecuteDevActionResponse> => {
+      const api = window.electron?.localDevWorker
+      if (!api) throw new Error('Local developer worker is unavailable')
+      return await api.executeAction(data)
+    },
+    getStatus: async (actionId: string): Promise<DevAction> => {
+      const api = window.electron?.localDevWorker
+      if (!api) throw new Error('Local developer worker is unavailable')
+      return (await api.getAction(actionId)) as DevAction
+    },
+    cancel: async (actionId: string): Promise<void> => {
+      const api = window.electron?.localDevWorker
+      if (!api) throw new Error('Local developer worker is unavailable')
+      await api.cancelAction(actionId)
+    },
+    getOutput: async (actionId: string, offset = 0): Promise<{ output: string; isComplete: boolean }> => {
+      const api = window.electron?.localDevWorker
+      if (!api) throw new Error('Local developer worker is unavailable')
+      return await api.getActionOutput(actionId, offset)
+    },
+  },
+  files: {
+    list: async (sessionId: string, requestedPath: string, options?: { recursive?: boolean; pattern?: string; maxDepth?: number }): Promise<FileInfo[]> => {
+      const api = window.electron?.localDevWorker
+      if (!api) throw new Error('Local developer worker is unavailable')
+      return (await api.listFiles(sessionId, requestedPath, options)) as FileInfo[]
+    },
+    read: async (sessionId: string, requestedPath: string): Promise<FileContent> => {
+      const api = window.electron?.localDevWorker
+      if (!api) throw new Error('Local developer worker is unavailable')
+      return (await api.readFile(sessionId, requestedPath)) as FileContent
+    },
+    search: async (
+      sessionId: string,
+      pattern: string,
+      options?: { path?: string; include?: string; exclude?: string }
+    ): Promise<FileSearchResult[]> => {
+      const api = window.electron?.localDevWorker
+      if (!api) throw new Error('Local developer worker is unavailable')
+      return (await api.searchFiles(sessionId, pattern, options)) as FileSearchResult[]
+    },
+  },
+  getCapabilities: async (): Promise<DevCapabilities> => {
+    const api = window.electron?.localDevWorker
+    if (!api) {
+      return {
+        enabled: false,
+        streaming: false,
+        files: false,
+        search: false,
+        supportedActions: [],
+        availabilityState: 'offline',
+        errorCode: 'LOCAL_DEVELOPER_WORKER_UNAVAILABLE',
+        errorMessage: 'Local developer worker is unavailable',
+        retryable: false,
+      }
+    }
+    return await api.getCapabilities()
+  },
+}
+
+export function createLocalDevStream(options: DevStreamOptions): {
+  connect: () => void
+  disconnect: () => void
+  isConnected: () => boolean
+  sendInput: (_input: string) => void
+} {
+  const { sessionId, onEvent, onConnect, onDisconnect } = options
+  let unsubscribe: (() => void) | null = null
+  let connected = false
+
+  const connect = () => {
+    if (connected) return
+    const listener = window.electron?.localDevWorker?.onEvent
+    if (!listener) return
+    unsubscribe = listener((payload) => {
+      const event = payload as DevStreamEvent
+      if (event?.sessionId !== sessionId) return
+      onEvent(event)
+    })
+    connected = true
+    onConnect?.()
+  }
+
+  const disconnect = () => {
+    if (unsubscribe) {
+      unsubscribe()
+      unsubscribe = null
+    }
+    if (connected) {
+      connected = false
+      onDisconnect?.()
+    }
+  }
+
+  return {
+    connect,
+    disconnect,
+    isConnected: () => connected,
+    sendInput: (_input: string) => {
+      // Interactive stdin is not wired yet for the native local broker.
+    },
+  }
+}
+
 // =============================================================================
 // COMBINED EXPORT
 // =============================================================================

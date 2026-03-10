@@ -390,7 +390,7 @@ const PLATFORM_AI_SCOPE_DEFAULTS: Record<
     { key: 'market_simulation', label: 'Market Simulation', workspace: 'growth', enabled: false, is_preview: true, superadmin_only: false },
   ],
   feature: [
-    { key: 'quick_validation', label: 'Quick Validation', enabled: true, is_preview: false, superadmin_only: false, business_admin_toggleable: true },
+    { key: 'quick_validation', label: 'Quick Validation', enabled: false, is_preview: false, superadmin_only: false, business_admin_toggleable: true },
     { key: 'voice_mode', label: 'Voice Mode', workspace: 'finance', enabled: false, is_preview: true, superadmin_only: false, business_admin_toggleable: true },
     { key: 'context_studio', label: 'Context Studio', workspace: 'finance', enabled: true, is_preview: false, superadmin_only: false },
     { key: 'artifact_generation', label: 'Artifact Generation', workspace: 'finance', enabled: true, is_preview: false, superadmin_only: false },

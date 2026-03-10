@@ -243,7 +243,7 @@ export function MobileHome({ opsDomain }: { opsDomain: OpsDomain }) {
     [availableWorkspaceDomains, getWorkspace]
   );
   const quickValidationFeature = getFeature('quick_validation');
-  const quickValidationEnabled = quickValidationFeature ? Boolean(quickValidationFeature.accessible) : true;
+  const quickValidationEnabled = Boolean(quickValidationFeature?.accessible);
 
   useEffect(() => {
     try {

@@ -31,7 +31,38 @@ interface Window {
       on: (channel: string, func: (...args: any[]) => void) => () => void;
     };
     chooseWorkspace?: () => Promise<string | null>;
+    getLocalRuntimePrefs?: () => Promise<{
+      executionTarget: 'cloud' | 'local_project';
+      permissionProfile: 'default' | 'full';
+      workspacePath: string;
+    }>;
+    setLocalRuntimePrefs?: (prefs: {
+      executionTarget?: 'cloud' | 'local_project';
+      permissionProfile?: 'default' | 'full';
+      workspacePath?: string;
+    }) => Promise<{
+      executionTarget: 'cloud' | 'local_project';
+      permissionProfile: 'default' | 'full';
+      workspacePath: string;
+    }>;
+    getStimulirHomePaths?: () => Promise<{
+      home: string;
+      config: string;
+      runtime: string;
+      voice: string;
+      skills: string;
+      plugins: string;
+      logs: string;
+      localRuntimePrefs: string;
+      permissions: string;
+    }>;
     openFullDiskAccessSettings?: () => Promise<boolean>;
+    requestLocalSystemAccessApproval?: (workspacePath: string) => Promise<{
+      approved: boolean;
+      workspacePath: string;
+      settingsOpened: boolean;
+      approvedAt: string | null;
+    }>;
     getVoiceDependencyStatus?: () => Promise<{
       supported: boolean;
       approved: boolean;
@@ -85,5 +116,52 @@ interface Window {
       error?: string | null;
     }>;
     stopVoiceTextPlayback?: () => Promise<boolean>;
+    localDevWorker?: {
+      getCapabilities: () => Promise<{
+        enabled: boolean;
+        streaming: boolean;
+        files: boolean;
+        search: boolean;
+        executionTargetsSupported?: Array<'cloud' | 'local_project'>;
+        permissionProfilesSupported?: Array<'default' | 'full'>;
+        platformLocalExecutionAllowed?: boolean;
+        supportedActions: string[];
+        availabilityState?: 'ready' | 'degraded' | 'offline';
+        errorCode?: string;
+        errorMessage?: string;
+        retryable?: boolean;
+        lastCheckedAt?: string;
+      }>;
+      listSessions: (params?: {
+        chatSessionId?: string;
+        status?: string;
+        limit?: number;
+      }) => Promise<Array<{
+        id: string;
+        chatSessionId: string;
+        status: string;
+        workingDirectory: string;
+        executionTarget?: 'cloud' | 'local_project';
+        permissionProfile?: 'default' | 'full';
+        clientPlatform?: 'web' | 'desktop' | 'mobile';
+        gitBranch?: string;
+        lastActivityAt: string;
+      }>>;
+      getSession: (sessionId: string) => Promise<unknown>;
+      createSession: (request: unknown) => Promise<{
+        session: unknown;
+      }>;
+      terminateSession: (sessionId: string) => Promise<{ success: boolean }>;
+      keepAlive: (sessionId: string) => Promise<{ expiresAt: string }>;
+      getEnvironment: (sessionId: string) => Promise<unknown>;
+      executeAction: (request: unknown) => Promise<{ actionId: string; status: 'queued' | 'executing' }>;
+      getAction: (actionId: string) => Promise<unknown>;
+      cancelAction: (actionId: string) => Promise<{ success: boolean }>;
+      getActionOutput: (actionId: string, offset?: number) => Promise<{ output: string; isComplete: boolean }>;
+      listFiles: (sessionId: string, requestedPath: string, options?: unknown) => Promise<unknown>;
+      readFile: (sessionId: string, requestedPath: string) => Promise<unknown>;
+      searchFiles: (sessionId: string, pattern: string, options?: unknown) => Promise<unknown>;
+      onEvent: (handler: (event: unknown) => void) => () => void;
+    };
   };
 }

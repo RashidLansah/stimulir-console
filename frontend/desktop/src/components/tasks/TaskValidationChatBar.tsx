@@ -7,6 +7,15 @@ import { getToolsIntendedForOpsDomain } from '@/lib/context-studio/intended-tool
 import { useToast } from '@/components/ui/toaster';
 import { HoverTooltip } from '@/components/ui/hover-tooltip';
 import { useDesktopVoiceMode } from '@/lib/voice/use-desktop-voice-mode';
+import {
+  detectLocalRuntimeClientPlatform,
+  hydrateDesktopLocalRuntimePrefs,
+  persistDesktopLocalRuntimePrefs,
+  readDeveloperWorkerPrefs,
+  readTaskChatExecutionTarget,
+  readTaskChatPermissionProfile,
+  requestDesktopLocalSystemAccessApproval,
+} from '@/lib/local-runtime/preferences';
 
 interface TaskValidationChatBarProps {
   opsDomain?: 'finance' | 'engineering' | 'growth';
@@ -115,26 +124,13 @@ export function TaskValidationChatBar({
   const statementFileInputRef = useRef<HTMLInputElement | null>(null);
   const statementImageInputRef = useRef<HTMLInputElement | null>(null);
   const statementCameraInputRef = useRef<HTMLInputElement | null>(null);
-  const [executionTarget, setExecutionTarget] = useState<ExecutionTarget>(() => {
-    try {
-      const raw = localStorage.getItem('stimulir_task_chat_exec_target_v1');
-      return raw === 'local_project' ? 'local_project' : 'cloud';
-    } catch {
-      return 'cloud';
-    }
-  });
-  const [permissionProfile, setPermissionProfile] = useState<PermissionProfile>(() => {
-    try {
-      const raw = localStorage.getItem('stimulir_task_chat_permission_profile_v1');
-      return raw === 'full' ? 'full' : 'default';
-    } catch {
-      return 'default';
-    }
-  });
+  const [executionTarget, setExecutionTarget] = useState<ExecutionTarget>(() => readTaskChatExecutionTarget());
+  const [permissionProfile, setPermissionProfile] = useState<PermissionProfile>(() => readTaskChatPermissionProfile());
+  const [workspacePath, setWorkspacePath] = useState(() => readDeveloperWorkerPrefs().workspacePath);
 
   const clientPlatform = useMemo<'desktop' | 'web'>(() => {
-    const ua = typeof navigator !== 'undefined' ? navigator.userAgent.toLowerCase() : '';
-    return ua.includes('electron') ? 'desktop' : 'web';
+    const platform = detectLocalRuntimeClientPlatform();
+    return platform === 'desktop' ? 'desktop' : 'web';
   }, []);
   const isMobileClient = useMemo(() => {
     const ua = typeof navigator !== 'undefined' ? navigator.userAgent.toLowerCase() : '';
@@ -144,7 +140,7 @@ export function TaskValidationChatBar({
   const canAttachStatement = Boolean(onAttachBankStatement) && !bankStatementUploadBusy;
   const cameraCaptureEnabled = false;
   const primaryAttachLabel = isMobileClient ? 'Camera' : 'Screenshot';
-  const shouldRenderVoiceMode = opsDomain === 'finance' && !isMobileClient && voiceModeVisible;
+  const shouldRenderVoiceMode = !isMobileClient && voiceModeVisible;
   const voiceModeDesktopOnly = clientPlatform !== 'desktop';
 
   const openStatementPicker = useCallback(
@@ -180,14 +176,24 @@ export function TaskValidationChatBar({
 
   const executionHint = useMemo(() => {
     if (executionTarget !== 'local_project') return 'Cloud runtime';
-    return localModeAllowed ? 'Local runtime (desktop)' : 'Local mode disabled on web';
-  }, [executionTarget, localModeAllowed]);
+    return localModeAllowed ? `Local runtime (${workspacePath})` : 'Local mode disabled on web';
+  }, [executionTarget, localModeAllowed, workspacePath]);
 
   const currentMention = useMemo(() => {
     const bounds = getMentionBounds(input, caretPos);
     if (!bounds) return '';
     return input.slice(bounds.start, bounds.end);
   }, [caretPos, input]);
+
+  useEffect(() => {
+    if (!localModeAllowed) return;
+    void hydrateDesktopLocalRuntimePrefs().then((prefs) => {
+      if (!prefs) return;
+      setExecutionTarget(prefs.executionTarget);
+      setPermissionProfile(prefs.permissionProfile);
+      setWorkspacePath(prefs.workspacePath);
+    });
+  }, [localModeAllowed]);
 
   const insertMention = useCallback(
     (command: string) => {
@@ -429,7 +435,7 @@ export function TaskValidationChatBar({
           return;
         case 'ask': {
           const baseSeed = buildSeedContext(viewMode, targetTask, visibleTasks, laneCounts);
-          const seed = `${baseSeed}\nExecution preference: target=${executionTarget}; permission_profile=${permissionProfile}.`;
+          const seed = `${baseSeed}\nExecution preference: target=${executionTarget}; permission_profile=${permissionProfile}; workspace_path=${workspacePath}.`;
           await onAsk(seed, text, targetTask?.id);
           return;
         }
@@ -465,23 +471,90 @@ export function TaskValidationChatBar({
     setInput('');
   };
 
+  const openSystemAccessSettings = useCallback(
+    async (reason: 'manual' | 'elevated' = 'manual') => {
+      const opener = window.electron?.openFullDiskAccessSettings;
+      if (typeof opener !== 'function') {
+        addToast('Open macOS System Settings > Privacy & Security > Full Disk Access to approve local system access.', 'info');
+        return;
+      }
+      const opened = await opener();
+      addToast(
+        opened
+          ? reason === 'elevated'
+            ? 'Review Full Disk Access in System Settings to approve local full access.'
+            : 'Opened System Settings for Full Disk Access.'
+          : 'Open macOS System Settings > Privacy & Security > Full Disk Access to approve local system access.',
+        opened ? 'info' : 'warning',
+      );
+    },
+    [addToast]
+  );
+
+  const chooseWorkspace = useCallback(async () => {
+    const picker = window.electron?.chooseWorkspace;
+    if (typeof picker !== 'function') {
+      addToast('Workspace selection is available in the desktop app only.', 'warning');
+      return;
+    }
+    try {
+      const selected = await picker();
+      if (!selected) return;
+      setWorkspacePath(selected);
+      await persistDesktopLocalRuntimePrefs({
+        executionTarget,
+        permissionProfile,
+        workspacePath: selected,
+      });
+      addToast(`Using local workspace: ${selected}`, 'success');
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Failed to select local workspace';
+      addToast(message, 'error');
+    }
+  }, [addToast, executionTarget, permissionProfile]);
+
   const setTarget = (value: ExecutionTarget) => {
     const next = value === 'local_project' && !localModeAllowed ? 'cloud' : value;
     setExecutionTarget(next);
-    try {
-      localStorage.setItem('stimulir_task_chat_exec_target_v1', next);
-    } catch {
-      // Ignore storage failures.
-    }
+    void persistDesktopLocalRuntimePrefs({
+      executionTarget: next,
+      permissionProfile,
+      workspacePath,
+    });
   };
 
   const setPermission = (value: PermissionProfile) => {
-    setPermissionProfile(value);
-    try {
-      localStorage.setItem('stimulir_task_chat_permission_profile_v1', value);
-    } catch {
-      // Ignore storage failures.
-    }
+    const apply = async () => {
+      if (localModeAllowed && executionTarget === 'local_project' && value === 'full') {
+        const approval = await requestDesktopLocalSystemAccessApproval(workspacePath);
+        if (approval && !approval.approved) {
+          if (approval.settingsOpened) {
+            addToast('Review Full Disk Access in System Settings, then enable Full access again.', 'info');
+          } else {
+            addToast('Full local access was not approved.', 'warning');
+          }
+          setPermissionProfile('default');
+          await persistDesktopLocalRuntimePrefs({
+            executionTarget,
+            permissionProfile: 'default',
+            workspacePath,
+          });
+          return;
+        }
+        if (approval?.approved) {
+          await openSystemAccessSettings('elevated');
+        }
+      }
+
+      setPermissionProfile(value);
+      await persistDesktopLocalRuntimePrefs({
+        executionTarget,
+        permissionProfile: value,
+        workspacePath,
+      });
+    };
+
+    void apply();
   };
 
   const toggleComposerCollapsed = useCallback(() => {
@@ -552,6 +625,25 @@ export function TaskValidationChatBar({
                   <option value="default">Partial access</option>
                   <option value="full">Full access</option>
                 </select>
+                {localModeAllowed ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => void chooseWorkspace()}
+                      className="inline-flex h-8 items-center rounded-md border border-border bg-background px-2.5 text-[11px] text-foreground transition-colors hover:bg-secondary/50"
+                      title={workspacePath}
+                    >
+                      Workspace
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void openSystemAccessSettings('manual')}
+                      className="inline-flex h-8 items-center rounded-md border border-border bg-background px-2.5 text-[11px] text-foreground transition-colors hover:bg-secondary/50"
+                    >
+                      System access
+                    </button>
+                  </>
+                ) : null}
               </>
             ) : null}
             <span className="text-muted-foreground/65">{executionHint}</span>

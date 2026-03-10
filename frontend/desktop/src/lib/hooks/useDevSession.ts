@@ -4,7 +4,12 @@
  */
 
 import { useState, useCallback, useEffect, useRef } from 'react';
-import { developerWorkerApi, createDevStream } from '../api/developer-worker';
+import {
+  developerWorkerApi,
+  createDevStream,
+  localDeveloperWorkerApi,
+  createLocalDevStream,
+} from '../api/developer-worker';
 import type {
   DevSession,
   DevAction,
@@ -105,9 +110,15 @@ export function useDevSession(options: UseDevSessionOptions): UseDevSessionRetur
   const [capabilities, setCapabilities] = useState<DevCapabilities | null>(null);
 
   // Refs
-  const streamRef = useRef<ReturnType<typeof createDevStream> | null>(null);
+  const streamRef = useRef<{
+    connect: () => void;
+    disconnect: () => void;
+    isConnected: () => boolean;
+    sendInput: (input: string) => void;
+  } | null>(null);
   const keepAliveRef = useRef<NodeJS.Timeout | null>(null);
   const outputBufferRef = useRef('');
+  const transportRef = useRef<'remote' | 'local' | null>(null);
 
   // Handle stream events
   const handleStreamEvent = useCallback((event: DevStreamEvent) => {
@@ -177,18 +188,29 @@ export function useDevSession(options: UseDevSessionOptions): UseDevSessionRetur
 
       case 'session_terminated':
         setSession(prev => prev ? { ...prev, status: 'terminated' } : null);
+        transportRef.current = null;
         streamRef.current?.disconnect();
         break;
     }
   }, [onOutput, onActionComplete, onFileChanged, onError]);
 
+  const resolveTransport = useCallback((opts?: Partial<CreateDevSessionRequest>): 'remote' | 'local' => {
+    if (opts?.executionTarget === 'local_project') {
+      if (!localDeveloperWorkerApi.isAvailable()) {
+        throw new Error('Local developer worker is unavailable in this desktop build.');
+      }
+      return 'local';
+    }
+    return 'remote';
+  }, []);
+
   // Connect to stream
-  const connectStream = useCallback((sessionId: string) => {
+  const connectStream = useCallback((sessionId: string, transport: 'remote' | 'local' = 'remote') => {
     if (streamRef.current) {
       streamRef.current.disconnect();
     }
 
-    streamRef.current = createDevStream({
+    streamRef.current = (transport === 'local' ? createLocalDevStream : createDevStream)({
       sessionId,
       authToken,
       onEvent: handleStreamEvent,
@@ -209,14 +231,15 @@ export function useDevSession(options: UseDevSessionOptions): UseDevSessionRetur
   }, [authToken, handleStreamEvent, onError]);
 
   // Start keep-alive interval
-  const startKeepAlive = useCallback((sessionId: string) => {
+  const startKeepAlive = useCallback((sessionId: string, transport: 'remote' | 'local' = 'remote') => {
     if (keepAliveRef.current) {
       clearInterval(keepAliveRef.current);
     }
 
+    const api = transport === 'local' ? localDeveloperWorkerApi : developerWorkerApi;
     // Send keepalive every 30 seconds
     keepAliveRef.current = setInterval(() => {
-      developerWorkerApi.sessions.keepAlive(sessionId).catch(console.error);
+      api.sessions.keepAlive(sessionId).catch(console.error);
     }, 30000);
   }, []);
 
@@ -245,7 +268,9 @@ export function useDevSession(options: UseDevSessionOptions): UseDevSessionRetur
     setErrorDetail(null);
 
     try {
-      const existingSessions = await developerWorkerApi.sessions.list({
+      const transport = resolveTransport(opts);
+      const api = transport === 'local' ? localDeveloperWorkerApi : developerWorkerApi;
+      const existingSessions = await api.sessions.list({
         chatSessionId,
         limit: 20,
       });
@@ -255,7 +280,7 @@ export function useDevSession(options: UseDevSessionOptions): UseDevSessionRetur
 
       for (const candidate of existingSessions) {
         if (candidate.status === 'terminated') continue;
-        const existing = await developerWorkerApi.sessions.get(candidate.id);
+        const existing = await api.sessions.get(candidate.id);
         const existingTarget = existing.environment?.executionTarget;
         const existingPermission = existing.environment?.permissionProfile;
         const targetMatches = !requestedExecutionTarget || existingTarget === requestedExecutionTarget;
@@ -263,23 +288,25 @@ export function useDevSession(options: UseDevSessionOptions): UseDevSessionRetur
         if (!targetMatches || !permissionMatches) continue;
 
         setSession(existing);
+        transportRef.current = transport;
         if (autoConnect) {
-          connectStream(existing.id);
-          startKeepAlive(existing.id);
+          connectStream(existing.id, transport);
+          startKeepAlive(existing.id, transport);
         }
         return existing;
       }
 
-      const response = await developerWorkerApi.sessions.create({
+      const response = await api.sessions.create({
         chatSessionId,
         ...opts,
       });
 
       setSession(response.session);
+      transportRef.current = transport;
 
       if (autoConnect) {
-        connectStream(response.session.id);
-        startKeepAlive(response.session.id);
+        connectStream(response.session.id, transport);
+        startKeepAlive(response.session.id, transport);
       }
 
       return response.session;
@@ -297,8 +324,32 @@ export function useDevSession(options: UseDevSessionOptions): UseDevSessionRetur
   }, [chatSessionId, autoConnect, connectStream, startKeepAlive, onError, capabilities?.enabled, capabilities?.errorMessage, capabilities?.reason, capabilities?.errorCode, capabilities?.retryable, capabilities?.availabilityState]);
 
   const refreshCapabilities = useCallback(async (): Promise<DevCapabilities | null> => {
+    const localAvailable = localDeveloperWorkerApi.isAvailable();
     try {
-      const next = await developerWorkerApi.getCapabilities();
+      const remoteResult = await developerWorkerApi.getCapabilities().catch(() => null);
+      const localResult = localAvailable ? await localDeveloperWorkerApi.getCapabilities().catch(() => null) : null;
+      const next =
+        remoteResult && localResult
+          ? {
+              ...remoteResult,
+              enabled: Boolean(remoteResult.enabled || localResult.enabled),
+              streaming: Boolean(remoteResult.streaming || localResult.streaming),
+              files: Boolean(remoteResult.files || localResult.files),
+              search: Boolean(remoteResult.search || localResult.search),
+              executionTargetsSupported: Array.from(new Set([...(remoteResult.executionTargetsSupported || []), ...(localResult.executionTargetsSupported || [])])),
+              permissionProfilesSupported: Array.from(new Set([...(remoteResult.permissionProfilesSupported || []), ...(localResult.permissionProfilesSupported || [])])),
+              platformLocalExecutionAllowed: Boolean(remoteResult.platformLocalExecutionAllowed || localResult.platformLocalExecutionAllowed),
+              supportedActions: Array.from(new Set([...(remoteResult.supportedActions || []), ...(localResult.supportedActions || [])])),
+              availabilityState: remoteResult.enabled ? remoteResult.availabilityState : localResult.availabilityState,
+              errorCode: remoteResult.enabled ? remoteResult.errorCode : localResult.errorCode,
+              errorMessage: remoteResult.enabled ? remoteResult.errorMessage : localResult.errorMessage,
+              retryable: remoteResult.enabled ? remoteResult.retryable : localResult.retryable,
+              lastCheckedAt: localResult.lastCheckedAt || remoteResult.lastCheckedAt,
+            }
+          : (localResult || remoteResult);
+      if (!next) {
+        throw new Error('Failed to load developer worker capabilities');
+      }
       setCapabilities(next);
       return next;
     } catch (err: any) {
@@ -346,7 +397,8 @@ export function useDevSession(options: UseDevSessionOptions): UseDevSessionRetur
     outputBufferRef.current = '';
 
     try {
-      const response = await developerWorkerApi.actions.execute({
+      const api = transportRef.current === 'local' ? localDeveloperWorkerApi : developerWorkerApi;
+      const response = await api.actions.execute({
         sessionId: session.id,
         action: { type, params },
       });
@@ -386,7 +438,8 @@ export function useDevSession(options: UseDevSessionOptions): UseDevSessionRetur
   const readFile = useCallback(async (path: string): Promise<string> => {
     if (!session) throw new Error('No active developer session');
 
-    const content = await developerWorkerApi.files.read(session.id, path);
+    const api = transportRef.current === 'local' ? localDeveloperWorkerApi : developerWorkerApi;
+    const content = await api.files.read(session.id, path);
     return content.content;
   }, [session]);
 
@@ -410,7 +463,8 @@ export function useDevSession(options: UseDevSessionOptions): UseDevSessionRetur
     }
     if (!session) throw new Error('No active developer session');
 
-    return developerWorkerApi.files.list(session.id, path);
+    const api = transportRef.current === 'local' ? localDeveloperWorkerApi : developerWorkerApi;
+    return api.files.list(session.id, path, options);
   }, [capabilities, session]);
 
   const searchFiles = useCallback(async (
@@ -422,12 +476,14 @@ export function useDevSession(options: UseDevSessionOptions): UseDevSessionRetur
     }
     if (!session) throw new Error('No active developer session');
 
-    return developerWorkerApi.files.search(session.id, pattern, options);
+    const api = transportRef.current === 'local' ? localDeveloperWorkerApi : developerWorkerApi;
+    return api.files.search(session.id, pattern, options);
   }, [capabilities, session]);
 
   // Cancel current action
   const cancelAction = useCallback(async (actionId: string): Promise<void> => {
-    await developerWorkerApi.actions.cancel(actionId);
+    const api = transportRef.current === 'local' ? localDeveloperWorkerApi : developerWorkerApi;
+    await api.actions.cancel(actionId);
     setIsExecuting(false);
   }, []);
 
@@ -436,12 +492,14 @@ export function useDevSession(options: UseDevSessionOptions): UseDevSessionRetur
     if (!session) return;
 
     try {
-      await developerWorkerApi.sessions.terminate(session.id);
+      const api = transportRef.current === 'local' ? localDeveloperWorkerApi : developerWorkerApi;
+      await api.sessions.terminate(session.id);
     } finally {
       streamRef.current?.disconnect();
       if (keepAliveRef.current) {
         clearInterval(keepAliveRef.current);
       }
+      transportRef.current = null;
       setSession(null);
       setCurrentOutput('');
       setIsConnected(false);

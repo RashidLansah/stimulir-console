@@ -841,7 +841,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
       : FINANCE_QUICK_FILTERS;
   const quickValidationFeature = getFeature('quick_validation');
   const voiceModeFeature = getFeature('voice_mode');
-  const quickValidationEnabled = quickValidationFeature ? Boolean(quickValidationFeature.accessible) : true;
+  const quickValidationEnabled = Boolean(quickValidationFeature?.accessible);
   const voiceModeEnabled = voiceModeFeature ? Boolean(voiceModeFeature.business_enabled || voiceModeFeature.accessible) : false;
   const voiceModePending = Boolean(activeProfile?.id) && !voiceModeFeature && aiAccessLoading && !aiAccessData;
   const voiceModeVisible = voiceModeEnabled || voiceModePending;
