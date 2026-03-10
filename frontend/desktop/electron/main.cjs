@@ -159,6 +159,9 @@ function getDefaultLocalWorkspacePath() {
   for (const candidate of candidates) {
     try {
       const resolved = path.resolve(candidate);
+      if (resolved === path.parse(resolved).root) {
+        continue;
+      }
       if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
         return resolved;
       }
@@ -177,7 +180,11 @@ function normalizeLocalWorkspacePath(value) {
     return getDefaultLocalWorkspacePath();
   }
   try {
-    return path.resolve(raw);
+    const resolved = path.resolve(raw);
+    if (resolved === path.parse(resolved).root) {
+      return getDefaultLocalWorkspacePath();
+    }
+    return resolved;
   } catch (_error) {
     return getDefaultLocalWorkspacePath();
   }
@@ -292,6 +299,15 @@ async function writeLocalPermissionState(nextState) {
 async function openFullDiskAccessSettings() {
   try {
     await shell.openExternal('x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles');
+    return true;
+  } catch (_error) {
+    return false;
+  }
+}
+
+async function openMicrophoneSettings() {
+  try {
+    await shell.openExternal('x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone');
     return true;
   } catch (_error) {
     return false;
@@ -1305,6 +1321,39 @@ async function promptForVoiceDependencyApproval() {
   return result.response === 0;
 }
 
+async function promptForMicrophoneAccessApproval() {
+  const windowRef = mainWindow || BrowserWindow.getFocusedWindow() || undefined;
+  const result = await dialog.showMessageBox(windowRef, {
+    type: 'question',
+    buttons: ['Continue', 'Cancel'],
+    defaultId: 0,
+    cancelId: 1,
+    noLink: true,
+    title: 'Allow Microphone Access',
+    message: 'Voice Mode needs microphone access on this Mac.',
+    detail: 'Stimulir will ask macOS for microphone permission so Voice Mode can listen for your instructions.',
+  });
+  return result.response === 0;
+}
+
+async function promptForMicrophoneSettings() {
+  const windowRef = mainWindow || BrowserWindow.getFocusedWindow() || undefined;
+  const result = await dialog.showMessageBox(windowRef, {
+    type: 'warning',
+    buttons: ['Open Settings', 'Cancel'],
+    defaultId: 0,
+    cancelId: 1,
+    noLink: true,
+    title: 'Microphone Access Needed',
+    message: 'Microphone access is not available for Stimulir.',
+    detail: 'Open macOS System Settings and enable microphone access for Stimulir to use Voice Mode.',
+  });
+  if (result.response !== 0) {
+    return false;
+  }
+  return openMicrophoneSettings();
+}
+
 async function runVoiceInstaller(installerPath) {
   return await new Promise((resolve, reject) => {
     const child = spawn(installerPath, [getVoiceRuntimeRoot()], {
@@ -1579,29 +1628,76 @@ ipcMain.handle('desktop:microphone-access-status', async () => {
 ipcMain.handle('desktop:ensure-microphone-access', async () => {
   const initialStatus = getMicrophoneAccessStatus();
   if (initialStatus === 'granted') {
-    return { status: initialStatus, granted: true, error: null };
+    return { status: initialStatus, granted: true, error: null, settingsOpened: false, promptDeclined: false };
   }
   if (process.platform !== 'darwin' || typeof systemPreferences.askForMediaAccess !== 'function') {
     return {
       status: initialStatus,
       granted: false,
       error: initialStatus === 'unsupported' ? 'Microphone access is unsupported on this platform.' : null,
+      settingsOpened: false,
+      promptDeclined: false,
     };
   }
 
   try {
+    if (initialStatus === 'denied' || initialStatus === 'restricted') {
+      const settingsOpened = await promptForMicrophoneSettings();
+      return {
+        status: initialStatus,
+        granted: false,
+        error:
+          initialStatus === 'denied'
+            ? 'Microphone access is denied for Stimulir. Enable it in System Settings to use Voice Mode.'
+            : 'Microphone access is restricted on this Mac.',
+        settingsOpened,
+        promptDeclined: false,
+      };
+    }
+
+    const approved = await promptForMicrophoneAccessApproval();
+    if (!approved) {
+      return {
+        status: initialStatus,
+        granted: false,
+        error: 'Microphone access was not approved.',
+        settingsOpened: false,
+        promptDeclined: true,
+      };
+    }
+
     const granted = await systemPreferences.askForMediaAccess('microphone');
     const status = getMicrophoneAccessStatus();
+    if (!granted || status !== 'granted') {
+      const settingsOpened =
+        status === 'denied' || status === 'restricted' ? await promptForMicrophoneSettings() : false;
+      return {
+        status,
+        granted: false,
+        error:
+          status === 'denied'
+            ? 'Microphone access is denied for Stimulir. Enable it in System Settings to use Voice Mode.'
+            : status === 'restricted'
+              ? 'Microphone access is restricted on this Mac.'
+              : 'Microphone permission is required to use Voice Mode.',
+        settingsOpened,
+        promptDeclined: false,
+      };
+    }
     return {
       status,
-      granted: granted && status === 'granted',
+      granted: true,
       error: null,
+      settingsOpened: false,
+      promptDeclined: false,
     };
   } catch (error) {
     return {
       status: getMicrophoneAccessStatus(),
       granted: false,
       error: error instanceof Error ? error.message : 'Unable to request microphone access',
+      settingsOpened: false,
+      promptDeclined: false,
     };
   }
 });

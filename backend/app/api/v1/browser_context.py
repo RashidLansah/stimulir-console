@@ -858,22 +858,33 @@ async def start_takeover(
     existing_viewer_url_mobile = str(metadata.get("agent_auth_viewer_url_mobile") or "").strip()
     existing_agent_auth_session_id = str(metadata.get("agent_auth_session_id") or "").strip()
     client_platform = _normalize_client_platform(x_stimulir_client_platform)
+    configured_public_url = _select_agent_auth_public_url(client_platform)
+    metadata_public_url = str(metadata.get("agent_auth_public_url") or "").strip()
     selected_service_url = str(metadata.get("agent_auth_service_url") or "").strip() or _select_agent_auth_service_url(
         client_platform
     )
-    selected_public_url = str(metadata.get("agent_auth_public_url") or "").strip() or _select_agent_auth_public_url(
-        client_platform
-    )
+    selected_public_url = configured_public_url or metadata_public_url
     if not existing_agent_auth_session_id and existing_viewer_url:
         existing_agent_auth_session_id = _extract_agent_auth_session_id(existing_viewer_url)
-    if existing_agent_auth_session_id and not existing_viewer_url:
-        existing_viewer_url = (
-            _build_agent_auth_viewer_url(selected_public_url, existing_agent_auth_session_id) or ""
+    if existing_agent_auth_session_id:
+        rebuilt_primary_url = _build_agent_auth_viewer_url(selected_public_url, existing_agent_auth_session_id) or ""
+        if rebuilt_primary_url:
+            existing_viewer_url = rebuilt_primary_url
+        elif not existing_viewer_url:
+            existing_viewer_url = ""
+
+        desktop_public_url = _select_agent_auth_public_url("desktop") or selected_public_url
+        mobile_public_url = _select_agent_auth_public_url("mobile") or selected_public_url
+        existing_viewer_url_desktop = (
+            _build_agent_auth_viewer_url(desktop_public_url, existing_agent_auth_session_id)
+            or existing_viewer_url_desktop
+            or existing_viewer_url
         )
-    if existing_agent_auth_session_id and not existing_viewer_url_desktop:
-        existing_viewer_url_desktop = existing_viewer_url
-    if existing_agent_auth_session_id and not existing_viewer_url_mobile:
-        existing_viewer_url_mobile = existing_viewer_url
+        existing_viewer_url_mobile = (
+            _build_agent_auth_viewer_url(mobile_public_url, existing_agent_auth_session_id)
+            or existing_viewer_url_mobile
+            or existing_viewer_url
+        )
 
     task = await db.get(Task, context_request.task_id)
     provider = _infer_managed_auth_provider(

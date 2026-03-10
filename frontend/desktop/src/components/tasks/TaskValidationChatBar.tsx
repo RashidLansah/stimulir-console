@@ -8,8 +8,10 @@ import { useToast } from '@/components/ui/toaster';
 import { HoverTooltip } from '@/components/ui/hover-tooltip';
 import { useDesktopVoiceMode } from '@/lib/voice/use-desktop-voice-mode';
 import {
+  chooseDesktopWorkspace,
   detectLocalRuntimeClientPlatform,
   hydrateDesktopLocalRuntimePrefs,
+  isPlaceholderWorkspacePath,
   persistDesktopLocalRuntimePrefs,
   readDeveloperWorkerPrefs,
   readTaskChatExecutionTarget,
@@ -176,7 +178,9 @@ export function TaskValidationChatBar({
 
   const executionHint = useMemo(() => {
     if (executionTarget !== 'local_project') return 'Cloud runtime';
-    return localModeAllowed ? `Local runtime (${workspacePath})` : 'Local mode disabled on web';
+    if (!localModeAllowed) return 'Local mode disabled on web';
+    if (isPlaceholderWorkspacePath(workspacePath)) return 'Choose a local workspace when you start a local action';
+    return `Local runtime (${workspacePath})`;
   }, [executionTarget, localModeAllowed, workspacePath]);
 
   const currentMention = useMemo(() => {
@@ -445,27 +449,6 @@ export function TaskValidationChatBar({
     }
   }, [executionTarget, isSubmitting, laneCounts, onApprove, onAsk, onContext, onError, onReject, onSkip, permissionProfile, targetTask, viewMode, visibleTasks]);
 
-  const {
-    active: voiceActive,
-    busy: voiceBusy,
-    helperText: voiceHelperText,
-    title: voiceButtonTitle,
-    actionable: voiceActionable,
-    toggle: toggleVoiceMode,
-  } = useDesktopVoiceMode({
-    visible: shouldRenderVoiceMode,
-    configured: voiceModeEnabled,
-    accessPending: voiceModePending,
-    desktopOnly: voiceModeDesktopOnly,
-    preview: voiceModePreview,
-    addToast,
-    onTranscript: async (transcript) => {
-      await submitCommand(transcript);
-      setInput('');
-    },
-    onError,
-  });
-
   const submit = async () => {
     await submitCommand(input);
     setInput('');
@@ -491,15 +474,14 @@ export function TaskValidationChatBar({
     [addToast]
   );
 
-  const chooseWorkspace = useCallback(async () => {
-    const picker = window.electron?.chooseWorkspace;
-    if (typeof picker !== 'function') {
+  const chooseWorkspace = useCallback(async (): Promise<string | null> => {
+    if (!window.electron?.chooseWorkspace) {
       addToast('Workspace selection is available in the desktop app only.', 'warning');
-      return;
+      return null;
     }
     try {
-      const selected = await picker();
-      if (!selected) return;
+      const selected = await chooseDesktopWorkspace();
+      if (!selected) return null;
       setWorkspacePath(selected);
       await persistDesktopLocalRuntimePrefs({
         executionTarget,
@@ -507,20 +489,40 @@ export function TaskValidationChatBar({
         workspacePath: selected,
       });
       addToast(`Using local workspace: ${selected}`, 'success');
+      return selected;
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Failed to select local workspace';
       addToast(message, 'error');
+      return null;
     }
   }, [addToast, executionTarget, permissionProfile]);
 
   const setTarget = (value: ExecutionTarget) => {
-    const next = value === 'local_project' && !localModeAllowed ? 'cloud' : value;
-    setExecutionTarget(next);
-    void persistDesktopLocalRuntimePrefs({
-      executionTarget: next,
-      permissionProfile,
-      workspacePath,
-    });
+    const apply = async () => {
+      const next = value === 'local_project' && !localModeAllowed ? 'cloud' : value;
+      let nextWorkspacePath = workspacePath;
+      if (next === 'local_project' && isPlaceholderWorkspacePath(workspacePath)) {
+        const selected = await chooseWorkspace();
+        if (!selected) {
+          setExecutionTarget('cloud');
+          await persistDesktopLocalRuntimePrefs({
+            executionTarget: 'cloud',
+            permissionProfile,
+            workspacePath,
+          });
+          addToast('Select a local workspace to continue in local mode.', 'info');
+          return;
+        }
+        nextWorkspacePath = selected;
+      }
+      setExecutionTarget(next);
+      await persistDesktopLocalRuntimePrefs({
+        executionTarget: next,
+        permissionProfile,
+        workspacePath: nextWorkspacePath,
+      });
+    };
+    void apply();
   };
 
   const setPermission = (value: PermissionProfile) => {
@@ -556,6 +558,56 @@ export function TaskValidationChatBar({
 
     void apply();
   };
+
+  const ensureVoiceLocalPreflight = useCallback(async (): Promise<boolean> => {
+    if (!localModeAllowed || executionTarget !== 'local_project') return true;
+    let effectiveWorkspacePath = workspacePath;
+    if (isPlaceholderWorkspacePath(workspacePath)) {
+      const selected = await chooseWorkspace();
+      if (!selected) {
+        addToast('Select a local workspace to use Voice Mode locally.', 'info');
+        return false;
+      }
+      effectiveWorkspacePath = selected;
+    }
+    if (permissionProfile === 'full') {
+      const approval = await requestDesktopLocalSystemAccessApproval(effectiveWorkspacePath);
+      if (approval && !approval.approved) {
+        if (approval.settingsOpened) {
+          addToast('Review Full Disk Access in System Settings, then try Voice Mode again.', 'info');
+        } else {
+          addToast('Full local access was not approved.', 'warning');
+        }
+        return false;
+      }
+      if (approval?.approved) {
+        await openSystemAccessSettings('elevated');
+      }
+    }
+    return true;
+  }, [addToast, executionTarget, localModeAllowed, openSystemAccessSettings, permissionProfile, workspacePath, chooseWorkspace]);
+
+  const {
+    active: voiceActive,
+    busy: voiceBusy,
+    helperText: voiceHelperText,
+    title: voiceButtonTitle,
+    actionable: voiceActionable,
+    toggle: toggleVoiceMode,
+  } = useDesktopVoiceMode({
+    visible: shouldRenderVoiceMode,
+    configured: voiceModeEnabled,
+    accessPending: voiceModePending,
+    desktopOnly: voiceModeDesktopOnly,
+    preview: voiceModePreview,
+    addToast,
+    onBeforeStart: ensureVoiceLocalPreflight,
+    onTranscript: async (transcript) => {
+      await submitCommand(transcript);
+      setInput('');
+    },
+    onError,
+  });
 
   const toggleComposerCollapsed = useCallback(() => {
     setComposerCollapsed((prev) => {
@@ -625,25 +677,6 @@ export function TaskValidationChatBar({
                   <option value="default">Partial access</option>
                   <option value="full">Full access</option>
                 </select>
-                {localModeAllowed ? (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => void chooseWorkspace()}
-                      className="inline-flex h-8 items-center rounded-md border border-border bg-background px-2.5 text-[11px] text-foreground transition-colors hover:bg-secondary/50"
-                      title={workspacePath}
-                    >
-                      Workspace
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void openSystemAccessSettings('manual')}
-                      className="inline-flex h-8 items-center rounded-md border border-border bg-background px-2.5 text-[11px] text-foreground transition-colors hover:bg-secondary/50"
-                    >
-                      System access
-                    </button>
-                  </>
-                ) : null}
               </>
             ) : null}
             <span className="text-muted-foreground/65">{executionHint}</span>

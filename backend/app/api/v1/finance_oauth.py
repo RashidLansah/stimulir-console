@@ -366,6 +366,34 @@ async def _get_active_connection(
     return result.scalar_one_or_none()
 
 
+async def _get_reusable_connection(
+    db: AsyncSession,
+    *,
+    business_profile_id: UUID,
+    provider: str,
+) -> FinanceOAuthConnection | None:
+    active = await _get_active_connection(
+        db,
+        business_profile_id=business_profile_id,
+        provider=provider,
+    )
+    if active is not None:
+        return active
+
+    result = await db.execute(
+        select(FinanceOAuthConnection)
+        .where(
+            FinanceOAuthConnection.business_profile_id == business_profile_id,
+            FinanceOAuthConnection.provider == provider,
+        )
+        .order_by(
+            desc(FinanceOAuthConnection.updated_at),
+            desc(FinanceOAuthConnection.created_at),
+        )
+    )
+    return result.scalars().first()
+
+
 async def _get_conflicting_slot_connection(
     db: AsyncSession,
     *,
@@ -623,14 +651,18 @@ async def finance_oauth_callback(
                 account_payload=account_payload,
             )
 
-        active_connection = await _get_active_connection(
+        connection = await _get_reusable_connection(
             db,
             business_profile_id=business_profile_id,
             provider=provider,
         )
-        if active_connection and active_connection.secret_name:
+        if (
+            connection is not None
+            and connection.status != ConnectionStatus.DISCONNECTED.value
+            and connection.secret_name
+        ):
             secret_ref = update_secret(
-                secret_name=active_connection.secret_name,
+                secret_name=connection.secret_name,
                 payload=secret_payload,
                 description=f"Business-scoped OAuth credentials for {provider} ({business_profile_id})",
             )
@@ -642,7 +674,6 @@ async def finance_oauth_callback(
             )
 
         now = datetime.utcnow()
-        connection = active_connection
         if connection is None:
             connection = FinanceOAuthConnection(
                 business_profile_id=business_profile_id,
@@ -651,6 +682,8 @@ async def finance_oauth_callback(
                 created_at=now,
             )
             db.add(connection)
+        elif connection.status == ConnectionStatus.DISCONNECTED.value or connection.connected_at is None:
+            connection.connected_at = now
 
         connection.status = ConnectionStatus.ACTIVE.value
         connection.enabled = True

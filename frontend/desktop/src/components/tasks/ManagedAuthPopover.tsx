@@ -15,6 +15,26 @@ export function ManagedAuthPopover({ isOpen, viewerUrl, onClose, title }: Props)
 
   const effectiveTitle = title || 'Managed Auth';
 
+  const normalizedViewerUrl = useMemo(() => {
+    const raw = (viewerUrl || '').trim();
+    if (!raw) return '';
+    try {
+      const parsed = new URL(raw);
+      const isLocalHost = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
+      if (
+        typeof window !== 'undefined' &&
+        window.location.protocol === 'https:' &&
+        parsed.protocol === 'http:' &&
+        !isLocalHost
+      ) {
+        parsed.protocol = 'https:';
+      }
+      return parsed.toString();
+    } catch {
+      return raw;
+    }
+  }, [viewerUrl]);
+
   useEffect(() => {
     if (!isOpen) return;
     const handler = (event: MessageEvent) => {
@@ -42,13 +62,13 @@ export function ManagedAuthPopover({ isOpen, viewerUrl, onClose, title }: Props)
   }, [isOpen, onKeyDown]);
 
   const iframeSrc = useMemo(() => {
-    const url = (viewerUrl || '').trim();
+    const url = normalizedViewerUrl;
     if (!url) return '';
     const sep = url.includes('?') ? '&' : '?';
     return `${url}${sep}embed=1&ts=${reloadNonce}`;
-  }, [viewerUrl, reloadNonce]);
+  }, [normalizedViewerUrl, reloadNonce]);
 
-  if (!isOpen || !viewerUrl) return null;
+  if (!isOpen || !normalizedViewerUrl) return null;
 
   return createPortal(
     <div className="fixed inset-0 z-[1185] grid place-items-center p-1 sm:p-3" role="dialog" aria-modal="true">
@@ -85,7 +105,7 @@ export function ManagedAuthPopover({ isOpen, viewerUrl, onClose, title }: Props)
               className={cn(
                 "inline-flex min-h-9 items-center justify-center gap-1.5 rounded-lg border border-[hsl(var(--chat-border,30_10%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] px-2.5 py-1.5 text-xs font-medium text-muted-foreground hover:bg-[hsl(var(--chat-accent-soft,28_30%_95%))] hover:text-foreground"
               )}
-              onClick={() => window.open(viewerUrl, '_blank', 'noopener,noreferrer')}
+              onClick={() => window.open(normalizedViewerUrl, '_blank', 'noopener,noreferrer')}
               title="Open takeover in a new tab"
             >
               <ExternalLink className="h-3.5 w-3.5" />

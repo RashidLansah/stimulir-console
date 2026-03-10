@@ -275,7 +275,7 @@ def test_finance_oauth_callback_attio_persists_connection_and_redirects():
                 }
             ),
         ),
-        patch.object(finance_oauth, "_get_active_connection", new=AsyncMock(return_value=None)),
+        patch.object(finance_oauth, "_get_reusable_connection", new=AsyncMock(return_value=None)),
         patch.object(
             finance_oauth,
             "put_secret",
@@ -361,7 +361,7 @@ def test_finance_oauth_callback_stripe_persists_connection_and_redirects():
                 }
             ),
         ),
-        patch.object(finance_oauth, "_get_active_connection", new=AsyncMock(return_value=None)),
+        patch.object(finance_oauth, "_get_reusable_connection", new=AsyncMock(return_value=None)),
         patch.object(
             finance_oauth,
             "put_secret",
@@ -393,6 +393,194 @@ def test_finance_oauth_callback_stripe_persists_connection_and_redirects():
     assert added_connection.owner_user_id == owner_user_id
     assert added_connection.is_livemode is False
     assert added_connection.metadata_json["stripe_publishable_key"] == "pk_test_123"
+
+
+def test_finance_oauth_callback_attio_reuses_disconnected_connection():
+    fake_db = AsyncMock()
+    fake_db.execute = AsyncMock()
+    fake_db.add = MagicMock()
+    fake_db.commit = AsyncMock()
+    app = _build_app(
+        fake_db,
+        {
+            "id": str(uuid4()),
+            "email": "owner@example.com",
+            "is_superadmin": False,
+        },
+    )
+    business_profile_id = uuid4()
+    owner_user_id = uuid4()
+    existing_connection = FinanceOAuthConnection(
+        id=uuid4(),
+        business_profile_id=business_profile_id,
+        provider="attio",
+        status="disconnected",
+        enabled=False,
+        scopes=["record_permission:read"],
+        owner_user_id=owner_user_id,
+        external_workspace_id="ws_old",
+        external_workspace_name="old-workspace",
+        secret_name="stimulir-dev/business-integrations/attio/acme",
+        secret_arn="arn:aws:secretsmanager:eu-west-2:123456789012:secret:attio",
+        metadata_json={},
+        connected_at=datetime(2026, 3, 8, 21, 0, tzinfo=UTC),
+        disconnected_at=datetime(2026, 3, 9, 21, 0, tzinfo=UTC),
+        created_at=datetime(2026, 3, 8, 21, 0, tzinfo=UTC),
+        updated_at=datetime(2026, 3, 9, 21, 0, tzinfo=UTC),
+    )
+    oauth_state = FinanceOAuthState(
+        state="test-state",
+        provider="attio",
+        business_profile_id=business_profile_id,
+        created_by=owner_user_id,
+        redirect_uri="stimulir://integrations/callback",
+    )
+
+    with (
+        patch.object(finance_oauth, "_consume_state", new=AsyncMock(return_value=oauth_state)),
+        patch.object(
+            finance_oauth,
+            "exchange_code_for_tokens",
+            new=AsyncMock(return_value={"access_token": "attio-token", "token_type": "Bearer"}),
+        ),
+        patch.object(
+            finance_oauth,
+            "introspect_access_token",
+            new=AsyncMock(
+                return_value={
+                    "scope": "record_permission:read record_permission:write",
+                    "exp": 1773072000,
+                    "workspace": {"id": "ws_123", "slug": "acme-workspace"},
+                    "resource_owner": {"id": "usr_123"},
+                    "authorized_by_workspace_member": {"email_address": "owner@acme.com"},
+                }
+            ),
+        ),
+        patch.object(
+            finance_oauth,
+            "_get_reusable_connection",
+            new=AsyncMock(return_value=existing_connection),
+        ),
+        patch.object(
+            finance_oauth,
+            "put_secret",
+            return_value=SimpleNamespace(
+                name="stimulir-dev/business-integrations/attio/acme",
+                arn="arn:aws:secretsmanager:eu-west-2:123456789012:secret:attio",
+                version_id="v2",
+            ),
+        ) as put_secret_mock,
+        TestClient(app) as client,
+    ):
+        response = client.get("/api/v1/finance-oauth/callback/attio?code=oauth-code&state=test-state", follow_redirects=False)
+
+    assert response.status_code in {302, 307}
+    put_secret_mock.assert_called_once()
+    fake_db.add.assert_not_called()
+    assert existing_connection.status == "active"
+    assert existing_connection.enabled is True
+    assert existing_connection.external_workspace_id == "ws_123"
+    assert existing_connection.external_workspace_name == "acme-workspace"
+    assert existing_connection.owner_user_id == owner_user_id
+    assert existing_connection.disconnected_at is None
+
+
+def test_finance_oauth_callback_stripe_reuses_disconnected_connection():
+    fake_db = AsyncMock()
+    fake_db.execute = AsyncMock()
+    fake_db.add = MagicMock()
+    fake_db.commit = AsyncMock()
+    app = _build_app(
+        fake_db,
+        {
+            "id": str(uuid4()),
+            "email": "owner@example.com",
+            "is_superadmin": False,
+        },
+    )
+    business_profile_id = uuid4()
+    owner_user_id = uuid4()
+    existing_connection = FinanceOAuthConnection(
+        id=uuid4(),
+        business_profile_id=business_profile_id,
+        provider="stripe",
+        status="disconnected",
+        enabled=False,
+        scopes=["read_write"],
+        owner_user_id=owner_user_id,
+        external_account_id="acct_old",
+        external_account_name="Old Account",
+        secret_name="stimulir-dev/business-integrations/stripe/acme",
+        secret_arn="arn:aws:secretsmanager:eu-west-2:123456789012:secret:stripe",
+        metadata_json={},
+        connected_at=datetime(2026, 3, 8, 21, 0, tzinfo=UTC),
+        disconnected_at=datetime(2026, 3, 9, 21, 0, tzinfo=UTC),
+        created_at=datetime(2026, 3, 8, 21, 0, tzinfo=UTC),
+        updated_at=datetime(2026, 3, 9, 21, 0, tzinfo=UTC),
+    )
+    oauth_state = FinanceOAuthState(
+        state="test-state",
+        provider="stripe",
+        business_profile_id=business_profile_id,
+        created_by=owner_user_id,
+        redirect_uri="stimulir://integrations/callback",
+    )
+
+    with (
+        patch.object(finance_oauth, "_consume_state", new=AsyncMock(return_value=oauth_state)),
+        patch.object(
+            finance_oauth,
+            "exchange_stripe_code_for_tokens",
+            new=AsyncMock(
+                return_value={
+                    "access_token": "stripe-access-token",
+                    "refresh_token": "stripe-refresh-token",
+                    "token_type": "bearer",
+                    "scope": "read_write",
+                    "livemode": False,
+                    "stripe_user_id": "acct_123",
+                    "stripe_publishable_key": "pk_test_123",
+                }
+            ),
+        ),
+        patch.object(
+            finance_oauth,
+            "retrieve_connected_account",
+            new=AsyncMock(
+                return_value={
+                    "id": "acct_123",
+                    "email": "billing@acme.com",
+                    "business_profile": {"name": "Acme Corp"},
+                }
+            ),
+        ),
+        patch.object(
+            finance_oauth,
+            "_get_reusable_connection",
+            new=AsyncMock(return_value=existing_connection),
+        ),
+        patch.object(
+            finance_oauth,
+            "put_secret",
+            return_value=SimpleNamespace(
+                name="stimulir-dev/business-integrations/stripe/acme",
+                arn="arn:aws:secretsmanager:eu-west-2:123456789012:secret:stripe",
+                version_id="v2",
+            ),
+        ) as put_secret_mock,
+        TestClient(app) as client,
+    ):
+        response = client.get("/api/v1/finance-oauth/callback/stripe?code=oauth-code&state=test-state", follow_redirects=False)
+
+    assert response.status_code in {302, 307}
+    put_secret_mock.assert_called_once()
+    fake_db.add.assert_not_called()
+    assert existing_connection.status == "active"
+    assert existing_connection.enabled is True
+    assert existing_connection.external_account_id == "acct_123"
+    assert existing_connection.external_account_name == "Acme Corp"
+    assert existing_connection.owner_user_id == owner_user_id
+    assert existing_connection.disconnected_at is None
 
 
 def test_finance_oauth_disconnect_attio_marks_row_disconnected():

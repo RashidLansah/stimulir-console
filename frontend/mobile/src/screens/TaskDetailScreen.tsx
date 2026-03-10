@@ -2320,8 +2320,18 @@ export function TaskDetailScreen() {
   );
   const openInAppWebViewViaDeepLink = useCallback(
     async (url: string): Promise<boolean> => {
-      const target = String(url || '').trim();
+      let target = String(url || '').trim();
       if (!target) return false;
+      try {
+        const parsed = new URL(target);
+        const isLocalHost = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
+        if (parsed.protocol === 'http:' && !isLocalHost) {
+          parsed.protocol = 'https:';
+          target = parsed.toString();
+        }
+      } catch {
+        // Keep original URL when parsing fails.
+      }
       try {
         const deepLink = `stimulir://managed-auth?url=${encodeURIComponent(target)}`;
         await Linking.openURL(deepLink);

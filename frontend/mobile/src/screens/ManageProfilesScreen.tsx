@@ -675,10 +675,6 @@ export function ManageProfilesScreen() {
                   <View style={styles.profileFooterLeft}>
                     <Icon name="clock" size={12} color={colors.mutedForeground} />
                     <Text style={styles.profileFooterText}>
-                      v{Number(profile.version || 1).toFixed(2)}
-                    </Text>
-                    <Text style={styles.profileFooterDot}>•</Text>
-                    <Text style={styles.profileFooterText}>
                       Updated {formatUpdatedDate(profile.updated_at)}
                     </Text>
                   </View>
@@ -2800,9 +2796,6 @@ function BusinessProfileEditorModal({
                 <Text style={styles.editorTitle}>
                   {isCreating ? 'Create Business Profile' : 'Edit Business Profile'}
                 </Text>
-                {!isCreating ? (
-                  <Text style={styles.editorVersion}>Version {Number(profile?.version || 1).toFixed(2)}</Text>
-                ) : null}
               </View>
             </View>
 
@@ -4594,11 +4587,6 @@ const styles = StyleSheet.create({
     fontWeight: '500',
     fontSize: 11,
   },
-  profileFooterDot: {
-    ...typography.caption,
-    color: colors.mutedForeground,
-    fontSize: 11,
-  },
 
   emptySearchWrap: {
     borderRadius: radii.lg,
@@ -5272,12 +5260,6 @@ const styles = StyleSheet.create({
     color: colors.foreground,
     fontSize: 14,
     lineHeight: 20,
-  },
-  editorVersion: {
-    ...typography.caption,
-    color: colors.mutedForeground,
-    marginTop: 1,
-    fontWeight: '500',
   },
   editorCloseBtn: {
     width: 28,

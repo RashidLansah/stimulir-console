@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { CheckCircle2, XCircle, Loader2 } from 'lucide-react';
 import { publishOAuthEvent } from '@/lib/integrations/oauth-events';
 import { clearReturnTo, readReturnTo, resolveBackToAppPath, sanitizeInternalPath } from '@/lib/navigation/continuity';
+import { publicAssetPath } from '@/lib/public-assets';
 
 type CallbackStatus = 'loading' | 'success' | 'error';
 
@@ -248,7 +249,7 @@ export function IntegrationsCallback() {
         {/* Logo/Branding */}
         <div className="mb-6">
           <img
-            src="/icon-48.png"
+            src={publicAssetPath('icon-48.png')}
             alt="Stimulir"
             className="w-12 h-12 mx-auto"
           />

@@ -108,6 +108,8 @@ interface Window {
     ensureMicrophoneAccess?: () => Promise<{
       status: 'not-determined' | 'granted' | 'denied' | 'restricted' | 'unknown' | 'unsupported';
       granted: boolean;
+      settingsOpened?: boolean;
+      promptDeclined?: boolean;
       error?: string | null;
     }>;
     speakVoiceText?: (text: string) => Promise<{

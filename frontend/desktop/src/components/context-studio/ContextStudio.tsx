@@ -64,8 +64,10 @@ import { useDesktopVoiceMode } from '@/lib/voice/use-desktop-voice-mode';
 import { toSpokenResponseText } from '@/lib/voice/voice-text';
 import { coalesceFinanceArtifactRecords, coalesceFinanceParsedArtifacts } from '@/lib/types/finance-artifacts';
 import {
+  chooseDesktopWorkspace,
   detectLocalRuntimeClientPlatform,
   hydrateDesktopLocalRuntimePrefs,
+  isPlaceholderWorkspacePath,
   persistDesktopLocalRuntimePrefs,
   readDeveloperWorkerPrefs,
   requestDesktopLocalSystemAccessApproval,
@@ -376,8 +378,6 @@ function ChatInputArea({
   workspacePath,
   onChangeExecutionTarget,
   onChangePermissionProfile,
-  onChooseWorkspace,
-  onOpenSystemAccessSettings,
 }: {
   pinnedItems: ContextStudioPinnedItem[];
   onRemovePinnedItem?: (id: string) => void;
@@ -406,8 +406,6 @@ function ChatInputArea({
   workspacePath: string;
   onChangeExecutionTarget: (value: 'cloud' | 'local_project') => void;
   onChangePermissionProfile: (value: 'default' | 'full') => void;
-  onChooseWorkspace?: () => Promise<void> | void;
-  onOpenSystemAccessSettings?: () => Promise<void> | void;
 }) {
   const showPinnedTray = pinnedItems.length > 0;
   const canOpenTools = Boolean(
@@ -445,7 +443,9 @@ function ChatInputArea({
   const executionHint =
     executionTarget === 'local_project'
       ? localModeAllowed
-        ? `Local runtime (${workspacePath})`
+        ? isPlaceholderWorkspacePath(workspacePath)
+          ? 'Choose a local workspace when you start a local action'
+          : `Local runtime (${workspacePath})`
         : 'Local mode disabled on web'
       : 'Cloud runtime';
 
@@ -849,25 +849,6 @@ function ChatInputArea({
                       <option value="default">Partial access</option>
                       <option value="full">Full access</option>
                     </select>
-                    {localModeAllowed ? (
-                      <>
-                        <button
-                          type="button"
-                          onClick={() => void onChooseWorkspace?.()}
-                          className="inline-flex h-8 items-center rounded-md border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] px-2.5 text-[11px] text-foreground transition-colors hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))]"
-                          title={workspacePath}
-                        >
-                          Workspace
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void onOpenSystemAccessSettings?.()}
-                          className="inline-flex h-8 items-center rounded-md border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] px-2.5 text-[11px] text-foreground transition-colors hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))]"
-                        >
-                          System access
-                        </button>
-                      </>
-                    ) : null}
                   </>
                 ) : null}
                 <span className="text-[hsl(var(--chat-muted,30_10%_55%))]/65">{executionHint}</span>
@@ -2068,15 +2049,14 @@ export function ContextStudio({
     [addToast, businessProfileId, chat.transport]
   );
 
-  const handleChooseWorkspace = useCallback(async () => {
-    const picker = window.electron?.chooseWorkspace;
-    if (typeof picker !== 'function') {
+  const handleChooseWorkspace = useCallback(async (): Promise<string | null> => {
+    if (!window.electron?.chooseWorkspace) {
       addToast('Workspace selection is available in the desktop app only.', 'warning');
-      return;
+      return null;
     }
     try {
-      const selected = await picker();
-      if (!selected) return;
+      const selected = await chooseDesktopWorkspace();
+      if (!selected) return null;
       setWorkspacePath(selected);
       await persistDesktopLocalRuntimePrefs({
         executionTarget,
@@ -2084,11 +2064,13 @@ export function ContextStudio({
         workspacePath: selected,
       });
       addToast(`Using local workspace: ${selected}`, 'success');
+      return selected;
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Failed to select local workspace';
       addToast(message, 'error');
+      return null;
     }
-  }, [addToast]);
+  }, [addToast, executionTarget, permissionProfile]);
 
   const handleOpenSystemAccessSettings = useCallback(async (reason: 'manual' | 'elevated' = 'manual') => {
     const opener = window.electron?.openFullDiskAccessSettings;
@@ -2108,14 +2090,32 @@ export function ContextStudio({
   }, [addToast]);
 
   const handleChangeExecutionTarget = useCallback((value: 'cloud' | 'local_project') => {
-    const next = localModeAllowed ? value : 'cloud';
-    setExecutionTarget(next);
-    void persistDesktopLocalRuntimePrefs({
-      executionTarget: next,
-      permissionProfile,
-      workspacePath,
-    });
-  }, [localModeAllowed, permissionProfile, workspacePath]);
+    const apply = async () => {
+      const next = localModeAllowed ? value : 'cloud';
+      let nextWorkspacePath = workspacePath;
+      if (next === 'local_project' && isPlaceholderWorkspacePath(workspacePath)) {
+        const selected = await handleChooseWorkspace();
+        if (!selected) {
+          setExecutionTarget('cloud');
+          await persistDesktopLocalRuntimePrefs({
+            executionTarget: 'cloud',
+            permissionProfile,
+            workspacePath,
+          });
+          addToast('Select a local workspace to continue in local mode.', 'info');
+          return;
+        }
+        nextWorkspacePath = selected;
+      }
+      setExecutionTarget(next);
+      await persistDesktopLocalRuntimePrefs({
+        executionTarget: next,
+        permissionProfile,
+        workspacePath: nextWorkspacePath,
+      });
+    };
+    void apply();
+  }, [addToast, handleChooseWorkspace, localModeAllowed, permissionProfile, workspacePath]);
 
   const handleChangePermissionProfile = useCallback((value: 'default' | 'full') => {
     const apply = async () => {
@@ -2150,6 +2150,34 @@ export function ContextStudio({
 
     void apply();
   }, [addToast, executionTarget, handleOpenSystemAccessSettings, localModeAllowed, workspacePath]);
+
+  const ensureVoiceLocalPreflight = useCallback(async (): Promise<boolean> => {
+    if (!localModeAllowed || executionTarget !== 'local_project') return true;
+    let effectiveWorkspacePath = workspacePath;
+    if (isPlaceholderWorkspacePath(workspacePath)) {
+      const selected = await handleChooseWorkspace();
+      if (!selected) {
+        addToast('Select a local workspace to use Voice Mode locally.', 'info');
+        return false;
+      }
+      effectiveWorkspacePath = selected;
+    }
+    if (permissionProfile === 'full') {
+      const approval = await requestDesktopLocalSystemAccessApproval(effectiveWorkspacePath);
+      if (approval && !approval.approved) {
+        if (approval.settingsOpened) {
+          addToast('Review Full Disk Access in System Settings, then try Voice Mode again.', 'info');
+        } else {
+          addToast('Full local access was not approved.', 'warning');
+        }
+        return false;
+      }
+      if (approval?.approved) {
+        await handleOpenSystemAccessSettings('elevated');
+      }
+    }
+    return true;
+  }, [addToast, executionTarget, handleChooseWorkspace, handleOpenSystemAccessSettings, localModeAllowed, permissionProfile, workspacePath]);
 
   useEffect(() => {
     if (!artifactMenuOpen) return;
@@ -2722,6 +2750,7 @@ export function ContextStudio({
     desktopOnly: voiceModeDesktopOnly,
     preview: voiceModePreview,
     addToast,
+    onBeforeStart: ensureVoiceLocalPreflight,
     onTranscript: handleVoiceTranscript,
     onError: (message) => {
       setLocalError(message)
@@ -3105,8 +3134,6 @@ export function ContextStudio({
                     workspacePath={workspacePath}
                     onChangeExecutionTarget={handleChangeExecutionTarget}
                     onChangePermissionProfile={handleChangePermissionProfile}
-                    onChooseWorkspace={handleChooseWorkspace}
-                    onOpenSystemAccessSettings={() => handleOpenSystemAccessSettings('manual')}
                   />
                 </div>
               </Panel>
@@ -3160,8 +3187,6 @@ export function ContextStudio({
                 workspacePath={workspacePath}
                 onChangeExecutionTarget={handleChangeExecutionTarget}
                 onChangePermissionProfile={handleChangePermissionProfile}
-                onChooseWorkspace={handleChooseWorkspace}
-                onOpenSystemAccessSettings={() => handleOpenSystemAccessSettings('manual')}
               />
             </div>
           )}

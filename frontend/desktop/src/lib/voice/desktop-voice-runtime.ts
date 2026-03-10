@@ -31,6 +31,8 @@ export type DesktopMicrophoneAccessStatus =
 export interface DesktopMicrophoneAccessResult {
   status: DesktopMicrophoneAccessStatus
   granted: boolean
+  settingsOpened?: boolean
+  promptDeclined?: boolean
   error?: string | null
 }
 

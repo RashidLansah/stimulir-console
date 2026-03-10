@@ -22,6 +22,7 @@ interface UseDesktopVoiceModeOptions {
   desktopOnly: boolean
   preview: boolean
   addToast: (message: string, kind?: ToastKind, duration?: number) => void
+  onBeforeStart?: () => Promise<boolean> | boolean
   onTranscript: (text: string) => Promise<void> | void
   onError?: (message: string) => void
 }
@@ -46,6 +47,7 @@ export function useDesktopVoiceMode({
   desktopOnly,
   preview,
   addToast,
+  onBeforeStart,
   onTranscript,
   onError,
 }: UseDesktopVoiceModeOptions): DesktopVoiceModeState {
@@ -158,6 +160,11 @@ export function useDesktopVoiceMode({
 
     setBusy(true)
     try {
+      const canStart = await onBeforeStart?.()
+      if (canStart === false) {
+        return
+      }
+
       const prepared = await prepareDesktopVoiceDependencies()
       setDependencyStatus(prepared)
 
@@ -181,6 +188,14 @@ export function useDesktopVoiceMode({
 
       const microphoneAccess = await ensureDesktopMicrophoneAccess()
       if (!microphoneAccess.granted) {
+        if (microphoneAccess.promptDeclined) {
+          addToast('Voice Mode start was cancelled.', 'info', 2000)
+          return
+        }
+        if (microphoneAccess.settingsOpened) {
+          addToast('Enable microphone access in System Settings, then try Voice Mode again.', 'info', 2600)
+          return
+        }
         throw new Error(
           microphoneAccess.error ||
             (microphoneAccess.status === 'denied'
@@ -199,7 +214,7 @@ export function useDesktopVoiceMode({
     } finally {
       setBusy(false)
     }
-  }, [accessPending, active, addToast, busy, configured, desktopOnly, onError, preview, startListening, stop, visible])
+  }, [accessPending, active, addToast, busy, configured, desktopOnly, onBeforeStart, onError, preview, startListening, stop, visible])
 
   const helperText = useMemo(() => {
     if (!visible) return null

@@ -184,8 +184,6 @@ export function BusinessProfileCard({ profile, isSelected, onClick, onSettings }
       <div className="flex items-center justify-between pt-3 border-t border-border">
         <div className="flex items-center gap-2 text-xs text-muted-foreground">
           <Clock className="w-3.5 h-3.5" />
-          <span>v{profile.version.toFixed(2)}</span>
-          <span>•</span>
           <span>Updated {formatDate(profile.updated_at)}</span>
         </div>
         <ChevronRight className="w-4 h-4 text-muted-foreground" />
@@ -205,4 +203,3 @@ function formatDate(dateString: string) {
   if (diffDays < 7) return `${diffDays} days ago`;
   return date.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
 }
-

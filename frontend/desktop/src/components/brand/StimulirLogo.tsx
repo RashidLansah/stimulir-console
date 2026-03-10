@@ -1,4 +1,5 @@
 import React from 'react';
+import { publicAssetPath } from '@/lib/public-assets';
 import { cn } from '@/lib/utils';
 
 export function StimulirLogo({
@@ -12,7 +13,7 @@ export function StimulirLogo({
 }) {
   return (
     <img
-      src="/icon-48.png"
+      src={publicAssetPath('icon-48.png')}
       alt={alt}
       className={cn('inline-block select-none', className)}
       style={typeof size === 'number' ? { width: `${size}px`, height: `${size}px` } : undefined}

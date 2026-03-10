@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Alert,
   ActivityIndicator,
   Animated,
   FlatList,
@@ -23,6 +24,7 @@ import type { RouteProp } from '@react-navigation/native';
 import type { MainTabParamList, RootStackParamList } from '../navigation/types';
 import type { OpsDomain } from '../lib/ops-domain';
 import type { Task } from '../types/api';
+import { fetchIntegrations, resyncIntegration } from '../lib/api';
 import { useProfiles } from '../state/profile';
 import { useOpsDomain } from '../state/ops-domain';
 import { useMonthScope } from '../state/month-scope';
@@ -371,6 +373,7 @@ export function OpsScreen() {
   const [businessOpen, setBusinessOpen] = useState(false);
   const [monthOpen, setMonthOpen] = useState(false);
   const [filtersOpen, setFiltersOpen] = useState(false);
+  const [leasedLaneSyncing, setLeasedLaneSyncing] = useState(false);
 
   const [selectionMode, setSelectionMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
@@ -502,10 +505,70 @@ export function OpsScreen() {
 
   const statusOptions = useMemo(() => statusOptionsForDomain(opsDomain), [opsDomain]);
   const typeOptions = useMemo(() => typeOptionsFromTasks(allTasks, opsDomain), [allTasks, opsDomain]);
+  const currentMonthKey = useMemo(
+    () => `${monthScope.year}-${String(monthScope.month).padStart(2, '0')}`,
+    [monthScope.month, monthScope.year]
+  );
 
   const onRefresh = useCallback(async () => {
     await refresh(true);
   }, [refresh]);
+
+  const onLeasedLaneSync = useCallback(async () => {
+    if (opsDomain !== 'finance') return;
+    if (!selectedProfileId) {
+      Alert.alert('No business selected', 'Select a business profile before syncing bank feeds.');
+      return;
+    }
+    if (leasedLaneSyncing) return;
+
+    setLeasedLaneSyncing(true);
+    try {
+      const integrations = await (async () => {
+        try {
+          return await fetchIntegrations({ businessProfileId: selectedProfileId, scope: 'business' });
+        } catch (error: any) {
+          const message = String(error?.message || '').toLowerCase();
+          const isForbidden = message.includes('403') || message.includes('forbidden');
+          if (!isForbidden) throw error;
+          return fetchIntegrations({ businessProfileId: selectedProfileId, scope: 'mine' });
+        }
+      })();
+
+      const activeTrueLayer = integrations.filter((row) => {
+        const provider = String(row?.provider || '').toLowerCase();
+        const source = String(row?.source || '').toLowerCase();
+        const status = String(row?.status || '').toLowerCase();
+        return (provider === 'truelayer' || source === 'truelayer') && status === 'active';
+      });
+      if (activeTrueLayer.length === 0) {
+        Alert.alert('No active TrueLayer connection', 'Connect an active bank feed first.');
+        return;
+      }
+
+      const results = await Promise.allSettled(
+        activeTrueLayer.map((row) => resyncIntegration(row.id, { month: currentMonthKey }))
+      );
+      const successCount = results.filter((result) => result.status === 'fulfilled').length;
+      if (successCount === 0) {
+        Alert.alert('Sync failed', 'Could not start bank feed sync.');
+        return;
+      }
+
+      Alert.alert(
+        'Sync started',
+        successCount === activeTrueLayer.length
+          ? `Bank feed sync queued for ${currentMonthKey}.`
+          : `Started ${successCount}/${activeTrueLayer.length} bank feed sync jobs for ${currentMonthKey}.`
+      );
+      await refresh(true);
+    } catch (error: any) {
+      const message = String(error?.message || 'Failed to start bank feed sync.');
+      Alert.alert('Sync failed', message);
+    } finally {
+      setLeasedLaneSyncing(false);
+    }
+  }, [currentMonthKey, leasedLaneSyncing, opsDomain, refresh, selectedProfileId]);
 
   const toggleHeaderFilter = useCallback(
     (statusId: string) => {
@@ -954,6 +1017,7 @@ export function OpsScreen() {
         <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.boardOuter}>
           {boardLanes.map((lane) => {
             const laneTasks = boardGroups[lane.id] || [];
+            const showLeasedSyncAction = opsDomain === 'finance' && lane.id === 'leased';
             return (
               <View key={lane.id} style={styles.boardCol}>
                 <View style={styles.boardColHeader}>
@@ -962,6 +1026,25 @@ export function OpsScreen() {
                   <View style={styles.boardCountBubble}>
                     <Text style={styles.boardCountText}>{laneTasks.length}</Text>
                   </View>
+                  {showLeasedSyncAction ? (
+                    <TouchableOpacity
+                      onPress={() => void onLeasedLaneSync()}
+                      disabled={leasedLaneSyncing}
+                      style={[styles.boardSyncBtn, leasedLaneSyncing && styles.boardSyncBtnDisabled]}
+                      accessibilityLabel={`Sync leased lane tasks for ${currentMonthKey}`}
+                    >
+                      {leasedLaneSyncing ? (
+                        <ActivityIndicator size="small" color={colors.mutedForeground} />
+                      ) : (
+                        <View style={styles.boardSyncGlyph}>
+                          <Icon name="refresh-cw" size={13} color={colors.mutedForeground} />
+                          <View style={styles.boardSyncGlyphOverlay}>
+                            <Icon name="zap" size={8} color={colors.mutedForeground} />
+                          </View>
+                        </View>
+                      )}
+                    </TouchableOpacity>
+                  ) : null}
                 </View>
 
                 <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.boardCardsWrap}>
@@ -2131,6 +2214,30 @@ const styles = StyleSheet.create({
     paddingHorizontal: spacing.xs,
   },
   boardCountText: { ...typography.bodyStrong, color: colors.foreground },
+  boardSyncBtn: {
+    width: 30,
+    height: 30,
+    borderRadius: radii.md,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  boardSyncBtnDisabled: {
+    opacity: 0.55,
+  },
+  boardSyncGlyph: {
+    width: 14,
+    height: 14,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  boardSyncGlyphOverlay: {
+    position: 'absolute',
+    top: 3,
+    left: 3,
+  },
   boardCardsWrap: { gap: spacing.sm, paddingBottom: spacing.xl },
   boardCard: { gap: spacing.sm },
   boardCardTitle: { ...typography.h3, color: colors.foreground, lineHeight: 40 },

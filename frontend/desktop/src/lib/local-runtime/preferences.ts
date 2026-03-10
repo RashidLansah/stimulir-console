@@ -58,6 +58,21 @@ export function defaultWorkspacePath(): string {
   return '/workspace'
 }
 
+export function isPlaceholderWorkspacePath(value: string | null | undefined): boolean {
+  const normalized = String(value || '').trim()
+  return normalized === '' || normalized === '/workspace' || normalized === '/'
+}
+
+export async function chooseDesktopWorkspace(): Promise<string | null> {
+  const chooser = window.electron?.chooseWorkspace
+  if (!chooser) return null
+  try {
+    return await chooser()
+  } catch {
+    return null
+  }
+}
+
 export function readDeveloperWorkerPrefs(): DeveloperWorkerPrefs {
   const fallback: DeveloperWorkerPrefs = {
     executionTarget: defaultExecutionTarget(),

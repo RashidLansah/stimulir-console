@@ -2252,9 +2252,6 @@ export function BusinessProfileEditor({
               <h2 className="text-lg font-semibold text-foreground">
                 {isCreating ? 'Create Business Profile' : 'Edit Business Profile'}
               </h2>
-              {!isCreating && profile && (
-                <p className="text-sm text-muted-foreground">Version {profile.version.toFixed(2)}</p>
-              )}
             </div>
           </div>
           <div className="flex items-center gap-2">

@@ -1,10 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Filter, RefreshCw, ChevronDown, List, Columns3, Layers, CheckSquare, Square, X, Building2, Check } from 'lucide-react';
+import { Filter, RefreshCw, ChevronDown, List, Columns3, Layers, CheckSquare, Square, X, Building2, Check, Zap } from 'lucide-react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { cn } from '@/lib/utils';
 import { useBusiness } from '@/lib/business-context';
 import { useScopeStore } from '@/lib/stores/scope-store';
+import apiClient from '@/lib/api/client';
+import { useToast } from '@/components/ui/toaster';
 import type { OpsDomain } from '../MobileOpsShell';
 import { MobileSegmentedControl } from '../components/MobileSegmentedControl';
 import { MobileFilterSheet } from '../components/MobileFilterSheet';
@@ -18,6 +20,13 @@ import { leadsApi, signalsApi } from '@/lib/api/growth';
 import type { PipelineStage } from '@/lib/types/growth';
 import { useBusinessAiAccess, type OpsWorkspace } from '@/lib/hooks/useBusinessAiAccess';
 import { Badge } from '@/components/ui/badge';
+
+interface IntegrationConnectionSummary {
+  id: string;
+  provider?: string | null;
+  source?: string | null;
+  status?: string | null;
+}
 
 function monthLabel(monthKey: string) {
   const [yy, mm] = monthKey.split('-').map((v) => Number(v));
@@ -43,6 +52,7 @@ export function MobileHome({ opsDomain }: { opsDomain: OpsDomain }) {
   const navigate = useNavigate();
   const basePath = useMobileBasePath();
   const { activeProfile, profiles, setActiveProfile } = useBusiness();
+  const { addToast } = useToast();
   const { availableWorkspaceDomains, getFeature, getWorkspace } = useBusinessAiAccess();
   const monthScope = useScopeStore((s) => s.monthScope);
   const setMonthScope = useScopeStore((s) => s.setMonthScope);
@@ -54,6 +64,7 @@ export function MobileHome({ opsDomain }: { opsDomain: OpsDomain }) {
   const [growthMoveOpen, setGrowthMoveOpen] = useState(false);
   const [businessOpen, setBusinessOpen] = useState(false);
   const [monthOpen, setMonthOpen] = useState(false);
+  const [leasedLaneSyncing, setLeasedLaneSyncing] = useState(false);
   const longPressTimerRef = useRef<number | null>(null);
   const ignoreNextClickRef = useRef(false);
   const viewModeStorageKey = useMemo(
@@ -230,6 +241,68 @@ export function MobileHome({ opsDomain }: { opsDomain: OpsDomain }) {
     setGrowthMoveOpen(false);
     clearSelection();
     await fetchTasks(true);
+  };
+
+  const syncLeasedLane = async () => {
+    if (opsDomain !== 'finance') return;
+    if (!activeProfile?.id) {
+      addToast('Select a business profile before syncing bank feeds.', 'warning');
+      return;
+    }
+    if (leasedLaneSyncing) return;
+    setLeasedLaneSyncing(true);
+    try {
+      const integrationsRes = await (async () => {
+        try {
+          return await apiClient.get<IntegrationConnectionSummary[]>('/api/v1/integrations', {
+            params: { business_profile_id: activeProfile.id, scope: 'business' },
+          });
+        } catch (error: any) {
+          if (Number(error?.response?.status || 0) !== 403) {
+            throw error;
+          }
+          return apiClient.get<IntegrationConnectionSummary[]>('/api/v1/integrations', {
+            params: { business_profile_id: activeProfile.id, scope: 'mine' },
+          });
+        }
+      })();
+
+      const rows = Array.isArray(integrationsRes.data) ? integrationsRes.data : [];
+      const activeTrueLayerRows = rows.filter((row) => {
+        const provider = String(row?.provider || '').toLowerCase();
+        const source = String(row?.source || '').toLowerCase();
+        const status = String(row?.status || '').toLowerCase();
+        const isTrueLayer = provider === 'truelayer' || source === 'truelayer';
+        return isTrueLayer && status === 'active';
+      });
+      if (activeTrueLayerRows.length === 0) {
+        addToast('Connect an active TrueLayer bank first.', 'info');
+        return;
+      }
+
+      const results = await Promise.allSettled(
+        activeTrueLayerRows.map((row) =>
+          apiClient.post(`/api/v1/integrations/${row.id}/resync`, { month: monthKey })
+        )
+      );
+      const successCount = results.filter((result) => result.status === 'fulfilled').length;
+      if (successCount === 0) {
+        addToast('Failed to start bank feed sync.', 'error');
+        return;
+      }
+      addToast(
+        successCount === activeTrueLayerRows.length
+          ? `Bank feed sync started for ${monthKey}.`
+          : `Started ${successCount}/${activeTrueLayerRows.length} bank feed sync jobs.`,
+        successCount === activeTrueLayerRows.length ? 'success' : 'warning'
+      );
+      await fetchTasks(true);
+    } catch (error) {
+      console.warn('Mobile leased lane sync failed', error);
+      addToast('Failed to start bank feed sync.', 'error');
+    } finally {
+      setLeasedLaneSyncing(false);
+    }
   };
 
   const headerTitle = activeProfile?.name || 'Business';
@@ -494,6 +567,21 @@ export function MobileHome({ opsDomain }: { opsDomain: OpsDomain }) {
                         {(board.counts as any)[lane.id] || 0}
                       </span>
                     </div>
+                    {opsDomain === 'finance' && lane.id === 'leased' ? (
+                      <button
+                        type="button"
+                        onClick={() => void syncLeasedLane()}
+                        disabled={leasedLaneSyncing}
+                        className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-border bg-card text-muted-foreground hover:bg-secondary/60 disabled:opacity-50"
+                        title={`Sync bank feed tasks for ${monthKey}`}
+                        aria-label={`Sync leased lane tasks for ${monthKey}`}
+                      >
+                        <span className="relative inline-flex h-4 w-4 items-center justify-center">
+                          <RefreshCw className={cn('h-4 w-4', leasedLaneSyncing && 'animate-spin')} />
+                          <Zap className="absolute h-2.5 w-2.5" />
+                        </span>
+                      </button>
+                    ) : null}
                   </div>
                   <div className="mt-3 h-[calc(100%-36px)] overflow-y-auto pr-1">
                     <div className="space-y-3">
