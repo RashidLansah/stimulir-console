@@ -86,6 +86,51 @@ function setupAutoUpdate() {
   }
 }
 
+function isTrustedRendererOrigin(rawOrigin) {
+  const value = String(rawOrigin || '').trim();
+  if (!value) return false;
+  if (value.startsWith('file://')) return true;
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol === 'file:') return true;
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    if (parsed.hostname === 'console.stimulir.com') return true;
+    if ((parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost') && parsed.port === '5174') {
+      return true;
+    }
+    return false;
+  } catch (_error) {
+    return false;
+  }
+}
+
+function configureDesktopMediaPermissions() {
+  const defaultSession = electronSession.defaultSession;
+  if (!defaultSession || typeof defaultSession.setPermissionRequestHandler !== 'function') {
+    return;
+  }
+
+  defaultSession.setPermissionRequestHandler((webContents, permission, callback, details) => {
+    if (permission !== 'media') {
+      callback(false);
+      return;
+    }
+
+    const mediaTypes = Array.isArray(details?.mediaTypes) ? details.mediaTypes : [];
+    if (mediaTypes.includes('video')) {
+      callback(false);
+      return;
+    }
+
+    const originCandidate =
+      details?.requestingUrl ||
+      details?.securityOrigin ||
+      (typeof webContents?.getURL === 'function' ? webContents.getURL() : '');
+
+    callback(isTrustedRendererOrigin(originCandidate));
+  });
+}
+
 function createWindow() {
   const devDockIcon = path.join(__dirname, '../build/icon.png');
   if (process.platform === 'darwin' && !app.isPackaged && app.dock && fs.existsSync(devDockIcon)) {
@@ -1490,7 +1535,7 @@ async function openManagedAuthLocalWindow(payload = {}) {
       minWidth: 1200,
       minHeight: 760,
       show: false,
-      parent: mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined,
+      title: `Stimulir Managed Auth - ${providerConfig.displayName}`,
       webPreferences: {
         partition: getManagedAuthPartition(provider),
         nodeIntegration: false,
@@ -1518,6 +1563,19 @@ async function openManagedAuthLocalWindow(payload = {}) {
     });
     authWindow.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL) => {
       console.warn('[electron] managed-auth did-fail-load', { provider, errorCode, errorDescription, validatedURL });
+    });
+    authWindow.webContents.on('before-input-event', (event, input) => {
+      const key = String(input?.key || '').toLowerCase();
+      if (input.type === 'keyDown' && key === 'escape') {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.show();
+          if (mainWindow.isMinimized()) {
+            mainWindow.restore();
+          }
+          mainWindow.focus();
+          event.preventDefault();
+        }
+      }
     });
     managedAuthWindows.set(provider, authWindow);
   }
@@ -1600,6 +1658,7 @@ async function closeManagedAuthLocalWindow(payload = {}) {
 app.on('ready', () => {
   void ensureStimulirHomeLayout();
   void migrateLegacyVoiceRuntimeIfNeeded();
+  configureDesktopMediaPermissions();
   createWindow();
   if (app.isPackaged) {
     setupAutoUpdate();

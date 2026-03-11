@@ -204,3 +204,6 @@ tfplan*
 crash.log
 *.tfvars
 !*.tfvars.example
+
+# Local desktop release artifacts
+frontend/desktop/release/

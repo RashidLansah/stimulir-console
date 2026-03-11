@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   browserSpeechRecognitionSupported,
   createBrowserSpeechController,
+  primeBrowserMicrophoneCapture,
   type BrowserSpeechController,
 } from '@/lib/voice/browser-speech'
 import {
@@ -115,6 +116,8 @@ export function useDesktopVoiceMode({
     if (!browserSpeechRecognitionSupported()) {
       throw new Error('Speech recognition is unavailable in this desktop build.')
     }
+
+    await primeBrowserMicrophoneCapture()
 
     controllerRef.current?.destroy()
     controllerRef.current = createBrowserSpeechController({

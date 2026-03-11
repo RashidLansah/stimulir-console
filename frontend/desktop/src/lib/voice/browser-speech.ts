@@ -50,6 +50,39 @@ export interface BrowserSpeechController {
   destroy: () => void
 }
 
+export async function primeBrowserMicrophoneCapture(): Promise<void> {
+  if (typeof navigator === 'undefined') {
+    throw new Error('Browser microphone capture is unavailable in this environment.')
+  }
+
+  const mediaDevices = navigator.mediaDevices
+  if (!mediaDevices?.getUserMedia) {
+    throw new Error('Microphone capture is unavailable in this desktop build.')
+  }
+
+  let stream: MediaStream | null = null
+  try {
+    stream = await mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+      },
+    })
+  } catch (error: any) {
+    const message = String(error?.message || '').trim()
+    throw new Error(message || 'Unable to access the microphone for Voice Mode.')
+  } finally {
+    stream?.getTracks().forEach((track) => {
+      try {
+        track.stop()
+      } catch {
+        // noop
+      }
+    })
+  }
+}
+
 function getRecognitionConstructor(): SpeechRecognitionConstructor | null {
   if (typeof window === 'undefined') return null
   const candidate = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition
