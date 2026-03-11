@@ -37,7 +37,10 @@ function deepLinkFromParsed(parsed: ParsedDeepLink): string {
   if (parsed.kind === 'ops-live') return `stimulir://ops/${parsed.opsDomain}/live`;
   if (parsed.kind === 'ops-more') return `stimulir://ops/${parsed.opsDomain}/more`;
   if (parsed.kind === 'task') return `stimulir://task/${encodeURIComponent(parsed.taskId)}?domain=${parsed.opsDomain}`;
-  if (parsed.kind === 'managed-auth') return `stimulir://managed-auth?url=${encodeURIComponent(parsed.url)}`;
+  if (parsed.kind === 'managed-auth') {
+    const requestQuery = parsed.requestId ? `&request_id=${encodeURIComponent(parsed.requestId)}` : '';
+    return `stimulir://managed-auth?url=${encodeURIComponent(parsed.url)}${requestQuery}`;
+  }
   if (parsed.kind === 'webapp') return `stimulir://webapp?url=${encodeURIComponent(parsed.url)}`;
   return `stimulir://context/${encodeURIComponent(parsed.taskId)}?domain=${parsed.opsDomain}`;
 }

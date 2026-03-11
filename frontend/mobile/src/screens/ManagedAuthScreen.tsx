@@ -14,6 +14,7 @@ import Constants from 'expo-constants';
 import { WebView, type WebViewMessageEvent } from 'react-native-webview';
 
 import { Icon } from '../components/mobile/Icon';
+import { completeBrowserContextTakeover } from '../lib/api';
 import { useAuth } from '../state/auth';
 import { colors, radii, spacing, typography } from '../lib/theme';
 import type { RootStackParamList } from '../navigation/types';
@@ -157,10 +158,14 @@ export function ManagedAuthScreen() {
   const pendingMessagesRef = useRef<string[]>([]);
   const currentUrlRef = useRef('');
   const iframeUnwrappedRef = useRef(false);
+  const resumeInFlightRef = useRef(false);
   const [ready, setReady] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [resumeLoading, setResumeLoading] = useState(false);
+  const [resumeError, setResumeError] = useState<string | null>(null);
 
   const requestedUrl = useMemo(() => String(route.params?.url || '').trim(), [route.params?.url]);
+  const requestId = useMemo(() => String(route.params?.requestId || '').trim(), [route.params?.requestId]);
   const pageTitle = useMemo(() => String(route.params?.title || 'Managed Auth').trim(), [route.params?.title]);
   const resolvedRequestedUrl = useMemo(() => {
     const unwrapped = unwrapManagedAuthUrl(requestedUrl);
@@ -206,6 +211,37 @@ export function ManagedAuthScreen() {
     webRef.current?.postMessage(msg);
   }, [ready, session?.access_token, session?.refresh_token]);
 
+  const resumeAutomationAndClose = useCallback(
+    async (source: 'manual' | 'snapshot_event') => {
+      if (!requestId) {
+        navigation.goBack();
+        return;
+      }
+      if (resumeInFlightRef.current) return;
+      resumeInFlightRef.current = true;
+      setResumeLoading(true);
+      setResumeError(null);
+      try {
+        await completeBrowserContextTakeover(requestId, {});
+        navigation.goBack();
+      } catch (error) {
+        const message =
+          error && typeof error === 'object' && 'message' in error
+            ? String((error as any).message)
+            : 'Unable to resume automation from managed auth.';
+        setResumeError(
+          source === 'snapshot_event'
+            ? `Snapshot captured, but resume failed: ${message}`
+            : message
+        );
+      } finally {
+        resumeInFlightRef.current = false;
+        setResumeLoading(false);
+      }
+    },
+    [navigation, requestId]
+  );
+
   const handleWebMessage = useCallback((event: WebViewMessageEvent) => {
     const raw = event.nativeEvent.data;
     if (!raw) return;
@@ -244,9 +280,9 @@ export function ManagedAuthScreen() {
     }
 
     if (msg.type === 'stimulir_managed_auth' && msg.action === 'snapshot_complete') {
-      navigation.goBack();
+      void resumeAutomationAndClose('snapshot_event');
     }
-  }, [navigation]);
+  }, [resumeAutomationAndClose]);
 
   const injectedJavaScriptBeforeContentLoaded = useMemo(() => {
     return `(() => {
@@ -313,7 +349,28 @@ export function ManagedAuthScreen() {
         <Text style={styles.title} numberOfLines={1}>
           {pageTitle}
         </Text>
-        <View style={styles.headerSpacer} />
+        <View style={styles.headerActions}>
+          <TouchableOpacity style={styles.headerActionBtn} onPress={() => webRef.current?.reload()}>
+            <Text style={styles.headerActionText}>Reload</Text>
+          </TouchableOpacity>
+          {requestId ? (
+            <TouchableOpacity
+              style={[styles.headerActionBtn, styles.headerActionPrimary, resumeLoading && styles.headerActionDisabled]}
+              onPress={() => void resumeAutomationAndClose('manual')}
+              disabled={resumeLoading}
+            >
+              <Text style={[styles.headerActionText, styles.headerActionPrimaryText]}>
+                {resumeLoading ? 'Resuming…' : 'Snapshot + Resume'}
+              </Text>
+            </TouchableOpacity>
+          ) : null}
+        </View>
+      </View>
+
+      <View style={styles.noticeBar}>
+        <Text style={styles.noticeText}>
+          Complete login in the embedded browser, then tap Snapshot session in-page. Resume runs automatically after snapshot.
+        </Text>
       </View>
 
       {!targetUrl ? (
@@ -353,9 +410,22 @@ export function ManagedAuthScreen() {
             </View>
           ) : null}
 
+          {resumeLoading ? (
+            <View style={styles.loadingOverlay}>
+              <ActivityIndicator color={colors.primary} />
+              <Text style={styles.loadingText}>Resuming automation…</Text>
+            </View>
+          ) : null}
+
           {loadError ? (
             <View style={styles.errorOverlay}>
               <Text style={styles.errorText}>{loadError}</Text>
+            </View>
+          ) : null}
+
+          {resumeError ? (
+            <View style={styles.errorOverlay}>
+              <Text style={styles.errorText}>{resumeError}</Text>
             </View>
           ) : null}
         </View>
@@ -401,7 +471,50 @@ const styles = StyleSheet.create({
     flex: 1,
     textAlign: 'center',
   },
-  headerSpacer: { width: 82 },
+  headerActions: {
+    minWidth: 148,
+    flexDirection: 'row',
+    justifyContent: 'flex-end',
+    alignItems: 'center',
+    gap: spacing.xs,
+  },
+  headerActionBtn: {
+    height: 32,
+    borderRadius: radii.sm,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    paddingHorizontal: spacing.sm,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  headerActionPrimary: {
+    backgroundColor: colors.successSoft,
+    borderColor: colors.successBorder,
+  },
+  headerActionDisabled: {
+    opacity: 0.6,
+  },
+  headerActionText: {
+    ...typography.body,
+    color: colors.foreground,
+    fontWeight: '600',
+    fontSize: 12,
+  },
+  headerActionPrimaryText: {
+    color: colors.success,
+  },
+  noticeBar: {
+    borderBottomWidth: 1,
+    borderBottomColor: colors.border,
+    backgroundColor: colors.secondary,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.xs,
+  },
+  noticeText: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+  },
   webWrap: { flex: 1, backgroundColor: colors.card },
   center: { flex: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: spacing.md },
   loadingOverlay: {
@@ -413,6 +526,12 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     backgroundColor: 'rgba(250,250,250,0.65)',
+  },
+  loadingText: {
+    ...typography.caption,
+    color: colors.foreground,
+    marginTop: spacing.xs,
+    fontWeight: '600',
   },
   errorOverlay: {
     position: 'absolute',

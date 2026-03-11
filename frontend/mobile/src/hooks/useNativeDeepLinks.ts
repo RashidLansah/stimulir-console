@@ -99,7 +99,10 @@ export function useNativeDeepLinks(params: {
         return;
       }
       if (parsed.kind === 'managed-auth') {
-        navigationRef.navigate('ManagedAuth', { url: parsed.url });
+        navigationRef.navigate('ManagedAuth', {
+          url: parsed.url,
+          ...(parsed.requestId ? { requestId: parsed.requestId } : {}),
+        });
         return;
       }
       if (parsed.kind === 'webapp') {

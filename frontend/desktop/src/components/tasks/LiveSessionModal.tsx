@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
@@ -13,6 +13,7 @@ import {
   MousePointer,
   Type,
   ExternalLink,
+  RefreshCw,
   Zap,
   Monitor,
   Terminal,
@@ -83,6 +84,21 @@ function canUseDesktopLocalManagedAuth(provider: ManagedAuthProvider): provider 
       window.electron?.managedAuth?.snapshotLocalSession
   );
 }
+
+type ManagedAuthDesktopEvent = {
+  type?: 'window_opened' | 'navigation' | 'window_closed';
+  provider?: 'xero' | 'google';
+  status?: 'authenticated' | 'navigated';
+  currentUrl?: string;
+  at?: string;
+};
+
+type ManagedAuthLocalStatus = {
+  provider: 'xero' | 'google';
+  windowOpen: boolean;
+  status: 'authenticated' | 'navigated' | 'unknown';
+  currentUrl?: string | null;
+};
 
 interface ExecutionDetail {
   task_id: string;
@@ -186,6 +202,8 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
   const [takeoverMessage, setTakeoverMessage] = useState<string | null>(null);
   const [managedAuthOpen, setManagedAuthOpen] = useState(false);
   const [managedAuthUrl, setManagedAuthUrl] = useState<string | null>(null);
+  const [managedAuthLocalStatus, setManagedAuthLocalStatus] = useState<ManagedAuthLocalStatus | null>(null);
+  const autoResumeInFlightRef = useRef(false);
   const resolvedTaskType = executionDetail?.task_type || task.type;
   const isBookkeeperTask = resolvedTaskType === 'bookkeeping' || resolvedTaskType === 'reconciliation';
   const isTimelineTask = isBookkeeperTask || resolvedTaskType === 'bank_transaction';
@@ -239,8 +257,10 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
       setSelectedStep(0);
       setTakeoverLoading(false);
       setTakeoverStarted(false);
+      autoResumeInFlightRef.current = false;
       setManagedAuthOpen(false);
       setManagedAuthUrl(null);
+      setManagedAuthLocalStatus(null);
       return;
     }
 
@@ -342,8 +362,50 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
     taskType: executionDetail?.task_type || task?.type,
   });
   const managedAuthProviderName = providerDisplayName(managedAuthProvider);
+  const useDesktopLocalManagedAuth = canUseDesktopLocalManagedAuth(managedAuthProvider);
   // Even if the request id is temporarily missing, allow the CTA so we can refetch and resolve it.
   const canTakeover = reauthRequired || !!executionDetail?.browser_context_request_id;
+
+  const refreshManagedAuthLocalStatus = async () => {
+    if (!useDesktopLocalManagedAuth) return;
+    const statusResult = await window.electron?.managedAuth?.getLocalSessionStatus?.({
+      provider: managedAuthProvider,
+    });
+    if (!statusResult?.success) {
+      throw new Error(statusResult?.error || 'Unable to refresh managed auth status.');
+    }
+    setManagedAuthLocalStatus({
+      provider: managedAuthProvider,
+      windowOpen: Boolean(statusResult.windowOpen),
+      status: (statusResult.status || 'unknown') as ManagedAuthLocalStatus['status'],
+      currentUrl: statusResult.currentUrl || null,
+    });
+    if (statusResult.status === 'authenticated' && takeoverStarted && !takeoverLoading && !autoResumeInFlightRef.current) {
+      autoResumeInFlightRef.current = true;
+      setTakeoverMessage('Login detected. Capturing session and resuming automation…');
+      void runTakeoverAction('complete');
+    }
+    return statusResult;
+  };
+
+  const focusConsoleWindow = async () => {
+    try {
+      await window.electron?.focusMainWindow?.();
+    } catch (_error) {
+      // Best effort only.
+    }
+  };
+
+  const bringManagedAuthWindowToFront = async () => {
+    if (!useDesktopLocalManagedAuth) return;
+    const focusResult = await window.electron?.managedAuth?.focusLocalSession?.({
+      provider: managedAuthProvider,
+    });
+    if (!focusResult?.success) {
+      throw new Error(focusResult?.error || 'Unable to open managed auth window.');
+    }
+    await refreshManagedAuthLocalStatus();
+  };
 
   const runTakeoverAction = async (action: 'start' | 'complete') => {
     const current = executionDetail?.browser_context_request_id ? executionDetail : await fetchExecutionDetail();
@@ -356,11 +418,11 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
     setTakeoverMessage(action === 'start' ? 'Starting takeover…' : 'Resuming automation…');
     try {
       if (action === 'start') {
+        autoResumeInFlightRef.current = false;
         const resp = await startBrowserContextTakeover(requestId);
         const viewerUrl: string | undefined =
           (resp as any)?.data?.viewer_url_desktop ||
           (resp as any)?.data?.viewer_url || (resp as any)?.data?.viewerUrl || (resp as any)?.data?.viewer_url;
-        const useDesktopLocalManagedAuth = canUseDesktopLocalManagedAuth(managedAuthProvider);
         if (useDesktopLocalManagedAuth) {
           const localResult = await window.electron!.managedAuth!.openLocalSession({
             provider: managedAuthProvider,
@@ -372,8 +434,14 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
           }
           setManagedAuthOpen(false);
           setManagedAuthUrl(null);
+          setManagedAuthLocalStatus({
+            provider: managedAuthProvider,
+            windowOpen: true,
+            status: 'navigated',
+            currentUrl: localResult.currentUrl || localResult.targetUrl || null,
+          });
           setTakeoverMessage(
-            `Takeover started in desktop ${managedAuthProviderName} window. Complete login there, then press Resume Automation.`
+            `Takeover started in desktop ${managedAuthProviderName}. Complete login there; we auto-run Snapshot + Resume on success.`
           );
         } else if (viewerUrl) {
           setManagedAuthUrl(viewerUrl);
@@ -416,9 +484,20 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
         await completeBrowserContextTakeover(requestId, metadata);
         if (canUseDesktopLocalManagedAuth(managedAuthProvider)) {
           void window.electron?.managedAuth?.closeLocalSession?.({ provider: managedAuthProvider });
+          await focusConsoleWindow();
         }
         setTakeoverMessage('Resume requested. Automation will re-queue if fresh session is detected.');
         setManagedAuthOpen(false);
+        setTakeoverStarted(false);
+        autoResumeInFlightRef.current = false;
+        setManagedAuthLocalStatus((prev) =>
+          prev
+            ? {
+                ...prev,
+                windowOpen: false,
+              }
+            : prev
+        );
       }
       if (action === 'start') {
         setTakeoverStarted(true);
@@ -441,6 +520,74 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
       setTakeoverLoading(false);
     }
   };
+
+  useEffect(() => {
+    if (!isOpen || !task?.id) return;
+    if (!takeoverStarted || takeoverLoading) return;
+    if (!useDesktopLocalManagedAuth) return;
+    const subscribe = window.electron?.managedAuth?.onEvent;
+    if (!subscribe) return;
+    const unsubscribe = subscribe((event: ManagedAuthDesktopEvent) => {
+      if (!event || typeof event !== 'object') return;
+      if (event.provider !== managedAuthProvider) return;
+      if (event.type === 'window_closed') {
+        setManagedAuthLocalStatus((prev) =>
+          prev
+            ? { ...prev, windowOpen: false, status: prev.status || 'unknown' }
+            : {
+                provider: managedAuthProvider,
+                windowOpen: false,
+                status: 'unknown',
+                currentUrl: null,
+              }
+        );
+        return;
+      }
+      if (event.type === 'window_opened' || event.type === 'navigation') {
+        setManagedAuthLocalStatus({
+          provider: managedAuthProvider,
+          windowOpen: true,
+          status: event.status || 'navigated',
+          currentUrl: event.currentUrl || null,
+        });
+      }
+      if (event.type !== 'navigation') return;
+      if (event.status !== 'authenticated') return;
+      if (autoResumeInFlightRef.current) return;
+      autoResumeInFlightRef.current = true;
+      setTakeoverMessage('Login detected. Capturing session and resuming automation…');
+      void runTakeoverAction('complete');
+    });
+    return () => {
+      if (typeof unsubscribe === 'function') unsubscribe();
+    };
+  }, [isOpen, managedAuthProvider, takeoverLoading, takeoverStarted, task?.id, useDesktopLocalManagedAuth]);
+
+  useEffect(() => {
+    if (!isOpen || !task?.id) return;
+    if (!takeoverStarted || takeoverLoading) return;
+    if (!useDesktopLocalManagedAuth) return;
+    let cancelled = false;
+
+    const poll = async () => {
+      if (cancelled) return;
+      try {
+        await refreshManagedAuthLocalStatus();
+      } catch {
+        // Best-effort poll; explicit actions and event stream still surface hard failures.
+      }
+    };
+
+    void poll();
+    const intervalId = window.setInterval(() => {
+      void poll();
+    }, 2500);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(intervalId);
+    };
+  }, [isOpen, managedAuthProvider, task?.id, takeoverLoading, takeoverStarted, useDesktopLocalManagedAuth]);
 
   useEffect(() => {
     if (!canUseBrowserViews && viewMode !== 'timeline') {
@@ -911,35 +1058,91 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
                         <p className="text-[11px] text-amber-700 mt-0.5">
                           Profile: {authProfileState} • Policy: {authPolicy} • Provider: {managedAuthProviderName}
                         </p>
+                        {!(useDesktopLocalManagedAuth && takeoverStarted) && (
+                          <div className="mt-2 flex flex-wrap items-center gap-2 min-w-0">
+                            <button
+                              type="button"
+                              disabled={!canTakeover || takeoverLoading}
+                              onClick={() => runTakeoverAction('start')}
+                              className={cn(
+                                "px-2.5 py-1 text-xs rounded-md font-medium",
+                                canTakeover && !takeoverLoading
+                                  ? "bg-amber-100 text-amber-800 hover:bg-amber-200"
+                                  : "bg-secondary text-muted-foreground cursor-not-allowed"
+                              )}
+                              title={canTakeover ? 'Start manual takeover' : 'No context request available for takeover'}
+                            >
+                              {takeoverLoading ? 'Starting…' : 'Start Takeover'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={!canTakeover || takeoverLoading || (!takeoverStarted && authState !== 'authenticated')}
+                              onClick={() => runTakeoverAction('complete')}
+                              className={cn(
+                                "px-2.5 py-1 text-xs rounded-md font-medium",
+                                canTakeover && !takeoverLoading
+                                  ? "bg-green-100 text-green-800 hover:bg-green-200"
+                                  : "bg-secondary text-muted-foreground cursor-not-allowed"
+                              )}
+                              title="Capture session and resume automation"
+                            >
+                              {takeoverLoading ? 'Resuming…' : useDesktopLocalManagedAuth ? 'Snapshot + Resume' : 'Resume Automation'}
+                            </button>
+                          </div>
+                        )}
+                        {useDesktopLocalManagedAuth && takeoverStarted && (
+                            <div className="w-full rounded-md border border-amber-200 bg-amber-50/60 px-2 py-2 space-y-2">
+                              <p className="text-[11px] font-semibold uppercase tracking-wide text-amber-800">
+                                Managed Auth Controls
+                              </p>
+                              <div className="flex flex-wrap items-center gap-2">
+                                <button
+                                  type="button"
+                                  disabled={takeoverLoading}
+                                  onClick={() => void refreshManagedAuthLocalStatus()}
+                                  className="px-2.5 py-1 rounded-md text-xs font-medium bg-card border border-border text-foreground hover:bg-secondary/60 disabled:opacity-60 inline-flex items-center gap-1"
+                                >
+                                  <RefreshCw className="h-3.5 w-3.5" />
+                                  Refresh status
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={takeoverLoading}
+                                  onClick={() => runTakeoverAction('complete')}
+                                  className="px-2.5 py-1 rounded-md text-xs font-medium bg-green-100 text-green-800 hover:bg-green-200 disabled:opacity-60"
+                                >
+                                  Snapshot + Resume
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={takeoverLoading}
+                                  onClick={() => void focusConsoleWindow()}
+                                  className="px-2.5 py-1 rounded-md text-xs font-medium bg-secondary text-foreground hover:bg-secondary/70 disabled:opacity-60"
+                                >
+                                  Back to Console
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={takeoverLoading}
+                                  onClick={() => void bringManagedAuthWindowToFront()}
+                                  className="px-2.5 py-1 rounded-md text-xs font-medium bg-secondary text-foreground hover:bg-secondary/70 disabled:opacity-60"
+                                >
+                                  Open Takeover
+                                </button>
+                              </div>
+                              <p className="text-[11px] text-muted-foreground">
+                                Status: {managedAuthLocalStatus?.status || 'unknown'}
+                                {' • '}
+                                Window: {managedAuthLocalStatus?.windowOpen ? 'open' : 'closed'}
+                              </p>
+                              {managedAuthLocalStatus?.currentUrl && (
+                                <p className="text-[11px] text-muted-foreground truncate" title={managedAuthLocalStatus.currentUrl}>
+                                  URL: {managedAuthLocalStatus.currentUrl}
+                                </p>
+                              )}
+                            </div>
+                          )}
                         <div className="mt-2 flex flex-wrap items-center gap-2 min-w-0">
-                          <button
-                            type="button"
-                            disabled={!canTakeover || takeoverLoading}
-                            onClick={() => runTakeoverAction('start')}
-                            className={cn(
-                              "px-2.5 py-1 text-xs rounded-md font-medium",
-                              canTakeover && !takeoverLoading
-                                ? "bg-amber-100 text-amber-800 hover:bg-amber-200"
-                                : "bg-secondary text-muted-foreground cursor-not-allowed"
-                            )}
-                            title={canTakeover ? 'Start manual takeover' : 'No context request available for takeover'}
-                          >
-                            {takeoverLoading ? 'Starting…' : 'Start Takeover'}
-                          </button>
-                          <button
-                            type="button"
-                            disabled={!canTakeover || takeoverLoading || (!takeoverStarted && authState !== 'authenticated')}
-                            onClick={() => runTakeoverAction('complete')}
-                            className={cn(
-                              "px-2.5 py-1 text-xs rounded-md font-medium",
-                              canTakeover && !takeoverLoading
-                                ? "bg-green-100 text-green-800 hover:bg-green-200"
-                                : "bg-secondary text-muted-foreground cursor-not-allowed"
-                            )}
-                            title="Resume automation after manual login"
-                          >
-                            {takeoverLoading ? 'Resuming…' : 'Resume Automation'}
-                          </button>
                           {takeoverMessage && (
                             <span className="text-[11px] text-muted-foreground bg-secondary/40 border border-border rounded-md px-2 py-1">
                               {takeoverMessage}

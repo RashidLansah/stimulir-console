@@ -3,6 +3,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   browserSpeechRecognitionSupported,
   createBrowserSpeechController,
+  createDesktopTranscriptionController,
+  desktopTranscriptionControllerSupported,
   primeBrowserMicrophoneCapture,
   type BrowserSpeechController,
 } from '@/lib/voice/browser-speech'
@@ -113,34 +115,39 @@ export function useDesktopVoiceMode({
   }, [stop])
 
   const startListening = useCallback(async () => {
-    if (!browserSpeechRecognitionSupported()) {
-      throw new Error('Speech recognition is unavailable in this desktop build.')
-    }
-
     await primeBrowserMicrophoneCapture()
 
     controllerRef.current?.destroy()
-    controllerRef.current = createBrowserSpeechController({
-      onTranscript: async (text) => {
+    const callbacks = {
+      onTranscript: async (text: string) => {
         const trimmed = String(text || '').trim()
         if (!trimmed) return
         setLastTranscript(trimmed)
         await onTranscript(trimmed)
       },
-      onInterimTranscript: (text) => {
+      onInterimTranscript: (text: string) => {
         setInterimTranscript(String(text || '').trim())
       },
-      onListeningChange: (next) => {
+      onListeningChange: (next: boolean) => {
         setListening(next)
       },
-      onProcessingChange: (next) => {
+      onProcessingChange: (next: boolean) => {
         setProcessing(next)
       },
-      onError: (message) => {
+      onError: (message: string) => {
         const msg = message || 'Voice recognition failed.'
         onError?.(msg)
       },
-    })
+    }
+
+    if (desktopTranscriptionControllerSupported()) {
+      controllerRef.current = createDesktopTranscriptionController(callbacks)
+    } else if (browserSpeechRecognitionSupported()) {
+      controllerRef.current = createBrowserSpeechController(callbacks)
+    } else {
+      throw new Error('Speech recognition is unavailable in this desktop build.')
+    }
+
     controllerRef.current.start()
     setActive(true)
   }, [onError, onTranscript])

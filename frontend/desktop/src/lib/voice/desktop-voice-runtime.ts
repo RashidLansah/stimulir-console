@@ -42,6 +42,14 @@ export interface DesktopVoiceSpeechResult {
   error?: string | null
 }
 
+export interface DesktopVoiceTranscriptionResult {
+  success: boolean
+  text?: string
+  language?: string | null
+  elapsedSeconds?: number | null
+  error?: string | null
+}
+
 function unsupportedStatus(): DesktopVoiceDependencyStatus {
   return {
     supported: false,
@@ -79,6 +87,22 @@ export async function ensureDesktopMicrophoneAccess(): Promise<DesktopMicrophone
   const ensure = window.electron?.ensureMicrophoneAccess
   if (!ensure) return { status: 'unsupported', granted: false, error: null }
   return ensure()
+}
+
+export function desktopVoiceTranscriptionSupported(): boolean {
+  return Boolean(window.electron?.transcribeVoiceAudio)
+}
+
+export async function transcribeDesktopVoice(
+  audioBytes: Uint8Array,
+  mimeType: string,
+  language: string = 'en'
+): Promise<DesktopVoiceTranscriptionResult> {
+  const transcribe = window.electron?.transcribeVoiceAudio
+  if (!transcribe) {
+    return { success: false, error: 'Desktop voice transcription is unavailable.' }
+  }
+  return transcribe(audioBytes, mimeType, language)
 }
 
 export async function speakDesktopVoice(text: string): Promise<DesktopVoiceSpeechResult> {

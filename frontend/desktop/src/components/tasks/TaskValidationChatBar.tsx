@@ -7,6 +7,7 @@ import { getToolsIntendedForOpsDomain } from '@/lib/context-studio/intended-tool
 import { useToast } from '@/components/ui/toaster';
 import { HoverTooltip } from '@/components/ui/hover-tooltip';
 import { useDesktopVoiceMode } from '@/lib/voice/use-desktop-voice-mode';
+import { speakDesktopVoice } from '@/lib/voice/desktop-voice-runtime';
 import {
   chooseDesktopWorkspace,
   detectLocalRuntimeClientPlatform,
@@ -122,6 +123,7 @@ export function TaskValidationChatBar({
   const [toolsMenuOpen, setToolsMenuOpen] = useState(false);
   const [composerCollapsed, setComposerCollapsed] = useState(false);
   const composerRef = useRef<HTMLDivElement | null>(null);
+  const greetedVoiceActivationRef = useRef(false);
   const suppressNextSuggestionClickRef = useRef(false);
   const statementFileInputRef = useRef<HTMLInputElement | null>(null);
   const statementImageInputRef = useRef<HTMLInputElement | null>(null);
@@ -608,6 +610,25 @@ export function TaskValidationChatBar({
     },
     onError,
   });
+
+  useEffect(() => {
+    if (!shouldRenderVoiceMode || clientPlatform !== 'desktop') return;
+    if (!voiceActive) {
+      greetedVoiceActivationRef.current = false;
+      return;
+    }
+    if (greetedVoiceActivationRef.current) return;
+    greetedVoiceActivationRef.current = true;
+    void speakDesktopVoice('Voice Mode is on. I can hear you. How can I help?')
+      .then((playback) => {
+        if (!playback.success && playback.error) {
+          addToast(playback.error, 'warning', 2200);
+        }
+      })
+      .catch((error: any) => {
+        addToast(error?.message || 'Voice playback failed.', 'warning', 2200);
+      });
+  }, [addToast, clientPlatform, shouldRenderVoiceMode, voiceActive]);
 
   const toggleComposerCollapsed = useCallback(() => {
     setComposerCollapsed((prev) => {

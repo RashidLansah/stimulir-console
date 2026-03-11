@@ -1130,6 +1130,12 @@ async def complete_takeover(
     )
     payload_context_metadata["managed_auth_provider"] = provider
 
+    handoff_source = str(payload_context_metadata.get("auth_handoff_source") or "").strip().lower()
+    local_snapshot_handoff = bool(payload_context_metadata.get("context_refreshed")) and handoff_source in {
+        "desktop_local_session",
+        "mobile_native_session",
+    }
+
     agent_auth_session_id = str(
         metadata.get("agent_auth_session_id")
         or payload_context_metadata.get("agent_auth_session_id")
@@ -1143,7 +1149,7 @@ async def complete_takeover(
     # If takeover is already marked complete, allow "Resume automation" to be pressed again
     # without re-calling the managed auth service; the goal is to requeue Choreo deterministically.
     fresh_takeover_storage_state: Optional[dict] = None
-    if agent_auth_session_id and not already_completed:
+    if agent_auth_session_id and not already_completed and not local_snapshot_handoff:
         try:
             service_url = str(
                 metadata.get("agent_auth_service_url")
@@ -1315,6 +1321,12 @@ async def complete_takeover(
             raise
         except Exception as exc:
             logger.warning("Managed auth session complete failed for request %s: %s", request_id, exc)
+    elif local_snapshot_handoff:
+        logger.info(
+            "takeover/complete request_id=%s using local snapshot handoff (%s); skipping managed-auth service complete",
+            request_id,
+            handoff_source or "unknown",
+        )
 
     has_fresh_context = await _has_fresh_stored_context(db, context_request.business_profile_id)
     provided_context_refreshed = bool(payload_context_metadata.get("context_refreshed"))

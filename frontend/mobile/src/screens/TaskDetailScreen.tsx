@@ -2319,9 +2319,10 @@ export function TaskDetailScreen() {
     []
   );
   const openInAppWebViewViaDeepLink = useCallback(
-    async (url: string): Promise<boolean> => {
+    async (url: string, requestId?: string): Promise<boolean> => {
       let target = String(url || '').trim();
       if (!target) return false;
+      const normalizedRequestId = String(requestId || '').trim();
       try {
         const parsed = new URL(target);
         const isLocalHost = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
@@ -2333,14 +2334,19 @@ export function TaskDetailScreen() {
         // Keep original URL when parsing fails.
       }
       try {
-        const deepLink = `stimulir://managed-auth?url=${encodeURIComponent(target)}`;
+        const requestQuery = normalizedRequestId ? `&request_id=${encodeURIComponent(normalizedRequestId)}` : '';
+        const deepLink = `stimulir://managed-auth?url=${encodeURIComponent(target)}${requestQuery}`;
         await Linking.openURL(deepLink);
         return true;
       } catch {
         // Fall through to direct navigation.
       }
       try {
-        navigation.navigate('ManagedAuth', { url: target, title: 'Managed Auth' });
+        navigation.navigate('ManagedAuth', {
+          url: target,
+          title: 'Managed Auth',
+          ...(normalizedRequestId ? { requestId: normalizedRequestId } : {}),
+        });
         return true;
       } catch {
         return false;
@@ -2392,9 +2398,9 @@ export function TaskDetailScreen() {
           const response = await startBrowserContextTakeover(requestId);
           const viewerUrl = String(response?.viewer_url_mobile || response?.viewer_url || '').trim();
           if (viewerUrl) {
-            const openedInApp = await openInAppWebViewViaDeepLink(viewerUrl);
+            const openedInApp = await openInAppWebViewViaDeepLink(viewerUrl, requestId);
             if (openedInApp) {
-              setTakeoverMessage('Takeover started in-app. Complete login, then tap Resume Automation.');
+              setTakeoverMessage('Takeover started in-app. Complete login and tap Snapshot session; automation resumes automatically.');
             } else {
               setTakeoverMessage('Takeover started. Unable to open managed auth view automatically; complete login, then tap Resume Automation.');
             }

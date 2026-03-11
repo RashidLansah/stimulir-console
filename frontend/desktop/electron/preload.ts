@@ -20,12 +20,22 @@ contextBridge.exposeInMainWorld('electron', {
   prepareVoiceDependencies: () => ipcRenderer.invoke('desktop:prepare-voice-dependencies'),
   getMicrophoneAccessStatus: () => ipcRenderer.invoke('desktop:microphone-access-status'),
   ensureMicrophoneAccess: () => ipcRenderer.invoke('desktop:ensure-microphone-access'),
+  transcribeVoiceAudio: (audioBytes: Uint8Array | number[] | string, mimeType?: string, language: string = 'en') =>
+    ipcRenderer.invoke('desktop:voice-transcribe', { audioBytes, mimeType, language }),
   speakVoiceText: (text: string) => ipcRenderer.invoke('desktop:voice-speak', text),
   stopVoiceTextPlayback: () => ipcRenderer.invoke('desktop:voice-stop-speaking'),
+  focusMainWindow: () => ipcRenderer.invoke('desktop:focus-main-window'),
   managedAuth: {
     openLocalSession: (payload: unknown) => ipcRenderer.invoke('desktop:managed-auth-open-local', payload),
     snapshotLocalSession: (payload: unknown) => ipcRenderer.invoke('desktop:managed-auth-snapshot-local', payload),
     closeLocalSession: (payload: unknown) => ipcRenderer.invoke('desktop:managed-auth-close-local', payload),
+    getLocalSessionStatus: (payload: unknown) => ipcRenderer.invoke('desktop:managed-auth-status-local', payload),
+    focusLocalSession: (payload: unknown) => ipcRenderer.invoke('desktop:managed-auth-focus-local', payload),
+    onEvent: (handler: (event: unknown) => void) => {
+      const subscription = (_event: Electron.IpcRendererEvent, payload: unknown) => handler(payload)
+      ipcRenderer.on('desktop:managed-auth-event', subscription)
+      return () => ipcRenderer.removeListener('desktop:managed-auth-event', subscription)
+    },
   },
   localDevWorker: {
     getCapabilities: () => ipcRenderer.invoke('desktop:local-dev-worker-capabilities'),

@@ -2715,25 +2715,9 @@ export function ContextStudio({
 
   const handleVoiceTranscript = useCallback(
     async (transcript: string) => {
-      const previousAssistantId =
-        [...messagesRef.current].reverse().find((message) => message.role === 'assistant')?.id || ''
       await sendContextPrompt(transcript)
-
-      if (clientPlatform !== 'desktop') return
-      const latestAssistant = [...messagesRef.current].reverse().find(
-        (message) =>
-          message.role === 'assistant' &&
-          message.status === 'complete' &&
-          message.id !== previousAssistantId
-      )
-      const spoken = toSpokenResponseText(latestAssistant?.content || '')
-      if (!spoken) return
-      const playback = await speakDesktopVoice(spoken)
-      if (!playback.success && playback.error) {
-        addToast(playback.error, 'warning', 2200)
-      }
     },
-    [addToast, clientPlatform, sendContextPrompt]
+    [sendContextPrompt]
   );
 
   const {
@@ -2757,6 +2741,61 @@ export function ContextStudio({
       addToast(message, 'error')
     },
   });
+
+  const lastSpokenAssistantIdRef = useRef('');
+  const greetedVoiceActivationRef = useRef(false);
+
+  useEffect(() => {
+    if (!voiceModeVisible || clientPlatform !== 'desktop') return;
+    if (!voiceActive) {
+      greetedVoiceActivationRef.current = false;
+      return;
+    }
+    if (greetedVoiceActivationRef.current) return;
+    greetedVoiceActivationRef.current = true;
+    const latestAssistant = [...messagesRef.current]
+      .reverse()
+      .find((message) => message.role === 'assistant' && message.status === 'complete');
+    lastSpokenAssistantIdRef.current = latestAssistant?.id || '';
+    void speakDesktopVoice('Voice Mode is on. I can hear you. How can I help?')
+      .then((playback) => {
+        if (!playback.success && playback.error) {
+          addToast(playback.error, 'warning', 2200);
+        }
+      })
+      .catch((error: any) => {
+        addToast(error?.message || 'Voice playback failed.', 'warning', 2200);
+      });
+  }, [addToast, clientPlatform, voiceActive, voiceModeVisible]);
+
+  useEffect(() => {
+    if (!voiceActive || clientPlatform !== 'desktop') return;
+    const latestAssistant = [...messages]
+      .reverse()
+      .find((message) => message.role === 'assistant' && message.status === 'complete');
+    if (!latestAssistant?.id) return;
+    if (latestAssistant.id === lastSpokenAssistantIdRef.current) return;
+    lastSpokenAssistantIdRef.current = latestAssistant.id;
+    const spoken = toSpokenResponseText(latestAssistant.content || '');
+    if (!spoken) return;
+
+    let cancelled = false;
+    void speakDesktopVoice(spoken)
+      .then((playback) => {
+        if (cancelled) return;
+        if (!playback.success && playback.error) {
+          addToast(playback.error, 'warning', 2200);
+        }
+      })
+      .catch((error: any) => {
+        if (cancelled) return;
+        addToast(error?.message || 'Voice playback failed.', 'warning', 2200);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [addToast, clientPlatform, messages, voiceActive]);
 
   const voiceControl = useMemo<VoiceComposerControl | undefined>(() => {
     if (!voiceModeVisible) return undefined;

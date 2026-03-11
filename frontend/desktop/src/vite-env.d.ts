@@ -112,12 +112,28 @@ interface Window {
       promptDeclined?: boolean;
       error?: string | null;
     }>;
+    transcribeVoiceAudio?: (
+      audioBytes: Uint8Array | number[] | string,
+      mimeType?: string,
+      language?: string
+    ) => Promise<{
+      success: boolean;
+      text?: string;
+      language?: string | null;
+      elapsedSeconds?: number | null;
+      error?: string | null;
+    }>;
     speakVoiceText?: (text: string) => Promise<{
       success: boolean;
       spokenText?: string;
       error?: string | null;
     }>;
     stopVoiceTextPlayback?: () => Promise<boolean>;
+    focusMainWindow?: () => Promise<{
+      success: boolean;
+      error?: string;
+      focused?: boolean;
+    }>;
     managedAuth?: {
       openLocalSession: (payload: {
         provider: 'xero' | 'google';
@@ -163,6 +179,34 @@ interface Window {
         error?: string;
         closed?: boolean;
       }>;
+      getLocalSessionStatus?: (payload: {
+        provider: 'xero' | 'google';
+      }) => Promise<{
+        success: boolean;
+        error?: string;
+        provider?: 'xero' | 'google';
+        providerLabel?: string;
+        windowOpen?: boolean;
+        status?: 'authenticated' | 'navigated' | 'unknown';
+        currentUrl?: string | null;
+      }>;
+      focusLocalSession?: (payload: {
+        provider: 'xero' | 'google';
+      }) => Promise<{
+        success: boolean;
+        error?: string;
+        focused?: boolean;
+        windowOpen?: boolean;
+      }>;
+      onEvent?: (
+        handler: (event: {
+          type?: 'window_opened' | 'navigation' | 'window_closed';
+          provider?: 'xero' | 'google';
+          status?: 'authenticated' | 'navigated';
+          currentUrl?: string;
+          at?: string;
+        }) => void
+      ) => () => void;
     };
     localDevWorker?: {
       getCapabilities: () => Promise<{

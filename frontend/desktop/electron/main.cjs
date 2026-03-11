@@ -11,6 +11,8 @@ const STIMULIR_HOME_SUBDIRS = ['config', 'runtime', 'voice', 'skills', 'plugins'
 const VOICE_RUNTIME_DIR_NAME = 'runtime';
 const VOICE_RUNTIME_STATE_FILE = 'state.json';
 const VOICE_RUNTIME_STATE_VERSION = 1;
+const VOICE_TRANSCRIBE_TIMEOUT_MS = 90_000;
+const VOICE_TRANSCRIBE_MODEL = process.env.STIMULIR_VOICE_MODEL || 'tiny.en';
 const LOCAL_RUNTIME_PREFS_FILE = 'local-runtime.json';
 const LOCAL_PERMISSIONS_FILE = 'permissions.json';
 const LOCAL_DEV_EVENT_CHANNEL = 'desktop:local-dev-worker-event';
@@ -56,6 +58,7 @@ let voiceRuntimeMigrationPromise = null;
 const localDevSessions = new Map();
 const localDevActions = new Map();
 const managedAuthWindows = new Map();
+const managedAuthLastEventByProvider = new Map();
 
 if (process.platform === 'win32') {
   try {
@@ -162,6 +165,16 @@ function createWindow() {
 
   mainWindow.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL) => {
     console.warn('[electron] did-fail-load', { errorCode, errorDescription, validatedURL });
+  });
+
+  mainWindow.webContents.on('render-process-gone', (_event, details) => {
+    console.error('[electron] render-process-gone', details || {});
+  });
+
+  mainWindow.webContents.on('console-message', (_event, level, message, line, sourceId) => {
+    if (level >= 2) {
+      console.error('[renderer]', { level, message, line, sourceId });
+    }
   });
 }
 
@@ -1344,7 +1357,9 @@ function buildVoiceRuntimeStatus(state) {
   const installerPath = resolveVoiceInstallerPath();
   const supported = process.platform === 'darwin';
   const approved = Boolean(state.approvedAt);
-  const installed = Boolean(state.installedAt);
+  const runtimeComponentsPresent =
+    Boolean(resolveVoiceRuntimePythonPath()) && Boolean(resolveVoiceRuntimeTranscriberPath());
+  const installed = Boolean(state.installedAt) && runtimeComponentsPresent;
 
   let installState = 'approval_required';
   if (!supported) {
@@ -1461,6 +1476,135 @@ async function runVoiceInstaller(installerPath) {
   });
 }
 
+function resolveVoiceRuntimePythonPath() {
+  const runtimeRoot = getVoiceRuntimeRoot();
+  const candidates = [
+    path.join(runtimeRoot, '.venv', 'bin', 'python3'),
+    path.join(runtimeRoot, '.venv', 'bin', 'python'),
+  ];
+  return candidates.find((candidate) => fs.existsSync(candidate)) || null;
+}
+
+function resolveVoiceRuntimeTranscriberPath() {
+  const runtimeRoot = getVoiceRuntimeRoot();
+  const candidates = [
+    path.join(runtimeRoot, 'bin', 'transcribe.py'),
+  ];
+  return candidates.find((candidate) => fs.existsSync(candidate)) || null;
+}
+
+function normalizeVoiceAudioBuffer(payload) {
+  const candidate = payload?.audioBytes ?? payload?.bytes ?? payload?.audio ?? null;
+  if (!candidate) return null;
+  if (Buffer.isBuffer(candidate)) return candidate;
+  if (candidate instanceof Uint8Array) return Buffer.from(candidate);
+  if (Array.isArray(candidate)) return Buffer.from(candidate);
+  if (typeof candidate === 'string') {
+    const trimmed = candidate.trim();
+    if (!trimmed) return null;
+    try {
+      return Buffer.from(trimmed, 'base64');
+    } catch (_error) {
+      return null;
+    }
+  }
+  if (candidate?.type === 'Buffer' && Array.isArray(candidate.data)) {
+    return Buffer.from(candidate.data);
+  }
+  return null;
+}
+
+function inferVoiceAudioExtension(mimeType) {
+  const normalized = String(mimeType || '').toLowerCase();
+  if (normalized.includes('webm')) return 'webm';
+  if (normalized.includes('ogg')) return 'ogg';
+  if (normalized.includes('wav')) return 'wav';
+  if (normalized.includes('mpeg') || normalized.includes('mp3')) return 'mp3';
+  if (normalized.includes('m4a') || normalized.includes('mp4')) return 'm4a';
+  return 'webm';
+}
+
+async function runVoiceRuntimeTranscription({ audioPath, language = 'en' }) {
+  const pythonPath = resolveVoiceRuntimePythonPath();
+  const transcriberPath = resolveVoiceRuntimeTranscriberPath();
+  if (!pythonPath || !transcriberPath) {
+    throw new Error('Local voice runtime is not installed yet.');
+  }
+
+  const cacheRoot = path.join(getVoiceRuntimeRoot(), 'cache');
+  await fs.promises.mkdir(cacheRoot, { recursive: true });
+
+  return await new Promise((resolve, reject) => {
+    const args = [
+      transcriberPath,
+      '--audio-path',
+      audioPath,
+      '--cache-root',
+      cacheRoot,
+      '--model',
+      VOICE_TRANSCRIBE_MODEL,
+      '--language',
+      String(language || 'en'),
+    ];
+    const child = spawn(pythonPath, args, {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: {
+        ...process.env,
+        STIMULIR_VOICE_RUNTIME_ROOT: getVoiceRuntimeRoot(),
+      },
+    });
+
+    let stdout = '';
+    let stderr = '';
+    const timeout = setTimeout(() => {
+      try {
+        child.kill('SIGTERM');
+      } catch (_error) {
+        // noop
+      }
+    }, VOICE_TRANSCRIBE_TIMEOUT_MS);
+
+    child.stdout.on('data', (chunk) => {
+      stdout += String(chunk || '');
+    });
+
+    child.stderr.on('data', (chunk) => {
+      stderr += String(chunk || '');
+    });
+
+    child.on('error', (error) => {
+      clearTimeout(timeout);
+      reject(error);
+    });
+
+    child.on('close', (code) => {
+      clearTimeout(timeout);
+      const trimmedOut = stdout.trim();
+      if (!trimmedOut) {
+        reject(new Error((stderr || `Voice transcription exited with code ${code}`).trim()));
+        return;
+      }
+
+      try {
+        const parsed = JSON.parse(trimmedOut);
+        if (!parsed || parsed.success === false) {
+          reject(new Error(parsed?.error || stderr || 'Local voice transcription failed.'));
+          return;
+        }
+        resolve({
+          success: true,
+          text: String(parsed.text || '').trim(),
+          language: parsed.language || null,
+          elapsedSeconds:
+            Number.isFinite(Number(parsed.elapsedSeconds)) ? Number(parsed.elapsedSeconds) : null,
+        });
+      } catch (_error) {
+        reject(new Error((stderr || 'Local voice runtime returned invalid JSON output.').trim()));
+      }
+    });
+  });
+}
+
 function normalizeManagedAuthProvider(value) {
   const provider = String(value || '').trim().toLowerCase();
   if (provider in MANAGED_AUTH_PROVIDER_CONFIG) {
@@ -1516,6 +1660,56 @@ function mapElectronCookieToBrowserCookie(cookie) {
   };
 }
 
+function emitManagedAuthEvent(payload) {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  try {
+    mainWindow.webContents.send('desktop:managed-auth-event', payload);
+  } catch (_error) {
+    // Best effort only.
+  }
+}
+
+function isManagedAuthAuthenticatedUrl(provider, maybeUrl) {
+  const url = String(maybeUrl || '').trim();
+  if (!url) return false;
+  try {
+    const parsed = new URL(url);
+    const host = String(parsed.hostname || '').toLowerCase();
+    const pathname = String(parsed.pathname || '').toLowerCase();
+    if (provider === 'xero') {
+      const isXeroHost = host === 'xero.com' || host.endsWith('.xero.com');
+      if (!isXeroHost) return false;
+      // Keep login wall and identity pages as unauthenticated.
+      if (host === 'login.xero.com' || pathname.includes('/identity/user/login') || pathname.includes('/identity/')) {
+        return false;
+      }
+      return true;
+    }
+    if (provider === 'google') {
+      return host.includes('mail.google.com') || host.includes('calendar.google.com');
+    }
+    return false;
+  } catch (_error) {
+    return false;
+  }
+}
+
+function emitManagedAuthNavigationEvent(provider, maybeUrl) {
+  const currentUrl = String(maybeUrl || '').trim();
+  if (!currentUrl) return;
+  const status = isManagedAuthAuthenticatedUrl(provider, currentUrl) ? 'authenticated' : 'navigated';
+  const dedupeKey = `${status}|${currentUrl}`;
+  if (managedAuthLastEventByProvider.get(provider) === dedupeKey) return;
+  managedAuthLastEventByProvider.set(provider, dedupeKey);
+  emitManagedAuthEvent({
+    type: 'navigation',
+    provider,
+    status,
+    currentUrl,
+    at: new Date().toISOString(),
+  });
+}
+
 async function openManagedAuthLocalWindow(payload = {}) {
   const provider = normalizeManagedAuthProvider(payload.provider);
   if (!provider) {
@@ -1526,14 +1720,16 @@ async function openManagedAuthLocalWindow(payload = {}) {
   if (!targetUrl) {
     throw new Error('Unable to resolve managed auth target URL.');
   }
+  managedAuthLastEventByProvider.delete(provider);
 
   let authWindow = managedAuthWindows.get(provider);
   if (!authWindow || authWindow.isDestroyed()) {
+    const isXeroProvider = provider === 'xero';
     authWindow = new BrowserWindow({
-      width: 1480,
-      height: 980,
-      minWidth: 1200,
-      minHeight: 760,
+      width: isXeroProvider ? 1180 : 1320,
+      height: isXeroProvider ? 820 : 920,
+      minWidth: isXeroProvider ? 980 : 1080,
+      minHeight: isXeroProvider ? 620 : 700,
       show: false,
       title: `Stimulir Managed Auth - ${providerConfig.displayName}`,
       webPreferences: {
@@ -1548,6 +1744,12 @@ async function openManagedAuthLocalWindow(payload = {}) {
       if (managedAuthWindows.get(provider) === authWindow) {
         managedAuthWindows.delete(provider);
       }
+      managedAuthLastEventByProvider.delete(provider);
+      emitManagedAuthEvent({
+        type: 'window_closed',
+        provider,
+        at: new Date().toISOString(),
+      });
     });
     authWindow.webContents.setWindowOpenHandler(({ url }) => {
       if (/^https?:\/\//i.test(String(url || ''))) {
@@ -1563,6 +1765,18 @@ async function openManagedAuthLocalWindow(payload = {}) {
     });
     authWindow.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL) => {
       console.warn('[electron] managed-auth did-fail-load', { provider, errorCode, errorDescription, validatedURL });
+    });
+    authWindow.webContents.on('did-finish-load', () => {
+      emitManagedAuthNavigationEvent(provider, authWindow.webContents.getURL());
+    });
+    authWindow.webContents.on('did-navigate', (_event, url) => {
+      emitManagedAuthNavigationEvent(provider, url);
+    });
+    authWindow.webContents.on('did-navigate-in-page', (_event, url) => {
+      emitManagedAuthNavigationEvent(provider, url);
+    });
+    authWindow.webContents.on('did-redirect-navigation', (_event, url) => {
+      emitManagedAuthNavigationEvent(provider, url);
     });
     authWindow.webContents.on('before-input-event', (event, input) => {
       const key = String(input?.key || '').toLowerCase();
@@ -1588,11 +1802,19 @@ async function openManagedAuthLocalWindow(payload = {}) {
   }
   authWindow.show();
   authWindow.focus();
+  const currentUrlAfterOpen = authWindow.webContents.getURL() || targetUrl;
+  emitManagedAuthEvent({
+    type: 'window_opened',
+    provider,
+    currentUrl: currentUrlAfterOpen,
+    at: new Date().toISOString(),
+  });
+  emitManagedAuthNavigationEvent(provider, currentUrlAfterOpen);
   return {
     provider,
     providerLabel: providerConfig.displayName,
     targetUrl,
-    currentUrl: authWindow.webContents.getURL() || targetUrl,
+    currentUrl: currentUrlAfterOpen,
   };
 }
 
@@ -1653,6 +1875,57 @@ async function closeManagedAuthLocalWindow(payload = {}) {
   authWindow.close();
   managedAuthWindows.delete(provider);
   return { closed: true };
+}
+
+async function getManagedAuthLocalSessionStatus(payload = {}) {
+  const provider = normalizeManagedAuthProvider(payload.provider);
+  if (!provider) {
+    throw new Error('Managed auth provider is required (xero/google).');
+  }
+  const providerConfig = MANAGED_AUTH_PROVIDER_CONFIG[provider];
+  const authWindow = managedAuthWindows.get(provider);
+  const windowOpen = Boolean(authWindow && !authWindow.isDestroyed());
+  const currentUrl = windowOpen ? String(authWindow.webContents.getURL() || '') : '';
+  const status = currentUrl
+    ? (isManagedAuthAuthenticatedUrl(provider, currentUrl) ? 'authenticated' : 'navigated')
+    : 'unknown';
+  return {
+    provider,
+    providerLabel: providerConfig.displayName,
+    windowOpen,
+    currentUrl: currentUrl || null,
+    status,
+  };
+}
+
+async function focusManagedAuthLocalWindow(payload = {}) {
+  const provider = normalizeManagedAuthProvider(payload.provider);
+  if (!provider) {
+    throw new Error('Managed auth provider is required (xero/google).');
+  }
+  const authWindow = managedAuthWindows.get(provider);
+  if (!authWindow || authWindow.isDestroyed()) {
+    managedAuthWindows.delete(provider);
+    return { focused: false, windowOpen: false };
+  }
+  if (authWindow.isMinimized()) {
+    authWindow.restore();
+  }
+  authWindow.show();
+  authWindow.focus();
+  return { focused: true, windowOpen: true };
+}
+
+async function focusMainConsoleWindow() {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    return { focused: false };
+  }
+  if (mainWindow.isMinimized()) {
+    mainWindow.restore();
+  }
+  mainWindow.show();
+  mainWindow.focus();
+  return { focused: true };
 }
 
 app.on('ready', () => {
@@ -1994,6 +2267,64 @@ ipcMain.handle('desktop:ensure-microphone-access', async () => {
   }
 });
 
+ipcMain.handle('desktop:voice-transcribe', async (_event, payload) => {
+  if (process.platform !== 'darwin') {
+    return {
+      success: false,
+      error: 'Local voice transcription is only supported on macOS desktop builds.',
+    };
+  }
+
+  const state = await readVoiceRuntimeState();
+  const status = buildVoiceRuntimeStatus(state);
+  if (!status.supported || !status.installed) {
+    return {
+      success: false,
+      error: 'Local voice runtime is not ready yet. Install it from Voice Mode first.',
+    };
+  }
+
+  const audioBuffer = normalizeVoiceAudioBuffer(payload);
+  if (!audioBuffer || audioBuffer.byteLength === 0) {
+    return {
+      success: false,
+      error: 'No audio payload was provided for transcription.',
+    };
+  }
+
+  const mimeType = String(payload?.mimeType || '').trim();
+  const extension = inferVoiceAudioExtension(mimeType);
+  const tempDir = path.join(getVoiceRuntimeRoot(), 'tmp');
+  const tempName = `${Date.now()}-${Math.random().toString(36).slice(2)}.${extension}`;
+  const tempPath = path.join(tempDir, tempName);
+
+  try {
+    await fs.promises.mkdir(tempDir, { recursive: true });
+    await fs.promises.writeFile(tempPath, audioBuffer);
+    const result = await runVoiceRuntimeTranscription({
+      audioPath: tempPath,
+      language: String(payload?.language || 'en'),
+    });
+    return {
+      success: true,
+      text: String(result.text || '').trim(),
+      language: result.language || null,
+      elapsedSeconds: result.elapsedSeconds,
+    };
+  } catch (error) {
+    return {
+      success: false,
+      error: error instanceof Error ? error.message : 'Local voice transcription failed.',
+    };
+  } finally {
+    try {
+      await fs.promises.unlink(tempPath);
+    } catch (_error) {
+      // noop
+    }
+  }
+});
+
 ipcMain.handle('desktop:voice-speak', async (_event, text) => {
   if (process.platform !== 'darwin') {
     return { success: false, error: 'Voice playback is only supported on macOS desktop builds.' };
@@ -2079,6 +2410,42 @@ ipcMain.handle('desktop:managed-auth-close-local', async (_event, payload) => {
     return {
       success: false,
       error: error instanceof Error ? error.message : 'Unable to close local managed auth window.',
+    };
+  }
+});
+
+ipcMain.handle('desktop:managed-auth-status-local', async (_event, payload) => {
+  try {
+    const result = await getManagedAuthLocalSessionStatus(payload || {});
+    return { success: true, ...result };
+  } catch (error) {
+    return {
+      success: false,
+      error: error instanceof Error ? error.message : 'Unable to fetch local managed auth status.',
+    };
+  }
+});
+
+ipcMain.handle('desktop:managed-auth-focus-local', async (_event, payload) => {
+  try {
+    const result = await focusManagedAuthLocalWindow(payload || {});
+    return { success: true, ...result };
+  } catch (error) {
+    return {
+      success: false,
+      error: error instanceof Error ? error.message : 'Unable to focus local managed auth window.',
+    };
+  }
+});
+
+ipcMain.handle('desktop:focus-main-window', async () => {
+  try {
+    const result = await focusMainConsoleWindow();
+    return { success: true, ...result };
+  } catch (error) {
+    return {
+      success: false,
+      error: error instanceof Error ? error.message : 'Unable to focus main window.',
     };
   }
 });
