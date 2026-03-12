@@ -1,7 +1,7 @@
 from contextlib import asynccontextmanager
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
 from sqlalchemy.orm import sessionmaker, declarative_base
-from sqlalchemy.pool import QueuePool
+from sqlalchemy.pool import AsyncAdaptedQueuePool
 from app.core.config import settings
 import logging
 
@@ -32,7 +32,8 @@ if is_sqlite:
     from sqlalchemy.pool import StaticPool
     engine_kwargs["poolclass"] = StaticPool
 else:
-    engine_kwargs["poolclass"] = QueuePool if settings.ENVIRONMENT != "development" else None
+    # Async engines must use AsyncAdaptedQueuePool; QueuePool raises ArgumentError.
+    engine_kwargs["poolclass"] = AsyncAdaptedQueuePool if settings.ENVIRONMENT != "development" else None
     engine_kwargs["pool_size"] = pool_size
     engine_kwargs["max_overflow"] = max_overflow
     engine_kwargs["pool_timeout"] = settings.DB_POOL_TIMEOUT

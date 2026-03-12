@@ -9,6 +9,8 @@ import type { ArtifactRecord, ArtifactVersionSnapshot } from '@/lib/types/artifa
 import { normalizeArtifactContentForType, normalizeMarkdownForDisplay } from '@/lib/artifacts/parser';
 import { ReactArtifactSandbox } from './ReactArtifactSandbox';
 import { FinanceArtifactPanel } from './finance-artifacts/FinanceArtifactPanel';
+import { GridArtifactPanel } from './grid-artifacts/GridArtifactPanel';
+import { parseFinanceArtifactContent } from '@/lib/types/finance-artifacts';
 
 type MermaidModule = typeof import('mermaid')['default'];
 
@@ -50,6 +52,8 @@ interface ArtifactPaneProps {
   onClose: () => void;
   onExpand: () => void;
   downloadActions?: ArtifactDownloadActions;
+  onRepairArtifact?: (artifact: ArtifactRecord) => void | Promise<void>;
+  onSaveArtifact?: (artifact: ArtifactRecord, content: string) => void | Promise<void>;
   onPublish?: (artifact: ArtifactRecord) => void | Promise<void>;
   publishActions?: ArtifactPublishAction[];
   onPublishAction?: (
@@ -112,21 +116,123 @@ function HtmlArtifactFrame({ content, title }: { content: string; title: string 
   );
 }
 
-export function ArtifactContent({ artifact, showSource = false }: { artifact: ArtifactRecord; showSource?: boolean }) {
+function artifactSupportsSourceEditing(type: string): boolean {
+  return (
+    type === 'text/markdown' ||
+    type === 'text/html' ||
+    type === 'application/vnd.stimulir.finance+json'
+  );
+}
+
+function validateEditableArtifactDraft(type: string, content: string): { valid: boolean; message: string | null } {
+  if (type === 'application/vnd.stimulir.finance+json') {
+    return parseFinanceArtifactContent(String(content || '').trim())
+      ? { valid: true, message: null }
+      : { valid: false, message: 'Fix the finance JSON shape before auto-save can continue.' };
+  }
+
+  return { valid: true, message: null };
+}
+
+export function ArtifactContent({
+  artifact,
+  showSource = false,
+  onRepairArtifact,
+  onSaveArtifact,
+}: {
+  artifact: ArtifactRecord;
+  showSource?: boolean;
+  onRepairArtifact?: (artifact: ArtifactRecord) => void | Promise<void>;
+  onSaveArtifact?: (artifact: ArtifactRecord, content: string) => void | Promise<void>;
+}) {
+  const saveTimerRef = useRef<number | null>(null);
+  const [draftContent, setDraftContent] = useState(artifact.content || '');
+  const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [lastSavedDraftContent, setLastSavedDraftContent] = useState<string | null>(null);
+  const [isEditingSource, setIsEditingSource] = useState(false);
+  const supportsSourceEditing = !showSource && Boolean(onSaveArtifact && artifactSupportsSourceEditing(artifact.type));
+  const previewArtifact = supportsSourceEditing ? { ...artifact, content: draftContent } : artifact;
+  const draftValidation = useMemo(
+    () => validateEditableArtifactDraft(artifact.type, draftContent),
+    [artifact.type, draftContent]
+  );
   const normalizedMarkdownContent = useMemo(
-    () => normalizeMarkdownForDisplay(normalizeArtifactContentForType('text/markdown', artifact.content || '')),
-    [artifact.content]
+    () => normalizeMarkdownForDisplay(normalizeArtifactContentForType('text/markdown', previewArtifact.content || '')),
+    [previewArtifact.content]
   );
   const rendersHtmlIframe =
     !showSource &&
-    artifact.status !== 'streaming' &&
-    artifact.type === 'text/html' &&
-    !looksLikeMarkdownInHtml(artifact.content);
-  const rendersFinanceArtifact = !showSource && artifact.type === 'application/vnd.stimulir.finance+json';
+    previewArtifact.status !== 'streaming' &&
+    previewArtifact.type === 'text/html' &&
+    !looksLikeMarkdownInHtml(previewArtifact.content);
+  const rendersFinanceArtifact = !showSource && previewArtifact.type === 'application/vnd.stimulir.finance+json';
+  const rendersGridArtifact = !showSource && previewArtifact.type === 'application/vnd.stimulir.grid+json';
   const sanitizedSvg = useMemo(
-    () => DOMPurify.sanitize(artifact.content, { USE_PROFILES: { svg: true, svgFilters: true } }),
-    [artifact.content]
+    () => DOMPurify.sanitize(previewArtifact.content, { USE_PROFILES: { svg: true, svgFilters: true } }),
+    [previewArtifact.content]
   );
+
+  useEffect(() => {
+    setDraftContent(artifact.content || '');
+    setSaveState('idle');
+    setSaveError(null);
+    setLastSavedDraftContent(null);
+    setIsEditingSource(false);
+  }, [artifact.id, artifact.version, artifact.content]);
+
+  useEffect(
+    () => () => {
+      if (saveTimerRef.current) {
+        window.clearTimeout(saveTimerRef.current);
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    if (!supportsSourceEditing || !onSaveArtifact) return;
+
+    if (draftContent === artifact.content || draftContent === lastSavedDraftContent) {
+      if (saveState === 'saved') {
+        const resetTimer = window.setTimeout(() => setSaveState('idle'), 1200);
+        return () => window.clearTimeout(resetTimer);
+      }
+      return;
+    }
+
+    if (!draftValidation.valid) {
+      setSaveState('error');
+      setSaveError(draftValidation.message);
+      return;
+    }
+
+    if (saveTimerRef.current) {
+      window.clearTimeout(saveTimerRef.current);
+    }
+
+    saveTimerRef.current = window.setTimeout(() => {
+      const nextContent = draftContent;
+      setSaveState('saving');
+      setSaveError(null);
+
+      void Promise.resolve(onSaveArtifact(artifact, nextContent))
+        .then(() => {
+          setLastSavedDraftContent(nextContent);
+          setSaveState('saved');
+        })
+        .catch((error: unknown) => {
+          setSaveState('error');
+          setSaveError(String((error as { message?: string } | null)?.message || 'Failed to auto-save artifact.'));
+        });
+    }, 700);
+
+    return () => {
+      if (saveTimerRef.current) {
+        window.clearTimeout(saveTimerRef.current);
+      }
+    };
+  }, [artifact, draftContent, draftValidation, lastSavedDraftContent, onSaveArtifact, saveState, supportsSourceEditing]);
 
   if (showSource) {
     return (
@@ -182,56 +288,126 @@ export function ArtifactContent({ artifact, showSource = false }: { artifact: Ar
           : "min-h-full min-w-0 bg-[hsl(var(--chat-bg,30_25%_98%))] p-4"
       }
     >
-      {artifact.type === 'text/markdown' && (
-        <div className="prose prose-sm max-w-none min-w-0 break-words chat-prose">
-          <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
-            {normalizedMarkdownContent}
-          </ReactMarkdown>
-        </div>
-      )}
-
-      {artifact.type === 'text/html' && (
-        looksLikeMarkdownInHtml(artifact.content) ? (
-          <div className="prose prose-sm max-w-none min-w-0 break-words chat-prose">
-            <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
-              {normalizedMarkdownContent}
-            </ReactMarkdown>
+      {supportsSourceEditing && (
+        <div className="mb-4 rounded-2xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] px-4 py-3 shadow-[var(--chat-shadow-sm)]">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <p className="text-[11px] font-semibold uppercase tracking-[0.16em] text-[hsl(var(--chat-muted,30_10%_55%))]">
+                Editable artifact
+              </p>
+              <p className="mt-1 text-sm text-foreground">
+                {isEditingSource ? 'Edit mode is active inside this artifact.' : 'Preview mode. Switch to edit source in place.'}
+              </p>
+            </div>
+            <div className="flex items-center gap-3">
+              <p
+                className={
+                  saveState === 'error'
+                    ? 'text-xs text-red-600'
+                    : 'text-xs text-[hsl(var(--chat-muted,30_10%_55%))]'
+                }
+              >
+                {saveState === 'saving'
+                  ? 'Auto-saving changes...'
+                  : saveState === 'saved'
+                  ? 'Changes auto-saved.'
+                  : saveState === 'error'
+                  ? saveError || 'Failed to auto-save artifact.'
+                  : 'Ready to edit.'}
+              </p>
+              <button
+                type="button"
+                onClick={() => setIsEditingSource((previous) => !previous)}
+                className="rounded-lg border border-[hsl(var(--chat-border,30_15%_90%))] bg-white px-3 py-2 text-xs font-medium text-foreground transition hover:bg-[hsl(var(--chat-bg,30_25%_98%))]"
+              >
+                {isEditingSource ? 'Show preview' : 'Edit source'}
+              </button>
+            </div>
           </div>
-        ) : (
-          <HtmlArtifactFrame content={artifact.content} title={artifact.title} />
-        )
-      )}
-
-      {artifact.type === 'image/svg+xml' && (
-        <div
-          className="min-w-0 overflow-x-auto rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-white p-4 [&_svg]:h-auto [&_svg]:max-w-full"
-          dangerouslySetInnerHTML={{ __html: sanitizedSvg }}
-        />
-      )}
-
-      {artifact.type === 'application/vnd.ant.mermaid' && <MermaidArtifact content={artifact.content} />}
-
-      {artifact.type === 'application/vnd.ant.react' && (
-        <div className="h-full min-h-0 min-w-0">
-          <ReactArtifactSandbox code={artifact.content} title={artifact.title} />
         </div>
       )}
 
-      {rendersFinanceArtifact && <FinanceArtifactPanel artifact={artifact} />}
+      {supportsSourceEditing && isEditingSource ? (
+        <div className="rounded-2xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] p-4 shadow-[var(--chat-shadow-sm)]">
+          <label className="block space-y-2">
+            <span className="text-[11px] font-semibold uppercase tracking-[0.16em] text-[hsl(var(--chat-muted,30_10%_55%))]">
+              Edit artifact source
+            </span>
+            <textarea
+              aria-label="Edit artifact source"
+              value={draftContent}
+              onChange={(event) => setDraftContent(event.target.value)}
+              spellCheck={artifact.type === 'text/markdown'}
+              className="min-h-[36rem] w-full resize-y rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-bg,30_25%_98%))] px-3 py-3 font-mono text-sm text-foreground outline-none focus:border-[hsl(var(--chat-accent,28_41%_63%))]"
+            />
+          </label>
+          {!draftValidation.valid && (
+            <p className="mt-2 text-xs text-red-600">{draftValidation.message}</p>
+          )}
+        </div>
+      ) : (
+        <>
+          {previewArtifact.type === 'text/markdown' && (
+            <div className="prose prose-sm max-w-none min-w-0 break-words chat-prose">
+              <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
+                {normalizedMarkdownContent}
+              </ReactMarkdown>
+            </div>
+          )}
 
-      {![
-        'text/markdown',
-        'text/html',
-        'image/svg+xml',
-        'application/vnd.ant.mermaid',
-        'application/vnd.ant.react',
-        'application/vnd.stimulir.finance+json',
-      ].includes(
-        artifact.type
-      ) && (
-        <pre className="overflow-x-auto rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-bg,30_25%_98%))] p-4 text-xs text-foreground">
-          {artifact.content}
-        </pre>
+          {previewArtifact.type === 'text/html' && (
+            looksLikeMarkdownInHtml(previewArtifact.content) ? (
+              <div className="prose prose-sm max-w-none min-w-0 break-words chat-prose">
+                <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
+                  {normalizedMarkdownContent}
+                </ReactMarkdown>
+              </div>
+            ) : (
+              <HtmlArtifactFrame content={previewArtifact.content} title={previewArtifact.title} />
+            )
+          )}
+
+          {previewArtifact.type === 'image/svg+xml' && (
+            <div
+              className="min-w-0 overflow-x-auto rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-white p-4 [&_svg]:h-auto [&_svg]:max-w-full"
+              dangerouslySetInnerHTML={{ __html: sanitizedSvg }}
+            />
+          )}
+
+          {previewArtifact.type === 'application/vnd.ant.mermaid' && <MermaidArtifact content={previewArtifact.content} />}
+
+          {previewArtifact.type === 'application/vnd.ant.react' && (
+            <div className="h-full min-h-0 min-w-0">
+              <ReactArtifactSandbox code={previewArtifact.content} title={previewArtifact.title} />
+            </div>
+          )}
+
+          {rendersFinanceArtifact && <FinanceArtifactPanel artifact={previewArtifact} />}
+
+          {rendersGridArtifact && (
+            <GridArtifactPanel
+              artifact={previewArtifact}
+              onRepairArtifact={onRepairArtifact}
+              onSaveArtifact={onSaveArtifact}
+            />
+          )}
+
+          {![
+            'text/markdown',
+            'text/html',
+            'image/svg+xml',
+            'application/vnd.ant.mermaid',
+            'application/vnd.ant.react',
+            'application/vnd.stimulir.finance+json',
+            'application/vnd.stimulir.grid+json',
+          ].includes(
+            previewArtifact.type
+          ) && (
+            <pre className="overflow-x-auto rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-bg,30_25%_98%))] p-4 text-xs text-foreground">
+              {previewArtifact.content}
+            </pre>
+          )}
+        </>
       )}
     </div>
   );
@@ -251,6 +427,8 @@ function getHumanReadableType(type: string): string {
       return 'Interactive';
     case 'application/vnd.stimulir.finance+json':
       return 'Finance widget';
+    case 'application/vnd.stimulir.grid+json':
+      return 'Grid workbook';
     default:
       return type;
   }
@@ -270,6 +448,8 @@ function artifactFileExtension(type: string): string {
       return 'tsx';
     case 'application/vnd.stimulir.finance+json':
       return 'json';
+    case 'application/vnd.stimulir.grid+json':
+      return 'json';
     default:
       return 'txt';
   }
@@ -282,6 +462,8 @@ function artifactMimeType(type: string): string {
     case 'application/vnd.ant.react':
       return 'text/plain;charset=utf-8';
     case 'application/vnd.stimulir.finance+json':
+      return 'application/json;charset=utf-8';
+    case 'application/vnd.stimulir.grid+json':
       return 'application/json;charset=utf-8';
     default:
       return `${type};charset=utf-8`;
@@ -302,6 +484,16 @@ function renderArtifactTextForClipboard(artifact: ArtifactRecord): string {
   }
 
   if (artifact.type === 'application/vnd.stimulir.finance+json') {
+    return (() => {
+      try {
+        return JSON.stringify(JSON.parse(artifact.content || '{}'), null, 2);
+      } catch {
+        return artifact.content || '';
+      }
+    })();
+  }
+
+  if (artifact.type === 'application/vnd.stimulir.grid+json') {
     return (() => {
       try {
         return JSON.stringify(JSON.parse(artifact.content || '{}'), null, 2);
@@ -725,6 +917,8 @@ export function ArtifactPane({
   onClose,
   onExpand,
   downloadActions,
+  onRepairArtifact,
+  onSaveArtifact,
   onPublish,
   publishActions,
   onPublishAction,
@@ -1214,7 +1408,12 @@ export function ArtifactPane({
         }
       >
         <div ref={artifactRenderRef}>
-          <ArtifactContent artifact={displayedArtifact} showSource={showSource} />
+          <ArtifactContent
+            artifact={displayedArtifact}
+            showSource={showSource}
+            onRepairArtifact={onRepairArtifact}
+            onSaveArtifact={onSaveArtifact}
+          />
         </div>
       </div>
     </div>
@@ -1226,6 +1425,8 @@ interface ArtifactFullscreenProps {
   onExit: () => void;
   onClose: () => void;
   downloadActions?: ArtifactDownloadActions;
+  onRepairArtifact?: (artifact: ArtifactRecord) => void | Promise<void>;
+  onSaveArtifact?: (artifact: ArtifactRecord, content: string) => void | Promise<void>;
   onPublish?: (artifact: ArtifactRecord) => void | Promise<void>;
   publishActions?: ArtifactPublishAction[];
   onPublishAction?: (
@@ -1240,6 +1441,8 @@ export function ArtifactFullscreen({
   onExit,
   onClose,
   downloadActions,
+  onRepairArtifact,
+  onSaveArtifact,
   onPublish,
   publishActions,
   onPublishAction,
@@ -1279,6 +1482,8 @@ export function ArtifactFullscreen({
             onClose={onClose}
             onExpand={onExit}
             downloadActions={downloadActions}
+            onRepairArtifact={onRepairArtifact}
+            onSaveArtifact={onSaveArtifact}
             onPublish={onPublish}
             publishActions={publishActions}
             onPublishAction={onPublishAction}

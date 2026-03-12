@@ -23,6 +23,8 @@ import type {
 import { parseSessionSummaryResponse } from '../agent-chat/session-summary';
 import { stripArtifactMarkupFromText } from '../artifacts/parser';
 import type { ContextPack } from '../agent-chat/context-pack';
+import { GRID_ARTIFACT_MIME } from '../types/grid-artifacts';
+import { emitLocalChatHistoryChanged } from '../agent-chat/history';
 
 // Local storage keys for chat history
 const CHAT_SESSIONS_KEY = 'stimulir_chat_sessions';
@@ -67,6 +69,7 @@ function getStoredSessions(): StoredSession[] {
 function saveStoredSessions(sessions: StoredSession[]): boolean {
   try {
     localStorage.setItem(CHAT_SESSIONS_KEY, JSON.stringify(sessions));
+    emitLocalChatHistoryChanged();
     return true;
   } catch (error) {
     console.error('[useAgentChat] Failed to persist sessions', error);
@@ -116,12 +119,17 @@ function inferArtifactPreferences(
   userText: string,
   taskCount: number = 0,
 ): {
-  artifactType: 'text/html' | 'text/markdown';
+  artifactType: 'text/html' | 'text/markdown' | typeof GRID_ARTIFACT_MIME;
   visualizationRequired: boolean;
-  outputStyle: 'dashboard' | 'document';
+  outputStyle: 'dashboard' | 'document' | 'grid';
 } {
   const text = (userText || '').toLowerCase();
-  const visualizationRequired = /(chart|graph|dashboard|visual|distribution|stacked|plot|matrix)/.test(text);
+  const spreadsheetRequired =
+    /\b(excel|spreadsheet|grid|worksheet|cell matrix|tabular)\b/.test(text) ||
+    (/\b(stripe|crm|attio|hubspot|salesforce|pipedrive)\b/.test(text) &&
+      /\b(json|csv|records?|rows?|columns?)\b/.test(text));
+  const visualizationRequired =
+    !spreadsheetRequired && /(chart|graph|dashboard|visual|distribution|stacked|plot|matrix)/.test(text);
   const presentationDeliverable =
     /(presentation|deck|slides?|board\s+readout|board\s+update|executive\s+brief|exec\s+brief|one[-\s]?pager)/.test(text);
 
@@ -132,9 +140,9 @@ function inferArtifactPreferences(
 
   const needsHtml = visualizationRequired || presentationDeliverable || analysisWithData;
   return {
-    artifactType: needsHtml ? 'text/html' : 'text/markdown',
+    artifactType: spreadsheetRequired ? GRID_ARTIFACT_MIME : needsHtml ? 'text/html' : 'text/markdown',
     visualizationRequired,
-    outputStyle: needsHtml ? 'dashboard' : 'document',
+    outputStyle: spreadsheetRequired ? 'grid' : needsHtml ? 'dashboard' : 'document',
   };
 }
 

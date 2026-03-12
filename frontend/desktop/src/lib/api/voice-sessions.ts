@@ -1,0 +1,341 @@
+import { normalizeApiBaseUrl } from './base-url';
+import { supabase } from '../supabase';
+
+const VOICE_SESSIONS_BASE = '/api/v1/voice-sessions';
+
+export interface VoiceSessionBootstrap {
+  sessionId: string;
+  roomName?: string | null;
+  livekitUrl: string;
+  participantToken: string;
+  eventsUrl: string;
+}
+
+export interface StreamVoiceSessionEventsOptions {
+  eventsUrl: string;
+  businessProfileId: string;
+  onEvent: (event: Record<string, any>) => void;
+  signal?: AbortSignal;
+}
+
+interface SseParseState {
+  lineBuffer: string;
+  eventName: string;
+  dataLines: string[];
+}
+
+type SseDispatchResult = 'continue' | 'done' | 'error';
+
+function createSseParseState(): SseParseState {
+  return {
+    lineBuffer: '',
+    eventName: '',
+    dataLines: [],
+  };
+}
+
+function consumeSseChunk(
+  chunk: string,
+  state: SseParseState,
+  dispatchData: (dataStr: string, eventName?: string) => SseDispatchResult
+): SseDispatchResult {
+  state.lineBuffer += chunk;
+  let cursor = 0;
+
+  const flushFrame = (): SseDispatchResult => {
+    if (!state.dataLines.length) {
+      state.eventName = '';
+      return 'continue';
+    }
+    const payload = state.dataLines.join('\n');
+    const eventName = state.eventName || undefined;
+    state.dataLines = [];
+    state.eventName = '';
+    return dispatchData(payload, eventName);
+  };
+
+  while (true) {
+    const newlineIndex = state.lineBuffer.indexOf('\n', cursor);
+    if (newlineIndex < 0) break;
+    let line = state.lineBuffer.slice(cursor, newlineIndex);
+    cursor = newlineIndex + 1;
+    if (line.endsWith('\r')) line = line.slice(0, -1);
+
+    if (line === '') {
+      const result = flushFrame();
+      if (result !== 'continue') {
+        state.lineBuffer = state.lineBuffer.slice(cursor);
+        return result;
+      }
+      continue;
+    }
+    if (line.startsWith(':')) continue;
+
+    const colonIdx = line.indexOf(':');
+    const field = colonIdx >= 0 ? line.slice(0, colonIdx) : line;
+    let value = colonIdx >= 0 ? line.slice(colonIdx + 1) : '';
+    if (value.startsWith(' ')) value = value.slice(1);
+
+    if (field === 'event') {
+      state.eventName = value;
+      continue;
+    }
+    if (field === 'data') {
+      state.dataLines.push(value);
+      continue;
+    }
+  }
+
+  state.lineBuffer = state.lineBuffer.slice(cursor);
+  return 'continue';
+}
+
+function flushSseState(
+  state: SseParseState,
+  dispatchData: (dataStr: string, eventName?: string) => SseDispatchResult
+): SseDispatchResult {
+  return consumeSseChunk('\n\n', state, dispatchData);
+}
+
+function resolveVoiceSessionId(payload: Record<string, any>): string {
+  return String(payload.session_id || payload.sessionId || '').trim();
+}
+
+function resolveLivekitUrl(payload: Record<string, any>): string {
+  return String(payload.livekit_url || payload.livekitUrl || '').trim();
+}
+
+function resolveParticipantToken(payload: Record<string, any>): string {
+  return String(payload.participant_token || payload.participantToken || '').trim();
+}
+
+function resolveRoomName(payload: Record<string, any>): string | null {
+  const raw = String(payload.room_name || payload.roomName || '').trim();
+  return raw || null;
+}
+
+function resolveEventsUrl(payload: Record<string, any>): string {
+  const raw = String(payload.events_url || payload.eventsUrl || '').trim();
+  if (raw) return raw;
+  return '';
+}
+
+async function getAccessToken(): Promise<string> {
+  const {
+    data: { session },
+  } = await supabase.auth.getSession();
+  const token = String(session?.access_token || '').trim();
+  if (!token) {
+    throw new Error('Authentication token is missing for Voice Mode.');
+  }
+  return token;
+}
+
+function normalizeErrorPayload(raw: string): string {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return 'Request failed';
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (parsed && typeof parsed === 'object') {
+      const detail = String((parsed as Record<string, any>).detail || '').trim();
+      if (detail) return detail;
+      const error = String((parsed as Record<string, any>).error || '').trim();
+      if (error) return error;
+      const message = String((parsed as Record<string, any>).message || '').trim();
+      if (message) return message;
+    }
+  } catch {
+    // pass through
+  }
+  return trimmed;
+}
+
+function buildApiUrl(path: string): string {
+  const baseUrl = normalizeApiBaseUrl(import.meta.env.VITE_API_URL || 'http://localhost:8000');
+  return `${baseUrl}${path}`;
+}
+
+export async function createVoiceSession(
+  businessProfileId: string
+): Promise<VoiceSessionBootstrap> {
+  const token = await getAccessToken();
+  const resolvedBusinessProfileId = String(businessProfileId || '').trim();
+  if (!resolvedBusinessProfileId) {
+    throw new Error('Business profile is required to start Voice Mode.');
+  }
+
+  const response = await fetch(buildApiUrl(VOICE_SESSIONS_BASE), {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+      Authorization: `Bearer ${token}`,
+      'X-Business-Profile-Id': resolvedBusinessProfileId,
+    },
+    body: JSON.stringify({ business_profile_id: resolvedBusinessProfileId }),
+  });
+
+  if (!response.ok) {
+    const text = await response.text();
+    throw new Error(normalizeErrorPayload(text) || `Voice session bootstrap failed (${response.status})`);
+  }
+
+  const payload = (await response.json()) as Record<string, any>;
+  const sessionId = resolveVoiceSessionId(payload);
+  const livekitUrl = resolveLivekitUrl(payload);
+  const participantToken = resolveParticipantToken(payload);
+  const eventsUrl = resolveEventsUrl(payload);
+  if (!sessionId || !livekitUrl || !participantToken || !eventsUrl) {
+    throw new Error('Voice session bootstrap returned an invalid payload.');
+  }
+  return {
+    sessionId,
+    roomName: resolveRoomName(payload),
+    livekitUrl,
+    participantToken,
+    eventsUrl,
+  };
+}
+
+export async function streamVoiceSessionEvents({
+  eventsUrl,
+  businessProfileId,
+  onEvent,
+  signal,
+}: StreamVoiceSessionEventsOptions): Promise<void> {
+  const token = await getAccessToken();
+  const resolvedEventsUrl = String(eventsUrl || '').trim();
+  const resolvedBusinessProfileId = String(businessProfileId || '').trim();
+  if (!resolvedEventsUrl) {
+    throw new Error('Voice events URL is required for event streaming.');
+  }
+  if (!resolvedBusinessProfileId) {
+    throw new Error('Business profile is required for voice event streaming.');
+  }
+
+  const url =
+    resolvedEventsUrl.startsWith('http://') || resolvedEventsUrl.startsWith('https://')
+      ? resolvedEventsUrl
+      : buildApiUrl(resolvedEventsUrl);
+
+  const response = await fetch(url, {
+    method: 'GET',
+    headers: {
+      Accept: 'text/event-stream',
+      Authorization: `Bearer ${token}`,
+      'X-Business-Profile-Id': resolvedBusinessProfileId,
+    },
+    signal,
+  });
+
+  if (!response.ok) {
+    const text = await response.text();
+    throw new Error(normalizeErrorPayload(text) || `Voice stream failed (${response.status})`);
+  }
+
+  const reader = response.body?.getReader();
+  if (!reader) {
+    throw new Error('Voice stream is unavailable in this browser context.');
+  }
+
+  const decoder = new TextDecoder();
+  const sseState = createSseParseState();
+
+  const dispatchDataLine = (dataStr: string, eventName?: string): SseDispatchResult => {
+    if (dataStr.trim() === '[DONE]') return 'done';
+    try {
+      const parsed = JSON.parse(dataStr.trim());
+      const eventPayload =
+        eventName && (!parsed || typeof parsed !== 'object' || !String((parsed as Record<string, any>).type || '').trim())
+          ? { ...(parsed as Record<string, any>), type: eventName }
+          : parsed;
+      if (!eventPayload || typeof eventPayload !== 'object') return 'continue';
+      onEvent(eventPayload as Record<string, any>);
+      return 'continue';
+    } catch {
+      return 'continue';
+    }
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) {
+      flushSseState(sseState, dispatchDataLine);
+      break;
+    }
+    const chunk = decoder.decode(value, { stream: true });
+    const dispatchResult = consumeSseChunk(chunk, sseState, dispatchDataLine);
+    if (dispatchResult === 'done' || dispatchResult === 'error') {
+      break;
+    }
+  }
+}
+
+export async function sendVoiceSessionMessage(params: {
+  sessionId: string;
+  businessProfileId: string;
+  text: string;
+}): Promise<void> {
+  const token = await getAccessToken();
+  const sessionId = String(params.sessionId || '').trim();
+  const businessProfileId = String(params.businessProfileId || '').trim();
+  const text = String(params.text || '').trim();
+  if (!sessionId || !businessProfileId || !text) {
+    throw new Error('Voice message requires session, business profile, and text.');
+  }
+
+  const response = await fetch(buildApiUrl(`${VOICE_SESSIONS_BASE}/${encodeURIComponent(sessionId)}/messages`), {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+      Authorization: `Bearer ${token}`,
+      'X-Business-Profile-Id': businessProfileId,
+    },
+    body: JSON.stringify({ business_profile_id: businessProfileId, text }),
+  });
+
+  if (!response.ok) {
+    const raw = await response.text();
+    throw new Error(normalizeErrorPayload(raw) || `Voice message failed (${response.status})`);
+  }
+}
+
+export async function sendVoiceSessionConfirmation(params: {
+  sessionId: string;
+  businessProfileId: string;
+  confirmationId: string;
+  decision: 'approve' | 'reject';
+}): Promise<void> {
+  const token = await getAccessToken();
+  const sessionId = String(params.sessionId || '').trim();
+  const businessProfileId = String(params.businessProfileId || '').trim();
+  const confirmationId = String(params.confirmationId || '').trim();
+  if (!sessionId || !businessProfileId || !confirmationId) {
+    throw new Error('Voice confirmation requires session, business profile, and confirmation id.');
+  }
+
+  const response = await fetch(
+    buildApiUrl(
+      `${VOICE_SESSIONS_BASE}/${encodeURIComponent(sessionId)}/confirmations/${encodeURIComponent(confirmationId)}`
+    ),
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        Authorization: `Bearer ${token}`,
+        'X-Business-Profile-Id': businessProfileId,
+      },
+      body: JSON.stringify({
+        business_profile_id: businessProfileId,
+        decision: params.decision,
+      }),
+    }
+  );
+
+  if (!response.ok) {
+    const raw = await response.text();
+    throw new Error(normalizeErrorPayload(raw) || `Voice confirmation failed (${response.status})`);
+  }
+}

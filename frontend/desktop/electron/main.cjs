@@ -1384,6 +1384,54 @@ function buildVoiceRuntimeStatus(state) {
   };
 }
 
+async function ensureVoiceRuntimeDependenciesReady() {
+  let state = await readVoiceRuntimeState();
+  let status = buildVoiceRuntimeStatus(state);
+  if (!status.supported || status.installed) {
+    return status;
+  }
+
+  if (!status.approved) {
+    const approved = await promptForVoiceDependencyApproval();
+    if (!approved) {
+      return {
+        ...status,
+        installState: 'approval_declined',
+      };
+    }
+    state = await writeVoiceRuntimeState({
+      ...state,
+      approvedAt: new Date().toISOString(),
+      approvedByAppVersion: app.getVersion(),
+      lastError: null,
+    });
+    status = buildVoiceRuntimeStatus(state);
+  }
+
+  if (!status.installerAvailable || !status.installPath) {
+    return status;
+  }
+
+  try {
+    await runVoiceInstaller(status.installPath);
+    state = await writeVoiceRuntimeState({
+      ...state,
+      installedAt: new Date().toISOString(),
+      lastError: null,
+    });
+    return buildVoiceRuntimeStatus(state);
+  } catch (error) {
+    state = await writeVoiceRuntimeState({
+      ...state,
+      lastError: error instanceof Error ? error.message : 'Voice runtime installation failed',
+    });
+    return {
+      ...buildVoiceRuntimeStatus(state),
+      installState: 'install_failed',
+    };
+  }
+}
+
 function getMicrophoneAccessStatus() {
   if (process.platform !== 'darwin') return 'unsupported';
   try {
@@ -2114,51 +2162,7 @@ ipcMain.handle('desktop:voice-dependencies-status', async () => {
 });
 
 ipcMain.handle('desktop:prepare-voice-dependencies', async () => {
-  let state = await readVoiceRuntimeState();
-  let status = buildVoiceRuntimeStatus(state);
-  if (!status.supported || status.installed) {
-    return status;
-  }
-
-  if (!status.approved) {
-    const approved = await promptForVoiceDependencyApproval();
-    if (!approved) {
-      return {
-        ...status,
-        installState: 'approval_declined',
-      };
-    }
-    state = await writeVoiceRuntimeState({
-      ...state,
-      approvedAt: new Date().toISOString(),
-      approvedByAppVersion: app.getVersion(),
-      lastError: null,
-    });
-    status = buildVoiceRuntimeStatus(state);
-  }
-
-  if (!status.installerAvailable || !status.installPath) {
-    return status;
-  }
-
-  try {
-    await runVoiceInstaller(status.installPath);
-    state = await writeVoiceRuntimeState({
-      ...state,
-      installedAt: new Date().toISOString(),
-      lastError: null,
-    });
-    return buildVoiceRuntimeStatus(state);
-  } catch (error) {
-    state = await writeVoiceRuntimeState({
-      ...state,
-      lastError: error instanceof Error ? error.message : 'Voice runtime installation failed',
-    });
-    return {
-      ...buildVoiceRuntimeStatus(state),
-      installState: 'install_failed',
-    };
-  }
+  return await ensureVoiceRuntimeDependenciesReady();
 });
 
 ipcMain.handle('desktop:microphone-access-status', async () => {
@@ -2170,9 +2174,68 @@ ipcMain.handle('desktop:microphone-access-status', async () => {
 });
 
 ipcMain.handle('desktop:ensure-microphone-access', async () => {
+  const dependencyStatus = await ensureVoiceRuntimeDependenciesReady();
+  if (!dependencyStatus.supported) {
+    return {
+      status: getMicrophoneAccessStatus(),
+      granted: false,
+      error: 'Voice Mode currently supports the macOS desktop app only.',
+      settingsOpened: false,
+      promptDeclined: false,
+      dependencyStatus,
+    };
+  }
+  if (dependencyStatus.installState === 'approval_declined') {
+    return {
+      status: getMicrophoneAccessStatus(),
+      granted: false,
+      error: 'Voice Mode installation was cancelled.',
+      settingsOpened: false,
+      promptDeclined: true,
+      dependencyStatus,
+    };
+  }
+  if (dependencyStatus.installState === 'installer_unavailable') {
+    return {
+      status: getMicrophoneAccessStatus(),
+      granted: false,
+      error: 'This desktop build is missing the local voice runtime bundle.',
+      settingsOpened: false,
+      promptDeclined: false,
+      dependencyStatus,
+    };
+  }
+  if (dependencyStatus.installState === 'install_failed') {
+    return {
+      status: getMicrophoneAccessStatus(),
+      granted: false,
+      error: dependencyStatus.lastError || 'Voice runtime installation failed.',
+      settingsOpened: false,
+      promptDeclined: false,
+      dependencyStatus,
+    };
+  }
+  if (dependencyStatus.installState !== 'ready') {
+    return {
+      status: getMicrophoneAccessStatus(),
+      granted: false,
+      error: 'Voice runtime is not ready yet.',
+      settingsOpened: false,
+      promptDeclined: false,
+      dependencyStatus,
+    };
+  }
+
   const initialStatus = getMicrophoneAccessStatus();
   if (initialStatus === 'granted') {
-    return { status: initialStatus, granted: true, error: null, settingsOpened: false, promptDeclined: false };
+    return {
+      status: initialStatus,
+      granted: true,
+      error: null,
+      settingsOpened: false,
+      promptDeclined: false,
+      dependencyStatus,
+    };
   }
   if (process.platform !== 'darwin' || typeof systemPreferences.askForMediaAccess !== 'function') {
     return {
@@ -2181,6 +2244,7 @@ ipcMain.handle('desktop:ensure-microphone-access', async () => {
       error: initialStatus === 'unsupported' ? 'Microphone access is unsupported on this platform.' : null,
       settingsOpened: false,
       promptDeclined: false,
+      dependencyStatus,
     };
   }
 
@@ -2198,6 +2262,7 @@ ipcMain.handle('desktop:ensure-microphone-access', async () => {
               error: null,
               settingsOpened: false,
               promptDeclined: false,
+              dependencyStatus,
             };
           }
           const followupAction =
@@ -2212,9 +2277,10 @@ ipcMain.handle('desktop:ensure-microphone-access', async () => {
                 ? 'Microphone access is denied for Stimulir. Enable it in System Settings to use Voice Mode.'
                 : retried.status === 'restricted'
                   ? 'Microphone access is restricted on this Mac.'
-                  : 'Microphone permission is required to use Voice Mode.',
+                : 'Microphone permission is required to use Voice Mode.',
             settingsOpened: followupAction === 'settings',
             promptDeclined: followupAction === 'cancel',
+            dependencyStatus,
           };
         }
       }
@@ -2227,6 +2293,7 @@ ipcMain.handle('desktop:ensure-microphone-access', async () => {
             : 'Microphone access is restricted on this Mac.',
         settingsOpened: action === 'settings',
         promptDeclined: action === 'cancel',
+        dependencyStatus,
       };
     }
 
@@ -2244,9 +2311,10 @@ ipcMain.handle('desktop:ensure-microphone-access', async () => {
             ? 'Microphone access is denied for Stimulir. Enable it in System Settings to use Voice Mode.'
             : prompted.status === 'restricted'
               ? 'Microphone access is restricted on this Mac.'
-              : 'Microphone permission is required to use Voice Mode.',
+            : 'Microphone permission is required to use Voice Mode.',
         settingsOpened: action === 'settings',
         promptDeclined: action === 'cancel',
+        dependencyStatus,
       };
     }
     return {
@@ -2255,6 +2323,7 @@ ipcMain.handle('desktop:ensure-microphone-access', async () => {
       error: null,
       settingsOpened: false,
       promptDeclined: false,
+      dependencyStatus,
     };
   } catch (error) {
     return {
@@ -2263,6 +2332,7 @@ ipcMain.handle('desktop:ensure-microphone-access', async () => {
       error: error instanceof Error ? error.message : 'Unable to request microphone access',
       settingsOpened: false,
       promptDeclined: false,
+      dependencyStatus,
     };
   }
 });

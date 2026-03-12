@@ -17,6 +17,7 @@ import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
 type ViewMode = 'overview' | 'researched' | 'failed' | 'task-detail';
 const VISIBILITY_RESUME_REFRESH_MS = 60_000;
 const GROWTH_STATUS_POLL_MS = 15_000;
+const WORKER_FETCH_TIMEOUT_MS = 12_000;
 
 // Extended research task with more details
 interface ResearchedTask {
@@ -240,6 +241,46 @@ export function WorkerStatusPopover({
     void refreshAiAccess();
   }, [isOpen, refreshAiAccess]);
 
+  const fetchWithTimeout = async (url: string, token: string): Promise<Response> => {
+    const attempts = 2;
+    let lastError: unknown = null;
+
+    for (let i = 0; i < attempts; i += 1) {
+      const controller = new AbortController();
+      const timeout = window.setTimeout(() => controller.abort(), WORKER_FETCH_TIMEOUT_MS);
+      try {
+        return await fetch(url, {
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
+          signal: controller.signal,
+        });
+      } catch (error) {
+        lastError = error;
+        if (i === attempts - 1) break;
+        await new Promise((resolve) => window.setTimeout(resolve, 300));
+      } finally {
+        window.clearTimeout(timeout);
+      }
+    }
+
+    throw lastError instanceof Error ? lastError : new Error('Failed to fetch');
+  };
+
+  const parseErrorResponse = async (response: Response, fallback: string): Promise<string> => {
+    try {
+      const body = await response.json();
+      const detail = body?.detail || body?.message || body?.error;
+      if (typeof detail === 'string' && detail.trim()) {
+        return detail;
+      }
+    } catch {
+      // Ignore parse failures and fall through to status text.
+    }
+    return `${fallback} (${response.status})`;
+  };
+
 
   const resetTask = async (taskId: string, options: { resetAttempts?: boolean; resetConfidence?: boolean } = {}) => {
     if (!session?.access_token) return;
@@ -290,25 +331,24 @@ export function WorkerStatusPopover({
     if (isManualRefresh) setRefreshing(true);
     try {
       const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';
-      const response = await fetch(
+      const response = await fetchWithTimeout(
         `${API_URL}/api/v1/worker/status?business_profile_id=${activeProfile.id}`,
-        {
-          headers: {
-            'Authorization': `Bearer ${session.access_token}`,
-            'Content-Type': 'application/json',
-          },
-        }
+        session.access_token
       );
 
       if (!response.ok) {
-        throw new Error('Failed to fetch worker status');
+        throw new Error(await parseErrorResponse(response, 'Failed to fetch worker status'));
       }
 
       const data = await response.json();
       setStatus(data);
       setError(null);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unknown error');
+    } catch (err: any) {
+      if (err?.name === 'AbortError') {
+        setError('Worker status request timed out');
+      } else {
+        setError(err instanceof Error ? err.message : 'Unknown error');
+      }
     } finally {
       setLoading(false);
       setRefreshing(false);
@@ -317,6 +357,8 @@ export function WorkerStatusPopover({
 
   const fetchBookkeeperStatus = async (isManualRefresh = false) => {
     if (!session?.access_token || !activeProfile?.id) {
+      setBookkeeperStatus(null);
+      setBookkeeperError(null);
       setBookkeeperLoading(false);
       return;
     }
@@ -324,14 +366,9 @@ export function WorkerStatusPopover({
     if (isManualRefresh) setRefreshing(true);
     try {
       const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';
-      const response = await fetch(
+      const response = await fetchWithTimeout(
         `${API_URL}/api/v1/worker/bookkeeper/status?business_profile_id=${activeProfile.id}`,
-        {
-          headers: {
-            'Authorization': `Bearer ${session.access_token}`,
-            'Content-Type': 'application/json',
-          },
-        }
+        session.access_token
       );
 
       if (!response.ok) {
@@ -339,14 +376,18 @@ export function WorkerStatusPopover({
           setBookkeeperStatus(null);
           return;
         }
-        throw new Error('Failed to fetch bookkeeper status');
+        throw new Error(await parseErrorResponse(response, 'Failed to fetch bookkeeper status'));
       }
 
       const data = await response.json();
       setBookkeeperStatus(data);
       setBookkeeperError(null);
-    } catch (err) {
-      setBookkeeperError(err instanceof Error ? err.message : 'Unknown error');
+    } catch (err: any) {
+      if (err?.name === 'AbortError') {
+        setBookkeeperError('Bookkeeper status request timed out');
+      } else {
+        setBookkeeperError(err instanceof Error ? err.message : 'Unknown error');
+      }
     } finally {
       setBookkeeperLoading(false);
       if (isManualRefresh) setRefreshing(false);
@@ -356,6 +397,7 @@ export function WorkerStatusPopover({
   const fetchIngestionStatus = async (isManualRefresh = false) => {
     if (!session?.access_token || !activeProfile?.id) {
       setIngestionStatus(EMPTY_INGESTION_STATUS);
+      setIngestionError(null);
       setIngestionLoading(false);
       return;
     }
@@ -363,14 +405,9 @@ export function WorkerStatusPopover({
     if (isManualRefresh) setRefreshing(true);
     try {
       const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';
-      const response = await fetch(
+      const response = await fetchWithTimeout(
         `${API_URL}/api/v1/worker/ingestion/status?business_profile_id=${activeProfile.id}`,
-        {
-          headers: {
-            'Authorization': `Bearer ${session.access_token}`,
-            'Content-Type': 'application/json',
-          },
-        }
+        session.access_token
       );
 
       if (!response.ok) {
@@ -379,15 +416,19 @@ export function WorkerStatusPopover({
           setIngestionError('Ingestion endpoint unavailable on current backend build');
           return;
         }
-        throw new Error('Failed to fetch ingestion status');
+        throw new Error(await parseErrorResponse(response, 'Failed to fetch ingestion status'));
       }
 
       const data = await response.json();
       setIngestionStatus(data);
       setIngestionError(null);
-    } catch (err) {
+    } catch (err: any) {
       setIngestionStatus(EMPTY_INGESTION_STATUS);
-      setIngestionError(err instanceof Error ? err.message : 'Unknown error');
+      if (err?.name === 'AbortError') {
+        setIngestionError('Ingestion status request timed out');
+      } else {
+        setIngestionError(err instanceof Error ? err.message : 'Unknown error');
+      }
     } finally {
       setIngestionLoading(false);
       if (isManualRefresh) setRefreshing(false);
@@ -498,17 +539,29 @@ export function WorkerStatusPopover({
   // Fetch bookkeeper status when tab changes or popover opens
   useEffect(() => {
     if (isEngineeringOps || isGrowthOps) return;
-    if (!isOpen || !session?.access_token || !activeProfile?.id) {
+    if (!isOpen) {
+      return;
+    }
+
+    if (!session?.access_token || !activeProfile?.id) {
+      setIngestionStatus(EMPTY_INGESTION_STATUS);
+      setIngestionError(null);
+      setIngestionLoading(false);
+      setBookkeeperStatus(null);
+      setBookkeeperError(null);
+      setBookkeeperLoading(false);
       return;
     }
 
     if (activeTab === 'ingestion') {
+      setIngestionLoading(true);
       fetchIngestionStatus();
       const interval = setInterval(fetchIngestionStatus, 5000);
       return () => clearInterval(interval);
     }
 
     if (activeTab === 'bookkeeper') {
+      setBookkeeperLoading(true);
       fetchBookkeeperStatus();
       // Poll every 5 seconds for bookkeeper status
       const interval = setInterval(fetchBookkeeperStatus, 5000);
@@ -958,9 +1011,16 @@ export function WorkerStatusPopover({
 	            <div className="flex items-center gap-1">
 	              <button
 	                onClick={() => {
-                    if (activeTab === 'ingestion') fetchIngestionStatus(true);
-	                  else if (activeTab === 'research') fetchStatus(true);
-	                  else fetchBookkeeperStatus(true);
+                    if (activeTab === 'ingestion') {
+                      setIngestionLoading(true);
+                      fetchIngestionStatus(true);
+                    } else if (activeTab === 'research') {
+                      setLoading(true);
+                      fetchStatus(true);
+                    } else {
+                      setBookkeeperLoading(true);
+                      fetchBookkeeperStatus(true);
+                    }
 	                }}
 	                disabled={refreshing}
 	                className="p-1.5 rounded-xl border border-border bg-card hover:bg-secondary/60 transition-colors disabled:opacity-50"

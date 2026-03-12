@@ -5,6 +5,7 @@ import {
   getHistoryTagClass,
   getHistoryTags,
   getLocalChatHistorySessions,
+  getScopedLocalChatHistorySessions,
 } from './history';
 
 describe('chat history helpers', () => {
@@ -143,6 +144,66 @@ describe('chat history helpers', () => {
     const sessions = getLocalChatHistorySessions();
     expect(sessions).toHaveLength(1);
     expect(sessions[0].metadata?.summary).toContain('close priorities');
+  });
+
+  it('filters scoped sessions by topic and business profile', () => {
+    localStorage.setItem(
+      'stimulir_chat_sessions',
+      JSON.stringify([
+        {
+          id: 'matching',
+          mode: 'chat',
+          title: 'Matching session',
+          createdAt: '2026-01-01',
+          updatedAt: '2026-02-04',
+          messageCount: 4,
+          metadata: {
+            domain: 'finance_ops',
+            topicId: 'workspace:finance_ops:profile-1:2026-03',
+            monthKey: '2026-03',
+            businessProfileId: 'profile-1',
+          },
+        },
+        {
+          id: 'different-topic',
+          mode: 'chat',
+          title: 'Different topic',
+          createdAt: '2026-01-01',
+          updatedAt: '2026-02-03',
+          messageCount: 2,
+          metadata: {
+            domain: 'finance_ops',
+            topicId: 'workspace:finance_ops:profile-1:2026-02',
+            monthKey: '2026-02',
+            businessProfileId: 'profile-1',
+          },
+        },
+        {
+          id: 'different-profile',
+          mode: 'chat',
+          title: 'Different profile',
+          createdAt: '2026-01-01',
+          updatedAt: '2026-02-02',
+          messageCount: 3,
+          metadata: {
+            domain: 'finance_ops',
+            topicId: 'workspace:finance_ops:profile-1:2026-03',
+            monthKey: '2026-03',
+            businessProfileId: 'profile-2',
+          },
+        },
+      ])
+    );
+
+    const sessions = getScopedLocalChatHistorySessions({
+      domain: 'finance_ops',
+      topicId: 'workspace:finance_ops:profile-1:2026-03',
+      monthKey: '2026-03',
+      businessProfileId: 'profile-1',
+    });
+
+    expect(sessions).toHaveLength(1);
+    expect(sessions[0].id).toBe('matching');
   });
 
   it('builds readable tags from metadata', () => {

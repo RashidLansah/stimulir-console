@@ -7682,6 +7682,7 @@ def _build_growth_sse_error(
 from app.services.context_studio_artifacts import (  # noqa: E402
     artifact_is_valid,
     extract_artifacts_from_text,
+    GRID_ARTIFACT_TYPE,
     looks_like_html_style_fragment,
     strip_artifact_markup_for_stream,
     strip_meta_lines,
@@ -7703,6 +7704,9 @@ def _serialize_artifact_block(artifact: Dict[str, Any]) -> str:
 
 def _growth_artifact_required(context: Optional[Dict[str, Any]], user_prompt: str, model_content: str = "") -> bool:
     ctx = context or {}
+    explicit_type = str(ctx.get("artifact_type") or ctx.get("artifactType") or "").strip()
+    if explicit_type == GRID_ARTIFACT_TYPE:
+        return True
     for key in ("artifact_required", "artifactRequired", "require_artifact", "requireArtifact"):
         if key in ctx:
             return bool(ctx.get(key))
@@ -7737,7 +7741,7 @@ def _growth_artifact_required(context: Optional[Dict[str, Any]], user_prompt: st
 def _growth_preferred_artifact_type(context: Optional[Dict[str, Any]], user_prompt: str, model_content: str = "") -> str:
     ctx = context or {}
     explicit = str(ctx.get("artifact_type") or ctx.get("artifactType") or "").strip()
-    if explicit in {"text/html", "text/markdown"}:
+    if explicit in {"text/html", "text/markdown", GRID_ARTIFACT_TYPE}:
         return explicit
 
     # Strict policy: expected artifact type is derived from request/context only.
@@ -7812,16 +7816,36 @@ def _growth_response_augmentation(
         "</engagement_contract>"
     )
 
-    artifact_wrapper = (
-        f"For this request, artifact type MUST be {preferred_artifact_type}\n"
-        "Artifact wrapper contract (do not repeat these rules in your answer):\n"
-        "- Output exactly ONE <antArtifact identifier=\"...\" type=\"...\" title=\"...\"> block.\n"
-        "- Required attributes: identifier, type, title (double-quoted).\n"
-        "- Always include the closing </antArtifact> tag.\n"
-        "- No antArtifactContent tags. No ``` code fences.\n"
-        "- If type=\"text/html\": raw HTML with inline CSS only. FORBIDDEN: markdown (##, **, |---|).\n"
-        "- If type=\"text/markdown\": markdown only. FORBIDDEN: HTML tags (<div>, <style>, <table>).\n"
-    )
+    if preferred_artifact_type == GRID_ARTIFACT_TYPE:
+        artifact_wrapper = (
+            f"For this request, artifact type MUST be {preferred_artifact_type}\n"
+            "Grid artifact contract (do not repeat these rules in your answer):\n"
+            "- Output exactly ONE <antArtifact identifier=\"...\" type=\"application/vnd.stimulir.grid+json\" title=\"...\"> block.\n"
+            "- Required attributes: identifier, type, title (double-quoted).\n"
+            "- Always include the closing </antArtifact> tag.\n"
+            "- The body must be a raw JSON object. No prose, no markdown, no code fences.\n"
+            "- Required top-level JSON fields: `type`, `schema_version`, `grid_id`, `model`.\n"
+            "- `type` inside the JSON body must equal `application/vnd.stimulir.grid+json`.\n"
+            "- Prefer `model.kind = \"record\"` with `columns` + `rows` for CRM, funnel, or lead datasets.\n"
+            "- Use `model.kind = \"sheet\"` only when workbook semantics or formulas matter.\n"
+            "- For ordinary tabular data, do NOT use `sheet`, `tabs`, `detail_sections`, formulas, or per-cell `A/B/C` workbook objects.\n"
+            "- If multiple sections are needed, flatten them into a single `record` grid and add a `section` column.\n"
+            "- Before sending, mentally validate that every array/object is closed and the JSON would parse with `JSON.parse(...)`.\n"
+            "- Set `capabilities.editable = true` unless the user explicitly asks for a read-only artifact.\n"
+            "- For normal interactive grids, prefer `capabilities.sortable = true` and `capabilities.filterable = true`.\n"
+            "- Include `view`, `state`, `capabilities`, `source`, and `delta` only when they add value.\n"
+        )
+    else:
+        artifact_wrapper = (
+            f"For this request, artifact type MUST be {preferred_artifact_type}\n"
+            "Artifact wrapper contract (do not repeat these rules in your answer):\n"
+            "- Output exactly ONE <antArtifact identifier=\"...\" type=\"...\" title=\"...\"> block.\n"
+            "- Required attributes: identifier, type, title (double-quoted).\n"
+            "- Always include the closing </antArtifact> tag.\n"
+            "- No antArtifactContent tags. No ``` code fences.\n"
+            "- If type=\"text/html\": raw HTML with inline CSS only. FORBIDDEN: markdown (##, **, |---|).\n"
+            "- If type=\"text/markdown\": markdown only. FORBIDDEN: HTML tags (<div>, <style>, <table>).\n"
+        )
 
     if require_artifact:
         parts.append(

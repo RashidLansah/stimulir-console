@@ -7,6 +7,7 @@ export interface ChatHistoryMeta {
   operationType?: 'month_end_close' | 'reporting' | 'forecasting' | 'board_updates' | string;
   summary?: string;
   topicId?: string;
+  businessProfileId?: string;
 }
 
 export interface LocalChatHistorySession {
@@ -24,6 +25,12 @@ const CHAT_MESSAGES_KEY = 'stimulir_chat_messages';
 const FINANCE_DOMAIN = 'finance_ops';
 const ENGINEERING_DOMAIN = 'engineering_ops';
 const GROWTH_DOMAIN = 'growth_ops';
+export const LOCAL_CHAT_HISTORY_CHANGED_EVENT = 'stimulir:chat-history-changed';
+
+export function emitLocalChatHistoryChanged(): void {
+  if (typeof window === 'undefined') return;
+  window.dispatchEvent(new CustomEvent(LOCAL_CHAT_HISTORY_CHANGED_EVENT));
+}
 
 export function getAllowedChatDomains(input?: boolean | Array<'finance' | 'engineering' | 'growth'>): string[] {
   if (Array.isArray(input)) {
@@ -54,6 +61,39 @@ export function getLocalChatHistorySessions(options?: { allowedDomains?: string[
   } catch {
     return [];
   }
+}
+
+export function getScopedLocalChatHistorySessions(options: {
+  domain: string;
+  topicId?: string;
+  monthKey?: string;
+  businessProfileId?: string | null;
+  limit?: number;
+}): LocalChatHistorySession[] {
+  const targetDomain = String(options.domain || '').trim();
+  const targetTopicId = String(options.topicId || '').trim();
+  const targetMonthKey = String(options.monthKey || '').trim();
+  const targetBusinessProfileId = String(options.businessProfileId || '').trim();
+
+  const scoped = getLocalChatHistorySessions({
+    allowedDomains: targetDomain ? [targetDomain] : undefined,
+  }).filter((session) => {
+    const metadata = session.metadata || {};
+    if (targetDomain && metadata.domain !== targetDomain) return false;
+    if (targetTopicId && metadata.topicId !== targetTopicId) return false;
+    if (targetMonthKey && metadata.monthKey && metadata.monthKey !== targetMonthKey) return false;
+    const sessionBusinessProfileId = String(metadata.businessProfileId || '').trim();
+    if (targetBusinessProfileId && sessionBusinessProfileId && sessionBusinessProfileId !== targetBusinessProfileId) {
+      return false;
+    }
+    return true;
+  });
+
+  if (typeof options.limit === 'number' && options.limit >= 0) {
+    return scoped.slice(0, options.limit);
+  }
+
+  return scoped;
 }
 
 export function getHistoryTags(session: LocalChatHistorySession): string[] {
@@ -92,6 +132,7 @@ export function deleteLocalChatHistorySession(sessionId: string): void {
     const nextSessions = sessions.filter((session) => session.id !== sessionId);
     localStorage.setItem(CHAT_SESSIONS_KEY, JSON.stringify(nextSessions));
     localStorage.removeItem(`${CHAT_MESSAGES_KEY}_${sessionId}`);
+    emitLocalChatHistoryChanged();
   } catch {
     // noop
   }

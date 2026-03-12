@@ -5,6 +5,7 @@ import {
   MessageCircle,
   Plus,
   RefreshCw,
+  Search,
   Trash2,
   X,
   AlertCircle,
@@ -151,6 +152,8 @@ export function InboxPopover({
   const [historyOperationFilter, setHistoryOperationFilter] = useState<
     'all' | 'month_end_close' | 'reporting' | 'forecasting' | 'board_updates'
   >('all');
+  const [historySearchQuery, setHistorySearchQuery] = useState('');
+  const [notificationSearchQuery, setNotificationSearchQuery] = useState('');
   const [seenMap, setSeenMap] = useState<SeenMap>(() => readSeenMap());
 
   useEffect(() => {
@@ -190,9 +193,26 @@ export function InboxPopover({
   }, [activeTab, continuityKey, historyOperationFilter, isOpen]);
 
   const filteredHistorySessions = useMemo(() => {
-    if (historyOperationFilter === 'all') return historySessions;
-    return historySessions.filter((s) => s.metadata?.operationType === historyOperationFilter);
-  }, [historySessions, historyOperationFilter]);
+    const operationScoped =
+      historyOperationFilter === 'all'
+        ? historySessions
+        : historySessions.filter((s) => s.metadata?.operationType === historyOperationFilter);
+
+    const query = historySearchQuery.trim().toLowerCase();
+    if (!query) return operationScoped;
+
+    return operationScoped.filter((session) => {
+      const haystack = [
+        session.title,
+        session.metadata?.summary,
+        ...getHistoryTags(session),
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+      return haystack.includes(query);
+    });
+  }, [historyOperationFilter, historySearchQuery, historySessions]);
 
   const unseenChatCount = useMemo(() => {
     return filteredHistorySessions.filter((session) => {
@@ -207,6 +227,23 @@ export function InboxPopover({
   const [unreadCount, setUnreadCount] = useState(0);
   const [loading, setLoading] = useState(false);
   const lastVisibleFetchAtRef = useRef(0);
+
+  const filteredNotifications = useMemo(() => {
+    const query = notificationSearchQuery.trim().toLowerCase();
+    if (!query) return notifications;
+
+    return notifications.filter((notification) => {
+      const haystack = [
+        notification.title,
+        notification.message,
+        notification.type,
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+      return haystack.includes(query);
+    });
+  }, [notificationSearchQuery, notifications]);
 
   // Agent Input Modal state
   const [showAgentInputModal, setShowAgentInputModal] = useState(false);
@@ -604,11 +641,31 @@ export function InboxPopover({
               </button>
             </div>
 
+            <div className="border-b border-border bg-card px-3 py-2">
+              <label className="relative block">
+                <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+                <input
+                  type="search"
+                  value={activeTab === 'chats' ? historySearchQuery : notificationSearchQuery}
+                  onChange={(event) => {
+                    if (activeTab === 'chats') {
+                      setHistorySearchQuery(event.target.value);
+                    } else {
+                      setNotificationSearchQuery(event.target.value);
+                    }
+                  }}
+                  placeholder={activeTab === 'chats' ? 'Search chats' : 'Search notifications'}
+                  aria-label={activeTab === 'chats' ? 'Search chats' : 'Search notifications'}
+                  className="h-9 w-full rounded-lg border border-border bg-background pl-9 pr-3 text-sm text-foreground outline-none transition-colors placeholder:text-muted-foreground/70 focus:border-primary/40"
+                />
+              </label>
+            </div>
+
             <div className="max-h-[420px] overflow-y-auto">
               {activeTab === 'chats' ? (
                 filteredHistorySessions.length === 0 ? (
                   <div className="px-4 py-10 text-center text-sm text-muted-foreground">
-                    No chat history yet
+                    {historySearchQuery.trim() ? `No chats match "${historySearchQuery.trim()}".` : 'No chat history yet'}
                   </div>
                 ) : (
                   <div className="p-2">
@@ -673,14 +730,16 @@ export function InboxPopover({
                   <RefreshCw className="mx-auto mb-2 h-6 w-6 animate-spin" />
                   <p className="text-sm">Loading...</p>
                 </div>
-              ) : notifications.length === 0 ? (
+              ) : filteredNotifications.length === 0 ? (
                 <div className="p-10 text-center text-muted-foreground">
                   <Bell className="mx-auto mb-2 h-8 w-8 opacity-50" />
-                  <p className="text-sm">No notifications yet</p>
+                  <p className="text-sm">
+                    {notificationSearchQuery.trim() ? `No notifications match "${notificationSearchQuery.trim()}".` : 'No notifications yet'}
+                  </p>
                 </div>
               ) : (
                 <div className="divide-y divide-border">
-                  {notifications.map((notification) => (
+                  {filteredNotifications.map((notification) => (
                     <div
                       key={notification.id}
                       className={cn(

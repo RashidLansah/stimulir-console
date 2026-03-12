@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Header
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
-from app.core.database import get_db
+from app.core.database import get_db, get_async_session
 from app.core.config import settings
 from app.api import deps, rbac
 from app.api.business_scope import (
@@ -439,8 +439,7 @@ async def stream_task_events(
     x_business_profile_id: Optional[str] = Header(default=None, alias="X-Business-Profile-Id"),
     token: str = Query(...),
     since: Optional[datetime] = None,
-    poll_interval_ms: int = Query(default=1500, ge=500, le=10_000),
-    db: AsyncSession = Depends(get_db),
+    poll_interval_ms: int = Query(default=3000, ge=500, le=10_000),
     current_user: dict = Depends(deps.get_current_user_from_token),
 ):
     """
@@ -448,30 +447,33 @@ async def stream_task_events(
 
     Used by desktop/mobile clients to invalidate task caches without full polling loops.
     """
-    scope = await resolve_authorized_business_scope(
-        db=db,
-        current_user=current_user,
-        request=request,
-        x_business_profile_id=x_business_profile_id,
-        required=True,
-        context="task event stream",
-    )
-    if scope is None:
-        raise HTTPException(status_code=500, detail="Missing business scope")
-    resolved_business_profile_id = scope.business_profile_id
-    if not bool(current_user.get("is_superadmin")):
-        user_id = await _resolve_current_user_id(current_user, db)
-        member_result = await db.execute(
-            select(ProfileMember).where(
-                ProfileMember.profile_id == resolved_business_profile_id,
-                ProfileMember.user_id == user_id,
-            )
+    async with get_async_session() as auth_db:
+        scope = await resolve_authorized_business_scope(
+            db=auth_db,
+            current_user=current_user,
+            request=request,
+            x_business_profile_id=x_business_profile_id,
+            required=True,
+            context="task event stream",
         )
-        member = member_result.scalar_one_or_none()
-        if not member:
-            raise HTTPException(status_code=403, detail="Not a member of this business profile")
+        if scope is None:
+            raise HTTPException(status_code=500, detail="Missing business scope")
+        resolved_business_profile_id = scope.business_profile_id
+        if not bool(current_user.get("is_superadmin")):
+            user_id = await _resolve_current_user_id(current_user, auth_db)
+            member_result = await auth_db.execute(
+                select(ProfileMember).where(
+                    ProfileMember.profile_id == resolved_business_profile_id,
+                    ProfileMember.user_id == user_id,
+                )
+            )
+            member = member_result.scalar_one_or_none()
+            if not member:
+                raise HTTPException(status_code=403, detail="Not a member of this business profile")
 
-    poll_seconds = max(0.5, float(poll_interval_ms) / 1000.0)
+    # Enforce a server-side minimum poll interval so older clients cannot
+    # unintentionally overload DB with very fast task-event polling.
+    poll_seconds = max(3.0, float(poll_interval_ms) / 1000.0)
     initial_cursor = since or datetime.utcnow()
     heartbeat_interval = timedelta(seconds=10)
 
@@ -493,23 +495,24 @@ async def stream_task_events(
                 break
 
             now = datetime.utcnow()
-            changed_result = await db.execute(
-                select(Task).where(
-                    Task.business_profile_id == resolved_business_profile_id,
-                    or_(
-                        Task.created_at >= cursor,
-                        Task.verified_at >= cursor,
-                        Task.completed_at >= cursor,
-                        Task.deleted_at >= cursor,
-                        Task.leased_at >= cursor,
-                        Task.last_attempt_at >= cursor,
-                        Task.last_error_at >= cursor,
-                    ),
+            async with get_async_session() as poll_db:
+                changed_result = await poll_db.execute(
+                    select(Task).where(
+                        Task.business_profile_id == resolved_business_profile_id,
+                        or_(
+                            Task.created_at >= cursor,
+                            Task.verified_at >= cursor,
+                            Task.completed_at >= cursor,
+                            Task.deleted_at >= cursor,
+                            Task.leased_at >= cursor,
+                            Task.last_attempt_at >= cursor,
+                            Task.last_error_at >= cursor,
+                        ),
+                    )
+                    .order_by(Task.created_at.desc())
+                    .limit(100)
                 )
-                .order_by(Task.created_at.desc())
-                .limit(250)
-            )
-            changed_tasks = changed_result.scalars().all()
+                changed_tasks = changed_result.scalars().all()
             emitted = 0
 
             for task in changed_tasks:

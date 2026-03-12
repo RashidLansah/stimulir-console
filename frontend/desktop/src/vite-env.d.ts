@@ -5,6 +5,7 @@ interface ImportMetaEnv {
   readonly VITE_SUPABASE_ANON_KEY: string
   readonly VITE_API_URL: string
   readonly VITE_WS_URL?: string  // DEPRECATED: WebSocket replaced by REST polling
+  readonly VITE_VOICE_MODE_AUTO_GREETING_PROMPT?: string
 }
 
 interface ImportMeta {
@@ -111,6 +112,25 @@ interface Window {
       settingsOpened?: boolean;
       promptDeclined?: boolean;
       error?: string | null;
+      dependencyStatus?: {
+        supported: boolean;
+        approved: boolean;
+        installed: boolean;
+        installerAvailable: boolean;
+        installState:
+          | 'ready'
+          | 'approval_required'
+          | 'approval_declined'
+          | 'not_installed'
+          | 'installer_unavailable'
+          | 'install_failed'
+          | 'unsupported';
+        installPath: string | null;
+        runtimePath: string;
+        approvedAt: string | null;
+        installedAt: string | null;
+        lastError: string | null;
+      } | null;
     }>;
     transcribeVoiceAudio?: (
       audioBytes: Uint8Array | number[] | string,

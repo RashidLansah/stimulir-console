@@ -13,10 +13,16 @@ import { DeveloperWorker } from '@/components/developer-worker/DeveloperWorker';
 import type { TaskHandoffPayload } from '@/lib/types/developer-worker';
 import { cn } from '@/lib/utils';
 import { HoverTooltip } from '@/components/ui/hover-tooltip';
-import { Plus, X, Wrench } from 'lucide-react';
+import { MessageCircle, Plus, Search, X, Wrench } from 'lucide-react';
 import { getToolsIntendedForOpsDomain } from '@/lib/context-studio/intended-tools';
 import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
 import { Badge } from '@/components/ui/badge';
+import {
+  getHistoryTags,
+  getScopedLocalChatHistorySessions,
+  LOCAL_CHAT_HISTORY_CHANGED_EVENT,
+  type LocalChatHistorySession,
+} from '@/lib/agent-chat/history';
 
 function toMonthKey(year: number, month: number): string {
   return `${year}-${String(month).padStart(2, '0')}`;
@@ -35,6 +41,250 @@ function computeContextKey(input: {
     .sort();
   const seed = (input.seed || '').trim();
   return [input.domain, input.taskId, input.monthKey, ids.join(','), seed].join('|');
+}
+
+function formatRelativeTime(dateString: string): string {
+  const date = new Date(dateString);
+  const now = new Date();
+  const diffMs = now.getTime() - date.getTime();
+  const diffSecs = Math.floor(diffMs / 1000);
+  const diffMins = Math.floor(diffSecs / 60);
+  const diffHours = Math.floor(diffMins / 60);
+  const diffDays = Math.floor(diffHours / 24);
+
+  if (diffSecs < 60) return 'just now';
+  if (diffMins < 60) return `${diffMins}m ago`;
+  if (diffHours < 24) return `${diffHours}h ago`;
+  if (diffDays < 7) return `${diffDays}d ago`;
+  return date.toLocaleDateString();
+}
+
+interface ContextStudioHistoryButtonProps {
+  domain: string;
+  topicId: string;
+  monthKey: string;
+  businessProfileId?: string | null;
+  activeSessionId?: string;
+  onSelectSession: (sessionId: string) => void;
+}
+
+function ContextStudioHistoryButton({
+  domain,
+  topicId,
+  monthKey,
+  businessProfileId,
+  activeSessionId,
+  onSelectSession,
+}: ContextStudioHistoryButtonProps) {
+  const [isOpen, setIsOpen] = useState(false);
+  const [sessions, setSessions] = useState<LocalChatHistorySession[]>([]);
+  const [searchQuery, setSearchQuery] = useState('');
+  const dropdownRef = useRef<HTMLDivElement | null>(null);
+
+  const refreshSessions = useCallback(() => {
+    setSessions(
+      getScopedLocalChatHistorySessions({
+        domain,
+        topicId,
+        monthKey,
+        businessProfileId,
+        limit: 100,
+      })
+    );
+  }, [businessProfileId, domain, monthKey, topicId]);
+
+  useEffect(() => {
+    refreshSessions();
+  }, [refreshSessions]);
+
+  const filteredSessions = useMemo(() => {
+    const query = searchQuery.trim().toLowerCase();
+    if (!query) return sessions;
+
+    return sessions.filter((sessionItem) => {
+      const haystack = [
+        sessionItem.title,
+        sessionItem.metadata?.summary,
+        ...getHistoryTags(sessionItem),
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+      return haystack.includes(query);
+    });
+  }, [searchQuery, sessions]);
+
+  const visibleSessions = useMemo(
+    () => (searchQuery.trim() ? filteredSessions : filteredSessions.slice(0, 12)),
+    [filteredSessions, searchQuery]
+  );
+
+  useEffect(() => {
+    const handleClickOutside = (event: MouseEvent) => {
+      if (dropdownRef.current && !dropdownRef.current.contains(event.target as Node)) {
+        setIsOpen(false);
+      }
+    };
+
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, []);
+
+  useEffect(() => {
+    const handleRefresh = () => refreshSessions();
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        refreshSessions();
+      }
+    };
+
+    window.addEventListener(LOCAL_CHAT_HISTORY_CHANGED_EVENT, handleRefresh as EventListener);
+    window.addEventListener('storage', handleRefresh);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    return () => {
+      window.removeEventListener(LOCAL_CHAT_HISTORY_CHANGED_EVENT, handleRefresh as EventListener);
+      window.removeEventListener('storage', handleRefresh);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [refreshSessions]);
+
+  const badgeLabel = sessions.length > 99 ? '99+' : `${sessions.length}`;
+
+  return (
+    <div ref={dropdownRef} className="relative">
+      <HoverTooltip
+        content={sessions.length > 0 ? 'Recent chats in this scope' : 'No saved chats in this scope yet'}
+        side="bottom"
+        bubbleClassName="max-w-none whitespace-nowrap"
+      >
+        <button
+          type="button"
+          onClick={() => setIsOpen((value) => !value)}
+          aria-label="Open recent chat history"
+          aria-expanded={isOpen}
+          className="relative inline-flex h-10 w-10 items-center justify-center rounded-xl border border-border bg-card text-foreground transition-colors hover:bg-secondary/60"
+        >
+          <MessageCircle className="h-4 w-4 text-primary" />
+          {sessions.length > 0 ? (
+            <span className="absolute -right-1 -top-1 inline-flex min-w-5 items-center justify-center rounded-full bg-red-500 px-1 py-0.5 text-[10px] font-semibold leading-none text-white shadow-sm">
+              {badgeLabel}
+            </span>
+          ) : null}
+        </button>
+      </HoverTooltip>
+
+      {isOpen ? (
+        <div className="absolute right-0 top-[calc(100%+8px)] z-50 w-[min(420px,calc(100vw-24px))] overflow-hidden rounded-2xl border border-border bg-card shadow-[var(--chat-shadow-lg)]">
+          <div className="border-b border-border px-4 py-3">
+            <p className="text-xs font-semibold uppercase tracking-[0.28em] text-[hsl(var(--chat-muted,30_10%_55%))]">
+              Recent Chats
+            </p>
+            <p className="mt-1 text-sm font-medium text-foreground">
+              {sessions.length > 0 ? `${sessions.length} saved chat${sessions.length === 1 ? '' : 's'}` : 'No saved chats yet'}
+            </p>
+          </div>
+
+          {sessions.length === 0 ? (
+            <div className="px-4 py-5 text-sm text-muted-foreground">
+              Start a fresh chat in this scope and it will appear here.
+            </div>
+          ) : (
+            <>
+              <div className="border-b border-border px-4 py-3">
+                <label className="relative block">
+                  <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+                  <input
+                    type="search"
+                    value={searchQuery}
+                    onChange={(event) => setSearchQuery(event.target.value)}
+                    placeholder="Search saved chats"
+                    aria-label="Search saved chats"
+                    className="h-10 w-full rounded-xl border border-border bg-background pl-9 pr-3 text-sm text-foreground outline-none transition-colors placeholder:text-muted-foreground/70 focus:border-primary/40"
+                  />
+                </label>
+              </div>
+              <div className="max-h-[420px] overflow-y-auto">
+                {visibleSessions.length === 0 ? (
+                  <div className="px-4 py-5 text-sm text-muted-foreground">
+                    No chats match "{searchQuery.trim()}".
+                  </div>
+                ) : null}
+                {visibleSessions.map((sessionItem) => {
+                  const isActive = activeSessionId === sessionItem.id;
+                  const tags = getHistoryTags(sessionItem).slice(0, 3);
+
+                  return (
+                    <button
+                      key={sessionItem.id}
+                      type="button"
+                      onClick={() => {
+                        onSelectSession(sessionItem.id);
+                        setIsOpen(false);
+                      }}
+                      className={cn(
+                        'w-full border-b border-border/70 px-4 py-3 text-left transition-colors last:border-b-0 hover:bg-secondary/40',
+                        isActive && 'bg-[hsl(var(--chat-accent-soft,28_30%_95%))]/70'
+                      )}
+                    >
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-2">
+                            <p className="truncate text-[13px] font-semibold text-foreground">
+                              {sessionItem.title || 'Untitled chat'}
+                            </p>
+                            {isActive ? (
+                              <span className="rounded-full bg-primary/10 px-1.5 py-0.5 text-[10px] font-semibold text-primary">
+                                Open
+                              </span>
+                            ) : null}
+                          </div>
+                          {sessionItem.metadata?.summary ? (
+                            <p className="mt-1 truncate text-[11px] text-muted-foreground">
+                              {sessionItem.metadata.summary}
+                            </p>
+                          ) : null}
+                          <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                            <span className="rounded-full bg-secondary/70 px-2 py-0.5 text-[10px] font-medium text-muted-foreground">
+                              {sessionItem.messageCount} messages
+                            </span>
+                            {tags.map((tag) => (
+                              <span
+                                key={`${sessionItem.id}:${tag}`}
+                                className="rounded-full bg-[hsl(var(--chat-accent-soft,27_40%_94%))] px-2 py-0.5 text-[10px] font-medium text-[hsl(var(--chat-muted,30_10%_45%))]"
+                              >
+                                {tag}
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                        <div className="flex-shrink-0 text-right">
+                          <p className="text-[11px] font-medium text-muted-foreground">
+                            {formatRelativeTime(sessionItem.updatedAt)}
+                          </p>
+                          <p className="mt-1 text-[10px] text-muted-foreground/80">
+                            {new Date(sessionItem.updatedAt).toLocaleDateString([], {
+                              day: '2-digit',
+                              month: 'short',
+                            })}
+                          </p>
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+              {!searchQuery.trim() && sessions.length > visibleSessions.length ? (
+                <div className="border-t border-border px-4 py-2 text-[11px] text-muted-foreground">
+                  Showing the latest {visibleSessions.length}. Use search to find older chats in this scope.
+                </div>
+              ) : null}
+            </>
+          )}
+        </div>
+      ) : null}
+    </div>
+  );
 }
 
 interface ContextStudioProps {
@@ -59,6 +309,9 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
   const freshToken = String(searchParams.get('fresh') || '').trim();
   const seed = searchParams.get('seed') || '';
   const prompt = searchParams.get('prompt') || '';
+  const autoStartVoice = ['1', 'true', 'yes', 'on'].includes(
+    String(searchParams.get('voice') || '').trim().toLowerCase()
+  );
   const ctxRef = searchParams.get('ctxRef') || '';
   const sessionRef = searchParams.get('session') || '';
 
@@ -362,6 +615,20 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
     setSearchParams(next);
   }, [searchParams, setSearchParams, threadType]);
 
+  const handleSelectHistorySession = useCallback((nextSessionId: string) => {
+    if (!nextSessionId) return;
+    const next = new URLSearchParams(searchParams);
+    next.set('session', nextSessionId);
+    next.delete('prompt');
+    next.delete('fresh');
+    if (threadType === 'workspace') {
+      next.set('thread', 'workspace');
+    } else {
+      next.delete('thread');
+    }
+    setSearchParams(next);
+  }, [searchParams, setSearchParams, threadType]);
+
   const handleInvokeGrowthTool = useCallback(
     async (
       tool: 'growth_radar' | 'growth_experiment' | 'growth_apply_lead',
@@ -447,6 +714,14 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
                   <Plus className="h-4 w-4 text-primary" />
                 </button>
               </HoverTooltip>
+              <ContextStudioHistoryButton
+                domain={domainTag}
+                topicId={sessionTopicId}
+                monthKey={monthKey}
+                businessProfileId={activeProfile?.id || null}
+                activeSessionId={sessionRef || autoResumeSessionId}
+                onSelectSession={handleSelectHistorySession}
+              />
               <MonthYearSelector />
               {opsDomain === 'engineering' && threadType === 'task' ? (
                 <button
@@ -496,6 +771,7 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
           systemPreamble: seed || undefined,
           initialPrompt: prompt || undefined,
           autoSendInitialPrompt: !!prompt,
+          autoStartVoiceOnMount: autoStartVoice,
           availableTools: opsDomain === 'growth' ? (growthAvailableTools || []) : undefined,
           onInvokeTool:
             opsDomain === 'growth'

@@ -34,6 +34,7 @@ import { toDomainTag } from '../navigation/domain-routing';
 import { fixturesEnabled, getFixtureTaskById } from '../lib/parity-fixtures';
 import { useBusinessAiAccess } from '../hooks/useBusinessAiAccess';
 import { FinanceArtifactPanel, isFinanceArtifact } from '../components/mobile/FinanceArtifactPanel';
+import { GridArtifactPanel, isGridArtifact } from '../components/mobile/GridArtifactPanel';
 
 type R = RouteProp<RootStackParamList, 'ContextStudio'>;
 
@@ -471,6 +472,15 @@ export function ContextStudioScreen() {
                       >
                         <FinanceArtifactPanel artifact={a} compact />
                       </TouchableOpacity>
+                    ) : isGridArtifact(a) ? (
+                      <TouchableOpacity
+                        key={a.identifier}
+                        style={styles.financeArtifactCard}
+                        onPress={() => setOpenArtifact(a)}
+                        activeOpacity={0.92}
+                      >
+                        <GridArtifactPanel artifact={a} compact />
+                      </TouchableOpacity>
                     ) : (
                       <TouchableOpacity key={a.identifier} style={styles.artifactCard} onPress={() => setOpenArtifact(a)}>
                         <Text style={styles.artifactTitle} numberOfLines={1}>{a.title}</Text>
@@ -520,6 +530,10 @@ export function ContextStudioScreen() {
           {openArtifact && isFinanceArtifact(openArtifact) ? (
             <ScrollView contentContainerStyle={styles.modalBody}>
               <FinanceArtifactPanel artifact={openArtifact} />
+            </ScrollView>
+          ) : openArtifact && isGridArtifact(openArtifact) ? (
+            <ScrollView contentContainerStyle={styles.modalBody}>
+              <GridArtifactPanel artifact={openArtifact} />
             </ScrollView>
           ) : openArtifact?.type === 'text/markdown' ? (
             <ScrollView contentContainerStyle={styles.modalBody}>

@@ -1054,12 +1054,19 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
   }, [viewMode, selectedTaskIds.size]);
 
   const openContextStudio = useCallback(
-    (taskId: string, seed?: string, prompt?: string, contextTasks: Task[] = []) => {
+    (
+      taskId: string,
+      seed?: string,
+      prompt?: string,
+      contextTasks: Task[] = [],
+      autoStartVoice: boolean = false
+    ) => {
       const monthKey = `${monthScope.year}-${String(monthScope.month).padStart(2, '0')}`;
       const params = new URLSearchParams();
       params.set('month', monthKey);
       if (seed) params.set('seed', seed);
       if (prompt) params.set('prompt', prompt);
+      if (autoStartVoice) params.set('voice', '1');
       const contextPack = buildContextPack({
         mode: viewMode,
         monthKey,
@@ -1730,7 +1737,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
     const params = new URLSearchParams({
       business_profile_id: activeProfile.id,
       token: session.access_token,
-      poll_interval_ms: '1200',
+      poll_interval_ms: '3000',
     });
     const streamUrl = `${API_URL}/api/v1/tasks/events?${params.toString()}`;
     const stream = new EventSource(streamUrl);
@@ -3056,6 +3063,18 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
               voiceModeEnabled={voiceModeEnabled}
               voiceModePending={voiceModePending}
               voiceModePreview={voiceModePreview}
+              onVoiceModeRequested={() => {
+                const sourceTask = selectedTask || currentTask || actionTasks[0] || null;
+                if (!sourceTask) {
+                  addToast('Select a task first to start Voice Mode in Context Studio.', 'info');
+                  return;
+                }
+                const contextTasks = actionTasks.filter((task) => task.id === sourceTask.id);
+                openContextStudio(sourceTask.id, undefined, undefined, contextTasks, true);
+                if (opsDomain === 'growth') {
+                  setIsValidationChatOpen(false);
+                }
+              }}
             />
           )}
         </div>

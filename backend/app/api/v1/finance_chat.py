@@ -44,6 +44,7 @@ from app.services.response_quality_gate import (
     enforce_quality,
 )
 from app.services.context_studio_artifacts import (
+    GRID_ARTIFACT_TYPE,
     redact_uuids,
     extract_pinned_tasks_from_messages,
     looks_like_html_style_fragment,
@@ -1408,6 +1409,18 @@ HTML_ARTIFACT_TRIGGER_PATTERNS = [
     re.compile(r"\b(html|artifact|presentation|executive\s+view)\b", re.IGNORECASE),
 ]
 
+GRID_ARTIFACT_TRIGGER_PATTERNS = [
+    re.compile(r"\b(excel|spreadsheet|grid|worksheet|tabular)\b", re.IGNORECASE),
+    re.compile(
+        r"\b(stripe|crm|attio|hubspot|salesforce|pipedrive)\b.*\b(json|csv|records?|rows?|columns?)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(json|csv|records?|rows?|columns?)\b.*\b(stripe|crm|attio|hubspot|salesforce|pipedrive)\b",
+        re.IGNORECASE,
+    ),
+]
+
 SUPPORTED_ARTIFACT_TYPES = {
     "text/markdown",
     "text/html",
@@ -1415,6 +1428,7 @@ SUPPORTED_ARTIFACT_TYPES = {
     "image/svg+xml",
     "application/vnd.ant.mermaid",
     "application/vnd.stimulir.finance+json",
+    GRID_ARTIFACT_TYPE,
 }
 
 FINANCE_TYPED_ARTIFACT_TYPE = "application/vnd.stimulir.finance+json"
@@ -1955,6 +1969,51 @@ def _artifact_is_valid(artifact_type: str, content: str) -> tuple[bool, str]:
     if not body:
         return False, "empty"
 
+    if artifact_type == GRID_ARTIFACT_TYPE:
+        try:
+            payload = json.loads(body)
+        except Exception:
+            return False, "invalid_json"
+
+        if not isinstance(payload, dict):
+            return False, "json_not_object"
+        if str(payload.get("type") or GRID_ARTIFACT_TYPE).strip() != GRID_ARTIFACT_TYPE:
+            return False, "invalid_grid_type"
+        if not str(payload.get("schema_version") or "").strip():
+            return False, "missing_fields:schema_version"
+        if not str(payload.get("grid_id") or "").strip():
+            return False, "missing_fields:grid_id"
+
+        model = payload.get("model")
+        if not isinstance(model, dict):
+            return False, "missing_fields:model"
+
+        kind = str(model.get("kind") or "").strip()
+        if kind == "record":
+            columns = model.get("columns")
+            rows = model.get("rows")
+            if not isinstance(columns, list) or not columns:
+                return False, "missing_fields:columns"
+            if not isinstance(rows, list):
+                return False, "missing_fields:rows"
+            return True, "ok"
+
+        if kind == "sheet":
+            sheets = model.get("sheets")
+            tabs = model.get("tabs")
+            detail_sections = model.get("detail_sections")
+            has_single_sheet_shape = isinstance(model.get("rows"), list) or isinstance(model.get("values"), list)
+            has_multi_sheet_shape = (
+                (isinstance(sheets, list) and bool(sheets))
+                or (isinstance(tabs, list) and bool(tabs))
+                or (isinstance(detail_sections, list) and bool(detail_sections))
+            )
+            if not has_multi_sheet_shape and not has_single_sheet_shape:
+                return False, "missing_fields:sheets"
+            return True, "ok"
+
+        return False, "invalid_kind"
+
     if artifact_type == FINANCE_TYPED_ARTIFACT_TYPE:
         try:
             payload = json.loads(body)
@@ -2012,7 +2071,7 @@ def _artifact_is_valid(artifact_type: str, content: str) -> tuple[bool, str]:
 def _artifact_required(context: Optional[Dict[str, Any]], user_prompt: str, model_content: str = "") -> bool:
     ctx = context or {}
 
-    if str(ctx.get("artifact_type") or "").strip() == FINANCE_TYPED_ARTIFACT_TYPE:
+    if str(ctx.get("artifact_type") or "").strip() in {FINANCE_TYPED_ARTIFACT_TYPE, GRID_ARTIFACT_TYPE}:
         return True
 
     # Explicit override from the caller (UI or other service).
@@ -2030,6 +2089,8 @@ def _artifact_required(context: Optional[Dict[str, Any]], user_prompt: str, mode
     if re.search(r"\bartifact\b", text, flags=re.IGNORECASE):
         return True
     if _detect_finance_fixture_intent(text):
+        return True
+    if any(pattern.search(text) for pattern in GRID_ARTIFACT_TRIGGER_PATTERNS):
         return True
 
     # Visualizations require an artifact container (HTML).
@@ -2140,6 +2201,9 @@ def _preferred_artifact_type(
 
     if _detect_finance_fixture_intent(user_prompt):
         return FINANCE_TYPED_ARTIFACT_TYPE
+
+    if any(pattern.search(user_prompt) for pattern in GRID_ARTIFACT_TRIGGER_PATTERNS):
+        return GRID_ARTIFACT_TYPE
 
     if ctx.get("visualization_required") is True:
         return "text/html"
@@ -2371,6 +2435,27 @@ def _finance_artifact_augmentation(
             "- `action_result` objects require: `id`, `status`, `label`, `target`.\n"
             "- `pending_confirmation` objects require: `id`, `actionLabel`, `summary`, `toolName`.\n"
             "- Ground every metric, label, and series in `live_finance_snapshot` when it is provided.\n"
+            "- Do not claim Stripe or Attio are unavailable when `connected_finance_providers` lists them as connected.\n"
+        )
+    elif preferred_artifact_type == GRID_ARTIFACT_TYPE:
+        artifact_wrapper = (
+            f"For this request, artifact type MUST be {preferred_artifact_type}\n"
+            "Grid artifact contract (do not repeat these rules in your answer):\n"
+            "- Output exactly ONE <antArtifact identifier=\"...\" type=\"application/vnd.stimulir.grid+json\" title=\"...\"> block.\n"
+            "- Required attributes: identifier, type, title (double-quoted).\n"
+            "- Always include the closing </antArtifact> tag.\n"
+            "- The body must be a raw JSON object. No prose, no markdown, no code fences.\n"
+            "- Required top-level JSON fields: `type`, `schema_version`, `grid_id`, `model`.\n"
+            "- `type` inside the JSON body must equal `application/vnd.stimulir.grid+json`.\n"
+            "- Prefer `model.kind = \"record\"` with `columns` + `rows` for Stripe, Attio, and CRM-like operational datasets.\n"
+            "- Use `model.kind = \"sheet\"` only when workbook semantics or formulas matter.\n"
+            "- For ordinary tabular data, do NOT use `sheet`, `tabs`, `detail_sections`, formulas, or per-cell `A/B/C` workbook objects.\n"
+            "- If multiple sections are needed, flatten them into a single `record` grid and add a `section` column.\n"
+            "- Before sending, mentally validate that every array/object is closed and the JSON would parse with `JSON.parse(...)`.\n"
+            "- Set `capabilities.editable = true` unless the user explicitly asks for a read-only artifact.\n"
+            "- For normal interactive grids, prefer `capabilities.sortable = true` and `capabilities.filterable = true`.\n"
+            "- Include `view`, `state`, `capabilities`, `source`, and `delta` only when they add value.\n"
+            "- Ground every row and metric in `live_finance_snapshot` when it is provided.\n"
             "- Do not claim Stripe or Attio are unavailable when `connected_finance_providers` lists them as connected.\n"
         )
     else:

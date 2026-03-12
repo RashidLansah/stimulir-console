@@ -135,6 +135,29 @@ class AccountingToolAdapter(ToolAdapter):
             result = await self._post(f"/internal/publish/{provider}", body=body)
             return {"operation": operation, "provider": provider, "result": result}
 
+        if operation == "apply_payment":
+            business_profile_id = str(args.get("business_profile_id") or "").strip()
+            provider = str(args.get("provider") or "").strip().lower()
+            provider_record_id = str(args.get("provider_record_id") or "").strip()
+            payload = args.get("payload")
+            idempotency_key = str(args.get("idempotency_key") or "").strip() or None
+            if not business_profile_id or not provider:
+                raise ToolRuntimeCapabilityError("apply_payment requires business_profile_id and provider.")
+            if not provider_record_id:
+                raise ToolRuntimeCapabilityError("apply_payment requires provider_record_id.")
+            if not isinstance(payload, dict) or not payload:
+                raise ToolRuntimeCapabilityError("apply_payment requires a non-empty payload object.")
+            body = {
+                "business_profile_id": business_profile_id,
+                "user_id": actor_user_id,
+                "provider_record_id": provider_record_id,
+                "payload": payload,
+            }
+            if idempotency_key:
+                body["idempotency_key"] = idempotency_key
+            result = await self._post(f"/internal/pay/{provider}", body=body)
+            return {"operation": operation, "provider": provider, "result": result}
+
         raise ToolRuntimeCapabilityError(
             f"Accounting operation '{operation}' is not supported in this release."
         )

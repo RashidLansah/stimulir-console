@@ -10,7 +10,8 @@ function normalizeType(type?: string): ArtifactType {
     type === 'application/vnd.ant.react' ||
     type === 'image/svg+xml' ||
     type === 'application/vnd.ant.mermaid' ||
-    type === 'application/vnd.stimulir.finance+json'
+    type === 'application/vnd.stimulir.finance+json' ||
+    type === 'application/vnd.stimulir.grid+json'
   ) {
     return type;
   }

@@ -118,7 +118,11 @@ Notes:
   - chart cards
   - timeline cards
   - approval / action state cards
+- `application/vnd.stimulir.grid+json` must render natively for:
+  - inline compact artifact cards in chat threads
+  - artifact detail sheets with horizontally scrollable tabular data
 - Finance artifacts must render inline in the thread and in the artifact detail sheet.
+- Grid artifacts must render inline in the thread and in the artifact detail sheet.
 - Generic markdown/html artifacts must continue to render correctly.
 
 ## Business Profile Integrations Parity Checklist

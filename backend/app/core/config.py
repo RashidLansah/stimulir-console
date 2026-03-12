@@ -1,4 +1,4 @@
-
+import os
 from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings
 
@@ -255,6 +255,13 @@ class Settings(BaseSettings):
     STRIPE_CONNECT_SECRET_API_KEY: str = ""
     STRIPE_CONNECT_SCOPES: str = ""
 
+    # ============================================
+    # Voice Agent (LiveKit session runtime)
+    # ============================================
+    VOICE_AGENT_API_BASE_URL: str = ""
+    VOICE_AGENT_API_KEY: str = ""
+    VOICE_AGENT_TIMEOUT_SECONDS: int = 30
+
     # Default experiment configuration
     GROWTH_EXPERIMENT_DEFAULT_PERSONAS: int = 50
     GROWTH_EXPERIMENT_DEFAULT_ROUNDS: int = 5
@@ -303,6 +310,22 @@ class Settings(BaseSettings):
         s = ("" if v is None else str(v)).strip()
         if not s or s == "REPLACE_ME":
             return ""
+        return s.rstrip("/")
+
+    @field_validator("VOICE_AGENT_API_BASE_URL", mode="before")
+    @classmethod
+    def _normalize_voice_agent_base_url(cls, v: object) -> str:
+        s = ("" if v is None else str(v)).strip()
+        if not s or s == "REPLACE_ME":
+            env_name = str(os.getenv("ENVIRONMENT", "development")).strip().lower()
+            if env_name in {"prod", "production"}:
+                return ""
+            # Local dev default for AYB-compatible voice service.
+            # - In Docker backend containers, route to host network.
+            # - In host-run backend, use localhost.
+            if os.path.exists("/.dockerenv"):
+                return "http://host.docker.internal:4040"
+            return "http://127.0.0.1:4040"
         return s.rstrip("/")
 
     @field_validator("APP_BASE_URL", mode="before")

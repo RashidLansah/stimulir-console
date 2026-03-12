@@ -34,6 +34,7 @@ export interface DesktopMicrophoneAccessResult {
   settingsOpened?: boolean
   promptDeclined?: boolean
   error?: string | null
+  dependencyStatus?: DesktopVoiceDependencyStatus | null
 }
 
 export interface DesktopVoiceSpeechResult {

@@ -43,6 +43,7 @@ from app.services.credit_meter import (
 from app.services.context_studio_artifacts import (
     artifact_is_valid,
     extract_artifacts_from_text,
+    GRID_ARTIFACT_TYPE,
     looks_like_html_style_fragment,
     strip_artifact_markup_for_stream,
     strip_meta_lines,
@@ -183,6 +184,9 @@ def _build_prompt_from_messages(messages: List[ChatMessage]) -> str:
 
 def _explicit_artifact_required(context: Optional[Dict[str, Any]]) -> bool:
     ctx = context or {}
+    explicit_type = str(ctx.get("artifact_type") or ctx.get("artifactType") or "").strip()
+    if explicit_type == GRID_ARTIFACT_TYPE:
+        return True
     for key in ("artifact_required", "artifactRequired", "require_artifact", "requireArtifact"):
         if key in ctx:
             return bool(ctx.get(key))
@@ -192,7 +196,7 @@ def _explicit_artifact_required(context: Optional[Dict[str, Any]]) -> bool:
 def _preferred_artifact_type(context: Optional[Dict[str, Any]], model_content: str = "") -> str:
     ctx = context or {}
     explicit = str(ctx.get("artifact_type") or ctx.get("artifactType") or "").strip()
-    if explicit in {"text/html", "text/markdown"}:
+    if explicit in {"text/html", "text/markdown", GRID_ARTIFACT_TYPE}:
         return explicit
 
     if bool(ctx.get("visualization_required")):
@@ -279,16 +283,36 @@ def _engineering_response_augmentation(
         "</engagement_contract>"
     )
 
-    artifact_wrapper = (
-        f"For this request, artifact type MUST be {preferred_artifact_type}\n"
-        "Artifact wrapper contract (do not repeat these rules in your answer):\n"
-        "- Output exactly ONE <antArtifact identifier=\"...\" type=\"...\" title=\"...\"> block.\n"
-        "- Required attributes: identifier, type, title (double-quoted).\n"
-        "- Always include the closing </antArtifact> tag.\n"
-        "- No antArtifactContent tags. No ``` code fences.\n"
-        "- If type=\"text/html\": raw HTML with inline CSS only. FORBIDDEN: markdown (##, **, |---|).\n"
-        "- If type=\"text/markdown\": markdown only. FORBIDDEN: HTML tags (<div>, <style>, <table>).\n"
-    )
+    if preferred_artifact_type == GRID_ARTIFACT_TYPE:
+        artifact_wrapper = (
+            f"For this request, artifact type MUST be {preferred_artifact_type}\n"
+            "Grid artifact contract (do not repeat these rules in your answer):\n"
+            "- Output exactly ONE <antArtifact identifier=\"...\" type=\"application/vnd.stimulir.grid+json\" title=\"...\"> block.\n"
+            "- Required attributes: identifier, type, title (double-quoted).\n"
+            "- Always include the closing </antArtifact> tag.\n"
+            "- The body must be a raw JSON object. No prose, no markdown, no code fences.\n"
+            "- Required top-level JSON fields: `type`, `schema_version`, `grid_id`, `model`.\n"
+            "- `type` inside the JSON body must equal `application/vnd.stimulir.grid+json`.\n"
+            "- Prefer `model.kind = \"record\"` with `columns` + `rows` for Stripe/CRM-like operational datasets.\n"
+            "- Use `model.kind = \"sheet\"` only when workbook semantics or formulas matter.\n"
+            "- For ordinary tabular data, do NOT use `sheet`, `tabs`, `detail_sections`, formulas, or per-cell `A/B/C` workbook objects.\n"
+            "- If multiple sections are needed, flatten them into a single `record` grid and add a `section` column.\n"
+            "- Before sending, mentally validate that every array/object is closed and the JSON would parse with `JSON.parse(...)`.\n"
+            "- Set `capabilities.editable = true` unless the user explicitly asks for a read-only artifact.\n"
+            "- For normal interactive grids, prefer `capabilities.sortable = true` and `capabilities.filterable = true`.\n"
+            "- Include `view`, `state`, `capabilities`, `source`, and `delta` only when they add value.\n"
+        )
+    else:
+        artifact_wrapper = (
+            f"For this request, artifact type MUST be {preferred_artifact_type}\n"
+            "Artifact wrapper contract (do not repeat these rules in your answer):\n"
+            "- Output exactly ONE <antArtifact identifier=\"...\" type=\"...\" title=\"...\"> block.\n"
+            "- Required attributes: identifier, type, title (double-quoted).\n"
+            "- Always include the closing </antArtifact> tag.\n"
+            "- No antArtifactContent tags. No ``` code fences.\n"
+            "- If type=\"text/html\": raw HTML with inline CSS only. FORBIDDEN: markdown (##, **, |---|).\n"
+            "- If type=\"text/markdown\": markdown only. FORBIDDEN: HTML tags (<div>, <style>, <table>).\n"
+        )
 
     if require_artifact:
         parts.append(
@@ -489,13 +513,23 @@ async def engineering_chat(
             model=None,
             trace_id=None,
         )
+    user_messages = [m for m in request.messages if (m.role or "").lower() == "user"]
+    if not user_messages:
+        return _build_chat_error(
+            error="No user message provided",
+            error_code="invalid_request",
+            model=getattr(settings, "SANDBOX_AGENT_DEFAULT_MODEL", None),
+            trace_id=None,
+        )
+    last_user_message = user_messages[-1].content
+
     ctx = dict(request.context or {})
     ctx["business_profile_id"] = str(scope.business_profile_id)
     ctx = await augment_business_provider_prompt_context(
         db=db,
         business_profile_id=scope.business_profile_id,
         context=ctx,
-        user_prompt=user_messages[-1].content if user_messages else "",
+        user_prompt=last_user_message,
     )
 
     charge = prepare_cloud_query_charge(
@@ -522,15 +556,6 @@ async def engineering_chat(
         return billing_error
 
     model_name = getattr(settings, "SANDBOX_AGENT_DEFAULT_MODEL", None)
-    user_messages = [m for m in request.messages if (m.role or "").lower() == "user"]
-    if not user_messages:
-        return _build_chat_error(
-            error="No user message provided",
-            error_code="invalid_request",
-            model=model_name,
-            trace_id=None,
-        )
-    last_user_message = user_messages[-1].content
     persona_selection = select_persona(
         "engineering_ops",
         user_prompt=last_user_message,
@@ -738,6 +763,12 @@ async def engineering_chat_stream(
         business_profile_id=scope.business_profile_id,
         context=ctx,
         user_prompt=user_messages[-1].content if user_messages else "",
+    )
+    last_user_message = user_messages[-1].content
+    persona_selection = select_persona(
+        "engineering_ops",
+        user_prompt=last_user_message,
+        context=ctx,
     )
     use_unified_runtime = bool(getattr(settings, "ENGINEERING_SANDBOX_CHAT_ENABLED", True))
     if not use_unified_runtime:

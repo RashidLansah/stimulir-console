@@ -25,6 +25,8 @@ MODEL_ALIASES: Dict[str, str] = {
     "kimi-k2.5": "moonshotai/Kimi-K2.5",
     "kimi-k2": "moonshotai/Kimi-K2.5",
     "moonshotai/kimi-k2.5": "moonshotai/Kimi-K2.5",
+    "glm-5": "zai-org/GLM-5",
+    "zai-org/glm-5": "zai-org/GLM-5",
     "glm-4.7": "THUDM/GLM-4.7",
     "thudm/glm-4.7": "THUDM/GLM-4.7",
 }

@@ -7,7 +7,7 @@ import { getToolsIntendedForOpsDomain } from '@/lib/context-studio/intended-tool
 import { useToast } from '@/components/ui/toaster';
 import { HoverTooltip } from '@/components/ui/hover-tooltip';
 import { useDesktopVoiceMode } from '@/lib/voice/use-desktop-voice-mode';
-import { speakDesktopVoice } from '@/lib/voice/desktop-voice-runtime';
+import { useBusiness } from '@/lib/business-context';
 import {
   chooseDesktopWorkspace,
   detectLocalRuntimeClientPlatform,
@@ -39,6 +39,7 @@ interface TaskValidationChatBarProps {
   voiceModeEnabled?: boolean;
   voiceModePending?: boolean;
   voiceModePreview?: boolean;
+  onVoiceModeRequested?: () => Promise<void> | void;
   extraActions?: Array<{
     id: string;
     label: string;
@@ -111,9 +112,11 @@ export function TaskValidationChatBar({
   voiceModeEnabled = false,
   voiceModePending = false,
   voiceModePreview = false,
+  onVoiceModeRequested,
   extraActions,
 }: TaskValidationChatBarProps) {
   const { addToast } = useToast();
+  const { activeProfile } = useBusiness();
   const [input, setInput] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -123,7 +126,6 @@ export function TaskValidationChatBar({
   const [toolsMenuOpen, setToolsMenuOpen] = useState(false);
   const [composerCollapsed, setComposerCollapsed] = useState(false);
   const composerRef = useRef<HTMLDivElement | null>(null);
-  const greetedVoiceActivationRef = useRef(false);
   const suppressNextSuggestionClickRef = useRef(false);
   const statementFileInputRef = useRef<HTMLInputElement | null>(null);
   const statementImageInputRef = useRef<HTMLInputElement | null>(null);
@@ -146,6 +148,7 @@ export function TaskValidationChatBar({
   const primaryAttachLabel = isMobileClient ? 'Camera' : 'Screenshot';
   const shouldRenderVoiceMode = !isMobileClient && voiceModeVisible;
   const voiceModeDesktopOnly = clientPlatform !== 'desktop';
+  const voiceDelegatedToContextStudio = typeof onVoiceModeRequested === 'function';
 
   const openStatementPicker = useCallback(
     (mode: 'camera' | 'photos' | 'files') => {
@@ -597,38 +600,36 @@ export function TaskValidationChatBar({
     actionable: voiceActionable,
     toggle: toggleVoiceMode,
   } = useDesktopVoiceMode({
-    visible: shouldRenderVoiceMode,
+    visible: shouldRenderVoiceMode && !voiceDelegatedToContextStudio,
     configured: voiceModeEnabled,
     accessPending: voiceModePending,
     desktopOnly: voiceModeDesktopOnly,
     preview: voiceModePreview,
+    businessProfileId: activeProfile?.id ?? null,
     addToast,
     onBeforeStart: ensureVoiceLocalPreflight,
-    onTranscript: async (transcript) => {
-      await submitCommand(transcript);
-      setInput('');
-    },
     onError,
   });
 
-  useEffect(() => {
-    if (!shouldRenderVoiceMode || clientPlatform !== 'desktop') return;
-    if (!voiceActive) {
-      greetedVoiceActivationRef.current = false;
+  const effectiveVoiceActive = voiceDelegatedToContextStudio ? false : voiceActive;
+  const effectiveVoiceBusy = voiceDelegatedToContextStudio ? false : voiceBusy;
+  const effectiveVoiceActionable = voiceDelegatedToContextStudio
+    ? shouldRenderVoiceMode && voiceModeEnabled && !voiceModePending
+    : voiceActionable;
+  const effectiveVoiceButtonTitle = voiceDelegatedToContextStudio
+    ? 'Open Context Studio and start Voice Mode'
+    : voiceButtonTitle;
+  const effectiveVoiceHelperText = voiceDelegatedToContextStudio
+    ? 'Voice starts in Context Studio live shell.'
+    : voiceHelperText;
+
+  const handleVoiceButtonClick = useCallback(() => {
+    if (voiceDelegatedToContextStudio) {
+      void onVoiceModeRequested?.();
       return;
     }
-    if (greetedVoiceActivationRef.current) return;
-    greetedVoiceActivationRef.current = true;
-    void speakDesktopVoice('Voice Mode is on. I can hear you. How can I help?')
-      .then((playback) => {
-        if (!playback.success && playback.error) {
-          addToast(playback.error, 'warning', 2200);
-        }
-      })
-      .catch((error: any) => {
-        addToast(error?.message || 'Voice playback failed.', 'warning', 2200);
-      });
-  }, [addToast, clientPlatform, shouldRenderVoiceMode, voiceActive]);
+    toggleVoiceMode();
+  }, [onVoiceModeRequested, toggleVoiceMode, voiceDelegatedToContextStudio]);
 
   const toggleComposerCollapsed = useCallback(() => {
     setComposerCollapsed((prev) => {
@@ -918,32 +919,31 @@ export function TaskValidationChatBar({
             </div>
           </div>
           <HoverTooltip
-            content={shouldRenderVoiceMode ? voiceHelperText || voiceButtonTitle : undefined}
+            content={shouldRenderVoiceMode ? effectiveVoiceHelperText || effectiveVoiceButtonTitle : undefined}
             align="end"
             bubbleClassName="max-w-none whitespace-nowrap"
           >
             <button
               type="button"
-              onClick={() => {
-                toggleVoiceMode();
-              }}
-              aria-pressed={voiceActive}
-              aria-disabled={!shouldRenderVoiceMode || !voiceActionable || voiceBusy}
-              disabled={!shouldRenderVoiceMode || !voiceActionable}
+              onClick={handleVoiceButtonClick}
+              aria-pressed={effectiveVoiceActive}
+              aria-disabled={!shouldRenderVoiceMode || !effectiveVoiceActionable || effectiveVoiceBusy}
+              disabled={!shouldRenderVoiceMode || !effectiveVoiceActionable}
+              title={effectiveVoiceButtonTitle}
               className={cn(
                 'inline-flex h-9 w-9 flex-shrink-0 items-center justify-center rounded-xl border transition-all',
                 !shouldRenderVoiceMode
                   ? 'hidden'
-                  : voiceActive
+                  : effectiveVoiceActive
                     ? 'border-[hsl(var(--primary,28_41%_63%))] bg-[hsl(var(--primary,28_41%_63%))] text-white shadow-sm'
-                    : voiceModePending || !voiceActionable
+                    : voiceModePending || !effectiveVoiceActionable
                       ? 'border-border bg-card text-muted-foreground/60 cursor-not-allowed'
-                      : voiceActionable
+                      : effectiveVoiceActionable
                         ? 'border-border bg-card text-[hsl(var(--primary,28_41%_63%))] hover:bg-secondary/60'
                         : 'border-border bg-card text-muted-foreground/60 cursor-not-allowed'
               )}
             >
-              <VoiceModeGlyph active={voiceActive} busy={voiceBusy} />
+              <VoiceModeGlyph active={effectiveVoiceActive} busy={effectiveVoiceBusy} />
             </button>
           </HoverTooltip>
           <button

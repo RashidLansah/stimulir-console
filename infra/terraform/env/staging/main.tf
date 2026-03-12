@@ -217,6 +217,8 @@ locals {
             WORKER_IDLE_TIMEOUT                 = "300"
             VNC_ENABLED                         = "false"
             DEFAULT_AGENT_MODEL                 = "minimax-m2.1"
+            BOOKKEEPER_AGENT_1_MODEL            = "zai-org/GLM-5"
+            BOOKKEEPER_AGENT_2_MODEL            = "zai-org/GLM-5"
             RUST_LOG                            = "info"
             AGENT_PING_SQLITE_PATH              = "/tmp/agent-ping.sqlite"
             AGENT_PING_DATABASE_URL             = "sqlite:///tmp/agent-ping.sqlite"

@@ -4,7 +4,8 @@ export type ArtifactType =
   | 'application/vnd.ant.react'
   | 'image/svg+xml'
   | 'application/vnd.ant.mermaid'
-  | 'application/vnd.stimulir.finance+json';
+  | 'application/vnd.stimulir.finance+json'
+  | 'application/vnd.stimulir.grid+json';
 
 export interface ArtifactVersionSnapshot {
   version: number;

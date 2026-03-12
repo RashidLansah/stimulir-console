@@ -6,7 +6,7 @@
   label: production
   variables:
     require_artifact: "Whether an artifact is required for this request"
-    preferred_artifact_type: "text/markdown or text/html"
+    preferred_artifact_type: "text/markdown or text/html or application/vnd.stimulir.grid+json"
   content: |
     Response format contract:
     - require_artifact={{require_artifact}}
@@ -38,6 +38,7 @@
     - No text after </antArtifact>.
     - If type="text/html": raw HTML with inline CSS only. FORBIDDEN: markdown (##, **, |---|).
     - If type="text/markdown": markdown only. FORBIDDEN: HTML tags (<div>, <style>, <table>).
+    - If type="application/vnd.stimulir.grid+json": emit raw JSON only. Required envelope keys: type, schema_version, grid_id, model.
     - For markdown tables: header row, separator row, and each data row must be on separate lines.
     - Never emit pseudo-table text like "I Rank I Task I ...". Use only valid markdown table syntax.
     - Never emit a single-line inline pipe blob for tables (for example: "| A | B | --- | ... | row | ...").

@@ -20,7 +20,10 @@ SUPPORTED_ARTIFACT_TYPES = {
     "application/vnd.ant.react",
     "image/svg+xml",
     "application/vnd.ant.mermaid",
+    "application/vnd.stimulir.grid+json",
 }
+
+GRID_ARTIFACT_TYPE = "application/vnd.stimulir.grid+json"
 
 
 _LIKELY_HTML_TAG_RE = re.compile(
@@ -303,6 +306,52 @@ def artifact_is_valid(artifact_type: str, content: str) -> Tuple[bool, str]:
     body = (content or "").strip()
     if not body:
         return False, "empty"
+
+    if artifact_type == GRID_ARTIFACT_TYPE:
+        try:
+            payload = json.loads(body)
+        except Exception:
+            return False, "invalid_json"
+
+        if not isinstance(payload, dict):
+            return False, "json_not_object"
+
+        if str(payload.get("type") or GRID_ARTIFACT_TYPE).strip() != GRID_ARTIFACT_TYPE:
+            return False, "invalid_grid_type"
+        if not str(payload.get("schema_version") or "").strip():
+            return False, "missing_fields:schema_version"
+        if not str(payload.get("grid_id") or "").strip():
+            return False, "missing_fields:grid_id"
+
+        model = payload.get("model")
+        if not isinstance(model, dict):
+            return False, "missing_fields:model"
+
+        kind = str(model.get("kind") or "").strip()
+        if kind == "record":
+            columns = model.get("columns")
+            rows = model.get("rows")
+            if not isinstance(columns, list) or not columns:
+                return False, "missing_fields:columns"
+            if not isinstance(rows, list):
+                return False, "missing_fields:rows"
+            return True, "ok"
+
+        if kind == "sheet":
+            sheets = model.get("sheets")
+            tabs = model.get("tabs")
+            detail_sections = model.get("detail_sections")
+            has_single_sheet_shape = isinstance(model.get("rows"), list) or isinstance(model.get("values"), list)
+            has_multi_sheet_shape = (
+                (isinstance(sheets, list) and bool(sheets))
+                or (isinstance(tabs, list) and bool(tabs))
+                or (isinstance(detail_sections, list) and bool(detail_sections))
+            )
+            if not has_multi_sheet_shape and not has_single_sheet_shape:
+                return False, "missing_fields:sheets"
+            return True, "ok"
+
+        return False, "invalid_kind"
 
     if artifact_type == "text/html":
         markdown_patterns = [

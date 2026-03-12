@@ -97,6 +97,7 @@ locals {
   agent_auth_public_url  = var.enable_custom_domains ? "https://${local.api_domain}:8893" : "http://${module.alb.alb_dns_name}:8893"
 
   runtime_env_base = {
+    ENVIRONMENT                                   = "production"
     AWS_REGION                                    = var.aws_region
     APP_VERSION                                   = trimspace(var.release_version) != "" ? trimspace(var.release_version) : var.image_tag
     APP_COMMIT                                    = trimspace(var.release_commit) != "" ? trimspace(var.release_commit) : var.image_tag
@@ -178,9 +179,9 @@ locals {
       environment = merge(local.runtime_env_base, {
         # Match local startup topology (single process hosts API + worker loops).
         APP_ROLE        = "all"
-        DB_POOL_SIZE    = "8"
-        DB_MAX_OVERFLOW = "8"
-        DB_POOL_TIMEOUT = "5"
+        DB_POOL_SIZE    = "30"
+        DB_MAX_OVERFLOW = "30"
+        DB_POOL_TIMEOUT = "30"
       })
       secrets = {
         EXA_API_KEY       = "${try(module.secrets_manager.secret_arns["backend/growth"], "")}:EXA_API_KEY::"
@@ -237,6 +238,8 @@ locals {
               WORKER_IDLE_TIMEOUT                    = "300"
               VNC_ENABLED                            = "false"
               DEFAULT_AGENT_MODEL                    = "minimax-m2.1"
+              BOOKKEEPER_AGENT_1_MODEL               = "zai-org/GLM-5"
+              BOOKKEEPER_AGENT_2_MODEL               = "zai-org/GLM-5"
               RUST_LOG                               = "info"
               AGENT_PING_SQLITE_PATH                 = "/tmp/agent-ping.sqlite"
               AGENT_PING_DATABASE_URL                = "sqlite:///tmp/agent-ping.sqlite"

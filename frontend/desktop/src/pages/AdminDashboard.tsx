@@ -1353,44 +1353,86 @@ export function AdminDashboard() {
     if (!confirmed) return;
 
     setDeletingSelected(true);
-    let deletedCount = 0;
-    const errors: string[] = [];
+    try {
+      const selectedIds = Array.from(selectedTaskIds);
+      const res = await apiClient.post(`/api/v1/admin/businesses/${businessId}/tasks/delete-selected`, {
+        task_ids: selectedIds,
+        hard_delete: hardDelete,
+        cascade: true,
+      });
 
-    let lastError: string | null = null;
-    for (const taskId of selectedTaskIds) {
-      try {
-        await apiClient.delete(`/api/v1/admin/businesses/${businessId}/tasks/${taskId}`, {
-          params: { hard_delete: hardDelete }
-        });
-        deletedCount++;
-      } catch (error: any) {
-        console.error(`Failed to delete task ${taskId}:`, error);
-        lastError = error.response?.data?.detail || error.message || 'Unknown error';
-        errors.push(taskId);
+      const deletedCount = Number(res.data?.deleted_count || 0);
+      const skippedCount = Array.isArray(res.data?.skipped_task_ids) ? res.data.skipped_task_ids.length : 0;
+
+      if (deletedCount > 0) {
+        addToast(`Deleted ${deletedCount} tasks successfully`, 'success');
+      } else {
+        addToast('No eligible tasks were deleted', 'info');
       }
-    }
+      if (skippedCount > 0) {
+        addToast(`Skipped ${skippedCount} tasks that were no longer eligible`, 'info');
+      }
 
-    if (deletedCount > 0) {
-      addToast(`Deleted ${deletedCount} tasks successfully`, 'success');
       setSelectedTaskIds(new Set());
       await fetchTasksList(businessId, taskStatusFilter || undefined);
       await fetchTaskStats(businessId);
       await fetchAdminData();
       await fetchWorkerOverview();
 
-      if (selectedBusiness) {
+      if (selectedBusiness && deletedCount > 0) {
         setSelectedBusiness({
           ...selectedBusiness,
-          task_count: selectedBusiness.task_count - deletedCount
+          task_count: Math.max(0, selectedBusiness.task_count - deletedCount)
         });
       }
-    }
+    } catch (error: any) {
+      const status = Number(error?.response?.status || 0);
+      const selectedIds = Array.from(selectedTaskIds);
 
-    if (errors.length > 0) {
-      addToast(`Failed to delete ${errors.length} tasks: ${lastError}`, 'error');
-    }
+      // Backward-compatibility fallback for older backends without delete-selected endpoint.
+      if ((status === 404 || status === 405) && selectedIds.length > 0) {
+        try {
+          let deletedCount = 0;
+          const chunkSize = 10;
+          for (let i = 0; i < selectedIds.length; i += chunkSize) {
+            const chunk = selectedIds.slice(i, i + chunkSize);
+            const results = await Promise.allSettled(
+              chunk.map((taskId) =>
+                apiClient.delete(`/api/v1/admin/businesses/${businessId}/tasks/${taskId}`, {
+                  params: { hard_delete: hardDelete },
+                })
+              )
+            );
+            deletedCount += results.filter((result) => result.status === 'fulfilled').length;
+          }
 
-    setDeletingSelected(false);
+          if (deletedCount > 0) {
+            addToast(`Deleted ${deletedCount} tasks successfully`, 'success');
+          } else {
+            addToast('No selected tasks were deleted', 'info');
+          }
+
+          setSelectedTaskIds(new Set());
+          await fetchTasksList(businessId, taskStatusFilter || undefined);
+          await fetchTaskStats(businessId);
+          await fetchAdminData();
+          await fetchWorkerOverview();
+
+          if (selectedBusiness && deletedCount > 0) {
+            setSelectedBusiness({
+              ...selectedBusiness,
+              task_count: Math.max(0, selectedBusiness.task_count - deletedCount)
+            });
+          }
+        } catch (fallbackError: any) {
+          addToast(fallbackError.response?.data?.detail || 'Failed to delete selected tasks', 'error');
+        }
+      } else {
+        addToast(error.response?.data?.detail || 'Failed to delete selected tasks', 'error');
+      }
+    } finally {
+      setDeletingSelected(false);
+    }
   };
 
   // Toggle task selection

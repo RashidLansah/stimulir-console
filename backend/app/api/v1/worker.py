@@ -3203,7 +3203,6 @@ async def stream_worker_status(
     token: str,  # Token via query param since EventSource doesn't support headers
     business_profile_id: UUID = Query(...),
     x_business_profile_id: Optional[str] = Header(default=None, alias="X-Business-Profile-Id"),
-    db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user_from_token),
 ):
     """
@@ -3212,17 +3211,18 @@ async def stream_worker_status(
 
     Note: Uses token query param because EventSource API doesn't support custom headers.
     """
-    scope = await resolve_authorized_business_scope(
-        db=db,
-        current_user=current_user,
-        request=request,
-        x_business_profile_id=x_business_profile_id,
-        required=True,
-        context="worker status stream",
-    )
-    if scope is None:
-        raise HTTPException(status_code=500, detail="Missing business scope")
-    resolved_business_profile_id = scope.business_profile_id
+    async with get_async_session() as auth_db:
+        scope = await resolve_authorized_business_scope(
+            db=auth_db,
+            current_user=current_user,
+            request=request,
+            x_business_profile_id=x_business_profile_id,
+            required=True,
+            context="worker status stream",
+        )
+        if scope is None:
+            raise HTTPException(status_code=500, detail="Missing business scope")
+        resolved_business_profile_id = scope.business_profile_id
 
     async def event_generator() -> AsyncGenerator[str, None]:
         last_data = None
@@ -3232,9 +3232,8 @@ async def stream_worker_status(
                 break
 
             try:
-                # Get fresh db session for each iteration
-                from app.core.database import async_session_maker
-                async with async_session_maker() as session:
+                # Get fresh db session for each iteration and release it immediately.
+                async with get_async_session() as session:
                     data = await get_status_data(session, resolved_business_profile_id)
 
                     # Only send if data changed
@@ -3248,7 +3247,7 @@ async def stream_worker_status(
             except Exception as e:
                 yield f"data: {json.dumps({'error': str(e)})}\n\n"
 
-            await asyncio.sleep(2)  # Update every 2 seconds
+            await asyncio.sleep(5)  # Update every 5 seconds
 
     return StreamingResponse(
         event_generator(),
@@ -3617,24 +3616,24 @@ async def bookkeeper_status_stream(
     request: Request,
     business_profile_id: UUID = Query(...),
     x_business_profile_id: Optional[str] = Header(default=None, alias="X-Business-Profile-Id"),
-    db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user)
 ):
     """SSE stream for real-time bookkeeper status updates.
 
     Streams counts of pending and executing tasks every 2 seconds.
     """
-    scope = await resolve_authorized_business_scope(
-        db=db,
-        current_user=current_user,
-        request=request,
-        x_business_profile_id=x_business_profile_id,
-        required=True,
-        context="worker bookkeeper status stream",
-    )
-    if scope is None:
-        raise HTTPException(status_code=500, detail="Missing business scope")
-    resolved_business_profile_id = scope.business_profile_id
+    async with get_async_session() as auth_db:
+        scope = await resolve_authorized_business_scope(
+            db=auth_db,
+            current_user=current_user,
+            request=request,
+            x_business_profile_id=x_business_profile_id,
+            required=True,
+            context="worker bookkeeper status stream",
+        )
+        if scope is None:
+            raise HTTPException(status_code=500, detail="Missing business scope")
+        resolved_business_profile_id = scope.business_profile_id
 
     async def event_generator():
         while True:
@@ -3695,7 +3694,7 @@ async def bookkeeper_status_stream(
             except Exception as e:
                 yield f"data: {json.dumps({'error': str(e)})}\n\n"
 
-            await asyncio.sleep(2)  # Poll every 2 seconds
+            await asyncio.sleep(5)  # Poll every 5 seconds
 
     return StreamingResponse(
         event_generator(),

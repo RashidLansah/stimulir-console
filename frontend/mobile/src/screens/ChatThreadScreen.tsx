@@ -43,6 +43,7 @@ import type { Task } from '../types/api';
 import { mapGrowthBoardCardToTask, mapLeadToGrowthBoardCard, mapSignalToGrowthBoardCard } from '../lib/growth-board-mapper';
 import { useBusinessAiAccess } from '../hooks/useBusinessAiAccess';
 import { FinanceArtifactPanel, isFinanceArtifact } from '../components/mobile/FinanceArtifactPanel';
+import { GridArtifactPanel, isGridArtifact } from '../components/mobile/GridArtifactPanel';
 
 type Nav = NativeStackNavigationProp<RootStackParamList>;
 
@@ -1259,6 +1260,15 @@ export function ChatThreadScreen() {
                             >
                               <FinanceArtifactPanel artifact={artifact} compact />
                             </TouchableOpacity>
+                          ) : isGridArtifact(artifact) ? (
+                            <TouchableOpacity
+                              key={`${msg.id}-${artifact.identifier}-${idx}`}
+                              style={styles.inlineFinanceArtifactCard}
+                              onPress={() => setOpenArtifact(artifact)}
+                              activeOpacity={0.92}
+                            >
+                              <GridArtifactPanel artifact={artifact} compact />
+                            </TouchableOpacity>
                           ) : (
                             <TouchableOpacity
                               key={`${msg.id}-${artifact.identifier}-${idx}`}
@@ -1454,6 +1464,10 @@ export function ChatThreadScreen() {
                 {openArtifact && isFinanceArtifact(openArtifact) ? (
                   <ScrollView style={styles.artifactModalScroll} contentContainerStyle={styles.artifactModalBody}>
                     <FinanceArtifactPanel artifact={openArtifact} />
+                  </ScrollView>
+                ) : openArtifact && isGridArtifact(openArtifact) ? (
+                  <ScrollView style={styles.artifactModalScroll} contentContainerStyle={styles.artifactModalBody}>
+                    <GridArtifactPanel artifact={openArtifact} />
                   </ScrollView>
                 ) : openArtifact?.type === 'text/markdown' ? (
                   <ScrollView style={styles.artifactModalScroll} contentContainerStyle={styles.artifactModalBody}>

@@ -361,7 +361,7 @@ export function useMobileTasks({ opsDomain, viewMode }: { opsDomain: OpsDomain; 
     const params = new URLSearchParams({
       business_profile_id: activeProfile.id,
       token: session.access_token,
-      poll_interval_ms: '1400',
+      poll_interval_ms: '3000',
     });
     const stream = new EventSource(`${API_URL}/api/v1/tasks/events?${params.toString()}`);
     let timer: number | null = null;

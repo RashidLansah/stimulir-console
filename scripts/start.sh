@@ -136,6 +136,9 @@ verify_oauth_secret_coverage() {
     if ! printf '%s' "$raw_ids" | grep -Eq 'backend/mail'; then
         log_warn "AWS_SECRETS_MANAGER_SECRET_IDS does not include backend/mail; mail OAuth client IDs will not load"
     fi
+    if ! printf '%s' "$raw_ids" | grep -Eq 'backend/finance'; then
+        log_warn "AWS_SECRETS_MANAGER_SECRET_IDS does not include backend/finance; Attio/Stripe OAuth client IDs and Voice agent settings will not load"
+    fi
 
     if is_placeholder_value "${MICROSOFT_CLIENT_ID:-}"; then
         log_warn "MICROSOFT_CLIENT_ID is placeholder/empty; Outlook OAuth will fail"
@@ -148,6 +151,15 @@ verify_oauth_secret_coverage() {
     fi
     if is_placeholder_value "${FREE_AGENT_CLIENT_ID:-}"; then
         log_warn "FREE_AGENT_CLIENT_ID is placeholder/empty; FreeAgent OAuth will fail"
+    fi
+    if is_placeholder_value "${ATTIO_OAUTH_CLIENT_ID:-}"; then
+        log_warn "ATTIO_OAUTH_CLIENT_ID is placeholder/empty; Attio OAuth will fail"
+    fi
+    if is_placeholder_value "${STRIPE_CONNECT_CLIENT_ID:-}"; then
+        log_warn "STRIPE_CONNECT_CLIENT_ID is placeholder/empty; Stripe Connect OAuth will fail"
+    fi
+    if is_placeholder_value "${VOICE_AGENT_API_BASE_URL:-}"; then
+        log_warn "VOICE_AGENT_API_BASE_URL is placeholder/empty; Voice Mode session bootstrap will fail"
     fi
 }
 
@@ -478,6 +490,11 @@ load_env() {
         export VITE_WS_URL="ws://localhost:${BACKEND_PORT}/ws"
     fi
 
+    if [ -z "${VOICE_AGENT_API_BASE_URL:-}" ]; then
+        export VOICE_AGENT_API_BASE_URL="http://host.docker.internal:4040"
+        log_info "Defaulting VOICE_AGENT_API_BASE_URL=${VOICE_AGENT_API_BASE_URL}"
+    fi
+
     if is_true "${USE_AWS_SECRETS_MANAGER:-false}" && [ -n "${HYBRIE_API_KEY:-}" ]; then
         persist_env_key "$PROJECT_ROOT/.env" "HYBRIE_API_KEY" "$HYBRIE_API_KEY"
         persist_env_key "$PROJECT_ROOT/backend/.env" "HYBRIE_API_KEY" "$HYBRIE_API_KEY"
@@ -491,6 +508,32 @@ load_env() {
             exit 1
         fi
         log_warn "HYBRIE_API_KEY is not set in backend/.env"
+    fi
+
+    if is_true "${USE_AWS_SECRETS_MANAGER:-false}"; then
+        # Persist host-hydrated auth/voice keys because container-side AWS lookup is disabled by default.
+        local persisted_any=false
+        for key in \
+            ATTIO_OAUTH_CLIENT_ID \
+            ATTIO_OAUTH_CLIENT_SECRET \
+            ATTIO_OAUTH_SCOPES \
+            STRIPE_CONNECT_CLIENT_ID \
+            STRIPE_CONNECT_CLIENT_SECRET \
+            STRIPE_CONNECT_SECRET_API_KEY \
+            STRIPE_CONNECT_SCOPES \
+            VOICE_AGENT_API_BASE_URL \
+            VOICE_AGENT_API_KEY
+        do
+            value="${!key:-}"
+            if [ -n "$value" ]; then
+                persist_env_key "$PROJECT_ROOT/.env" "$key" "$value"
+                persist_env_key "$PROJECT_ROOT/backend/.env" "$key" "$value"
+                persisted_any=true
+            fi
+        done
+        if [ "$persisted_any" = true ]; then
+            log_info "Persisted hydrated finance OAuth + voice runtime keys into local env files for restart safety"
+        fi
     fi
 
     # In local runs we hydrate secrets on the host before compose starts.

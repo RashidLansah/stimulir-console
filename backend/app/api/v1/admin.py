@@ -4156,6 +4156,25 @@ class BulkDeleteTasksResponse(BaseModel):
     business_name: str
 
 
+class DeleteSelectedTasksRequest(BaseModel):
+    """Request for deleting specific task IDs."""
+    task_ids: List[uuid.UUID] = Field(default_factory=list, description="Task IDs to delete")
+    hard_delete: bool = Field(False, description="If true, permanently delete. If false, soft delete.")
+    cascade: bool = Field(True, description="Delete directly related source/child tasks.")
+
+
+class DeleteSelectedTasksResponse(BaseModel):
+    """Response from selected-task deletion."""
+    success: bool
+    requested_count: int
+    deleted_count: int
+    hard_deleted: bool
+    message: str
+    deleted_task_ids: List[str]
+    skipped_task_ids: List[str]
+    cascade_deleted_ids: List[str]
+
+
 class PurgeSoftDeletedTasksResponse(BaseModel):
     """Response from purging soft-deleted tasks"""
     success: bool
@@ -4217,6 +4236,7 @@ async def _cleanup_finance_documents_for_tasks(
     *,
     task_ids: List[uuid.UUID],
     business_profile_id: Optional[uuid.UUID],
+    prune_orphans: bool = True,
 ) -> Dict[str, int]:
     from app.models.finance_documents import FinanceDocument
 
@@ -4314,7 +4334,7 @@ async def _cleanup_finance_documents_for_tasks(
                 docs_unlinked += 1
 
     orphan_docs_deleted = 0
-    if business_profile_id:
+    if business_profile_id and prune_orphans:
         orphan_docs_res = await db.execute(
             select(FinanceDocument).where(
                 FinanceDocument.business_profile_id == business_profile_id,
@@ -4359,6 +4379,7 @@ async def _hard_delete_tasks_with_cleanup(
     task_ids: List[uuid.UUID],
     *,
     business_profile_id: Optional[uuid.UUID] = None,
+    prune_orphans: bool = True,
 ) -> Dict[str, int]:
     from app.models.notification import Notification
     from app.models.notification_delivery import NotificationDeliveryAttempt, NotificationOutbox
@@ -4465,6 +4486,7 @@ async def _hard_delete_tasks_with_cleanup(
             db,
             task_ids=task_ids,
             business_profile_id=business_profile_id,
+            prune_orphans=prune_orphans,
         )
         documents_deleted = int(doc_cleanup.get("documents_deleted", 0))
         documents_unlinked = int(doc_cleanup.get("documents_unlinked", 0))
@@ -4568,6 +4590,9 @@ async def admin_bulk_delete_tasks(
             db,
             task_ids,
             business_profile_id=business_id,
+            # Bulk operations can involve many rows; keep request latency bounded.
+            # Orphan sweeps are handled by dedicated purge/admin maintenance flows.
+            prune_orphans=False,
         )
         recordings_deleted = cleanup_counts["recordings_deleted"]
         traces_deleted = cleanup_counts["traces_deleted"]
@@ -4580,6 +4605,8 @@ async def admin_bulk_delete_tasks(
             db,
             task_ids=task_ids,
             business_profile_id=business_id,
+            # Keep bulk soft-delete responsive; defer global orphan pruning.
+            prune_orphans=False,
         )
         documents_deleted = doc_cleanup["documents_deleted"]
         documents_unlinked = doc_cleanup["documents_unlinked"]
@@ -4800,6 +4827,182 @@ async def admin_list_business_tasks(
     ]
 
 
+@router.post("/businesses/{business_id}/tasks/delete-selected", response_model=DeleteSelectedTasksResponse)
+async def admin_delete_selected_tasks(
+    business_id: uuid.UUID,
+    request: DeleteSelectedTasksRequest,
+    req: Request = None,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(superadmin_only),
+):
+    """
+    Delete a selected set of tasks for a business profile in a single request.
+
+    This endpoint is designed for admin UI multi-select deletion so the client
+    does not need to issue one HTTP request per task.
+    """
+    requested_ids = list(dict.fromkeys(request.task_ids))
+    if not requested_ids:
+        raise HTTPException(status_code=400, detail="No task IDs provided")
+
+    # Verify business exists
+    biz_result = await db.execute(select(BusinessProfile).where(BusinessProfile.id == business_id))
+    business = biz_result.scalar_one_or_none()
+    if not business:
+        raise HTTPException(status_code=404, detail="Business profile not found")
+
+    # Load only tasks eligible for admin worker cleanup scope.
+    eligible_result = await db.execute(
+        select(Task).where(
+            Task.id.in_(requested_ids),
+            Task.business_profile_id == business_id,
+            Task.deleted_at.is_(None),
+            Task.status != TaskStatus.COMPLETED.value,
+            ~and_(
+                Task.task_type == TaskType.BANK_TRANSACTION.value,
+                Task.status == TaskStatus.COMPLETED.value,
+            ),
+        )
+    )
+    eligible_tasks = eligible_result.scalars().all()
+    eligible_ids: set[uuid.UUID] = {task.id for task in eligible_tasks}
+
+    skipped_task_ids = [str(task_id) for task_id in requested_ids if task_id not in eligible_ids]
+    if not eligible_ids:
+        return DeleteSelectedTasksResponse(
+            success=True,
+            requested_count=len(requested_ids),
+            deleted_count=0,
+            hard_deleted=request.hard_delete,
+            message="No eligible tasks found for deletion",
+            deleted_task_ids=[],
+            skipped_task_ids=skipped_task_ids,
+            cascade_deleted_ids=[],
+        )
+
+    ids_to_delete: set[uuid.UUID] = set(eligible_ids)
+    cascade_deleted_ids: set[str] = set()
+
+    if request.cascade:
+        # Reconciliation -> source bank transaction
+        source_ids = {
+            task.source_task_id
+            for task in eligible_tasks
+            if task.task_type == TaskType.RECONCILIATION.value and task.source_task_id
+        }
+        if source_ids:
+            source_result = await db.execute(
+                select(Task.id).where(
+                    Task.id.in_(source_ids),
+                    Task.business_profile_id == business_id,
+                    Task.deleted_at.is_(None),
+                )
+            )
+            for source_id in source_result.scalars().all():
+                if source_id not in ids_to_delete:
+                    cascade_deleted_ids.add(str(source_id))
+                ids_to_delete.add(source_id)
+
+        # Bank transaction -> child reconciliations
+        bank_task_ids = {
+            task.id
+            for task in eligible_tasks
+            if task.task_type == TaskType.BANK_TRANSACTION.value
+        }
+        if bank_task_ids:
+            child_result = await db.execute(
+                select(Task.id).where(
+                    Task.source_task_id.in_(bank_task_ids),
+                    Task.business_profile_id == business_id,
+                    Task.deleted_at.is_(None),
+                )
+            )
+            for child_id in child_result.scalars().all():
+                if child_id not in ids_to_delete:
+                    cascade_deleted_ids.add(str(child_id))
+                ids_to_delete.add(child_id)
+
+    task_ids_to_delete = list(ids_to_delete)
+
+    recordings_deleted = 0
+    traces_deleted = 0
+    notifications_deleted = 0
+    documents_deleted = 0
+    documents_unlinked = 0
+    orphan_documents_deleted = 0
+
+    if request.hard_delete:
+        cleanup_counts = await _hard_delete_tasks_with_cleanup(
+            db,
+            task_ids_to_delete,
+            business_profile_id=business_id,
+            # Keep selected-delete fast in large batches; orphan pruning is deferred.
+            prune_orphans=False,
+        )
+        recordings_deleted = cleanup_counts["recordings_deleted"]
+        traces_deleted = cleanup_counts["traces_deleted"]
+        notifications_deleted = cleanup_counts["notifications_deleted"]
+        documents_deleted = cleanup_counts.get("documents_deleted", 0)
+        documents_unlinked = cleanup_counts.get("documents_unlinked", 0)
+        orphan_documents_deleted = cleanup_counts.get("orphan_documents_deleted", 0)
+    else:
+        doc_cleanup = await _cleanup_finance_documents_for_tasks(
+            db,
+            task_ids=task_ids_to_delete,
+            business_profile_id=business_id,
+            # Keep selected soft-delete fast in large batches; orphan pruning is deferred.
+            prune_orphans=False,
+        )
+        documents_deleted = doc_cleanup["documents_deleted"]
+        documents_unlinked = doc_cleanup["documents_unlinked"]
+        orphan_documents_deleted = doc_cleanup["orphan_documents_deleted"]
+
+        await db.execute(
+            Task.__table__.update()
+            .where(Task.id.in_(task_ids_to_delete))
+            .values(deleted_at=datetime.utcnow())
+        )
+
+    audit_log = IntegrationAuditLog(
+        business_profile_id=business_id,
+        user_id=admin.id,
+        action="admin_delete_selected_tasks",
+        provider=None,
+        connection_id=None,
+        details={
+            "requested_count": len(requested_ids),
+            "eligible_count": len(eligible_ids),
+            "deleted_count": len(task_ids_to_delete),
+            "hard_delete": request.hard_delete,
+            "cascade": request.cascade,
+            "cascade_deleted_ids": sorted(cascade_deleted_ids),
+            "skipped_task_ids": skipped_task_ids,
+            "recordings_deleted": recordings_deleted,
+            "traces_deleted": traces_deleted,
+            "notifications_deleted": notifications_deleted,
+            "documents_deleted": documents_deleted,
+            "documents_unlinked": documents_unlinked,
+            "orphan_documents_deleted": orphan_documents_deleted,
+        },
+        ip_address=req.client.host if req and req.client else None,
+        is_admin_action=True,
+    )
+    db.add(audit_log)
+    await db.commit()
+
+    delete_type = "permanently deleted" if request.hard_delete else "soft deleted"
+    return DeleteSelectedTasksResponse(
+        success=True,
+        requested_count=len(requested_ids),
+        deleted_count=len(task_ids_to_delete),
+        hard_deleted=request.hard_delete,
+        message=f"Successfully {delete_type} {len(task_ids_to_delete)} tasks",
+        deleted_task_ids=[str(task_id) for task_id in task_ids_to_delete],
+        skipped_task_ids=skipped_task_ids,
+        cascade_deleted_ids=sorted(cascade_deleted_ids),
+    )
+
+
 @router.delete("/businesses/{business_id}/tasks/{task_id}")
 async def admin_delete_single_task(
     business_id: uuid.UUID,
@@ -4881,6 +5084,9 @@ async def admin_delete_single_task(
             db,
             task_ids_to_delete,
             business_profile_id=business_id,
+            # Single-item delete endpoint may be called in bursts from older UIs.
+            # Skip global orphan sweep here to keep latency bounded per request.
+            prune_orphans=False,
         )
         recordings_deleted = cleanup_counts["recordings_deleted"]
         traces_deleted = cleanup_counts["traces_deleted"]
@@ -4893,6 +5099,8 @@ async def admin_delete_single_task(
             db,
             task_ids=task_ids_to_delete,
             business_profile_id=business_id,
+            # Keep single soft-delete fast; orphan cleanup is handled by bulk/purge paths.
+            prune_orphans=False,
         )
         documents_deleted = doc_cleanup["documents_deleted"]
         documents_unlinked = doc_cleanup["documents_unlinked"]
