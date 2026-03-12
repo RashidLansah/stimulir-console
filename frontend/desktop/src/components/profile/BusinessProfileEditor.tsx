@@ -6,6 +6,7 @@ import { useToast } from '@/components/ui/toaster';
 import { useAppDialog } from '@/components/ui/app-dialog';
 import { Badge } from '@/components/ui/badge';
 import { useAuth } from '@/lib/auth/auth-context';
+import { StimulirLogo } from '@/components/brand/StimulirLogo';
 import {
   X,
   Save,
@@ -16,8 +17,6 @@ import {
   TrendingUp,
   Plus,
   Trash2,
-  Edit2,
-  ChevronDown,
   ChevronRight,
   AlertCircle,
   Mail,
@@ -29,7 +28,21 @@ import {
   Clock
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { FinanceOAuthConnection, PROVIDER_ICONS, Integration, Provider } from '@/lib/types/integration';
+import {
+  FinanceOAuthConnection,
+  LedgerAccountRecord,
+  LedgerLiquiditySourceRecord,
+  LedgerOverview,
+  LedgerJournalEntryRecord,
+  LedgerJournalProposalRecord,
+  LedgerSourceObjectRecord,
+  LedgerTaxCodeRecord,
+  LedgerVatPeriodRecord,
+  LedgerVatReturnRecord,
+  PROVIDER_ICONS,
+  Integration,
+  Provider,
+} from '@/lib/types/integration';
 import { getToolsIntendedForOpsDomain, type IntendedToolTag, type OpsDomain } from '@/lib/context-studio/intended-tools';
 import { storeReturnTo } from '@/lib/navigation/continuity';
 import { useScopeStore } from '@/lib/stores/scope-store';
@@ -72,6 +85,29 @@ interface McpConfig {
   last_error?: string | null;
   updated_at?: string | null;
 }
+
+type LedgerDrilldownKey =
+  | 'accounts'
+  | 'liquiditySources'
+  | 'taxCodes'
+  | 'journals'
+  | 'pendingProposals'
+  | 'vatPeriods'
+  | 'draftVatReturns'
+  | 'sourceObjects'
+  | 'proposals';
+
+type LedgerDrilldownItemsMap = {
+  accounts: LedgerAccountRecord[];
+  liquiditySources: LedgerLiquiditySourceRecord[];
+  taxCodes: LedgerTaxCodeRecord[];
+  journals: LedgerJournalEntryRecord[];
+  pendingProposals: LedgerJournalProposalRecord[];
+  vatPeriods: LedgerVatPeriodRecord[];
+  draftVatReturns: LedgerVatReturnRecord[];
+  sourceObjects: LedgerSourceObjectRecord[];
+  proposals: LedgerJournalProposalRecord[];
+};
 
 interface PlatformProviderToggleState {
   provider: string;
@@ -190,6 +226,102 @@ const BUSINESS_OPS_PROVIDER_META: Record<
   },
 };
 
+const LEDGER_SECTION_META: Record<
+  LedgerDrilldownKey,
+  {
+    label: string;
+    title: string;
+    emptyText: string;
+    endpoint: string;
+    params?: Record<string, string | number>;
+  }
+> = {
+  accounts: {
+    label: 'Accounts',
+    title: 'Ledger Accounts',
+    emptyText: 'No ledger accounts available yet.',
+    endpoint: '/api/v1/ledger/accounts',
+  },
+  liquiditySources: {
+    label: 'Liquidity Sources',
+    title: 'Linked Bank and Clearing Sources',
+    emptyText: 'No linked bank or clearing sources are available yet.',
+    endpoint: '/api/v1/ledger/liquidity-sources',
+  },
+  taxCodes: {
+    label: 'Tax Codes',
+    title: 'Tax Codes',
+    emptyText: 'No tax codes available yet.',
+    endpoint: '/api/v1/ledger/tax-codes',
+  },
+  journals: {
+    label: 'Journals',
+    title: 'Journal Entries',
+    emptyText: 'No journal entries have been posted yet.',
+    endpoint: '/api/v1/ledger/journal-entries',
+    params: { limit: 50 },
+  },
+  pendingProposals: {
+    label: 'Pending Review',
+    title: 'Pending Journal Proposals',
+    emptyText: 'No journal proposals are waiting for review.',
+    endpoint: '/api/v1/ledger/journal-proposals',
+    params: { status: 'pending' },
+  },
+  vatPeriods: {
+    label: 'VAT Periods',
+    title: 'VAT Periods',
+    emptyText: 'No VAT periods available yet.',
+    endpoint: '/api/v1/ledger/vat-periods',
+  },
+  draftVatReturns: {
+    label: 'Draft VAT Returns',
+    title: 'Draft VAT Returns',
+    emptyText: 'No draft VAT returns available yet.',
+    endpoint: '/api/v1/ledger/vat-returns',
+    params: { status: 'draft', limit: 50 },
+  },
+  sourceObjects: {
+    label: 'Source Objects',
+    title: 'Source Objects',
+    emptyText: 'No source objects have been ingested yet.',
+    endpoint: '/api/v1/ledger/source-objects',
+    params: { limit: 50 },
+  },
+  proposals: {
+    label: 'Proposals',
+    title: 'Journal Proposals',
+    emptyText: 'No journal proposals available yet.',
+    endpoint: '/api/v1/ledger/journal-proposals',
+    params: { limit: 50 },
+  },
+};
+
+function formatLedgerDate(value?: string | null): string {
+  if (!value) return 'No date';
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) return 'No date';
+  return parsed.toLocaleDateString();
+}
+
+function formatLedgerAmount(value?: number | null, currency?: string | null): string {
+  if (value === null || value === undefined) return '-';
+  const amount = Number(value ?? 0);
+  if (!Number.isFinite(amount)) return '-';
+  if (currency) {
+    try {
+      return new Intl.NumberFormat(undefined, {
+        style: 'currency',
+        currency,
+        maximumFractionDigits: 2,
+      }).format(amount);
+    } catch {
+      return `${currency} ${amount.toFixed(2)}`;
+    }
+  }
+  return amount.toFixed(2);
+}
+
 function MailProviderLogo({ provider }: { provider: MailProvider }) {
   if (provider === 'outlook') {
     return (
@@ -222,6 +354,7 @@ function BusinessOpsProviderLogo({ provider }: { provider: BusinessOpsProvider }
 interface BusinessProfileEditorProps {
   profile: BusinessProfile | null;
   onSave: (profile: Partial<BusinessProfile>) => Promise<void>;
+  onIntegrationChange?: (profileId: string) => Promise<void> | void;
   onClose: () => void;
   isCreating?: boolean;
   initialTab?: 'general' | 'vendors' | 'workflows' | 'patterns' | 'team' | 'integrations';
@@ -293,6 +426,7 @@ function McpProviderLogo({ provider }: { provider: McpProvider }) {
 export function BusinessProfileEditor({
   profile,
   onSave,
+  onIntegrationChange,
   onClose,
   isCreating,
   initialTab,
@@ -316,6 +450,15 @@ export function BusinessProfileEditor({
   // Integration state
   const [providers, setProviders] = useState<Provider[]>([]);
   const [accountingIntegrations, setAccountingIntegrations] = useState<Integration[]>([]);
+  const [ledgerOverview, setLedgerOverview] = useState<LedgerOverview | null>(null);
+  const [ledgerExpanded, setLedgerExpanded] = useState(false);
+  const [loadingLedgerOverview, setLoadingLedgerOverview] = useState(false);
+  const [togglingLedgerConnection, setTogglingLedgerConnection] = useState(false);
+  const [activeLedgerSection, setActiveLedgerSection] = useState<LedgerDrilldownKey | null>(null);
+  const [loadingLedgerSection, setLoadingLedgerSection] = useState(false);
+  const [ledgerSectionData, setLedgerSectionData] = useState<Partial<LedgerDrilldownItemsMap>>({});
+  const [importingLiquiditySources, setImportingLiquiditySources] = useState(false);
+  const [savingLiquiditySourceId, setSavingLiquiditySourceId] = useState<string | null>(null);
   const [businessOpsIntegrations, setBusinessOpsIntegrations] = useState<FinanceOAuthConnection[]>([]);
   const [loadingIntegration, setLoadingIntegration] = useState(false);
   const [platformProviderToggles, setPlatformProviderToggles] = useState<Record<string, PlatformProviderToggleState>>({});
@@ -492,6 +635,9 @@ export function BusinessProfileEditor({
   useEffect(() => {
     setFormData(initialFormData);
     setNewVendor({ name: '', category: '' });
+    setLedgerExpanded(false);
+    setActiveLedgerSection(null);
+    setLedgerSectionData({});
   }, [initialFormData]);
 
   const profileSettingsDirty =
@@ -552,6 +698,125 @@ export function BusinessProfileEditor({
       return [];
     }
   }, [profile?.id]);
+
+  const fetchLedgerOverview = useCallback(async (): Promise<LedgerOverview | null> => {
+    const nextProfileId = profile?.id;
+    if (!nextProfileId) {
+      setLedgerOverview(null);
+      return null;
+    }
+    setLoadingLedgerOverview(true);
+    try {
+      const response = await apiClient.get('/api/v1/ledger/overview', {
+        params: { business_profile_id: nextProfileId },
+      });
+      const next = response.data as LedgerOverview;
+      setLedgerOverview(next);
+      return next;
+    } catch (error) {
+      console.error('Failed to fetch ledger overview:', error);
+      setLedgerOverview(null);
+      return null;
+    } finally {
+      setLoadingLedgerOverview(false);
+    }
+  }, [profile?.id]);
+
+  const ledgerLiquidityAccountOptions = useMemo(() => {
+    const accounts = ledgerSectionData.accounts || [];
+    return accounts.filter((row) => row.account_type === 'asset' || row.account_type === 'liability');
+  }, [ledgerSectionData.accounts]);
+
+  const fetchLedgerSection = useCallback(async (
+    key: LedgerDrilldownKey,
+    force = false,
+  ): Promise<void> => {
+    const nextProfileId = profile?.id;
+    if (!nextProfileId) return;
+    if (!force && ledgerSectionData[key]) return;
+    const meta = LEDGER_SECTION_META[key];
+    setLoadingLedgerSection(true);
+    try {
+      const response = await apiClient.get(meta.endpoint, {
+        params: {
+          business_profile_id: nextProfileId,
+          ...(meta.params || {}),
+        },
+      });
+      const rows = Array.isArray(response.data) ? response.data : [];
+      setLedgerSectionData((prev) => ({
+        ...prev,
+        [key]: rows as LedgerDrilldownItemsMap[typeof key],
+      }));
+    } catch (error) {
+      console.error(`Failed to fetch ledger section ${key}:`, error);
+      addToast(`Failed to load ${meta.label.toLowerCase()}`, 'error');
+    } finally {
+      setLoadingLedgerSection(false);
+    }
+  }, [addToast, ledgerSectionData, profile?.id]);
+
+  const handleOpenLedgerSection = useCallback(async (key: LedgerDrilldownKey) => {
+    if (activeLedgerSection === key) {
+      setActiveLedgerSection(null);
+      return;
+    }
+    setActiveLedgerSection(key);
+    if (key === 'liquiditySources') {
+      await fetchLedgerSection('accounts');
+    }
+    await fetchLedgerSection(key);
+  }, [activeLedgerSection, fetchLedgerSection]);
+
+  const handleImportLiquiditySources = useCallback(async () => {
+    if (!profile?.id) return;
+    setImportingLiquiditySources(true);
+    try {
+      await apiClient.post('/api/v1/ledger/liquidity-sources/import', {
+        business_profile_id: profile.id,
+        providers: ['truelayer', 'stripe'],
+      });
+      await fetchLedgerOverview();
+      await fetchLedgerSection('accounts', true);
+      await fetchLedgerSection('liquiditySources', true);
+      addToast('Bank and Stripe sources imported into the ledger', 'success');
+    } catch (error: any) {
+      const detail = error?.response?.data?.detail || 'Failed to import liquidity sources';
+      addToast(String(detail), 'error');
+    } finally {
+      setImportingLiquiditySources(false);
+    }
+  }, [addToast, fetchLedgerOverview, fetchLedgerSection, profile?.id]);
+
+  const handleSaveLiquidityMapping = useCallback(async (
+    source: LedgerLiquiditySourceRecord,
+    accountId: string,
+  ) => {
+    if (!profile?.id || !accountId) return;
+    setSavingLiquiditySourceId(source.id);
+    try {
+      await apiClient.post('/api/v1/ledger/account-mappings', {
+        business_profile_id: profile.id,
+        provider: source.provider,
+        account_id: accountId,
+        external_account_id: source.external_account_id,
+        external_code: source.external_code,
+        external_name: source.display_name,
+        metadata: {
+          source_kind: source.source_kind,
+          provider_label: source.provider_label,
+        },
+      });
+      await fetchLedgerOverview();
+      await fetchLedgerSection('liquiditySources', true);
+      addToast(`Linked ${source.display_name} to the ledger`, 'success');
+    } catch (error: any) {
+      const detail = error?.response?.data?.detail || 'Failed to save liquidity mapping';
+      addToast(String(detail), 'error');
+    } finally {
+      setSavingLiquiditySourceId(null);
+    }
+  }, [addToast, fetchLedgerOverview, fetchLedgerSection, profile?.id]);
 
   const fetchAuditSettings = useCallback(async () => {
     if (!profile?.id || isCreating) return;
@@ -898,6 +1163,7 @@ export function BusinessProfileEditor({
         lastIntegrationsFetchProfileRef.current = profileId;
         fetchCurrentMemberRole();
         fetchIntegrationData();
+        fetchLedgerOverview();
         fetchBusinessOpsIntegrations();
         if (isOverlord) {
           fetchMcpIntegrations();
@@ -924,6 +1190,7 @@ export function BusinessProfileEditor({
     fetchBusinessOpsIntegrations,
     fetchCurrentMemberRole,
     fetchIntegrationData,
+    fetchLedgerOverview,
     fetchMcpIntegrations,
     profileId,
   ]);
@@ -1188,6 +1455,54 @@ export function BusinessProfileEditor({
       addToast('Integration disconnected', 'success');
     } catch (error) {
       addToast('Failed to disconnect', 'error');
+    }
+  };
+
+  const handleConnectLedger = async () => {
+    if (!profile?.id) return;
+    setTogglingLedgerConnection(true);
+    try {
+      await apiClient.post('/api/v1/ledger/connect', {
+        business_profile_id: profile.id,
+      });
+      setLedgerSectionData({});
+      await fetchLedgerOverview();
+      await onIntegrationChange?.(profile.id);
+      setLedgerExpanded(true);
+      addToast('Stimulir Ledger connected', 'success');
+    } catch (error: any) {
+      const detail = error?.response?.data?.detail || 'Failed to connect Stimulir Ledger';
+      addToast(String(detail), 'error');
+    } finally {
+      setTogglingLedgerConnection(false);
+    }
+  };
+
+  const handleDisconnectLedger = async () => {
+    if (!profile?.id) return;
+    const shouldDisconnect = await confirm({
+      title: 'Disconnect Stimulir Ledger',
+      message: 'Disconnecting Stimulir Ledger turns off the business-scoped ledger connection but keeps historical ledger data intact.',
+      confirmText: 'Disconnect',
+      destructive: true,
+    });
+    if (!shouldDisconnect) return;
+
+    setTogglingLedgerConnection(true);
+    try {
+      await apiClient.post('/api/v1/ledger/disconnect', {
+        business_profile_id: profile.id,
+      });
+      setActiveLedgerSection(null);
+      await fetchLedgerOverview();
+      await onIntegrationChange?.(profile.id);
+      setLedgerExpanded(false);
+      addToast('Stimulir Ledger disconnected', 'success');
+    } catch (error: any) {
+      const detail = error?.response?.data?.detail || 'Failed to disconnect Stimulir Ledger';
+      addToast(String(detail), 'error');
+    } finally {
+      setTogglingLedgerConnection(false);
     }
   };
 
@@ -1987,9 +2302,510 @@ export function BusinessProfileEditor({
     return provider.key === 'truelayer' || source === 'truelayer';
   });
 
+  const renderLedgerSectionContent = () => {
+    if (!activeLedgerSection) return null;
+
+    const meta = LEDGER_SECTION_META[activeLedgerSection];
+    const rows = ledgerSectionData[activeLedgerSection];
+
+    if (loadingLedgerSection && !rows) {
+      return (
+        <div className="flex justify-center py-8">
+          <div className="h-6 w-6 animate-spin rounded-full border-2 border-primary border-t-transparent" />
+        </div>
+      );
+    }
+
+    if (!rows || rows.length === 0) {
+      return (
+        <div className="rounded-lg border border-dashed border-border bg-secondary/10 p-4 text-sm text-muted-foreground">
+          {meta.emptyText}
+        </div>
+      );
+    }
+
+    if (activeLedgerSection === 'accounts') {
+      return (
+        <div className="space-y-2">
+          {(rows as LedgerAccountRecord[]).map((row) => (
+            <div key={row.id} className="rounded-lg border border-border bg-secondary/10 p-3">
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <p className="text-sm font-semibold text-foreground">{row.code} · {row.name}</p>
+                  <p className="text-xs text-muted-foreground">
+                    {row.account_type.replaceAll('_', ' ')}
+                    {row.reporting_group ? ` · ${row.reporting_group}` : ''}
+                    {row.default_tax_code ? ` · default ${row.default_tax_code}` : ''}
+                    {row.currency ? ` · ${row.currency}` : ''}
+                  </p>
+                  {row.conversation_tags && row.conversation_tags.length > 0 ? (
+                    <div className="mt-2 flex flex-wrap gap-1">
+                      {row.conversation_tags.slice(0, 6).map((tag) => (
+                        <Badge key={`${row.id}-${tag}`} variant="secondary" className="bg-card text-[10px] text-muted-foreground">
+                          {tag}
+                        </Badge>
+                      ))}
+                    </div>
+                  ) : null}
+                </div>
+                <Badge variant="outline" className="bg-card text-[11px]">
+                  {row.active ? row.normal_balance ? `${row.normal_balance} / active` : 'Active' : 'Inactive'}
+                </Badge>
+              </div>
+            </div>
+          ))}
+        </div>
+      );
+    }
+
+    if (activeLedgerSection === 'liquiditySources') {
+      return (
+        <div className="space-y-2">
+          {(rows as LedgerLiquiditySourceRecord[]).map((row) => {
+            const selectedAccountId = row.mapped_account_id || '';
+            return (
+              <div key={row.id} className="rounded-lg border border-border bg-secondary/10 p-3">
+                <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      {PROVIDER_ICONS[row.provider] ? (
+                        <img src={PROVIDER_ICONS[row.provider]} alt={row.provider} className="h-5 w-5 rounded-sm object-contain" />
+                      ) : null}
+                      <p className="text-sm font-semibold text-foreground">{row.display_name}</p>
+                    </div>
+                    <p className="text-xs text-muted-foreground">
+                      {row.provider_label || row.provider}
+                      {row.currency ? ` · ${row.currency}` : ''}
+                      {row.external_account_id ? ` · ${row.external_account_id}` : ''}
+                    </p>
+                    <p className="mt-1 text-xs text-muted-foreground">
+                      {row.mapped_account_code && row.mapped_account_name
+                        ? `Mapped to ${row.mapped_account_code} · ${row.mapped_account_name}`
+                        : row.suggested_account_code && row.suggested_account_name
+                          ? `Suggested ${row.suggested_account_code} · ${row.suggested_account_name}`
+                          : 'Not linked to a ledger account yet'}
+                    </p>
+                  </div>
+
+                  <div className="grid gap-2 sm:min-w-[240px]">
+                    <select
+                      value={selectedAccountId}
+                      onChange={(event) => void handleSaveLiquidityMapping(row, event.target.value)}
+                      disabled={savingLiquiditySourceId === row.id || ledgerLiquidityAccountOptions.length === 0}
+                      className="rounded-lg border border-border bg-card px-3 py-2 text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-primary/30 disabled:opacity-50"
+                    >
+                      <option value="" disabled>
+                        Select ledger account
+                      </option>
+                      {ledgerLiquidityAccountOptions.map((account) => (
+                        <option key={account.id} value={account.id}>
+                          {account.code} · {account.name}
+                        </option>
+                      ))}
+                    </select>
+                    <div className="flex items-center justify-between gap-2">
+                      <Badge variant="outline" className="bg-card text-[11px]">
+                        {row.connection_status || 'active'}
+                      </Badge>
+                      {savingLiquiditySourceId === row.id ? (
+                        <span className="text-[11px] text-muted-foreground">Saving…</span>
+                      ) : null}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      );
+    }
+
+    if (activeLedgerSection === 'taxCodes') {
+      return (
+        <div className="space-y-2">
+          {(rows as LedgerTaxCodeRecord[]).map((row) => (
+            <div key={row.id} className="rounded-lg border border-border bg-secondary/10 p-3">
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <p className="text-sm font-semibold text-foreground">{row.code} · {row.name}</p>
+                  <p className="text-xs text-muted-foreground">
+                    {row.treatment_kind.replaceAll('_', ' ')} · {row.direction} · {row.regime}
+                  </p>
+                  <p className="mt-1 text-xs text-muted-foreground">
+                    {row.price_basis ? `${row.price_basis} pricing` : 'exclusive pricing'}
+                    {row.allowed_account_types?.length ? ` · ${row.allowed_account_types.join(', ')}` : ''}
+                    {row.review_required ? ' · review required' : ''}
+                  </p>
+                  {row.box_mapping && Object.keys(row.box_mapping).length > 0 ? (
+                    <div className="mt-2 flex flex-wrap gap-1">
+                      {Object.entries(row.box_mapping).map(([box, source]) => (
+                        <Badge key={`${row.id}-${box}`} variant="secondary" className="bg-card text-[10px] text-muted-foreground">
+                          {box}: {String(source)}
+                        </Badge>
+                      ))}
+                    </div>
+                  ) : null}
+                </div>
+                <Badge variant="outline" className="bg-card text-[11px]">
+                  {((row.rate ?? 0) <= 1 ? (row.rate ?? 0) * 100 : row.rate ?? 0).toFixed(2)}%
+                </Badge>
+              </div>
+            </div>
+          ))}
+        </div>
+      );
+    }
+
+    if (activeLedgerSection === 'journals') {
+      return (
+        <div className="space-y-2">
+          {(rows as LedgerJournalEntryRecord[]).map((row) => (
+            <div key={row.id} className="rounded-lg border border-border bg-secondary/10 p-3">
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <p className="text-sm font-semibold text-foreground">{row.memo || 'Journal entry'}</p>
+                  <p className="text-xs text-muted-foreground">
+                    {formatLedgerDate(row.entry_date)}
+                    {row.line_count ? ` · ${row.line_count} lines` : ''}
+                    {row.reversal_of_id ? ' · reversal' : ''}
+                  </p>
+                </div>
+                <div className="text-right">
+                  <p className="text-sm font-semibold text-foreground">{formatLedgerAmount(row.debit_total, row.currency)}</p>
+                  <p className="text-xs text-muted-foreground">
+                    Cr {formatLedgerAmount(row.credit_total, row.currency)}
+                  </p>
+                </div>
+              </div>
+            </div>
+          ))}
+        </div>
+      );
+    }
+
+    if (activeLedgerSection === 'pendingProposals' || activeLedgerSection === 'proposals') {
+      return (
+        <div className="space-y-2">
+          {(rows as LedgerJournalProposalRecord[]).map((row) => (
+            <div key={row.id} className="rounded-lg border border-border bg-secondary/10 p-3">
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <p className="text-sm font-semibold text-foreground">{row.summary}</p>
+                  <p className="text-xs text-muted-foreground">
+                    {row.provider || 'internal'}
+                    {row.created_at ? ` · ${formatLedgerDate(row.created_at)}` : ''}
+                    {Number.isFinite(row.confidence_score) ? ` · ${(row.confidence_score * 100).toFixed(0)}% confidence` : ''}
+                  </p>
+                </div>
+                <div className="text-right">
+                  <Badge variant="outline" className="bg-card text-[11px]">
+                    {row.status.replaceAll('_', ' ')}
+                  </Badge>
+                  <p className="mt-1 text-xs text-muted-foreground">
+                    {formatLedgerAmount(row.gross_amount, row.currency)}
+                  </p>
+                </div>
+              </div>
+            </div>
+          ))}
+        </div>
+      );
+    }
+
+    if (activeLedgerSection === 'vatPeriods') {
+      return (
+        <div className="space-y-2">
+          {(rows as LedgerVatPeriodRecord[]).map((row) => (
+            <div key={row.id} className="rounded-lg border border-border bg-secondary/10 p-3">
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <p className="text-sm font-semibold text-foreground">
+                    {formatLedgerDate(row.start_date)} to {formatLedgerDate(row.end_date)}
+                  </p>
+                  <p className="text-xs text-muted-foreground">
+                    Due {formatLedgerDate(row.due_date)} · {row.regime}
+                  </p>
+                </div>
+                <Badge variant="outline" className="bg-card text-[11px]">
+                  {row.status.replaceAll('_', ' ')}
+                </Badge>
+              </div>
+            </div>
+          ))}
+        </div>
+      );
+    }
+
+    if (activeLedgerSection === 'draftVatReturns') {
+      return (
+        <div className="space-y-2">
+          {(rows as LedgerVatReturnRecord[]).map((row) => {
+            const summary = (row.summary || {}) as { boxes?: Record<string, number> };
+            const box5 = Number(summary.boxes?.['5'] ?? 0);
+            const box1 = Number(summary.boxes?.['1'] ?? 0);
+            const box4 = Number(summary.boxes?.['4'] ?? 0);
+            return (
+              <div key={row.id} className="rounded-lg border border-border bg-secondary/10 p-3">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <p className="text-sm font-semibold text-foreground">VAT return {row.tax_period_id.slice(0, 8)}</p>
+                    <p className="text-xs text-muted-foreground">
+                      Created {formatLedgerDate(row.created_at)}
+                      {row.approved_at ? ` · approved ${formatLedgerDate(row.approved_at)}` : ''}
+                    </p>
+                  </div>
+                  <Badge variant="outline" className="bg-card text-[11px]">
+                    {row.status.replaceAll('_', ' ')}
+                  </Badge>
+                </div>
+                <div className="mt-2 grid grid-cols-3 gap-2 text-xs text-muted-foreground">
+                  <div>Box 1: {formatLedgerAmount(box1)}</div>
+                  <div>Box 4: {formatLedgerAmount(box4)}</div>
+                  <div>Box 5: {formatLedgerAmount(box5)}</div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      );
+    }
+
+    if (activeLedgerSection === 'sourceObjects') {
+      return (
+        <div className="space-y-2">
+          {(rows as LedgerSourceObjectRecord[]).map((row) => (
+            <div key={row.id} className="rounded-lg border border-border bg-secondary/10 p-3">
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <p className="text-sm font-semibold text-foreground">
+                    {row.description || `${row.provider} ${row.object_type}`}
+                  </p>
+                  <p className="text-xs text-muted-foreground">
+                    {row.provider} · {row.object_type} · {row.external_id}
+                  </p>
+                </div>
+                <div className="text-right">
+                  <p className="text-sm font-semibold text-foreground">{formatLedgerAmount(row.amount, row.currency)}</p>
+                  <p className="text-xs text-muted-foreground">
+                    Seen {formatLedgerDate(row.observed_at || row.provider_updated_at)}
+                  </p>
+                </div>
+              </div>
+            </div>
+          ))}
+        </div>
+      );
+    }
+
+    return null;
+  };
+
+  const renderLedgerCard = () => {
+    const connection = ledgerOverview?.connection;
+    const summary = ledgerOverview?.summary;
+    const isConnected = Boolean(connection?.enabled);
+    const status = isConnected
+      ? { label: 'Connected', dot: 'bg-emerald-500' }
+      : { label: 'Disconnected', dot: 'bg-muted-foreground/50' };
+    const metrics: Array<{ key: LedgerDrilldownKey; label: string; value: number }> = [
+      { key: 'accounts', label: 'Accounts', value: summary?.accounts_count ?? 0 },
+      { key: 'liquiditySources', label: 'Liquidity Sources', value: summary?.liquidity_sources_count ?? 0 },
+      { key: 'taxCodes', label: 'Tax Codes', value: summary?.tax_codes_count ?? 0 },
+      { key: 'journals', label: 'Journals', value: summary?.journal_entries_count ?? 0 },
+      { key: 'pendingProposals', label: 'Pending Review', value: summary?.pending_journal_proposals_count ?? 0 },
+      { key: 'vatPeriods', label: 'VAT Periods', value: summary?.vat_periods_count ?? 0 },
+      { key: 'draftVatReturns', label: 'Draft VAT Returns', value: summary?.draft_vat_returns_count ?? 0 },
+      { key: 'sourceObjects', label: 'Source Objects', value: summary?.source_objects_count ?? 0 },
+      { key: 'proposals', label: 'Proposals', value: summary?.journal_proposals_count ?? 0 },
+    ];
+
+    return (
+      <div
+        className={cn(
+          'rounded-xl border p-4 transition-all',
+          isConnected ? 'border-primary/40 bg-card' : 'border-border bg-secondary/30 hover:border-primary/30'
+        )}
+      >
+        <div className="flex items-start gap-3">
+          <div className="flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-border bg-card sm:h-10 sm:w-10">
+            <StimulirLogo className="h-7 w-7" />
+          </div>
+
+          <div className="min-w-0 flex-1">
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <p className="font-medium text-foreground">Stimulir Ledger</p>
+                  <span
+                    className={cn('inline-block h-2.5 w-2.5 rounded-full', status.dot)}
+                    title={status.label}
+                    aria-label={status.label}
+                  />
+                  <Badge variant="outline" className="bg-secondary/40 text-[11px]">
+                    Internal
+                  </Badge>
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  Internal chart of accounts, VAT workflow, journal proposals, and ledger reporting.
+                </p>
+                {isConnected && connection?.connected_at ? (
+                  <p className="mt-1 text-xs text-muted-foreground">
+                    Connected {new Date(connection.connected_at).toLocaleDateString()}
+                  </p>
+                ) : null}
+              </div>
+
+              {isConnected ? (
+                <button
+                  type="button"
+                  onClick={() => setLedgerExpanded((current) => !current)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-border bg-card px-2.5 py-1.5 text-xs font-medium text-foreground hover:bg-secondary/50"
+                >
+                  Details
+                  <ChevronRight className={cn('h-4 w-4 transition-transform', ledgerExpanded && 'rotate-90')} />
+                </button>
+              ) : null}
+            </div>
+
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              <span className="rounded-md border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                finance
+              </span>
+              <span className="rounded-md border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                source: stimulir
+              </span>
+              <span className="rounded-md border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                business scope
+              </span>
+              <span className="rounded-md border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                {status.label}
+              </span>
+              {isConnected && summary?.last_posted_at ? (
+                <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
+                  <Clock className="h-3 w-3" />
+                  Last journal {new Date(summary.last_posted_at).toLocaleDateString()}
+                </span>
+              ) : null}
+            </div>
+          </div>
+        </div>
+
+        <div className="mt-3 grid grid-cols-1 gap-2 sm:flex sm:justify-end">
+          {isConnected ? (
+            <button
+              type="button"
+              onClick={() => void handleDisconnectLedger()}
+              disabled={togglingLedgerConnection}
+              className="w-full rounded-lg bg-secondary px-4 py-2 text-sm font-medium text-muted-foreground transition-all hover:bg-red-100 hover:text-red-700 disabled:opacity-50 sm:w-auto dark:hover:bg-red-900/30 dark:hover:text-red-400"
+            >
+              {togglingLedgerConnection ? 'Disconnecting…' : 'Disconnect'}
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => void handleConnectLedger()}
+              disabled={togglingLedgerConnection}
+              className="w-full rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:opacity-90 disabled:opacity-50 sm:w-auto"
+            >
+              {togglingLedgerConnection ? 'Connecting…' : 'Connect'}
+            </button>
+          )}
+        </div>
+
+        <AnimatePresence initial={false}>
+          {isConnected && ledgerExpanded ? (
+            <motion.div
+              initial={{ opacity: 0, height: 0 }}
+              animate={{ opacity: 1, height: 'auto' }}
+              exit={{ opacity: 0, height: 0 }}
+              className="overflow-hidden"
+            >
+              <div className="mt-4 border-t border-border pt-4">
+                {loadingLedgerOverview && !ledgerOverview ? (
+                  <div className="flex justify-center py-6">
+                    <div className="h-6 w-6 animate-spin rounded-full border-2 border-primary border-t-transparent" />
+                  </div>
+                ) : (
+                  <>
+                    <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                      {metrics.map((metric) => (
+                        <button
+                          key={metric.key}
+                          type="button"
+                          onClick={() => void handleOpenLedgerSection(metric.key)}
+                          className={cn(
+                            'rounded-lg border p-3 text-left transition-colors',
+                            activeLedgerSection === metric.key
+                              ? 'border-primary/50 bg-primary/10'
+                              : 'border-border bg-secondary/20 hover:border-primary/30 hover:bg-secondary/30'
+                          )}
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <p className="text-[11px] uppercase tracking-[0.08em] text-muted-foreground">{metric.label}</p>
+                            <ChevronRight
+                              className={cn('h-4 w-4 text-muted-foreground transition-transform', activeLedgerSection === metric.key && 'rotate-90')}
+                            />
+                          </div>
+                          <p className="mt-1 text-lg font-semibold text-foreground">{metric.value}</p>
+                        </button>
+                      ))}
+                    </div>
+                    <div className="mt-3 rounded-lg border border-border bg-secondary/20 p-3 text-xs text-muted-foreground">
+                      {isConnected
+                        ? 'Ledger is active for this business profile. External accounting providers stay visible for reference, but new accounting connections are locked until you disconnect Stimulir Ledger.'
+                        : 'Connect Stimulir Ledger to seed the internal chart of accounts, VAT codes, and ledger review workflow for this business profile.'}
+                    </div>
+                    {activeLedgerSection ? (
+                      <div className="mt-3 rounded-lg border border-border bg-card p-3">
+                        <div className="mb-3 flex items-start justify-between gap-3">
+                          <div>
+                            <p className="text-sm font-semibold text-foreground">
+                              {LEDGER_SECTION_META[activeLedgerSection].title}
+                            </p>
+                            <p className="text-xs text-muted-foreground">
+                              {activeLedgerSection === 'liquiditySources'
+                                ? 'Discover linked bank and Stripe sources, then map them onto ledger cash and clearing accounts.'
+                                : 'Seeded ledger records for this business profile.'}
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            {activeLedgerSection === 'liquiditySources' ? (
+                              <button
+                                type="button"
+                                onClick={() => void handleImportLiquiditySources()}
+                                disabled={importingLiquiditySources}
+                                className="inline-flex items-center gap-1 rounded-lg border border-border bg-secondary/20 px-2.5 py-1.5 text-xs font-medium text-foreground hover:bg-secondary/40 disabled:opacity-50"
+                              >
+                                <Link2 className="h-3.5 w-3.5" />
+                                {importingLiquiditySources ? 'Importing…' : 'Import sources'}
+                              </button>
+                            ) : null}
+                            <button
+                              type="button"
+                              onClick={() => void fetchLedgerSection(activeLedgerSection, true)}
+                              disabled={loadingLedgerSection}
+                              className="inline-flex items-center gap-1 rounded-lg border border-border bg-secondary/20 px-2.5 py-1.5 text-xs font-medium text-foreground hover:bg-secondary/40 disabled:opacity-50"
+                            >
+                              <RefreshCw className={cn('h-3.5 w-3.5', loadingLedgerSection && 'animate-spin')} />
+                              Refresh
+                            </button>
+                          </div>
+                        </div>
+                        {renderLedgerSectionContent()}
+                      </div>
+                    ) : null}
+                  </>
+                )}
+              </div>
+            </motion.div>
+          ) : null}
+        </AnimatePresence>
+      </div>
+    );
+  };
+
   const renderFinanceProviderCard = (
-    provider: Provider,
-    options?: { suppressPreviewOverlay?: boolean }
+    provider: Provider
   ) => {
     const providerIntegrations = getProviderIntegrations(provider.key);
     const providerIntegration = getProviderIntegration(provider.key);
@@ -1999,17 +2815,25 @@ export function BusinessProfileEditor({
     const superadminOnly = Boolean(provider.superadmin_only);
     const canUseProvider = !superadminOnly || isOverlord;
     const providerEnabled = Boolean(provider.available) && canUseProvider;
-    const status = providerEnabled
-      ? getAccountingProviderStatus(providerIntegrations)
-      : {
-          label: superadminOnly && !isOverlord ? 'Superadmin only' : 'Disabled',
-          dot: 'bg-zinc-400',
-        };
     const providerSource = provider.source ?? 'nango';
     const isTrueLayer = provider.key === 'truelayer';
     const isNango = providerSource === 'nango';
-    const canConnect = Boolean(providerEnabled && (isTrueLayer || !providerIntegration));
-    const canSync = Boolean(providerIntegration?.status === 'active');
+    const ledgerConnected = Boolean(ledgerOverview?.connection?.enabled);
+    const ledgerLocksProvider = ledgerConnected && !isTrueLayer;
+    const status = ledgerLocksProvider && !providerIntegration
+      ? { label: 'Managed by Ledger', dot: 'bg-primary/70' }
+      : providerEnabled
+        ? getAccountingProviderStatus(providerIntegrations)
+        : {
+            label: superadminOnly && !isOverlord ? 'Superadmin only' : 'Disabled',
+            dot: 'bg-zinc-400',
+          };
+    const canConnect = Boolean(
+      providerEnabled &&
+      !ledgerLocksProvider &&
+      (isTrueLayer || !providerIntegration)
+    );
+    const canSync = Boolean(providerIntegration?.status === 'active' && !ledgerLocksProvider);
     const syncFrequencyValue = TRUELAYER_SYNC_OPTIONS.some(
       (option) => option.value === providerIntegration?.sync_frequency
     )
@@ -2039,8 +2863,9 @@ export function BusinessProfileEditor({
           "rounded-xl border transition-all p-4",
           isCurrent
             ? "bg-card border-primary/40"
+            : ledgerLocksProvider
+              ? "bg-secondary/20 border-border opacity-60"
             : "bg-secondary/30 border-border hover:border-primary/30",
-          isPreview && !isCurrent && !options?.suppressPreviewOverlay && "opacity-70 blur-[0.45px]"
         )}
       >
         <div className="flex items-start gap-3">
@@ -2091,6 +2916,11 @@ export function BusinessProfileEditor({
                 {tenantName ? (
                   <p className="text-xs text-muted-foreground mt-1 truncate">
                     {tenantName}
+                  </p>
+                ) : null}
+                {ledgerLocksProvider && !providerIntegration ? (
+                  <p className="mt-1 text-xs text-muted-foreground">
+                    Disconnect Stimulir Ledger to connect an external accounting provider.
                   </p>
                 ) : null}
               </div>
@@ -2228,7 +3058,7 @@ export function BusinessProfileEditor({
                 <button
                   type="button"
                   onClick={() => handleVerifyNango(provider.key)}
-                  disabled={connecting}
+                  disabled={connecting || ledgerLocksProvider}
                   className="w-full sm:w-auto px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-50"
                   title="Refresh from Nango if OAuth completed externally"
                 >
@@ -2260,7 +3090,9 @@ export function BusinessProfileEditor({
               disabled
               className="w-full sm:w-auto px-4 py-2 bg-secondary text-muted-foreground rounded-lg text-sm font-medium cursor-not-allowed"
             >
-              {superadminOnly && !isOverlord
+              {ledgerLocksProvider
+                ? 'Managed by Ledger'
+                : superadminOnly && !isOverlord
                 ? 'Superadmin only'
                 : provider.available
                   ? 'Connect'
@@ -2550,18 +3382,19 @@ export function BusinessProfileEditor({
                         <div>
                           <h3 className="text-sm font-semibold text-foreground">Accounting Integrations</h3>
                           <p className="text-xs text-muted-foreground">
-                            Accounting integrations for this business profile. These are typically user-scoped.
+                            Stimulir Ledger is business-scoped. When it is connected, external accounting providers stay visible for reference and new connections are locked.
                           </p>
                         </div>
                       </div>
 
-                      {accountingProviders.length > 0 ? (
-                        <div className="space-y-2">
-                          {accountingProviders.map((provider) => renderFinanceProviderCard(provider))}
-                        </div>
-                      ) : (
-                        <p className="text-xs text-muted-foreground">No accounting providers available.</p>
-                      )}
+                      <div className="space-y-2">
+                        {renderLedgerCard()}
+                        {accountingProviders.map((provider) => renderFinanceProviderCard(provider))}
+                      </div>
+
+                      {accountingProviders.length === 0 ? (
+                        <p className="mt-2 text-xs text-muted-foreground">No external accounting providers available.</p>
+                      ) : null}
                     </div>
 
                     {bankProviders.length > 0 ? (
@@ -2576,7 +3409,7 @@ export function BusinessProfileEditor({
                         </div>
                         <div className="space-y-2">
                           {bankProviders.map((provider) => (
-                            renderFinanceProviderCard(provider, { suppressPreviewOverlay: true })
+                            renderFinanceProviderCard(provider)
                           ))}
                         </div>
                       </div>

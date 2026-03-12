@@ -10,9 +10,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import sessionmaker
 
 from app.api.v1.integrations import (
+    _business_ledger_enabled,
     _create_tasks_from_truelayer_bank_transactions,
     _fetch_truelayer_bank_transactions,
     _get_open_banking_connection,
+    _ingest_truelayer_bank_transactions_to_ledger,
     _parse_optional_datetime,
     _refresh_truelayer_access_token_if_needed,
     _set_truelayer_sync_state,
@@ -176,7 +178,10 @@ async def _sync_connection(db: AsyncSession, connection: NangoConnection, *, now
             access_token=access_token,
             now=now,
         )
-        tasks_created = await _create_tasks_from_truelayer_bank_transactions(db, connection, rows)
+        if await _business_ledger_enabled(db, business_profile_id=connection.business_profile_id):
+            tasks_created = await _ingest_truelayer_bank_transactions_to_ledger(db, connection, rows)
+        else:
+            tasks_created = await _create_tasks_from_truelayer_bank_transactions(db, connection, rows)
 
         synced_at = datetime.utcnow()
         _set_truelayer_sync_state(

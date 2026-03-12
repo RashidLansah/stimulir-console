@@ -18,6 +18,7 @@ from app.api.business_scope import resolve_authorized_business_scope
 from app.api.v1.business_settings import ensure_business_ai_feature_accessible
 from app.core.config import settings
 from app.core.database import get_db
+from app.services.voice.context import build_voice_session_context
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -27,14 +28,20 @@ VOICE_FEATURE_KEY = "voice_mode"
 
 class VoiceSessionBootstrapRequest(BaseModel):
     business_profile_id: UUID | None = None
+    ops_domain: str | None = None
+    task_id: str | None = None
+    context_id: str | None = None
+    thread_id: str | None = None
 
 
 class VoiceSessionBootstrapResponse(BaseModel):
     session_id: str
+    thread_id: str | None = None
     room_name: str | None = None
     livekit_url: str
     participant_token: str
     events_url: str
+    initial_state: dict[str, Any] | None = None
 
 
 class VoiceSessionMessageRequest(BaseModel):
@@ -143,11 +150,29 @@ async def create_voice_session(
 
     base_url = _voice_agent_base_url()
     timeout_seconds = max(5.0, float(getattr(settings, "VOICE_AGENT_TIMEOUT_SECONDS", 30)))
+    voice_context = await build_voice_session_context(
+        db,
+        business_profile_id=business_profile_id,
+        current_user=current_user,
+        ops_domain=payload.ops_domain,
+        task_id=payload.task_id,
+        context_id=payload.context_id,
+        thread_id=payload.thread_id,
+    )
+    upstream_payload = {
+        "business_profile_id": str(business_profile_id),
+        "ops_domain": voice_context.get("ops_domain"),
+        "task_id": str(payload.task_id or "").strip() or None,
+        "context_id": str(payload.context_id or "").strip() or None,
+        "thread_id": str(payload.thread_id or "").strip() or None,
+        "context": voice_context,
+    }
 
     async with httpx.AsyncClient(timeout=timeout_seconds) as client:
         response = await client.post(
             f"{base_url}/sessions",
             headers=_voice_agent_headers(accept="application/json"),
+            json=upstream_payload,
         )
 
     if response.status_code >= 400:
@@ -171,9 +196,13 @@ async def create_voice_session(
         )
 
     session_id = _first_string(raw, "session_id", "sessionId")
+    thread_id = _first_string(raw, "thread_id", "threadId") or None
     livekit_url = _first_string(raw, "livekit_url", "livekitUrl")
     participant_token = _first_string(raw, "participant_token", "participantToken")
     room_name = _first_string(raw, "room_name", "roomName") or None
+    initial_state = raw.get("initial_state") or raw.get("initialState")
+    if initial_state is not None and not isinstance(initial_state, dict):
+        initial_state = None
 
     if not session_id or not livekit_url or not participant_token:
         raise HTTPException(
@@ -187,10 +216,12 @@ async def create_voice_session(
     )
     return VoiceSessionBootstrapResponse(
         session_id=session_id,
+        thread_id=thread_id,
         room_name=room_name,
         livekit_url=livekit_url,
         participant_token=participant_token,
         events_url=events_url,
+        initial_state=initial_state,
     )
 
 

@@ -120,7 +120,9 @@ function artifactSupportsSourceEditing(type: string): boolean {
   return (
     type === 'text/markdown' ||
     type === 'text/html' ||
-    type === 'application/vnd.stimulir.finance+json'
+    type === 'application/vnd.stimulir.finance+json' ||
+    type === 'application/vnd.stimulir.growth+json' ||
+    type === 'application/vnd.stimulir.engineering+json'
   );
 }
 
@@ -129,6 +131,15 @@ function validateEditableArtifactDraft(type: string, content: string): { valid: 
     return parseFinanceArtifactContent(String(content || '').trim())
       ? { valid: true, message: null }
       : { valid: false, message: 'Fix the finance JSON shape before auto-save can continue.' };
+  }
+
+  if (type === 'application/vnd.stimulir.growth+json' || type === 'application/vnd.stimulir.engineering+json') {
+    try {
+      JSON.parse(String(content || '').trim());
+      return { valid: true, message: null };
+    } catch {
+      return { valid: false, message: 'Fix the structured artifact JSON before auto-save can continue.' };
+    }
   }
 
   return { valid: true, message: null };
@@ -167,6 +178,10 @@ export function ArtifactContent({
     previewArtifact.type === 'text/html' &&
     !looksLikeMarkdownInHtml(previewArtifact.content);
   const rendersFinanceArtifact = !showSource && previewArtifact.type === 'application/vnd.stimulir.finance+json';
+  const rendersStructuredJsonArtifact =
+    !showSource &&
+    (previewArtifact.type === 'application/vnd.stimulir.growth+json' ||
+      previewArtifact.type === 'application/vnd.stimulir.engineering+json');
   const rendersGridArtifact = !showSource && previewArtifact.type === 'application/vnd.stimulir.grid+json';
   const sanitizedSvg = useMemo(
     () => DOMPurify.sanitize(previewArtifact.content, { USE_PROFILES: { svg: true, svgFilters: true } }),
@@ -384,6 +399,26 @@ export function ArtifactContent({
 
           {rendersFinanceArtifact && <FinanceArtifactPanel artifact={previewArtifact} />}
 
+          {rendersStructuredJsonArtifact && (
+            <div className="rounded-2xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] p-4 shadow-[var(--chat-shadow-sm)]">
+              <div className="mb-3">
+                <div className="text-sm font-semibold text-foreground">{previewArtifact.title}</div>
+                <div className="mt-1 text-[11px] font-semibold uppercase tracking-[0.16em] text-[hsl(var(--chat-muted,30_10%_55%))]">
+                  {previewArtifact.type === 'application/vnd.stimulir.growth+json' ? 'Growth widget' : 'Engineering widget'}
+                </div>
+              </div>
+              <pre className="overflow-x-auto whitespace-pre-wrap break-words rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-bg,30_25%_98%))] p-4 text-xs text-foreground">
+                {(() => {
+                  try {
+                    return JSON.stringify(JSON.parse(previewArtifact.content || '{}'), null, 2);
+                  } catch {
+                    return previewArtifact.content || '';
+                  }
+                })()}
+              </pre>
+            </div>
+          )}
+
           {rendersGridArtifact && (
             <GridArtifactPanel
               artifact={previewArtifact}
@@ -399,6 +434,8 @@ export function ArtifactContent({
             'application/vnd.ant.mermaid',
             'application/vnd.ant.react',
             'application/vnd.stimulir.finance+json',
+            'application/vnd.stimulir.growth+json',
+            'application/vnd.stimulir.engineering+json',
             'application/vnd.stimulir.grid+json',
           ].includes(
             previewArtifact.type
@@ -427,6 +464,10 @@ function getHumanReadableType(type: string): string {
       return 'Interactive';
     case 'application/vnd.stimulir.finance+json':
       return 'Finance widget';
+    case 'application/vnd.stimulir.growth+json':
+      return 'Growth widget';
+    case 'application/vnd.stimulir.engineering+json':
+      return 'Engineering widget';
     case 'application/vnd.stimulir.grid+json':
       return 'Grid workbook';
     default:
@@ -447,6 +488,8 @@ function artifactFileExtension(type: string): string {
     case 'application/vnd.ant.react':
       return 'tsx';
     case 'application/vnd.stimulir.finance+json':
+    case 'application/vnd.stimulir.growth+json':
+    case 'application/vnd.stimulir.engineering+json':
       return 'json';
     case 'application/vnd.stimulir.grid+json':
       return 'json';
@@ -462,6 +505,8 @@ function artifactMimeType(type: string): string {
     case 'application/vnd.ant.react':
       return 'text/plain;charset=utf-8';
     case 'application/vnd.stimulir.finance+json':
+    case 'application/vnd.stimulir.growth+json':
+    case 'application/vnd.stimulir.engineering+json':
       return 'application/json;charset=utf-8';
     case 'application/vnd.stimulir.grid+json':
       return 'application/json;charset=utf-8';
@@ -484,6 +529,16 @@ function renderArtifactTextForClipboard(artifact: ArtifactRecord): string {
   }
 
   if (artifact.type === 'application/vnd.stimulir.finance+json') {
+    return (() => {
+      try {
+        return JSON.stringify(JSON.parse(artifact.content || '{}'), null, 2);
+      } catch {
+        return artifact.content || '';
+      }
+    })();
+  }
+
+  if (artifact.type === 'application/vnd.stimulir.growth+json' || artifact.type === 'application/vnd.stimulir.engineering+json') {
     return (() => {
       try {
         return JSON.stringify(JSON.parse(artifact.content || '{}'), null, 2);
@@ -564,6 +619,12 @@ async function buildArtifactRenderSnapshot(artifact: ArtifactRecord): Promise<Ar
       ? await renderMarkdownToHtml(normalizedMarkdown)
       : rawContent;
   } else if (normalizedType === 'application/vnd.stimulir.finance+json') {
+    const renderedText = renderArtifactTextForClipboard(artifact);
+    renderedHtml = `<pre>${escapeHtml(renderedText)}</pre>`;
+  } else if (
+    normalizedType === 'application/vnd.stimulir.growth+json' ||
+    normalizedType === 'application/vnd.stimulir.engineering+json'
+  ) {
     const renderedText = renderArtifactTextForClipboard(artifact);
     renderedHtml = `<pre>${escapeHtml(renderedText)}</pre>`;
   } else {

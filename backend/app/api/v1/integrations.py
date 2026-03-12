@@ -811,6 +811,67 @@ async def _create_tasks_from_truelayer_bank_transactions(
     return tasks_created
 
 
+async def _business_ledger_enabled(
+    db: AsyncSession,
+    *,
+    business_profile_id: UUID,
+) -> bool:
+    result = await db.execute(
+        select(BusinessSettings.ledger_enabled).where(BusinessSettings.business_profile_id == business_profile_id)
+    )
+    return bool(result.scalar_one_or_none())
+
+
+async def _ingest_truelayer_bank_transactions_to_ledger(
+    db: AsyncSession,
+    connection: NangoConnection,
+    transactions: list[dict[str, Any]],
+) -> int:
+    from app.services.ledger.core import append_provider_event, import_liquidity_sources
+
+    await import_liquidity_sources(
+        db,
+        business_profile_id=connection.business_profile_id,
+        providers={"truelayer"},
+    )
+
+    if not transactions:
+        return 0
+
+    ingested = 0
+    for tx in transactions:
+        provider_transaction_id = str(tx.get("provider_transaction_id") or tx.get("bank_transaction_id") or "").strip()
+        bank_account_id = str(tx.get("bank_account_id") or "").strip()
+        if not provider_transaction_id or not bank_account_id:
+            continue
+
+        result = await append_provider_event(
+            db,
+            payload={
+                "business_profile_id": str(connection.business_profile_id),
+                "provider": "truelayer",
+                "provider_account_id": bank_account_id,
+                "idempotency_key": f"truelayer:{bank_account_id}:{provider_transaction_id}",
+                "source": f"connector.truelayer.account/{bank_account_id}",
+                "type": "truelayer.bank_transaction.upsert.v1",
+                "subject": f"bank_transaction/{provider_transaction_id}",
+                "time": tx.get("transaction_date") or tx.get("date") or datetime.utcnow().isoformat(),
+                "headers": {},
+                "data": tx,
+                "signature_verified": True,
+                "object_type": "bank_transaction",
+                "external_id": provider_transaction_id,
+                "provider_updated_at": tx.get("transaction_date") or tx.get("date"),
+                "auto_create_proposal": True,
+                "stream_kind": "bank_account",
+            },
+        )
+        if not bool(result.get("deduplicated")):
+            ingested += 1
+
+    return ingested
+
+
 # =============================================================================
 # PYDANTIC SCHEMAS
 # =============================================================================
@@ -1854,7 +1915,10 @@ async def handle_truelayer_browser_callback(
                     open_banking,
                     access_token=access_token,
                 )
-                initial_tasks_created = await _create_tasks_from_truelayer_bank_transactions(db, db_connection, initial_rows)
+                if await _business_ledger_enabled(db, business_profile_id=oauth_state.business_profile_id):
+                    initial_tasks_created = await _ingest_truelayer_bank_transactions_to_ledger(db, db_connection, initial_rows)
+                else:
+                    initial_tasks_created = await _create_tasks_from_truelayer_bank_transactions(db, db_connection, initial_rows)
                 synced_at = datetime.utcnow()
                 _set_truelayer_sync_state(
                     open_banking,
@@ -2888,7 +2952,10 @@ async def trigger_resync(
                     if isinstance(tx_rows, list):
                         tasks_created = await _create_tasks_from_tool_bank_transactions(db, connection, tx_rows)
                 elif source == ConnectionSource.TRUELAYER.value:
-                    tasks_created = await _create_tasks_from_truelayer_bank_transactions(db, connection, truelayer_rows)
+                    if await _business_ledger_enabled(db, business_profile_id=connection.business_profile_id):
+                        tasks_created = await _ingest_truelayer_bank_transactions_to_ledger(db, connection, truelayer_rows)
+                    else:
+                        tasks_created = await _create_tasks_from_truelayer_bank_transactions(db, connection, truelayer_rows)
                     open_banking = await _get_open_banking_connection(db, connection.id)
                     if open_banking is not None:
                         synced_at = datetime.utcnow()

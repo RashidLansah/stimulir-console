@@ -4,16 +4,40 @@ const DEFAULT_TYPE: ArtifactType = 'text/markdown';
 
 function normalizeType(type?: string): ArtifactType {
   if (!type) return DEFAULT_TYPE;
+  const normalized = String(type).trim().toLowerCase();
   if (
-    type === 'text/markdown' ||
-    type === 'text/html' ||
-    type === 'application/vnd.ant.react' ||
-    type === 'image/svg+xml' ||
-    type === 'application/vnd.ant.mermaid' ||
-    type === 'application/vnd.stimulir.finance+json' ||
-    type === 'application/vnd.stimulir.grid+json'
+    normalized === 'text/markdown' ||
+    normalized === 'text/html' ||
+    normalized === 'application/vnd.ant.react' ||
+    normalized === 'image/svg+xml' ||
+    normalized === 'application/vnd.ant.mermaid' ||
+    normalized === 'application/vnd.stimulir.finance+json' ||
+    normalized === 'application/vnd.stimulir.finance+json;v=1' ||
+    normalized === 'application/vnd.stimulir.growth+json' ||
+    normalized === 'application/vnd.stimulir.growth+json;v=1' ||
+    normalized === 'application/vnd.stimulir.engineering+json' ||
+    normalized === 'application/vnd.stimulir.engineering+json;v=1' ||
+    normalized === 'application/vnd.stimulir.grid+json'
   ) {
-    return type;
+    if (
+      normalized === 'application/vnd.stimulir.finance+json' ||
+      normalized === 'application/vnd.stimulir.finance+json;v=1'
+    ) {
+      return 'application/vnd.stimulir.finance+json';
+    }
+    if (
+      normalized === 'application/vnd.stimulir.growth+json' ||
+      normalized === 'application/vnd.stimulir.growth+json;v=1'
+    ) {
+      return 'application/vnd.stimulir.growth+json';
+    }
+    if (
+      normalized === 'application/vnd.stimulir.engineering+json' ||
+      normalized === 'application/vnd.stimulir.engineering+json;v=1'
+    ) {
+      return 'application/vnd.stimulir.engineering+json';
+    }
+    return normalized as ArtifactType;
   }
   return DEFAULT_TYPE;
 }

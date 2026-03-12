@@ -29,11 +29,20 @@ interface UseDesktopVoiceModeOptions {
   desktopOnly: boolean
   preview: boolean
   businessProfileId?: string | null
+  opsDomain?: string | null
+  taskId?: string | null
+  contextId?: string | null
+  threadId?: string | null
   addToast: (message: string, kind?: ToastKind, duration?: number) => void
   onBeforeStart?: () => Promise<boolean> | boolean
   onError?: (message: string) => void
   onEvent?: (event: Record<string, any>) => void
-  onSessionStarted?: (session: { sessionId: string; businessProfileId: string }) => void
+  onSessionStarted?: (session: {
+    sessionId: string
+    businessProfileId: string
+    threadId?: string | null
+    initialState?: Record<string, any> | null
+  }) => void
   onSessionStopped?: () => void
 }
 
@@ -50,13 +59,6 @@ export interface DesktopVoiceModeState {
   actionable: boolean
   toggle: () => void
   stop: (silent?: boolean) => Promise<void>
-}
-
-interface TranscriptTurnLike {
-  id?: string
-  role?: string
-  text?: string
-  final?: boolean
 }
 
 function normalizeVoicePhase(value: unknown): VoicePhase {
@@ -88,19 +90,6 @@ function phaseState(phase: VoicePhase): { listening: boolean; processing: boolea
   return { listening: false, processing: false }
 }
 
-function toTurnId(turn: TranscriptTurnLike, indexHint: number): string {
-  const candidate = String(turn.id || '').trim()
-  return candidate || `voice-turn-${indexHint}`
-}
-
-function isFinalTurn(turn: TranscriptTurnLike): boolean {
-  return Boolean(turn.final)
-}
-
-function stripVoiceTranscript(text: unknown): string {
-  return String(text || '').replace(/\s+/g, ' ').trim()
-}
-
 export function useDesktopVoiceMode({
   visible,
   configured,
@@ -108,6 +97,10 @@ export function useDesktopVoiceMode({
   desktopOnly,
   preview,
   businessProfileId,
+  opsDomain,
+  taskId,
+  contextId,
+  threadId,
   addToast,
   onBeforeStart,
   onError,
@@ -122,15 +115,11 @@ export function useDesktopVoiceMode({
   const [listening, setListening] = useState(false)
   const [processing, setProcessing] = useState(false)
   const [phase, setPhase] = useState<VoicePhase>('unknown')
-  const [lastUserTranscript, setLastUserTranscript] = useState('')
-  const [lastAssistantTranscript, setLastAssistantTranscript] = useState('')
 
   const roomRef = useRef<Room | null>(null)
   const streamAbortRef = useRef<AbortController | null>(null)
   const audioHostRef = useRef<HTMLDivElement | null>(null)
   const activeSessionRef = useRef<{ sessionId: string; businessProfileId: string } | null>(null)
-  const finalizedTurnIdsRef = useRef<Set<string>>(new Set())
-  const turnBufferRef = useRef<Map<string, { role: 'user' | 'assistant'; text: string }>>(new Map())
   const addToastRef = useRef(addToast)
   const onBeforeStartRef = useRef(onBeforeStart)
   const onErrorRef = useRef(onError)
@@ -152,10 +141,6 @@ export function useDesktopVoiceMode({
     setListening(false)
     setProcessing(false)
     setPhase('unknown')
-    setLastUserTranscript('')
-    setLastAssistantTranscript('')
-    finalizedTurnIdsRef.current.clear()
-    turnBufferRef.current.clear()
   }, [])
 
   const cleanupAudioHost = useCallback(() => {
@@ -194,23 +179,6 @@ export function useDesktopVoiceMode({
     setProcessing(next.processing)
   }, [])
 
-  const emitTurn = useCallback(
-    async (turn: { id: string; role: 'assistant' | 'user'; text: string; final: boolean }) => {
-      const text = stripVoiceTranscript(turn.text)
-      if (!text || !turn.final) return
-      if (finalizedTurnIdsRef.current.has(turn.id)) return
-      finalizedTurnIdsRef.current.add(turn.id)
-
-      if (turn.role === 'user') {
-        setLastUserTranscript(text)
-        return
-      }
-
-      setLastAssistantTranscript(text)
-    },
-    []
-  )
-
   const handleVoiceEvent = useCallback(
     (event: Record<string, any>) => {
       onEventRef.current?.(event)
@@ -228,19 +196,6 @@ export function useDesktopVoiceMode({
         const snapshot = event.snapshot
         if (snapshot && typeof snapshot === 'object') {
           applyPhase(normalizeVoicePhase((snapshot as Record<string, any>).phase))
-          const transcript = Array.isArray((snapshot as Record<string, any>).transcript)
-            ? ((snapshot as Record<string, any>).transcript as TranscriptTurnLike[])
-            : []
-          transcript.forEach((turn, index) => {
-            const role = String(turn.role || '').trim() === 'assistant' ? 'assistant' : 'user'
-            const id = toTurnId(turn, index)
-            void emitTurn({
-              id,
-              role,
-              text: stripVoiceTranscript(turn.text),
-              final: isFinalTurn(turn),
-            })
-          })
         }
         return
       }
@@ -252,61 +207,12 @@ export function useDesktopVoiceMode({
           const opPath = String((operation as Record<string, any>).path || '')
           if (opPath === '/phase') {
             applyPhase(normalizeVoicePhase((operation as Record<string, any>).value))
-            continue
-          }
-          if (opPath.startsWith('/transcript/')) {
-            const value = (operation as Record<string, any>).value
-            if (!value || typeof value !== 'object') continue
-            const index = Number(String(opPath.split('/')[2] || '').trim())
-            const id = toTurnId(value as TranscriptTurnLike, Number.isFinite(index) ? index : 0)
-            const role = String((value as TranscriptTurnLike).role || '').trim() === 'assistant' ? 'assistant' : 'user'
-            void emitTurn({
-              id,
-              role,
-              text: stripVoiceTranscript((value as TranscriptTurnLike).text),
-              final: isFinalTurn(value as TranscriptTurnLike),
-            })
           }
         }
         return
       }
-
-      if (type === 'TEXT_MESSAGE_START') {
-        const messageId = String(event.messageId || '').trim()
-        if (!messageId) return
-        const role = String(event.role || '').trim() === 'assistant' ? 'assistant' : 'user'
-        turnBufferRef.current.set(messageId, { role, text: '' })
-        return
-      }
-
-      if (type === 'TEXT_MESSAGE_CONTENT') {
-        const messageId = String(event.messageId || '').trim()
-        if (!messageId) return
-        const existing = turnBufferRef.current.get(messageId)
-        if (!existing) return
-        const delta = String(event.delta || '')
-        turnBufferRef.current.set(messageId, {
-          ...existing,
-          text: `${existing.text}${delta}`,
-        })
-        return
-      }
-
-      if (type === 'TEXT_MESSAGE_END') {
-        const messageId = String(event.messageId || '').trim()
-        if (!messageId) return
-        const existing = turnBufferRef.current.get(messageId)
-        if (!existing) return
-        turnBufferRef.current.delete(messageId)
-        void emitTurn({
-          id: messageId,
-          role: existing.role,
-          text: existing.text,
-          final: true,
-        })
-      }
     },
-    [applyPhase, emitTurn]
+    [applyPhase]
   )
 
   const stop = useCallback(
@@ -391,7 +297,13 @@ export function useDesktopVoiceMode({
       throw new Error('Select a business profile before starting Voice Mode.')
     }
 
-    const bootstrap = await createVoiceSession(resolvedBusinessProfileId)
+    const bootstrap = await createVoiceSession({
+      businessProfileId: resolvedBusinessProfileId,
+      opsDomain,
+      taskId,
+      contextId,
+      threadId,
+    })
     activeSessionRef.current = {
       sessionId: bootstrap.sessionId,
       businessProfileId: resolvedBusinessProfileId,
@@ -400,6 +312,8 @@ export function useDesktopVoiceMode({
     onSessionStartedRef.current?.({
       sessionId: bootstrap.sessionId,
       businessProfileId: resolvedBusinessProfileId,
+      threadId: bootstrap.threadId ?? null,
+      initialState: bootstrap.initialState ?? null,
     })
 
     const host = ensureAudioHost()
@@ -460,7 +374,7 @@ export function useDesktopVoiceMode({
 
     setActive(true)
     applyPhase('listening')
-  }, [applyPhase, businessProfileId, ensureAudioHost, handleVoiceEvent])
+  }, [applyPhase, businessProfileId, contextId, ensureAudioHost, handleVoiceEvent, opsDomain, taskId, threadId])
 
   const toggle = useCallback(async () => {
     if (busy) return
@@ -556,10 +470,9 @@ export function useDesktopVoiceMode({
     if (!visible) return null
     if (busy) return 'Preparing Voice Mode on this desktop app...'
     if (accessPending) return 'Loading Voice Mode access for this business...'
-    if (processing && lastUserTranscript) return `Working on: "${lastUserTranscript}"`
     if (listening) return 'Listening for your next instruction...'
+    if (processing) return 'Thinking...'
     if (phase === 'speaking') return 'Speaking...'
-    if (lastAssistantTranscript) return `Last response: "${lastAssistantTranscript}"`
     if (active) return 'Voice Mode is armed on this desktop app.'
     if (!configured) return 'Enable Voice Mode in Business Profile settings to use it in the desktop app.'
     if (desktopOnly) return 'Voice Mode is available in the desktop app only'
@@ -580,8 +493,6 @@ export function useDesktopVoiceMode({
     configured,
     dependencyStatus,
     desktopOnly,
-    lastAssistantTranscript,
-    lastUserTranscript,
     listening,
     phase,
     preview,

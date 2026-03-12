@@ -58,6 +58,167 @@ export interface FinanceOAuthConnection {
   metadata?: Record<string, unknown>;
 }
 
+export interface LedgerConnection {
+  business_profile_id: string;
+  enabled: boolean;
+  status: 'connected' | 'disconnected' | string;
+  connected_at?: string | null;
+  disconnected_at?: string | null;
+}
+
+export interface LedgerOverviewSummary {
+  accounts_count: number;
+  tax_codes_count: number;
+  source_objects_count: number;
+  liquidity_sources_count: number;
+  journal_proposals_count: number;
+  pending_journal_proposals_count: number;
+  journal_entries_count: number;
+  vat_periods_count: number;
+  draft_vat_returns_count: number;
+  last_posted_at?: string | null;
+}
+
+export interface LedgerOverview {
+  connection: LedgerConnection;
+  summary: LedgerOverviewSummary;
+}
+
+export interface LedgerAccountRecord {
+  id: string;
+  business_profile_id: string;
+  code: string;
+  name: string;
+  account_type: string;
+  default_tax_code?: string | null;
+  normal_balance?: string | null;
+  reporting_group?: string | null;
+  conversation_tags?: string[];
+  external_mappings?: Record<string, unknown>;
+  currency?: string | null;
+  active: boolean;
+  metadata?: Record<string, unknown>;
+}
+
+export interface LedgerTaxCodeRecord {
+  id: string;
+  business_profile_id: string;
+  code: string;
+  name: string;
+  label?: string;
+  regime: string;
+  direction: string;
+  rate: number;
+  price_basis?: string;
+  treatment_kind: string;
+  box_mapping?: Record<string, unknown>;
+  allowed_account_types?: string[];
+  posting_components?: Array<Record<string, unknown>>;
+  recoverability: number;
+  review_required?: boolean;
+  active: boolean;
+  metadata?: Record<string, unknown>;
+}
+
+export interface LedgerJournalProposalRecord {
+  id: string;
+  business_profile_id: string;
+  source_object_id?: string | null;
+  provider?: string | null;
+  summary: string;
+  status: string;
+  confidence_score: number;
+  currency?: string | null;
+  gross_amount?: number | null;
+  net_amount?: number | null;
+  tax_amount?: number | null;
+  explanation?: Record<string, unknown>;
+  proposed_entry?: Record<string, unknown>;
+  task_id?: string | null;
+  approved_by?: string | null;
+  approved_at?: string | null;
+  rejected_by?: string | null;
+  rejected_at?: string | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+export interface LedgerJournalEntryRecord {
+  id: string;
+  business_profile_id: string;
+  posting_batch_id?: string | null;
+  proposal_id?: string | null;
+  reversal_of_id?: string | null;
+  status: string;
+  entry_date: string;
+  memo?: string | null;
+  currency?: string | null;
+  posted_at?: string | null;
+  created_at?: string | null;
+  line_count?: number;
+  debit_total?: number;
+  credit_total?: number;
+}
+
+export interface LedgerSourceObjectRecord {
+  id: string;
+  business_profile_id: string;
+  source_stream_id?: string | null;
+  provider: string;
+  object_type: string;
+  external_id: string;
+  provider_updated_at?: string | null;
+  observed_at?: string | null;
+  description?: string | null;
+  currency?: string | null;
+  amount?: number | null;
+  tax_amount?: number | null;
+  tax_code_hint?: string | null;
+}
+
+export interface LedgerLiquiditySourceRecord {
+  id: string;
+  provider: string;
+  source_kind: string;
+  external_account_id: string;
+  external_code?: string | null;
+  display_name: string;
+  provider_label?: string | null;
+  currency?: string | null;
+  connection_status?: string | null;
+  mapped_account_id?: string | null;
+  mapped_account_code?: string | null;
+  mapped_account_name?: string | null;
+  suggested_account_id?: string | null;
+  suggested_account_code?: string | null;
+  suggested_account_name?: string | null;
+  metadata?: Record<string, unknown>;
+}
+
+export interface LedgerVatPeriodRecord {
+  id: string;
+  business_profile_id: string;
+  regime: string;
+  start_date: string;
+  end_date: string;
+  due_date?: string | null;
+  status: string;
+}
+
+export interface LedgerVatReturnRecord {
+  id: string;
+  business_profile_id: string;
+  tax_period_id: string;
+  status: string;
+  summary?: Record<string, unknown>;
+  variance?: Record<string, unknown>;
+  task_id?: string | null;
+  approved_by?: string | null;
+  approved_at?: string | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
 export interface SyncTelemetry {
   id: string;
   sync_type: string;
@@ -91,6 +252,7 @@ export interface ConnectResponse {
 
 // Provider icon mapping (using local SVG files)
 export const PROVIDER_ICONS: Record<string, string> = {
+  stimulir_ledger: '/icon-48.png',
   xero: '/assets/integrations/xero.svg',
   quickbooks: '/assets/integrations/quickbooks.svg',
   free_agent: '/assets/integrations/free-agent.svg',

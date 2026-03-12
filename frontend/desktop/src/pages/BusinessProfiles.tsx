@@ -206,7 +206,12 @@ export function BusinessProfiles() {
   const fetchProfiles = async () => {
     try {
       const response = await apiClient.get('/api/v1/business-profiles/');
-      setProfiles(response.data);
+      const nextProfiles = response.data as BusinessProfile[];
+      setProfiles(nextProfiles);
+      setSelectedProfile((current) => {
+        if (!current) return current;
+        return nextProfiles.find((profile) => profile.id === current.id) || current;
+      });
     } catch (error) {
       console.error('Failed to fetch profiles:', error);
       addToast('Failed to load business profiles', 'error');
@@ -732,6 +737,9 @@ export function BusinessProfiles() {
           <BusinessProfileEditor
             profile={isCreating ? null : selectedProfile}
             onSave={isCreating ? handleCreateProfile : handleUpdateProfile}
+            onIntegrationChange={async () => {
+              await fetchProfiles();
+            }}
             onClose={() => {
               setIsEditorOpen(false);
               setIsCreating(false);

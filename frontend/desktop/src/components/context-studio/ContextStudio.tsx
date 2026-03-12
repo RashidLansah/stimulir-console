@@ -68,6 +68,17 @@ import {
   sendVoiceSessionConfirmation,
   sendVoiceSessionMessage,
 } from '@/lib/api/voice-sessions';
+import {
+  EMPTY_VOICE_SESSION_STATE,
+  type AgentArtifactEnvelope,
+  type AgentConfirmationRequest,
+  type AgentPhase,
+  type VoiceSessionState,
+} from '@/lib/agent-session/agui-state';
+import {
+  reduceVoiceAgentEvent,
+  resolveVoiceArtifactEnvelopeId,
+} from '@/lib/agent-session/agui-reducer';
 import { coalesceFinanceArtifactRecords, coalesceFinanceParsedArtifacts } from '@/lib/types/finance-artifacts';
 import {
   chooseDesktopWorkspace,
@@ -323,398 +334,6 @@ type ChatAgentInputRequest = {
   input_response_at?: string | null;
 };
 
-type VoiceAgentPhase =
-  | 'connecting'
-  | 'listening'
-  | 'thinking'
-  | 'acting'
-  | 'speaking'
-  | 'awaiting_confirmation'
-  | 'error'
-  | 'unknown';
-
-type VoiceTranscriptRole = 'assistant' | 'user';
-
-type VoiceTranscriptTurn = {
-  id: string;
-  role: VoiceTranscriptRole;
-  text: string;
-  final: boolean;
-  timestamp: string;
-};
-
-type VoiceAgentArtifact = Record<string, any> & {
-  id?: string;
-  kind?: string;
-  title?: string;
-  label?: string;
-  actionLabel?: string;
-};
-
-type VoicePendingConfirmation = {
-  id: string;
-  actionLabel: string;
-  summary: string;
-  toolName: string;
-  expiresAt?: string;
-};
-
-type VoiceAgentError = {
-  message: string;
-  retryable: boolean;
-};
-
-type VoiceAgentState = {
-  sessionId: string;
-  phase: VoiceAgentPhase;
-  transcript: VoiceTranscriptTurn[];
-  artifacts: VoiceAgentArtifact[];
-  activity: Array<Record<string, any>>;
-  pendingConfirmation: VoicePendingConfirmation | null;
-  lastError: VoiceAgentError | null;
-};
-
-type VoiceFeedItem = {
-  id: string;
-  turnId: string;
-  artifactIds: string[];
-};
-
-function attachArtifactsToLatestAssistantVoiceFeed(
-  feed: VoiceFeedItem[],
-  transcriptById: Map<string, VoiceTranscriptTurn>,
-  artifactIds: string[]
-): VoiceFeedItem[] {
-  for (let index = feed.length - 1; index >= 0; index -= 1) {
-    const item = feed[index];
-    const turn = transcriptById.get(item.turnId);
-    if (!turn || turn.role !== 'assistant') continue;
-    return [
-      ...feed.slice(0, index),
-      {
-        ...item,
-        artifactIds: [...item.artifactIds, ...artifactIds],
-      },
-      ...feed.slice(index + 1),
-    ];
-  }
-  return feed;
-}
-
-const EMPTY_VOICE_AGENT_STATE: VoiceAgentState = {
-  sessionId: 'pending',
-  phase: 'unknown',
-  transcript: [],
-  artifacts: [],
-  activity: [],
-  pendingConfirmation: null,
-  lastError: null,
-};
-
-function normalizeVoiceAgentPhase(value: unknown): VoiceAgentPhase {
-  const phase = String(value || '').trim().toLowerCase();
-  if (
-    phase === 'connecting' ||
-    phase === 'listening' ||
-    phase === 'thinking' ||
-    phase === 'acting' ||
-    phase === 'speaking' ||
-    phase === 'awaiting_confirmation' ||
-    phase === 'error'
-  ) {
-    return phase;
-  }
-  return 'unknown';
-}
-
-function toVoiceTranscriptRole(value: unknown): VoiceTranscriptRole {
-  return String(value || '').trim().toLowerCase() === 'assistant' ? 'assistant' : 'user';
-}
-
-function toVoiceTranscriptTurn(value: unknown, indexHint: number): VoiceTranscriptTurn | null {
-  if (!value || typeof value !== 'object') return null;
-  const record = value as Record<string, any>;
-  const id = String(record.id || '').trim() || `turn_${indexHint}`;
-  return {
-    id,
-    role: toVoiceTranscriptRole(record.role),
-    text: String(record.text || ''),
-    final: Boolean(record.final),
-    timestamp: String(record.timestamp || new Date().toISOString()),
-  };
-}
-
-function toVoicePending(value: unknown): VoicePendingConfirmation | null {
-  if (!value || typeof value !== 'object') return null;
-  const record = value as Record<string, any>;
-  const id = String(record.id || '').trim();
-  if (!id) return null;
-  return {
-    id,
-    actionLabel: String(record.actionLabel || record.action_label || 'Confirmation needed').trim() || 'Confirmation needed',
-    summary: String(record.summary || '').trim() || 'Please confirm this action.',
-    toolName: String(record.toolName || record.tool_name || 'tool').trim() || 'tool',
-    expiresAt: String(record.expiresAt || record.expires_at || '').trim() || undefined,
-  };
-}
-
-function toVoiceStateSnapshot(snapshot: Record<string, any>): VoiceAgentState {
-  const transcriptRaw = Array.isArray(snapshot.transcript) ? snapshot.transcript : [];
-  const transcript = transcriptRaw
-    .map((entry, index) => toVoiceTranscriptTurn(entry, index))
-    .filter((entry): entry is VoiceTranscriptTurn => Boolean(entry));
-  const artifactsRaw = Array.isArray(snapshot.artifacts) ? snapshot.artifacts : [];
-  const artifacts = artifactsRaw
-    .filter((entry) => entry && typeof entry === 'object')
-    .map((entry) => ({ ...(entry as Record<string, any>) }));
-  const activity = Array.isArray(snapshot.activity)
-    ? snapshot.activity.filter((entry) => entry && typeof entry === 'object').map((entry) => ({ ...(entry as Record<string, any>) }))
-    : [];
-  const lastErrorRaw = snapshot.lastError || snapshot.last_error || null;
-  const lastError =
-    lastErrorRaw && typeof lastErrorRaw === 'object'
-      ? {
-          message: String((lastErrorRaw as Record<string, any>).message || 'Voice agent error'),
-          retryable: Boolean((lastErrorRaw as Record<string, any>).retryable),
-        }
-      : null;
-
-  return {
-    sessionId: String(snapshot.sessionId || snapshot.session_id || '').trim() || 'pending',
-    phase: normalizeVoiceAgentPhase(snapshot.phase),
-    transcript,
-    artifacts,
-    activity,
-    pendingConfirmation: toVoicePending(snapshot.pendingConfirmation ?? snapshot.pending_confirmation),
-    lastError,
-  };
-}
-
-function cloneVoiceState(state: VoiceAgentState): VoiceAgentState {
-  return {
-    ...state,
-    transcript: [...state.transcript],
-    artifacts: [...state.artifacts],
-    activity: [...state.activity],
-    pendingConfirmation: state.pendingConfirmation ? { ...state.pendingConfirmation } : null,
-    lastError: state.lastError ? { ...state.lastError } : null,
-  };
-}
-
-function ensureVoiceTurnDraft(
-  state: VoiceAgentState,
-  messageId: string,
-  role: VoiceTranscriptRole
-): VoiceAgentState {
-  if (state.transcript.some((turn) => turn.id === messageId)) return state;
-  return {
-    ...state,
-    transcript: [
-      ...state.transcript,
-      {
-        id: messageId,
-        role,
-        text: '',
-        final: false,
-        timestamp: new Date().toISOString(),
-      },
-    ],
-  };
-}
-
-function applyVoiceDeltaOperation(state: VoiceAgentState, operation: Record<string, any>): VoiceAgentState {
-  const op = String(operation.op || '').trim();
-  const path = String(operation.path || '').trim();
-  if (!op || !path.startsWith('/')) return state;
-
-  const next = cloneVoiceState(state);
-  const segments = path.split('/');
-  const root = segments[1];
-  const rawIndex = segments[2];
-
-  if (root === 'phase' && op === 'replace') {
-    next.phase = normalizeVoiceAgentPhase(operation.value);
-    return next;
-  }
-
-  if (root === 'pendingConfirmation' && op === 'replace') {
-    next.pendingConfirmation = toVoicePending(operation.value);
-    return next;
-  }
-
-  if (root === 'lastError' && op === 'replace') {
-    const raw = operation.value;
-    next.lastError =
-      raw && typeof raw === 'object'
-        ? {
-            message: String((raw as Record<string, any>).message || 'Voice agent error'),
-            retryable: Boolean((raw as Record<string, any>).retryable),
-          }
-        : null;
-    return next;
-  }
-
-  if (root === 'transcript') {
-    if (op === 'add') {
-      const incoming = toVoiceTranscriptTurn(operation.value, next.transcript.length);
-      if (!incoming) return next;
-      const existingIndex = next.transcript.findIndex((entry) => entry.id === incoming.id);
-      if (existingIndex >= 0) {
-        next.transcript[existingIndex] = incoming;
-      } else {
-        next.transcript.push(incoming);
-      }
-      return next;
-    }
-
-    const index = Number(rawIndex);
-    if (!Number.isFinite(index) || index < 0) return next;
-    const incoming = toVoiceTranscriptTurn(operation.value, index);
-    if (!incoming) return next;
-    next.transcript[index] = incoming;
-    return next;
-  }
-
-  if (root === 'artifacts') {
-    const incoming = operation.value;
-    if (!incoming || typeof incoming !== 'object') return next;
-    if (op === 'add' || rawIndex === '-') {
-      next.artifacts.push({ ...(incoming as Record<string, any>) });
-      return next;
-    }
-    const index = Number(rawIndex);
-    if (!Number.isFinite(index) || index < 0) return next;
-    next.artifacts[index] = { ...(incoming as Record<string, any>) };
-    return next;
-  }
-
-  if (root === 'activity') {
-    const incoming = operation.value;
-    if (!incoming || typeof incoming !== 'object') return next;
-    if (op === 'add' || rawIndex === '-') {
-      next.activity.push({ ...(incoming as Record<string, any>) });
-      return next;
-    }
-    const index = Number(rawIndex);
-    if (!Number.isFinite(index) || index < 0) return next;
-    next.activity[index] = { ...(incoming as Record<string, any>) };
-    return next;
-  }
-
-  return next;
-}
-
-function reduceVoiceAgentEvent(
-  state: VoiceAgentState,
-  event: Record<string, any>,
-  roleMap: Map<string, VoiceTranscriptRole>
-): VoiceAgentState {
-  const eventType = String(event.type || '').trim();
-  if (!eventType) return state;
-
-  switch (eventType) {
-    case 'RUN_STARTED': {
-      roleMap.clear();
-      const runId = String(event.runId || event.run_id || '').trim();
-      return {
-        ...EMPTY_VOICE_AGENT_STATE,
-        sessionId: runId || state.sessionId || 'pending',
-        phase: 'connecting',
-      };
-    }
-    case 'STATE_SNAPSHOT': {
-      roleMap.clear();
-      const snapshot = event.snapshot;
-      if (!snapshot || typeof snapshot !== 'object') return state;
-      return toVoiceStateSnapshot(snapshot as Record<string, any>);
-    }
-    case 'STATE_DELTA': {
-      const delta = Array.isArray(event.delta) ? event.delta : [];
-      return delta.reduce((nextState: VoiceAgentState, operation) => {
-        if (!operation || typeof operation !== 'object') return nextState;
-        return applyVoiceDeltaOperation(nextState, operation as Record<string, any>);
-      }, state);
-    }
-    case 'TEXT_MESSAGE_START': {
-      const messageId = String(event.messageId || event.message_id || '').trim();
-      if (!messageId) return state;
-      const role = toVoiceTranscriptRole(event.role);
-      roleMap.set(messageId, role);
-      return ensureVoiceTurnDraft(state, messageId, role);
-    }
-    case 'TEXT_MESSAGE_CONTENT': {
-      const messageId = String(event.messageId || event.message_id || '').trim();
-      if (!messageId) return state;
-      const role = roleMap.get(messageId);
-      if (!role) return state;
-      const next = ensureVoiceTurnDraft(state, messageId, role);
-      const delta = String(event.delta || '');
-      return {
-        ...next,
-        transcript: next.transcript.map((turn) =>
-          turn.id === messageId ? { ...turn, text: `${turn.text}${delta}` } : turn
-        ),
-      };
-    }
-    case 'TEXT_MESSAGE_END': {
-      const messageId = String(event.messageId || event.message_id || '').trim();
-      if (!messageId) return state;
-      roleMap.delete(messageId);
-      return {
-        ...state,
-        transcript: state.transcript.map((turn) =>
-          turn.id === messageId ? { ...turn, final: true } : turn
-        ),
-      };
-    }
-    case 'RUN_ERROR': {
-      return {
-        ...state,
-        phase: 'error',
-        lastError: {
-          message: String(event.message || 'Voice session failed').trim() || 'Voice session failed',
-          retryable: true,
-        },
-      };
-    }
-    default:
-      return state;
-  }
-}
-
-function resolveVoiceArtifactId(artifact: VoiceAgentArtifact, index: number): string {
-  const explicit = String(artifact.id || '').trim();
-  if (explicit) return explicit;
-  const label = String(artifact.title || artifact.label || artifact.actionLabel || '').trim();
-  const normalized = label
-    .toLowerCase()
-    .replace(/[^a-z0-9_-]+/g, '-')
-    .replace(/(^-|-$)/g, '');
-  if (normalized) return `artifact_${normalized}_${index}`;
-  return `artifact_${index}`;
-}
-
-function buildVoiceArtifactPayload(artifacts: VoiceAgentArtifact[]): string {
-  const payload =
-    artifacts.length === 1 && String(artifacts[0].kind || '').trim().toLowerCase() === 'dashboard'
-      ? artifacts[0]
-      : { intent: 'voice_output', artifacts };
-  return JSON.stringify(payload, null, 2);
-}
-
-function buildVoiceArtifactTag(artifacts: VoiceAgentArtifact[]): string {
-  const identifier = resolveVoiceArtifactId(artifacts[0] || {}, 0);
-  const title =
-    String(
-      artifacts[0]?.title ||
-        artifacts[0]?.label ||
-        artifacts[0]?.actionLabel ||
-        'Voice artifact'
-    ).trim() || 'Voice artifact';
-  const content = buildVoiceArtifactPayload(artifacts);
-  return `<antArtifact identifier="${identifier}" title="${title}" type="application/vnd.stimulir.finance+json">\n${content}\n</antArtifact>`;
-}
-
 const TOOL_DESCRIPTORS: Array<{
   tool: ContextStudioTool;
   command: string;
@@ -840,7 +459,7 @@ function VoiceLiveShell({
   onStop,
 }: {
   sessionId: string;
-  phase: VoiceAgentPhase;
+  phase: AgentPhase;
   helperText?: string | null;
   busy: boolean;
   onStop: () => void;
@@ -850,12 +469,16 @@ function VoiceLiveShell({
       ? 'Awaiting confirmation'
       : phase === 'thinking'
       ? 'Thinking'
-      : phase === 'acting'
-      ? 'Acting'
       : phase === 'speaking'
       ? 'Speaking'
       : phase === 'connecting'
       ? 'Connecting'
+      : phase === 'booting'
+      ? 'Preparing'
+      : phase === 'error'
+      ? 'Error'
+      : phase === 'ended'
+      ? 'Ended'
       : 'Listening';
 
   return (
@@ -894,7 +517,7 @@ function VoiceConfirmationCard({
   confirming,
   onDecision,
 }: {
-  pending: VoicePendingConfirmation;
+  pending: AgentConfirmationRequest;
   confirming: boolean;
   onDecision: (decision: 'approve' | 'reject') => Promise<void> | void;
 }) {
@@ -904,13 +527,9 @@ function VoiceConfirmationCard({
         <span className="rounded-md border border-amber-300/70 bg-amber-100 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-amber-700">
           Approval needed
         </span>
-        <span className="text-xs font-medium text-[hsl(var(--chat-muted,30_10%_55%))]">{pending.toolName}</span>
+        <span className="text-xs font-medium text-[hsl(var(--chat-muted,30_10%_55%))]">{pending.title}</span>
       </div>
-      <p className="mt-2 text-sm font-semibold text-foreground">{pending.actionLabel}</p>
-      <p className="mt-1 text-sm text-[hsl(var(--chat-muted,30_10%_55%))]">{pending.summary}</p>
-      {pending.expiresAt ? (
-        <p className="mt-1 text-[11px] text-[hsl(var(--chat-muted,30_10%_55%))]">Expires {pending.expiresAt}</p>
-      ) : null}
+      <p className="mt-2 text-sm text-[hsl(var(--chat-muted,30_10%_55%))]">{pending.body}</p>
       <div className="mt-3 flex items-center gap-2">
         <button
           type="button"
@@ -920,7 +539,7 @@ function VoiceConfirmationCard({
           }}
           className="inline-flex h-8 items-center rounded-lg border border-emerald-300 bg-emerald-100 px-3 text-xs font-semibold text-emerald-700 transition-colors hover:bg-emerald-200 disabled:cursor-not-allowed disabled:opacity-60"
         >
-          Approve
+          {pending.approveLabel}
         </button>
         <button
           type="button"
@@ -930,7 +549,7 @@ function VoiceConfirmationCard({
           }}
           className="inline-flex h-8 items-center rounded-lg border border-red-300 bg-red-100 px-3 text-xs font-semibold text-red-700 transition-colors hover:bg-red-200 disabled:cursor-not-allowed disabled:opacity-60"
         >
-          Reject
+          {pending.rejectLabel}
         </button>
       </div>
     </div>
@@ -1948,16 +1567,10 @@ export function ContextStudio({
   const streamingArtifactIdsRef = useRef<Record<string, string>>({});
   const artifactSessionScopeRef = useRef<string>('');
   const activeChatSessionIdRef = useRef<string>('');
-  const voiceRoleMapRef = useRef<Map<string, VoiceTranscriptRole>>(new Map());
   const voiceAutoStartAttemptedRef = useRef(false);
   const voiceArtifactHashesRef = useRef<Record<string, string>>({});
   const voiceSessionIdRef = useRef('');
-  const voiceSeenTurnIdsRef = useRef<Set<string>>(new Set());
-  const voiceSeenArtifactIdsRef = useRef<Set<string>>(new Set());
-  const voicePendingArtifactIdsRef = useRef<string[]>([]);
-  const voiceSessionScopeRef = useRef<string>('');
-  const [voiceAgentState, setVoiceAgentState] = useState<VoiceAgentState>(EMPTY_VOICE_AGENT_STATE);
-  const [voiceFeed, setVoiceFeed] = useState<VoiceFeedItem[]>([]);
+  const [voiceAgentState, setVoiceAgentState] = useState<VoiceSessionState>(EMPTY_VOICE_SESSION_STATE);
   const [voiceConfirming, setVoiceConfirming] = useState(false);
 
   const {
@@ -2068,6 +1681,11 @@ export function ContextStudio({
     if (chat.transport === 'engineering') return 'engineering_ops';
     return 'finance_ops';
   }, [chat.sessionMetadata?.domain, chat.transport]);
+  const voiceOpsDomain = useMemo<'finance' | 'growth' | 'engineering'>(() => {
+    if (publishDomain === 'growth_ops') return 'growth';
+    if (publishDomain === 'engineering_ops') return 'engineering';
+    return 'finance';
+  }, [publishDomain]);
   const artifactPublishActions = useMemo<ArtifactPublishAction[]>(() => {
     const actions: ArtifactPublishAction[] = [];
     const notion = getAiFeatureControlState('artifact_publish_notion');
@@ -2416,6 +2034,24 @@ export function ContextStudio({
     if (typeof raw !== 'string') return '';
     return raw.trim();
   }, [activeProfile?.id, chat.sessionMetadata]);
+  const voiceTaskId = useMemo(() => {
+    const metadata = (chat.sessionMetadata as Record<string, any> | undefined) || {};
+    const candidates = [metadata.taskId, metadata.contextId, scopeKey];
+    for (const candidate of candidates) {
+      const value = String(candidate || '').trim();
+      if (value) return value;
+    }
+    return '';
+  }, [chat.sessionMetadata, scopeKey]);
+  const voiceContextId = useMemo(() => {
+    const metadata = (chat.sessionMetadata as Record<string, any> | undefined) || {};
+    const candidates = [metadata.contextId, metadata.taskId, scopeKey];
+    for (const candidate of candidates) {
+      const value = String(candidate || '').trim();
+      if (value) return value;
+    }
+    return '';
+  }, [chat.sessionMetadata, scopeKey]);
 
   const refreshChatInputRequests = useCallback(async (sessionId?: string) => {
     const sid = String(sessionId || activeChatSessionIdRef.current || '').trim();
@@ -3279,7 +2915,7 @@ export function ContextStudio({
   );
 
   const handleVoiceAgentEvent = useCallback((event: Record<string, any>) => {
-    setVoiceAgentState((current) => reduceVoiceAgentEvent(current, event, voiceRoleMapRef.current));
+    setVoiceAgentState((current) => reduceVoiceAgentEvent(current, event));
   }, []);
 
   const sendContextPrompt = useCallback(
@@ -3421,26 +3057,33 @@ export function ContextStudio({
     accessPending: voiceModeAccessPending,
     desktopOnly: voiceModeDesktopOnly,
     preview: voiceModePreview,
-    businessProfileId: activeProfile?.id ?? null,
+    businessProfileId: publishBusinessProfileId || null,
+    opsDomain: voiceOpsDomain,
+    taskId: voiceTaskId || null,
+    contextId: voiceContextId || null,
+    threadId: activeChatSessionId || null,
     addToast,
     onEvent: handleVoiceAgentEvent,
-    onSessionStarted: ({ sessionId }) => {
+    onSessionStarted: ({ sessionId, threadId, initialState }) => {
       voiceSessionIdRef.current = sessionId;
-      voiceRoleMapRef.current.clear();
-      voiceSeenTurnIdsRef.current = new Set();
-      voiceSeenArtifactIdsRef.current = new Set();
-      voicePendingArtifactIdsRef.current = [];
       voiceArtifactHashesRef.current = {};
-      voiceSessionScopeRef.current = sessionId;
-      setVoiceFeed([]);
       setVoiceConfirming(false);
-      setVoiceAgentState({
-        ...EMPTY_VOICE_AGENT_STATE,
-        sessionId,
-        phase: 'connecting',
-      });
-      closeArtifact();
-      setMode('chat_only');
+      setVoiceAgentState(
+        initialState
+          ? {
+              ...EMPTY_VOICE_SESSION_STATE,
+              ...initialState,
+              sessionId,
+              threadId: String(threadId || initialState.threadId || '').trim(),
+              phase: initialState.phase || 'connecting',
+            }
+          : {
+              ...EMPTY_VOICE_SESSION_STATE,
+              sessionId,
+              threadId: String(threadId || '').trim(),
+              phase: 'connecting',
+            }
+      );
     },
     onSessionStopped: () => {
       voiceSessionIdRef.current = '';
@@ -3467,9 +3110,22 @@ export function ContextStudio({
     return fromState;
   }, [voiceActive, voiceAgentState.sessionId, voiceSessionId]);
 
-  const effectiveVoicePhase = useMemo<VoiceAgentPhase>(() => {
-    if (voiceAgentState.phase !== 'unknown') return voiceAgentState.phase;
-    return normalizeVoiceAgentPhase(voiceHookPhase);
+  const effectiveVoicePhase = useMemo<AgentPhase>(() => {
+    if (voiceAgentState.phase && voiceAgentState.phase !== 'ended') return voiceAgentState.phase;
+    const phase = String(voiceHookPhase || '').trim().toLowerCase();
+    if (
+      phase === 'booting' ||
+      phase === 'connecting' ||
+      phase === 'listening' ||
+      phase === 'thinking' ||
+      phase === 'speaking' ||
+      phase === 'awaiting_confirmation' ||
+      phase === 'error' ||
+      phase === 'ended'
+    ) {
+      return phase as AgentPhase;
+    }
+    return voiceActive ? 'connecting' : 'ended';
   }, [voiceAgentState.phase, voiceHookPhase]);
 
   const voiceControl = useMemo<VoiceComposerControl | undefined>(() => {
@@ -3498,96 +3154,15 @@ export function ContextStudio({
     if (voiceBusy || voiceActive) return;
     if (voiceAutoStartAttemptedRef.current) return;
     voiceAutoStartAttemptedRef.current = true;
-    closeArtifact();
-    setMode('chat_only');
     toggleVoiceMode();
   }, [
     chat.autoStartVoiceOnMount,
-    closeArtifact,
-    setMode,
     toggleVoiceMode,
     voiceActionable,
     voiceActive,
     voiceBusy,
     voiceModeVisible,
   ]);
-
-  useEffect(() => {
-    const sessionScope = String(activeVoiceSessionId || '').trim() || 'pending';
-    if (voiceSessionScopeRef.current === sessionScope) return;
-    voiceSessionScopeRef.current = sessionScope;
-    voiceSeenTurnIdsRef.current = new Set();
-    voiceSeenArtifactIdsRef.current = new Set();
-    voicePendingArtifactIdsRef.current = [];
-    voiceArtifactHashesRef.current = {};
-    setVoiceFeed([]);
-  }, [activeVoiceSessionId]);
-
-  useEffect(() => {
-    const transcriptById = new Map(voiceAgentState.transcript.map((turn) => [turn.id, turn]));
-    setVoiceFeed((current) => {
-      let next = current;
-      const additions: Array<{
-        id: string;
-        turnId: string;
-        artifactIds: string[];
-        priority: number;
-        sortKey: string;
-      }> = [];
-
-      for (const turn of voiceAgentState.transcript) {
-        if (voiceSeenTurnIdsRef.current.has(turn.id)) continue;
-        voiceSeenTurnIdsRef.current.add(turn.id);
-        additions.push({
-          id: `voice-turn:${turn.id}`,
-          turnId: turn.id,
-          artifactIds: [],
-          priority: turn.role === 'user' ? 0 : 1,
-          sortKey: turn.timestamp,
-        });
-      }
-
-      const newArtifactIds: string[] = [];
-      for (let index = 0; index < voiceAgentState.artifacts.length; index += 1) {
-        const artifact = voiceAgentState.artifacts[index];
-        const artifactId = resolveVoiceArtifactId(artifact, index);
-        if (voiceSeenArtifactIdsRef.current.has(artifactId)) continue;
-        voiceSeenArtifactIdsRef.current.add(artifactId);
-        newArtifactIds.push(artifactId);
-      }
-
-      if (additions.length === 0 && newArtifactIds.length === 0) {
-        return current;
-      }
-
-      additions.sort((left, right) => {
-        const timeOrder = left.sortKey.localeCompare(right.sortKey);
-        if (timeOrder !== 0) return timeOrder;
-        return left.priority - right.priority;
-      });
-
-      for (const addition of additions) {
-        const turn = transcriptById.get(addition.turnId);
-        if (turn?.role === 'assistant' && voicePendingArtifactIdsRef.current.length > 0) {
-          addition.artifactIds = [...voicePendingArtifactIdsRef.current];
-          voicePendingArtifactIdsRef.current = [];
-        }
-        next = [...next, addition];
-      }
-
-      if (newArtifactIds.length > 0) {
-        const latest = next[next.length - 1];
-        const latestTurn = latest ? transcriptById.get(latest.turnId) : null;
-        if (latestTurn?.role === 'assistant') {
-          next = attachArtifactsToLatestAssistantVoiceFeed(next, transcriptById, newArtifactIds);
-        } else {
-          voicePendingArtifactIdsRef.current = [...voicePendingArtifactIdsRef.current, ...newArtifactIds];
-        }
-      }
-
-      return next;
-    });
-  }, [voiceAgentState.artifacts, voiceAgentState.transcript]);
 
   useEffect(() => {
     if (voiceAgentState.artifacts.length === 0) {
@@ -3597,20 +3172,27 @@ export function ContextStudio({
     const activeIds = new Set<string>();
     for (let index = 0; index < voiceAgentState.artifacts.length; index += 1) {
       const artifact = voiceAgentState.artifacts[index];
-      const artifactId = resolveVoiceArtifactId(artifact, index);
+      const artifactId = resolveVoiceArtifactEnvelopeId(artifact);
       activeIds.add(artifactId);
       const hash = JSON.stringify(artifact);
       if (voiceArtifactHashesRef.current[artifactId] === hash) continue;
       voiceArtifactHashesRef.current[artifactId] = hash;
 
+      const normalizedMime =
+        artifact.mimeType === 'application/vnd.stimulir.finance+json;v=1'
+          ? 'application/vnd.stimulir.finance+json'
+          : artifact.mimeType === 'application/vnd.stimulir.growth+json;v=1'
+            ? 'application/vnd.stimulir.growth+json'
+            : artifact.mimeType === 'application/vnd.stimulir.engineering+json;v=1'
+              ? 'application/vnd.stimulir.engineering+json'
+              : artifact.mimeType;
+
       const payload: ParsedArtifactPayload = {
         id: artifactId,
         identifier: artifactId,
-        title:
-          String(artifact.title || artifact.label || artifact.actionLabel || '').trim() ||
-          `Voice artifact ${index + 1}`,
-        type: 'application/vnd.stimulir.finance+json',
-        content: buildVoiceArtifactPayload([artifact]),
+        title: String(artifact.title || '').trim() || `Voice artifact ${index + 1}`,
+        type: toArtifactType(normalizedMime),
+        content: JSON.stringify(artifact.payload, null, 2),
       };
       const sourceSessionId = String(activeVoiceSessionId || voiceAgentState.sessionId || 'voice').trim();
       handleArtifactComplete(payload, `voice:${sourceSessionId}:${artifactId}`, { autoOpen: false });
@@ -3809,85 +3391,54 @@ export function ContextStudio({
   const mobileCanGoPrev = mobileHasArtifacts && artifacts.length > 1 && mobileArtifactIndex > 0;
   const mobileCanGoNext = mobileHasArtifacts && artifacts.length > 1 && mobileArtifactIndex >= 0 && mobileArtifactIndex < artifacts.length - 1;
 
-  const voiceTranscriptById = useMemo(() => {
-    return new Map(voiceAgentState.transcript.map((turn) => [turn.id, turn]));
-  }, [voiceAgentState.transcript]);
-
-  const voiceArtifactsById = useMemo(() => {
-    const map = new Map<string, VoiceAgentArtifact>();
-    for (let index = 0; index < voiceAgentState.artifacts.length; index += 1) {
-      const artifact = voiceAgentState.artifacts[index];
-      const artifactId = resolveVoiceArtifactId(artifact, index);
-      map.set(artifactId, artifact);
-    }
-    return map;
-  }, [voiceAgentState.artifacts]);
-
-  const voiceMessages = useMemo<AgentChatMessage[]>(() => {
-    if (!voiceFeed.length) return [];
+  const canonicalVoiceMessages = useMemo<AgentChatMessage[]>(() => {
+    if (!voiceAgentState.transcript.length) return [];
     const voiceThreadSessionId =
       String(activeVoiceSessionId || voiceAgentState.sessionId || session?.id || '').trim() || 'voice';
-    const mapped: AgentChatMessage[] = [];
-
-    for (const entry of voiceFeed) {
-      const turn = voiceTranscriptById.get(entry.turnId);
-      if (!turn) continue;
-
-      const artifactTags =
-        turn.role === 'assistant'
-          ? entry.artifactIds
-              .map((artifactId) => {
-                const artifact = voiceArtifactsById.get(artifactId);
-                if (!artifact) return '';
-                return buildVoiceArtifactTag([artifact]);
-              })
-              .filter(Boolean)
-              .join('\n\n')
-          : '';
-
-      const content = [String(turn.text || ''), artifactTags].filter((chunk) => String(chunk).trim()).join('\n\n');
-
-      mapped.push({
-        id: `voice:${voiceThreadSessionId}:${entry.id}`,
+    return voiceAgentState.transcript.map((turn) => ({
+        id: `voice:${voiceThreadSessionId}:${turn.id}`,
         sessionId: voiceThreadSessionId,
-        role: turn.role,
-        content,
+        role: turn.role === 'system' || turn.role === 'tool' ? 'assistant' : turn.role,
+        content: turn.content,
         status: turn.final ? 'complete' : 'streaming',
-        createdAt: turn.timestamp || new Date().toISOString(),
-        activity: !turn.final && turn.role === 'assistant' ? 'Reasoning' : undefined,
-      });
-    }
-
-    return mapped;
+        createdAt: turn.startedAt || new Date().toISOString(),
+        activity:
+          !turn.final && turn.role === 'assistant'
+            ? effectiveVoicePhase === 'thinking'
+              ? 'Reasoning'
+              : effectiveVoicePhase === 'speaking'
+                ? 'Speaking'
+                : undefined
+            : undefined,
+      }));
   }, [
     activeVoiceSessionId,
+    effectiveVoicePhase,
     session?.id,
     voiceAgentState.sessionId,
-    voiceArtifactsById,
-    voiceFeed,
-    voiceTranscriptById,
+    voiceAgentState.transcript,
   ]);
 
-  const displayMessages = useMemo<AgentChatMessage[]>(() => {
-    if (!voiceMessages.length) return messages;
-    return [...messages, ...voiceMessages];
-  }, [messages, voiceMessages]);
+  const renderMessages = useMemo<AgentChatMessage[]>(() => {
+    if (voiceActive || activeVoiceSessionId) return canonicalVoiceMessages;
+    return messages;
+  }, [activeVoiceSessionId, canonicalVoiceMessages, messages, voiceActive]);
 
   const latestAssistantDisplayIndex = useMemo(() => {
-    for (let index = displayMessages.length - 1; index >= 0; index -= 1) {
-      if (displayMessages[index]?.role === 'assistant') {
+    for (let index = renderMessages.length - 1; index >= 0; index -= 1) {
+      if (renderMessages[index]?.role === 'assistant') {
         return index;
       }
     }
     return -1;
-  }, [displayMessages]);
+  }, [renderMessages]);
 
   useEffect(() => {
     const node = endRef.current as unknown as { scrollIntoView?: (opts?: any) => void } | null;
     if (typeof node?.scrollIntoView === 'function') {
       node.scrollIntoView({ behavior: 'smooth' });
     }
-  }, [displayMessages, voiceAgentState.pendingConfirmation?.id]);
+  }, [renderMessages, voiceAgentState.pendingConfirmation?.id]);
 
   /* Chat messages list (shared between split and chat-only) */
   const chatMessages = (
@@ -3926,11 +3477,11 @@ export function ContextStudio({
           }}
         />
       ) : null}
-      {displayMessages.map((msg, index) => (
+      {renderMessages.map((msg, index) => (
         <div key={msg.id} className="space-y-2">
           <ChatMessage
             message={msg}
-            isStreaming={msg.status === 'streaming' || (isStreaming && msg.role === 'assistant' && index === displayMessages.length - 1)}
+            isStreaming={msg.status === 'streaming' || (isStreaming && msg.role === 'assistant' && index === renderMessages.length - 1)}
             userInitials={userInitials}
             assistantAvatar="logo"
             onOpenArtifact={(payload) => handleInlineOpenArtifact(payload, msg.id)}

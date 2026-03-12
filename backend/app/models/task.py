@@ -31,6 +31,7 @@ class TaskType(str, enum.Enum):
     RECONCILIATION = "reconciliation"
     BANK_TRANSACTION = "bank_transaction"
     BOOKKEEPING = "bookkeeping"  # Xero automation tasks
+    TAX_REVIEW = "tax_review"
 
 class BusinessProfile(Base):
     __tablename__ = "business_profiles"
@@ -100,6 +101,8 @@ class Task(Base):
 
     # Task lineage - for linking reconciliation tasks to source bank_transactions
     source_task_id = Column(UUID(as_uuid=True), ForeignKey("tasks.id"), nullable=True)
+    origin_kind = Column(String, nullable=True)
+    origin_id = Column(UUID(as_uuid=True), nullable=True)
 
     # Tags for task classification (e.g., "needs_context", "high_value", "auto_matched")
     tags = Column(JSONB, default=[])

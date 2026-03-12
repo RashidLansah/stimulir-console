@@ -1,14 +1,25 @@
 import { normalizeApiBaseUrl } from './base-url';
 import { supabase } from '../supabase';
+import type { VoiceSessionState } from '../agent-session/agui-state';
 
 const VOICE_SESSIONS_BASE = '/api/v1/voice-sessions';
 
 export interface VoiceSessionBootstrap {
   sessionId: string;
+  threadId?: string | null;
   roomName?: string | null;
   livekitUrl: string;
   participantToken: string;
   eventsUrl: string;
+  initialState?: VoiceSessionState | null;
+}
+
+export interface CreateVoiceSessionOptions {
+  businessProfileId: string;
+  opsDomain?: string | null;
+  taskId?: string | null;
+  contextId?: string | null;
+  threadId?: string | null;
 }
 
 export interface StreamVoiceSessionEventsOptions {
@@ -120,6 +131,19 @@ function resolveEventsUrl(payload: Record<string, any>): string {
   return '';
 }
 
+function resolveThreadId(payload: Record<string, any>): string | null {
+  const raw = String(payload.thread_id || payload.threadId || '').trim();
+  return raw || null;
+}
+
+function resolveInitialState(payload: Record<string, any>): VoiceSessionState | null {
+  const value = payload.initial_state ?? payload.initialState;
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    return value as VoiceSessionState;
+  }
+  return null;
+}
+
 async function getAccessToken(): Promise<string> {
   const {
     data: { session },
@@ -155,14 +179,22 @@ function buildApiUrl(path: string): string {
   return `${baseUrl}${path}`;
 }
 
-export async function createVoiceSession(
-  businessProfileId: string
-): Promise<VoiceSessionBootstrap> {
+export async function createVoiceSession({
+  businessProfileId,
+  opsDomain,
+  taskId,
+  contextId,
+  threadId,
+}: CreateVoiceSessionOptions): Promise<VoiceSessionBootstrap> {
   const token = await getAccessToken();
   const resolvedBusinessProfileId = String(businessProfileId || '').trim();
   if (!resolvedBusinessProfileId) {
     throw new Error('Business profile is required to start Voice Mode.');
   }
+  const resolvedOpsDomain = String(opsDomain || '').trim() || null;
+  const resolvedTaskId = String(taskId || '').trim() || null;
+  const resolvedContextId = String(contextId || '').trim() || null;
+  const resolvedThreadId = String(threadId || '').trim() || null;
 
   const response = await fetch(buildApiUrl(VOICE_SESSIONS_BASE), {
     method: 'POST',
@@ -172,7 +204,13 @@ export async function createVoiceSession(
       Authorization: `Bearer ${token}`,
       'X-Business-Profile-Id': resolvedBusinessProfileId,
     },
-    body: JSON.stringify({ business_profile_id: resolvedBusinessProfileId }),
+    body: JSON.stringify({
+      business_profile_id: resolvedBusinessProfileId,
+      ops_domain: resolvedOpsDomain,
+      task_id: resolvedTaskId,
+      context_id: resolvedContextId,
+      thread_id: resolvedThreadId,
+    }),
   });
 
   if (!response.ok) {
@@ -190,10 +228,12 @@ export async function createVoiceSession(
   }
   return {
     sessionId,
+    threadId: resolveThreadId(payload),
     roomName: resolveRoomName(payload),
     livekitUrl,
     participantToken,
     eventsUrl,
+    initialState: resolveInitialState(payload),
   };
 }
 

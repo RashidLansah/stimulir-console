@@ -36,6 +36,10 @@ BOOKKEEPER_AGENT_1 = "bookkeeper-agent-1"
 BOOKKEEPER_AGENT_2 = "bookkeeper-agent-2"
 
 
+def _is_bookkeeper_agent(agent_name: Optional[str]) -> bool:
+    return agent_name in {BOOKKEEPER_AGENT_1, BOOKKEEPER_AGENT_2}
+
+
 class WorkerRuntimeConfig:
     def __init__(self) -> None:
         self.service_name = os.getenv("SERVICE_NAME", "browser-service")
@@ -127,7 +131,7 @@ class WorkerRuntimeConfig:
 
     def resolve_model(self, override: Optional[str], *, agent_name: Optional[str] = None) -> str:
         if not override:
-            if self.service_name.lower().startswith("bookkeeper"):
+            if _is_bookkeeper_agent(agent_name):
                 if agent_name == BOOKKEEPER_AGENT_2:
                     return self.bookkeeper_agent_2_model
                 return self.bookkeeper_agent_1_model
@@ -135,21 +139,21 @@ class WorkerRuntimeConfig:
         return self._resolve_model(override)
 
     def get_agent_max_steps(self, agent_name: Optional[str]) -> int:
-        if self.service_name.lower().startswith("bookkeeper"):
+        if _is_bookkeeper_agent(agent_name):
             if agent_name == BOOKKEEPER_AGENT_2:
                 return self.bookkeeper_agent_2_max_steps
             return self.bookkeeper_agent_1_max_steps
         return 20
 
     def get_agent_max_actions_per_step(self, agent_name: Optional[str]) -> Optional[int]:
-        if self.service_name.lower().startswith("bookkeeper"):
+        if _is_bookkeeper_agent(agent_name):
             if agent_name == BOOKKEEPER_AGENT_2:
                 return self.bookkeeper_agent_2_max_actions_per_step
             return self.bookkeeper_agent_1_max_actions_per_step
         return None
 
     def get_agent_llm_timeout_seconds(self, agent_name: Optional[str]) -> float:
-        if self.service_name.lower().startswith("bookkeeper"):
+        if _is_bookkeeper_agent(agent_name):
             if agent_name == BOOKKEEPER_AGENT_2:
                 return self.bookkeeper_agent_2_llm_timeout_seconds
             return self.bookkeeper_agent_1_llm_timeout_seconds

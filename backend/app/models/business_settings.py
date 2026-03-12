@@ -116,6 +116,9 @@ class BusinessSettings(Base):
     worker_queue_paused = Column(Boolean, default=False)
     integrations_enabled = Column(Boolean, default=True, nullable=False)
     integration_provider_overrides = Column(JSON, default={}, nullable=False)
+    ledger_enabled = Column(Boolean, default=False, nullable=False)
+    ledger_connected_at = Column(DateTime, nullable=True)
+    ledger_disconnected_at = Column(DateTime, nullable=True)
     ai_workspace_overrides = Column(JSON, default={}, nullable=False)
     ai_worker_overrides = Column(JSON, default={}, nullable=False)
     ai_feature_overrides = Column(JSON, default={}, nullable=False)
@@ -200,6 +203,7 @@ def get_default_settings() -> dict:
         "worker_queue_paused": False,
         "integrations_enabled": True,
         "integration_provider_overrides": {},
+        "ledger_enabled": False,
         "ai_workspace_overrides": {},
         "ai_worker_overrides": {},
         "ai_feature_overrides": {},

@@ -233,6 +233,8 @@ def _build_publish_payload(extracted: dict[str, Any]) -> dict[str, Any]:
     description = _to_text(extracted.get("description"))
     if not description:
         description = _first_line_description(extracted.get("line_items")) or ""
+    invoice_date = _normalize_date(extracted.get("invoice_date") or extracted.get("date"))
+    due_on = _normalize_date(extracted.get("due_on") or extracted.get("due_date")) or invoice_date
 
     payload: dict[str, Any] = {
         "vendor": _to_text(
@@ -245,8 +247,8 @@ def _build_publish_payload(extracted: dict[str, Any]) -> dict[str, Any]:
         "contact_id": _to_text(extracted.get("contact_id")) or None,
         "invoice_number": _to_text(extracted.get("invoice_number") or extracted.get("invoice_id")) or None,
         "reference": _to_text(extracted.get("reference")) or None,
-        "invoice_date": _normalize_date(extracted.get("invoice_date") or extracted.get("date")),
-        "due_on": _normalize_date(extracted.get("due_on") or extracted.get("due_date")),
+        "invoice_date": invoice_date,
+        "due_on": due_on,
         "amount": _to_float(extracted.get("amount")),
         "currency": (_to_text(extracted.get("currency") or extracted.get("currency_code")).upper() or None),
         "description": description or None,

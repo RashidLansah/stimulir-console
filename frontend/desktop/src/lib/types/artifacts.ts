@@ -5,6 +5,11 @@ export type ArtifactType =
   | 'image/svg+xml'
   | 'application/vnd.ant.mermaid'
   | 'application/vnd.stimulir.finance+json'
+  | 'application/vnd.stimulir.finance+json;v=1'
+  | 'application/vnd.stimulir.growth+json'
+  | 'application/vnd.stimulir.growth+json;v=1'
+  | 'application/vnd.stimulir.engineering+json'
+  | 'application/vnd.stimulir.engineering+json;v=1'
   | 'application/vnd.stimulir.grid+json';
 
 export interface ArtifactVersionSnapshot {

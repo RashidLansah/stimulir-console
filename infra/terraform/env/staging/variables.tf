@@ -180,12 +180,12 @@ variable "execution_engine_desired_count" {
 
 variable "accountingcli_api_image" {
   type    = string
-  default = "ghcr.io/tosi-n/accountingcli:v0.1.8"
+  default = "ghcr.io/tosi-n/accountingcli:v0.1.9"
 }
 
 variable "accountingcli_worker_image" {
   type    = string
-  default = "ghcr.io/tosi-n/accountingcli:v0.1.8-worker"
+  default = "ghcr.io/tosi-n/accountingcli:v0.1.9-worker"
 }
 
 variable "doccli_api_image" {

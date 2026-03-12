@@ -15,6 +15,7 @@ from app.models.task import BusinessProfile, Task, TaskStatus
 from app.models.user import SignupStatus, User, ProfileMember, UserRole
 from app.models.profile_invite import ProfileInvite, ProfileInviteStatus
 from app.models.integration import NangoConnection, ConnectionStatus
+from app.models.business_settings import BusinessSettings
 from app.api import deps, rbac
 from app.services.profile_invites import normalize_invite_email, send_profile_invite_email
 from app.services.autumn import AutumnError
@@ -107,6 +108,57 @@ def _serialize_business_profile(
         "task_count": task_count,
         "integration": integration,
     }
+
+
+async def _get_profile_integrations(
+    db: AsyncSession,
+    profile_ids: list[uuid.UUID],
+) -> dict[uuid.UUID, dict]:
+    if not profile_ids:
+        return {}
+
+    integrations_result = await db.execute(
+        select(
+            NangoConnection.business_profile_id,
+            NangoConnection.provider,
+            NangoConnection.status,
+            NangoConnection.tenant_name,
+            NangoConnection.last_sync_at,
+        )
+        .where(
+            NangoConnection.business_profile_id.in_(profile_ids),
+            NangoConnection.status != ConnectionStatus.DISCONNECTED.value,
+        )
+    )
+    integrations_by_profile: dict[uuid.UUID, dict] = {}
+    for business_profile_id, provider, status, tenant_name, last_sync_at in integrations_result.all():
+        if business_profile_id not in integrations_by_profile:
+            integrations_by_profile[business_profile_id] = {
+                "provider": provider,
+                "status": status,
+                "tenant_name": tenant_name,
+                "last_sync_at": last_sync_at,
+            }
+
+    ledger_settings_result = await db.execute(
+        select(
+            BusinessSettings.business_profile_id,
+            BusinessSettings.ledger_connected_at,
+        )
+        .where(
+            BusinessSettings.business_profile_id.in_(profile_ids),
+            BusinessSettings.ledger_enabled.is_(True),
+        )
+    )
+    for business_profile_id, ledger_connected_at in ledger_settings_result.all():
+        integrations_by_profile[business_profile_id] = {
+            "provider": "stimulir_ledger",
+            "status": "active",
+            "tenant_name": "Stimulir Ledger",
+            "last_sync_at": ledger_connected_at,
+        }
+
+    return integrations_by_profile
 
 # Pydantic models
 class MemberOut(BaseModel):
@@ -336,30 +388,7 @@ async def list_business_profiles(
     )
     task_counts = {row[0]: row[1] for row in task_counts_result.all()}
 
-    # Batch fetch active integrations for all profiles
-    integrations_result = await db.execute(
-        select(
-            NangoConnection.business_profile_id,
-            NangoConnection.provider,
-            NangoConnection.status,
-            NangoConnection.tenant_name,
-            NangoConnection.last_sync_at,
-        )
-        .where(
-            NangoConnection.business_profile_id.in_(profile_ids),
-            NangoConnection.status != ConnectionStatus.DISCONNECTED.value
-        )
-    )
-    integrations_by_profile = {}
-    for business_profile_id, provider, status, tenant_name, last_sync_at in integrations_result.all():
-        if business_profile_id not in integrations_by_profile:
-            integrations_by_profile[business_profile_id] = {
-                "provider": provider,
-                "status": status,
-                "tenant_name": tenant_name,
-                "last_sync_at": last_sync_at,
-            }
-
+    integrations_by_profile = await _get_profile_integrations(db, profile_ids)
     profile_list = []
     for profile in profiles:
         active_integration = integrations_by_profile.get(profile.id)
@@ -386,7 +415,11 @@ async def get_business_profile(
     """Get a specific business profile by ID"""
     profile_uuid = uuid.UUID(profile_id)
     profile, _ = await _get_member_profile_or_403(profile_uuid, current_user, db)
-    return _serialize_business_profile(profile)
+    integrations_by_profile = await _get_profile_integrations(db, [profile_uuid])
+    return _serialize_business_profile(
+        profile,
+        integration=integrations_by_profile.get(profile_uuid),
+    )
 
 @router.put("/{profile_id}", response_model=BusinessProfileOut)
 async def update_business_profile(

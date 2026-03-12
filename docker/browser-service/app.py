@@ -29,6 +29,7 @@ from runtime import (
     BOOKKEEPER_AGENT_2,
     WorkerRuntime,
     WorkerRuntimeConfig,
+    _is_bookkeeper_agent,
 )
 
 logging.basicConfig(level=logging.INFO)
@@ -62,6 +63,7 @@ class ExecuteRequest(BaseModel):
     include_branding: bool = False
     platform: str | None = None
     model: str | None = None
+    agent_name: str | None = None
 
 
 class ExecuteResponse(BaseModel):
@@ -711,9 +713,7 @@ async def execute_task(request: ExecuteRequest):
         browser = await runtime.create_browser(storage_state_path=storage_state_path)
         page = await runtime.open_page_for_capture(browser)
 
-        agent_name = (
-            BOOKKEEPER_AGENT_1 if config.service_name.lower().startswith("bookkeeper") else "browser-agent"
-        )
+        agent_name = request.agent_name or "browser-agent"
         llm = runtime.build_llm(request.model, agent_name=agent_name)
         task_description = request.task_description
         policy_block_login_xero = bool((request.extension_context or {}).get("policy_block_login_xero"))
@@ -804,7 +804,7 @@ async def execute_task(request: ExecuteRequest):
         output = result.final_result() if hasattr(result, "final_result") else str(result)
 
         # Bookkeeper reliability guardrail: synthesize missing JSON output.
-        if config.service_name.lower().startswith("bookkeeper") and isinstance(output, str) and not output.strip():
+        if _is_bookkeeper_agent(agent_name) and isinstance(output, str) and not output.strip():
             synthesized = await _synthesize_bookkeeper_missing_output(
                 task_description=task_description,
                 history=history,
@@ -884,7 +884,7 @@ async def execute_task(request: ExecuteRequest):
                 )
 
         evidence = None
-        if config.service_name.lower().startswith("bookkeeper"):
+        if _is_bookkeeper_agent(agent_name):
             try:
                 evidence = await _build_bookkeeper_evidence(
                     history=history,
@@ -956,12 +956,6 @@ async def verify_reconciliation(request: VerifyReconciliationRequest):
     No data modifications are made. Returns {verified, found_transaction}.
     """
     task_id = request.task_id or str(uuid.uuid4())
-
-    if not config.service_name.lower().startswith("bookkeeper"):
-        raise HTTPException(
-            status_code=400,
-            detail="verify-reconciliation is only available on the bookkeeper-browser-service",
-        )
 
     task_description = request.task_description or (
         f"Navigate to Xero → Accounting → Bank Accounts → Reconciled transactions. "

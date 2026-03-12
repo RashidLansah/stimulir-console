@@ -124,6 +124,7 @@ class BookkeeperBrowserAgent:
                     "expected_currency": (expected or {}).get("currency"),
                 },
                 "task_id": task_id,
+                "agent_name": "bookkeeper-agent-1",
                 "record_session": record_session,
                 "include_branding": False,
             }

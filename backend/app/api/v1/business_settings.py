@@ -140,6 +140,9 @@ class BusinessSettingsOut(BaseModel):
     # Meta
     integrations_enabled: bool
     integration_provider_overrides: Dict[str, bool]
+    ledger_enabled: bool
+    ledger_connected_at: Optional[datetime] = None
+    ledger_disconnected_at: Optional[datetime] = None
     created_at: datetime
     updated_at: datetime
 
@@ -340,6 +343,7 @@ async def get_or_create_settings(
             worker_queue_paused=defaults["worker_queue_paused"],
             integrations_enabled=defaults.get("integrations_enabled", True),
             integration_provider_overrides=defaults.get("integration_provider_overrides", {}),
+            ledger_enabled=defaults.get("ledger_enabled", False),
         )
         db.add(settings)
         await db.commit()
@@ -383,6 +387,9 @@ def serialize_business_settings(settings: BusinessSettings) -> BusinessSettingsO
         integration_provider_overrides={
             str(k): bool(v) for k, v in dict(getattr(settings, "integration_provider_overrides", {}) or {}).items()
         },
+        ledger_enabled=bool(getattr(settings, "ledger_enabled", False)),
+        ledger_connected_at=getattr(settings, "ledger_connected_at", None),
+        ledger_disconnected_at=getattr(settings, "ledger_disconnected_at", None),
         created_at=settings.created_at,
         updated_at=settings.updated_at,
     )

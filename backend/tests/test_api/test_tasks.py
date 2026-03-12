@@ -152,6 +152,18 @@ class TestTasksEnumsIntegration:
         assert TaskType.RECONCILIATION.value == "reconciliation"
         assert TaskType.BANK_TRANSACTION.value == "bank_transaction"
         assert TaskType.BOOKKEEPING.value == "bookkeeping"
+        assert TaskType.TAX_REVIEW.value == "tax_review"
+
+    def test_task_to_dict_includes_origin_fields(self):
+        task = _make_task()
+        origin_id = uuid4()
+        task.origin_kind = "ledger_journal_proposal"
+        task.origin_id = origin_id
+
+        payload = tasks_api.task_to_dict(task)
+
+        assert payload["origin_kind"] == "ledger_journal_proposal"
+        assert payload["origin_id"] == str(origin_id)
 
 
 class TestPatchTaskDetailsEndpoint:

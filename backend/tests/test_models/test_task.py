@@ -31,6 +31,7 @@ class TestTaskEnums:
         assert TaskType.RECONCILIATION.value == "reconciliation"
         assert TaskType.BANK_TRANSACTION.value == "bank_transaction"
         assert TaskType.BOOKKEEPING.value == "bookkeeping"
+        assert TaskType.TAX_REVIEW.value == "tax_review"
 
     def test_source_status_enum_values(self):
         """Verify all source status values."""
@@ -127,6 +128,20 @@ class TestTaskModel:
         
         assert task.tags == ["needs_context", "high_value", "auto_matched"]
         assert len(task.tags) == 3
+
+    def test_task_origin_fields(self):
+        """Test ledger-origin metadata fields exist."""
+        from app.models.task import Task
+
+        task = Task(
+            task_type="bookkeeping",
+            summary="Review generated journal",
+            origin_kind="ledger_journal_proposal",
+            origin_id=uuid4(),
+        )
+
+        assert task.origin_kind == "ledger_journal_proposal"
+        assert task.origin_id is not None
 
     def test_task_error_tracking_fields(self):
         """Test task error tracking fields exist."""

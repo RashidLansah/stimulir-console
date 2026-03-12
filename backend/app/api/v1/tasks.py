@@ -114,6 +114,8 @@ def task_to_dict(task: Task) -> dict:
         "source_connection_id": str(task.source_connection_id) if task.source_connection_id else None,
         "source_status": task.source_status or "active",
         "source_task_id": str(task.source_task_id) if task.source_task_id else None,
+        "origin_kind": task.origin_kind,
+        "origin_id": str(task.origin_id) if task.origin_id else None,
         "tags": task.tags or [],
     }
 
@@ -200,6 +202,8 @@ class TaskOut(TaskBase):
     source_connection_id: Optional[UUID] = None
     source_status: Optional[str] = "active"
     source_task_id: Optional[UUID] = None  # Task lineage (reconciliation -> bank_transaction)
+    origin_kind: Optional[str] = None
+    origin_id: Optional[UUID] = None
     tags: Optional[List[str]] = []  # Task classification tags
     execution_mode: Optional[str] = None  # 'api' or 'browser'
     session_recording_url: Optional[str] = None  # URL to Supabase recording

@@ -4,6 +4,16 @@ import { TaskValidationChatBar } from './TaskValidationChatBar';
 import type { Task } from './TaskCard';
 import { ToastProvider } from '@/components/ui/toaster';
 
+vi.mock('@/lib/business-context', () => ({
+  useBusiness: () => ({
+    activeProfile: null,
+    profiles: [],
+    loading: false,
+    setActiveProfile: vi.fn(),
+    refreshProfiles: vi.fn(),
+  }),
+}));
+
 function makeTask(overrides: Partial<Task> = {}): Task {
   return {
     id: 'task-1',
