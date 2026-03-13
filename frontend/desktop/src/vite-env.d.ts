@@ -64,6 +64,9 @@ interface Window {
       settingsOpened: boolean;
       approvedAt: string | null;
     }>;
+    writeClipboardText?: (text: string) => Promise<{
+      success: boolean;
+    }>;
     getVoiceDependencyStatus?: () => Promise<{
       supported: boolean;
       approved: boolean;

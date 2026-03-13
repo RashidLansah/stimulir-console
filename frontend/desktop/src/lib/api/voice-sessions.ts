@@ -161,11 +161,34 @@ function normalizeErrorPayload(raw: string): string {
   try {
     const parsed = JSON.parse(trimmed);
     if (parsed && typeof parsed === 'object') {
-      const detail = String((parsed as Record<string, any>).detail || '').trim();
+      const normalizeNested = (value: unknown): string => {
+        if (typeof value === 'string') {
+          const nested = value.trim();
+          return nested || '';
+        }
+        if (value && typeof value === 'object') {
+          const nestedRecord = value as Record<string, any>;
+          const nestedDetail = normalizeNested(nestedRecord.detail);
+          if (nestedDetail) return nestedDetail;
+          const nestedError = normalizeNested(nestedRecord.error);
+          if (nestedError) return nestedError;
+          const nestedMessage = normalizeNested(nestedRecord.message);
+          if (nestedMessage) return nestedMessage;
+          try {
+            const serialized = JSON.stringify(value);
+            return serialized && serialized !== '{}' ? serialized : '';
+          } catch {
+            return '';
+          }
+        }
+        return '';
+      };
+
+      const detail = normalizeNested((parsed as Record<string, any>).detail);
       if (detail) return detail;
-      const error = String((parsed as Record<string, any>).error || '').trim();
+      const error = normalizeNested((parsed as Record<string, any>).error);
       if (error) return error;
-      const message = String((parsed as Record<string, any>).message || '').trim();
+      const message = normalizeNested((parsed as Record<string, any>).message);
       if (message) return message;
     }
   } catch {
@@ -315,11 +338,13 @@ export async function sendVoiceSessionMessage(params: {
   sessionId: string;
   businessProfileId: string;
   text: string;
+  transport?: 'text' | 'voice';
 }): Promise<void> {
   const token = await getAccessToken();
   const sessionId = String(params.sessionId || '').trim();
   const businessProfileId = String(params.businessProfileId || '').trim();
   const text = String(params.text || '').trim();
+  const transport = params.transport === 'voice' ? 'voice' : 'text';
   if (!sessionId || !businessProfileId || !text) {
     throw new Error('Voice message requires session, business profile, and text.');
   }
@@ -332,7 +357,11 @@ export async function sendVoiceSessionMessage(params: {
       Authorization: `Bearer ${token}`,
       'X-Business-Profile-Id': businessProfileId,
     },
-    body: JSON.stringify({ business_profile_id: businessProfileId, text }),
+    body: JSON.stringify({
+      business_profile_id: businessProfileId,
+      content: text,
+      transport,
+    }),
   });
 
   if (!response.ok) {

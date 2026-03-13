@@ -22,6 +22,7 @@ from app.services.choreo_worker import (
     _should_retry_ingestion_before_research,
     _infer_managed_auth_provider,
     _queued_task_needs_reenqueue,
+    emit_ingestion_event,
     emit_research_event,
     choreo,
 )
@@ -333,3 +334,39 @@ async def test_emit_research_event_skips_when_task_marked_skip_research(monkeypa
     await emit_research_event(task_id, business_profile_id, db=object())
 
     mock_send.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_emit_ingestion_event_skips_when_ingestion_still_running(monkeypatch):
+    task_id = str(uuid4())
+    business_profile_id = str(uuid4())
+    mock_send = AsyncMock()
+
+    monkeypatch.setattr(choreo, "send", mock_send)
+    monkeypatch.setattr(
+        "app.services.choreo_worker._task_has_active_ingestion_run",
+        AsyncMock(return_value=True),
+    )
+
+    await emit_ingestion_event(task_id, business_profile_id, db=object())
+
+    mock_send.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_emit_ingestion_event_enqueues_when_idle(monkeypatch):
+    task_id = str(uuid4())
+    business_profile_id = str(uuid4())
+    mock_send = AsyncMock()
+
+    monkeypatch.setattr(choreo, "send", mock_send)
+    monkeypatch.setattr(
+        "app.services.choreo_worker._task_has_active_ingestion_run",
+        AsyncMock(return_value=False),
+    )
+
+    await emit_ingestion_event(task_id, business_profile_id, db=object())
+
+    mock_send.assert_awaited_once()
+    args = mock_send.await_args.args
+    assert args[0] == "bank_transaction.ingestion_needed"

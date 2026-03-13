@@ -25,7 +25,7 @@ from app.models.notification_delivery import (
     NotificationOutboxStatus,
 )
 from app.core.config import settings
-from app.api.v1.worker import LOW_CONFIDENCE_THRESHOLD
+from app.api.v1.worker import LOW_CONFIDENCE_THRESHOLD, _probe_http_health, _role_includes
 import httpx
 from app.models.integration import (
     NangoConnection,
@@ -5288,6 +5288,15 @@ async def get_worker_overview(
         worker_running = choreo_worker.CHOREO_WORKER_RUNNING
         worker_last_tick = choreo_worker.CHOREO_WORKER_HEARTBEAT
         worker_last_error = choreo_worker.CHOREO_WORKER_LAST_ERROR
+        if not _role_includes(settings.APP_ROLE, "worker-research"):
+            choreo_ok, choreo_error = await _probe_http_health(settings.CHOREO_SERVER_URL)
+            worker_running = choreo_ok
+            if choreo_ok and worker_last_tick is None:
+                worker_last_tick = datetime.utcnow()
+            if choreo_ok:
+                worker_last_error = None
+            if not choreo_ok and not worker_last_error:
+                worker_last_error = choreo_error
     else:
         from app.services import worker_executor
         worker_running = worker_executor.WORKER_RUNNING
@@ -5675,16 +5684,16 @@ async def inject_test_bank_transactions(
         await db.refresh(task)
         task_ids.append(str(task.id))
 
-    # Emit Choreo events for injected tasks (if Choreo is enabled)
+    # Emit Choreo ingestion events for injected tasks (if Choreo is enabled)
     from app.core.config import settings
     if settings.CHOREO_ENABLED:
         try:
-            from app.services.choreo_worker import emit_research_event
+            from app.services.choreo_worker import emit_ingestion_event
             for task in created_tasks:
-                await emit_research_event(str(task.id), str(business_id), db=db)
-            logger.info(f"Sent Choreo events for {len(created_tasks)} injected test tasks")
+                await emit_ingestion_event(str(task.id), str(business_id), db=db)
+            logger.info(f"Sent Choreo ingestion events for {len(created_tasks)} injected test tasks")
         except Exception as e:
-            logger.warning(f"Failed to send Choreo events for injected tasks: {e}")
+            logger.warning(f"Failed to send Choreo ingestion events for injected tasks: {e}")
 
     return InjectTestTasksResponse(
         success=True,
@@ -5899,22 +5908,11 @@ async def requeue_pending_bank_transactions(
             message=f"No pending bank transaction tasks to requeue for {profile.name}",
         )
 
-    from app.services.choreo_runtime import choreo
-
     task_ids: List[str] = []
+    from app.services.choreo_worker import emit_ingestion_event
     for task in tasks:
         task_ids.append(str(task.id))
-        # Use a fresh idempotency key to force a new run - send directly to Choreo
-        await choreo.send(
-            "bank_transaction.research_needed",
-            {
-                "task_id": str(task.id),
-                "business_profile_id": str(task.business_profile_id),
-                "triggered_at": datetime.utcnow().isoformat(),
-                "requeue": True,
-            },
-            idempotency_key=f"requeue:{task.id}:{uuid.uuid4().hex[:8]}",
-        )
+        await emit_ingestion_event(str(task.id), str(task.business_profile_id), db=db)
 
     await db.commit()
 

@@ -21,9 +21,21 @@ SUPPORTED_ARTIFACT_TYPES = {
     "image/svg+xml",
     "application/vnd.ant.mermaid",
     "application/vnd.stimulir.grid+json",
+    "application/vnd.stimulir.finance+json",
+    "application/vnd.stimulir.finance+json;v=1",
+    "application/vnd.stimulir.growth+json",
+    "application/vnd.stimulir.growth+json;v=1",
+    "application/vnd.stimulir.engineering+json",
+    "application/vnd.stimulir.engineering+json;v=1",
 }
 
 GRID_ARTIFACT_TYPE = "application/vnd.stimulir.grid+json"
+FINANCE_TYPED_ARTIFACT_TYPE = "application/vnd.stimulir.finance+json"
+FINANCE_TYPED_ARTIFACT_TYPE_V1 = "application/vnd.stimulir.finance+json;v=1"
+GROWTH_TYPED_ARTIFACT_TYPE = "application/vnd.stimulir.growth+json"
+GROWTH_TYPED_ARTIFACT_TYPE_V1 = "application/vnd.stimulir.growth+json;v=1"
+ENGINEERING_TYPED_ARTIFACT_TYPE = "application/vnd.stimulir.engineering+json"
+ENGINEERING_TYPED_ARTIFACT_TYPE_V1 = "application/vnd.stimulir.engineering+json;v=1"
 
 
 _LIKELY_HTML_TAG_RE = re.compile(

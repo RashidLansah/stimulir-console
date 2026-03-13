@@ -1331,13 +1331,13 @@ function coerceEditedGridValue(value: unknown, dataType: GridDataType): unknown 
   if (!trimmed) return null;
 
   if (dataType === 'currency' || dataType === 'number') {
-    const normalized = trimmed.replace(/[^0-9.\-]/g, '');
+    const normalized = trimmed.replace(/[^0-9.-]/g, '');
     const parsed = Number(normalized);
     return Number.isFinite(parsed) ? parsed : trimmed;
   }
 
   if (dataType === 'percent') {
-    const normalized = trimmed.replace(/[^0-9.\-]/g, '');
+    const normalized = trimmed.replace(/[^0-9.-]/g, '');
     const parsed = Number(normalized);
     if (!Number.isFinite(parsed)) return trimmed;
     return trimmed.includes('%') || parsed > 1 ? parsed / 100 : parsed;

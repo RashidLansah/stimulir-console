@@ -279,6 +279,47 @@ function buildFinanceArtifactBlock(
   });
 }
 
+function normalizeAgentChatError(error: unknown, fallback: string): string {
+  if (typeof error === 'string') {
+    const trimmed = error.trim();
+    return trimmed || fallback;
+  }
+  if (error && typeof error === 'object') {
+    const record = error as Record<string, any>;
+    if (typeof record.message === 'string' && record.message.trim()) {
+      return record.message.trim();
+    }
+    if (record.message && typeof record.message === 'object') {
+      const nestedMessage = normalizeAgentChatError(record.message, '');
+      if (nestedMessage) return nestedMessage;
+    }
+    const responseData = record.response?.data;
+    if (responseData && typeof responseData === 'object') {
+      const detail = (responseData as Record<string, any>).detail;
+      if (typeof detail === 'string' && detail.trim()) return detail.trim();
+      if (detail && typeof detail === 'object') {
+        const nestedDetail = normalizeAgentChatError(detail, '');
+        if (nestedDetail) return nestedDetail;
+      }
+      const message = (responseData as Record<string, any>).message;
+      if (typeof message === 'string' && message.trim()) return message.trim();
+      try {
+        const serialized = JSON.stringify(responseData);
+        if (serialized && serialized !== '{}') return serialized;
+      } catch {
+        return fallback;
+      }
+    }
+    try {
+      const serialized = JSON.stringify(error);
+      if (serialized && serialized !== '{}') return serialized;
+    } catch {
+      return fallback;
+    }
+  }
+  return fallback;
+}
+
 function buildAttioPendingConfirmationArtifact(action: ActionProposal): string {
   return buildFinanceArtifactBlock('Pending approval', {
     kind: 'pending_confirmation',
@@ -574,7 +615,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
       case 'error':
         setIsStreaming(false);
         setStreamingMessageId(null);
-        const errorMsg = event.data.error || 'An error occurred';
+        const errorMsg = normalizeAgentChatError(event.data.error, 'An error occurred');
         setError(errorMsg);
         onError?.(errorMsg);
         if (event.messageId) {
@@ -615,8 +656,9 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
       onConnect: () => setIsConnected(true),
       onDisconnect: () => setIsConnected(false),
       onError: (err) => {
-        setError(err);
-        onError?.(err);
+        const message = normalizeAgentChatError(err, 'Connection error');
+        setError(message);
+        onError?.(message);
       },
     });
 
@@ -698,7 +740,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
       onSessionChange?.(response.session);
       return response.session;
     } catch (err: any) {
-      const errorMsg = err.response?.data?.detail || 'Failed to create session';
+      const errorMsg = normalizeAgentChatError(err, 'Failed to create session');
       setError(errorMsg);
       onError?.(errorMsg);
       throw err;
@@ -769,7 +811,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
 
       onSessionChange?.(loadedSession);
     } catch (err: any) {
-      const errorMsg = err.response?.data?.detail || 'Failed to load session';
+      const errorMsg = normalizeAgentChatError(err, 'Failed to load session');
       setError(errorMsg);
       onError?.(errorMsg);
       throw err;
@@ -1317,11 +1359,12 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
           abortControllerRef.current = null;
           return; // Exit early for Code mode
         } catch (err: any) {
-          setError(err.message || 'Code execution failed');
-          onError?.(err.message || 'Code execution failed');
+          const message = normalizeAgentChatError(err, 'Code execution failed');
+          setError(message);
+          onError?.(message);
           setMessages(prev => prev.map(msg =>
             msg.id === assistantMsgId
-              ? { ...msg, content: err.message || 'An error occurred', status: 'error' as MessageStatus }
+              ? { ...msg, content: message, status: 'error' as MessageStatus }
               : msg
           ));
           setIsLoading(false);
@@ -1423,11 +1466,12 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
           abortControllerRef.current = null;
           return; // Exit early for Browser mode
         } catch (err: any) {
-          setError(err.message || 'Browser execution failed');
-          onError?.(err.message || 'Browser execution failed');
+          const message = normalizeAgentChatError(err, 'Browser execution failed');
+          setError(message);
+          onError?.(message);
           setMessages(prev => prev.map(msg =>
             msg.id === assistantMsgId
-              ? { ...msg, content: err.message || 'An error occurred', status: 'error' as MessageStatus }
+              ? { ...msg, content: message, status: 'error' as MessageStatus }
               : msg
           ));
           setIsLoading(false);
@@ -1550,11 +1594,12 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
           abortControllerRef.current = null;
           return; // Exit early for Auto mode
         } catch (err: any) {
-          setError(err.message || 'Auto mode chat failed');
-          onError?.(err.message || 'Auto mode chat failed');
+          const message = normalizeAgentChatError(err, 'Auto mode chat failed');
+          setError(message);
+          onError?.(message);
           setMessages(prev => prev.map(msg =>
             msg.id === assistantMsgId
-              ? { ...msg, content: err.message || 'An error occurred', status: 'error' as MessageStatus }
+              ? { ...msg, content: message, status: 'error' as MessageStatus }
               : msg
           ));
           setIsLoading(false);
@@ -1693,12 +1738,13 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
           setStreamingMessageId(null);
           abortControllerRef.current = null;
         } catch (err: any) {
-          setError(err.message || 'Finance action chat failed');
-          onError?.(err.message || 'Finance action chat failed');
+          const message = normalizeAgentChatError(err, 'Finance action chat failed');
+          setError(message);
+          onError?.(message);
           setMessages((prev) =>
             prev.map((msg) =>
               msg.id === assistantMsgId
-                ? { ...msg, content: err.message || 'An error occurred', status: 'error' as MessageStatus }
+                ? { ...msg, content: message, status: 'error' as MessageStatus }
                 : msg
             )
           );
@@ -1770,11 +1816,12 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
           setStreamingMessageId(null);
           abortControllerRef.current = null;
         } catch (err: any) {
-          setError(err.message || 'Action chat failed');
-          onError?.(err.message || 'Action chat failed');
+          const message = normalizeAgentChatError(err, 'Action chat failed');
+          setError(message);
+          onError?.(message);
           setMessages(prev => prev.map(msg =>
             msg.id === assistantMsgId
-              ? { ...msg, content: err.message || 'An error occurred', status: 'error' as MessageStatus }
+              ? { ...msg, content: message, status: 'error' as MessageStatus }
               : msg
           ));
           setIsLoading(false);
@@ -2429,7 +2476,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
         streamRef.current?.disconnect();
       }
     } catch (err: any) {
-      const errorMsg = err.response?.data?.detail || 'Failed to delete session';
+      const errorMsg = normalizeAgentChatError(err, 'Failed to delete session');
       onError?.(errorMsg);
     }
   }, [session, onError, useSimpleMode]);
@@ -2549,7 +2596,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
 
       return response;
     } catch (err: any) {
-      const errorMsg = err?.message || 'Failed to execute action';
+      const errorMsg = normalizeAgentChatError(err, 'Failed to execute action');
       setError(errorMsg);
       if (String(action.action_type || '') === 'attio_create_task') {
         const resultMessage: ChatMessage = {
@@ -2634,7 +2681,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
 
       return response;
     } catch (err: any) {
-      const errorMsg = err.message || 'Failed to execute action';
+      const errorMsg = normalizeAgentChatError(err, 'Failed to execute action');
       setError(errorMsg);
       return { success: false, error: errorMsg };
     }

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 from typing import Any, Literal
 from urllib.parse import quote
 from uuid import UUID
@@ -10,7 +11,7 @@ from uuid import UUID
 import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import deps
@@ -46,7 +47,23 @@ class VoiceSessionBootstrapResponse(BaseModel):
 
 class VoiceSessionMessageRequest(BaseModel):
     business_profile_id: UUID | None = None
-    text: str = Field(min_length=1, max_length=12000)
+    text: str | None = Field(default=None, min_length=1, max_length=12000)
+    content: str | None = None
+    transport: str | None = None
+
+    @model_validator(mode='before')
+    @classmethod
+    def _normalize_text(cls, values: Any) -> Any:
+        if isinstance(values, dict):
+            if not values.get('text') and values.get('content'):
+                values['text'] = values['content']
+        return values
+
+    @model_validator(mode='after')
+    def _ensure_text(self) -> 'VoiceSessionMessageRequest':
+        if not isinstance(self.text, str) or not self.text.strip():
+            raise ValueError('text is required')
+        return self
 
 
 class VoiceSessionDecisionRequest(BaseModel):
@@ -58,11 +75,9 @@ def _voice_agent_base_url() -> str:
     base = str(getattr(settings, "VOICE_AGENT_API_BASE_URL", "") or "").strip().rstrip("/")
     if base:
         return base
-    logger.warning("Voice session bootstrap requested but VOICE_AGENT_API_BASE_URL is not configured")
-    raise HTTPException(
-        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-        detail="Voice agent service is not configured",
-    )
+    fallback = "http://host.docker.internal:4040" if os.path.exists("/.dockerenv") else "http://127.0.0.1:4040"
+    logger.info("VOICE_AGENT_API_BASE_URL is not configured; falling back to local voice agent at %s", fallback)
+    return fallback
 
 
 def _voice_agent_headers(*, accept: str) -> dict[str, str]:
@@ -150,15 +165,24 @@ async def create_voice_session(
 
     base_url = _voice_agent_base_url()
     timeout_seconds = max(5.0, float(getattr(settings, "VOICE_AGENT_TIMEOUT_SECONDS", 30)))
-    voice_context = await build_voice_session_context(
-        db,
-        business_profile_id=business_profile_id,
-        current_user=current_user,
-        ops_domain=payload.ops_domain,
-        task_id=payload.task_id,
-        context_id=payload.context_id,
-        thread_id=payload.thread_id,
-    )
+    try:
+        voice_context = await build_voice_session_context(
+            db,
+            business_profile_id=business_profile_id,
+            current_user=current_user,
+            ops_domain=payload.ops_domain,
+            task_id=payload.task_id,
+            context_id=payload.context_id,
+            thread_id=payload.thread_id,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("voice_session_context_build_failed business_profile_id=%s", business_profile_id)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Voice session context build failed: {exc}",
+        ) from exc
     upstream_payload = {
         "business_profile_id": str(business_profile_id),
         "ops_domain": voice_context.get("ops_domain"),
@@ -327,7 +351,7 @@ async def send_voice_session_message(
                 **_voice_agent_headers(accept="application/json"),
                 "Content-Type": "application/json",
             },
-            json={"text": text},
+            json={"content": text, "transport": "text"},
         )
 
     if response.status_code >= 400:

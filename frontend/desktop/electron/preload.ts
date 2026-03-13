@@ -16,6 +16,7 @@ contextBridge.exposeInMainWorld('electron', {
   openFullDiskAccessSettings: () => ipcRenderer.invoke('desktop:open-full-disk-access-settings'),
   requestLocalSystemAccessApproval: (workspacePath: string) =>
     ipcRenderer.invoke('desktop:request-local-system-access', { workspacePath }),
+  writeClipboardText: (text: string) => ipcRenderer.invoke('desktop:clipboard-write', text),
   getVoiceDependencyStatus: () => ipcRenderer.invoke('desktop:voice-dependencies-status'),
   prepareVoiceDependencies: () => ipcRenderer.invoke('desktop:prepare-voice-dependencies'),
   getMicrophoneAccessStatus: () => ipcRenderer.invoke('desktop:microphone-access-status'),

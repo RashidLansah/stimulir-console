@@ -58,9 +58,7 @@ router = APIRouter()
 def _require_accounting_tool_key(request: Request) -> None:
     token = request.headers.get("X-Internal-API-Key")
     expected = str(settings.ACCOUNTINGCLI_INTERNAL_API_KEY or "").strip()
-    if not expected:
-        raise HTTPException(status_code=500, detail="ACCOUNTINGCLI_INTERNAL_API_KEY not configured")
-    if token != expected:
+    if not expected or token != expected:
         raise HTTPException(status_code=401, detail="Invalid internal API key")
 
 

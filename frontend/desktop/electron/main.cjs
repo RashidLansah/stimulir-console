@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog, ipcMain, shell, systemPreferences, session: electronSession } = require('electron');
+const { app, BrowserWindow, clipboard, dialog, ipcMain, shell, systemPreferences, session: electronSession } = require('electron');
 const { autoUpdater } = require('electron-updater');
 const { randomUUID } = require('crypto');
 const fs = require('fs');
@@ -55,6 +55,7 @@ let mainWindow = null;
 let activeVoiceSpeechProcess = null;
 let stimulirHomeReadyPromise = null;
 let voiceRuntimeMigrationPromise = null;
+let voiceAgentProcess = null;
 const localDevSessions = new Map();
 const localDevActions = new Map();
 const managedAuthWindows = new Map();
@@ -212,6 +213,10 @@ function getVoiceRuntimeRoot() {
 
 function getVoiceRuntimeStatePath() {
   return path.join(getStimulirHomeRoot(), 'voice', VOICE_RUNTIME_STATE_FILE);
+}
+
+function getVoiceRuntimeLogsDir() {
+  return path.join(getStimulirHomeRoot(), 'logs', 'voice');
 }
 
 function getLocalRuntimePrefsPath() {
@@ -1358,7 +1363,10 @@ function buildVoiceRuntimeStatus(state) {
   const supported = process.platform === 'darwin';
   const approved = Boolean(state.approvedAt);
   const runtimeComponentsPresent =
-    Boolean(resolveVoiceRuntimePythonPath()) && Boolean(resolveVoiceRuntimeTranscriberPath());
+    Boolean(resolveVoiceRuntimePythonPath()) &&
+    Boolean(resolveVoiceRuntimeTranscriberPath()) &&
+    Boolean(resolveVoiceAgentMainPath()) &&
+    Boolean(resolveVoiceAgentLlmClientPath());
   const installed = Boolean(state.installedAt) && runtimeComponentsPresent;
 
   let installState = 'approval_required';
@@ -1387,8 +1395,12 @@ function buildVoiceRuntimeStatus(state) {
 async function ensureVoiceRuntimeDependenciesReady() {
   let state = await readVoiceRuntimeState();
   let status = buildVoiceRuntimeStatus(state);
-  if (!status.supported || status.installed) {
+  if (!status.supported) {
     return status;
+  }
+  if (status.installed) {
+    await ensureVoiceAgentRunning();
+    return buildVoiceRuntimeStatus(state);
   }
 
   if (!status.approved) {
@@ -1419,6 +1431,7 @@ async function ensureVoiceRuntimeDependenciesReady() {
       installedAt: new Date().toISOString(),
       lastError: null,
     });
+    await ensureVoiceAgentRunning();
     return buildVoiceRuntimeStatus(state);
   } catch (error) {
     state = await writeVoiceRuntimeState({
@@ -1539,6 +1552,120 @@ function resolveVoiceRuntimeTranscriberPath() {
     path.join(runtimeRoot, 'bin', 'transcribe.py'),
   ];
   return candidates.find((candidate) => fs.existsSync(candidate)) || null;
+}
+
+function resolveVoiceAgentMainPath() {
+  const runtimeRoot = getVoiceRuntimeRoot();
+  const candidates = [
+    path.join(runtimeRoot, 'service', 'stimulir_voice_agent', 'main.py'),
+  ];
+  return candidates.find((candidate) => fs.existsSync(candidate)) || null;
+}
+
+function resolveVoiceAgentLlmClientPath() {
+  const runtimeRoot = getVoiceRuntimeRoot();
+  const candidates = [
+    path.join(runtimeRoot, 'service', 'stimulir_voice_agent', 'llm_client.py'),
+  ];
+  return candidates.find((candidate) => fs.existsSync(candidate)) || null;
+}
+
+function getVoiceAgentPort() {
+  return Number(process.env.STIMULIR_VOICE_AGENT_PORT || 4040);
+}
+
+function getVoiceAgentHealthUrl() {
+  return `http://127.0.0.1:${getVoiceAgentPort()}/healthz`;
+}
+
+function getVoiceAgentLogPath() {
+  return path.join(getVoiceRuntimeLogsDir(), 'agent.log');
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitForVoiceAgentHealthy(timeoutMs = 10000) {
+  const start = Date.now();
+  let lastError = null;
+  while (Date.now() - start < timeoutMs) {
+    try {
+      const response = await fetch(getVoiceAgentHealthUrl(), {
+        method: 'GET',
+        headers: { accept: 'application/json' },
+      });
+      if (response.ok) {
+        const payload = await response.json().catch(() => ({}));
+        if (payload?.status === 'ok') {
+          return true;
+        }
+      }
+    } catch (error) {
+      lastError = error;
+    }
+    await sleep(250);
+  }
+  throw new Error(
+    lastError instanceof Error
+      ? `Voice agent failed health check: ${lastError.message}`
+      : 'Voice agent failed health check'
+  );
+}
+
+async function ensureVoiceAgentRunning() {
+  if (voiceAgentProcess && !voiceAgentProcess.killed) {
+    await waitForVoiceAgentHealthy();
+    return;
+  }
+
+  const pythonPath = resolveVoiceRuntimePythonPath();
+  const agentMainPath = resolveVoiceAgentMainPath();
+  if (!pythonPath || !agentMainPath) {
+    throw new Error('Local voice agent runtime is not installed yet.');
+  }
+
+  const runtimeRoot = getVoiceRuntimeRoot();
+  const serviceRoot = path.join(runtimeRoot, 'service');
+  const logsDir = getVoiceRuntimeLogsDir();
+  await fs.promises.mkdir(logsDir, { recursive: true });
+  const logStream = fs.createWriteStream(getVoiceAgentLogPath(), { flags: 'a' });
+  const child = spawn(pythonPath, ['-m', 'stimulir_voice_agent.main'], {
+    cwd: serviceRoot,
+    env: {
+      ...process.env,
+      PYTHONPATH: [serviceRoot, process.env.PYTHONPATH].filter(Boolean).join(path.delimiter),
+      PORT: String(getVoiceAgentPort()),
+      LIVEKIT_URL: process.env.STIMULIR_LOCAL_LIVEKIT_URL || 'ws://127.0.0.1:7880',
+      LIVEKIT_API_KEY: process.env.LIVEKIT_API_KEY || 'devkey',
+      LIVEKIT_API_SECRET: process.env.LIVEKIT_API_SECRET || 'secret',
+      STIMULIR_VOICE_RUNTIME_ROOT: runtimeRoot,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  child.stdout.on('data', (chunk) => {
+    logStream.write(chunk);
+  });
+  child.stderr.on('data', (chunk) => {
+    logStream.write(chunk);
+  });
+  child.on('exit', () => {
+    voiceAgentProcess = null;
+    logStream.end();
+  });
+
+  voiceAgentProcess = child;
+  try {
+    await waitForVoiceAgentHealthy();
+  } catch (error) {
+    try {
+      child.kill('SIGTERM');
+    } catch (_killError) {
+      // Ignore best-effort cleanup.
+    }
+    throw error;
+  }
 }
 
 function normalizeVoiceAudioBuffer(payload) {
@@ -1988,6 +2115,13 @@ app.on('ready', () => {
 
 app.on('window-all-closed', () => {
   stopActiveVoiceSpeech();
+  if (voiceAgentProcess && !voiceAgentProcess.killed) {
+    try {
+      voiceAgentProcess.kill('SIGTERM');
+    } catch (_error) {
+      // Ignore best-effort cleanup.
+    }
+  }
   if (process.platform !== 'darwin') {
     app.quit();
   }
@@ -2001,6 +2135,13 @@ app.on('activate', () => {
 
 app.on('before-quit', () => {
   stopActiveVoiceSpeech();
+  if (voiceAgentProcess && !voiceAgentProcess.killed) {
+    try {
+      voiceAgentProcess.kill('SIGTERM');
+    } catch (_error) {
+      // Ignore best-effort cleanup.
+    }
+  }
 });
 
 ipcMain.handle('desktop:choose-workspace', async () => {
@@ -2154,6 +2295,11 @@ ipcMain.handle('desktop:local-dev-worker-read-file', async (_event, sessionId, r
 
 ipcMain.handle('desktop:local-dev-worker-search-files', async (_event, sessionId, pattern, options) => {
   return searchLocalFiles(sessionId, pattern, options || {});
+});
+
+ipcMain.handle('desktop:clipboard-write', async (_event, text) => {
+  clipboard.writeText(typeof text === 'string' ? text : String(text ?? ''));
+  return { success: true };
 });
 
 ipcMain.handle('desktop:voice-dependencies-status', async () => {

@@ -968,16 +968,9 @@ async def _emit_per_step_traces(
 # Shared Choreo client is initialized in choreo_runtime.py
 
 
-@choreo.function(
-    "research-bank-transaction",
-    trigger="bank_transaction.research_needed",
-    retries=settings.CHOREO_RESEARCH_RETRIES,
-    timeout=600,  # 10 minutes for browser research
-    concurrency=settings.CHOREO_RESEARCH_CONCURRENCY,
-)
-async def research_bank_transaction(ctx, step):
+async def _run_bank_transaction_pipeline(ctx, step, *, trigger_kind: str):
     """
-    Durable function for researching bank transactions.
+    Durable function for bank-transaction ingestion/research.
 
     Each step is checkpointed - if the worker crashes, it resumes from
     the last successful step.
@@ -988,7 +981,7 @@ async def research_bank_transaction(ctx, step):
     leased_task_id: Optional[str] = None
     current_step: Optional[str] = None
 
-    logger.info(f"Starting research for bank transaction task {task_id}")
+    logger.info("Starting %s pipeline for bank transaction task %s", trigger_kind, task_id)
 
     heartbeat_task: Optional[asyncio.Task] = None
     try:
@@ -1527,6 +1520,30 @@ async def research_bank_transaction(ctx, step):
                 await heartbeat_task
             except asyncio.CancelledError:
                 pass
+
+
+@choreo.function(
+    "ingest-bank-transaction",
+    trigger="bank_transaction.ingestion_needed",
+    retries=settings.CHOREO_RESEARCH_RETRIES,
+    timeout=600,
+    concurrency=settings.CHOREO_RESEARCH_CONCURRENCY,
+)
+async def ingest_bank_transaction(ctx, step):
+    """Durable entrypoint for ingestion-first bank-transaction runs."""
+    return await _run_bank_transaction_pipeline(ctx, step, trigger_kind="ingestion")
+
+
+@choreo.function(
+    "research-bank-transaction",
+    trigger="bank_transaction.research_needed",
+    retries=settings.CHOREO_RESEARCH_RETRIES,
+    timeout=600,  # 10 minutes for browser research
+    concurrency=settings.CHOREO_RESEARCH_CONCURRENCY,
+)
+async def research_bank_transaction(ctx, step):
+    """Durable entrypoint for bank-transaction research/resume runs."""
+    return await _run_bank_transaction_pipeline(ctx, step, trigger_kind="research")
 
 
 @choreo.function(
@@ -4318,7 +4335,30 @@ async def emit_research_event(
     )
 
 
-def _coerce_research_enqueue_seq(raw: Any) -> int:
+async def emit_ingestion_event(
+    task_id: str,
+    business_profile_id: str,
+    db=None,
+    *,
+    enqueue_seq: Optional[int] = None,
+) -> None:
+    """
+    Send ingestion event directly to Choreo (no outbox).
+
+    Call this when a bank transaction should enter the ingestion lane first.
+    """
+    await _emit_bank_transaction_event_with_seq(
+        task_id=task_id,
+        business_profile_id=business_profile_id,
+        event_name="bank_transaction.ingestion_needed",
+        queue_kind="ingestion",
+        db=db,
+        enqueue_seq=enqueue_seq,
+        respect_skip_research=False,
+    )
+
+
+def _coerce_enqueue_seq(raw: Any) -> int:
     if isinstance(raw, int):
         return max(0, raw)
     if isinstance(raw, str) and raw.isdigit():
@@ -4360,18 +4400,94 @@ def _queued_task_needs_reenqueue(
     return (now - last_enqueued_at).total_seconds() >= max(0, int(cooldown_seconds))
 
 
-async def _next_research_enqueue_seq(*, db, task_uuid: UUID) -> int:
+async def _next_enqueue_seq(*, db, task_uuid: UUID, queue_kind: str) -> int:
     task = await db.get(Task, task_uuid)
     if not task:
         return 0
 
     extracted = dict(task.extracted_data) if isinstance(task.extracted_data, dict) else {}
-    seq = _coerce_research_enqueue_seq(extracted.get("research_enqueue_seq")) + 1
-    extracted["research_enqueue_seq"] = seq
-    extracted["research_last_enqueued_at"] = datetime.utcnow().isoformat()
+    seq_field = f"{queue_kind}_enqueue_seq"
+    ts_field = f"{queue_kind}_last_enqueued_at"
+    seq = _coerce_enqueue_seq(extracted.get(seq_field)) + 1
+    extracted[seq_field] = seq
+    extracted[ts_field] = datetime.utcnow().isoformat()
     task.extracted_data = extracted
     await db.flush()
     return seq
+
+
+async def _emit_bank_transaction_event_with_seq(
+    *,
+    task_id: str,
+    business_profile_id: str,
+    event_name: str,
+    queue_kind: str,
+    db=None,
+    enqueue_seq: Optional[int] = None,
+    respect_skip_research: bool = False,
+) -> None:
+    """
+    Emit bank-transaction event with monotonic enqueue sequence.
+
+    Using `{queue_kind}:{task_id}:{enqueue_seq}` prevents post-takeover resumes from
+    being dropped by Choreo idempotency dedupe.
+    """
+    task_uuid: UUID | None = None
+    try:
+        task_uuid = UUID(str(task_id))
+    except Exception:
+        logger.warning("emit_%s_event received non-UUID task_id=%s", queue_kind, task_id)
+
+    if db is None:
+        async with get_async_session() as session:
+            await _emit_bank_transaction_event_with_seq(
+                task_id=task_id,
+                business_profile_id=business_profile_id,
+                event_name=event_name,
+                queue_kind=queue_kind,
+                db=session,
+                enqueue_seq=enqueue_seq,
+                respect_skip_research=respect_skip_research,
+            )
+            await session.commit()
+        return
+
+    if task_uuid is not None:
+        if respect_skip_research and await _task_marked_skip_research(db, task_uuid):
+            logger.info(
+                "Skip %s enqueue for task %s: ingestion_skip_research=true",
+                queue_kind,
+                task_id,
+            )
+            return
+        if await _task_has_active_ingestion_run(db, task_uuid):
+            logger.info(
+                "Skip %s enqueue for task %s: ingestion run still active",
+                queue_kind,
+                task_id,
+            )
+            return
+        if enqueue_seq is None:
+            try:
+                enqueue_seq = await _next_enqueue_seq(db=db, task_uuid=task_uuid, queue_kind=queue_kind)
+            except Exception:
+                # Some call sites/tests pass lightweight db stubs that do not
+                # implement ORM accessors. Fall back to sequence=0 instead of failing enqueue.
+                enqueue_seq = 0
+    else:
+        enqueue_seq = _coerce_enqueue_seq(enqueue_seq)
+
+    await choreo.send(
+        event_name,
+        {
+            "task_id": str(task_id),
+            "business_profile_id": str(business_profile_id),
+            "triggered_at": datetime.utcnow().isoformat(),
+            "enqueue_seq": int(enqueue_seq or 0),
+            "enqueue_kind": queue_kind,
+        },
+        idempotency_key=f"{queue_kind}:{task_id}:{int(enqueue_seq or 0)}",
+    )
 
 
 async def _emit_research_event_with_seq(
@@ -4381,59 +4497,12 @@ async def _emit_research_event_with_seq(
     db=None,
     enqueue_seq: Optional[int] = None,
 ) -> None:
-    """
-    Emit research event with monotonic enqueue sequence.
-
-    Using `research:{task_id}:{enqueue_seq}` prevents post-takeover resumes from
-    being dropped by Choreo idempotency dedupe.
-    """
-    task_uuid: UUID | None = None
-    try:
-        task_uuid = UUID(str(task_id))
-    except Exception:
-        logger.warning("emit_research_event received non-UUID task_id=%s", task_id)
-
-    if db is None:
-        async with get_async_session() as session:
-            await _emit_research_event_with_seq(
-                task_id=task_id,
-                business_profile_id=business_profile_id,
-                db=session,
-                enqueue_seq=enqueue_seq,
-            )
-            await session.commit()
-        return
-
-    if task_uuid is not None:
-        if await _task_marked_skip_research(db, task_uuid):
-            logger.info(
-                "Skip research enqueue for task %s: ingestion_skip_research=true",
-                task_id,
-            )
-            return
-        if await _task_has_active_ingestion_run(db, task_uuid):
-            logger.info(
-                "Skip research enqueue for task %s: ingestion run still active",
-                task_id,
-            )
-            return
-        if enqueue_seq is None:
-            try:
-                enqueue_seq = await _next_research_enqueue_seq(db=db, task_uuid=task_uuid)
-            except Exception:
-                # Some call sites/tests pass lightweight db stubs that do not
-                # implement ORM accessors. Fall back to sequence=0 instead of failing enqueue.
-                enqueue_seq = 0
-    else:
-        enqueue_seq = _coerce_research_enqueue_seq(enqueue_seq)
-
-    await choreo.send(
-        "bank_transaction.research_needed",
-        {
-            "task_id": str(task_id),
-            "business_profile_id": str(business_profile_id),
-            "triggered_at": datetime.utcnow().isoformat(),
-            "enqueue_seq": int(enqueue_seq or 0),
-        },
-        idempotency_key=f"research:{task_id}:{int(enqueue_seq or 0)}",
+    await _emit_bank_transaction_event_with_seq(
+        task_id=task_id,
+        business_profile_id=business_profile_id,
+        event_name="bank_transaction.research_needed",
+        queue_kind="research",
+        db=db,
+        enqueue_seq=enqueue_seq,
+        respect_skip_research=True,
     )

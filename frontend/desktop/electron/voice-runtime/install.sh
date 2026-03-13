@@ -4,13 +4,14 @@ set -eu
 
 RUNTIME_ROOT="${1:-${STIMULIR_VOICE_RUNTIME_ROOT:-}}"
 SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
+REPO_ROOT="$(CDPATH='' cd -- "$SCRIPT_DIR/../../../.." && pwd)"
 
 if [ -z "$RUNTIME_ROOT" ]; then
   echo "Missing voice runtime root" >&2
   exit 1
 fi
 
-mkdir -p "$RUNTIME_ROOT/bin" "$RUNTIME_ROOT/cache" "$RUNTIME_ROOT/logs" "$RUNTIME_ROOT/tmp"
+mkdir -p "$RUNTIME_ROOT/bin" "$RUNTIME_ROOT/cache" "$RUNTIME_ROOT/logs" "$RUNTIME_ROOT/tmp" "$RUNTIME_ROOT/service"
 
 find_python() {
   if [ -n "${PYTHON:-}" ] && command -v "$PYTHON" >/dev/null 2>&1; then
@@ -40,10 +41,19 @@ if [ ! -x "$VENV_DIR/bin/python3" ]; then
 fi
 
 "$VENV_DIR/bin/python3" -m pip install --upgrade pip setuptools wheel
-"$VENV_DIR/bin/python3" -m pip install --upgrade "faster-whisper==1.1.1" "requests>=2.32.0"
+"$VENV_DIR/bin/python3" -m pip install --upgrade \
+  "fastapi>=0.116.0" \
+  "uvicorn[standard]>=0.35.0" \
+  "python-jose[cryptography]>=3.3.0" \
+  "httpx>=0.28.0" \
+  "orjson>=3.10.0" \
+  "faster-whisper==1.1.1" \
+  "requests>=2.32.0"
 
 cp "$SCRIPT_DIR/transcribe.py" "$RUNTIME_ROOT/bin/transcribe.py"
 chmod +x "$RUNTIME_ROOT/bin/transcribe.py"
+rm -rf "$RUNTIME_ROOT/service/stimulir_voice_agent"
+cp -R "$REPO_ROOT/backend/app/services/voice_agent_runtime/stimulir_voice_agent" "$RUNTIME_ROOT/service/stimulir_voice_agent"
 
 STAMP="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
 
@@ -54,6 +64,7 @@ cat > "$RUNTIME_ROOT/manifest.json" <<EOF
   "sttBackend": "faster-whisper",
   "model": "tiny.en",
   "python": "$("$VENV_DIR/bin/python3" --version 2>&1)",
-  "notes": "Local speech-to-text runtime prepared for desktop Voice Mode."
+  "voiceAgentEntry": "service/stimulir_voice_agent/main.py",
+  "notes": "Local speech-to-text and prompt-driven voice session runtime prepared for desktop Voice Mode."
 }
 EOF

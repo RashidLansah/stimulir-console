@@ -131,6 +131,18 @@ function loadSyntaxHighlighterModule(): Promise<SyntaxHighlighterModule> {
   return syntaxHighlighterModulePromise;
 }
 
+async function writeTextToClipboard(text: string): Promise<void> {
+  if (typeof window !== 'undefined' && window.electron?.writeClipboardText) {
+    await window.electron.writeClipboardText(text);
+    return;
+  }
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+  throw new Error('Clipboard is unavailable in this environment.');
+}
+
 interface ChatMessageProps {
   message: ChatMessageType;
   isStreaming?: boolean;
@@ -237,11 +249,15 @@ export function ChatMessage({
     activityLabel &&
     activityIcon &&
     !(hasThinkingBlock && activityLabel.toLowerCase().includes('reasoning'));
-  const handleCopy = () => {
-    navigator.clipboard.writeText(message.content);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
-    onCopy?.();
+  const handleCopy = async () => {
+    try {
+      await writeTextToClipboard(message.content || '');
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+      onCopy?.();
+    } catch (error) {
+      console.error('Failed to copy chat message:', error);
+    }
   };
 
   const toggleToolExpanded = (toolId: string) => {
@@ -477,11 +493,15 @@ function CollapsibleCodeBlock({
   const [expanded, setExpanded] = useState(defaultExpanded);
   const [copied, setCopied] = useState(false);
 
-  const handleCopy = (e: React.MouseEvent) => {
+  const handleCopy = async (e: React.MouseEvent) => {
     e.stopPropagation();
-    navigator.clipboard.writeText(code);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
+    try {
+      await writeTextToClipboard(code);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    } catch (error) {
+      console.error('Failed to copy generated code:', error);
+    }
   };
 
   return (

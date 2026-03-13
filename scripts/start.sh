@@ -818,6 +818,13 @@ start_backend() {
 
     kill_stale_processes
 
+    if [ -z "${APP_ROLE:-}" ]; then
+        export APP_ROLE=all
+        log_info "Defaulting APP_ROLE=all for local startup so backend hosts API and finance worker loops"
+    else
+        log_info "Using APP_ROLE=${APP_ROLE} for backend startup"
+    fi
+
     export DATABASE_URL SUPABASE_URL SUPABASE_KEY SUPABASE_SERVICE_KEY NANGO_SECRET_KEY HYBRIE_API_KEY
 
     if is_true "${STIMULIR_BUILD_BACKEND:-false}"; then

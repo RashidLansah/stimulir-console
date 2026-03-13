@@ -275,6 +275,39 @@ const clearCachedAuthSnapshot = () => {
 
 type SyncedBackendData = Record<string, unknown>
 
+const normalizeAuthSyncErrorMessage = (error: unknown, fallback: string): string => {
+  if (typeof error === 'string') {
+    const trimmed = error.trim()
+    return trimmed || fallback
+  }
+  if (error && typeof error === 'object') {
+    const record = error as Record<string, any>
+    if (typeof record.message === 'string' && record.message.trim()) {
+      return record.message.trim()
+    }
+    const responseData = record.response?.data
+    if (responseData && typeof responseData === 'object') {
+      const detail = (responseData as Record<string, any>).detail
+      if (typeof detail === 'string' && detail.trim()) return detail.trim()
+      const message = (responseData as Record<string, any>).message
+      if (typeof message === 'string' && message.trim()) return message.trim()
+      try {
+        const serialized = JSON.stringify(responseData)
+        if (serialized && serialized !== '{}') return serialized
+      } catch {
+        // ignore
+      }
+    }
+    try {
+      const serialized = JSON.stringify(error)
+      if (serialized && serialized !== '{}') return serialized
+    } catch {
+      // ignore
+    }
+  }
+  return fallback
+}
+
 const _readPlanSelectionMetadata = (authUser: User | SyncedUser | null | undefined): string | null => {
   if (!authUser) return null
   const metadata = authUser.user_metadata as Record<string, unknown> | undefined
@@ -366,7 +399,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setIsSynced(true);
       syncCompletedByUserId.add(userId)
     } catch (error) {
-      console.error('Failed to sync user with backend:', error);
+      console.error('Failed to sync user with backend:', normalizeAuthSyncErrorMessage(error, 'Unknown auth sync error'));
       lastSyncUserIdRef.current = null
       setIsSynced(true); // Still mark as synced even on error so we don't block forever
     } finally {

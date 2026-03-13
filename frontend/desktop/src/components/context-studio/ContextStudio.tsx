@@ -1543,6 +1543,29 @@ export function ContextStudio({
   const { prompt, alert, confirm, select: selectDialog } = useAppDialog();
   const [input, setInput] = useState(chat.initialPrompt || '');
   const [localError, setLocalError] = useState<string | null>(null);
+  const describeContextStudioError = useCallback((value: unknown, fallback: string): string => {
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      return trimmed || fallback;
+    }
+    if (value && typeof value === 'object') {
+      const nestedMessage = (value as { message?: unknown }).message;
+      if (typeof nestedMessage === 'string' && nestedMessage.trim()) {
+        return nestedMessage.trim();
+      }
+      const nestedError = (value as { error?: unknown }).error;
+      if (typeof nestedError === 'string' && nestedError.trim()) {
+        return nestedError.trim();
+      }
+      try {
+        const serialized = JSON.stringify(value);
+        if (serialized && serialized !== '{}') return serialized;
+      } catch {
+        return fallback;
+      }
+    }
+    return fallback;
+  }, []);
   const [bankStatementUploadBusy, setBankStatementUploadBusy] = useState(false);
   const [chatInputRequests, setChatInputRequests] = useState<ChatAgentInputRequest[]>([]);
   const [chatInputLoading, setChatInputLoading] = useState(false);
@@ -2510,6 +2533,9 @@ export function ContextStudio({
 
       const autoOpen = options?.autoOpen ?? !isMobilePlatform;
       if (autoOpen) {
+        if (!isMobilePlatform) {
+          setMode('split_artifact');
+        }
         openArtifact(artifact.id);
         if (isMobilePlatform) {
           // On mobile we keep the chat view and open artifacts in a bottom drawer.
@@ -2923,7 +2949,7 @@ export function ContextStudio({
       const promptText = String(rawPrompt || '').trim();
       if (!promptText) return;
 
-      const activeVoiceSessionId = String(voiceSessionIdRef.current || '').trim();
+      const activeVoiceSessionId = String(resolvedVoiceSessionId || '').trim();
       if (activeVoiceSessionId) {
         if (!businessProfileId) {
           throw new Error('Voice Mode requires an active business profile.');
@@ -3110,6 +3136,16 @@ export function ContextStudio({
     return fromState;
   }, [voiceActive, voiceAgentState.sessionId, voiceSessionId]);
 
+  const resolvedVoiceSessionId = useMemo(() => {
+    const fromHook = String(voiceSessionId || '').trim();
+    if (fromHook && fromHook !== 'pending') return fromHook;
+    const fromState = String(voiceAgentState.sessionId || '').trim();
+    if (fromState && fromState !== 'pending') return fromState;
+    const fromRef = String(voiceSessionIdRef.current || '').trim();
+    if (fromRef && fromRef !== 'pending') return fromRef;
+    return '';
+  }, [voiceAgentState.sessionId, voiceSessionId]);
+
   const effectiveVoicePhase = useMemo<AgentPhase>(() => {
     if (voiceAgentState.phase && voiceAgentState.phase !== 'ended') return voiceAgentState.phase;
     const phase = String(voiceHookPhase || '').trim().toLowerCase();
@@ -3194,8 +3230,8 @@ export function ContextStudio({
         type: toArtifactType(normalizedMime),
         content: JSON.stringify(artifact.payload, null, 2),
       };
-      const sourceSessionId = String(activeVoiceSessionId || voiceAgentState.sessionId || 'voice').trim();
-      handleArtifactComplete(payload, `voice:${sourceSessionId}:${artifactId}`, { autoOpen: false });
+      const sourceSessionId = String(resolvedVoiceSessionId || voiceAgentState.sessionId || 'voice').trim();
+      handleArtifactComplete(payload, `voice:${sourceSessionId}:${artifactId}`, { autoOpen: true });
     }
 
     Object.keys(voiceArtifactHashesRef.current).forEach((artifactId) => {
@@ -3203,17 +3239,17 @@ export function ContextStudio({
         delete voiceArtifactHashesRef.current[artifactId];
       }
     });
-  }, [activeVoiceSessionId, handleArtifactComplete, voiceAgentState.artifacts, voiceAgentState.sessionId]);
+  }, [handleArtifactComplete, resolvedVoiceSessionId, voiceAgentState.artifacts, voiceAgentState.sessionId]);
 
   const handleVoiceConfirmationDecision = useCallback(
     async (decision: 'approve' | 'reject') => {
-      if (!activeVoiceSessionId || !businessProfileId || !voiceAgentState.pendingConfirmation) {
+      if (!resolvedVoiceSessionId || !businessProfileId || !voiceAgentState.pendingConfirmation) {
         return;
       }
       setVoiceConfirming(true);
       try {
         await sendVoiceSessionConfirmation({
-          sessionId: activeVoiceSessionId,
+          sessionId: resolvedVoiceSessionId,
           businessProfileId,
           confirmationId: voiceAgentState.pendingConfirmation.id,
           decision,
@@ -3224,14 +3260,14 @@ export function ContextStudio({
           1600
         );
       } catch (err: any) {
-        const detail = String(err?.message || 'Failed to submit voice confirmation.').trim();
+        const detail = describeContextStudioError(err, 'Failed to submit voice confirmation.');
         setLocalError(detail);
         addToast(detail, 'error');
       } finally {
         setVoiceConfirming(false);
       }
     },
-    [activeVoiceSessionId, addToast, businessProfileId, voiceAgentState.pendingConfirmation]
+    [addToast, businessProfileId, describeContextStudioError, resolvedVoiceSessionId, voiceAgentState.pendingConfirmation]
   );
 
   const handleSend = async () => {
@@ -3243,7 +3279,7 @@ export function ContextStudio({
     try {
       await sendContextPrompt(rawInput);
     } catch (sendErr: any) {
-      const msg = sendErr?.message || 'Failed to send message from Context Studio';
+      const msg = describeContextStudioError(sendErr, 'Failed to send message from Context Studio');
       console.error('[ContextStudio] handleSend failed', {
         scopeKey,
         sessionId: session?.id,
@@ -3284,7 +3320,7 @@ export function ContextStudio({
     };
 
     run().catch((err) => {
-      const msg = err?.message || 'Failed to auto-send initial prompt';
+      const msg = describeContextStudioError(err, 'Failed to auto-send initial prompt');
       console.error('[ContextStudio] auto prompt failed', {
         scopeKey,
         sessionId: session?.id,
@@ -3300,6 +3336,7 @@ export function ContextStudio({
     chat.sessionMetadata,
     chat.sessionTopicId,
     chat.systemPreamble,
+    describeContextStudioError,
     buildPinnedAttachmentsForSend,
     createSession,
     isLoading,
@@ -3308,6 +3345,7 @@ export function ContextStudio({
     processMentionsAndTools,
     scopeKey,
     sendMessage,
+    resolvedVoiceSessionId,
     session,
   ]);
 
@@ -3362,6 +3400,9 @@ export function ContextStudio({
       if (!existing) {
         upsertArtifact(scopeKey, artifact);
       }
+      if (!isMobilePlatform) {
+        setMode('split_artifact');
+      }
       openArtifact(artifact.id);
       if (isMobilePlatform) {
         setMode('chat_only');
@@ -3394,7 +3435,7 @@ export function ContextStudio({
   const canonicalVoiceMessages = useMemo<AgentChatMessage[]>(() => {
     if (!voiceAgentState.transcript.length) return [];
     const voiceThreadSessionId =
-      String(activeVoiceSessionId || voiceAgentState.sessionId || session?.id || '').trim() || 'voice';
+      String(resolvedVoiceSessionId || voiceAgentState.sessionId || session?.id || '').trim() || 'voice';
     return voiceAgentState.transcript.map((turn) => ({
         id: `voice:${voiceThreadSessionId}:${turn.id}`,
         sessionId: voiceThreadSessionId,
@@ -3412,17 +3453,17 @@ export function ContextStudio({
             : undefined,
       }));
   }, [
-    activeVoiceSessionId,
     effectiveVoicePhase,
+    resolvedVoiceSessionId,
     session?.id,
     voiceAgentState.sessionId,
     voiceAgentState.transcript,
   ]);
 
   const renderMessages = useMemo<AgentChatMessage[]>(() => {
-    if (voiceActive || activeVoiceSessionId) return canonicalVoiceMessages;
+    if (voiceActive || resolvedVoiceSessionId) return canonicalVoiceMessages;
     return messages;
-  }, [activeVoiceSessionId, canonicalVoiceMessages, messages, voiceActive]);
+  }, [canonicalVoiceMessages, messages, resolvedVoiceSessionId, voiceActive]);
 
   const latestAssistantDisplayIndex = useMemo(() => {
     for (let index = renderMessages.length - 1; index >= 0; index -= 1) {
@@ -3443,6 +3484,19 @@ export function ContextStudio({
   /* Chat messages list (shared between split and chat-only) */
   const chatMessages = (
     <div className="min-h-0 flex-1 overflow-y-auto bg-[hsl(var(--chat-bg,30_25%_98%))]">
+      {resolvedVoiceSessionId ? (
+        <div className="px-4 sm:px-5">
+          <VoiceLiveShell
+            sessionId={resolvedVoiceSessionId}
+            phase={effectiveVoicePhase}
+            helperText={voiceHelperText}
+            busy={voiceBusy}
+            onStop={() => {
+              void stopVoiceMode()
+            }}
+          />
+        </div>
+      ) : null}
       {chatError ? (
         <div className="mx-auto mt-4 max-w-3xl whitespace-pre-line rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
           {chatError}
@@ -3465,17 +3519,6 @@ export function ContextStudio({
             />
           ))}
         </div>
-      ) : null}
-      {voiceActive && activeVoiceSessionId ? (
-        <VoiceLiveShell
-          sessionId={activeVoiceSessionId}
-          phase={effectiveVoicePhase}
-          helperText={voiceHelperText}
-          busy={voiceBusy}
-          onStop={() => {
-            void stopVoiceMode();
-          }}
-        />
       ) : null}
       {renderMessages.map((msg, index) => (
         <div key={msg.id} className="space-y-2">

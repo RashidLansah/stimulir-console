@@ -3,16 +3,21 @@ import { ConnectionState, Room, RoomEvent, Track, type RemoteTrack } from 'livek
 
 import {
   createVoiceSession,
+  sendVoiceSessionMessage,
   streamVoiceSessionEvents,
 } from '@/lib/api/voice-sessions'
 import {
+  speakDesktopVoice,
+  stopDesktopVoicePlayback,
   ensureDesktopMicrophoneAccess,
   getDesktopVoiceDependencyStatus,
   type DesktopVoiceDependencyStatus,
 } from '@/lib/voice/desktop-voice-runtime'
+import { createDesktopTranscriptionController, type BrowserSpeechController } from '@/lib/voice/browser-speech'
 
 type ToastKind = 'success' | 'info' | 'warning' | 'error'
 export type VoicePhase =
+  | 'booting'
   | 'connecting'
   | 'listening'
   | 'thinking'
@@ -61,9 +66,47 @@ export interface DesktopVoiceModeState {
   stop: (silent?: boolean) => Promise<void>
 }
 
+function normalizeVoiceErrorMessage(error: unknown, fallback: string): string {
+  if (typeof error === 'string') {
+    const trimmed = error.trim()
+    return trimmed || fallback
+  }
+  if (error && typeof error === 'object') {
+    const record = error as Record<string, any>
+    if (typeof record.message === 'string' && record.message.trim()) {
+      return record.message.trim()
+    }
+    if (record.message && typeof record.message === 'object') {
+      const nested = normalizeVoiceErrorMessage(record.message, '')
+      if (nested) return nested
+    }
+    const responseData = record.response?.data
+    if (responseData && typeof responseData === 'object') {
+      const detail = (responseData as Record<string, any>).detail
+      if (typeof detail === 'string' && detail.trim()) return detail.trim()
+      const message = (responseData as Record<string, any>).message
+      if (typeof message === 'string' && message.trim()) return message.trim()
+      try {
+        const serialized = JSON.stringify(responseData)
+        if (serialized && serialized !== '{}') return serialized
+      } catch {
+        // noop
+      }
+    }
+    try {
+      const serialized = JSON.stringify(error)
+      if (serialized && serialized !== '{}') return serialized
+    } catch {
+      // noop
+    }
+  }
+  return fallback
+}
+
 function normalizeVoicePhase(value: unknown): VoicePhase {
   const phase = String(value || '').trim().toLowerCase()
   switch (phase) {
+    case 'booting':
     case 'connecting':
     case 'listening':
     case 'thinking':
@@ -78,7 +121,7 @@ function normalizeVoicePhase(value: unknown): VoicePhase {
 }
 
 function phaseState(phase: VoicePhase): { listening: boolean; processing: boolean } {
-  if (phase === 'connecting' || phase === 'listening') {
+  if (phase === 'booting' || phase === 'connecting' || phase === 'listening') {
     return { listening: true, processing: false }
   }
   if (phase === 'thinking' || phase === 'acting') {
@@ -118,8 +161,14 @@ export function useDesktopVoiceMode({
 
   const roomRef = useRef<Room | null>(null)
   const streamAbortRef = useRef<AbortController | null>(null)
+  const speechControllerRef = useRef<BrowserSpeechController | null>(null)
   const audioHostRef = useRef<HTMLDivElement | null>(null)
   const activeSessionRef = useRef<{ sessionId: string; businessProfileId: string } | null>(null)
+  const connectingRef = useRef(false)
+  const stoppingRef = useRef(false)
+  const phaseRef = useRef<VoicePhase>('unknown')
+  const speechPlaybackTokenRef = useRef(0)
+  const assistantPlaybackActiveRef = useRef(false)
   const addToastRef = useRef(addToast)
   const onBeforeStartRef = useRef(onBeforeStart)
   const onErrorRef = useRef(onError)
@@ -141,7 +190,88 @@ export function useDesktopVoiceMode({
     setListening(false)
     setProcessing(false)
     setPhase('unknown')
+    phaseRef.current = 'unknown'
   }, [])
+
+  const stopSpeechController = useCallback(() => {
+    const controller = speechControllerRef.current
+    if (!controller) return
+    try {
+      controller.stop()
+    } catch {
+      // noop
+    }
+  }, [])
+
+  const destroySpeechController = useCallback(() => {
+    const controller = speechControllerRef.current
+    speechControllerRef.current = null
+    if (!controller) return
+    try {
+      controller.destroy()
+    } catch {
+      // noop
+    }
+  }, [])
+
+  const syncSpeechController = useCallback((nextPhase: VoicePhase, activeOverride?: boolean) => {
+    const controller = speechControllerRef.current
+    if (!controller) return
+    const shouldBeActive = activeOverride ?? activeSessionRef.current !== null
+    if (!shouldBeActive) {
+      try {
+        controller.stop()
+      } catch {
+        // noop
+      }
+      return
+    }
+    if (assistantPlaybackActiveRef.current) {
+      try {
+        controller.stop()
+      } catch {
+        // noop
+      }
+      return
+    }
+    if (nextPhase === 'listening') {
+      try {
+        controller.start()
+      } catch {
+        // noop
+      }
+      return
+    }
+    try {
+      controller.stop()
+    } catch {
+      // noop
+    }
+  }, [])
+
+  const speakAssistantTurn = useCallback(async (text: string) => {
+    const spoken = String(text || '').trim()
+    if (!spoken || !activeSessionRef.current) return
+    const playbackToken = speechPlaybackTokenRef.current + 1
+    speechPlaybackTokenRef.current = playbackToken
+    assistantPlaybackActiveRef.current = true
+    stopSpeechController()
+    try {
+      await stopDesktopVoicePlayback()
+    } catch {
+      // noop
+    }
+    const result = await speakDesktopVoice(spoken)
+    if (!result.success) {
+      onErrorRef.current?.(result.error || 'Voice playback failed.')
+    }
+    if (speechPlaybackTokenRef.current === playbackToken) {
+      assistantPlaybackActiveRef.current = false
+      if (activeSessionRef.current && phaseRef.current === 'listening') {
+        syncSpeechController('listening', true)
+      }
+    }
+  }, [stopSpeechController, syncSpeechController])
 
   const cleanupAudioHost = useCallback(() => {
     const host = audioHostRef.current
@@ -173,27 +303,45 @@ export function useDesktopVoiceMode({
   }, [])
 
   const applyPhase = useCallback((nextPhase: VoicePhase) => {
+    phaseRef.current = nextPhase
     setPhase(nextPhase)
     const next = phaseState(nextPhase)
     setListening(next.listening)
     setProcessing(next.processing)
-  }, [])
+    syncSpeechController(nextPhase)
+  }, [syncSpeechController])
 
   const handleVoiceEvent = useCallback(
     (event: Record<string, any>) => {
       onEventRef.current?.(event)
       const type = String(event.type || '').trim()
       if (!type) return
+      const payload =
+        event?.data && typeof event.data === 'object'
+          ? (event.data as Record<string, any>)
+          : event
 
       if (type === 'RUN_ERROR') {
-        const message = String(event.message || 'Voice agent run failed.').trim()
+        const message = String(payload.message || event.message || 'Voice agent run failed.').trim()
         onErrorRef.current?.(message)
         applyPhase('error')
         return
       }
 
+      if (type === 'TEXT_MESSAGE_END') {
+        const role = String(payload.role || event.role || '').trim().toLowerCase()
+        const content = String(payload.content || event.content || '').trim()
+        if (role === 'assistant' && content) {
+          void speakAssistantTurn(content)
+        }
+        return
+      }
+
       if (type === 'STATE_SNAPSHOT') {
-        const snapshot = event.snapshot
+        const snapshot =
+          payload && typeof payload === 'object'
+            ? payload
+            : event.snapshot
         if (snapshot && typeof snapshot === 'object') {
           applyPhase(normalizeVoicePhase((snapshot as Record<string, any>).phase))
         }
@@ -201,7 +349,13 @@ export function useDesktopVoiceMode({
       }
 
       if (type === 'STATE_DELTA') {
-        const delta = Array.isArray(event.delta) ? event.delta : []
+        const delta = Array.isArray(payload)
+          ? payload
+          : Array.isArray(payload.delta)
+            ? payload.delta
+            : Array.isArray(event.delta)
+              ? event.delta
+              : []
         for (const operation of delta) {
           if (!operation || typeof operation !== 'object') continue
           const opPath = String((operation as Record<string, any>).path || '')
@@ -212,50 +366,66 @@ export function useDesktopVoiceMode({
         return
       }
     },
-    [applyPhase]
+    [applyPhase, speakAssistantTurn]
   )
 
   const stop = useCallback(
     async (silent: boolean = false) => {
-      const streamAbort = streamAbortRef.current
-      streamAbortRef.current = null
-      if (streamAbort) {
-        try {
-          streamAbort.abort()
-        } catch {
-          // noop
-        }
+      if (stoppingRef.current) {
+        return
       }
+      stoppingRef.current = true
+      try {
+        const streamAbort = streamAbortRef.current
+        streamAbortRef.current = null
+        if (streamAbort) {
+          try {
+            streamAbort.abort()
+          } catch {
+            // noop
+          }
+        }
 
-      const room = roomRef.current
-      roomRef.current = null
-      if (room) {
-        try {
-          await room.localParticipant.setMicrophoneEnabled(false)
-        } catch {
-          // noop
+        const room = roomRef.current
+        roomRef.current = null
+        if (room) {
+          try {
+            await room.localParticipant.setMicrophoneEnabled(false)
+          } catch {
+            // noop
+          }
+          try {
+            room.disconnect()
+          } catch {
+            // noop
+          }
         }
-        try {
-          room.disconnect()
-        } catch {
-          // noop
-        }
-      }
 
-      cleanupAudioHost()
-      const hadActiveSession = Boolean(activeSessionRef.current)
-      activeSessionRef.current = null
-      setSessionId(null)
-      clearSessionState()
-      setActive(false)
-      if (hadActiveSession) {
-        onSessionStoppedRef.current?.()
-      }
-      if (!silent) {
-        addToastRef.current('Voice Mode turned off.', 'info', 1800)
+        destroySpeechController()
+        try {
+          await stopDesktopVoicePlayback()
+        } catch {
+          // noop
+        }
+        cleanupAudioHost()
+        const hadActiveSession = Boolean(activeSessionRef.current)
+        activeSessionRef.current = null
+        assistantPlaybackActiveRef.current = false
+        connectingRef.current = false
+        setSessionId(null)
+        clearSessionState()
+        setActive(false)
+        if (hadActiveSession) {
+          onSessionStoppedRef.current?.()
+        }
+        if (!silent) {
+          addToastRef.current('Voice Mode turned off.', 'info', 1800)
+        }
+      } finally {
+        stoppingRef.current = false
       }
     },
-    [cleanupAudioHost, clearSessionState]
+    [cleanupAudioHost, clearSessionState, destroySpeechController]
   )
 
   useEffect(() => {
@@ -265,7 +435,6 @@ export function useDesktopVoiceMode({
   useEffect(() => {
     if (!visible) {
       setDependencyStatus(null)
-      void stopRef.current(true)
       return
     }
     let cancelled = false
@@ -296,84 +465,127 @@ export function useDesktopVoiceMode({
     if (!resolvedBusinessProfileId) {
       throw new Error('Select a business profile before starting Voice Mode.')
     }
-
-    const bootstrap = await createVoiceSession({
-      businessProfileId: resolvedBusinessProfileId,
-      opsDomain,
-      taskId,
-      contextId,
-      threadId,
-    })
-    activeSessionRef.current = {
-      sessionId: bootstrap.sessionId,
-      businessProfileId: resolvedBusinessProfileId,
+    if (connectingRef.current) {
+      return
     }
-    setSessionId(bootstrap.sessionId)
-    onSessionStartedRef.current?.({
-      sessionId: bootstrap.sessionId,
-      businessProfileId: resolvedBusinessProfileId,
-      threadId: bootstrap.threadId ?? null,
-      initialState: bootstrap.initialState ?? null,
-    })
+    connectingRef.current = true
 
-    const host = ensureAudioHost()
-    if (!host) {
-      throw new Error('Voice Mode audio host is unavailable in this browser context.')
-    }
-
-    const room = new Room()
-    roomRef.current = room
-
-    room.on(RoomEvent.ConnectionStateChanged, (nextState: ConnectionState) => {
-      if (nextState === ConnectionState.Connected) {
-        applyPhase('listening')
+    try {
+      const bootstrap = await createVoiceSession({
+        businessProfileId: resolvedBusinessProfileId,
+        opsDomain,
+        taskId,
+        contextId,
+        threadId,
+      })
+      activeSessionRef.current = {
+        sessionId: bootstrap.sessionId,
+        businessProfileId: resolvedBusinessProfileId,
       }
-      if (nextState === ConnectionState.Connecting || nextState === ConnectionState.Reconnecting) {
-        applyPhase('connecting')
-      }
-      if (nextState === ConnectionState.Disconnected) {
-        setListening(false)
-      }
-    })
+      setSessionId(bootstrap.sessionId)
+      onSessionStartedRef.current?.({
+        sessionId: bootstrap.sessionId,
+        businessProfileId: resolvedBusinessProfileId,
+        threadId: bootstrap.threadId ?? null,
+        initialState: bootstrap.initialState ?? null,
+      })
 
-    room.on(RoomEvent.TrackSubscribed, (track: RemoteTrack) => {
-      if (track.kind !== Track.Kind.Audio) return
-      const attached = track.attach()
-      const elements = Array.isArray(attached) ? attached : [attached]
-      for (const element of elements) {
-        element.autoplay = true
-        host.appendChild(element)
+      const host = ensureAudioHost()
+      if (!host) {
+        throw new Error('Voice Mode audio host is unavailable in this browser context.')
       }
-    })
 
-    room.on(RoomEvent.TrackUnsubscribed, (track: RemoteTrack) => {
-      const detached = track.detach()
-      for (const element of detached) {
+      const room = new Room()
+      roomRef.current = room
+
+      room.on(RoomEvent.ConnectionStateChanged, (nextState: ConnectionState) => {
+        if (nextState === ConnectionState.Connected) {
+          applyPhase('listening')
+        }
+        if (nextState === ConnectionState.Connecting || nextState === ConnectionState.Reconnecting) {
+          applyPhase('connecting')
+        }
+        if (nextState === ConnectionState.Disconnected) {
+          setListening(false)
+        }
+      })
+
+      room.on(RoomEvent.TrackSubscribed, (track: RemoteTrack) => {
+        if (track.kind !== Track.Kind.Audio) return
+        const attached = track.attach()
+        const elements = Array.isArray(attached) ? attached : [attached]
+        for (const element of elements) {
+          element.autoplay = true
+          host.appendChild(element)
+        }
+      })
+
+      room.on(RoomEvent.TrackUnsubscribed, (track: RemoteTrack) => {
+        const detached = track.detach()
+        for (const element of detached) {
+          try {
+            element.remove()
+          } catch {
+            // noop
+          }
+        }
+      })
+
+      let livekitConnected = false
+      try {
+        await room.connect(bootstrap.livekitUrl, bootstrap.participantToken)
+        await room.localParticipant.setMicrophoneEnabled(true)
+        livekitConnected = true
+      } catch (error) {
+        console.warn('[voice] livekit connect failed; continuing in local mic/speaker mode', error)
         try {
-          element.remove()
+          room.disconnect()
         } catch {
           // noop
         }
+        roomRef.current = null
+        addToastRef.current('Live audio relay unavailable. Continuing with local mic and speaker mode.', 'warning', 2400)
       }
-    })
 
-    await room.connect(bootstrap.livekitUrl, bootstrap.participantToken)
-    await room.localParticipant.setMicrophoneEnabled(true)
+      const streamAbort = new AbortController()
+      streamAbortRef.current = streamAbort
+      void streamVoiceSessionEvents({
+        eventsUrl: bootstrap.eventsUrl,
+        businessProfileId: resolvedBusinessProfileId,
+        onEvent: handleVoiceEvent,
+        signal: streamAbort.signal,
+      }).catch((error: any) => {
+        if (streamAbort.signal.aborted) return
+        onErrorRef.current?.(normalizeVoiceErrorMessage(error, 'Voice event stream disconnected.'))
+      })
 
-    const streamAbort = new AbortController()
-    streamAbortRef.current = streamAbort
-    void streamVoiceSessionEvents({
-      eventsUrl: bootstrap.eventsUrl,
-      businessProfileId: resolvedBusinessProfileId,
-      onEvent: handleVoiceEvent,
-      signal: streamAbort.signal,
-    }).catch((error: any) => {
-      if (streamAbort.signal.aborted) return
-      onErrorRef.current?.(error?.message || 'Voice event stream disconnected.')
-    })
+      const speechController = createDesktopTranscriptionController({
+        onTranscript: async (spokenText: string) => {
+          const activeSession = activeSessionRef.current
+          if (!activeSession) return
+          await sendVoiceSessionMessage({
+            sessionId: activeSession.sessionId,
+            businessProfileId: activeSession.businessProfileId,
+            text: spokenText,
+            transport: 'voice',
+          })
+        },
+        onError: (message) => {
+          onErrorRef.current?.(message)
+        },
+      })
+      speechControllerRef.current = speechController
 
-    setActive(true)
-    applyPhase('listening')
+      setActive(true)
+      const bootstrapPhase = normalizeVoicePhase(bootstrap.initialState?.phase)
+      if (bootstrapPhase !== 'unknown') {
+        applyPhase(bootstrapPhase)
+      } else {
+        applyPhase('connecting')
+      }
+    } finally {
+      connectingRef.current = false
+    }
   }, [applyPhase, businessProfileId, contextId, ensureAudioHost, handleVoiceEvent, opsDomain, taskId, threadId])
 
   const toggle = useCallback(async () => {
@@ -448,7 +660,7 @@ export function useDesktopVoiceMode({
         2200
       )
     } catch (error: any) {
-      const message = error?.message || 'Unable to start Voice Mode.'
+      const message = normalizeVoiceErrorMessage(error, 'Unable to start Voice Mode.')
       onErrorRef.current?.(message)
       await stop(true)
     } finally {
