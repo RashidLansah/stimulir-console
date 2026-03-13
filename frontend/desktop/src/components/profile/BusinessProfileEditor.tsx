@@ -505,6 +505,17 @@ export function BusinessProfileEditor({
     ? `stimulir:profile_editor_accounting_oauth:v1:${profile.id}`
     : null;
   const ACCOUNTING_FLOW_STALE_MS = 2 * 60 * 1000;
+  const enabledWorkspaceKeys = useMemo(() => {
+    const keys = new Set<OpsDomain>();
+    for (const row of aiWorkspaceAccess?.workspaces || []) {
+      const workspaceKey = String(row.workspace || row.key || '').trim().toLowerCase();
+      if (!row.effective_enabled || !row.accessible) continue;
+      if (workspaceKey === 'finance' || workspaceKey === 'engineering' || workspaceKey === 'growth') {
+        keys.add(workspaceKey);
+      }
+    }
+    return keys;
+  }, [aiWorkspaceAccess]);
 
   const clearMailOAuthPolling = useCallback(() => {
     if (mailStatusPollIntervalRef.current) {
@@ -1042,6 +1053,7 @@ export function BusinessProfileEditor({
   const fetchIntegrationData = useCallback(async () => {
     if (!profile) return;
     setLoadingIntegration(true);
+    setLoadingAiWorkspaceAccess(true);
     try {
       const integrationsPromise = (async () => {
         try {
@@ -1057,12 +1069,13 @@ export function BusinessProfileEditor({
           });
         }
       })();
-      const [providersRes, integrationsRes, platformProviderRes] = await Promise.allSettled([
+      const [providersRes, integrationsRes, platformProviderRes, aiAccessRes] = await Promise.allSettled([
         apiClient.get('/api/v1/integrations/providers'),
         integrationsPromise,
         isOverlord
           ? apiClient.get('/api/v1/admin/integrations/providers')
           : Promise.resolve({ data: [] }),
+        apiClient.get(`/api/v1/business-settings/${profile.id}/ai-access`),
       ]);
 
       if (providersRes.status === 'fulfilled') {
@@ -1099,8 +1112,15 @@ export function BusinessProfileEditor({
       } else {
         setPlatformProviderToggles({});
       }
+      if (aiAccessRes.status === 'fulfilled') {
+        setAiWorkspaceAccess(aiAccessRes.value.data as BusinessAiAccessState);
+      } else {
+        console.error('Failed to fetch AI workspace access for integrations:', aiAccessRes.reason);
+      }
     } catch (error) {
       console.error('Failed to fetch integration data:', error);
+    } finally {
+      setLoadingAiWorkspaceAccess(false);
     }
 
     try {
@@ -1203,6 +1223,20 @@ export function BusinessProfileEditor({
 
   const handleConnect = async (provider: Provider) => {
     if (!profile) return;
+
+    const isTrueLayer = provider.key === 'truelayer' || (provider.source ?? 'nango') === 'truelayer';
+    if (
+      !isTrueLayer &&
+      activeExternalAccountingProvider &&
+      activeExternalAccountingProvider.key !== provider.key
+    ) {
+      addToast(
+        `Disconnect ${activeExternalAccountingProvider.display_name} before connecting another accounting provider.`,
+        'warning'
+      );
+      return;
+    }
+
     setConnecting(true);
 
     const existingProviderConnectionIds = new Set(
@@ -2297,10 +2331,43 @@ export function BusinessProfileEditor({
     return provider.key !== 'truelayer' && source !== 'truelayer';
   });
 
+  const activeExternalAccountingProvider = useMemo(
+    () =>
+      accountingProviders.find((provider) => {
+        const integrations = getProviderIntegrations(provider.key);
+        return integrations.some((row) => row.status !== 'disconnected');
+      }) || null,
+    [accountingProviders, getProviderIntegrations]
+  );
+
   const bankProviders = providers.filter((provider) => {
     const source = provider.source ?? 'nango';
     return provider.key === 'truelayer' || source === 'truelayer';
   });
+
+  const mcpProviderItems = useMemo(
+    () =>
+      [
+        { key: 'github_mcp' as const, label: 'GitHub', blurb: 'Repos and pull requests' },
+        { key: 'linear_mcp' as const, label: 'Linear', blurb: 'Issues and project workflow' },
+        { key: 'notion_mcp' as const, label: 'Notion', blurb: 'Docs and databases' },
+      ] as const,
+    []
+  );
+
+  const visibleMcpProviderItems = useMemo(() => {
+    const hasWorkspaceAccessData = Boolean(aiWorkspaceAccess?.workspaces?.length);
+    if (!hasWorkspaceAccessData) return [...mcpProviderItems];
+
+    return mcpProviderItems.filter((item) => {
+      const toolTag: IntendedToolTag =
+        item.key === 'github_mcp' ? 'github' : item.key === 'linear_mcp' ? 'linear' : 'notion';
+      const usedIn = (['engineering', 'finance', 'growth'] as const).filter((domain) =>
+        getToolsIntendedForOpsDomain(domain).includes(toolTag)
+      );
+      return usedIn.some((domain) => enabledWorkspaceKeys.has(domain));
+    });
+  }, [aiWorkspaceAccess?.workspaces, enabledWorkspaceKeys, mcpProviderItems]);
 
   const renderLedgerSectionContent = () => {
     if (!activeLedgerSection) return null;
@@ -2820,8 +2887,17 @@ export function BusinessProfileEditor({
     const isNango = providerSource === 'nango';
     const ledgerConnected = Boolean(ledgerOverview?.connection?.enabled);
     const ledgerLocksProvider = ledgerConnected && !isTrueLayer;
+    const lockedByActiveAccountingProvider =
+      !isTrueLayer &&
+      !isCurrent &&
+      Boolean(activeExternalAccountingProvider && activeExternalAccountingProvider.key !== provider.key);
     const status = ledgerLocksProvider && !providerIntegration
       ? { label: 'Managed by Ledger', dot: 'bg-primary/70' }
+      : lockedByActiveAccountingProvider
+        ? {
+            label: `Using ${activeExternalAccountingProvider?.display_name || 'another provider'}`,
+            dot: 'bg-primary/70',
+          }
       : providerEnabled
         ? getAccountingProviderStatus(providerIntegrations)
         : {
@@ -2831,6 +2907,7 @@ export function BusinessProfileEditor({
     const canConnect = Boolean(
       providerEnabled &&
       !ledgerLocksProvider &&
+      !lockedByActiveAccountingProvider &&
       (isTrueLayer || !providerIntegration)
     );
     const canSync = Boolean(providerIntegration?.status === 'active' && !ledgerLocksProvider);
@@ -2863,7 +2940,7 @@ export function BusinessProfileEditor({
           "rounded-xl border transition-all p-4",
           isCurrent
             ? "bg-card border-primary/40"
-            : ledgerLocksProvider
+            : ledgerLocksProvider || lockedByActiveAccountingProvider
               ? "bg-secondary/20 border-border opacity-60"
             : "bg-secondary/30 border-border hover:border-primary/30",
         )}
@@ -2921,6 +2998,11 @@ export function BusinessProfileEditor({
                 {ledgerLocksProvider && !providerIntegration ? (
                   <p className="mt-1 text-xs text-muted-foreground">
                     Disconnect Stimulir Ledger to connect an external accounting provider.
+                  </p>
+                ) : null}
+                {lockedByActiveAccountingProvider ? (
+                  <p className="mt-1 text-xs text-muted-foreground">
+                    Disconnect {activeExternalAccountingProvider?.display_name || 'the active provider'} to switch accounting providers.
                   </p>
                 ) : null}
               </div>
@@ -3092,6 +3174,8 @@ export function BusinessProfileEditor({
             >
               {ledgerLocksProvider
                 ? 'Managed by Ledger'
+                : lockedByActiveAccountingProvider
+                  ? `Using ${activeExternalAccountingProvider?.display_name || 'another provider'}`
                 : superadminOnly && !isOverlord
                 ? 'Superadmin only'
                 : provider.available
@@ -3382,7 +3466,7 @@ export function BusinessProfileEditor({
                         <div>
                           <h3 className="text-sm font-semibold text-foreground">Accounting Integrations</h3>
                           <p className="text-xs text-muted-foreground">
-                            Stimulir Ledger is business-scoped. When it is connected, external accounting providers stay visible for reference and new connections are locked.
+                            Only one external accounting provider can be active at a time. When Stimulir Ledger or another accounting provider is connected, the remaining providers stay visible for reference and new connections are locked.
                           </p>
                         </div>
                       </div>
@@ -3769,25 +3853,19 @@ export function BusinessProfileEditor({
                   </div>
                 </div>
 
-                {isOverlord ? (
+                {isOverlord && visibleMcpProviderItems.length > 0 ? (
                   <div className="rounded-xl border border-border bg-secondary/20 p-4">
                     <div className="mb-3 flex items-start justify-between gap-3">
                       <div>
                         <h3 className="text-sm font-semibold text-foreground">Agent Tools (MCP)</h3>
                         <p className="text-xs text-muted-foreground">
-                          Per-business MCP connections. Tools may be used by Context Studio depending on workspace. Visible to Overlord users only.
+                          Per-business MCP connections for currently enabled workspaces. Visible to Overlord users only.
                         </p>
                       </div>
                     </div>
 
                     <div className="space-y-2">
-                      {(
-                        [
-                          { key: 'github_mcp' as const, label: 'GitHub', blurb: 'Repos and pull requests' },
-                          { key: 'linear_mcp' as const, label: 'Linear', blurb: 'Issues and project workflow' },
-                          { key: 'notion_mcp' as const, label: 'Notion', blurb: 'Docs and databases' },
-                        ] as const
-                      ).map((item) => {
+                      {visibleMcpProviderItems.map((item) => {
                         const row = mcpIntegrations?.[item.key];
                         const toolTag: IntendedToolTag =
                           item.key === 'github_mcp' ? 'github' : item.key === 'linear_mcp' ? 'linear' : 'notion';

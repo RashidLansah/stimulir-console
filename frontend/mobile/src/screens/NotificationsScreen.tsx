@@ -102,9 +102,10 @@ export function NotificationsScreen() {
                       opsDomain: parsed.opsDomain,
                     });
                   } else if (parsed?.kind === 'context') {
-                    navigation.navigate('ContextStudio', {
+                    navigation.navigate('TaskDetail', {
                       taskId: parsed.taskId,
                       opsDomain: parsed.opsDomain,
+                      focusAsk: true,
                     });
                   } else if (item.task_id) {
                     navigation.navigate('TaskDetail', {

@@ -92,9 +92,10 @@ export function useNativeDeepLinks(params: {
       }
       if (parsed.kind === 'context') {
         await setOpsDomain(parsed.opsDomain);
-        navigationRef.navigate('ContextStudio', {
+        navigationRef.navigate('TaskDetail', {
           taskId: parsed.taskId,
           opsDomain: parsed.opsDomain,
+          focusAsk: true,
         });
         return;
       }

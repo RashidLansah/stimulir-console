@@ -310,7 +310,7 @@ export function TasksScreen() {
           onApprove={() => swipeTask && mutateTask(swipeTask.id, 'approved')}
           onReject={() => swipeTask && mutateTask(swipeTask.id, 'rejected')}
           onSkip={() => setSwipeIndex((i) => Math.min(i + 1, filteredTasks.length - 1))}
-          onContext={() => swipeTask && navigation.navigate('ContextStudio', { taskId: swipeTask.id, opsDomain })}
+          onContext={() => swipeTask && navigation.navigate('TaskDetail', { taskId: swipeTask.id, opsDomain, focusAsk: true })}
           onTap={() => swipeTask && navigation.navigate('TaskDetail', { taskId: swipeTask.id, opsDomain })}
           refreshing={refreshing}
           onRefresh={onRefresh}

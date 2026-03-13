@@ -675,7 +675,7 @@ export function OpsScreen() {
       }
 
       if (direction === 'down') {
-        navigation.navigate('ContextStudio', { taskId: task.id, opsDomain });
+        navigation.navigate('TaskDetail', { taskId: task.id, opsDomain, focusAsk: true });
         resetSwipeCard();
         return;
       }

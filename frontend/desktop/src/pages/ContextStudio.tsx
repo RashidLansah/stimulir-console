@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useParams, useSearchParams } from 'react-router-dom';
+import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { MonthYearSelector } from '@/components/layout/MonthYearSelector';
 import { useScopeStore } from '@/lib/stores/scope-store';
 import { useBusiness } from '@/lib/business-context';
@@ -19,7 +19,7 @@ import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
 import { Badge } from '@/components/ui/badge';
 import {
   getHistoryTags,
-  getScopedLocalChatHistorySessions,
+  getLocalChatHistorySessions,
   LOCAL_CHAT_HISTORY_CHANGED_EVENT,
   type LocalChatHistorySession,
 } from '@/lib/agent-chat/history';
@@ -61,17 +61,17 @@ function formatRelativeTime(dateString: string): string {
 
 interface ContextStudioHistoryButtonProps {
   domain: string;
-  topicId: string;
   monthKey: string;
+  fallbackTaskId?: string | null;
   businessProfileId?: string | null;
   activeSessionId?: string;
-  onSelectSession: (sessionId: string) => void;
+  onSelectSession: (sessionItem: LocalChatHistorySession) => void;
 }
 
 function ContextStudioHistoryButton({
   domain,
-  topicId,
   monthKey,
+  fallbackTaskId,
   businessProfileId,
   activeSessionId,
   onSelectSession,
@@ -82,16 +82,27 @@ function ContextStudioHistoryButton({
   const dropdownRef = useRef<HTMLDivElement | null>(null);
 
   const refreshSessions = useCallback(() => {
-    setSessions(
-      getScopedLocalChatHistorySessions({
-        domain,
-        topicId,
-        monthKey,
-        businessProfileId,
-        limit: 100,
-      })
-    );
-  }, [businessProfileId, domain, monthKey, topicId]);
+    const profileKey = String(businessProfileId || '').trim();
+    const domainSessions = getLocalChatHistorySessions({
+      allowedDomains: domain ? [domain] : undefined,
+    }).filter((session) => {
+      if (!profileKey) return true;
+      const sessionProfileKey = String(session.metadata?.businessProfileId || '').trim();
+      if (!sessionProfileKey) return true;
+      return sessionProfileKey === profileKey;
+    });
+    const activeScopeSessions = domainSessions.filter((session) => {
+      const metadata = session.metadata || {};
+      if (String(metadata.monthKey || '').trim() === String(monthKey || '').trim()) return true;
+      if (String(metadata.topicId || '').trim() === String(fallbackTaskId || '').trim()) return true;
+      return false;
+    });
+    const orderedSessions =
+      activeScopeSessions.length > 0
+        ? [...activeScopeSessions, ...domainSessions.filter((session) => !activeScopeSessions.some((active) => active.id === session.id))]
+        : domainSessions;
+    setSessions(orderedSessions.slice(0, 100));
+  }, [businessProfileId, domain, fallbackTaskId, monthKey]);
 
   useEffect(() => {
     refreshSessions();
@@ -154,7 +165,7 @@ function ContextStudioHistoryButton({
   return (
     <div ref={dropdownRef} className="relative">
       <HoverTooltip
-        content={sessions.length > 0 ? 'Recent chats in this scope' : 'No saved chats in this scope yet'}
+        content={sessions.length > 0 ? 'Recent chats in this domain' : 'No saved chats in this domain yet'}
         side="bottom"
         bubbleClassName="max-w-none whitespace-nowrap"
       >
@@ -187,7 +198,7 @@ function ContextStudioHistoryButton({
 
           {sessions.length === 0 ? (
             <div className="px-4 py-5 text-sm text-muted-foreground">
-              Start a fresh chat in this scope and it will appear here.
+              Start a chat in this domain and it will appear here.
             </div>
           ) : (
             <>
@@ -219,7 +230,7 @@ function ContextStudioHistoryButton({
                       key={sessionItem.id}
                       type="button"
                       onClick={() => {
-                        onSelectSession(sessionItem.id);
+                        onSelectSession(sessionItem);
                         setIsOpen(false);
                       }}
                       className={cn(
@@ -301,6 +312,7 @@ interface ContextStudioProps {
  */
 export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task' }: ContextStudioProps) {
   const { taskId: routeTaskId = '' } = useParams();
+  const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
 
   const requestedThreadType = String(searchParams.get('thread') || '').trim();
@@ -615,19 +627,29 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
     setSearchParams(next);
   }, [searchParams, setSearchParams, threadType]);
 
-  const handleSelectHistorySession = useCallback((nextSessionId: string) => {
-    if (!nextSessionId) return;
-    const next = new URLSearchParams(searchParams);
-    next.set('session', nextSessionId);
-    next.delete('prompt');
-    next.delete('fresh');
-    if (threadType === 'workspace') {
-      next.set('thread', 'workspace');
-    } else {
-      next.delete('thread');
-    }
-    setSearchParams(next);
-  }, [searchParams, setSearchParams, threadType]);
+  const handleSelectHistorySession = useCallback(
+    (sessionItem: LocalChatHistorySession) => {
+      if (!sessionItem?.id) return;
+      const sessionMonthKey = sessionItem.metadata?.monthKey || monthKey;
+      const isWorkspaceThread =
+        sessionItem.metadata?.threadType === 'month_workspace' ||
+        String(sessionItem.metadata?.topicId || '').startsWith('workspace:');
+
+      if (isWorkspaceThread) {
+        navigate(`${opsBasePath}/chat?thread=workspace&month=${sessionMonthKey}&session=${sessionItem.id}`);
+        return;
+      }
+
+      const taskIdFromHistory = sessionItem.metadata?.topicId || routeTaskId;
+      if (!taskIdFromHistory) {
+        addToast('This conversation has no linked task in the current domain.', 'error');
+        return;
+      }
+
+      navigate(`${opsBasePath}/context/${taskIdFromHistory}?month=${sessionMonthKey}&session=${sessionItem.id}`);
+    },
+    [addToast, monthKey, navigate, opsBasePath, routeTaskId]
+  );
 
   const handleInvokeGrowthTool = useCallback(
     async (
@@ -716,8 +738,8 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
               </HoverTooltip>
               <ContextStudioHistoryButton
                 domain={domainTag}
-                topicId={sessionTopicId}
                 monthKey={monthKey}
+                fallbackTaskId={threadType === 'task' ? routeTaskId || null : null}
                 businessProfileId={activeProfile?.id || null}
                 activeSessionId={sessionRef || autoResumeSessionId}
                 onSelectSession={handleSelectHistorySession}
