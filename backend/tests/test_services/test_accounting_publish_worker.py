@@ -1,4 +1,5 @@
 from app.services.accounting_publish_worker import (
+    _is_publish_auth_error,
     _is_publish_upstream_error,
     _normalize_publish_payload_for_provider,
 )
@@ -15,6 +16,14 @@ def test_publish_upstream_error_detects_wrapped_xero_token_refresh_failure() -> 
         "Failed to refresh xero token: 400 Bad Request POST https://identity.xero.com/connect/token"
     )
     assert _is_publish_upstream_error(error) is True
+
+
+def test_publish_auth_error_detects_wrapped_xero_token_refresh_failure() -> None:
+    error = (
+        "accounting-publish failed: Tool accounting failed (502): "
+        "Failed to refresh xero token: 400 Bad Request POST https://identity.xero.com/connect/token"
+    )
+    assert _is_publish_auth_error(error) is True
 
 
 def test_publish_upstream_error_does_not_match_validation_errors() -> None:

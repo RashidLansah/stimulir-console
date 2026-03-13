@@ -23,6 +23,15 @@ import type {
   GrowthTopic,
   IntegrationConnection,
   IntegrationProvider,
+  LedgerAccountRecord,
+  LedgerJournalEntryRecord,
+  LedgerJournalProposalRecord,
+  LedgerLiquiditySourceRecord,
+  LedgerOverview,
+  LedgerTaxCodeRecord,
+  LedgerVatPeriodRecord,
+  LedgerVatReturnRecord,
+  LedgerSourceObjectRecord,
   NotificationItem,
   OpsBootstrapResponse,
   OpsWorkspace,
@@ -318,8 +327,33 @@ function extractBusinessAuditSettings(payload: any): BusinessAuditSettings {
 }
 
 function isNotFoundApiError(error: unknown): boolean {
+  const status = Number((error as any)?.status || 0);
+  const detail = String((error as any)?.detail || '').toLowerCase();
   const message = String((error as any)?.message || '').toLowerCase();
-  return message.includes('"detail":"not found"') || message.includes("'detail':'not found'") || message.includes(' 404');
+  return (
+    status === 404 ||
+    detail === 'not found' ||
+    message.includes('"detail":"not found"') ||
+    message.includes("'detail':'not found'") ||
+    message.includes(' 404')
+  );
+}
+
+function createApiError(status: number, body: string): Error & { status: number; detail?: string; body?: unknown } {
+  let parsedBody: unknown = body;
+  let detail = '';
+  try {
+    parsedBody = body ? JSON.parse(body) : null;
+    detail = String((parsedBody as any)?.detail || '').trim();
+  } catch {
+    parsedBody = body;
+  }
+  const message = detail || body || `Request failed (${status})`;
+  const error = new Error(message) as Error & { status: number; detail?: string; body?: unknown };
+  error.status = status;
+  if (detail) error.detail = detail;
+  if (typeof parsedBody !== 'undefined') error.body = parsedBody;
+  return error;
 }
 
 export type GrowthProjectMutation = {
@@ -403,7 +437,7 @@ async function authFetch(path: string, init?: RequestInit) {
 
   if (!res.ok) {
     const body = await res.text();
-    throw new Error(body || `Request failed (${res.status})`);
+    throw createApiError(res.status, body);
   }
 
   if (res.status === 204) return null;
@@ -1334,6 +1368,128 @@ export async function extendTrueLayerIntegration(
 export async function disconnectIntegration(connectionId: string): Promise<void> {
   await authFetch(`/api/v1/integrations/${encodeURIComponent(connectionId)}`, {
     method: 'DELETE',
+  });
+}
+
+export async function fetchLedgerOverview(businessProfileId: string): Promise<LedgerOverview> {
+  const qs = new URLSearchParams({ business_profile_id: businessProfileId });
+  return authFetch(`/api/v1/ledger/overview?${qs.toString()}`);
+}
+
+export async function connectLedger(businessProfileId: string): Promise<LedgerOverview['connection']> {
+  return authFetch('/api/v1/ledger/connect', {
+    method: 'POST',
+    body: JSON.stringify({ business_profile_id: businessProfileId }),
+  });
+}
+
+export async function disconnectLedger(businessProfileId: string): Promise<LedgerOverview['connection']> {
+  return authFetch('/api/v1/ledger/disconnect', {
+    method: 'POST',
+    body: JSON.stringify({ business_profile_id: businessProfileId }),
+  });
+}
+
+export async function fetchLedgerAccounts(businessProfileId: string): Promise<LedgerAccountRecord[]> {
+  const qs = new URLSearchParams({ business_profile_id: businessProfileId });
+  return authFetch(`/api/v1/ledger/accounts?${qs.toString()}`);
+}
+
+export async function fetchLedgerTaxCodes(businessProfileId: string): Promise<LedgerTaxCodeRecord[]> {
+  const qs = new URLSearchParams({ business_profile_id: businessProfileId });
+  return authFetch(`/api/v1/ledger/tax-codes?${qs.toString()}`);
+}
+
+export async function fetchLedgerJournalEntries(
+  businessProfileId: string,
+  params?: { limit?: number },
+): Promise<LedgerJournalEntryRecord[]> {
+  const qs = new URLSearchParams({ business_profile_id: businessProfileId });
+  if (typeof params?.limit === 'number') qs.set('limit', String(params.limit));
+  return authFetch(`/api/v1/ledger/journal-entries?${qs.toString()}`);
+}
+
+export async function fetchLedgerJournalProposals(
+  businessProfileId: string,
+  params?: { status?: string },
+): Promise<LedgerJournalProposalRecord[]> {
+  const qs = new URLSearchParams({ business_profile_id: businessProfileId });
+  if (params?.status) qs.set('status', params.status);
+  return authFetch(`/api/v1/ledger/journal-proposals?${qs.toString()}`);
+}
+
+export async function fetchLedgerSourceObjects(
+  businessProfileId: string,
+  params?: { limit?: number; provider?: string; objectType?: string },
+): Promise<LedgerSourceObjectRecord[]> {
+  const qs = new URLSearchParams({ business_profile_id: businessProfileId });
+  if (typeof params?.limit === 'number') qs.set('limit', String(params.limit));
+  if (params?.provider) qs.set('provider', params.provider);
+  if (params?.objectType) qs.set('object_type', params.objectType);
+  return authFetch(`/api/v1/ledger/source-objects?${qs.toString()}`);
+}
+
+export async function fetchLedgerVatPeriods(businessProfileId: string): Promise<LedgerVatPeriodRecord[]> {
+  const qs = new URLSearchParams({ business_profile_id: businessProfileId });
+  return authFetch(`/api/v1/ledger/vat-periods?${qs.toString()}`);
+}
+
+export async function fetchLedgerVatReturns(
+  businessProfileId: string,
+  params?: { status?: string; limit?: number },
+): Promise<LedgerVatReturnRecord[]> {
+  const qs = new URLSearchParams({ business_profile_id: businessProfileId });
+  if (params?.status) qs.set('status', params.status);
+  if (typeof params?.limit === 'number') qs.set('limit', String(params.limit));
+  return authFetch(`/api/v1/ledger/vat-returns?${qs.toString()}`);
+}
+
+export async function fetchLedgerLiquiditySources(
+  businessProfileId: string,
+  params?: { providers?: string[] },
+): Promise<LedgerLiquiditySourceRecord[]> {
+  const qs = new URLSearchParams({ business_profile_id: businessProfileId });
+  if (params?.providers?.length) qs.set('providers', params.providers.join(','));
+  return authFetch(`/api/v1/ledger/liquidity-sources?${qs.toString()}`);
+}
+
+export async function importLedgerLiquiditySources(
+  businessProfileId: string,
+  providers?: string[],
+): Promise<{
+  imported_accounts: number;
+  mapped_sources: number;
+  sources: LedgerLiquiditySourceRecord[];
+}> {
+  return authFetch('/api/v1/ledger/liquidity-sources/import', {
+    method: 'POST',
+    body: JSON.stringify({
+      business_profile_id: businessProfileId,
+      providers,
+    }),
+  });
+}
+
+export async function saveLedgerAccountMapping(params: {
+  businessProfileId: string;
+  provider: string;
+  accountId: string;
+  externalAccountId: string;
+  externalCode?: string | null;
+  externalName?: string | null;
+  metadata?: Record<string, unknown>;
+}): Promise<Record<string, unknown>> {
+  return authFetch('/api/v1/ledger/account-mappings', {
+    method: 'POST',
+    body: JSON.stringify({
+      business_profile_id: params.businessProfileId,
+      provider: params.provider,
+      account_id: params.accountId,
+      external_account_id: params.externalAccountId,
+      external_code: params.externalCode,
+      external_name: params.externalName,
+      metadata: params.metadata || {},
+    }),
   });
 }
 

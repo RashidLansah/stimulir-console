@@ -48,6 +48,7 @@ from app.models.finance_oauth import (
     FinanceOAuthProvider,
     FinanceOAuthState,
 )
+from app.models.tool_connections import AccountingToolConnection, MailToolConnection
 from app.models.notification import Notification, NotificationPriority, NotificationType
 from app.models.notification_delivery import (
     NotificationChannel,

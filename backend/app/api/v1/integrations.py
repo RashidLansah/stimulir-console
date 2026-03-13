@@ -56,6 +56,7 @@ from app.services.audit_mode import resolve_audit_mode_for_new_task
 from app.services.integration_crypto import decrypt_secret, encrypt_secret, has_configured_key
 from app.services.nango import nango_service, NangoError
 from app.services.tool_endpoint_resolver import resolve_tool_base_url
+from app.services.tool_connection_state import ToolConnectionStatus, sync_accounting_projection_from_tool_truth
 from app.services.truelayer import truelayer_service, TrueLayerError
 from app.api.v1.webhooks import create_tasks_from_bank_transactions
 from app.services.posthog_client import get_posthog_client
@@ -227,6 +228,7 @@ def _as_connection_out(
     connection: NangoConnection,
     owner_email: Optional[str] = None,
     open_banking: Optional[OpenBankingConnection] = None,
+    tool_status: ToolConnectionStatus | None = None,
 ) -> ConnectionOut:
     effective_status = connection.status
     effective_error_message = connection.error_message
@@ -234,6 +236,8 @@ def _as_connection_out(
     if consent_expires_at and consent_expires_at <= datetime.utcnow():
         effective_status = ConnectionStatus.EXPIRED.value
         effective_error_message = effective_error_message or "Bank consent expired. Reconnect required."
+    if tool_status is not None and tool_status.status != "connected":
+        effective_error_message = effective_error_message or tool_status.last_error
 
     return ConnectionOut.model_validate(
         {
@@ -257,8 +261,34 @@ def _as_connection_out(
             "consent_expires_at": consent_expires_at,
             "credentials_status": open_banking.credentials_status if open_banking else None,
             "connected_account_count": open_banking.connected_account_count if open_banking else None,
+            "scopes": tool_status.scopes if tool_status else None,
+            "access_token_expires_at": tool_status.access_token_expires_at if tool_status else None,
+            "refresh_token_expires_at": tool_status.refresh_token_expires_at if tool_status else None,
+            "last_refresh_attempt_at": tool_status.last_refresh_attempt_at if tool_status else None,
+            "last_refresh_succeeded_at": tool_status.last_refresh_succeeded_at if tool_status else None,
+            "last_error": tool_status.last_error if tool_status else None,
         }
     )
+
+
+async def _sync_tool_accounting_connections(
+    db: AsyncSession,
+    connections: list[NangoConnection],
+) -> dict[UUID, ToolConnectionStatus]:
+    tool_status_by_connection_id: dict[UUID, ToolConnectionStatus] = {}
+    for connection in connections:
+        if _connection_source(connection) != ConnectionSource.TOOL_ACCOUNTING.value:
+            continue
+        if not connection.connected_by:
+            continue
+        tool_status = await sync_accounting_projection_from_tool_truth(
+            db,
+            business_profile_id=connection.business_profile_id,
+            provider=connection.provider,
+            owner_user_id=connection.connected_by,
+        )
+        tool_status_by_connection_id[connection.id] = tool_status
+    return tool_status_by_connection_id
 
 
 def _user_uuid_from_current_user(current_user: dict) -> UUID:
@@ -933,6 +963,12 @@ class ConnectionOut(BaseModel):
     consent_expires_at: Optional[datetime] = None
     credentials_status: Optional[str] = None
     connected_account_count: Optional[int] = None
+    scopes: Optional[List[str]] = None
+    access_token_expires_at: Optional[datetime] = None
+    refresh_token_expires_at: Optional[datetime] = None
+    last_refresh_attempt_at: Optional[datetime] = None
+    last_refresh_succeeded_at: Optional[datetime] = None
+    last_error: Optional[str] = None
 
     class Config:
         from_attributes = True
@@ -1579,6 +1615,7 @@ async def list_integrations(
     query = query.order_by(desc(NangoConnection.created_at))
     result = await db.execute(query)
     connections = result.scalars().all()
+    tool_status_by_connection_id = await _sync_tool_accounting_connections(db, list(connections))
     owner_ids = {c.connected_by for c in connections if c.connected_by}
     owner_emails: dict[UUID, str] = {}
     if owner_ids:
@@ -1601,6 +1638,7 @@ async def list_integrations(
             c,
             owner_email=owner_emails.get(c.connected_by),
             open_banking=open_banking_by_connection_id.get(c.id),
+            tool_status=tool_status_by_connection_id.get(c.id),
         )
         for c in connections
     ]
@@ -2690,10 +2728,18 @@ async def get_integration(
     Get details for a specific integration.
     """
     connection = await get_connection_for_user(db, current_user["id"], connection_id)
+    tool_status = None
+    if _connection_source(connection) == ConnectionSource.TOOL_ACCOUNTING.value and connection.connected_by:
+        tool_status = await sync_accounting_projection_from_tool_truth(
+            db,
+            business_profile_id=connection.business_profile_id,
+            provider=connection.provider,
+            owner_user_id=connection.connected_by,
+        )
     owner_email_result = await db.execute(select(User.email).where(User.id == connection.connected_by))
     owner_email = owner_email_result.scalar_one_or_none()
     open_banking = await _get_open_banking_connection(db, connection.id)
-    return _as_connection_out(connection, owner_email=owner_email, open_banking=open_banking)
+    return _as_connection_out(connection, owner_email=owner_email, open_banking=open_banking, tool_status=tool_status)
 
 
 @router.patch("/{connection_id}", response_model=ConnectionOut)
@@ -2736,10 +2782,18 @@ async def update_integration(
 
     await db.commit()
     await db.refresh(connection)
+    tool_status = None
+    if _connection_source(connection) == ConnectionSource.TOOL_ACCOUNTING.value and connection.connected_by:
+        tool_status = await sync_accounting_projection_from_tool_truth(
+            db,
+            business_profile_id=connection.business_profile_id,
+            provider=connection.provider,
+            owner_user_id=connection.connected_by,
+        )
     owner_email_result = await db.execute(select(User.email).where(User.id == connection.connected_by))
     owner_email = owner_email_result.scalar_one_or_none()
     open_banking = await _get_open_banking_connection(db, connection.id)
-    return _as_connection_out(connection, owner_email=owner_email, open_banking=open_banking)
+    return _as_connection_out(connection, owner_email=owner_email, open_banking=open_banking, tool_status=tool_status)
 
 
 @router.delete("/{connection_id}", status_code=status.HTTP_200_OK)

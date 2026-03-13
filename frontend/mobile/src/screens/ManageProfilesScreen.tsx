@@ -26,9 +26,11 @@ import {
   billingAttach,
   billingCancel,
   billingCheckout,
+  connectLedger,
   connectIntegration,
   completeIntegrationCallback,
   createBusinessProfile,
+  disconnectLedger,
   disconnectFinanceOAuth,
   disconnectMailOAuth,
   extendTrueLayerIntegration,
@@ -41,15 +43,26 @@ import {
   fetchBusinessAiAccess,
   fetchIntegrationProviders,
   fetchIntegrations,
+  fetchLedgerAccounts,
+  fetchLedgerJournalEntries,
+  fetchLedgerJournalProposals,
+  fetchLedgerLiquiditySources,
+  fetchLedgerOverview,
+  fetchLedgerSourceObjects,
+  fetchLedgerTaxCodes,
+  fetchLedgerVatPeriods,
+  fetchLedgerVatReturns,
   fetchPendingBrowserContextRequests,
   fetchBusinessAuditSettings,
   markBrowserContextNeedsReauth,
   fetchMailOAuthStatus,
   fetchBusinessProfileMembers,
   fetchBusinessProfileStats,
+  importLedgerLiquiditySources,
   openBillingPortal,
   removeBusinessProfileMember,
   resyncIntegration,
+  saveLedgerAccountMapping,
   startEngineeringOAuth,
   startFinanceOAuth,
   syncEngineeringLinear,
@@ -87,6 +100,15 @@ import type {
   FinanceOAuthConnection,
   IntegrationConnection,
   IntegrationProvider,
+  LedgerAccountRecord,
+  LedgerJournalEntryRecord,
+  LedgerJournalProposalRecord,
+  LedgerLiquiditySourceRecord,
+  LedgerOverview,
+  LedgerSourceObjectRecord,
+  LedgerTaxCodeRecord,
+  LedgerVatPeriodRecord,
+  LedgerVatReturnRecord,
 } from '../types/api';
 import type { PendingBrowserContextRequest } from '../lib/api';
 
@@ -96,6 +118,28 @@ type EditorMode = 'create' | 'edit';
 type EditorTab = 'general' | 'team' | 'integrations' | 'vendors' | 'workflows' | 'patterns';
 type ProfileViewTab = 'overview' | 'billing';
 type BusinessOpsProvider = 'attio' | 'stripe';
+type LedgerDrilldownKey =
+  | 'accounts'
+  | 'liquiditySources'
+  | 'taxCodes'
+  | 'journals'
+  | 'pendingProposals'
+  | 'vatPeriods'
+  | 'draftVatReturns'
+  | 'sourceObjects'
+  | 'proposals';
+
+type LedgerDrilldownItemsMap = {
+  accounts: LedgerAccountRecord[];
+  liquiditySources: LedgerLiquiditySourceRecord[];
+  taxCodes: LedgerTaxCodeRecord[];
+  journals: LedgerJournalEntryRecord[];
+  pendingProposals: LedgerJournalProposalRecord[];
+  vatPeriods: LedgerVatPeriodRecord[];
+  draftVatReturns: LedgerVatReturnRecord[];
+  sourceObjects: LedgerSourceObjectRecord[];
+  proposals: LedgerJournalProposalRecord[];
+};
 
 WebBrowser.maybeCompleteAuthSession();
 
@@ -175,6 +219,21 @@ const TRUELAYER_SYNC_OPTIONS = [
 ] as const;
 const TRUELAYER_RENEWAL_PROMPT_DAYS = 14;
 
+function getWorkspaceAuditFeature(access: BusinessAiAccess | null) {
+  return access?.features?.find((row) => row.key === WORKSPACE_AUDIT_FEATURE_KEY) || null;
+}
+
+function isWorkspaceAuditDisabledError(error: unknown): boolean {
+  const statusCode = Number((error as any)?.status || (error as any)?.response?.status || 0);
+  const detail = String(
+    (error as any)?.detail ||
+      (error as any)?.response?.data?.detail ||
+      (error as any)?.message ||
+      ''
+  ).toLowerCase();
+  return (statusCode === 403 && detail.includes('workspace audit')) || detail.includes('workspace audit is disabled');
+}
+
 const MAIL_PROVIDER_META: Record<MailProvider, { label: string; blurb: string; preview: boolean }> = {
   gmail: { label: 'Gmail', blurb: 'Mailbox sync, attachment capture and ingestion triggers', preview: false },
   outlook: { label: 'Outlook', blurb: 'Mailbox sync, attachment capture and ingestion triggers', preview: true },
@@ -209,6 +268,7 @@ const MCP_ITEMS: Array<{ key: McpProvider; label: string; blurb: string; domains
 ];
 
 const PROVIDER_LOGO_URI: Record<string, string> = {
+  stimulir_ledger: 'https://console.stimulir.com/icon-48.png',
   xero: 'https://console.stimulir.com/assets/integrations/xero.svg',
   quickbooks: 'https://console.stimulir.com/assets/integrations/quickbooks.svg',
   free_agent: 'https://console.stimulir.com/assets/integrations/free-agent.svg',
@@ -217,6 +277,71 @@ const PROVIDER_LOGO_URI: Record<string, string> = {
   stripe: 'https://console.stimulir.com/assets/integrations/stripe.svg',
   gmail: 'https://console.stimulir.com/assets/integrations/gmail.svg',
   outlook: 'https://console.stimulir.com/assets/integrations/outlook.svg',
+};
+
+const LEDGER_SECTION_META: Record<
+  LedgerDrilldownKey,
+  {
+    label: string;
+    title: string;
+    emptyText: string;
+    loader: (businessProfileId: string) => Promise<LedgerDrilldownItemsMap[LedgerDrilldownKey]>;
+  }
+> = {
+  accounts: {
+    label: 'Accounts',
+    title: 'Chart of accounts',
+    emptyText: 'No ledger accounts seeded yet.',
+    loader: fetchLedgerAccounts,
+  },
+  liquiditySources: {
+    label: 'Liquidity Sources',
+    title: 'Bank and clearing sources',
+    emptyText: 'No bank or Stripe sources discovered yet.',
+    loader: (businessProfileId) => fetchLedgerLiquiditySources(businessProfileId, { providers: ['truelayer', 'stripe'] }),
+  },
+  taxCodes: {
+    label: 'Tax Codes',
+    title: 'Tax code catalog',
+    emptyText: 'No tax codes seeded yet.',
+    loader: fetchLedgerTaxCodes,
+  },
+  journals: {
+    label: 'Journals',
+    title: 'Posted journals',
+    emptyText: 'No journal entries posted yet.',
+    loader: (businessProfileId) => fetchLedgerJournalEntries(businessProfileId, { limit: 50 }),
+  },
+  pendingProposals: {
+    label: 'Pending Review',
+    title: 'Pending journal proposals',
+    emptyText: 'No pending proposals right now.',
+    loader: (businessProfileId) => fetchLedgerJournalProposals(businessProfileId, { status: 'pending_review' }),
+  },
+  vatPeriods: {
+    label: 'VAT Periods',
+    title: 'VAT periods',
+    emptyText: 'No VAT periods available yet.',
+    loader: fetchLedgerVatPeriods,
+  },
+  draftVatReturns: {
+    label: 'Draft VAT Returns',
+    title: 'Draft VAT returns',
+    emptyText: 'No draft VAT returns yet.',
+    loader: (businessProfileId) => fetchLedgerVatReturns(businessProfileId, { status: 'draft', limit: 50 }),
+  },
+  sourceObjects: {
+    label: 'Source Objects',
+    title: 'Ledger source objects',
+    emptyText: 'No source objects have been ingested yet.',
+    loader: (businessProfileId) => fetchLedgerSourceObjects(businessProfileId, { limit: 50 }),
+  },
+  proposals: {
+    label: 'Proposals',
+    title: 'All journal proposals',
+    emptyText: 'No journal proposals yet.',
+    loader: (businessProfileId) => fetchLedgerJournalProposals(businessProfileId),
+  },
 };
 
 async function openInAppAuthUrl(url: string): Promise<void> {
@@ -1568,6 +1693,16 @@ function BusinessProfileEditorModal({
   const [integrationProviders, setIntegrationProviders] = useState<IntegrationProvider[]>([]);
   const [platformProviderToggles, setPlatformProviderToggles] = useState<Record<string, PlatformProviderToggleState>>({});
   const [accountingIntegrations, setAccountingIntegrations] = useState<IntegrationConnection[]>([]);
+  const [ledgerOverview, setLedgerOverview] = useState<LedgerOverview | null>(null);
+  const [loadingLedgerOverview, setLoadingLedgerOverview] = useState(false);
+  const [togglingLedgerConnection, setTogglingLedgerConnection] = useState(false);
+  const [ledgerExpanded, setLedgerExpanded] = useState(false);
+  const [activeLedgerSection, setActiveLedgerSection] = useState<LedgerDrilldownKey | null>(null);
+  const [loadingLedgerSection, setLoadingLedgerSection] = useState(false);
+  const [ledgerSectionData, setLedgerSectionData] = useState<Partial<LedgerDrilldownItemsMap>>({});
+  const [importingLiquiditySources, setImportingLiquiditySources] = useState(false);
+  const [savingLiquiditySourceId, setSavingLiquiditySourceId] = useState<string | null>(null);
+  const [mappingLiquiditySource, setMappingLiquiditySource] = useState<LedgerLiquiditySourceRecord | null>(null);
   const [businessOpsIntegrations, setBusinessOpsIntegrations] = useState<FinanceOAuthConnection[]>([]);
   const [loadingIntegrations, setLoadingIntegrations] = useState(false);
   const [syncingIntegration, setSyncingIntegration] = useState(false);
@@ -1637,6 +1772,10 @@ function BusinessProfileEditorModal({
       growth_mode: 'timeline',
     });
     setAuditSettingsDirty(false);
+    setLedgerExpanded(false);
+    setActiveLedgerSection(null);
+    setLedgerSectionData({});
+    setMappingLiquiditySource(null);
     setAiWorkspaceAccess(null);
     setTogglingAiWorkspace(null);
     setTogglingAiFeature(null);
@@ -1662,6 +1801,16 @@ function BusinessProfileEditorModal({
     setIntegrationProviders([]);
     setPlatformProviderToggles({});
     setAccountingIntegrations([]);
+    setLedgerOverview(null);
+    setLoadingLedgerOverview(false);
+    setTogglingLedgerConnection(false);
+    setLedgerExpanded(false);
+    setActiveLedgerSection(null);
+    setLoadingLedgerSection(false);
+    setLedgerSectionData({});
+    setImportingLiquiditySources(false);
+    setSavingLiquiditySourceId(null);
+    setMappingLiquiditySource(null);
     setBusinessOpsIntegrations([]);
     setLoadingIntegrations(false);
     setSyncingIntegration(false);
@@ -1725,8 +1874,7 @@ function BusinessProfileEditorModal({
     }
 
     if (activeTab === 'workflows') {
-      void loadAiWorkspaceAccessData();
-      void loadAuditSettingsData();
+      void loadWorkflowTabData();
     }
   }, [activeTab, isCreating, profile?.id, stats, user?.email, user?.id, visible]);
 
@@ -1803,6 +1951,72 @@ function BusinessProfileEditorModal({
       return [];
     } finally {
       setLoadingIntegrations(false);
+    }
+  };
+
+  const loadLedgerOverview = async (): Promise<LedgerOverview | null> => {
+    if (!profile?.id) {
+      setLedgerOverview(null);
+      return null;
+    }
+    if (fixturesEnabled) {
+      const fixtureOverview: LedgerOverview = {
+        connection: {
+          business_profile_id: profile.id,
+          enabled: true,
+          status: 'connected',
+          connected_at: new Date().toISOString(),
+        },
+        summary: {
+          accounts_count: 56,
+          tax_codes_count: 13,
+          source_objects_count: 4,
+          liquidity_sources_count: 2,
+          journal_proposals_count: 3,
+          pending_journal_proposals_count: 2,
+          journal_entries_count: 8,
+          vat_periods_count: 4,
+          draft_vat_returns_count: 1,
+          last_posted_at: new Date().toISOString(),
+        },
+      };
+      setLedgerOverview(fixtureOverview);
+      return fixtureOverview;
+    }
+
+    setLoadingLedgerOverview(true);
+    try {
+      const next = await fetchLedgerOverview(profile.id);
+      setLedgerOverview(next);
+      return next;
+    } catch (error: any) {
+      const message = typeof error?.message === 'string' ? error.message : 'Unable to load Stimulir Ledger';
+      Alert.alert('Unable to load Stimulir Ledger', message);
+      setLedgerOverview(null);
+      return null;
+    } finally {
+      setLoadingLedgerOverview(false);
+    }
+  };
+
+  const loadLedgerSection = async (
+    key: LedgerDrilldownKey,
+    force = false,
+  ): Promise<void> => {
+    if (!profile?.id) return;
+    if (!force && ledgerSectionData[key]) return;
+    setLoadingLedgerSection(true);
+    try {
+      const rows = await LEDGER_SECTION_META[key].loader(profile.id);
+      setLedgerSectionData((prev) => ({
+        ...prev,
+        [key]: rows as LedgerDrilldownItemsMap[typeof key],
+      }));
+    } catch (error: any) {
+      const message = typeof error?.message === 'string' ? error.message : `Unable to load ${LEDGER_SECTION_META[key].label}`;
+      Alert.alert(`Unable to load ${LEDGER_SECTION_META[key].label}`, message);
+    } finally {
+      setLoadingLedgerSection(false);
     }
   };
 
@@ -1951,9 +2165,11 @@ function BusinessProfileEditorModal({
       });
       setAuditSettingsDirty(false);
     } catch (error: any) {
-      const statusCode = Number(error?.status || error?.response?.status || 0);
-      const detail = String(error?.detail || error?.response?.data?.detail || error?.message || '');
-      if (statusCode === 403 && detail.toLowerCase().includes('workspace audit')) {
+      if (isWorkspaceAuditDisabledError(error)) {
+        setAuditSettings({
+          finance_mode: 'timeline',
+          growth_mode: 'timeline',
+        });
         setAuditSettingsDirty(false);
         return;
       }
@@ -2031,6 +2247,20 @@ function BusinessProfileEditorModal({
     }
   };
 
+  const loadWorkflowTabData = async () => {
+    const access = await loadAiWorkspaceAccessData();
+    const workspaceAuditFeature = getWorkspaceAuditFeature(access);
+    if (workspaceAuditFeature && !workspaceAuditFeature.accessible) {
+      setAuditSettings({
+        finance_mode: 'timeline',
+        growth_mode: 'timeline',
+      });
+      setAuditSettingsDirty(false);
+      return;
+    }
+    await loadAuditSettingsData();
+  };
+
   const loadCurrentMemberRole = async () => {
     if (!profile?.id || isCreating) return;
     if (fixturesEnabled) {
@@ -2086,6 +2316,7 @@ function BusinessProfileEditorModal({
   useEffect(() => {
     if (!visible || isCreating || activeTab !== 'integrations' || !profile?.id) return;
     void loadIntegrationData();
+    void loadLedgerOverview();
     void loadBusinessOpsIntegrationData();
     void loadMailIntegrationData();
     void loadMcpIntegrationData();
@@ -2155,10 +2386,19 @@ function BusinessProfileEditorModal({
     return provider.key !== 'truelayer' && source !== 'truelayer' && source !== 'finance_oauth';
   });
 
+  const activeExternalAccountingProvider =
+    accountingProviders.find((provider) =>
+      getProviderIntegrations(provider.key).some((row) => row.status !== 'disconnected')
+    ) || null;
+
   const bankProviders = integrationProviders.filter((provider) => {
     const source = provider.source || 'nango';
     return (provider.key === 'truelayer' || source === 'truelayer') && source !== 'finance_oauth';
   });
+
+  const ledgerLiquidityAccountOptions = (ledgerSectionData.accounts || []).filter(
+    (row) => row.account_type === 'asset' || row.account_type === 'liability'
+  );
 
   const isMailConnectedForCurrentUser = (mailStatus: MailOAuthStatus | null | undefined): boolean => {
     if (!mailStatus) return false;
@@ -2559,6 +2799,576 @@ function BusinessProfileEditorModal({
     ]);
   };
 
+  const handleConnectLedger = async () => {
+    if (!profile?.id) return;
+    if (fixturesEnabled) {
+      setLedgerOverview({
+        connection: {
+          business_profile_id: profile.id,
+          enabled: true,
+          status: 'connected',
+          connected_at: new Date().toISOString(),
+        },
+        summary: {
+          accounts_count: 56,
+          tax_codes_count: 13,
+          source_objects_count: 0,
+          liquidity_sources_count: 0,
+          journal_proposals_count: 0,
+          pending_journal_proposals_count: 0,
+          journal_entries_count: 0,
+          vat_periods_count: 4,
+          draft_vat_returns_count: 0,
+          last_posted_at: null,
+        },
+      });
+      setLedgerExpanded(true);
+      return;
+    }
+    setTogglingLedgerConnection(true);
+    try {
+      await connectLedger(profile.id);
+      const refreshed = await loadLedgerOverview();
+      setLedgerExpanded(Boolean(refreshed?.connection?.enabled));
+      setActiveLedgerSection(null);
+      setLedgerSectionData({});
+      await loadIntegrationData();
+      Alert.alert('Connected', 'Stimulir Ledger is now active for this business.');
+    } catch (error: any) {
+      const message = typeof error?.message === 'string' ? error.message : 'Failed to connect Stimulir Ledger';
+      Alert.alert('Connect failed', message);
+    } finally {
+      setTogglingLedgerConnection(false);
+    }
+  };
+
+  const handleDisconnectLedger = async () => {
+    if (!profile?.id) return;
+    Alert.alert(
+      'Disconnect Stimulir Ledger',
+      'This turns off the business ledger connection but keeps historical ledger data intact.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Disconnect',
+          style: 'destructive',
+          onPress: () => {
+            void (async () => {
+              setTogglingLedgerConnection(true);
+              try {
+                await disconnectLedger(profile.id);
+                const refreshed = await loadLedgerOverview();
+                setLedgerExpanded(Boolean(refreshed?.connection?.enabled) && ledgerExpanded);
+                setActiveLedgerSection(null);
+                await loadIntegrationData();
+                Alert.alert('Disconnected', 'Stimulir Ledger is disconnected for this business.');
+              } catch (error: any) {
+                const message = typeof error?.message === 'string' ? error.message : 'Failed to disconnect Stimulir Ledger';
+                Alert.alert('Disconnect failed', message);
+              } finally {
+                setTogglingLedgerConnection(false);
+              }
+            })();
+          },
+        },
+      ],
+    );
+  };
+
+  const handleOpenLedgerSection = async (key: LedgerDrilldownKey) => {
+    if (activeLedgerSection === key) {
+      setActiveLedgerSection(null);
+      return;
+    }
+    setActiveLedgerSection(key);
+    if (key === 'liquiditySources') {
+      await loadLedgerSection('accounts');
+    }
+    await loadLedgerSection(key);
+  };
+
+  const handleImportLiquiditySources = async () => {
+    if (!profile?.id) return;
+    setImportingLiquiditySources(true);
+    try {
+      await importLedgerLiquiditySources(profile.id, ['truelayer', 'stripe']);
+      await loadLedgerOverview();
+      await loadLedgerSection('accounts', true);
+      await loadLedgerSection('liquiditySources', true);
+      Alert.alert('Imported', 'Bank and Stripe sources were imported into Stimulir Ledger.');
+    } catch (error: any) {
+      const message = typeof error?.message === 'string' ? error.message : 'Failed to import liquidity sources';
+      Alert.alert('Import failed', message);
+    } finally {
+      setImportingLiquiditySources(false);
+    }
+  };
+
+  const handleSaveLiquidityMapping = async (source: LedgerLiquiditySourceRecord, accountId: string) => {
+    if (!profile?.id || !accountId) return;
+    setSavingLiquiditySourceId(source.id);
+    try {
+      await saveLedgerAccountMapping({
+        businessProfileId: profile.id,
+        provider: source.provider,
+        accountId,
+        externalAccountId: source.external_account_id,
+        externalCode: source.external_code,
+        externalName: source.display_name,
+        metadata: {
+          source_kind: source.source_kind,
+          provider_label: source.provider_label,
+        },
+      });
+      setMappingLiquiditySource(null);
+      await loadLedgerOverview();
+      await loadLedgerSection('liquiditySources', true);
+      Alert.alert('Mapped', `${source.display_name} is now linked to a ledger account.`);
+    } catch (error: any) {
+      const message = typeof error?.message === 'string' ? error.message : 'Failed to save liquidity mapping';
+      Alert.alert('Save failed', message);
+    } finally {
+      setSavingLiquiditySourceId(null);
+    }
+  };
+
+  const renderLedgerSectionContent = () => {
+    if (!activeLedgerSection) return null;
+
+    const rows = ledgerSectionData[activeLedgerSection];
+    const meta = LEDGER_SECTION_META[activeLedgerSection];
+
+    if (loadingLedgerSection && !rows) {
+      return <Text style={styles.tabPlaceholderBody}>Loading {meta.label.toLowerCase()}…</Text>;
+    }
+
+    if (!rows || rows.length === 0) {
+      return (
+        <View style={styles.ledgerEmptyState}>
+          <Text style={styles.tabPlaceholderBody}>{meta.emptyText}</Text>
+        </View>
+      );
+    }
+
+    if (activeLedgerSection === 'accounts') {
+      return (
+        <View style={styles.ledgerSectionRows}>
+          {(rows as LedgerAccountRecord[]).map((row) => (
+            <View key={row.id} style={styles.ledgerRowCard}>
+              <View style={styles.ledgerRowHeader}>
+                <View style={styles.ledgerRowText}>
+                  <Text style={styles.ledgerRowTitle}>{row.code} · {row.name}</Text>
+                  <Text style={styles.ledgerRowMeta}>
+                    {row.account_type.replaceAll('_', ' ')}
+                    {row.reporting_group ? ` · ${row.reporting_group}` : ''}
+                    {row.default_tax_code ? ` · ${row.default_tax_code}` : ''}
+                  </Text>
+                </View>
+                <IntegrationChip
+                  label={row.active ? row.normal_balance ? `${row.normal_balance} / active` : 'Active' : 'Inactive'}
+                />
+              </View>
+              {row.conversation_tags?.length ? (
+                <View style={styles.integrationChipRow}>
+                  {row.conversation_tags.slice(0, 6).map((tag) => (
+                    <IntegrationChip key={`${row.id}-${tag}`} label={tag} />
+                  ))}
+                </View>
+              ) : null}
+            </View>
+          ))}
+        </View>
+      );
+    }
+
+    if (activeLedgerSection === 'liquiditySources') {
+      return (
+        <View style={styles.ledgerSectionRows}>
+          {(rows as LedgerLiquiditySourceRecord[]).map((row) => (
+            <View key={row.id} style={styles.ledgerRowCard}>
+              <View style={styles.ledgerRowHeader}>
+                <View style={styles.ledgerRowLead}>
+                  <View style={styles.integrationLogoWrap}>
+                    <ProviderLogo provider={row.provider} />
+                  </View>
+                  <View style={styles.ledgerRowText}>
+                    <Text style={styles.ledgerRowTitle}>{row.display_name}</Text>
+                    <Text style={styles.ledgerRowMeta}>
+                      {row.provider_label || titleCase(row.provider)}
+                      {row.currency ? ` · ${row.currency}` : ''}
+                      {row.external_account_id ? ` · ${row.external_account_id}` : ''}
+                    </Text>
+                    <Text style={styles.ledgerRowHint}>
+                      {row.mapped_account_code && row.mapped_account_name
+                        ? `Mapped to ${row.mapped_account_code} · ${row.mapped_account_name}`
+                        : row.suggested_account_code && row.suggested_account_name
+                          ? `Suggested ${row.suggested_account_code} · ${row.suggested_account_name}`
+                          : 'Not linked to a ledger account yet'}
+                    </Text>
+                  </View>
+                </View>
+                <IntegrationChip label={row.connection_status || 'active'} />
+              </View>
+              <TouchableOpacity
+                style={[
+                  styles.ledgerSelectBtn,
+                  savingLiquiditySourceId === row.id && styles.ledgerSelectBtnDisabled,
+                ]}
+                onPress={() => setMappingLiquiditySource(row)}
+                disabled={savingLiquiditySourceId === row.id || ledgerLiquidityAccountOptions.length === 0}
+              >
+                <Text
+                  style={[
+                    styles.ledgerSelectBtnText,
+                    !row.mapped_account_id && styles.ledgerSelectBtnTextPlaceholder,
+                  ]}
+                >
+                  {row.mapped_account_code && row.mapped_account_name
+                    ? `${row.mapped_account_code} · ${row.mapped_account_name}`
+                    : 'Select ledger account'}
+                </Text>
+                <Icon name="chevron-right" size={14} color={colors.mutedForeground} />
+              </TouchableOpacity>
+            </View>
+          ))}
+        </View>
+      );
+    }
+
+    if (activeLedgerSection === 'taxCodes') {
+      return (
+        <View style={styles.ledgerSectionRows}>
+          {(rows as LedgerTaxCodeRecord[]).map((row) => (
+            <View key={row.id} style={styles.ledgerRowCard}>
+              <View style={styles.ledgerRowHeader}>
+                <View style={styles.ledgerRowText}>
+                  <Text style={styles.ledgerRowTitle}>{row.code} · {row.name}</Text>
+                  <Text style={styles.ledgerRowMeta}>
+                    {row.treatment_kind.replaceAll('_', ' ')} · {row.direction} · {row.regime}
+                  </Text>
+                  <Text style={styles.ledgerRowHint}>
+                    {row.price_basis ? `${row.price_basis} pricing` : 'exclusive pricing'}
+                    {row.review_required ? ' · review required' : ''}
+                  </Text>
+                </View>
+                <IntegrationChip label={`${formatLedgerPercent(row.rate)}%`} />
+              </View>
+              {row.box_mapping && Object.keys(row.box_mapping).length > 0 ? (
+                <View style={styles.integrationChipRow}>
+                  {Object.entries(row.box_mapping).map(([box, source]) => (
+                    <IntegrationChip key={`${row.id}-${box}`} label={`${box}: ${String(source)}`} />
+                  ))}
+                </View>
+              ) : null}
+            </View>
+          ))}
+        </View>
+      );
+    }
+
+    if (activeLedgerSection === 'journals') {
+      return (
+        <View style={styles.ledgerSectionRows}>
+          {(rows as LedgerJournalEntryRecord[]).map((row) => (
+            <View key={row.id} style={styles.ledgerRowCard}>
+              <View style={styles.ledgerRowHeader}>
+                <View style={styles.ledgerRowText}>
+                  <Text style={styles.ledgerRowTitle}>{row.memo || 'Journal entry'}</Text>
+                  <Text style={styles.ledgerRowMeta}>
+                    {formatLedgerDate(row.entry_date)}
+                    {row.line_count ? ` · ${row.line_count} lines` : ''}
+                    {row.reversal_of_id ? ' · reversal' : ''}
+                  </Text>
+                </View>
+                <View style={styles.ledgerAmountWrap}>
+                  <Text style={styles.ledgerAmountValue}>{formatLedgerAmount(row.debit_total, row.currency)}</Text>
+                  <Text style={styles.ledgerAmountMeta}>Cr {formatLedgerAmount(row.credit_total, row.currency)}</Text>
+                </View>
+              </View>
+            </View>
+          ))}
+        </View>
+      );
+    }
+
+    if (activeLedgerSection === 'pendingProposals' || activeLedgerSection === 'proposals') {
+      return (
+        <View style={styles.ledgerSectionRows}>
+          {(rows as LedgerJournalProposalRecord[]).map((row) => (
+            <View key={row.id} style={styles.ledgerRowCard}>
+              <View style={styles.ledgerRowHeader}>
+                <View style={styles.ledgerRowText}>
+                  <Text style={styles.ledgerRowTitle}>{row.summary}</Text>
+                  <Text style={styles.ledgerRowMeta}>
+                    {row.provider || 'internal'}
+                    {row.created_at ? ` · ${formatLedgerDate(row.created_at)}` : ''}
+                    {Number.isFinite(row.confidence_score)
+                      ? ` · ${(row.confidence_score * 100).toFixed(0)}% confidence`
+                      : ''}
+                  </Text>
+                </View>
+                <View style={styles.ledgerAmountWrap}>
+                  <IntegrationChip label={row.status.replaceAll('_', ' ')} />
+                  <Text style={styles.ledgerAmountMeta}>{formatLedgerAmount(row.gross_amount, row.currency)}</Text>
+                </View>
+              </View>
+            </View>
+          ))}
+        </View>
+      );
+    }
+
+    if (activeLedgerSection === 'vatPeriods') {
+      return (
+        <View style={styles.ledgerSectionRows}>
+          {(rows as LedgerVatPeriodRecord[]).map((row) => (
+            <View key={row.id} style={styles.ledgerRowCard}>
+              <View style={styles.ledgerRowHeader}>
+                <View style={styles.ledgerRowText}>
+                  <Text style={styles.ledgerRowTitle}>
+                    {formatLedgerDate(row.start_date)} to {formatLedgerDate(row.end_date)}
+                  </Text>
+                  <Text style={styles.ledgerRowMeta}>
+                    Due {formatLedgerDate(row.due_date)} · {row.regime}
+                  </Text>
+                </View>
+                <IntegrationChip label={row.status.replaceAll('_', ' ')} />
+              </View>
+            </View>
+          ))}
+        </View>
+      );
+    }
+
+    if (activeLedgerSection === 'draftVatReturns') {
+      return (
+        <View style={styles.ledgerSectionRows}>
+          {(rows as LedgerVatReturnRecord[]).map((row) => {
+            const summary = (row.summary || {}) as { boxes?: Record<string, number> };
+            const box1 = Number(summary.boxes?.['1'] ?? 0);
+            const box4 = Number(summary.boxes?.['4'] ?? 0);
+            const box5 = Number(summary.boxes?.['5'] ?? 0);
+            return (
+              <View key={row.id} style={styles.ledgerRowCard}>
+                <View style={styles.ledgerRowHeader}>
+                  <View style={styles.ledgerRowText}>
+                    <Text style={styles.ledgerRowTitle}>VAT return {row.tax_period_id.slice(0, 8)}</Text>
+                    <Text style={styles.ledgerRowMeta}>
+                      Created {formatLedgerDate(row.created_at)}
+                      {row.approved_at ? ` · approved ${formatLedgerDate(row.approved_at)}` : ''}
+                    </Text>
+                  </View>
+                  <IntegrationChip label={row.status.replaceAll('_', ' ')} />
+                </View>
+                <View style={styles.ledgerBoxGrid}>
+                  <Text style={styles.ledgerBoxText}>Box 1: {formatLedgerAmount(box1)}</Text>
+                  <Text style={styles.ledgerBoxText}>Box 4: {formatLedgerAmount(box4)}</Text>
+                  <Text style={styles.ledgerBoxText}>Box 5: {formatLedgerAmount(box5)}</Text>
+                </View>
+              </View>
+            );
+          })}
+        </View>
+      );
+    }
+
+    if (activeLedgerSection === 'sourceObjects') {
+      return (
+        <View style={styles.ledgerSectionRows}>
+          {(rows as LedgerSourceObjectRecord[]).map((row) => (
+            <View key={row.id} style={styles.ledgerRowCard}>
+              <View style={styles.ledgerRowHeader}>
+                <View style={styles.ledgerRowText}>
+                  <Text style={styles.ledgerRowTitle}>{row.description || `${row.provider} ${row.object_type}`}</Text>
+                  <Text style={styles.ledgerRowMeta}>
+                    {row.provider} · {row.object_type} · {row.external_id}
+                  </Text>
+                </View>
+                <View style={styles.ledgerAmountWrap}>
+                  <Text style={styles.ledgerAmountValue}>{formatLedgerAmount(row.amount, row.currency)}</Text>
+                  <Text style={styles.ledgerAmountMeta}>
+                    Seen {formatLedgerDate(row.observed_at || row.provider_updated_at)}
+                  </Text>
+                </View>
+              </View>
+            </View>
+          ))}
+        </View>
+      );
+    }
+
+    return null;
+  };
+
+  const renderLedgerCard = () => {
+    const connection = ledgerOverview?.connection;
+    const summary = ledgerOverview?.summary;
+    const isConnected = Boolean(connection?.enabled);
+    const status = isConnected
+      ? { label: 'Connected', dotColor: colors.success }
+      : { label: 'Disconnected', dotColor: colors.mutedForeground };
+    const metrics: Array<{ key: LedgerDrilldownKey; label: string; value: number }> = [
+      { key: 'accounts', label: 'Accounts', value: summary?.accounts_count ?? 0 },
+      { key: 'liquiditySources', label: 'Liquidity Sources', value: summary?.liquidity_sources_count ?? 0 },
+      { key: 'taxCodes', label: 'Tax Codes', value: summary?.tax_codes_count ?? 0 },
+      { key: 'journals', label: 'Journals', value: summary?.journal_entries_count ?? 0 },
+      { key: 'pendingProposals', label: 'Pending Review', value: summary?.pending_journal_proposals_count ?? 0 },
+      { key: 'vatPeriods', label: 'VAT Periods', value: summary?.vat_periods_count ?? 0 },
+      { key: 'draftVatReturns', label: 'Draft VAT Returns', value: summary?.draft_vat_returns_count ?? 0 },
+      { key: 'sourceObjects', label: 'Source Objects', value: summary?.source_objects_count ?? 0 },
+      { key: 'proposals', label: 'Proposals', value: summary?.journal_proposals_count ?? 0 },
+    ];
+
+    return (
+      <View style={[styles.integrationProviderCard, isConnected && styles.integrationProviderCardCurrent]}>
+        <View style={styles.integrationProviderTopRow}>
+          <View style={styles.integrationLogoWrap}>
+            <ProviderLogo provider="stimulir_ledger" />
+          </View>
+          <View style={styles.integrationProviderMain}>
+            <View style={styles.integrationProviderTitleRow}>
+              <Text style={styles.integrationProviderName}>Stimulir Ledger</Text>
+              <View style={[styles.integrationStatusDot, { backgroundColor: status.dotColor }]} />
+              <View style={styles.integrationPreviewBadge}>
+                <Text style={styles.integrationPreviewBadgeText}>Internal</Text>
+              </View>
+            </View>
+            <Text style={styles.integrationProviderBlurb}>
+              Internal chart of accounts, VAT workflow, journal proposals, and ledger reporting.
+            </Text>
+            {isConnected && connection?.connected_at ? (
+              <Text style={styles.integrationSubtleText}>
+                Connected {new Date(connection.connected_at).toLocaleDateString()}
+              </Text>
+            ) : null}
+          </View>
+        </View>
+
+        <View style={styles.integrationChipRow}>
+          <IntegrationChip label="finance" />
+          <IntegrationChip label="source: stimulir" />
+          <IntegrationChip label="business scope" />
+          <IntegrationChip label={status.label} />
+          {isConnected && summary?.last_posted_at ? (
+            <IntegrationChip
+              label={`Last journal ${new Date(summary.last_posted_at).toLocaleDateString()}`}
+              icon="clock"
+            />
+          ) : null}
+        </View>
+
+        <View style={styles.integrationActionsWrap}>
+          {isConnected ? (
+            <>
+              <TouchableOpacity
+                style={[styles.integrationActionBtn, styles.integrationActionBtnGhost]}
+                onPress={() => setLedgerExpanded((current) => !current)}
+                disabled={togglingLedgerConnection}
+              >
+                <Text style={styles.integrationActionGhostText}>{ledgerExpanded ? 'Hide details' : 'Details'}</Text>
+                <Icon
+                  name={ledgerExpanded ? 'chevron-down' : 'chevron-right'}
+                  size={13}
+                  color={colors.foreground}
+                />
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[styles.integrationActionBtn, styles.integrationActionBtnGhost]}
+                onPress={() => void handleDisconnectLedger()}
+                disabled={togglingLedgerConnection}
+              >
+                <Icon name="link-off" size={13} color={colors.mutedForeground} />
+                <Text style={styles.integrationActionGhostText}>
+                  {togglingLedgerConnection ? 'Disconnecting…' : 'Disconnect'}
+                </Text>
+              </TouchableOpacity>
+            </>
+          ) : (
+            <TouchableOpacity
+              style={[styles.integrationActionBtn, styles.integrationActionBtnPrimary]}
+              onPress={() => void handleConnectLedger()}
+              disabled={togglingLedgerConnection}
+            >
+              <Text style={styles.integrationActionPrimaryText}>
+                {togglingLedgerConnection ? 'Connecting…' : 'Connect'}
+              </Text>
+            </TouchableOpacity>
+          )}
+        </View>
+
+        {isConnected && ledgerExpanded ? (
+          <View style={styles.ledgerDetailsWrap}>
+            <View style={styles.ledgerMetricGrid}>
+              {metrics.map((metric) => (
+                <TouchableOpacity
+                  key={metric.key}
+                  style={[
+                    styles.ledgerMetricTile,
+                    activeLedgerSection === metric.key && styles.ledgerMetricTileActive,
+                  ]}
+                  onPress={() => void handleOpenLedgerSection(metric.key)}
+                >
+                  <View style={styles.ledgerMetricHeader}>
+                    <Text style={styles.ledgerMetricLabel}>{metric.label}</Text>
+                    <Icon
+                      name={activeLedgerSection === metric.key ? 'chevron-down' : 'chevron-right'}
+                      size={13}
+                      color={colors.mutedForeground}
+                    />
+                  </View>
+                  <Text style={styles.ledgerMetricValue}>{metric.value}</Text>
+                </TouchableOpacity>
+              ))}
+            </View>
+
+            <View style={styles.ledgerStatusNote}>
+              <Text style={styles.tabPlaceholderBody}>
+                Ledger is active for this business. External accounting providers stay visible for reference, but new accounting connections are locked until you disconnect Stimulir Ledger.
+              </Text>
+            </View>
+
+            {activeLedgerSection ? (
+              <View style={styles.ledgerSectionCard}>
+                <View style={styles.ledgerSectionHeader}>
+                  <View style={styles.ledgerSectionHeaderText}>
+                    <Text style={styles.inlineSectionTitle}>{LEDGER_SECTION_META[activeLedgerSection].title}</Text>
+                    <Text style={styles.tabPlaceholderBody}>
+                      {activeLedgerSection === 'liquiditySources'
+                        ? 'Discover linked bank and Stripe sources, then map them onto ledger cash and clearing accounts.'
+                        : 'Seeded ledger records for this business profile.'}
+                    </Text>
+                  </View>
+                  <View style={styles.ledgerSectionHeaderActions}>
+                    {activeLedgerSection === 'liquiditySources' ? (
+                      <TouchableOpacity
+                        style={[styles.integrationActionBtn, styles.integrationActionBtnGhost]}
+                        onPress={() => void handleImportLiquiditySources()}
+                        disabled={importingLiquiditySources}
+                      >
+                        <Text style={styles.integrationActionGhostText}>
+                          {importingLiquiditySources ? 'Importing…' : 'Import sources'}
+                        </Text>
+                      </TouchableOpacity>
+                    ) : null}
+                    <TouchableOpacity
+                      style={[styles.integrationActionBtn, styles.integrationActionBtnGhost]}
+                      onPress={() => void loadLedgerSection(activeLedgerSection, true)}
+                      disabled={loadingLedgerSection}
+                    >
+                      <Icon name="refresh-cw" size={13} color={colors.foreground} />
+                      <Text style={styles.integrationActionGhostText}>Refresh</Text>
+                    </TouchableOpacity>
+                  </View>
+                </View>
+                {renderLedgerSectionContent()}
+              </View>
+            ) : null}
+          </View>
+        ) : null}
+      </View>
+    );
+  };
+
   const mcpStatusLabel = (row?: EngineeringIntegrationConfig | null) => {
     if (isMcpConnectedRow(row)) return 'Connected';
     if (row?.last_error) return 'Error';
@@ -2634,8 +3444,7 @@ function BusinessProfileEditorModal({
   const ownerManagedAiFeatures = (aiWorkspaceAccess?.features || []).filter((row) =>
     Boolean(row.business_admin_toggleable)
   );
-  const workspaceAuditFeature =
-    aiWorkspaceAccess?.features?.find((row) => row.key === WORKSPACE_AUDIT_FEATURE_KEY) || null;
+  const workspaceAuditFeature = getWorkspaceAuditFeature(aiWorkspaceAccess);
   const isWorkspaceAuditAccessible = workspaceAuditFeature ? workspaceAuditFeature.accessible : true;
   const canEditAuditSettings =
     normalizedMemberRole === 'owner' ||
@@ -3138,13 +3947,15 @@ function BusinessProfileEditorModal({
                 <View style={styles.inlineSection}>
                   <Text style={styles.inlineSectionTitle}>Accounting Integrations</Text>
                   <Text style={styles.tabPlaceholderBody}>
-                    Accounting software connections for this business profile.
+                    Stimulir Ledger is business-scoped. When it is connected, external accounting providers stay visible for reference and new accounting connections are locked.
                   </Text>
 
-                  {loadingIntegrations ? (
-                    <Text style={styles.tabPlaceholderBody}>Loading integrations...</Text>
-                  ) : (
-                    <View style={styles.integrationCardsStack}>
+                  <View style={styles.integrationCardsStack}>
+                    {renderLedgerCard()}
+                    {loadingIntegrations ? (
+                      <Text style={styles.tabPlaceholderBody}>Loading integrations...</Text>
+                    ) : (
+                      <>
                       {accountingProviders.map((provider) => {
                         const providerIntegrations = getProviderIntegrations(provider.key);
                         const providerIntegration = providerIntegrations[0] || null;
@@ -3153,16 +3964,33 @@ function BusinessProfileEditorModal({
                         const superadminOnly = Boolean(provider.superadmin_only);
                         const canUseProvider = !superadminOnly || isOverlord;
                         const providerEnabled = Boolean(provider.available) && canUseProvider;
+                        const ledgerConnected = Boolean(ledgerOverview?.connection?.enabled);
+                        const ledgerLocksProvider = ledgerConnected;
+                        const lockedByActiveAccountingProvider =
+                          !isCurrent &&
+                          Boolean(activeExternalAccountingProvider && activeExternalAccountingProvider.key !== provider.key);
                         const status = providerEnabled
-                          ? getAccountingProviderStatus(providerIntegrations)
+                          ? ledgerLocksProvider && !providerIntegration
+                            ? { label: 'Managed by Ledger', dotColor: colors.primary }
+                            : lockedByActiveAccountingProvider
+                              ? {
+                                  label: `Using ${activeExternalAccountingProvider?.display_name || 'another provider'}`,
+                                  dotColor: colors.primary,
+                                }
+                              : getAccountingProviderStatus(providerIntegrations)
                           : {
                               label: superadminOnly && !isOverlord ? 'Superadmin only' : 'Disabled',
                               dotColor: colors.mutedForeground,
                             };
                         const providerSource = provider.source || 'nango';
                         const isNango = providerSource === 'nango';
-                        const canConnect = Boolean(providerEnabled && !providerIntegration);
-                        const canSync = Boolean(providerIntegration?.status === 'active');
+                        const canConnect = Boolean(
+                          providerEnabled &&
+                          !ledgerLocksProvider &&
+                          !lockedByActiveAccountingProvider &&
+                          !providerIntegration
+                        );
+                        const canSync = Boolean(providerIntegration?.status === 'active' && !ledgerLocksProvider);
                         const ownerEmail = String(providerIntegration?.owner_email || '').trim();
 
                         return (
@@ -3171,7 +3999,6 @@ function BusinessProfileEditorModal({
                             style={[
                               styles.integrationProviderCard,
                               isCurrent && styles.integrationProviderCardCurrent,
-                              isPreview && !isCurrent && styles.integrationProviderCardPreview,
                             ]}
                           >
                             <View style={styles.integrationProviderTopRow}>
@@ -3213,6 +4040,7 @@ function BusinessProfileEditorModal({
                             <View style={styles.integrationChipRow}>
                               <IntegrationChip label="finance" />
                               <IntegrationChip label={`source: ${providerSource === 'tool_accounting' ? 'tool' : providerSource}`} />
+                              <IntegrationChip label="user scope" />
                               <IntegrationChip label={status.label} />
                             </View>
 
@@ -3288,7 +4116,15 @@ function BusinessProfileEditorModal({
                                   disabled
                                 >
                                   <Text style={styles.integrationActionDisabledText}>
-                                    {superadminOnly && !isOverlord ? 'Superadmin only' : provider.available ? 'Connect' : 'Disabled'}
+                                    {superadminOnly && !isOverlord
+                                      ? 'Superadmin only'
+                                      : ledgerLocksProvider
+                                        ? 'Managed by Ledger'
+                                        : lockedByActiveAccountingProvider
+                                          ? `Using ${activeExternalAccountingProvider?.display_name || 'another provider'}`
+                                          : provider.available
+                                            ? 'Connect'
+                                            : 'Disabled'}
                                   </Text>
                                 </TouchableOpacity>
                               )}
@@ -3296,8 +4132,9 @@ function BusinessProfileEditorModal({
                           </View>
                         );
                       })}
-                    </View>
-                  )}
+                      </>
+                    )}
+                  </View>
                 </View>
 
                 <View style={styles.inlineSection}>
@@ -4165,6 +5002,18 @@ function BusinessProfileEditorModal({
         onSelect={(value) => setCompanySize(value)}
         onClose={() => setOptionPicker(null)}
       />
+
+      <LedgerAccountPicker
+        visible={Boolean(mappingLiquiditySource)}
+        source={mappingLiquiditySource}
+        options={ledgerLiquidityAccountOptions}
+        saving={Boolean(mappingLiquiditySource && savingLiquiditySourceId === mappingLiquiditySource.id)}
+        onSelect={(accountId) => {
+          if (!mappingLiquiditySource) return;
+          void handleSaveLiquidityMapping(mappingLiquiditySource, accountId);
+        }}
+        onClose={() => setMappingLiquiditySource(null)}
+      />
     </Modal>
   );
 }
@@ -4217,6 +5066,81 @@ function OptionPicker({
       </Pressable>
     </Modal>
   );
+}
+
+function LedgerAccountPicker({
+  visible,
+  source,
+  options,
+  saving,
+  onSelect,
+  onClose,
+}: {
+  visible: boolean;
+  source: LedgerLiquiditySourceRecord | null;
+  options: LedgerAccountRecord[];
+  saving: boolean;
+  onSelect: (accountId: string) => void;
+  onClose: () => void;
+}) {
+  if (!visible || !source) return null;
+
+  return (
+    <Modal visible transparent animationType="fade" onRequestClose={onClose}>
+      <Pressable style={styles.optionBackdrop} onPress={onClose}>
+        <Pressable style={styles.optionCard} onPress={(event) => event.stopPropagation()}>
+          <Text style={styles.optionTitle}>Link ledger account</Text>
+          <Text style={styles.optionSubtitle}>{source.display_name}</Text>
+          <ScrollView style={styles.ledgerPickerList} contentContainerStyle={styles.ledgerPickerListContent}>
+            {options.map((option) => {
+              const active = option.id === source.mapped_account_id;
+              return (
+                <TouchableOpacity
+                  key={option.id}
+                  style={[styles.optionRow, active && styles.optionRowActive]}
+                  onPress={() => onSelect(option.id)}
+                  disabled={saving}
+                >
+                  <View style={styles.optionRowTextWrap}>
+                    <Text style={[styles.optionRowText, active && styles.optionRowTextActive]}>
+                      {option.code} · {option.name}
+                    </Text>
+                    <Text style={styles.optionRowSubtext}>
+                      {option.account_type.replaceAll('_', ' ')}
+                      {option.reporting_group ? ` · ${option.reporting_group}` : ''}
+                    </Text>
+                  </View>
+                  {active ? <Icon name="check" size={14} color={colors.foreground} /> : null}
+                </TouchableOpacity>
+              );
+            })}
+          </ScrollView>
+        </Pressable>
+      </Pressable>
+    </Modal>
+  );
+}
+
+function formatLedgerDate(value?: string | null): string {
+  if (!value) return '—';
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) return '—';
+  return parsed.toLocaleDateString();
+}
+
+function formatLedgerAmount(value?: number | null, currency?: string | null): string {
+  const amount = Number(value ?? 0);
+  return new Intl.NumberFormat('en-GB', {
+    style: 'currency',
+    currency: currency || 'GBP',
+    maximumFractionDigits: 2,
+  }).format(amount);
+}
+
+function formatLedgerPercent(value?: number | null): string {
+  const rate = Number(value ?? 0);
+  const normalized = rate <= 1 ? rate * 100 : rate;
+  return normalized.toFixed(2);
 }
 
 function IntegrationChip({
@@ -5515,7 +6439,7 @@ const styles = StyleSheet.create({
     backgroundColor: colors.accent,
   },
   integrationProviderCardPreview: {
-    opacity: 0.72,
+    borderColor: colors.infoBorder,
   },
   integrationProviderTopRow: {
     flexDirection: 'row',
@@ -5737,6 +6661,185 @@ const styles = StyleSheet.create({
     fontSize: 12,
     lineHeight: 16,
   },
+  ledgerDetailsWrap: {
+    borderTopWidth: 1,
+    borderTopColor: colors.border,
+    paddingTop: spacing.sm,
+    gap: spacing.sm,
+  },
+  ledgerMetricGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: spacing.sm,
+  },
+  ledgerMetricTile: {
+    width: '47%',
+    minHeight: 76,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: radii.sm,
+    backgroundColor: colors.secondarySoft,
+    padding: spacing.sm,
+    gap: spacing.xs,
+  },
+  ledgerMetricTileActive: {
+    borderColor: colors.primary,
+    backgroundColor: colors.accent,
+  },
+  ledgerMetricHeader: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    justifyContent: 'space-between',
+    gap: spacing.xs,
+  },
+  ledgerMetricLabel: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    fontSize: 10,
+    lineHeight: 12,
+    fontWeight: '700',
+    letterSpacing: 0.6,
+    textTransform: 'uppercase',
+    flex: 1,
+  },
+  ledgerMetricValue: {
+    ...typography.h3,
+    color: colors.foreground,
+    fontSize: 18,
+    lineHeight: 22,
+  },
+  ledgerStatusNote: {
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: radii.sm,
+    backgroundColor: colors.secondarySoft,
+    padding: spacing.sm,
+  },
+  ledgerSectionCard: {
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: radii.sm,
+    backgroundColor: colors.card,
+    padding: spacing.sm,
+    gap: spacing.sm,
+  },
+  ledgerSectionHeader: {
+    gap: spacing.sm,
+  },
+  ledgerSectionHeaderText: {
+    gap: spacing.xs,
+  },
+  ledgerSectionHeaderActions: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: spacing.xs,
+  },
+  ledgerSectionRows: {
+    gap: spacing.sm,
+  },
+  ledgerRowCard: {
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: radii.sm,
+    backgroundColor: colors.secondarySoft,
+    padding: spacing.sm,
+    gap: spacing.sm,
+  },
+  ledgerRowHeader: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+  },
+  ledgerRowLead: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: spacing.sm,
+    flex: 1,
+  },
+  ledgerRowText: {
+    flex: 1,
+    gap: 2,
+  },
+  ledgerRowTitle: {
+    ...typography.bodyStrong,
+    color: colors.foreground,
+    fontSize: 13,
+    lineHeight: 18,
+  },
+  ledgerRowMeta: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    fontSize: 11,
+    lineHeight: 14,
+  },
+  ledgerRowHint: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    fontSize: 11,
+    lineHeight: 14,
+    fontWeight: '500',
+  },
+  ledgerSelectBtn: {
+    minHeight: 36,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: radii.sm,
+    backgroundColor: colors.card,
+    paddingHorizontal: spacing.sm,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+  },
+  ledgerSelectBtnDisabled: {
+    opacity: 0.6,
+  },
+  ledgerSelectBtnText: {
+    ...typography.body,
+    color: colors.foreground,
+    flex: 1,
+  },
+  ledgerSelectBtnTextPlaceholder: {
+    color: colors.mutedForeground,
+  },
+  ledgerAmountWrap: {
+    alignItems: 'flex-end',
+    gap: 2,
+  },
+  ledgerAmountValue: {
+    ...typography.bodyStrong,
+    color: colors.foreground,
+    fontSize: 13,
+    lineHeight: 18,
+  },
+  ledgerAmountMeta: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    fontSize: 11,
+    lineHeight: 14,
+    textAlign: 'right',
+  },
+  ledgerBoxGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: spacing.sm,
+  },
+  ledgerBoxText: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    fontSize: 11,
+    lineHeight: 14,
+    minWidth: 88,
+  },
+  ledgerEmptyState: {
+    borderWidth: 1,
+    borderStyle: 'dashed',
+    borderColor: colors.border,
+    borderRadius: radii.sm,
+    backgroundColor: colors.secondarySoft,
+    padding: spacing.sm,
+  },
   integrationFootnote: {
     ...typography.caption,
     color: colors.mutedForeground,
@@ -5936,6 +7039,12 @@ const styles = StyleSheet.create({
     ...typography.bodyStrong,
     color: colors.foreground,
   },
+  optionSubtitle: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    paddingHorizontal: spacing.md,
+    paddingBottom: spacing.xs,
+  },
   optionCloseBtn: {
     width: 26,
     height: 26,
@@ -5968,7 +7077,24 @@ const styles = StyleSheet.create({
     ...typography.body,
     color: colors.foreground,
   },
+  optionRowTextWrap: {
+    flex: 1,
+    gap: 2,
+  },
+  optionRowSubtext: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    fontSize: 11,
+    lineHeight: 14,
+  },
   optionRowTextActive: {
     fontWeight: '700',
+  },
+  ledgerPickerList: {
+    maxHeight: 360,
+  },
+  ledgerPickerListContent: {
+    padding: spacing.sm,
+    gap: spacing.xs,
   },
 });

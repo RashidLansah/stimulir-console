@@ -949,20 +949,7 @@ async def bookkeep_reconciliation(ctx, step):
                 "steps_completed": step.get_completed_steps(),
             }
 
-        if completion_gate not in {"browser_verification", "api"} and verification.get("verified"):
-            completion_gate = "json"
-            completion_gate_reason = "json_contract_verified"
-            await _emit_trace(
-                task_id,
-                ds.DurableSessionEventTypes.RECONCILIATION_GATE_PASSED,
-                {
-                    "gate": "json",
-                    "amount_ok": True,
-                    "vendor_ok": bool(reconciliation_result.get("vendor_entered") or reconciliation_result.get("account_code_entered")),
-                    "final_url": (reconciliation_result.get("evidence") or {}).get("final_url") if isinstance(reconciliation_result.get("evidence"), dict) else None,
-                },
-            )
-        elif completion_gate not in {"browser_verification", "json", "api"}:
+        if completion_gate not in {"browser_verification", "api"}:
             # Step 4b: Evidence-based approval fallback (deterministic, no LLM)
             evidence_verification = await step.run(
                 "verify-reconciliation-evidence",
@@ -999,7 +986,7 @@ async def bookkeep_reconciliation(ctx, step):
 
         # If both gates failed and we have an error, propagate it now so Choreo retries
         # (or we escalate after max attempts).
-        if completion_gate not in {"api", "browser_verification", "json", "evidence"} and reconciliation_result.get("error"):
+        if completion_gate not in {"api", "browser_verification", "evidence"} and reconciliation_result.get("error"):
             raise RuntimeError(f"Bank reconciliation failed: {reconciliation_result['error']}")
 
         # Step 5: Capture recording
@@ -1009,7 +996,7 @@ async def bookkeep_reconciliation(ctx, step):
         )
 
         # Step 6: Complete or fail task
-        if completion_gate in {"api", "browser_verification", "json", "evidence"}:
+        if completion_gate in {"api", "browser_verification", "evidence"}:
             completion_payload = dict(reconciliation_result) if isinstance(reconciliation_result, dict) else {}
             completion_payload.pop("_storage_state", None)
             completion_payload["completion_gate"] = completion_gate
@@ -2296,7 +2283,7 @@ async def _verify_reconciliation(task_data: Dict[str, Any], result: Dict[str, An
     # For match/find_and_match/already_reconciled, these fields are optional since
     # the agent selects a pre-existing match rather than filling a form.
     method = str(result.get("method", "")).strip().lower()
-    methods_without_manual_entry = {"match", "find_and_match", "already_reconciled", "inferred_success_missing_output"}
+    methods_without_manual_entry = {"match", "find_and_match", "already_reconciled"}
     if method not in methods_without_manual_entry:
         if not result.get("vendor_entered") and not result.get("account_code_entered"):
             return {
@@ -2397,92 +2384,6 @@ def _summarize_evidence(evidence: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def _infer_history_already_reconciled(
-    task_data: Dict[str, Any],
-    result: Dict[str, Any],
-) -> Dict[str, Any] | None:
-    """Strict deterministic fallback when structured evidence is missing."""
-    history = result.get("history")
-    if not isinstance(history, list) or not history:
-        return None
-
-    descriptions = [
-        str(step.get("description") or "")
-        for step in history
-        if isinstance(step, dict) and str(step.get("description") or "").strip()
-    ]
-    if not descriptions:
-        return None
-    latest_desc = descriptions[-1].lower()
-    # Ignore verbose browser state dumps appended to some history lines.
-    if "<browser_state>" in latest_desc:
-        latest_desc = latest_desc.split("<browser_state>", 1)[0]
-
-    has_reconciled_statement = (
-        ("already reconciled" in latest_desc and ("found" in latest_desc or "verdict: success" in latest_desc))
-        or "already listed as reconciled" in latest_desc
-        or "it is indeed already done" in latest_desc
-    )
-    if not has_reconciled_statement:
-        return None
-
-    negative_markers = (
-        "not reconciled",
-        "unable to reconcile",
-        "failed to reconcile",
-        "could not reconcile",
-        "could not find transaction",
-        "transaction not found",
-        "reconciliation failed",
-    )
-    if any(marker in latest_desc for marker in negative_markers):
-        return None
-
-    page_signal = "reconciled transactions page" in latest_desc or "reconciled transactions" in latest_desc
-    final_url = _extract_last_url(history, result.get("evidence")) or None
-    if isinstance(final_url, str):
-        # Guard against malformed URL fields that include serialized step text.
-        normalized_url = final_url.replace("\\n", "\n").splitlines()[0].strip()
-        final_url = normalized_url.split(" ", 1)[0]
-    url_ok = bool(final_url and "go.xero.com" in final_url)
-    if not (page_signal or url_ok):
-        return None
-
-    extracted = task_data.get("extracted_data")
-    extracted = extracted if isinstance(extracted, dict) else {}
-    expected_vendor = str(
-        extracted.get("contact_name")
-        or extracted.get("vendor_name")
-        or extracted.get("vendor")
-        or extracted.get("payee")
-        or ""
-    ).strip().lower()
-    vendor_ok = True
-    if expected_vendor:
-        vendor_ok = expected_vendor in latest_desc
-
-    expected_amount_raw = extracted.get("amount")
-    amount_ok = True
-    if expected_amount_raw is not None:
-        try:
-            expected_amount = float(expected_amount_raw)
-            amount_token = f"{expected_amount:.2f}"
-            amount_ok = amount_token in latest_desc.replace(",", "")
-        except (TypeError, ValueError):
-            amount_ok = True
-
-    if not (vendor_ok and amount_ok):
-        return None
-
-    return {
-        "verified": True,
-        "reason": "history_already_reconciled",
-        "amount_ok": amount_ok,
-        "vendor_ok": vendor_ok,
-        "final_url": final_url,
-    }
-
-
 async def _verify_reconciliation_evidence(task_data: Dict[str, Any], result: Dict[str, Any]) -> Dict[str, Any]:
     """Evidence-based approval fallback (deterministic, no LLM).
 
@@ -2494,9 +2395,6 @@ async def _verify_reconciliation_evidence(task_data: Dict[str, Any], result: Dic
     line disappears / reconcile counter decreases) without navigating to a reconciled list.
     """
     evidence = result.get("evidence")
-    history_fallback = _infer_history_already_reconciled(task_data, result)
-    if history_fallback:
-        return history_fallback
     if not isinstance(evidence, dict) or not evidence:
         final_url = _extract_last_url(
             result.get("history") if isinstance(result.get("history"), list) else [],
@@ -2655,10 +2553,10 @@ async def _complete_task(task_id: str, result: Dict[str, Any], recording: Dict[s
             "bookkeeper_error_meta",
         ):
             existing_data.pop(k, None)
-        # Deterministic completion gate diagnostics (json vs evidence).
-        completion_gate = str(result.get("completion_gate") or "").strip().lower() or "json"
-        if completion_gate not in {"api", "browser_verification", "json", "evidence"}:
-            completion_gate = "json"
+        # Deterministic completion gate diagnostics (api, browser verification, evidence).
+        completion_gate = str(result.get("completion_gate") or "").strip().lower() or "evidence"
+        if completion_gate not in {"api", "browser_verification", "evidence"}:
+            completion_gate = "evidence"
         existing_data["bookkeeper_completion_gate"] = completion_gate
         if result.get("completion_gate_reason"):
             existing_data["bookkeeper_completion_gate_reason"] = str(result.get("completion_gate_reason"))[:200]

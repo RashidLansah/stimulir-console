@@ -46,7 +46,7 @@ async def test_evidence_gate_rejects_on_amount_mismatch():
 
 
 @pytest.mark.asyncio
-async def test_evidence_gate_approves_when_history_explicitly_reports_already_reconciled():
+async def test_evidence_gate_does_not_approve_from_history_text_alone():
     task_data = {"extracted_data": {"amount": 18.56, "contact_name": "Supabase"}}
     result = {
         "history": [
@@ -56,8 +56,8 @@ async def test_evidence_gate_approves_when_history_explicitly_reports_already_re
             },
             {
                 "description": (
-                    "Found the Supabase transaction is already reconciled. "
-                    "Amount: 18.56. Verdict: Success."
+                    "First check if the Supabase transaction is already reconciled. "
+                    "If it is, mark success and continue. Amount: 18.56. Verdict: Success."
                 ),
                 "url": "https://go.xero.com/app/!abc/bank-rec/reconciled-transactions",
             },
@@ -65,10 +65,8 @@ async def test_evidence_gate_approves_when_history_explicitly_reports_already_re
         "evidence": {},
     }
     out = await _verify_reconciliation_evidence(task_data, result)
-    assert out["verified"] is True
-    assert out["reason"] == "history_already_reconciled"
-    assert out["amount_ok"] is True
-    assert out["vendor_ok"] is True
+    assert out["verified"] is False
+    assert out["reason"] == "missing_evidence"
 
 
 @pytest.mark.asyncio
@@ -89,7 +87,7 @@ async def test_evidence_gate_does_not_infer_from_tentative_history_only():
 
 
 @pytest.mark.asyncio
-async def test_verify_reconciliation_allows_inferred_method_without_vendor_fields():
+async def test_verify_reconciliation_rejects_inferred_method_without_vendor_fields():
     task_data = {"extracted_data": {"amount": 18.56}}
     result = {
         "reconciled": True,
@@ -97,7 +95,8 @@ async def test_verify_reconciliation_allows_inferred_method_without_vendor_field
         "method": "inferred_success_missing_output",
     }
     out = await _verify_reconciliation(task_data, result)
-    assert out["verified"] is True
+    assert out["verified"] is False
+    assert "No vendor or account code" in str(out.get("error"))
 
 
 def test_api_reconciliation_rows_detect_reconciled_transaction():

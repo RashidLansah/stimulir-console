@@ -6,14 +6,14 @@ This directory contains a tiny, dependency-free generator for the static landing
 Design goals:
 - Branded, mobile-first landing page with a clear macOS download CTA.
 - Correct file sizes (derived from S3 object metadata, not CLI formatting).
-- Changelog powered by GitHub Releases (single source of truth).
+- Simple download-first UX without changelog or releases surfaces.
 
 ## How it works
 
 CI (see `.github/workflows/release-macos.yml`) generates `index.html` by:
-- Downloading `latest-mac.yml` to pick the preferred DMG for the CTA.
+- Downloading `latest-mac.yml` to pick the preferred DMG for the primary CTA.
 - Using `aws s3api head-object` on the DMG key to fetch authoritative size + last-modified.
-- Fetching the latest GitHub Release via `gh api` to populate the changelog section.
+- Listing release bucket objects so the page can render architecture-specific build cards.
 
 Then CI uploads:
 - `index.html` (no-cache)
@@ -24,7 +24,7 @@ Then CI uploads:
 ```bash
 node downloads-site/build.mjs \
   --latestMeta /path/to/latest-meta.json \
-  --release /path/to/release.json \
-  --repo owner/repo \
+  --latestMac /path/to/latest-mac.yml \
+  --objects /path/to/objects.json \
   --out /tmp/index.html
 ```

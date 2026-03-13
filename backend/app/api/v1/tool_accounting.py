@@ -18,6 +18,7 @@ from app.models.business_settings import BusinessSettings
 from app.models.integration import PlatformIntegrationSetting
 from app.models.user import User
 from app.services.tool_endpoint_resolver import resolve_tool_base_url
+from app.services.tool_connection_state import sync_accounting_projection_from_tool_truth
 
 router = APIRouter()
 
@@ -189,7 +190,7 @@ async def authorize_url(
 async def callback(provider: str, request: Request):
     callback_url = str(request.url)
     try:
-        result = await _accountingcli_post(
+        await _accountingcli_post(
             f"/internal/oauth/{provider}/exchange",
             json_body={"callback_url": callback_url},
         )
@@ -227,13 +228,21 @@ async def status(
         context=f"{provider} accounting status",
     )
     await _assert_accounting_provider_access(db, provider, resolved_business_profile_id, current_user)
-    return await _accountingcli_get(
+    out = await _accountingcli_get(
         f"/internal/oauth/{provider}/status",
         params={
             "business_profile_id": str(resolved_business_profile_id),
             "user_id": str(current_user["id"]),
         },
     )
+    owner_user_id = str(out.get("owner_user_id") or current_user["id"]).strip() or str(current_user["id"])
+    await sync_accounting_projection_from_tool_truth(
+        db,
+        business_profile_id=resolved_business_profile_id,
+        provider=provider,
+        owner_user_id=owner_user_id,
+    )
+    return out
 
 
 @router.post("/oauth/{provider}/disconnect")

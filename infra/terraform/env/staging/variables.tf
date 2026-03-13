@@ -180,12 +180,12 @@ variable "execution_engine_desired_count" {
 
 variable "accountingcli_api_image" {
   type    = string
-  default = "ghcr.io/tosi-n/accountingcli:v0.1.9"
+  default = "ghcr.io/tosi-n/accountingcli:v0.1.10"
 }
 
 variable "accountingcli_worker_image" {
   type    = string
-  default = "ghcr.io/tosi-n/accountingcli:v0.1.9-worker"
+  default = "ghcr.io/tosi-n/accountingcli:v0.1.10-worker"
 }
 
 variable "doccli_api_image" {
@@ -200,7 +200,7 @@ variable "doccli_worker_image" {
 
 variable "mailcli_api_image" {
   type    = string
-  default = "ghcr.io/tosi-n/mailcli:v0.1.7"
+  default = "ghcr.io/tosi-n/mailcli:v0.1.12"
 }
 
 variable "quickbooks_env" {

@@ -22,6 +22,7 @@ from app.services.choreo_runtime import choreo
 from app.services.supabase_storage import supabase_storage_service
 from app.services.tool_runtime.accounting_adapter import AccountingToolAdapter
 from app.services.tool_runtime.base import ToolIntent
+from app.services.tool_connection_state import sync_accounting_projection_from_tool_truth
 
 logger = logging.getLogger(__name__)
 
@@ -125,6 +126,27 @@ def _is_publish_upstream_error(error_text: str) -> bool:
     if "tool accounting failed" in lowered and has_upstream_http_error:
         return True
     return False
+
+
+def _is_publish_auth_error(error_text: str) -> bool:
+    lowered = _to_text(error_text).lower()
+    if not lowered:
+        return False
+    return any(
+        marker in lowered
+        for marker in (
+            "accounting_reauth_required:",
+            "failed to refresh",
+            "failed to refresh xero token",
+            "connect/token",
+            "invalid_grant",
+            "invalid_client",
+            "no xero connection",
+            "no quickbooks connection",
+            "no free_agent connection",
+            "reauth_required",
+        )
+    )
 
 
 def _bookkeeping_mode(extracted: Any) -> str:
@@ -694,6 +716,17 @@ async def _prepare_publish_request(task_data: Dict[str, Any]) -> Dict[str, Any]:
     if not owner_user_id:
         raise RuntimeError("Missing connection owner user_id for publish")
 
+    async with get_async_session() as db:
+        tool_status = await sync_accounting_projection_from_tool_truth(
+            db,
+            business_profile_id=business_profile_id,
+            provider=provider,
+            owner_user_id=owner_user_id,
+        )
+    if tool_status.status != "connected":
+        reason = tool_status.last_error or f"{provider} connection requires reauthentication"
+        raise RuntimeError(f"ACCOUNTING_REAUTH_REQUIRED:{reason}")
+
     payload = _build_publish_payload(extracted)
     payload["attachments"] = await _build_attachment_payload(
         business_profile_id=business_profile_id,
@@ -1008,6 +1041,60 @@ async def _handle_publish_failure(task_id: str, error: str) -> Dict[str, Any]:
 
         extracted = dict(task.extracted_data) if isinstance(task.extracted_data, dict) else {}
         publish_meta = dict(extracted.get("accounting_publish") or {})
+
+        if _is_publish_auth_error(error):
+            owner_user_id = (
+                _to_text(extracted.get("source_connection_user_id"))
+                or _to_text(extracted.get("source_connection_owner_user_id"))
+                or None
+            )
+            provider = _to_text(extracted.get("accounting_provider") or extracted.get("provider")).lower() or None
+            if provider and owner_user_id:
+                await sync_accounting_projection_from_tool_truth(
+                    db,
+                    business_profile_id=task.business_profile_id,
+                    provider=provider,
+                    owner_user_id=owner_user_id,
+                )
+            publish_meta.update(
+                {
+                    "status": "reauth_required",
+                    "mode": "api_publish",
+                    "last_error": error[:500],
+                    "retryable": False,
+                    "failed_at": datetime.utcnow().isoformat(),
+                }
+            )
+            extracted["accounting_publish"] = publish_meta
+            extracted["bookkeeper_error"] = error[:500]
+            extracted["bookkeeper_error_meta"] = {
+                "blocked_reason": "reauth_required",
+                "attempt_count": int(task.attempt_count or 0),
+                "retryable": False,
+                "captured_at": datetime.utcnow().isoformat(),
+            }
+            extracted["reauth_required"] = True
+            extracted["reauth_handoff_required"] = True
+            extracted["needs_context_reason"] = (
+                "Accounting connection requires reauthentication before publish can continue. "
+                f"Reason: {error[:200]}"
+            )
+            extracted["bookkeeper_terminal_state"] = "reauth_required"
+            task.status = TaskStatus.NEEDS_CONTEXT.value
+            task.lease_id = None
+            task.leased_by = None
+            task.leased_at = None
+            task.lease_expires_at = None
+            task.last_error = error[:500]
+            task.last_error_at = datetime.utcnow()
+            task.extracted_data = extracted
+            await db.commit()
+            return {
+                "status": "reauth_required",
+                "attempt_count": int(task.attempt_count or 0),
+                "max_attempts": int(task.max_attempts or 0),
+                "retryable": False,
+            }
 
         endpoint_missing_fallback = bool(getattr(settings, "ACCOUNTING_PUBLISH_FALLBACK_TO_BROWSER_ON_ENDPOINT_404", True)) and _is_publish_endpoint_404(error)
         upstream_error_fallback = bool(getattr(settings, "ACCOUNTING_PUBLISH_FALLBACK_TO_BROWSER_ON_UPSTREAM_ERROR", True)) and _is_publish_upstream_error(error)
