@@ -442,6 +442,8 @@ export function BusinessProfileEditor({
   const { addToast } = useToast();
   const { confirm } = useAppDialog();
   const { user } = useAuth();
+  const currentUserId = String(user?.id || '').trim();
+  const currentUserEmail = String(user?.email || '').trim().toLowerCase();
   const monthScope = useScopeStore((state) => state.monthScope);
   const workspaceMonthKey = `${monthScope.year}-${String(monthScope.month).padStart(2, '0')}`;
   const isOverlord = Boolean((user as any)?.is_superadmin);
@@ -450,6 +452,7 @@ export function BusinessProfileEditor({
   // Integration state
   const [providers, setProviders] = useState<Provider[]>([]);
   const [accountingIntegrations, setAccountingIntegrations] = useState<Integration[]>([]);
+  const [myAccountingIntegrations, setMyAccountingIntegrations] = useState<Integration[]>([]);
   const [ledgerOverview, setLedgerOverview] = useState<LedgerOverview | null>(null);
   const [ledgerExpanded, setLedgerExpanded] = useState(false);
   const [loadingLedgerOverview, setLoadingLedgerOverview] = useState(false);
@@ -1055,7 +1058,7 @@ export function BusinessProfileEditor({
     setLoadingIntegration(true);
     setLoadingAiWorkspaceAccess(true);
     try {
-      const integrationsPromise = (async () => {
+      const integrationsBusinessPromise = (async () => {
         try {
           return await apiClient.get('/api/v1/integrations', {
             params: { business_profile_id: profile.id, scope: 'business' },
@@ -1064,14 +1067,16 @@ export function BusinessProfileEditor({
           if (Number(error?.response?.status || 0) !== 403) {
             throw error;
           }
-          return apiClient.get('/api/v1/integrations', {
-            params: { business_profile_id: profile.id, scope: 'mine' },
-          });
+          return null;
         }
       })();
-      const [providersRes, integrationsRes, platformProviderRes, aiAccessRes] = await Promise.allSettled([
+      const integrationsMinePromise = apiClient.get('/api/v1/integrations', {
+        params: { business_profile_id: profile.id, scope: 'mine' },
+      });
+      const [providersRes, integrationsBusinessRes, integrationsMineRes, platformProviderRes, aiAccessRes] = await Promise.allSettled([
         apiClient.get('/api/v1/integrations/providers'),
-        integrationsPromise,
+        integrationsBusinessPromise,
+        integrationsMinePromise,
         isOverlord
           ? apiClient.get('/api/v1/admin/integrations/providers')
           : Promise.resolve({ data: [] }),
@@ -1084,12 +1089,31 @@ export function BusinessProfileEditor({
         console.error('Failed to fetch integration providers:', providersRes.reason);
       }
 
-      if (integrationsRes.status === 'fulfilled') {
-        setAccountingIntegrations((integrationsRes.value.data || []) as Integration[]);
-      } else {
-        console.error('Failed to fetch integrations list:', integrationsRes.reason);
-        setAccountingIntegrations([]);
+      const businessRows =
+        integrationsBusinessRes.status === 'fulfilled' && integrationsBusinessRes.value
+          ? ((integrationsBusinessRes.value.data || []) as Integration[])
+          : [];
+      if (integrationsBusinessRes.status === 'rejected') {
+        console.error('Failed to fetch integrations list:', integrationsBusinessRes.reason);
       }
+
+      let mineRows: Integration[] = [];
+      if (integrationsMineRes.status === 'fulfilled') {
+        mineRows = (integrationsMineRes.value.data || []) as Integration[];
+      } else {
+        console.error('Failed to fetch my integrations list:', integrationsMineRes.reason);
+        mineRows = businessRows.filter((row) => {
+          const scope = String(row.ownership_scope || 'user').trim().toLowerCase();
+          if (scope === 'business') return true;
+          const ownerUserId = String(row.owner_user_id || '').trim();
+          if (ownerUserId && currentUserId) return ownerUserId === currentUserId;
+          const ownerEmail = String(row.owner_email || '').trim().toLowerCase();
+          return Boolean(ownerEmail && currentUserEmail && ownerEmail === currentUserEmail);
+        });
+      }
+
+      setMyAccountingIntegrations(mineRows);
+      setAccountingIntegrations(businessRows.length > 0 ? businessRows : mineRows);
 
       if (isOverlord) {
         if (platformProviderRes.status === 'fulfilled') {
@@ -1167,7 +1191,7 @@ export function BusinessProfileEditor({
     } finally {
       setLoadingIntegration(false);
     }
-  }, [isOverlord, profile]);
+  }, [currentUserEmail, currentUserId, isOverlord, profile]);
 
   useEffect(() => {
     if (activeTab === 'team' && profileId && !isCreating) {
@@ -1328,7 +1352,8 @@ export function BusinessProfileEditor({
           : nextRows.some((i) => i.provider === provider.key && i.status !== 'disconnected');
 
         if (connected) {
-          setAccountingIntegrations(nextRows);
+          setMyAccountingIntegrations(nextRows);
+          await fetchIntegrationData();
           addToast(`Connected to ${provider.display_name}!`, 'success');
           clearAccountingFlow();
         } else {
@@ -1350,9 +1375,10 @@ export function BusinessProfileEditor({
                   i.status !== 'disconnected' &&
                   !existingProviderConnectionIds.has(i.id)
               )
-            : nextRows.some((i) => i.provider === provider.key && i.status !== 'disconnected');
+              : nextRows.some((i) => i.provider === provider.key && i.status !== 'disconnected');
           if (connected) {
-            setAccountingIntegrations(nextRows);
+            setMyAccountingIntegrations(nextRows);
+            await fetchIntegrationData();
             addToast(`Connected to ${provider.display_name}!`, 'success');
             clearAccountingFlow();
           } else {
@@ -1419,7 +1445,8 @@ export function BusinessProfileEditor({
             hasCompleted = true;
             cleanup();
             oauthWindow.close();
-            setAccountingIntegrations(nextRows);
+            setMyAccountingIntegrations(nextRows);
+            await fetchIntegrationData();
             addToast(`Connected to ${provider.display_name}!`, 'success');
             clearAccountingFlow();
             setConnecting(false);
@@ -1487,8 +1514,9 @@ export function BusinessProfileEditor({
       await apiClient.delete(`/api/v1/integrations/${targetIntegration.id}`);
       await fetchIntegrationData();
       addToast('Integration disconnected', 'success');
-    } catch (error) {
-      addToast('Failed to disconnect', 'error');
+    } catch (error: any) {
+      const detail = String(error?.response?.data?.detail || '').trim();
+      addToast(detail || 'Failed to disconnect', 'error');
     }
   };
 
@@ -1998,7 +2026,8 @@ export function BusinessProfileEditor({
           params: { business_profile_id: profile.id, scope: 'mine' },
         });
         const nextRows = (checkRes.data || []) as Integration[];
-        setAccountingIntegrations(nextRows);
+        setMyAccountingIntegrations(nextRows);
+        await fetchIntegrationData();
         const connected = providerKey
           ? (
             providerKey === 'truelayer' && connId
@@ -2260,15 +2289,37 @@ export function BusinessProfileEditor({
     return 'Connected';
   };
 
-  const getProviderIntegrations = useCallback((providerKey: string) => {
+  const getVisibleProviderIntegrations = useCallback((providerKey: string) => {
     return accountingIntegrations.filter(
       (row) => row.provider === providerKey && row.status !== 'disconnected'
     );
   }, [accountingIntegrations]);
 
-  const getProviderIntegration = useCallback((providerKey: string) => {
-    return getProviderIntegrations(providerKey)[0] || null;
-  }, [getProviderIntegrations]);
+  const getCurrentUserProviderIntegrations = useCallback((
+    providerKey: string,
+    ownershipScope: 'user' | 'business',
+  ) => {
+    const sourceRows = ownershipScope === 'business' ? accountingIntegrations : myAccountingIntegrations;
+    return sourceRows.filter(
+      (row) => row.provider === providerKey && row.status !== 'disconnected'
+    );
+  }, [accountingIntegrations, myAccountingIntegrations]);
+
+  const getCurrentUserProviderIntegration = useCallback((
+    providerKey: string,
+    ownershipScope: 'user' | 'business',
+  ) => {
+    return getCurrentUserProviderIntegrations(providerKey, ownershipScope)[0] || null;
+  }, [getCurrentUserProviderIntegrations]);
+
+  const getOtherUserProviderIntegrations = useCallback((providerKey: string) => {
+    const currentIds = new Set(
+      myAccountingIntegrations
+        .filter((row) => row.provider === providerKey && row.status !== 'disconnected')
+        .map((row) => row.id),
+    );
+    return getVisibleProviderIntegrations(providerKey).filter((row) => !currentIds.has(row.id));
+  }, [getVisibleProviderIntegrations, myAccountingIntegrations]);
 
   const getAccountingProviderStatus = (providerIntegrations: Integration[]) => {
     if (providerIntegrations.length > 0) {
@@ -2334,10 +2385,12 @@ export function BusinessProfileEditor({
   const activeExternalAccountingProvider = useMemo(
     () =>
       accountingProviders.find((provider) => {
-        const integrations = getProviderIntegrations(provider.key);
+        const ownershipScope =
+          provider.ownership_scope ?? (provider.key === 'truelayer' ? 'business' : 'user');
+        const integrations = getCurrentUserProviderIntegrations(provider.key, ownershipScope);
         return integrations.some((row) => row.status !== 'disconnected');
       }) || null,
-    [accountingProviders, getProviderIntegrations]
+    [accountingProviders, getCurrentUserProviderIntegrations]
   );
 
   const bankProviders = providers.filter((provider) => {
@@ -2874,10 +2927,6 @@ export function BusinessProfileEditor({
   const renderFinanceProviderCard = (
     provider: Provider
   ) => {
-    const providerIntegrations = getProviderIntegrations(provider.key);
-    const providerIntegration = getProviderIntegration(provider.key);
-    const providerIntegrationCount = providerIntegrations.length;
-    const isCurrent = providerIntegrationCount > 0;
     const isPreview = Boolean(provider.is_preview);
     const superadminOnly = Boolean(provider.superadmin_only);
     const canUseProvider = !superadminOnly || isOverlord;
@@ -2885,6 +2934,15 @@ export function BusinessProfileEditor({
     const providerSource = provider.source ?? 'nango';
     const isTrueLayer = provider.key === 'truelayer';
     const isNango = providerSource === 'nango';
+    const ownershipScope =
+      provider.ownership_scope ?? (isTrueLayer ? 'business' : 'user');
+    const allProviderIntegrations = getVisibleProviderIntegrations(provider.key);
+    const providerIntegrations = getCurrentUserProviderIntegrations(provider.key, ownershipScope);
+    const providerIntegration = getCurrentUserProviderIntegration(provider.key, ownershipScope);
+    const otherUserProviderIntegrations =
+      ownershipScope === 'user' ? getOtherUserProviderIntegrations(provider.key) : [];
+    const visibleProviderIntegrationCount = allProviderIntegrations.length;
+    const isCurrent = providerIntegrations.length > 0;
     const ledgerConnected = Boolean(ledgerOverview?.connection?.enabled);
     const ledgerLocksProvider = ledgerConnected && !isTrueLayer;
     const lockedByActiveAccountingProvider =
@@ -2921,10 +2979,6 @@ export function BusinessProfileEditor({
     const tenantName = providerIntegration?.tenant_name;
     const ownerEmail = String(providerIntegration?.owner_email || '').trim();
     const errorMessage = providerIntegration?.error_message;
-    const ownershipScope =
-      providerIntegration?.ownership_scope ||
-      provider.ownership_scope ||
-      (isTrueLayer ? 'business' : 'user');
     const consentExpiresAt = providerIntegration?.consent_expires_at;
     const connectedAccountCount = providerIntegration?.connected_account_count;
     const showRenewConsent =
@@ -2932,6 +2986,22 @@ export function BusinessProfileEditor({
       Boolean(providerIntegration) &&
       providerIntegration?.status !== 'expired' &&
       isTrueLayerConsentExpiringSoon(consentExpiresAt);
+    const otherUserLabels = Array.from(
+      new Set(
+        otherUserProviderIntegrations
+          .map((row) => String(row.owner_email || '').trim())
+          .filter(Boolean)
+      )
+    );
+    const otherUserSummary = otherUserLabels.slice(0, 2).join(', ');
+    const otherUserSuffix =
+      otherUserLabels.length > 2 ? ` +${otherUserLabels.length - 2} more` : '';
+    const ownerLabel =
+      ownerEmail && currentUserEmail && ownerEmail.toLowerCase() === currentUserEmail
+        ? 'Connected by you'
+        : ownerEmail
+          ? `Connected by ${ownerEmail}`
+          : null;
 
     return (
       <div
@@ -2985,14 +3055,21 @@ export function BusinessProfileEditor({
                 <p className="text-xs text-muted-foreground">
                   {ACCOUNTING_PROVIDER_META[provider.key]?.blurb || 'Accounting integration'}
                 </p>
-                {ownerEmail ? (
+                {ownerLabel ? (
                   <p className="text-xs text-muted-foreground mt-1 truncate">
-                    Connected by {ownerEmail}
+                    {ownerLabel}
                   </p>
                 ) : null}
                 {tenantName ? (
                   <p className="text-xs text-muted-foreground mt-1 truncate">
                     {tenantName}
+                  </p>
+                ) : null}
+                {otherUserLabels.length > 0 ? (
+                  <p className="mt-1 text-xs text-muted-foreground truncate">
+                    {isCurrent ? 'Also connected by ' : 'Other users connected: '}
+                    {otherUserSummary}
+                    {otherUserSuffix}
                   </p>
                 ) : null}
                 {ledgerLocksProvider && !providerIntegration ? (
@@ -3002,7 +3079,7 @@ export function BusinessProfileEditor({
                 ) : null}
                 {lockedByActiveAccountingProvider ? (
                   <p className="mt-1 text-xs text-muted-foreground">
-                    Disconnect {activeExternalAccountingProvider?.display_name || 'the active provider'} to switch accounting providers.
+                    Disconnect your {activeExternalAccountingProvider?.display_name || 'active provider'} connection to switch accounting providers.
                   </p>
                 ) : null}
               </div>
@@ -3024,9 +3101,14 @@ export function BusinessProfileEditor({
               <span className="rounded-md border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
                 {status.label}
               </span>
-              {isTrueLayer && providerIntegrationCount > 0 ? (
+              {ownershipScope === 'user' && otherUserProviderIntegrations.length > 0 ? (
                 <span className="rounded-md border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
-                  {providerIntegrationCount} connection{providerIntegrationCount === 1 ? '' : 's'}
+                  {otherUserProviderIntegrations.length} other user connection{otherUserProviderIntegrations.length === 1 ? '' : 's'}
+                </span>
+              ) : null}
+              {isTrueLayer && visibleProviderIntegrationCount > 0 ? (
+                <span className="rounded-md border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                  {visibleProviderIntegrationCount} connection{visibleProviderIntegrationCount === 1 ? '' : 's'}
                 </span>
               ) : null}
               {typeof connectedAccountCount === 'number' ? (
@@ -3059,16 +3141,16 @@ export function BusinessProfileEditor({
                 </span>
               ) : null}
             </div>
-            {isTrueLayer && providerIntegrationCount > 1 ? (
+            {isTrueLayer && visibleProviderIntegrationCount > 1 ? (
               <div className="mt-2 space-y-1">
-                {providerIntegrations.slice(0, 3).map((row) => (
+                {allProviderIntegrations.slice(0, 3).map((row) => (
                   <p key={row.id} className="text-[11px] text-muted-foreground truncate">
                     {(row.tenant_name || row.connection_id || row.id)} · {row.status}
                   </p>
                 ))}
-                {providerIntegrationCount > 3 ? (
+                {visibleProviderIntegrationCount > 3 ? (
                   <p className="text-[11px] text-muted-foreground">
-                    +{providerIntegrationCount - 3} more connection{providerIntegrationCount - 3 === 1 ? '' : 's'}
+                    +{visibleProviderIntegrationCount - 3} more connection{visibleProviderIntegrationCount - 3 === 1 ? '' : 's'}
                   </p>
                 ) : null}
               </div>
@@ -3466,7 +3548,7 @@ export function BusinessProfileEditor({
                         <div>
                           <h3 className="text-sm font-semibold text-foreground">Accounting Integrations</h3>
                           <p className="text-xs text-muted-foreground">
-                            Only one external accounting provider can be active at a time. When Stimulir Ledger or another accounting provider is connected, the remaining providers stay visible for reference and new connections are locked.
+                            External accounting providers are user-scoped inside this business. Your connection powers your workflows; other users' connections stay visible for reference. Stimulir Ledger remains business-scoped and locks external accounting connections until it is disconnected.
                           </p>
                         </div>
                       </div>
