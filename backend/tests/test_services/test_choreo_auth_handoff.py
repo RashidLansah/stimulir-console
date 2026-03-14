@@ -14,6 +14,7 @@ if "supabase" not in sys.modules:
 
 from app.models.task import TaskType
 from app.services.choreo_worker import (
+    _ensure_shared_choreo_functions_loaded,
     _classify_research_probe_result,
     _classify_auth_failure_reason,
     _extract_ingestion_auth_handoff_signal,
@@ -87,6 +88,13 @@ def test_extract_ingestion_auth_handoff_signal_detects_gmail_auth_failure():
     assert needs_handoff is True
     assert blocked_reason == "login_wall"
     assert "401" in (reason or "")
+
+
+def test_shared_choreo_loader_registers_accounting_publish_function(monkeypatch):
+    monkeypatch.setattr("app.services.choreo_worker.settings.BOOKKEEPER_ENABLED", True)
+    _ensure_shared_choreo_functions_loaded()
+    function_ids = {definition.id for definition in choreo.registry.all_definitions()}
+    assert "publish-reconciliation-to-accounting" in function_ids
 
 
 def test_is_ingestion_retryable_infra_error_detects_top_level_status():

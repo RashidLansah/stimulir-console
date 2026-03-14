@@ -96,6 +96,24 @@ CHOREO_WORKER_LAST_POLL: Optional[datetime] = None
 _DUPLICATE_ENQUEUE_DROPS = 0
 
 
+def _ensure_shared_choreo_functions_loaded() -> None:
+    """Load all function modules served by the shared Choreo worker.
+
+    The shared worker loop is hosted out of the backend process. It must import
+    every module that registers a ``@choreo.function`` on the shared instance
+    before calling ``_register_functions()``. Missing an import silently drops
+    the trigger from the registry, which looks like a queued task that never
+    gets claimed.
+    """
+    if not getattr(settings, "BOOKKEEPER_ENABLED", False):
+        return
+    try:
+        from app.services import accounting_publish_worker  # noqa: F401
+        from app.services import bookkeeper_worker  # noqa: F401
+    except Exception as e:
+        logger.warning("Failed to import shared choreo function modules: %s", e)
+
+
 def sanitize_for_json(
     value: Any,
     *,
@@ -4226,8 +4244,12 @@ class _ResearchDurableAdapter:
     name = "research-durable-adapter"
 
     async def startup(self) -> None:
+        _ensure_shared_choreo_functions_loaded()
         await choreo._register_functions()
-        logger.info("Functions registered with Choreo server")
+        logger.info(
+            "Functions registered with Choreo server (count=%s)",
+            len(choreo.registry.all_definitions()),
+        )
         try:
             await _backfill_pending_tasks()
         except Exception as e:
@@ -4256,12 +4278,8 @@ async def start_choreo_worker():
     """Start Choreo research worker - simple startup like growth worker."""
     global CHOREO_WORKER_RUNNING, CHOREO_WORKER_HEARTBEAT, CHOREO_WORKER_LAST_ERROR
 
-    # Ensure bookkeeper functions are registered on the shared Choreo instance
-    if getattr(settings, "BOOKKEEPER_ENABLED", False):
-        try:
-            from app.services import bookkeeper_worker  # noqa: F401
-        except Exception as e:
-            logger.warning(f"Failed to import bookkeeper_worker for function registration: {e}")
+    # Ensure all shared functions are registered on the shared Choreo instance.
+    _ensure_shared_choreo_functions_loaded()
 
     logger.info(f"Starting Choreo research worker, connecting to {CHOREO_SERVER_URL}")
 
@@ -4282,7 +4300,10 @@ async def start_choreo_worker():
         else:
             # Register functions FIRST
             await choreo._register_functions()
-            logger.info("Functions registered with Choreo server")
+            logger.info(
+                "Functions registered with Choreo server (count=%s)",
+                len(choreo.registry.all_definitions()),
+            )
 
             # Promote legacy pending rows -> queued leased and kick the queue.
             # This is intentionally best-effort; failures here should not prevent startup.
