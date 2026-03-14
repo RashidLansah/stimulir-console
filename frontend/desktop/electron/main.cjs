@@ -1881,7 +1881,35 @@ function isManagedAuthAuthenticatedUrl(provider, maybeUrl) {
       return true;
     }
     if (provider === 'google') {
-      return host.includes('mail.google.com') || host.includes('calendar.google.com');
+      const isGoogleHost =
+        host === 'google.com' ||
+        host.endsWith('.google.com') ||
+        host === 'gmail.com' ||
+        host.endsWith('.gmail.com');
+      const isYoutubeGoogleBridge = host.endsWith('.youtube.com');
+      const isGoogleLoginWall =
+        (host === 'accounts.google.com' || host.endsWith('.accounts.google.com')) &&
+        (
+          pathname.includes('/servicelogin') ||
+          pathname.includes('/signin') ||
+          pathname.includes('/identifier') ||
+          pathname.includes('/challenge') ||
+          pathname.includes('/logout')
+        );
+      if (isGoogleLoginWall) return false;
+      if (isYoutubeGoogleBridge) {
+        return (
+          pathname.includes('/accounts/setsid') ||
+          pathname.includes('/accounts/setosid') ||
+          pathname.includes('/accounts/checkcookie')
+        );
+      }
+      if (!isGoogleHost) return false;
+      if (host.includes('mail.google.com') || host.includes('calendar.google.com')) return true;
+      if (host === 'accounts.google.com') {
+        return !isGoogleLoginWall;
+      }
+      return true;
     }
     return false;
   } catch (_error) {
@@ -1950,12 +1978,12 @@ async function openManagedAuthLocalWindow(payload = {}) {
 
   let authWindow = managedAuthWindows.get(provider);
   if (!authWindow || authWindow.isDestroyed()) {
-    const isXeroProvider = provider === 'xero';
+    const isCompactManagedAuthProvider = provider === 'xero' || provider === 'google';
     authWindow = new BrowserWindow({
-      width: isXeroProvider ? 1080 : 1320,
-      height: isXeroProvider ? 760 : 920,
-      minWidth: isXeroProvider ? 920 : 1080,
-      minHeight: isXeroProvider ? 620 : 700,
+      width: isCompactManagedAuthProvider ? 1080 : 1320,
+      height: isCompactManagedAuthProvider ? 760 : 920,
+      minWidth: isCompactManagedAuthProvider ? 920 : 1080,
+      minHeight: isCompactManagedAuthProvider ? 620 : 700,
       show: false,
       title: `Stimulir Managed Auth - ${providerConfig.displayName}`,
       webPreferences: {

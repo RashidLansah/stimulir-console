@@ -810,7 +810,15 @@ function inferManagedAuthProvider(params: {
   if (explicit !== 'unknown') return explicit;
 
   const probeUrl = String(params.authProbeFinalUrl || '').trim().toLowerCase();
-  if (probeUrl.includes('accounts.google.com') || probeUrl.includes('mail.google.com') || probeUrl.includes('calendar.google.com')) {
+  if (
+    probeUrl.includes('accounts.google.com') ||
+    probeUrl.includes('mail.google.com') ||
+    probeUrl.includes('calendar.google.com') ||
+    probeUrl.includes('myaccount.google.com') ||
+    probeUrl.includes('youtube.com/accounts/setsid') ||
+    probeUrl.includes('youtube.com/accounts/setosid') ||
+    probeUrl.includes('youtube.com/accounts/checkcookie')
+  ) {
     return 'google';
   }
   if (probeUrl.includes('xero.com')) {
@@ -1928,11 +1936,33 @@ export function TaskDetailPanel({
   const bringManagedAuthWindowToFront = async () => {
     if (!useDesktopLocalManagedAuth) return;
     try {
-      const focusResult = await window.electron?.managedAuth?.focusLocalSession?.({
+      const statusResult = await window.electron?.managedAuth?.getLocalSessionStatus?.({
         provider: managedAuthProvider,
       });
-      if (!focusResult?.success) {
-        throw new Error(focusResult?.error || 'Unable to open managed auth window.');
+      if (statusResult?.success && statusResult.windowOpen) {
+        const focusResult = await window.electron?.managedAuth?.focusLocalSession?.({
+          provider: managedAuthProvider,
+        });
+        if (!focusResult?.success) {
+          throw new Error(focusResult?.error || 'Unable to open managed auth window.');
+        }
+      } else {
+        const reopenResult = await window.electron?.managedAuth?.openLocalSession?.({
+          provider: managedAuthProvider,
+          forceReload: false,
+          navigate: true,
+          resetSession: false,
+        });
+        if (!reopenResult?.success) {
+          throw new Error(reopenResult?.error || 'Unable to reopen managed auth window.');
+        }
+        setManagedAuthLocalStatus({
+          provider: managedAuthProvider,
+          windowOpen: true,
+          status: 'navigated',
+          currentUrl: reopenResult.currentUrl || reopenResult.targetUrl || null,
+        });
+        setTakeoverMessage(`Desktop ${managedAuthProviderName} window reopened. Complete login there, then snapshot and resume.`);
       }
       await refreshManagedAuthLocalStatus();
     } catch (error) {
@@ -2499,16 +2529,16 @@ export function TaskDetailPanel({
                       </div>
                     )}
                     {useDesktopLocalManagedAuth && takeoverStarted && (
-                      <div className="rounded-md border border-amber-200 bg-amber-50/60 px-2 py-2 space-y-2">
+                      <div className="relative z-10 pointer-events-auto rounded-md border border-amber-200 bg-amber-50/60 px-2 py-2 space-y-2">
                         <p className="text-[11px] font-semibold uppercase tracking-wide text-amber-800">
                           Managed Auth Controls
                         </p>
-                        <div className="flex flex-wrap items-center gap-2">
+                        <div className="relative z-10 flex flex-wrap items-center gap-2 pointer-events-auto">
                           <button
                             type="button"
-                            disabled={takeoverLoading}
+                            disabled={false}
                             onClick={() => void refreshManagedAuthLocalStatus()}
-                            className="px-2.5 py-1 rounded-md text-xs font-medium bg-card border border-border text-foreground hover:bg-secondary/60 disabled:opacity-60 inline-flex items-center gap-1"
+                            className="pointer-events-auto px-2.5 py-1 rounded-md text-xs font-medium bg-card border border-border text-foreground hover:bg-secondary/60 disabled:opacity-60 inline-flex items-center gap-1"
                           >
                             <RefreshCw className="h-3.5 w-3.5" />
                             Refresh status
@@ -2517,25 +2547,25 @@ export function TaskDetailPanel({
                             type="button"
                             disabled={takeoverLoading}
                             onClick={() => runTakeoverAction('complete')}
-                            className="px-2.5 py-1 rounded-md text-xs font-medium bg-green-100 text-green-800 hover:bg-green-200 disabled:opacity-60"
+                            className="pointer-events-auto px-2.5 py-1 rounded-md text-xs font-medium bg-green-100 text-green-800 hover:bg-green-200 disabled:opacity-60"
                           >
                             Snapshot + Resume
                           </button>
                           <button
                             type="button"
-                            disabled={takeoverLoading}
+                            disabled={false}
                             onClick={() => void focusConsoleWindow()}
-                            className="px-2.5 py-1 rounded-md text-xs font-medium bg-secondary text-foreground hover:bg-secondary/70 disabled:opacity-60"
+                            className="pointer-events-auto px-2.5 py-1 rounded-md text-xs font-medium bg-secondary text-foreground hover:bg-secondary/70 disabled:opacity-60"
                           >
                             Back to Console
                           </button>
                           <button
                             type="button"
-                            disabled={takeoverLoading}
+                            disabled={false}
                             onClick={() => void bringManagedAuthWindowToFront()}
-                            className="px-2.5 py-1 rounded-md text-xs font-medium bg-secondary text-foreground hover:bg-secondary/70 disabled:opacity-60"
+                            className="pointer-events-auto px-2.5 py-1 rounded-md text-xs font-medium bg-secondary text-foreground hover:bg-secondary/70 disabled:opacity-60"
                           >
-                            Open Takeover
+                            {managedAuthLocalStatus?.windowOpen ? 'Open Takeover' : 'Re-open Takeover'}
                           </button>
                         </div>
                         <p className="text-[11px] text-muted-foreground">

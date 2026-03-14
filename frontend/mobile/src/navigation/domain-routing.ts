@@ -23,6 +23,7 @@ export type ParsedDeepLink =
   | { kind: 'task'; taskId: string; opsDomain: OpsDomain }
   | { kind: 'context'; taskId: string; opsDomain: OpsDomain }
   | { kind: 'managed-auth'; url: string; requestId?: string }
+  | { kind: 'managed-auth-complete'; requestId?: string }
   | { kind: 'webapp'; url: string };
 
 function normalizeUrlPathParts(u: URL): string[] {
@@ -142,6 +143,16 @@ export function parseDeepLink(url: string): ParsedDeepLink | null {
         };
       }
       return null;
+    }
+
+    if (parts[0] === 'managed-auth-complete') {
+      const requestId = String(
+        u.searchParams.get('request_id') || u.searchParams.get('requestId') || ''
+      ).trim();
+      return {
+        kind: 'managed-auth-complete',
+        ...(requestId ? { requestId } : {}),
+      };
     }
   } catch {
     // ignore

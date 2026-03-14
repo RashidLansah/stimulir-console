@@ -106,6 +106,11 @@ export function useNativeDeepLinks(params: {
         });
         return;
       }
+      if (parsed.kind === 'managed-auth-complete') {
+        // openAuthSessionAsync resolves this callback in-place; if it also reaches Linking,
+        // treat it as handled and avoid unexpected navigation churn.
+        return;
+      }
       if (parsed.kind === 'webapp') {
         if (isLikelyFileUrl(parsed.url)) {
           await WebBrowser.openBrowserAsync(parsed.url, { showTitle: true });
