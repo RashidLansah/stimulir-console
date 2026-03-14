@@ -1,4 +1,5 @@
 import React, { useRef, useState, useEffect } from 'react';
+import { useLocation } from 'react-router-dom';
 import { cn } from '@/lib/utils';
 import {
   Radar,
@@ -28,6 +29,7 @@ import { AnalysisConfigPanel } from './AnalysisConfigPanel';
 import { SignalFilters, SignalFiltersState } from './SignalFilters';
 import { useToast } from '@/components/ui/toaster';
 import { useBusiness } from '@/lib/business-context';
+import { readOverlayState, writeOverlayState } from '@/lib/ui/popover-continuity';
 import {
   projectsApi,
   topicsApi,
@@ -138,6 +140,7 @@ export interface DemandRadarProps {
 
 export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProps) {
   const { activeProfile } = useBusiness();
+  const location = useLocation();
   // Project state
   const [projects, setProjects] = useState<GrowthProject[]>([]);
   const [selectedProject, setSelectedProject] = useState<string | null>(null);
@@ -153,6 +156,7 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
   const [selectedTopic, setSelectedTopic] = useState<string | null>(null);
   const [signalFilters, setSignalFilters] = useState<SignalFiltersState>({ status: [], platforms: [] });
   const [filtersOpen, setFiltersOpen] = useState(false);
+  const filtersContinuityHydratedRef = useRef<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [isRunningRadar, setIsRunningRadar] = useState(false);
   const [showTopicForm, setShowTopicForm] = useState(false);
@@ -210,6 +214,10 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
 
   // Signal detail modal
   const [selectedSignal, setSelectedSignal] = useState<DemandSignal | null>(null);
+  const filtersContinuityKey = React.useMemo(
+    () => `stimulir_overlay:demand-radar-filters:${activeProfile?.id || 'no-profile'}:${compact ? 'compact' : 'full'}:${location.pathname}`,
+    [activeProfile?.id, compact, location.pathname]
+  );
 
   // Topic context menu for moving to projects
   const [topicMenuOpen, setTopicMenuOpen] = useState<string | null>(null);
@@ -327,6 +335,20 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
       }
     };
   }, []);
+
+  useEffect(() => {
+    if (filtersContinuityHydratedRef.current === filtersContinuityKey) return;
+    const persisted = readOverlayState<{ is_open?: boolean }>(filtersContinuityKey);
+    if (persisted) {
+      setFiltersOpen(Boolean(persisted.is_open));
+    }
+    filtersContinuityHydratedRef.current = filtersContinuityKey;
+  }, [filtersContinuityKey]);
+
+  useEffect(() => {
+    if (filtersContinuityHydratedRef.current !== filtersContinuityKey) return;
+    writeOverlayState(filtersContinuityKey, { is_open: filtersOpen });
+  }, [filtersContinuityKey, filtersOpen]);
 
   // Close dropdowns when clicking outside
   useEffect(() => {

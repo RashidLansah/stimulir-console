@@ -18,7 +18,7 @@ import * as WebBrowser from 'expo-web-browser';
 import { useNavigation, useRoute } from '@react-navigation/native';
 import type { RouteProp } from '@react-navigation/native';
 import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
-import Svg, { Path, Rect } from 'react-native-svg';
+import Svg, { Circle, Path, Rect } from 'react-native-svg';
 import { SvgUri } from 'react-native-svg';
 
 import {
@@ -32,6 +32,8 @@ import {
   createBusinessProfile,
   disconnectLedger,
   disconnectFinanceOAuth,
+  fetchAgentPingMessages,
+  fetchAgentPingSessions,
   disconnectMailOAuth,
   extendTrueLayerIntegration,
   disconnectIntegration,
@@ -63,6 +65,7 @@ import {
   removeBusinessProfileMember,
   resyncIntegration,
   saveLedgerAccountMapping,
+  sendAgentPingMessage,
   startEngineeringOAuth,
   startFinanceOAuth,
   syncEngineeringLinear,
@@ -90,6 +93,8 @@ import { useProfiles } from '../state/profile';
 import { monthScopeKey, useMonthScope } from '../state/month-scope';
 import type {
   BusinessAuditSettings,
+  AgentPingMessage,
+  AgentPingSession,
   BusinessAiAccess,
   BusinessProfile,
   BusinessProfileMember,
@@ -188,6 +193,7 @@ const CREATE_TABS: Array<{ key: EditorTab; label: string; icon: 'building-2' | '
 
 type McpProvider = EngineeringIntegrationProvider;
 type MailProvider = 'gmail' | 'outlook';
+type CommunicationProvider = 'slack' | 'teams' | 'telegram' | 'whatsapp';
 
 interface MailOAuthStatus {
   status: string;
@@ -202,6 +208,11 @@ interface PlatformProviderToggleState {
   enabled: boolean;
   is_preview: boolean;
   superadmin_only?: boolean;
+}
+
+interface CommunicationInboxState {
+  provider: CommunicationProvider;
+  sessionKey: string | null;
 }
 
 const ACCOUNTING_PROVIDER_META: Record<string, { blurb: string }> = {
@@ -236,6 +247,38 @@ function isWorkspaceAuditDisabledError(error: unknown): boolean {
 const MAIL_PROVIDER_META: Record<MailProvider, { label: string; blurb: string; preview: boolean }> = {
   gmail: { label: 'Gmail', blurb: 'Mailbox sync, attachment capture and ingestion triggers', preview: false },
   outlook: { label: 'Outlook', blurb: 'Mailbox sync, attachment capture and ingestion triggers', preview: true },
+};
+
+const COMMUNICATION_PROVIDER_ORDER: CommunicationProvider[] = ['slack', 'teams', 'telegram', 'whatsapp'];
+
+const COMMUNICATION_PROVIDER_META: Record<
+  CommunicationProvider,
+  { label: string; blurb: string; preview: boolean; sourceLabel: string }
+> = {
+  slack: {
+    label: 'Slack',
+    blurb: 'Workspace channels and DMs routed through the execution-engine gateway',
+    preview: true,
+    sourceLabel: 'source: agent-ping',
+  },
+  teams: {
+    label: 'Teams',
+    blurb: 'Teams threads and DMs available for context requests and replies',
+    preview: true,
+    sourceLabel: 'source: agent-ping',
+  },
+  telegram: {
+    label: 'Telegram',
+    blurb: 'Telegram conversations delivered into Stimulir through the communication gateway',
+    preview: true,
+    sourceLabel: 'source: agent-ping',
+  },
+  whatsapp: {
+    label: 'WhatsApp',
+    blurb: 'WhatsApp business conversations handled by the execution-engine transport',
+    preview: true,
+    sourceLabel: 'source: agent-ping',
+  },
 };
 
 const BUSINESS_OPS_PROVIDER_META: Record<
@@ -277,6 +320,73 @@ const PROVIDER_LOGO_URI: Record<string, string> = {
   gmail: 'https://console.stimulir.com/assets/integrations/gmail.svg',
   outlook: 'https://console.stimulir.com/assets/integrations/outlook.svg',
 };
+
+const PROFILE_PROVIDER_LABELS: Record<string, string> = {
+  stimulir_ledger: 'Stimulir Ledger',
+  xero: 'Xero',
+  quickbooks: 'QuickBooks',
+  free_agent: 'FreeAgent',
+  truelayer: 'TrueLayer',
+  attio: 'Attio',
+  stripe: 'Stripe',
+  gmail: 'Gmail',
+  outlook: 'Outlook',
+  slack: 'Slack',
+  teams: 'Teams',
+  telegram: 'Telegram',
+  whatsapp: 'WhatsApp',
+  github_mcp: 'GitHub',
+  linear_mcp: 'Linear',
+  notion_mcp: 'Notion',
+};
+
+type ProfileIntegration = NonNullable<BusinessProfile['integration']>;
+
+function getProfileIntegrationLabel(provider: string): string {
+  return PROFILE_PROVIDER_LABELS[provider] || titleCase(provider.replace(/_mcp$/i, '').replace(/_/g, ' '));
+}
+
+function getActiveProfileIntegrations(profile: BusinessProfile): ProfileIntegration[] {
+  const rows = Array.isArray(profile.integrations) ? profile.integrations : [];
+  const activeRows = rows.filter((row): row is ProfileIntegration => Boolean(row && row.status === 'active'));
+  if (activeRows.length > 0) return activeRows;
+  return profile.integration && profile.integration.status === 'active' ? [profile.integration] : [];
+}
+
+function getProfileIntegrationDisplayName(integration: ProfileIntegration): string {
+  return String(integration.tenant_name || getProfileIntegrationLabel(integration.provider)).trim();
+}
+
+function ConnectedIntegrationStack({
+  integrations,
+}: {
+  integrations: ProfileIntegration[];
+}) {
+  const visible = integrations.slice(0, 4);
+  const extra = integrations.length - visible.length;
+
+  return (
+    <View style={styles.integrationStack}>
+      {visible.map((integration, index) => (
+        <View
+          key={`${integration.provider}-${index}`}
+          style={[
+            styles.integrationStackItem,
+            index > 0 && styles.integrationStackItemOverlap,
+            { zIndex: visible.length - index },
+          ]}
+        >
+          <ProviderLogo provider={integration.provider} />
+        </View>
+      ))}
+      {extra > 0 ? (
+        <View style={[styles.integrationStackItem, styles.integrationStackItemOverlap, styles.integrationStackExtra]}>
+          <Text style={styles.integrationStackExtraText}>+{extra}</Text>
+        </View>
+      ) : null}
+    </View>
+  );
+}
 
 const LEDGER_SECTION_META: Record<
   LedgerDrilldownKey,
@@ -712,6 +822,8 @@ export function ManageProfilesScreen() {
         <View style={styles.profileList}>
           {filteredProfiles.map((profile) => {
             const selected = profile.id === selectedProfileId;
+            const activeIntegrations = getActiveProfileIntegrations(profile);
+            const activeSummary = activeIntegrations.map(getProfileIntegrationDisplayName).join(' · ');
             return (
               <TouchableOpacity
                 key={profile.id}
@@ -746,11 +858,26 @@ export function ManageProfilesScreen() {
                   </TouchableOpacity>
                 </View>
 
-                {profile.integration ? (
+                {activeIntegrations.length > 0 ? (
+                  <View style={[styles.integrationRow, integrationStyleForStatus('active')]}>
+                    <ConnectedIntegrationStack integrations={activeIntegrations} />
+                    <View style={styles.integrationSummaryTextWrap}>
+                      <Text style={styles.integrationProvider} numberOfLines={1}>
+                        {activeIntegrations.length === 1
+                          ? getProfileIntegrationDisplayName(activeIntegrations[0])
+                          : `${activeIntegrations.length} connected integrations`}
+                      </Text>
+                      <Text style={styles.integrationState} numberOfLines={1}>
+                        {activeIntegrations.length === 1 ? 'Connected' : activeSummary}
+                      </Text>
+                    </View>
+                    <Icon name="check" size={14} color={colors.success} />
+                  </View>
+                ) : profile.integration ? (
                   <View style={[styles.integrationRow, integrationStyleForStatus(profile.integration.status)]}>
                     <View style={styles.integrationLeft}>
                       <Text style={styles.integrationProvider} numberOfLines={1}>
-                        {profile.integration.tenant_name || titleCase(profile.integration.provider)}
+                        {getProfileIntegrationDisplayName(profile.integration)}
                       </Text>
                       <Text style={styles.integrationState}>
                         {profile.integration.status === 'active'
@@ -1387,6 +1514,8 @@ function BusinessProfileOverviewPanel({
   const needsContextTasks = stats?.needs_context_tasks ?? 0;
   const avgConfidence = stats ? `${Number(stats.avg_confidence || 0).toFixed(2)}%` : '—';
   const verificationRate = stats ? `${Math.round(Number(stats.verification_rate || 0) * 100)}%` : '—';
+  const activeIntegrations = getActiveProfileIntegrations(profile);
+  const activeSummary = activeIntegrations.map(getProfileIntegrationDisplayName).join(' · ');
 
   const safeTotal = Math.max(totalTasks, 0);
   const segments =
@@ -1543,17 +1672,32 @@ function BusinessProfileOverviewPanel({
 
       <View style={styles.overviewSectionCard}>
         <View style={styles.overviewSectionHeaderRow}>
-          <Text style={styles.overviewSectionTitle}>Accounting Integration</Text>
+          <Text style={styles.overviewSectionTitle}>Integrations</Text>
           <TouchableOpacity onPress={onEditProfile}>
             <Text style={styles.overviewSectionAction}>Manage →</Text>
           </TouchableOpacity>
         </View>
 
-        {profile.integration ? (
+        {activeIntegrations.length > 0 ? (
+          <View style={[styles.integrationRow, integrationStyleForStatus('active')]}>
+            <ConnectedIntegrationStack integrations={activeIntegrations} />
+            <View style={styles.integrationSummaryTextWrap}>
+              <Text style={styles.integrationProvider} numberOfLines={1}>
+                {activeIntegrations.length === 1
+                  ? getProfileIntegrationDisplayName(activeIntegrations[0])
+                  : `${activeIntegrations.length} connected integrations`}
+              </Text>
+              <Text style={styles.integrationState} numberOfLines={1}>
+                {activeIntegrations.length === 1 ? 'Connected' : activeSummary}
+              </Text>
+            </View>
+            <Icon name="check" size={14} color={colors.success} />
+          </View>
+        ) : profile.integration ? (
           <View style={[styles.integrationRow, integrationStyleForStatus(profile.integration.status)]}>
             <View style={styles.integrationLeft}>
               <Text style={styles.integrationProvider} numberOfLines={1}>
-                {profile.integration.tenant_name || titleCase(profile.integration.provider)}
+                {getProfileIntegrationDisplayName(profile.integration)}
               </Text>
               <Text style={styles.integrationState}>
                 {profile.integration.status === 'active'
@@ -1713,6 +1857,13 @@ function BusinessProfileEditorModal({
     gmail: { status: 'not_connected', connected_email: null, owner_user_id: null, owner_email: null, ownership_scope: 'user' },
     outlook: { status: 'not_connected', connected_email: null, owner_user_id: null, owner_email: null, ownership_scope: 'user' },
   });
+  const [communicationSessions, setCommunicationSessions] = useState<AgentPingSession[]>([]);
+  const [communicationInbox, setCommunicationInbox] = useState<CommunicationInboxState | null>(null);
+  const [communicationMessages, setCommunicationMessages] = useState<AgentPingMessage[]>([]);
+  const [communicationDraft, setCommunicationDraft] = useState('');
+  const [loadingCommunicationMessages, setLoadingCommunicationMessages] = useState(false);
+  const [refreshingCommunication, setRefreshingCommunication] = useState(false);
+  const [sendingCommunication, setSendingCommunication] = useState(false);
   const [syncingLinear, setSyncingLinear] = useState(false);
   const [loadingMcpIntegrations, setLoadingMcpIntegrations] = useState(false);
   const [mcpIntegrations, setMcpIntegrations] = useState<Record<McpProvider, EngineeringIntegrationConfig>>({
@@ -2144,6 +2295,62 @@ function BusinessProfileEditorModal({
     }
   };
 
+  const loadCommunicationSessionData = async (
+    options: { silent?: boolean } = {}
+  ): Promise<AgentPingSession[]> => {
+    if (!profile?.id || fixturesEnabled) {
+      setCommunicationSessions([]);
+      return [];
+    }
+    if (!options.silent) {
+      setRefreshingCommunication(true);
+    }
+    try {
+      const sessions = await fetchAgentPingSessions();
+      const rows = sessions.filter((session) => {
+        const businessProfileId = String(session.business_profile_id || '').trim();
+        const route = (session.last_route || {}) as Record<string, unknown>;
+        const channel = String(route.channel || '').trim().toLowerCase();
+        return businessProfileId === profile.id && COMMUNICATION_PROVIDER_ORDER.includes(channel as CommunicationProvider);
+      });
+      rows.sort((a, b) => new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime());
+      setCommunicationSessions(rows);
+      setCommunicationInbox((current) => {
+        if (!current) return current;
+        const exists = rows.some((session) => session.session_key === current.sessionKey);
+        if (exists) return current;
+        const fallback = rows.find((session) => String((session.last_route || {})['channel'] || '').trim().toLowerCase() === current.provider);
+        return fallback ? { provider: current.provider, sessionKey: fallback.session_key } : null;
+      });
+      return rows;
+    } catch (error: any) {
+      const message = typeof error?.message === 'string' ? error.message : 'Unable to load communication activity';
+      Alert.alert('Unable to load communication activity', message);
+      setCommunicationSessions([]);
+      return [];
+    } finally {
+      if (!options.silent) {
+        setRefreshingCommunication(false);
+      }
+    }
+  };
+
+  const loadCommunicationMessages = async (sessionKey: string): Promise<AgentPingMessage[]> => {
+    setLoadingCommunicationMessages(true);
+    try {
+      const messages = await fetchAgentPingMessages(sessionKey);
+      setCommunicationMessages(messages);
+      return messages;
+    } catch (error: any) {
+      const message = typeof error?.message === 'string' ? error.message : 'Unable to load communication log';
+      Alert.alert('Unable to load communication log', message);
+      setCommunicationMessages([]);
+      return [];
+    } finally {
+      setLoadingCommunicationMessages(false);
+    }
+  };
+
   const loadAuditSettingsData = async () => {
     if (!profile?.id || isCreating) return;
     if (fixturesEnabled) {
@@ -2318,8 +2525,42 @@ function BusinessProfileEditorModal({
     void loadLedgerOverview();
     void loadBusinessOpsIntegrationData();
     void loadMailIntegrationData();
+    void loadCommunicationSessionData({ silent: true });
     void loadMcpIntegrationData();
   }, [activeTab, isCreating, profile?.id, visible, isOverlord]);
+  useEffect(() => {
+    if (communicationInbox?.sessionKey) return;
+    setCommunicationMessages([]);
+    setCommunicationDraft('');
+  }, [communicationInbox?.sessionKey]);
+  const providerInfoByKey = useMemo(
+    () => new Map(integrationProviders.map((provider) => [provider.key, provider])),
+    [integrationProviders]
+  );
+  const communicationSessionsByProvider = useMemo(() => {
+    const grouped: Record<CommunicationProvider, AgentPingSession[]> = {
+      slack: [],
+      teams: [],
+      telegram: [],
+      whatsapp: [],
+    };
+    for (const session of communicationSessions) {
+      const route = (session.last_route || {}) as Record<string, unknown>;
+      const channel = String(route.channel || '').trim().toLowerCase();
+      if (
+        channel === 'slack' ||
+        channel === 'teams' ||
+        channel === 'telegram' ||
+        channel === 'whatsapp'
+      ) {
+        grouped[channel].push(session);
+      }
+    }
+    for (const provider of COMMUNICATION_PROVIDER_ORDER) {
+      grouped[provider].sort((a, b) => new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime());
+    }
+    return grouped;
+  }, [communicationSessions]);
 
   const getProviderIntegrations = (providerKey: string): IntegrationConnection[] => {
     return accountingIntegrations.filter(
@@ -2704,6 +2945,45 @@ function BusinessProfileEditorModal({
         },
       ]
     );
+  };
+
+  const openCommunicationInbox = async (provider: CommunicationProvider) => {
+    const sessions = communicationSessionsByProvider[provider];
+    const firstSession = sessions[0];
+    if (!firstSession) {
+      Alert.alert('No sessions yet', `${COMMUNICATION_PROVIDER_META[provider].label} has not delivered a session to this business yet.`);
+      return;
+    }
+    setCommunicationInbox({ provider, sessionKey: firstSession.session_key });
+    setCommunicationDraft('');
+    await loadCommunicationMessages(firstSession.session_key);
+  };
+
+  const selectCommunicationSession = async (provider: CommunicationProvider, sessionKey: string) => {
+    setCommunicationInbox({ provider, sessionKey });
+    setCommunicationDraft('');
+    await loadCommunicationMessages(sessionKey);
+  };
+
+  const sendCommunicationReply = async () => {
+    const sessionKey = String(communicationInbox?.sessionKey || '').trim();
+    const text = communicationDraft.trim();
+    if (!sessionKey || !text) return;
+    setSendingCommunication(true);
+    try {
+      await sendAgentPingMessage({ sessionKey, text });
+      setCommunicationDraft('');
+      await Promise.all([
+        loadCommunicationMessages(sessionKey),
+        loadCommunicationSessionData({ silent: true }),
+      ]);
+      Alert.alert('Reply sent', 'The response was queued for delivery through the communication gateway.');
+    } catch (error: any) {
+      const message = typeof error?.message === 'string' ? error.message : 'Failed to send reply';
+      Alert.alert('Send failed', message);
+    } finally {
+      setSendingCommunication(false);
+    }
   };
 
   const syncAccountingProvider = async (targetIntegration: IntegrationConnection) => {
@@ -4377,8 +4657,10 @@ function BusinessProfileEditorModal({
                     {(['gmail', 'outlook'] as const).map((providerKey) => {
                       const meta = MAIL_PROVIDER_META[providerKey];
                       const providerToggle = platformProviderToggles[providerKey];
-                      const isPreview = providerToggle?.is_preview ?? meta.preview;
-                      const providerEnabled = providerToggle?.enabled ?? (providerKey === 'gmail');
+                      const providerInfo = providerInfoByKey.get(providerKey);
+                      const isPreview = providerToggle?.is_preview ?? providerInfo?.is_preview ?? meta.preview;
+                      const superadminOnly = Boolean(providerToggle?.superadmin_only ?? providerInfo?.superadmin_only);
+                      const providerEnabled = providerToggle?.enabled ?? providerInfo?.platform_enabled ?? (providerKey === 'gmail');
                       const mailStatus = mailStatuses[providerKey] || {
                         status: 'not_connected',
                         connected_email: null,
@@ -4417,7 +4699,7 @@ function BusinessProfileEditorModal({
                               <ProviderLogo provider={providerKey} />
                             </View>
                             <View style={styles.integrationProviderMain}>
-                              <View style={styles.integrationProviderTitleRow}>
+                          <View style={styles.integrationProviderTitleRow}>
                                 <Text style={styles.integrationProviderName}>{meta.label}</Text>
                                 <View
                                   style={[
@@ -4434,6 +4716,11 @@ function BusinessProfileEditorModal({
                                 {isPreview ? (
                                   <View style={styles.integrationPreviewBadge}>
                                     <Text style={styles.integrationPreviewBadgeText}>Preview</Text>
+                                  </View>
+                                ) : null}
+                                {superadminOnly ? (
+                                  <View style={styles.integrationPreviewBadge}>
+                                    <Text style={styles.integrationPreviewBadgeText}>Superadmin only</Text>
                                   </View>
                                 ) : null}
                               </View>
@@ -4457,6 +4744,10 @@ function BusinessProfileEditorModal({
                             {!providerEnabled ? (
                               <TouchableOpacity style={[styles.integrationActionBtn, styles.integrationActionBtnDisabled]} disabled>
                                 <Text style={styles.integrationActionDisabledText}>Disabled</Text>
+                              </TouchableOpacity>
+                            ) : superadminOnly && !isOverlord ? (
+                              <TouchableOpacity style={[styles.integrationActionBtn, styles.integrationActionBtnDisabled]} disabled>
+                                <Text style={styles.integrationActionDisabledText}>Superadmin only</Text>
                               </TouchableOpacity>
                             ) : isConnected ? (
                               <TouchableOpacity
@@ -4485,6 +4776,225 @@ function BusinessProfileEditorModal({
                       );
                     })}
                   </View>
+                </View>
+
+                <View style={styles.inlineSection}>
+                  <View style={styles.inlineSectionHeaderRow}>
+                    <View style={styles.inlineSectionHeaderTextWrap}>
+                      <Text style={styles.inlineSectionTitle}>Communication Integrations</Text>
+                      <Text style={styles.tabPlaceholderBody}>
+                        Execution-engine channel sessions routed through agent-ping. Open an inbox when a provider has delivered at least one session for this business.
+                      </Text>
+                    </View>
+                    <TouchableOpacity
+                      style={[styles.integrationActionBtn, styles.integrationActionBtnGhost]}
+                      onPress={() => void loadCommunicationSessionData()}
+                      disabled={refreshingCommunication}
+                    >
+                      <Icon name="refresh-cw" size={13} color={colors.foreground} />
+                      <Text style={styles.integrationActionGhostText}>
+                        {refreshingCommunication ? 'Refreshing…' : 'Refresh'}
+                      </Text>
+                    </TouchableOpacity>
+                  </View>
+
+                  <View style={styles.integrationCardsStack}>
+                    {COMMUNICATION_PROVIDER_ORDER.map((providerKey) => {
+                      const meta = COMMUNICATION_PROVIDER_META[providerKey];
+                      const providerToggle = platformProviderToggles[providerKey];
+                      const providerInfo = providerInfoByKey.get(providerKey);
+                      const isPreview = providerToggle?.is_preview ?? providerInfo?.is_preview ?? meta.preview;
+                      const superadminOnly = Boolean(providerToggle?.superadmin_only ?? providerInfo?.superadmin_only);
+                      const providerEnabled = providerToggle?.enabled ?? providerInfo?.platform_enabled ?? true;
+                      const sessions = communicationSessionsByProvider[providerKey];
+                      const latestSession = sessions[0] || null;
+                      const isActiveInbox = communicationInbox?.provider === providerKey;
+                      const latestUpdatedAt = latestSession?.updated_at ? new Date(latestSession.updated_at).toLocaleString() : null;
+                      const latestRoute = String(((latestSession?.last_route || {}) as Record<string, unknown>).peer_id || latestSession?.session_key || '').trim();
+                      const statusLabel = !providerEnabled
+                        ? 'Disabled'
+                        : superadminOnly && !isOverlord
+                          ? 'Superadmin only'
+                          : sessions.length > 0
+                            ? `${sessions.length} active ${sessions.length === 1 ? 'session' : 'sessions'}`
+                            : 'Awaiting first session';
+                      return (
+                        <View
+                          key={providerKey}
+                          style={[
+                            styles.integrationProviderCard,
+                            isPreview ? styles.integrationProviderCardPreview : null,
+                            isActiveInbox ? styles.integrationProviderCardActive : null,
+                          ]}
+                        >
+                          <View style={styles.integrationProviderTopRow}>
+                            <View style={styles.integrationLogoWrap}>
+                              <ProviderLogo provider={providerKey} />
+                            </View>
+                            <View style={styles.integrationProviderMain}>
+                              <View style={styles.integrationProviderTitleRow}>
+                                <Text style={styles.integrationProviderName}>{meta.label}</Text>
+                                <View
+                                  style={[
+                                    styles.integrationStatusDot,
+                                    {
+                                      backgroundColor: providerEnabled && sessions.length > 0 ? colors.success : colors.mutedForeground,
+                                    },
+                                  ]}
+                                />
+                                {isPreview ? (
+                                  <View style={styles.integrationPreviewBadge}>
+                                    <Text style={styles.integrationPreviewBadgeText}>Preview</Text>
+                                  </View>
+                                ) : null}
+                                {superadminOnly ? (
+                                  <View style={styles.integrationPreviewBadge}>
+                                    <Text style={styles.integrationPreviewBadgeText}>Superadmin only</Text>
+                                  </View>
+                                ) : null}
+                              </View>
+                              <Text style={styles.integrationProviderBlurb}>{meta.blurb}</Text>
+                              {latestRoute ? (
+                                <Text style={styles.integrationProviderMetaLine}>Latest route: {latestRoute}</Text>
+                              ) : null}
+                            </View>
+                          </View>
+
+                          <View style={styles.integrationChipRow}>
+                            <IntegrationChip label="communication" />
+                            <IntegrationChip label={meta.sourceLabel} />
+                            <IntegrationChip label={statusLabel} />
+                          </View>
+                          {latestUpdatedAt ? (
+                            <View style={styles.integrationMetaRow}>
+                              <Icon name="clock" size={12} color={colors.mutedForeground} />
+                              <Text style={styles.integrationMetaText}>{latestUpdatedAt}</Text>
+                            </View>
+                          ) : null}
+
+                          <View style={styles.integrationActionsWrap}>
+                            {!providerEnabled ? (
+                              <TouchableOpacity style={[styles.integrationActionBtn, styles.integrationActionBtnDisabled]} disabled>
+                                <Text style={styles.integrationActionDisabledText}>Disabled</Text>
+                              </TouchableOpacity>
+                            ) : superadminOnly && !isOverlord ? (
+                              <TouchableOpacity style={[styles.integrationActionBtn, styles.integrationActionBtnDisabled]} disabled>
+                                <Text style={styles.integrationActionDisabledText}>Superadmin only</Text>
+                              </TouchableOpacity>
+                            ) : sessions.length === 0 ? (
+                              <TouchableOpacity style={[styles.integrationActionBtn, styles.integrationActionBtnDisabled]} disabled>
+                                <Text style={styles.integrationActionDisabledText}>Awaiting first session</Text>
+                              </TouchableOpacity>
+                            ) : (
+                              <TouchableOpacity
+                                style={[styles.integrationActionBtn, styles.integrationActionBtnPrimary]}
+                                onPress={() => void openCommunicationInbox(providerKey)}
+                              >
+                                <Icon name="message-square" size={13} color={colors.primaryForeground} />
+                                <Text style={styles.integrationActionPrimaryText}>
+                                  {isActiveInbox ? 'Inbox open' : 'Open inbox'}
+                                </Text>
+                              </TouchableOpacity>
+                            )}
+                          </View>
+                        </View>
+                      );
+                    })}
+                  </View>
+
+                  {communicationInbox ? (
+                    <View style={styles.communicationLogCard}>
+                      <View style={styles.communicationLogHeader}>
+                        <View style={styles.communicationLogHeaderTextWrap}>
+                          <Text style={styles.integrationProviderName}>
+                            {COMMUNICATION_PROVIDER_META[communicationInbox.provider].label} activity log
+                          </Text>
+                          <Text style={styles.tabPlaceholderBody}>
+                            Recent sessions and replies for this business.
+                          </Text>
+                        </View>
+                        <TouchableOpacity
+                          style={[styles.integrationActionBtn, styles.integrationActionBtnGhost]}
+                          onPress={() => setCommunicationInbox(null)}
+                        >
+                          <Text style={styles.integrationActionGhostText}>Close</Text>
+                        </TouchableOpacity>
+                      </View>
+
+                      <View style={styles.communicationSessionList}>
+                        {communicationSessionsByProvider[communicationInbox.provider].map((session) => {
+                          const active = communicationInbox.sessionKey === session.session_key;
+                          const peerLabel = String(((session.last_route || {}) as Record<string, unknown>).peer_id || session.session_key || '').trim();
+                          return (
+                            <TouchableOpacity
+                              key={session.session_key}
+                              style={[styles.communicationSessionItem, active ? styles.communicationSessionItemActive : null]}
+                              onPress={() => void selectCommunicationSession(communicationInbox.provider, session.session_key)}
+                            >
+                              <Text style={styles.communicationSessionPeer}>{peerLabel || session.session_key}</Text>
+                              <Text style={styles.communicationSessionMeta}>Session {session.session_key}</Text>
+                              <Text style={styles.communicationSessionMeta}>
+                                Updated {new Date(session.updated_at).toLocaleString()}
+                              </Text>
+                            </TouchableOpacity>
+                          );
+                        })}
+                      </View>
+
+                      <View style={styles.communicationMessageList}>
+                        {loadingCommunicationMessages ? (
+                          <Text style={styles.tabPlaceholderBody}>Loading conversation…</Text>
+                        ) : communicationMessages.length === 0 ? (
+                          <Text style={styles.tabPlaceholderBody}>No messages yet.</Text>
+                        ) : (
+                          communicationMessages
+                            .slice()
+                            .reverse()
+                            .map((message) => (
+                              <View
+                                key={message.id}
+                                style={[
+                                  styles.communicationMessageBubble,
+                                  message.direction === 'outbound' ? styles.communicationMessageBubbleOutbound : null,
+                                ]}
+                              >
+                                <View style={styles.communicationMessageMetaRow}>
+                                  <Text style={styles.communicationMessageMeta}>{message.direction.toUpperCase()}</Text>
+                                  <Text style={styles.communicationMessageMeta}>
+                                    {new Date(message.created_at).toLocaleString()}
+                                  </Text>
+                                </View>
+                                <Text style={styles.communicationMessageBody}>{message.content || 'No text content'}</Text>
+                              </View>
+                            ))
+                        )}
+                      </View>
+
+                      <View style={styles.communicationComposer}>
+                        <TextInput
+                          value={communicationDraft}
+                          onChangeText={setCommunicationDraft}
+                          placeholder={`Reply on ${COMMUNICATION_PROVIDER_META[communicationInbox.provider].label}...`}
+                          multiline
+                          style={styles.communicationComposerInput}
+                        />
+                        <TouchableOpacity
+                          style={[
+                            styles.integrationActionBtn,
+                            styles.integrationActionBtnPrimary,
+                            (!communicationDraft.trim() || sendingCommunication) && styles.integrationActionBtnDisabled,
+                          ]}
+                          onPress={() => void sendCommunicationReply()}
+                          disabled={!communicationDraft.trim() || sendingCommunication}
+                        >
+                          <Icon name="send" size={13} color={colors.primaryForeground} />
+                          <Text style={styles.integrationActionPrimaryText}>
+                            {sendingCommunication ? 'Sending…' : 'Send'}
+                          </Text>
+                        </TouchableOpacity>
+                      </View>
+                    </View>
+                  ) : null}
                 </View>
 
                 {isOverlord ? (
@@ -5175,6 +5685,56 @@ function ProviderLogo({ provider }: { provider: string }) {
     );
   }
 
+  if (provider === 'slack') {
+    return (
+      <View style={styles.integrationLogoInner}>
+        <Svg width="100%" height="100%" viewBox="0 0 512 512" fill="none">
+          <Path d="m110 207h97m0-97h.1v-.1" stroke="#36C5F0" strokeWidth={78} strokeLinecap="round" />
+          <Path d="m305 110v97m97 0v.1h.1" stroke="#2EB67D" strokeWidth={78} strokeLinecap="round" />
+          <Path d="m402 305h-97m0 97h-.1v.1" stroke="#ECB22E" strokeWidth={78} strokeLinecap="round" />
+          <Path d="M110 305h.1v.1m97 0v97" stroke="#E01E5A" strokeWidth={78} strokeLinecap="round" />
+        </Svg>
+      </View>
+    );
+  }
+
+  if (provider === 'teams') {
+    return (
+      <View style={styles.integrationLogoInner}>
+        <Svg width="100%" height="100%" viewBox="0 0 32 32">
+          <Path d="M28.65 12h-6.788L21 13.1v7.263C21 22.37 23.015 24 25.5 24s4.5-1.63 4.5-3.641V13.1a1.242 1.242 0 0 0-1.35-1.1z" fill="#5059C9" />
+          <Circle cx="26" cy="8" r="3" fill="#5059C9" />
+          <Path d="M10 22.755v-9.617A1.138 1.138 0 0 1 11.138 12h10.724A1.138 1.138 0 0 1 23 13.138v9.617A6.245 6.245 0 0 1 16.755 29h-.51A6.245 6.245 0 0 1 10 22.755z" fill="#7B83EB" />
+          <Circle cx="17" cy="7" r="4" fill="#7B83EB" />
+          <Path d="M10.125 24h4.1C15.756 24 17 23.394 17 21.846V12h-5.846C10.517 12 10 14.517 10 15.154v7.6A6.222 6.222 0 0 0 10.125 24zm6.807-13.007A1.4 1.4 0 0 0 15.6 10h-1.22a3.958 3.958 0 0 0 2.552.993z" fill="#000000" opacity={0.5} />
+          <Rect x="2" y="9" width="14" height="14" rx="1.4" fill="#4B53BC" />
+          <Path d="M13.49 13.154h-3.111v7.778H8.823v-7.778H5.712V11.6h7.778z" fill="#FFFFFF" />
+        </Svg>
+      </View>
+    );
+  }
+
+  if (provider === 'telegram') {
+    return (
+      <View style={styles.integrationLogoInner}>
+        <Svg width="100%" height="100%" viewBox="0 0 24 24">
+          <Path d="M12 2a10 10 0 1 1 0 20 10 10 0 0 1 0-20Z" fill="#229ED9" />
+          <Path d="M6.3 11.7 17.4 7.4c.5-.2.9.1.8.7l-1.9 8.9c-.1.5-.5.7-.9.5l-2.9-2.1-1.4 1.3c-.2.2-.3.3-.7.3l.2-3 5.5-5c.2-.2 0-.4-.3-.2l-6.8 4.3-2.9-.9c-.6-.2-.6-.6.1-.9Z" fill="#FFFFFF" />
+        </Svg>
+      </View>
+    );
+  }
+
+  if (provider === 'whatsapp') {
+    return (
+      <View style={styles.integrationLogoInner}>
+        <Svg width="100%" height="100%" viewBox="0 0 24 24">
+          <Path fill="#25D366" d="M17.472 14.382c-.297-.149-1.758-.867-2.03-.967-.273-.099-.471-.148-.67.15-.197.297-.767.966-.94 1.164-.173.199-.347.223-.644.075-.297-.15-1.255-.463-2.39-1.475-.883-.788-1.48-1.761-1.653-2.059-.173-.297-.018-.458.13-.606.134-.133.298-.347.446-.52.149-.174.198-.298.298-.497.099-.198.05-.371-.025-.52-.075-.149-.669-1.612-.916-2.207-.242-.579-.487-.5-.669-.51-.173-.008-.371-.01-.57-.01-.198 0-.52.074-.792.372-.272.297-1.04 1.016-1.04 2.479 0 1.462 1.065 2.875 1.213 3.074.149.198 2.096 3.2 5.077 4.487.709.306 1.262.489 1.694.625.712.227 1.36.195 1.871.118.571-.085 1.758-.719 2.006-1.413.248-.694.248-1.289.173-1.413-.074-.124-.272-.198-.57-.347m-5.421 7.403h-.004a9.87 9.87 0 01-5.031-1.378l-.361-.214-3.741.982.998-3.648-.235-.374a9.86 9.86 0 01-1.51-5.26c.001-5.45 4.436-9.884 9.888-9.884 2.64 0 5.122 1.03 6.988 2.898a9.825 9.825 0 012.893 6.994c-.003 5.45-4.437 9.884-9.885 9.884" />
+        </Svg>
+      </View>
+    );
+  }
+
   if (!uri || errored) {
     return <Text style={styles.integrationLogoFallback}>{fallback}</Text>;
   }
@@ -5408,6 +5968,10 @@ const styles = StyleSheet.create({
   integrationLeft: {
     flex: 1,
   },
+  integrationSummaryTextWrap: {
+    flex: 1,
+    minWidth: 0,
+  },
   integrationProvider: {
     ...typography.caption,
     color: colors.foreground,
@@ -5420,6 +5984,36 @@ const styles = StyleSheet.create({
     fontWeight: '500',
     fontSize: 11,
     lineHeight: 14,
+  },
+  integrationStack: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexShrink: 0,
+  },
+  integrationStackItem: {
+    width: 30,
+    height: 30,
+    borderRadius: 15,
+    borderWidth: 1,
+    borderColor: colors.card,
+    backgroundColor: colors.card,
+    alignItems: 'center',
+    justifyContent: 'center',
+    overflow: 'hidden',
+  },
+  integrationStackItemOverlap: {
+    marginLeft: -10,
+  },
+  integrationStackExtra: {
+    backgroundColor: colors.accent,
+    borderColor: colors.card,
+  },
+  integrationStackExtraText: {
+    ...typography.caption,
+    color: colors.primary,
+    fontSize: 10,
+    lineHeight: 12,
+    fontWeight: '700',
   },
 
   statRow: {
@@ -6631,6 +7225,119 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     fontSize: 12,
     lineHeight: 16,
+  },
+  inlineSectionHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+  },
+  inlineSectionHeaderTextWrap: {
+    flex: 1,
+    gap: spacing.xs,
+  },
+  integrationProviderCardActive: {
+    borderColor: colors.primary,
+    backgroundColor: colors.accent,
+  },
+  integrationProviderMetaLine: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    fontSize: 11,
+    lineHeight: 14,
+    fontWeight: '500',
+  },
+  communicationLogCard: {
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: radii.md,
+    backgroundColor: colors.card,
+    padding: spacing.sm + 2,
+    gap: spacing.sm,
+  },
+  communicationLogHeader: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+  },
+  communicationLogHeaderTextWrap: {
+    flex: 1,
+    gap: spacing.xs,
+  },
+  communicationSessionList: {
+    gap: spacing.xs,
+  },
+  communicationSessionItem: {
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: radii.sm,
+    backgroundColor: colors.secondarySoft,
+    padding: spacing.sm,
+    gap: 2,
+  },
+  communicationSessionItemActive: {
+    borderColor: colors.primary,
+    backgroundColor: colors.accent,
+  },
+  communicationSessionPeer: {
+    ...typography.bodyStrong,
+    color: colors.foreground,
+    fontSize: 13,
+    lineHeight: 18,
+  },
+  communicationSessionMeta: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    fontSize: 11,
+    lineHeight: 14,
+    fontWeight: '500',
+  },
+  communicationMessageList: {
+    gap: spacing.sm,
+  },
+  communicationMessageBubble: {
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: radii.md,
+    backgroundColor: colors.secondarySoft,
+    padding: spacing.sm,
+    gap: spacing.xs,
+  },
+  communicationMessageBubbleOutbound: {
+    backgroundColor: colors.accent,
+    borderColor: colors.primary,
+  },
+  communicationMessageMetaRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+  },
+  communicationMessageMeta: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    fontSize: 10,
+    lineHeight: 12,
+    fontWeight: '700',
+  },
+  communicationMessageBody: {
+    ...typography.body,
+    color: colors.foreground,
+  },
+  communicationComposer: {
+    gap: spacing.sm,
+  },
+  communicationComposerInput: {
+    minHeight: 88,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: radii.md,
+    backgroundColor: colors.secondarySoft,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: spacing.sm,
+    color: colors.foreground,
+    textAlignVertical: 'top',
   },
   ledgerDetailsWrap: {
     borderTopWidth: 1,

@@ -3,6 +3,7 @@ import { Clock, Globe, Cpu, RefreshCw, X, ChevronRight, Zap, Search, ArrowLeft, 
 import { cn } from '@/lib/utils';
 import { useAuth } from '@/lib/auth/auth-context';
 import { useBusiness } from '@/lib/business-context';
+import { useLocation } from 'react-router-dom';
 import { DeveloperWorker } from '@/components/developer-worker/DeveloperWorker';
 import { DemandRadar } from '@/components/growth/DemandRadar';
 import { ExperimentLab } from '@/components/growth/ExperimentLab';
@@ -12,6 +13,7 @@ import { PlaybookBuilder } from '@/components/growth/PlaybookBuilder';
 import { growthOpsApi, workerApi, type GrowthOpsStatusResponse, type GrowthWorkerActivityResponse } from '@/lib/api/growth';
 import { useAppDialog } from '@/components/ui/app-dialog';
 import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
+import { readOverlayState, writeOverlayState } from '@/lib/ui/popover-continuity';
 
 // View modes for the popover
 type ViewMode = 'overview' | 'researched' | 'failed' | 'task-detail';
@@ -167,6 +169,8 @@ const EMPTY_INGESTION_STATUS: IngestionStatus = {
 
 type WorkerTab = 'ingestion' | 'research' | 'bookkeeper';
 type GrowthWorkerTab = 'overview' | 'radar' | 'simulation' | 'leads' | 'playbook';
+const WORKER_TABS: WorkerTab[] = ['ingestion', 'research', 'bookkeeper'];
+const VIEW_MODES: ViewMode[] = ['overview', 'researched', 'failed', 'task-detail'];
 
 export function WorkerStatusPopover({
   isOpen,
@@ -178,6 +182,7 @@ export function WorkerStatusPopover({
 }: WorkerStatusPopoverProps) {
   const { session, user } = useAuth();
   const { activeProfile } = useBusiness();
+  const location = useLocation();
   const isEngineeringOps = opsDomain === 'engineering';
   const isGrowthOps = opsDomain === 'growth';
   const developerChatSessionId = `engineering-ops:${(user as any)?.id || 'anonymous'}:${activeProfile?.id || 'global'}`;
@@ -202,8 +207,13 @@ export function WorkerStatusPopover({
   const growthStatusInFlightRef = useRef(false);
   const [growthWorkerTab, setGrowthWorkerTab] = useState<GrowthWorkerTab>('overview');
   const panelRef = useRef<HTMLDivElement | null>(null);
+  const continuityHydratedRef = useRef<string | null>(null);
   const { alert } = useAppDialog();
   const { isWorkerActionable, getWorker, refresh: refreshAiAccess } = useBusinessAiAccess();
+  const continuityStateKey = useMemo(
+    () => `stimulir_overlay:worker-status:${variant}:${opsDomain}:${activeProfile?.id || 'no-profile'}:${location.pathname}`,
+    [activeProfile?.id, location.pathname, opsDomain, variant]
+  );
 
   const growthWorkerRow = getWorker('growth_worker');
   const growthWorkerEnabled = isWorkerActionable('growth_worker');
@@ -240,6 +250,41 @@ export function WorkerStatusPopover({
     if (!isOpen) return;
     void refreshAiAccess();
   }, [isOpen, refreshAiAccess]);
+
+  useEffect(() => {
+    if (continuityHydratedRef.current === continuityStateKey) return;
+    const persisted = readOverlayState<{
+      active_tab?: string;
+      growth_tab?: string;
+      view_mode?: string;
+      show_live_view?: boolean;
+    }>(continuityStateKey);
+    if (persisted) {
+      if (persisted.active_tab && WORKER_TABS.includes(persisted.active_tab as WorkerTab)) {
+        setActiveTab(persisted.active_tab as WorkerTab);
+      }
+      if (persisted.view_mode && VIEW_MODES.includes(persisted.view_mode as ViewMode)) {
+        setViewMode(persisted.view_mode as ViewMode);
+      }
+      if (typeof persisted.show_live_view === 'boolean') {
+        setShowLiveView(persisted.show_live_view);
+      }
+      if (persisted.growth_tab) {
+        setGrowthWorkerTab(persisted.growth_tab as GrowthWorkerTab);
+      }
+    }
+    continuityHydratedRef.current = continuityStateKey;
+  }, [continuityStateKey]);
+
+  useEffect(() => {
+    if (continuityHydratedRef.current !== continuityStateKey) return;
+    writeOverlayState(continuityStateKey, {
+      active_tab: activeTab,
+      growth_tab: growthWorkerTab,
+      view_mode: viewMode,
+      show_live_view: showLiveView,
+    });
+  }, [activeTab, continuityStateKey, growthWorkerTab, showLiveView, viewMode]);
 
   const fetchWithTimeout = async (url: string, token: string): Promise<Response> => {
     const attempts = 2;

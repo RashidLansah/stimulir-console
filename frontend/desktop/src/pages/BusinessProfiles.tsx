@@ -1,5 +1,11 @@
 import React, { useEffect, useState } from 'react';
-import { BusinessProfileCard, BusinessProfile } from '@/components/profile/BusinessProfileCard';
+import {
+  BusinessProfileCard,
+  BusinessProfile,
+  ConnectedIntegrationStack,
+  getActiveProfileIntegrations,
+  getProfileIntegrationDisplayName,
+} from '@/components/profile/BusinessProfileCard';
 import { BusinessProfileEditor } from '@/components/profile/BusinessProfileEditor';
 import { UserProfile } from '@/components/auth/UserProfile';
 import { BusinessSwitcher } from '@/components/profile/BusinessSwitcher';
@@ -20,13 +26,11 @@ import {
   TrendingUp,
   Activity,
   PieChart,
-  Link2,
   Link2Off,
   CheckCircle2
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
-import { PROVIDER_ICONS } from '@/lib/types/integration';
 
 interface ProfileStats {
   total_tasks: number;
@@ -137,7 +141,7 @@ export function BusinessProfiles() {
   }, [profiles, selectedProfile]);
 
   useEffect(() => {
-    if (editorRestoreDone || profiles.length === 0) return;
+    if (editorRestoreDone || loading) return;
     try {
       const raw = localStorage.getItem(editorStateKey);
       if (!raw) {
@@ -173,20 +177,24 @@ export function BusinessProfiles() {
         return;
       }
       const match = profiles.find((item) => item.id === selectedProfileId);
-      if (match) {
-        setSelectedProfile(match);
-        void fetchProfileStats(match.id);
-        void fetchBrowserContextRequests(match.id);
-        setIsEditorOpen(true);
+      if (!match) {
+        setEditorRestoreDone(true);
+        return;
       }
+
+      setSelectedProfile(match);
+      void fetchProfileStats(match.id);
+      void fetchBrowserContextRequests(match.id);
+      setIsEditorOpen(true);
     } catch {
       // ignore
     } finally {
       setEditorRestoreDone(true);
     }
-  }, [editorRestoreDone, profiles]);
+  }, [editorRestoreDone, loading, profiles]);
 
   useEffect(() => {
+    if (!editorRestoreDone) return;
     try {
       localStorage.setItem(
         editorStateKey,
@@ -298,6 +306,7 @@ export function BusinessProfiles() {
     p.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
     p.industry?.toLowerCase().includes(searchQuery.toLowerCase())
   );
+  const selectedActiveIntegrations = selectedProfile ? getActiveProfileIntegrations(selectedProfile) : [];
 
   const setBusinessViewTab = (nextTab: ProfileViewTab) => {
     setProfileViewTab(nextTab);
@@ -604,11 +613,11 @@ export function BusinessProfiles() {
                       </div>
                     </div>
 
-                    {/* Accounting Integration Quick View */}
+                    {/* Accounting Quick View */}
                     <div className="mt-6 pt-6 border-t border-border">
                       <div className="flex items-center justify-between mb-3">
                         <h3 className="text-sm font-medium text-muted-foreground uppercase tracking-wider">
-                          Accounting Integration
+                          Integrations
                         </h3>
                         <button
                           onClick={() => { setEditorTab('general'); setIsCreating(false); setIsEditorOpen(true); }}
@@ -618,20 +627,14 @@ export function BusinessProfiles() {
                         </button>
                       </div>
 
-                      {selectedProfile.integration ? (
+                      {selectedActiveIntegrations.length > 0 ? (
                         <div className="flex items-center gap-3 p-3 bg-green-50 dark:bg-green-950/30 rounded-lg border border-green-200 dark:border-green-800">
-                          {PROVIDER_ICONS[selectedProfile.integration.provider] ? (
-                            <img
-                              src={PROVIDER_ICONS[selectedProfile.integration.provider]}
-                              alt={selectedProfile.integration.provider}
-                              className="w-8 h-8 rounded"
-                            />
-                          ) : (
-                            <Link2 className="w-6 h-6 text-green-600" />
-                          )}
+                          <ConnectedIntegrationStack integrations={selectedActiveIntegrations} size="sm" />
                           <div className="flex-1 min-w-0">
-                            <p className="text-sm font-medium truncate capitalize">
-                              {selectedProfile.integration.tenant_name || selectedProfile.integration.provider}
+                            <p className="text-sm font-medium truncate">
+                              {selectedActiveIntegrations.length === 1
+                                ? getProfileIntegrationDisplayName(selectedActiveIntegrations[0])
+                                : `${selectedActiveIntegrations.length} connected integrations`}
                             </p>
                             <p className="text-xs text-green-600 flex items-center gap-1">
                               <CheckCircle2 className="w-3 h-3" /> Connected

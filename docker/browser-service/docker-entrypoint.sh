@@ -4,6 +4,7 @@ set -euo pipefail
 XVFB_PID=""
 WEBSOCKIFY_PID=""
 AGENT_PING_PID=""
+CHAT_ADAPTER_RUNTIME_PID=""
 BROWSER_SERVICE_PID=""
 MAILCLI_PID=""
 ACCOUNTINGCLI_PID=""
@@ -13,6 +14,7 @@ cleanup() {
     kill "$XVFB_PID" 2>/dev/null || true
     kill "$WEBSOCKIFY_PID" 2>/dev/null || true
     kill "$AGENT_PING_PID" 2>/dev/null || true
+    kill "$CHAT_ADAPTER_RUNTIME_PID" 2>/dev/null || true
     kill "$BROWSER_SERVICE_PID" 2>/dev/null || true
     kill "$MAILCLI_PID" 2>/dev/null || true
     kill "$ACCOUNTINGCLI_PID" 2>/dev/null || true
@@ -79,6 +81,7 @@ monitor_critical_processes() {
         "$MAILCLI_PID" \
         "$ACCOUNTINGCLI_PID" \
         "$DOCCLI_PID" \
+        "$CHAT_ADAPTER_RUNTIME_PID" \
         "$AGENT_PING_PID"
     do
         if [ -n "$pid" ]; then
@@ -112,12 +115,31 @@ hydrate_runtime_secrets_from_aws() {
         return 0
     fi
 
-    if [ -z "${AWS_SECRETS_MANAGER_SECRET_IDS:-}" ]; then
+    local runtime_secret_ids
+    runtime_secret_ids="$(
+        python3 <<'PY'
+import os
+
+ids = []
+for raw in (
+    os.getenv("AWS_SECRETS_MANAGER_SECRET_IDS", ""),
+    os.getenv("EXECUTION_ENGINE_AWS_SECRETS_MANAGER_SECRET_IDS", ""),
+):
+    for item in raw.split(","):
+        item = item.strip()
+        if item and item not in ids:
+            ids.append(item)
+
+print(",".join(ids))
+PY
+    )"
+
+    if [ -z "$runtime_secret_ids" ]; then
         return 0
     fi
 
     local runtime_env_file="/tmp/execution_engine_runtime_secrets.env"
-    if ! python3 > "$runtime_env_file" <<'PY'
+    if ! EXECUTION_ENGINE_RUNTIME_AWS_SECRETS_MANAGER_SECRET_IDS="$runtime_secret_ids" python3 > "$runtime_env_file" <<'PY'
 import json
 import os
 import shlex
@@ -126,7 +148,7 @@ import sys
 import boto3
 
 region = os.getenv("AWS_REGION", "eu-west-2")
-raw_ids = os.getenv("AWS_SECRETS_MANAGER_SECRET_IDS", "")
+raw_ids = os.getenv("EXECUTION_ENGINE_RUNTIME_AWS_SECRETS_MANAGER_SECRET_IDS", "")
 secret_ids = [s.strip() for s in raw_ids.split(",") if s.strip()]
 if not secret_ids:
     raise SystemExit(0)
@@ -208,6 +230,22 @@ if [ "${VNC_ENABLED:-true}" = "true" ]; then
         WEBSOCKIFY_PID=$!
     else
         echo "WARN: websockify is unavailable, skipping noVNC startup"
+    fi
+fi
+
+# Start embedded Chat SDK adapter runtime before agent-ping so the execution
+# engine's transport core can rely on it immediately.
+if [ "${EXECUTION_ENGINE_ENABLE_CHAT_ADAPTER_RUNTIME:-true}" = "true" ]; then
+    export CHAT_ADAPTER_HOST="${CHAT_ADAPTER_HOST:-127.0.0.1}"
+    export CHAT_ADAPTER_PORT="${CHAT_ADAPTER_PORT:-8092}"
+    export AGENT_PING_ADAPTER_RUNTIME_URL="${AGENT_PING_ADAPTER_RUNTIME_URL:-http://${CHAT_ADAPTER_HOST}:${CHAT_ADAPTER_PORT}}"
+
+    if [ -f /opt/embedded-chat-adapter/server.mjs ]; then
+        start_embedded_tool "chat-adapter-runtime" "/tmp/chat-adapter-runtime.log" "CHAT_ADAPTER_RUNTIME_PID" \
+            node /opt/embedded-chat-adapter/server.mjs
+        wait_for_embedded_tool_health "chat-adapter-runtime" "$CHAT_ADAPTER_RUNTIME_PID" "http://${CHAT_ADAPTER_HOST}:${CHAT_ADAPTER_PORT}/health" 30 "/tmp/chat-adapter-runtime.log"
+    else
+        echo "WARN: EXECUTION_ENGINE_ENABLE_CHAT_ADAPTER_RUNTIME=true but /opt/embedded-chat-adapter/server.mjs is unavailable"
     fi
 fi
 

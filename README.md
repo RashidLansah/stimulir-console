@@ -87,6 +87,8 @@ npm run dev
 - [API Specification](./docs/API_SPECIFICATION.md) - REST API documentation
 - [Quick Start](./docs/QUICK_START.md) - Setup guide
 - [Agent-Ping Integration](./docs/AGENT_PING_INTEGRATION.md) - Context Studio and channel transport integration
+- [Agent-Ping Embedded Chat SDK Plan](./docs/AGENT_PING_EMBEDDED_CHAT_SDK_PLAN.md) - Execution-engine embedding plan for adapter-backed channels
+- [Execution-Engine Chat Adapter Secrets](./docs/EXECUTION_ENGINE_CHAT_ADAPTER_SECRETS.md) - AWS Secrets Manager wiring for Slack, Teams, Telegram, and WhatsApp adapters
 
 ## 🛠️ Tech Stack
 

@@ -428,6 +428,7 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
             provider: managedAuthProvider,
             forceReload: true,
             navigate: true,
+            resetSession: managedAuthProvider === 'xero',
           });
           if (!localResult?.success) {
             throw new Error(localResult?.error || 'Unable to open desktop managed auth window.');

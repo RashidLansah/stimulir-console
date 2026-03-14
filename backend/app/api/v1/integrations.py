@@ -34,7 +34,7 @@ from uuid import UUID
 
 from app.core.database import get_db
 from app.core.config import settings
-from app.api import deps, rbac
+from app.api import deps
 from app.models.integration import (
     IntegrationConnection,
     PlatformIntegrationSetting,
@@ -57,7 +57,6 @@ from app.services.integration_crypto import decrypt_secret, encrypt_secret, has_
 from app.services.tool_endpoint_resolver import resolve_tool_base_url
 from app.services.tool_connection_state import ToolConnectionStatus, sync_accounting_projection_from_tool_truth
 from app.services.truelayer import truelayer_service, TrueLayerError
-from app.api.v1.webhooks import create_tasks_from_bank_transactions
 from app.services.posthog_client import get_posthog_client
 from posthog import new_context, identify_context
 
@@ -99,6 +98,30 @@ PROVIDER_DEFS: dict[str, dict[str, Any]] = {
         "scopes": ["info", "accounts", "balance", "transactions", "offline_access"],
         "is_preview": False,
     },
+    "slack": {
+        "display_name": "Slack",
+        "logo": "",
+        "scopes": [],
+        "is_preview": True,
+    },
+    "teams": {
+        "display_name": "Teams",
+        "logo": "",
+        "scopes": [],
+        "is_preview": True,
+    },
+    "telegram": {
+        "display_name": "Telegram",
+        "logo": "",
+        "scopes": [],
+        "is_preview": True,
+    },
+    "whatsapp": {
+        "display_name": "WhatsApp",
+        "logo": "",
+        "scopes": [],
+        "is_preview": True,
+    },
 }
 
 PROVIDER_DEFAULTS: dict[str, dict[str, bool]] = {
@@ -106,6 +129,10 @@ PROVIDER_DEFAULTS: dict[str, dict[str, bool]] = {
     "quickbooks": {"enabled": True, "is_preview": True, "superadmin_only": False},
     "free_agent": {"enabled": True, "is_preview": True, "superadmin_only": False},
     "truelayer": {"enabled": True, "is_preview": False, "superadmin_only": False},
+    "slack": {"enabled": True, "is_preview": True, "superadmin_only": False},
+    "teams": {"enabled": True, "is_preview": True, "superadmin_only": False},
+    "telegram": {"enabled": True, "is_preview": True, "superadmin_only": False},
+    "whatsapp": {"enabled": True, "is_preview": True, "superadmin_only": False},
 }
 
 OWNERSHIP_SCOPE_USER = "user"
@@ -146,6 +173,8 @@ def _provider_source(provider: str) -> str:
     if provider == "free_agent":
         configured = _normalize_source(settings.ACCOUNTING_PROVIDER_FREE_AGENT_SOURCE)
         return ConnectionSource.ACCOUNTINGCLI.value if configured == LEGACY_CONNECTION_SOURCE else configured
+    if provider in {"slack", "teams", "telegram", "whatsapp"}:
+        return "agent_ping"
     return ""
 
 
@@ -164,6 +193,10 @@ def _truelayer_provider_available() -> bool:
     surface as connectable once platform/provider toggles are enabled.
     """
     return bool(truelayer_service.available())
+
+
+def _agent_ping_available() -> bool:
+    return bool(str(settings.AGENT_PING_SERVER_URL or "").strip())
 
 
 def _truelayer_runtime_ready() -> bool:
@@ -199,7 +232,7 @@ def _connection_source(connection: IntegrationConnection) -> str:
         LEGACY_CONNECTION_SOURCE,
     }:
         return raw
-    connection_id = _to_text(getattr(connection, "connection_id", ""))
+    connection_id = str(getattr(connection, "connection_id", "") or "").strip().lower()
     if connection_id.startswith("accountingcli:"):
         return ConnectionSource.ACCOUNTINGCLI.value
     if connection.provider == "truelayer":
@@ -1541,6 +1574,8 @@ async def list_providers(
             available = _accountingcli_available() and _provider_enabled(key)
         elif source == ConnectionSource.TRUELAYER.value:
             available = _truelayer_provider_available() and _provider_enabled(key)
+        elif source == "agent_ping":
+            available = _agent_ping_available() and _provider_enabled(key)
         else:
             available = False
         available = available and platform_enabled and (is_superadmin or not superadmin_only)

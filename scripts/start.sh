@@ -820,7 +820,7 @@ start_backend() {
 
     if [ -z "${APP_ROLE:-}" ]; then
         export APP_ROLE=all
-        log_info "Defaulting APP_ROLE=all for local startup so backend hosts API and finance worker loops"
+        log_info "Defaulting APP_ROLE=all for local startup so backend co-hosts API and worker loops"
     else
         log_info "Using APP_ROLE=${APP_ROLE} for backend startup"
     fi

@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
@@ -857,7 +857,9 @@ def _render_takeover_page(session_id: str) -> str:
 </html>"""
 
 
-def _render_takeover_page_v2(session_id: str, provider: str = "xero") -> str:
+def _render_takeover_page_v2(
+    session_id: str, provider: str = "xero", return_url: Optional[str] = None
+) -> str:
     """Render the takeover UI.
 
     Keep this implementation free of Python f-string interpolation to avoid
@@ -878,6 +880,7 @@ def _render_takeover_page_v2(session_id: str, provider: str = "xero") -> str:
         else ""
     )
     session_id_json = json.dumps(session_id)
+    return_url_json = json.dumps(str(return_url or "").strip())
     port_str = str(NOVNC_PUBLIC_PORT)
 
     html = """<!doctype html>
@@ -1087,6 +1090,7 @@ def _render_takeover_page_v2(session_id: str, provider: str = "xero") -> str:
 
     <script>
       const sessionId = __SESSION_ID_JSON__;
+      const returnUrl = __RETURN_URL_JSON__;
       const NOVNC_PORT = __NOVNC_PORT__;
       const vnc = document.getElementById('vncFrame');
       const statusEl = document.getElementById('status');
@@ -1451,8 +1455,13 @@ def _render_takeover_page_v2(session_id: str, provider: str = "xero") -> str:
 	          }
           if (data.authenticated) {
             setAuthTags(true, null);
-            statusEl.textContent = 'Saved session. Return to Stimulir and click “Resume Automation”.';
             stopPolling();
+            if (returnUrl) {
+              statusEl.textContent = 'Saved session. Returning to Stimulir…';
+              window.location.assign(returnUrl);
+              return;
+            }
+            statusEl.textContent = 'Saved session. Return to Stimulir and click “Resume Automation”.';
           } else {
             setAuthTags(false, data.blocked_reason || 'unknown');
             statusEl.textContent = 'Still unauthenticated. Use remote browser if needed.';
@@ -1496,6 +1505,7 @@ def _render_takeover_page_v2(session_id: str, provider: str = "xero") -> str:
 
     return (
         html.replace("__SESSION_ID_JSON__", session_id_json)
+        .replace("__RETURN_URL_JSON__", return_url_json)
         .replace("__NOVNC_PORT__", port_str)
         .replace("__PROVIDER_LABEL__", provider_label)
         .replace("__LOGIN_MODE_TITLE__", login_mode_title)
@@ -1505,9 +1515,10 @@ def _render_takeover_page_v2(session_id: str, provider: str = "xero") -> str:
     )
 
 
-def _render_takeover_page_google(session_id: str) -> str:
+def _render_takeover_page_google(session_id: str, return_url: Optional[str] = None) -> str:
     """Minimal provider-specific takeover UI for Google sessions."""
     session_id_json = json.dumps(session_id)
+    return_url_json = json.dumps(str(return_url or "").strip())
     port_str = str(NOVNC_PUBLIC_PORT)
 
     html = """<!doctype html>
@@ -1580,6 +1591,7 @@ def _render_takeover_page_google(session_id: str) -> str:
     </div>
     <script>
       const sessionId = __SESSION_ID_JSON__;
+      const returnUrl = __RETURN_URL_JSON__;
       const NOVNC_PORT = __NOVNC_PORT__;
       const statusEl = document.getElementById('status');
       const vnc = document.getElementById('vncFrame');
@@ -1659,8 +1671,13 @@ def _render_takeover_page_google(session_id: str) -> str:
             return;
           }
           if (data.authenticated) {
-            statusEl.textContent = 'Completed: authenticated. Return to Stimulir and click Resume Automation.';
             stopPolling();
+            if (returnUrl) {
+              statusEl.textContent = 'Saved session. Returning to Stimulir…';
+              window.location.assign(returnUrl);
+              return;
+            }
+            statusEl.textContent = 'Completed: authenticated. Return to Stimulir and click Resume Automation.';
           } else {
             statusEl.textContent = `Completed: still unauthenticated (${data.blocked_reason || 'unknown'}).`;
           }
@@ -1684,7 +1701,11 @@ def _render_takeover_page_google(session_id: str) -> str:
     </script>
   </body>
 </html>"""
-    return html.replace("__SESSION_ID_JSON__", session_id_json).replace("__NOVNC_PORT__", port_str)
+    return (
+        html.replace("__SESSION_ID_JSON__", session_id_json)
+        .replace("__RETURN_URL_JSON__", return_url_json)
+        .replace("__NOVNC_PORT__", port_str)
+    )
 
 
 @app.get("/debug/novnc")
@@ -1718,14 +1739,15 @@ async def debug_novnc() -> JSONResponse:
 
 
 @app.get("/sessions/{session_id}", response_class=HTMLResponse)
-async def session_view(session_id: str) -> str:
+async def session_view(session_id: str, request: Request) -> str:
     sess = _sessions.get(session_id)
     if not sess:
         raise HTTPException(status_code=404, detail="session not found")
     await _ensure_not_expired(sess)
+    return_url = str(request.query_params.get("return_url") or "").strip() or None
     if sess.provider == "google":
-        return _render_takeover_page_google(session_id)
-    return _render_takeover_page_v2(session_id, sess.provider)
+        return _render_takeover_page_google(session_id, return_url=return_url)
+    return _render_takeover_page_v2(session_id, sess.provider, return_url=return_url)
 
 
 class AssistedLoginRequest(BaseModel):

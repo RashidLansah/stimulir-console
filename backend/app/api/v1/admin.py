@@ -64,6 +64,7 @@ from app.services.autumn_customer_provisioning import (
     is_autumn_not_configured_error,
 )
 from app.services.posthog_client import get_posthog_client
+from app.api.v1.business_profiles import _get_profile_integrations
 from posthog import new_context, identify_context
 from pydantic import BaseModel, Field
 import logging
@@ -75,6 +76,7 @@ router = APIRouter()
 ACCOUNTING_PROVIDER_KEYS = ("xero", "quickbooks", "free_agent", "truelayer")
 BUSINESS_OPS_PROVIDER_KEYS = ("attio", "stripe")
 MAIL_PROVIDER_KEYS = ("gmail", "outlook")
+COMMUNICATION_PROVIDER_KEYS = ("slack", "teams", "telegram", "whatsapp")
 MCP_PROVIDER_KEYS = ("github_mcp", "linear_mcp", "notion_mcp")
 DEPRECATED_PROVIDER_KEYS = {"sage", "meta"}
 PLATFORM_PROVIDER_DEFAULTS: Dict[str, Dict[str, bool]] = {
@@ -86,6 +88,10 @@ PLATFORM_PROVIDER_DEFAULTS: Dict[str, Dict[str, bool]] = {
     "stripe": {"enabled": True, "is_preview": True, "superadmin_only": False},
     "gmail": {"enabled": True, "is_preview": False, "superadmin_only": False},
     "outlook": {"enabled": False, "is_preview": True, "superadmin_only": False},
+    "slack": {"enabled": True, "is_preview": True, "superadmin_only": False},
+    "teams": {"enabled": True, "is_preview": True, "superadmin_only": False},
+    "telegram": {"enabled": True, "is_preview": True, "superadmin_only": False},
+    "whatsapp": {"enabled": True, "is_preview": True, "superadmin_only": False},
     "github_mcp": {"enabled": True, "is_preview": False, "superadmin_only": True},
     "linear_mcp": {"enabled": True, "is_preview": False, "superadmin_only": True},
     "notion_mcp": {"enabled": True, "is_preview": False, "superadmin_only": True},
@@ -1010,6 +1016,7 @@ class BusinessSummary(BaseModel):
     created_at: datetime
     integrations_enabled: bool = True
     integration: Optional[BusinessIntegrationSummary] = None
+    integrations: List[BusinessIntegrationSummary] = Field(default_factory=list)
     active_workspace_count: int = 0
     active_worker_count: int = 0
     active_feature_count: int = 0
@@ -2059,54 +2066,22 @@ async def list_all_businesses(
         owner_ids_by_profile[profile_id] = owner_user_id
         owners_by_profile[profile_id] = email
 
-    integrations_result = await db.execute(
-        select(IntegrationConnection)
-        .where(
-            IntegrationConnection.business_profile_id.in_(profile_ids),
-            IntegrationConnection.status != ConnectionStatus.DISCONNECTED.value
-        )
-    )
-    integrations_by_profile = {}
-    for conn in integrations_result.scalars().all():
-        if conn.business_profile_id not in integrations_by_profile:
-            integrations_by_profile[conn.business_profile_id] = conn
-
-    mail_snapshots = await _fetch_mailcli_connection_snapshots(profile_ids, list(MAIL_PROVIDER_KEYS))
-    mail_by_profile: Dict[uuid.UUID, Dict[str, Any]] = {}
-    for snapshot in mail_snapshots:
-        business_profile_id = snapshot.get("business_profile_id")
-        provider = str(snapshot.get("provider") or "").strip().lower()
-        if not isinstance(business_profile_id, uuid.UUID) or provider not in MAIL_PROVIDER_KEYS:
-            continue
-        existing = mail_by_profile.get(business_profile_id)
-        if existing is None:
-            mail_by_profile[business_profile_id] = snapshot
-            continue
-        # Prefer Gmail in summary when both Gmail/Outlook are connected.
-        if str(existing.get("provider") or "").strip().lower() != "gmail" and provider == "gmail":
-            mail_by_profile[business_profile_id] = snapshot
+    profile_integrations = await _get_profile_integrations(db, profile_ids)
 
     summaries = []
     for p in profiles:
-        active_integration = integrations_by_profile.get(p.id)
-        integration_data = None
-        if active_integration:
-            integration_data = {
-                "provider": active_integration.provider,
-                "status": active_integration.status,
-                "enabled": bool(getattr(active_integration, "enabled", True)),
-                "tenant_name": active_integration.tenant_name,
-                "last_sync_at": active_integration.last_sync_at,
-            }
-        elif p.id in mail_by_profile:
-            mail_snapshot = mail_by_profile[p.id]
-            integration_data = {
-                "provider": str(mail_snapshot.get("provider") or ""),
-                "status": str(mail_snapshot.get("status") or ConnectionStatus.DISCONNECTED.value),
+        integrations_data = [
+            {
+                "provider": str(item.get("provider") or ""),
+                "status": str(item.get("status") or ConnectionStatus.DISCONNECTED.value),
                 "enabled": True,
-                "tenant_name": mail_snapshot.get("connected_email"),
-                "last_sync_at": mail_snapshot.get("last_sync_at"),
+                "tenant_name": item.get("tenant_name"),
+                "last_sync_at": item.get("last_sync_at"),
             }
+            for item in profile_integrations.get(p.id, [])
+            if str(item.get("provider") or "").strip()
+        ]
+        integration_data = integrations_data[0] if integrations_data else None
 
         summaries.append({
             "id": p.id,
@@ -2118,6 +2093,7 @@ async def list_all_businesses(
             "created_at": p.created_at,
             "integrations_enabled": integrations_enabled_by_profile.get(p.id, True),
             "integration": integration_data,
+            "integrations": integrations_data,
             "active_workspace_count": sum(
                 1
                 for key in AI_WORKSPACE_DEFAULTS.keys()

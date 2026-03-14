@@ -44,10 +44,21 @@ import {
 import { motion, AnimatePresence } from 'framer-motion';
 import { cn } from '@/lib/utils';
 import { StimulirLogo } from '@/components/brand/StimulirLogo';
-import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import {
+  ConnectedIntegrationStack,
+  getProfileIntegrationDisplayName,
+  type ProfileIntegration,
+} from '@/components/profile/BusinessProfileCard';
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useToast } from '@/components/ui/toaster';
 import { useAppDialog } from '@/components/ui/app-dialog';
 import { PROVIDER_ICONS } from '@/lib/types/integration';
+import {
+  COMMUNICATION_PROVIDER_ORDER,
+  CommunicationProviderLogo,
+  formatCommunicationProviderLabel,
+  isCommunicationProvider,
+} from '@/lib/integrations/communication';
 import { resolveBackToAppPath } from '@/lib/navigation/continuity';
 import { PromptsManager, TracesViewer } from '@/components/admin';
 import { SignupRequests } from '@/pages/admin/SignupRequests';
@@ -63,6 +74,7 @@ import {
   ExperimentLab,
 } from '@/components/growth';
 import { AgentChat, FloatingChatButton } from '@/components/agent-chat';
+import { clearOverlayState, readOverlayState, writeOverlayState } from '@/lib/ui/popover-continuity';
 
 interface AdminStats {
   total_users: number;
@@ -74,7 +86,7 @@ interface AdminStats {
 
 interface BusinessIntegration {
   provider: string;
-  status: string;
+  status: 'active' | 'expired' | 'error' | 'disconnected' | 'pending';
   enabled: boolean;
   tenant_name: string | null;
   last_sync_at: string | null;
@@ -90,6 +102,7 @@ interface BusinessSummary {
   created_at: string;
   integrations_enabled: boolean;
   integration: BusinessIntegration | null;
+  integrations?: BusinessIntegration[] | null;
   active_workspace_count: number;
   active_worker_count: number;
   active_feature_count: number;
@@ -185,14 +198,45 @@ function normalizeBusinessSummary(raw: any): BusinessSummary {
         enabled: raw.integration.enabled !== false,
       }
     : null;
+  const integrations = Array.isArray(raw?.integrations)
+    ? raw.integrations.map((item: any) => ({
+        ...item,
+        enabled: item?.enabled !== false,
+      }))
+    : [];
   return {
     ...raw,
     integrations_enabled: raw?.integrations_enabled !== false,
     integration,
+    integrations,
     active_workspace_count: Number(raw?.active_workspace_count || 0),
     active_worker_count: Number(raw?.active_worker_count || 0),
     active_feature_count: Number(raw?.active_feature_count || 0),
   };
+}
+
+function getAdminActiveIntegrations(business: BusinessSummary | null | undefined): ProfileIntegration[] {
+  if (!business) return [];
+  const rows = Array.isArray(business.integrations) ? business.integrations : [];
+  const activeRows = rows
+    .filter((row) => row && row.status === 'active')
+    .map((row) => ({
+      provider: row.provider,
+      status: row.status,
+      tenant_name: row.tenant_name ?? undefined,
+      last_sync_at: row.last_sync_at ?? undefined,
+    }));
+  if (activeRows.length > 0) return activeRows;
+  return business.integration && business.integration.status === 'active'
+    ? [
+        {
+          provider: business.integration.provider,
+          status: business.integration.status,
+          tenant_name: business.integration.tenant_name ?? undefined,
+          last_sync_at: business.integration.last_sync_at ?? undefined,
+        },
+      ]
+    : [];
 }
 
 interface IntegrationHealth {
@@ -290,11 +334,28 @@ const PROVIDER_LABELS: Record<string, string> = {
   stripe: 'Stripe',
   gmail: 'Gmail',
   outlook: 'Outlook',
+  slack: 'Slack',
+  teams: 'Teams',
+  telegram: 'Telegram',
+  whatsapp: 'WhatsApp',
   github_mcp: 'GitHub',
   linear_mcp: 'Linear',
   notion_mcp: 'Notion',
 };
-const PROVIDER_ORDER = ['xero', 'quickbooks', 'free_agent', 'truelayer', 'attio', 'stripe', 'gmail', 'outlook', 'github_mcp', 'linear_mcp', 'notion_mcp'] as const;
+const PROVIDER_ORDER = [
+  'xero',
+  'quickbooks',
+  'free_agent',
+  'truelayer',
+  'attio',
+  'stripe',
+  'gmail',
+  'outlook',
+  ...COMMUNICATION_PROVIDER_ORDER,
+  'github_mcp',
+  'linear_mcp',
+  'notion_mcp',
+] as const;
 const PLATFORM_PROVIDER_DEFAULTS: Record<string, { enabled: boolean; is_preview: boolean; superadmin_only: boolean }> = {
   xero: { enabled: true, is_preview: false, superadmin_only: false },
   quickbooks: { enabled: true, is_preview: true, superadmin_only: false },
@@ -304,6 +365,10 @@ const PLATFORM_PROVIDER_DEFAULTS: Record<string, { enabled: boolean; is_preview:
   stripe: { enabled: true, is_preview: true, superadmin_only: false },
   gmail: { enabled: true, is_preview: false, superadmin_only: false },
   outlook: { enabled: false, is_preview: true, superadmin_only: false },
+  slack: { enabled: true, is_preview: true, superadmin_only: false },
+  teams: { enabled: true, is_preview: true, superadmin_only: false },
+  telegram: { enabled: true, is_preview: true, superadmin_only: false },
+  whatsapp: { enabled: true, is_preview: true, superadmin_only: false },
   github_mcp: { enabled: true, is_preview: false, superadmin_only: true },
   linear_mcp: { enabled: true, is_preview: false, superadmin_only: true },
   notion_mcp: { enabled: true, is_preview: false, superadmin_only: true },
@@ -314,6 +379,7 @@ function getProviderDefaults(provider: string): { enabled: boolean; is_preview: 
 }
 
 function formatProviderLabel(provider: string): string {
+  if (isCommunicationProvider(provider)) return formatCommunicationProviderLabel(provider);
   if (PROVIDER_LABELS[provider]) return PROVIDER_LABELS[provider];
   return provider
     .split('_')
@@ -350,6 +416,19 @@ function McpProviderLogo({ provider }: { provider: 'github_mcp' | 'linear_mcp' |
       />
     </svg>
   );
+}
+
+function ProviderLogo({ provider, className = 'h-5 w-5 object-contain' }: { provider: string; className?: string }) {
+  if (provider === 'github_mcp' || provider === 'linear_mcp' || provider === 'notion_mcp') {
+    return <McpProviderLogo provider={provider} />;
+  }
+  if (isCommunicationProvider(provider)) {
+    return <CommunicationProviderLogo provider={provider} className={className.replace('object-contain', '').trim() || 'h-5 w-5'} />;
+  }
+  if (PROVIDER_ICONS[provider]) {
+    return <img src={PROVIDER_ICONS[provider]} alt={provider} className={className} />;
+  }
+  return <Link2 className="h-4 w-4 text-muted-foreground" />;
 }
 
 interface WorkerOverview {
@@ -549,8 +628,21 @@ export function AdminDashboard() {
   const { user, loading: authLoading, isSynced } = useAuth();
   const { addToast } = useToast();
   const { confirm } = useAppDialog();
+  const location = useLocation();
   const navigate = useNavigate();
   const hasFetchedData = useRef(false);
+  const businessOverlayHydratedRef = useRef<string | null>(null);
+  const workerOverlayHydratedRef = useRef<string | null>(null);
+  const pendingBusinessOverlayIdRef = useRef<string | null>(null);
+  const pendingWorkerOverlayIdRef = useRef<string | null>(null);
+  const businessOverlayStateKey = useMemo(
+    () => `stimulir_overlay:admin-business:${activeTab}:${location.pathname}`,
+    [activeTab, location.pathname]
+  );
+  const workerOverlayStateKey = useMemo(
+    () => `stimulir_overlay:admin-worker:${activeTab}:${location.pathname}`,
+    [activeTab, location.pathname]
+  );
 
   // Cache superadmin verification in localStorage to prevent loading flash
   const SUPERADMIN_CACHE_KEY = 'stimulir_superadmin_verified';
@@ -581,6 +673,26 @@ export function AdminDashboard() {
       navigate(`/admin/${activeTab}`, { replace: true });
     }
   }, [tab, activeTab, navigate]);
+
+  useEffect(() => {
+    if (businessOverlayHydratedRef.current === businessOverlayStateKey) return;
+    const persisted = readOverlayState<{ business_id?: string }>(businessOverlayStateKey);
+    pendingBusinessOverlayIdRef.current =
+      typeof persisted?.business_id === 'string' && persisted.business_id.trim()
+        ? persisted.business_id.trim()
+        : null;
+    businessOverlayHydratedRef.current = businessOverlayStateKey;
+  }, [businessOverlayStateKey]);
+
+  useEffect(() => {
+    if (workerOverlayHydratedRef.current === workerOverlayStateKey) return;
+    const persisted = readOverlayState<{ business_id?: string }>(workerOverlayStateKey);
+    pendingWorkerOverlayIdRef.current =
+      typeof persisted?.business_id === 'string' && persisted.business_id.trim()
+        ? persisted.business_id.trim()
+        : null;
+    workerOverlayHydratedRef.current = workerOverlayStateKey;
+  }, [workerOverlayStateKey]);
 
   useEffect(() => {
     // Don't do anything while auth is still loading or syncing
@@ -772,7 +884,7 @@ export function AdminDashboard() {
   };
 
   const handleAdminResync = async (biz: BusinessSummary) => {
-    if (!biz.integration) return;
+    if (!getAdminActiveIntegrations(biz).some((item) => ACCOUNTING_PROVIDER_SET.has(item.provider))) return;
     setSyncing(true);
     try {
       // Need to get the integration ID first
@@ -798,7 +910,7 @@ export function AdminDashboard() {
   };
 
   const handleAdminDisconnect = async (biz: BusinessSummary) => {
-    if (!biz.integration) return;
+    if (!getAdminActiveIntegrations(biz).some((item) => ACCOUNTING_PROVIDER_SET.has(item.provider))) return;
     const confirmed = await confirm({
       title: 'Disconnect Integration',
       message: `Are you sure you want to disconnect ${biz.name}'s integration? This will stop all data syncing.`,
@@ -1485,6 +1597,43 @@ export function AdminDashboard() {
     }
   }, [businesses, selectedBusiness]);
 
+  useEffect(() => {
+    const pendingId = pendingBusinessOverlayIdRef.current;
+    if (!pendingId || selectedBusiness || businesses.length === 0) return;
+    const match = businesses.find((biz) => biz.id === pendingId);
+    if (match) {
+      setSelectedBusiness(match);
+      pendingBusinessOverlayIdRef.current = null;
+    }
+  }, [businesses, selectedBusiness]);
+
+  useEffect(() => {
+    const pendingId = pendingWorkerOverlayIdRef.current;
+    const workerBusinesses = workerOverview?.businesses || [];
+    if (!pendingId || selectedWorkerBusiness || workerBusinesses.length === 0) return;
+    const match = workerBusinesses.find((business) => business.business_id === pendingId);
+    if (match) {
+      setSelectedWorkerBusiness(match);
+      pendingWorkerOverlayIdRef.current = null;
+    }
+  }, [selectedWorkerBusiness, workerOverview?.businesses]);
+
+  useEffect(() => {
+    if (selectedBusiness) {
+      writeOverlayState(businessOverlayStateKey, { business_id: selectedBusiness.id });
+      return;
+    }
+    clearOverlayState(businessOverlayStateKey);
+  }, [businessOverlayStateKey, selectedBusiness]);
+
+  useEffect(() => {
+    if (selectedWorkerBusiness) {
+      writeOverlayState(workerOverlayStateKey, { business_id: selectedWorkerBusiness.business_id });
+      return;
+    }
+    clearOverlayState(workerOverlayStateKey);
+  }, [selectedWorkerBusiness, workerOverlayStateKey]);
+
   // Close growth dropdown when clicking outside or switching tabs
   useEffect(() => {
     if (activeTab !== 'growth') {
@@ -1573,13 +1722,22 @@ export function AdminDashboard() {
     [displayedPlatformProviderToggles]
   );
 
+  const selectedBusinessActiveIntegrations = useMemo(
+    () => getAdminActiveIntegrations(selectedBusiness),
+    [selectedBusiness]
+  );
+  const selectedBusinessPrimaryIntegration = selectedBusinessActiveIntegrations[0] || selectedBusiness?.integration || null;
+  const selectedBusinessPrimaryAccountingIntegration =
+    selectedBusinessActiveIntegrations.find((item) => ACCOUNTING_PROVIDER_SET.has(item.provider)) || null;
+
   const displayedBusinessProviderToggles = useMemo<BusinessProviderToggle[]>(() => {
     const byProvider = new Map(businessProviderToggles.map((item) => [item.provider, item]));
     const providers = [
       ...new Set([
         ...PROVIDER_ORDER,
         ...businessProviderToggles.map((toggle) => toggle.provider),
-        ...(selectedBusiness?.integration?.provider ? [selectedBusiness.integration.provider] : []),
+        ...selectedBusinessActiveIntegrations.map((integration) => integration.provider),
+        ...(selectedBusinessPrimaryIntegration?.provider ? [selectedBusinessPrimaryIntegration.provider] : []),
       ]),
     ];
 
@@ -1605,21 +1763,22 @@ export function AdminDashboard() {
   }, [
     businessProviderToggles,
     platformProviderToggleMap,
-    selectedBusiness?.integration?.provider,
+    selectedBusinessActiveIntegrations,
+    selectedBusinessPrimaryIntegration?.provider,
   ]);
 
   const selectedBusinessProviderGate = useMemo<BusinessProviderToggle | null>(() => {
-    const provider = selectedBusiness?.integration?.provider;
+    const provider = selectedBusinessPrimaryIntegration?.provider;
     if (!provider) return null;
     return (
       displayedBusinessProviderToggles.find((item) => item.provider === provider) || null
     );
-  }, [displayedBusinessProviderToggles, selectedBusiness?.integration?.provider]);
+  }, [displayedBusinessProviderToggles, selectedBusinessPrimaryIntegration?.provider]);
 
   const selectedBusinessIntegrationEnabled =
-    !!selectedBusiness?.integration &&
-    selectedBusiness.integrations_enabled &&
-    selectedBusiness.integration.enabled &&
+    !!selectedBusinessPrimaryIntegration &&
+    !!selectedBusiness?.integrations_enabled &&
+    (selectedBusiness?.integration?.enabled ?? true) &&
     (selectedBusinessProviderGate?.effective_enabled ?? true);
 
   const aiScopeGroups = useMemo(
@@ -2145,17 +2304,24 @@ export function AdminDashboard() {
                           <div className="text-sm">{biz.owner_email || 'N/A'}</div>
                         </td>
                         <td className="px-6 py-4">
-                          {biz.integration ? (
+                          {getAdminActiveIntegrations(biz).length > 0 ? (
+                            <div className="flex items-center gap-3">
+                              <ConnectedIntegrationStack integrations={getAdminActiveIntegrations(biz)} size="sm" />
+                              <div className="flex flex-col">
+                                <span className="text-xs font-medium">
+                                  {getAdminActiveIntegrations(biz).length === 1
+                                    ? getProfileIntegrationDisplayName(getAdminActiveIntegrations(biz)[0])
+                                    : `${getAdminActiveIntegrations(biz).length} connected integrations`}
+                                </span>
+                                <span className="text-[10px] text-green-600 flex items-center gap-1">
+                                  <CheckCircle2 className="w-3 h-3" />
+                                  Connected
+                                </span>
+                              </div>
+                            </div>
+                          ) : biz.integration ? (
                             <div className="flex items-center gap-2">
-                              {PROVIDER_ICONS[biz.integration.provider] ? (
-                                <img
-                                  src={PROVIDER_ICONS[biz.integration.provider]}
-                                  alt={biz.integration.provider}
-                                  className="w-5 h-5 object-contain"
-                                />
-                              ) : (
-                                <Link2 className="w-4 h-4 text-muted-foreground" />
-                              )}
+                              <ProviderLogo provider={biz.integration.provider} className="h-5 w-5 object-contain" />
                               <div className="flex flex-col">
                                 <span className="text-xs font-medium capitalize">
                                   {biz.integration.tenant_name || biz.integration.provider}
@@ -2318,15 +2484,7 @@ export function AdminDashboard() {
                         return (
                         <div key={provider} className="flex items-center justify-between">
                           <div className="flex items-center gap-3">
-                            {provider === 'github_mcp' || provider === 'linear_mcp' || provider === 'notion_mcp' ? (
-                              <McpProviderLogo provider={provider} />
-                            ) : PROVIDER_ICONS[provider] ? (
-                              <img src={PROVIDER_ICONS[provider]} alt={provider} className="w-6 h-6 object-contain" />
-                            ) : (
-                              <div className="w-6 h-6 bg-secondary rounded flex items-center justify-center">
-                                <Link2 className="w-4 h-4 text-muted-foreground" />
-                              </div>
-                            )}
+                            <ProviderLogo provider={provider} className="h-6 w-6 object-contain" />
                             <div className="flex items-center gap-2">
                               <span className={cn("font-medium", isPreviewProvider && "opacity-70 blur-[0.4px]")}>
                                 {formatProviderLabel(provider)}
@@ -2431,13 +2589,7 @@ export function AdminDashboard() {
                         className="rounded-xl border border-border bg-secondary/20 px-3 py-3"
                       >
                         <div className="mb-2 flex items-center gap-2">
-                          {providerToggle.provider === 'github_mcp' || providerToggle.provider === 'linear_mcp' || providerToggle.provider === 'notion_mcp' ? (
-                            <McpProviderLogo provider={providerToggle.provider} />
-                          ) : PROVIDER_ICONS[providerToggle.provider] ? (
-                            <img src={PROVIDER_ICONS[providerToggle.provider]} alt={providerToggle.provider} className="h-5 w-5 object-contain" />
-                          ) : (
-                            <Link2 className="h-4 w-4 text-muted-foreground" />
-                          )}
+                          <ProviderLogo provider={providerToggle.provider} className="h-5 w-5 object-contain" />
                           <span className="text-sm font-semibold">{formatProviderLabel(providerToggle.provider)}</span>
                           {providerToggle.is_preview ? (
                             <span className="rounded-md border border-border bg-secondary/50 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
@@ -2567,13 +2719,7 @@ export function AdminDashboard() {
                               </td>
                               <td className="px-6 py-3">
                                 <div className="flex items-center gap-2">
-                                  {connection.provider === 'github_mcp' || connection.provider === 'linear_mcp' || connection.provider === 'notion_mcp' ? (
-                                    <McpProviderLogo provider={connection.provider} />
-                                  ) : PROVIDER_ICONS[connection.provider] ? (
-                                    <img src={PROVIDER_ICONS[connection.provider]} alt={connection.provider} className="w-5 h-5 object-contain" />
-                                  ) : (
-                                    <Link2 className="w-4 h-4 text-muted-foreground" />
-                                  )}
+                                  <ProviderLogo provider={connection.provider} className="h-5 w-5 object-contain" />
                                   <span className="text-sm font-medium">
                                     {connection.tenant_name || formatProviderLabel(connection.provider)}
                                   </span>
@@ -3277,59 +3423,59 @@ export function AdminDashboard() {
                     </div>
                   </div>
 
-                  {selectedBusiness.integration ? (
+                  {selectedBusinessPrimaryIntegration ? (
                     <div className={cn(
                       "p-4 rounded-xl border-2",
                       !selectedBusinessIntegrationEnabled
                         ? "bg-amber-50 border-amber-200 dark:bg-amber-950/30 dark:border-amber-800"
-                        : selectedBusiness.integration.status === 'active'
+                        : selectedBusinessPrimaryIntegration.status === 'active'
                         ? "bg-green-50 border-green-200 dark:bg-green-950/30 dark:border-green-800"
-                        : selectedBusiness.integration.status === 'expired'
+                        : selectedBusinessPrimaryIntegration.status === 'expired'
                           ? "bg-yellow-50 border-yellow-200 dark:bg-yellow-950/30 dark:border-yellow-800"
                           : "bg-red-50 border-red-200 dark:bg-red-950/30 dark:border-red-800"
                     )}>
                       <div className="flex items-center gap-3 mb-3">
-                        {PROVIDER_ICONS[selectedBusiness.integration.provider] ? (
-                            <img
-                              src={PROVIDER_ICONS[selectedBusiness.integration.provider]}
-                              alt={selectedBusiness.integration.provider}
-                              className="w-12 h-12 rounded-xl object-contain"
-                            />
+                        {selectedBusinessActiveIntegrations.length > 0 ? (
+                          <ConnectedIntegrationStack integrations={selectedBusinessActiveIntegrations} />
                         ) : (
-                          <div className="w-12 h-12 bg-secondary rounded-xl flex items-center justify-center">
-                            <Link2 className="w-6 h-6 text-muted-foreground" />
+                          <div className="w-12 h-12 rounded-xl border border-border bg-secondary/20 flex items-center justify-center">
+                            <ProviderLogo provider={selectedBusinessPrimaryIntegration.provider} className="h-8 w-8 object-contain" />
                           </div>
                         )}
                         <div>
-                          <p className="font-bold capitalize">
-                            {selectedBusiness.integration.tenant_name || selectedBusiness.integration.provider}
+                          <p className="font-bold">
+                            {selectedBusinessActiveIntegrations.length > 1
+                              ? `${selectedBusinessActiveIntegrations.length} connected integrations`
+                              : getProfileIntegrationDisplayName(selectedBusinessPrimaryIntegration)}
                           </p>
                           <p className={cn(
                             "text-sm flex items-center gap-1",
                             !selectedBusinessIntegrationEnabled && "text-amber-700",
-                            selectedBusinessIntegrationEnabled && selectedBusiness.integration.status === 'active' && "text-green-700",
-                            selectedBusinessIntegrationEnabled && selectedBusiness.integration.status === 'expired' && "text-yellow-700",
-                            selectedBusinessIntegrationEnabled && selectedBusiness.integration.status === 'error' && "text-red-700"
+                            selectedBusinessIntegrationEnabled && selectedBusinessPrimaryIntegration.status === 'active' && "text-green-700",
+                            selectedBusinessIntegrationEnabled && selectedBusinessPrimaryIntegration.status === 'expired' && "text-yellow-700",
+                            selectedBusinessIntegrationEnabled && selectedBusinessPrimaryIntegration.status === 'error' && "text-red-700"
                           )}>
                             {!selectedBusinessIntegrationEnabled ? (
                               <Pause className="w-4 h-4" />
                             ) : null}
-                            {selectedBusinessIntegrationEnabled && selectedBusiness.integration.status === 'active' && <CheckCircle2 className="w-4 h-4" />}
-                            {selectedBusinessIntegrationEnabled && selectedBusiness.integration.status === 'expired' && <AlertCircle className="w-4 h-4" />}
-                            {selectedBusinessIntegrationEnabled && selectedBusiness.integration.status === 'error' && <XCircle className="w-4 h-4" />}
-                            <span className="capitalize">
+                            {selectedBusinessIntegrationEnabled && selectedBusinessPrimaryIntegration.status === 'active' && <CheckCircle2 className="w-4 h-4" />}
+                            {selectedBusinessIntegrationEnabled && selectedBusinessPrimaryIntegration.status === 'expired' && <AlertCircle className="w-4 h-4" />}
+                            {selectedBusinessIntegrationEnabled && selectedBusinessPrimaryIntegration.status === 'error' && <XCircle className="w-4 h-4" />}
+                            <span className={cn(selectedBusinessActiveIntegrations.length > 1 ? '' : 'capitalize')}>
                               {!selectedBusinessIntegrationEnabled
                                 ? 'disabled'
-                                : selectedBusiness.integration.status}
+                                : selectedBusinessActiveIntegrations.length > 1
+                                  ? 'Connected'
+                                  : selectedBusinessPrimaryIntegration.status}
                             </span>
                           </p>
                         </div>
                       </div>
 
-                      {selectedBusiness.integration.last_sync_at && (
+                      {selectedBusinessPrimaryIntegration.last_sync_at && (
                         <p className="text-xs text-muted-foreground flex items-center gap-1 mb-4">
                           <Clock className="w-3 h-3" />
-                          Last sync: {new Date(selectedBusiness.integration.last_sync_at).toLocaleString()}
+                          Last sync: {new Date(selectedBusinessPrimaryIntegration.last_sync_at).toLocaleString()}
                         </p>
                       )}
 
@@ -3339,7 +3485,7 @@ export function AdminDashboard() {
                           onClick={() => handleAdminResync(selectedBusiness)}
                           disabled={
                             syncing ||
-                            selectedBusiness.integration.status !== 'active' ||
+                            !selectedBusinessPrimaryAccountingIntegration ||
                             !selectedBusinessIntegrationEnabled
                           }
                           className="w-full flex items-center justify-center gap-2 px-4 py-2.5 bg-primary text-primary-foreground rounded-lg font-medium hover:opacity-90 disabled:opacity-50"
@@ -3349,6 +3495,7 @@ export function AdminDashboard() {
                         </button>
                         <button
                           onClick={() => handleAdminDisconnect(selectedBusiness)}
+                          disabled={!selectedBusinessPrimaryAccountingIntegration}
                           className="w-full flex items-center justify-center gap-2 px-4 py-2.5 bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400 rounded-lg font-medium hover:bg-red-200 dark:hover:bg-red-900/50"
                         >
                           <Trash2 className="w-4 h-4" />
@@ -3379,13 +3526,7 @@ export function AdminDashboard() {
                             className="flex items-center justify-between rounded-lg border border-border/60 bg-card/50 px-3 py-2"
                           >
                             <div className="flex items-center gap-2">
-                              {providerToggle.provider === 'github_mcp' || providerToggle.provider === 'linear_mcp' || providerToggle.provider === 'notion_mcp' ? (
-                                <McpProviderLogo provider={providerToggle.provider} />
-                              ) : PROVIDER_ICONS[providerToggle.provider] ? (
-                                <img src={PROVIDER_ICONS[providerToggle.provider]} alt={providerToggle.provider} className="h-5 w-5 object-contain" />
-                              ) : (
-                                <Link2 className="h-4 w-4 text-muted-foreground" />
-                              )}
+                              <ProviderLogo provider={providerToggle.provider} className="h-5 w-5 object-contain" />
                               <div>
                                 <p className="text-sm font-medium flex items-center gap-2">
                                   <span>{formatProviderLabel(providerToggle.provider)}</span>

@@ -1,10 +1,9 @@
 import React from 'react';
 import { cn } from '@/lib/utils';
-import { 
-  Building2, 
-  TrendingUp, 
-  Users, 
-  FileCheck, 
+import {
+  Building2,
+  Users,
+  FileCheck,
   Settings,
   ChevronRight,
   Activity,
@@ -51,6 +50,7 @@ export interface BusinessProfile {
   rejected_count?: number;
   // Integration info
   integration?: ProfileIntegration | null;
+  integrations?: ProfileIntegration[] | null;
 }
 
 interface BusinessProfileCardProps {
@@ -60,10 +60,113 @@ interface BusinessProfileCardProps {
   onSettings?: () => void;
 }
 
+const PROFILE_PROVIDER_LABELS: Record<string, string> = {
+  stimulir_ledger: 'Stimulir Ledger',
+  xero: 'Xero',
+  quickbooks: 'QuickBooks',
+  free_agent: 'FreeAgent',
+  truelayer: 'TrueLayer',
+  attio: 'Attio',
+  stripe: 'Stripe',
+  gmail: 'Gmail',
+  outlook: 'Outlook',
+  github_mcp: 'GitHub',
+  linear_mcp: 'Linear',
+  notion_mcp: 'Notion',
+};
+
+export function getActiveProfileIntegrations(profile: BusinessProfile): ProfileIntegration[] {
+  const rows = Array.isArray(profile.integrations) ? profile.integrations : [];
+  const activeRows = rows.filter((row) => row && row.status === 'active');
+  if (activeRows.length > 0) return activeRows;
+  return profile.integration && profile.integration.status === 'active' ? [profile.integration] : [];
+}
+
+export function getProfileIntegrationLabel(provider: string): string {
+  return PROFILE_PROVIDER_LABELS[provider] || provider.replace(/_/g, ' ').replace(/\bmcp\b/gi, '').trim();
+}
+
+export function getProfileIntegrationDisplayName(integration: ProfileIntegration): string {
+  return String(integration.tenant_name || getProfileIntegrationLabel(integration.provider)).trim();
+}
+
+function IntegrationStackLogo({
+  integration,
+  className,
+  style,
+}: {
+  integration: ProfileIntegration;
+  className?: string;
+  style?: React.CSSProperties;
+}) {
+  const iconSrc = PROVIDER_ICONS[integration.provider];
+  const fallback = getProfileIntegrationLabel(integration.provider).charAt(0).toUpperCase() || '?';
+
+  return (
+    <div
+      className={cn(
+        'flex h-9 w-9 items-center justify-center rounded-full border border-background bg-card shadow-sm overflow-hidden',
+        className,
+      )}
+      style={style}
+      title={getProfileIntegrationDisplayName(integration)}
+    >
+      {iconSrc ? (
+        <img src={iconSrc} alt={integration.provider} className="h-full w-full object-contain bg-card p-1.5" />
+      ) : (
+        <span className="text-xs font-semibold text-foreground">{fallback}</span>
+      )}
+    </div>
+  );
+}
+
+export function ConnectedIntegrationStack({
+  integrations,
+  className,
+  size = 'md',
+}: {
+  integrations: ProfileIntegration[];
+  className?: string;
+  size?: 'sm' | 'md';
+}) {
+  const visible = integrations.slice(0, 4);
+  const extra = integrations.length - visible.length;
+  const itemSizeClass = size === 'sm' ? 'h-8 w-8' : 'h-9 w-9';
+  const overlapClass = size === 'sm' ? '-ml-2.5' : '-ml-3';
+
+  return (
+    <div className={cn('flex items-center', className)}>
+      {visible.map((integration, index) => (
+        <IntegrationStackLogo
+          key={`${integration.provider}-${index}`}
+          integration={integration}
+          className={cn('relative', itemSizeClass, index > 0 && overlapClass)}
+          style={{ zIndex: visible.length - index }}
+        />
+      ))}
+      {extra > 0 ? (
+        <div
+          className={cn(
+            'relative flex items-center justify-center rounded-full border border-background bg-primary/10 text-xs font-semibold text-primary shadow-sm',
+            itemSizeClass,
+            overlapClass,
+          )}
+          style={{ zIndex: 0 }}
+          title={`${extra} more connected integration${extra === 1 ? '' : 's'}`}
+        >
+          +{extra}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 export function BusinessProfileCard({ profile, isSelected, onClick, onSettings }: BusinessProfileCardProps) {
   const vendorCount = Object.keys(profile.vendor_patterns || {}).length;
   const patternCount = Object.keys(profile.context_patterns || {}).length;
-  
+  const activeIntegrations = getActiveProfileIntegrations(profile);
+  const connectedSummary = activeIntegrations.map(getProfileIntegrationDisplayName).join(' · ');
+
   return (
     <motion.div
       whileHover={{ scale: 1.02 }}
@@ -71,8 +174,8 @@ export function BusinessProfileCard({ profile, isSelected, onClick, onSettings }
       onClick={onClick}
       className={cn(
         "bg-card border rounded-xl p-5 cursor-pointer transition-all",
-        isSelected 
-          ? "border-primary ring-2 ring-primary/20 shadow-lg" 
+        isSelected
+          ? "border-primary ring-2 ring-primary/20 shadow-lg"
           : "border-border hover:border-primary/50 hover:shadow-md"
       )}
     >
@@ -98,21 +201,36 @@ export function BusinessProfileCard({ profile, isSelected, onClick, onSettings }
       </div>
 
       {/* Integration Status Badge */}
-      {profile.integration ? (
+      {activeIntegrations.length > 0 ? (
+        <div className="flex items-center gap-3 px-3 py-2 rounded-lg mb-4 border bg-green-50 border-green-200 dark:bg-green-900/20 dark:border-green-800">
+          <ConnectedIntegrationStack integrations={activeIntegrations} />
+          <div className="flex-1 min-w-0">
+            <p className="text-xs font-medium truncate">
+              {activeIntegrations.length === 1
+                ? getProfileIntegrationDisplayName(activeIntegrations[0])
+                : `${activeIntegrations.length} connected integrations`}
+            </p>
+            <p className="text-[10px] text-muted-foreground truncate">
+              {activeIntegrations.length === 1 ? 'Connected' : connectedSummary}
+            </p>
+          </div>
+          <CheckCircle2 className="w-4 h-4 text-green-600 flex-shrink-0" />
+        </div>
+      ) : profile.integration ? (
         <div className={cn(
           "flex items-center gap-2 px-3 py-2 rounded-lg mb-4 border",
-          profile.integration.status === 'active' 
-            ? "bg-green-50 border-green-200 dark:bg-green-900/20 dark:border-green-800" 
-            : profile.integration.status === 'expired' 
+          profile.integration.status === 'active'
+            ? "bg-green-50 border-green-200 dark:bg-green-900/20 dark:border-green-800"
+            : profile.integration.status === 'expired'
               ? "bg-yellow-50 border-yellow-200 dark:bg-yellow-900/20 dark:border-yellow-800"
               : profile.integration.status === 'error'
                 ? "bg-red-50 border-red-200 dark:bg-red-900/20 dark:border-red-800"
                 : "bg-slate-50 border-slate-200 dark:bg-slate-800 dark:border-slate-700"
         )}>
           {PROVIDER_ICONS[profile.integration.provider] ? (
-            <img 
-              src={PROVIDER_ICONS[profile.integration.provider]} 
-              alt={profile.integration.provider} 
+            <img
+              src={PROVIDER_ICONS[profile.integration.provider]}
+              alt={profile.integration.provider}
               className="w-5 h-5"
             />
           ) : (
@@ -120,7 +238,7 @@ export function BusinessProfileCard({ profile, isSelected, onClick, onSettings }
           )}
           <div className="flex-1 min-w-0">
             <p className="text-xs font-medium capitalize truncate">
-              {profile.integration.tenant_name || profile.integration.provider}
+              {getProfileIntegrationDisplayName(profile.integration)}
             </p>
             <p className="text-[10px] text-muted-foreground capitalize">
               {profile.integration.status === 'active' ? 'Connected' : profile.integration.status}
@@ -197,7 +315,7 @@ function formatDate(dateString: string) {
   const now = new Date();
   const diffMs = now.getTime() - date.getTime();
   const diffDays = Math.floor(diffMs / (1000 * 60 * 60 * 24));
-  
+
   if (diffDays === 0) return 'today';
   if (diffDays === 1) return 'yesterday';
   if (diffDays < 7) return `${diffDays} days ago`;

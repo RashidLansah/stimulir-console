@@ -6,6 +6,18 @@ import { useToast } from '@/components/ui/toaster';
 import { useAppDialog } from '@/components/ui/app-dialog';
 import { Badge } from '@/components/ui/badge';
 import { useAuth } from '@/lib/auth/auth-context';
+import {
+  agentPingChatApi,
+  type AgentPingMessage,
+  type AgentPingSession,
+} from '@/lib/api/agent-ping-chat';
+import {
+  COMMUNICATION_PROVIDER_META,
+  COMMUNICATION_PROVIDER_ORDER,
+  CommunicationProviderLogo,
+  type CommunicationProvider,
+  isCommunicationProvider,
+} from '@/lib/integrations/communication';
 import { StimulirLogo } from '@/components/brand/StimulirLogo';
 import {
   X,
@@ -25,7 +37,9 @@ import {
   Link2Off,
   RefreshCw,
   Zap,
-  Clock
+  Clock,
+  MessageSquare,
+  SendHorizontal,
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
@@ -73,6 +87,11 @@ interface MailOAuthStatus {
   owner_user_id?: string | null;
   owner_email?: string | null;
   ownership_scope?: 'user' | 'business' | string;
+}
+
+interface CommunicationInboxState {
+  provider: CommunicationProvider;
+  sessionKey: string | null;
 }
 
 interface McpConfig {
@@ -207,6 +226,10 @@ const MAIL_OAUTH_RECENT_OUTCOME_MS = 15_000;
 
 function isMailProvider(value: string): value is MailProvider {
   return value === 'gmail' || value === 'outlook';
+}
+
+function isMcpProvider(value: string): value is McpProvider {
+  return value === 'github_mcp' || value === 'linear_mcp' || value === 'notion_mcp';
 }
 
 function closePopupSafely(popup: Window | null | undefined) {
@@ -375,6 +398,15 @@ function BusinessOpsProviderLogo({ provider }: { provider: BusinessOpsProvider }
   );
 }
 
+function formatCommunicationPeerLabel(session: AgentPingSession | null | undefined): string {
+  const route = (session?.last_route as Record<string, unknown> | null | undefined) || {};
+  const peerId = String(route.peer_id || '').trim();
+  const accountId = String(route.account_id || '').trim();
+  if (peerId && accountId) return `${peerId} • ${accountId}`;
+  if (peerId) return peerId;
+  return session?.session_key || 'Unknown route';
+}
+
 interface BusinessProfileEditorProps {
   profile: BusinessProfile | null;
   onSave: (profile: Partial<BusinessProfile>) => Promise<void>;
@@ -499,6 +531,13 @@ export function BusinessProfileEditor({
     gmail: { status: 'not_connected', connected_email: null },
     outlook: { status: 'not_connected', connected_email: null },
   });
+  const [communicationSessions, setCommunicationSessions] = useState<AgentPingSession[]>([]);
+  const [communicationInbox, setCommunicationInbox] = useState<CommunicationInboxState | null>(null);
+  const [communicationMessages, setCommunicationMessages] = useState<AgentPingMessage[]>([]);
+  const [communicationDraft, setCommunicationDraft] = useState('');
+  const [loadingCommunicationMessages, setLoadingCommunicationMessages] = useState(false);
+  const [refreshingCommunication, setRefreshingCommunication] = useState(false);
+  const [sendingCommunication, setSendingCommunication] = useState(false);
 
   // MCP integrations (business-scoped, secure tokens stored server-side)
   const [mcpIntegrations, setMcpIntegrations] = useState<Record<McpProvider, McpConfig> | null>(null);
@@ -548,6 +587,33 @@ export function BusinessProfileEditor({
     }
     return keys;
   }, [aiWorkspaceAccess]);
+  const providerInfoByKey = useMemo(
+    () => new Map(providers.map((provider) => [provider.key, provider])),
+    [providers]
+  );
+  const communicationSessionsByProvider = useMemo(() => {
+    const grouped: Record<CommunicationProvider, AgentPingSession[]> = {
+      slack: [],
+      teams: [],
+      telegram: [],
+      whatsapp: [],
+    };
+    for (const session of communicationSessions) {
+      const route = (session.last_route as Record<string, unknown> | null | undefined) || {};
+      const channel = String(route.channel || '').trim().toLowerCase();
+      if (isCommunicationProvider(channel)) {
+        grouped[channel].push(session);
+      }
+    }
+    for (const provider of COMMUNICATION_PROVIDER_ORDER) {
+      grouped[provider].sort((a, b) => {
+        const aTime = new Date(a.updated_at).getTime();
+        const bTime = new Date(b.updated_at).getTime();
+        return bTime - aTime;
+      });
+    }
+    return grouped;
+  }, [communicationSessions]);
 
   const clearMailOAuthPolling = useCallback(() => {
     if (mailStatusPollIntervalRef.current) {
@@ -1092,6 +1158,69 @@ export function BusinessProfileEditor({
     }
   };
 
+  const fetchCommunicationSessions = useCallback(
+    async ({ silent = false }: { silent?: boolean } = {}) => {
+      if (!profile?.id) {
+        setCommunicationSessions([]);
+        return [];
+      }
+      if (!silent) {
+        setRefreshingCommunication(true);
+      }
+      try {
+        const sessions = await agentPingChatApi.listSessions();
+        const rows = sessions.filter((session) => {
+          const businessProfileId = String(session.business_profile_id || '').trim();
+          const route = (session.last_route as Record<string, unknown> | null | undefined) || {};
+          const channel = String(route.channel || '').trim().toLowerCase();
+          return businessProfileId === profile.id && isCommunicationProvider(channel);
+        });
+        rows.sort((a, b) => new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime());
+        setCommunicationSessions(rows);
+        setCommunicationInbox((current) => {
+          if (!current) return current;
+          const exists = rows.some((session) => session.session_key === current.sessionKey);
+          if (exists) return current;
+          const fallback = rows.find((session) => {
+            const channel = String((session.last_route as Record<string, unknown> | null | undefined)?.channel || '').trim().toLowerCase();
+            return channel === current.provider;
+          });
+          return fallback ? { provider: current.provider, sessionKey: fallback.session_key } : null;
+        });
+        return rows;
+      } catch (error) {
+        console.error('Failed to fetch communication sessions:', error);
+        if (!silent) {
+          addToast('Failed to load communication activity', 'error');
+        }
+        setCommunicationSessions([]);
+        return [];
+      } finally {
+        if (!silent) {
+          setRefreshingCommunication(false);
+        }
+      }
+    },
+    [addToast, profile?.id]
+  );
+
+  const loadCommunicationMessages = useCallback(
+    async (sessionKey: string) => {
+      setLoadingCommunicationMessages(true);
+      try {
+        const messages = await agentPingChatApi.getMessages(sessionKey);
+        setCommunicationMessages(messages);
+      } catch (error) {
+        console.error('Failed to fetch communication messages:', error);
+        addToast('Failed to load communication log', 'error');
+        setCommunicationMessages([]);
+      } finally {
+        setLoadingCommunicationMessages(false);
+      }
+    },
+    [addToast]
+  );
+
   const fetchIntegrationData = useCallback(async () => {
     if (!profile) return;
     setLoadingIntegration(true);
@@ -1221,16 +1350,24 @@ export function BusinessProfileEditor({
         gmail: toMailStatus(gmailRes),
         outlook: toMailStatus(outlookRes),
       });
+      await fetchCommunicationSessions({ silent: true });
     } catch (error) {
       console.error('Failed to fetch mail OAuth statuses:', error);
       setMailStatuses({
         gmail: { status: 'not_connected', connected_email: null, owner_user_id: null, owner_email: null, ownership_scope: 'user' },
         outlook: { status: 'not_connected', connected_email: null, owner_user_id: null, owner_email: null, ownership_scope: 'user' },
       });
+      await fetchCommunicationSessions({ silent: true });
     } finally {
       setLoadingIntegration(false);
     }
-  }, [currentUserEmail, currentUserId, isOverlord, profile]);
+  }, [currentUserEmail, currentUserId, fetchCommunicationSessions, isOverlord, profile]);
+
+  useEffect(() => {
+    if (communicationInbox?.sessionKey) return;
+    setCommunicationMessages([]);
+    setCommunicationDraft('');
+  }, [communicationInbox?.sessionKey]);
 
   useEffect(() => {
     if (activeTab === 'team' && profileId && !isCreating) {
@@ -1967,6 +2104,57 @@ export function BusinessProfileEditor({
     }
   };
 
+  const handleOpenCommunicationInbox = useCallback(
+    async (provider: CommunicationProvider) => {
+      const sessions = communicationSessionsByProvider[provider];
+      const firstSession = sessions[0];
+      if (!firstSession) {
+        addToast(`No ${COMMUNICATION_PROVIDER_META[provider].label} conversations have reached this business yet.`, 'info');
+        return;
+      }
+      setCommunicationInbox({ provider, sessionKey: firstSession.session_key });
+      setCommunicationDraft('');
+      await loadCommunicationMessages(firstSession.session_key);
+    },
+    [addToast, communicationSessionsByProvider, loadCommunicationMessages]
+  );
+
+  const handleSelectCommunicationSession = useCallback(
+    async (provider: CommunicationProvider, sessionKey: string) => {
+      setCommunicationInbox({ provider, sessionKey });
+      setCommunicationDraft('');
+      await loadCommunicationMessages(sessionKey);
+    },
+    [loadCommunicationMessages]
+  );
+
+  const handleSendCommunicationReply = useCallback(async () => {
+    const sessionKey = String(communicationInbox?.sessionKey || '').trim();
+    const content = communicationDraft.trim();
+    if (!sessionKey || !content) return;
+    setSendingCommunication(true);
+    try {
+      await agentPingChatApi.sendMessage(sessionKey, content);
+      setCommunicationDraft('');
+      await Promise.all([
+        loadCommunicationMessages(sessionKey),
+        fetchCommunicationSessions({ silent: true }),
+      ]);
+      addToast('Communication reply sent', 'success');
+    } catch (error) {
+      console.error('Failed to send communication reply:', error);
+      addToast('Failed to send communication reply', 'error');
+    } finally {
+      setSendingCommunication(false);
+    }
+  }, [
+    addToast,
+    communicationDraft,
+    communicationInbox?.sessionKey,
+    fetchCommunicationSessions,
+    loadCommunicationMessages,
+  ]);
+
   useEffect(() => {
     if (!profile || isCreating) return;
 
@@ -2043,6 +2231,15 @@ export function BusinessProfileEditor({
           }
           return;
         }
+        if (isMcpProvider(providerKey)) {
+          return;
+        }
+        const shouldHandleAsAccountingIntegration = Boolean(
+          connId || (providerKey && providerInfoByKey.has(providerKey))
+        );
+        if (!shouldHandleAsAccountingIntegration) {
+          return;
+        }
         clearMailOAuthPolling();
         closeMailPopup();
         let callbackErrorMessage: string | null = null;
@@ -2117,6 +2314,9 @@ export function BusinessProfileEditor({
       }
 
       if (payload.type === 'MCP_OAUTH_SUCCESS') {
+        if (!isMcpProvider(providerKey)) {
+          return;
+        }
         clearMcpOAuthPolling();
         closeMcpPopup();
         setConnectingMcpProvider(null);
@@ -2128,6 +2328,9 @@ export function BusinessProfileEditor({
       }
 
       if (payload.type === 'MCP_OAUTH_ERROR') {
+        if (!isMcpProvider(providerKey)) {
+          return;
+        }
         clearMcpOAuthPolling();
         setConnectingMcpProvider(null);
         addToast(String(payload.error || 'OAuth failed'), 'error');
@@ -3827,9 +4030,10 @@ export function BusinessProfileEditor({
                     {(['gmail', 'outlook'] as const).map((provider) => {
                       const meta = MAIL_PROVIDER_META[provider];
                       const providerToggle = platformProviderToggles[provider];
-                      const isPreview = providerToggle?.is_preview ?? meta.preview;
-                      const superadminOnly = providerToggle?.superadmin_only ?? false;
-                      const providerEnabled = providerToggle?.enabled ?? (provider === 'gmail');
+                      const providerInfo = providerInfoByKey.get(provider);
+                      const isPreview = providerToggle?.is_preview ?? providerInfo?.is_preview ?? meta.preview;
+                      const superadminOnly = providerToggle?.superadmin_only ?? providerInfo?.superadmin_only ?? false;
+                      const providerEnabled = providerToggle?.enabled ?? providerInfo?.platform_enabled ?? (provider === 'gmail');
                       const providerAccessible = providerEnabled && (!superadminOnly || isOverlord);
                       const mailStatus = mailStatuses[provider] || { status: 'not_connected', connected_email: null, owner_user_id: null, ownership_scope: 'user' };
                       const currentUserId = String(user?.id || '').trim();
@@ -3965,6 +4169,257 @@ export function BusinessProfileEditor({
                       );
                     })}
                   </div>
+                </div>
+
+                <div className="rounded-xl border border-border bg-secondary/20 p-4">
+                  <div className="mb-3 flex items-start justify-between gap-3">
+                    <div>
+                      <h3 className="text-sm font-semibold text-foreground">Communication Integrations</h3>
+                      <p className="text-xs text-muted-foreground">
+                        Communication channels run through the execution-engine gateway. Review active conversations and reply from here once a channel session exists.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void fetchCommunicationSessions()}
+                      disabled={refreshingCommunication}
+                      className="inline-flex items-center gap-2 rounded-lg border border-border bg-card px-3 py-2 text-xs font-medium text-muted-foreground hover:bg-secondary/40 disabled:opacity-50"
+                    >
+                      <RefreshCw className={cn('h-3.5 w-3.5', refreshingCommunication && 'animate-spin')} />
+                      {refreshingCommunication ? 'Refreshing...' : 'Refresh'}
+                    </button>
+                  </div>
+
+                  <div className="space-y-2">
+                    {COMMUNICATION_PROVIDER_ORDER.map((provider) => {
+                      const meta = COMMUNICATION_PROVIDER_META[provider];
+                      const providerToggle = platformProviderToggles[provider];
+                      const providerInfo = providerInfoByKey.get(provider);
+                      const sessions = communicationSessionsByProvider[provider];
+                      const latestSession = sessions[0] || null;
+                      const isPreview = providerToggle?.is_preview ?? providerInfo?.is_preview ?? meta.preview;
+                      const superadminOnly = providerToggle?.superadmin_only ?? providerInfo?.superadmin_only ?? false;
+                      const providerEnabled = providerToggle?.enabled ?? providerInfo?.platform_enabled ?? true;
+                      const providerAccessible = providerEnabled && (!superadminOnly || isOverlord);
+                      const isActiveInbox = communicationInbox?.provider === provider;
+                      const latestUpdatedAt = latestSession?.updated_at ? new Date(latestSession.updated_at).toLocaleString() : null;
+                      const peerLabel = formatCommunicationPeerLabel(latestSession);
+                      const statusLabel = !providerEnabled
+                        ? 'Disabled'
+                        : superadminOnly && !isOverlord
+                          ? 'Superadmin only'
+                          : sessions.length > 0
+                            ? `${sessions.length} active ${sessions.length === 1 ? 'session' : 'sessions'}`
+                            : 'Awaiting first session';
+
+                      return (
+                        <div
+                          key={provider}
+                          className={cn(
+                            'rounded-xl border border-border bg-secondary/30 p-4',
+                            isPreview && 'opacity-70 blur-[0.45px]',
+                            isActiveInbox && 'border-primary/40 bg-card'
+                          )}
+                        >
+                          <div className="flex items-start gap-3">
+                            <div className="h-9 w-9 sm:h-10 sm:w-10 rounded-lg border border-border bg-card flex items-center justify-center flex-shrink-0">
+                              <CommunicationProviderLogo provider={provider} className="h-7 w-7" />
+                            </div>
+
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-start justify-between gap-3">
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-2">
+                                    <p className="font-medium text-foreground">{meta.label}</p>
+                                    <span
+                                      className={cn(
+                                        'inline-block h-2.5 w-2.5 rounded-full',
+                                        providerAccessible && sessions.length > 0 ? 'bg-emerald-500' : 'bg-muted-foreground/50'
+                                      )}
+                                    />
+                                    {isPreview ? (
+                                      <span className="rounded-md border border-border bg-secondary/50 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                                        Preview
+                                      </span>
+                                    ) : null}
+                                    {superadminOnly ? (
+                                      <span className="rounded-md border border-border bg-secondary/50 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                                        Superadmin only
+                                      </span>
+                                    ) : null}
+                                  </div>
+                                  <p className="text-xs text-muted-foreground">{meta.blurb}</p>
+                                  {latestSession ? (
+                                    <p className="mt-1 text-xs text-muted-foreground truncate">
+                                      Latest route: {peerLabel}
+                                    </p>
+                                  ) : null}
+                                </div>
+                              </div>
+
+                              <div className="mt-2 flex flex-wrap gap-1.5">
+                                <span className="rounded-md border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                                  communication
+                                </span>
+                                <span className="rounded-md border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                                  {meta.sourceLabel}
+                                </span>
+                                <span className="rounded-md border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                                  {statusLabel}
+                                </span>
+                                {latestUpdatedAt ? (
+                                  <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
+                                    <Clock className="h-3 w-3" />
+                                    {latestUpdatedAt}
+                                  </span>
+                                ) : null}
+                              </div>
+                            </div>
+                          </div>
+
+                          <div className="mt-3 grid grid-cols-1 gap-2 sm:flex sm:justify-end">
+                            {!providerEnabled ? (
+                              <button
+                                type="button"
+                                disabled
+                                className="w-full sm:w-auto px-4 py-2 bg-secondary text-muted-foreground rounded-lg text-sm font-medium cursor-not-allowed"
+                              >
+                                Disabled
+                              </button>
+                            ) : superadminOnly && !isOverlord ? (
+                              <button
+                                type="button"
+                                disabled
+                                className="w-full sm:w-auto px-4 py-2 bg-secondary text-muted-foreground rounded-lg text-sm font-medium cursor-not-allowed"
+                              >
+                                Superadmin only
+                              </button>
+                            ) : sessions.length === 0 ? (
+                              <button
+                                type="button"
+                                disabled
+                                className="w-full sm:w-auto px-4 py-2 bg-secondary text-muted-foreground rounded-lg text-sm font-medium cursor-not-allowed"
+                              >
+                                Awaiting first session
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => void handleOpenCommunicationInbox(provider)}
+                                className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:opacity-90"
+                              >
+                                <MessageSquare className="h-4 w-4" />
+                                {isActiveInbox ? 'Inbox open' : 'Open inbox'}
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {communicationInbox ? (
+                    <div className="mt-4 rounded-xl border border-border bg-card">
+                      <div className="flex items-center justify-between gap-3 border-b border-border px-4 py-3">
+                        <div>
+                          <h4 className="text-sm font-semibold text-foreground">
+                            {COMMUNICATION_PROVIDER_META[communicationInbox.provider].label} activity log
+                          </h4>
+                          <p className="text-xs text-muted-foreground">
+                            Recent agent-ping sessions for this business. Replies go back through the same channel route.
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setCommunicationInbox(null)}
+                          className="rounded-lg border border-border bg-secondary/30 px-3 py-1.5 text-xs font-medium text-muted-foreground hover:bg-secondary/50"
+                        >
+                          Close
+                        </button>
+                      </div>
+
+                      <div className="grid gap-0 lg:grid-cols-[280px_minmax(0,1fr)]">
+                        <div className="border-b border-border lg:border-b-0 lg:border-r border-border p-3">
+                          <div className="space-y-2">
+                            {communicationSessionsByProvider[communicationInbox.provider].map((session) => {
+                              const active = communicationInbox.sessionKey === session.session_key;
+                              return (
+                                <button
+                                  key={session.session_key}
+                                  type="button"
+                                  onClick={() => void handleSelectCommunicationSession(communicationInbox.provider, session.session_key)}
+                                  className={cn(
+                                    'w-full rounded-xl border px-3 py-2 text-left transition-colors',
+                                    active ? 'border-primary/50 bg-primary/5' : 'border-border bg-secondary/20 hover:bg-secondary/40'
+                                  )}
+                                >
+                                  <p className="text-sm font-medium text-foreground truncate">
+                                    {formatCommunicationPeerLabel(session)}
+                                  </p>
+                                  <p className="mt-1 text-[11px] text-muted-foreground">
+                                    Session {session.session_key}
+                                  </p>
+                                  <p className="mt-1 text-[11px] text-muted-foreground">
+                                    Updated {new Date(session.updated_at).toLocaleString()}
+                                  </p>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        <div className="flex min-h-[320px] flex-col p-3">
+                          <div className="flex-1 space-y-3 overflow-y-auto rounded-xl border border-border bg-secondary/10 p-3">
+                            {loadingCommunicationMessages ? (
+                              <p className="text-sm text-muted-foreground">Loading conversation...</p>
+                            ) : communicationMessages.length === 0 ? (
+                              <p className="text-sm text-muted-foreground">No messages in this session yet.</p>
+                            ) : (
+                              communicationMessages
+                                .slice()
+                                .reverse()
+                                .map((message) => (
+                                  <div
+                                    key={message.id}
+                                    className={cn(
+                                      'rounded-xl border border-border px-3 py-2 text-sm',
+                                      message.direction === 'outbound' ? 'bg-primary/5' : 'bg-card'
+                                    )}
+                                  >
+                                    <div className="mb-1 flex items-center justify-between gap-3 text-[11px] text-muted-foreground">
+                                      <span className="uppercase tracking-wide">{message.direction}</span>
+                                      <span>{new Date(message.created_at).toLocaleString()}</span>
+                                    </div>
+                                    <div className="whitespace-pre-wrap text-foreground">
+                                      {message.content || 'No text content'}
+                                    </div>
+                                  </div>
+                                ))
+                            )}
+                          </div>
+
+                          <div className="mt-3 flex gap-2">
+                            <textarea
+                              value={communicationDraft}
+                              onChange={(event) => setCommunicationDraft(event.target.value)}
+                              placeholder={`Reply on ${COMMUNICATION_PROVIDER_META[communicationInbox.provider].label}...`}
+                              rows={3}
+                              className="min-h-[84px] flex-1 rounded-xl border border-border bg-background px-3 py-2 text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-primary/20"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => void handleSendCommunicationReply()}
+                              disabled={sendingCommunication || !communicationDraft.trim() || !communicationInbox.sessionKey}
+                              className="inline-flex items-center justify-center gap-2 self-end rounded-xl bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:opacity-90 disabled:opacity-50"
+                            >
+                              <SendHorizontal className="h-4 w-4" />
+                              {sendingCommunication ? 'Sending...' : 'Send'}
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  ) : null}
                 </div>
 
                 {isOverlord && visibleMcpProviderItems.length > 0 ? (

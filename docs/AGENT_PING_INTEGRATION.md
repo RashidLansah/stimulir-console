@@ -4,8 +4,12 @@
 
 `agent-ping` is the transport and daemon layer for external channel communication.
 
+Implementation follow-up:
+- Embedded execution-engine adapter plan: `docs/AGENT_PING_EMBEDDED_CHAT_SDK_PLAN.md`
+- Execution-engine chat adapter secrets: `docs/EXECUTION_ENGINE_CHAT_ADAPTER_SECRETS.md`
+
 It is responsible for:
-- Channel ingress/egress (Slack, Telegram, WhatsApp sidecar)
+- Channel ingress/egress from the embedded execution-engine adapter runtime
 - Session resolution and routing
 - Inbound queueing and retry delivery to backend webhook
 - Message/session APIs for Context Studio
@@ -42,10 +46,13 @@ The Stimulir backend remains responsible for:
 
 ## Runtime Wiring
 
-- `agent-ping` service: `http://agent-ping:8091` (compose network)
+- `agent-ping` runs inside `execution-engine` and is exposed at `http://execution-engine:8091`
 - Backend env:
-  - `AGENT_PING_SERVER_URL=http://agent-ping:8091`
+  - `AGENT_PING_SERVER_URL=http://execution-engine:8091`
   - `AGENT_PING_TOKEN=<shared-token>`
+- Execution-engine env:
+  - `EXECUTION_ENGINE_AWS_SECRETS_MANAGER_SECRET_IDS=<secret-name-or-arn>`
+  - `EXECUTION_ENGINE_ENABLE_CHAT_ADAPTER_RUNTIME=true`
 - Inbound webhook from `agent-ping` to backend:
   - `POST /api/v1/agent-ping/inbound`
 - Media upload from `agent-ping` to backend:

@@ -19,7 +19,7 @@ const LOCAL_DEV_EVENT_CHANNEL = 'desktop:local-dev-worker-event';
 const LOCAL_DEV_SESSION_EXPIRY_MS = 30 * 60 * 1000;
 const MANAGED_AUTH_PROVIDER_CONFIG = {
   xero: {
-    loginUrl: 'https://login.xero.com/identity/user/login',
+    loginUrl: 'https://go.xero.com/',
     displayName: 'Xero',
     seedDomains: ['.xero.com', 'login.xero.com', 'go.xero.com'],
     cookieDomainTokens: ['xero.com'],
@@ -1905,6 +1905,32 @@ function emitManagedAuthNavigationEvent(provider, maybeUrl) {
   });
 }
 
+async function resetManagedAuthLocalSession(provider) {
+  const authWindow = managedAuthWindows.get(provider);
+  if (authWindow && !authWindow.isDestroyed()) {
+    authWindow.destroy();
+  }
+  managedAuthWindows.delete(provider);
+  managedAuthLastEventByProvider.delete(provider);
+
+  const managedSession = electronSession.fromPartition(getManagedAuthPartition(provider));
+  try {
+    await managedSession.clearStorageData();
+  } catch (_error) {
+    // Best effort only.
+  }
+  try {
+    await managedSession.clearCache();
+  } catch (_error) {
+    // Best effort only.
+  }
+  try {
+    await managedSession.flushStorageData();
+  } catch (_error) {
+    // Best effort only.
+  }
+}
+
 async function openManagedAuthLocalWindow(payload = {}) {
   const provider = normalizeManagedAuthProvider(payload.provider);
   if (!provider) {
@@ -1915,15 +1941,20 @@ async function openManagedAuthLocalWindow(payload = {}) {
   if (!targetUrl) {
     throw new Error('Unable to resolve managed auth target URL.');
   }
+  const shouldResetSession =
+    payload.resetSession === true || String(payload.resetSession || '').toLowerCase() === 'true';
+  if (shouldResetSession) {
+    await resetManagedAuthLocalSession(provider);
+  }
   managedAuthLastEventByProvider.delete(provider);
 
   let authWindow = managedAuthWindows.get(provider);
   if (!authWindow || authWindow.isDestroyed()) {
     const isXeroProvider = provider === 'xero';
     authWindow = new BrowserWindow({
-      width: isXeroProvider ? 1180 : 1320,
-      height: isXeroProvider ? 820 : 920,
-      minWidth: isXeroProvider ? 980 : 1080,
+      width: isXeroProvider ? 1080 : 1320,
+      height: isXeroProvider ? 760 : 920,
+      minWidth: isXeroProvider ? 920 : 1080,
       minHeight: isXeroProvider ? 620 : 700,
       show: false,
       title: `Stimulir Managed Auth - ${providerConfig.displayName}`,

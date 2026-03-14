@@ -1134,7 +1134,7 @@ export async function fetchIntegrationProviders(): Promise<IntegrationProvider[]
 }
 
 export async function fetchAdminIntegrationProviderToggles(): Promise<
-  Array<{ provider: string; enabled: boolean; is_preview: boolean }>
+  Array<{ provider: string; enabled: boolean; is_preview: boolean; superadmin_only?: boolean }>
 > {
   return authFetch('/api/v1/admin/integrations/providers');
 }
@@ -1254,6 +1254,27 @@ export async function disconnectMailOAuth(params: {
     method: 'POST',
     body: JSON.stringify({
       business_profile_id: params.businessProfileId,
+    }),
+  });
+}
+
+export async function fetchAgentPingSessions(): Promise<import('../types/api').AgentPingSession[]> {
+  return authFetch('/api/v1/agent-ping/sessions');
+}
+
+export async function fetchAgentPingMessages(sessionKey: string): Promise<import('../types/api').AgentPingMessage[]> {
+  return authFetch(`/api/v1/agent-ping/sessions/${encodeURIComponent(sessionKey)}/messages`);
+}
+
+export async function sendAgentPingMessage(params: {
+  sessionKey: string;
+  text: string;
+}): Promise<{ message_id: string; status: string }> {
+  return authFetch('/api/v1/agent-ping/messages/send', {
+    method: 'POST',
+    body: JSON.stringify({
+      session_key: params.sessionKey,
+      text: params.text,
     }),
   });
 }

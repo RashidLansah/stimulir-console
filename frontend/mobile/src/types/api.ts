@@ -263,6 +263,25 @@ export interface IntegrationConnection {
   source?: 'accountingcli' | 'truelayer' | 'finance_oauth' | string;
 }
 
+export interface AgentPingSession {
+  session_key: string;
+  agent_id: string;
+  business_profile_id?: string | null;
+  user_id?: string | null;
+  last_route?: Record<string, unknown> | null;
+  updated_at: string;
+}
+
+export interface AgentPingMessage {
+  id: string;
+  session_key: string;
+  direction: 'inbound' | 'outbound';
+  channel: string;
+  content?: string | null;
+  attachments?: Array<Record<string, unknown>>;
+  created_at: string;
+}
+
 export interface FinanceOAuthConnection {
   id: string;
   business_profile_id: string;
@@ -497,6 +516,12 @@ export interface BusinessProfile {
     tenant_name?: string | null;
     last_sync_at?: string | null;
   } | null;
+  integrations?: Array<{
+    provider: string;
+    status: 'active' | 'expired' | 'error' | 'disconnected' | 'pending' | string;
+    tenant_name?: string | null;
+    last_sync_at?: string | null;
+  }> | null;
 }
 
 export interface BusinessProfileMember {

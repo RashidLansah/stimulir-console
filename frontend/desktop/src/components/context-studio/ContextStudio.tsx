@@ -89,6 +89,8 @@ import {
   readDeveloperWorkerPrefs,
   requestDesktopLocalSystemAccessApproval,
 } from '@/lib/local-runtime/preferences';
+import { readOverlayState, writeOverlayState } from '@/lib/ui/popover-continuity';
+import { useLocation } from 'react-router-dom';
 
 function makeArtifactId(scopeKey: string, parsed: ParsedArtifactPayload): string {
   const rawIdentifier = String(parsed.identifier || parsed.id || '').trim().toLowerCase();
@@ -585,6 +587,7 @@ function ChatInputArea({
   workspacePath,
   onChangeExecutionTarget,
   onChangePermissionProfile,
+  continuityKey,
 }: {
   pinnedItems: ContextStudioPinnedItem[];
   onRemovePinnedItem?: (id: string) => void;
@@ -613,6 +616,7 @@ function ChatInputArea({
   workspacePath: string;
   onChangeExecutionTarget: (value: 'cloud' | 'local_project') => void;
   onChangePermissionProfile: (value: 'default' | 'full') => void;
+  continuityKey?: string;
 }) {
   const showPinnedTray = pinnedItems.length > 0;
   const canOpenTools = Boolean(
@@ -625,6 +629,7 @@ function ChatInputArea({
 
   const [toolsDrawerOpen, setToolsDrawerOpen] = useState(false);
   const [toolsDrawerQuery, setToolsDrawerQuery] = useState('');
+  const continuityHydratedRef = useRef<string | null>(null);
   const toolsSearchRef = useRef<HTMLInputElement | null>(null);
   const statementFileInputRef = useRef<HTMLInputElement | null>(null);
   const statementImageInputRef = useRef<HTMLInputElement | null>(null);
@@ -655,6 +660,29 @@ function ChatInputArea({
           : `Local runtime (${workspacePath})`
         : 'Local mode disabled on web'
       : 'Cloud runtime';
+
+  useEffect(() => {
+    if (!continuityKey || continuityHydratedRef.current === continuityKey) return;
+    const persisted = readOverlayState<{
+      tools_open?: boolean;
+      tools_query?: string;
+    }>(continuityKey);
+    if (persisted) {
+      setToolsDrawerOpen(Boolean(persisted.tools_open));
+      if (typeof persisted.tools_query === 'string') {
+        setToolsDrawerQuery(persisted.tools_query);
+      }
+    }
+    continuityHydratedRef.current = continuityKey;
+  }, [continuityKey]);
+
+  useEffect(() => {
+    if (!continuityKey || continuityHydratedRef.current !== continuityKey) return;
+    writeOverlayState(continuityKey, {
+      tools_open: toolsDrawerOpen,
+      tools_query: toolsDrawerQuery,
+    });
+  }, [continuityKey, toolsDrawerOpen, toolsDrawerQuery]);
 
   const openStatementPicker = useCallback((kind: 'camera' | 'photos' | 'files') => {
     if (!onAttachBankStatement || bankStatementUploadBusy) return;
@@ -1539,6 +1567,7 @@ export function ContextStudio({
 }: ContextStudioProps) {
   const { user } = useAuth();
   const { activeProfile } = useBusiness();
+  const location = useLocation();
   const { addToast } = useToast();
   const { prompt, alert, confirm, select: selectDialog } = useAppDialog();
   const [input, setInput] = useState(chat.initialPrompt || '');
@@ -1583,6 +1612,10 @@ export function ContextStudio({
   const localModeAllowed = clientPlatform === 'desktop';
   const [executionTarget, setExecutionTarget] = useState<'cloud' | 'local_project'>(() => readDeveloperWorkerPrefs().executionTarget);
   const [permissionProfile, setPermissionProfile] = useState<'default' | 'full'>(() => readDeveloperWorkerPrefs().permissionProfile);
+  const chatInputContinuityKey = useMemo(() => {
+    const businessProfileId = String(chat.sessionMetadata?.businessProfileId || activeProfile?.id || 'no-profile').trim();
+    return `stimulir_overlay:context-studio-tools:${chat.transport}:${businessProfileId}:${workspace.scopeKey}:${location.pathname}`;
+  }, [activeProfile?.id, chat.sessionMetadata, chat.transport, location.pathname, workspace.scopeKey]);
   const [workspacePath, setWorkspacePath] = useState(() => readDeveloperWorkerPrefs().workspacePath);
   const [runtimePinnedItems, setRuntimePinnedItems] = useState<ContextStudioPinnedItem[]>([]);
   const [runtimePinnedAttachments, setRuntimePinnedAttachments] = useState<ChatAttachment[]>([]);
@@ -3718,6 +3751,7 @@ export function ContextStudio({
                     workspacePath={workspacePath}
                     onChangeExecutionTarget={handleChangeExecutionTarget}
                     onChangePermissionProfile={handleChangePermissionProfile}
+                    continuityKey={chatInputContinuityKey}
                   />
                 </div>
               </Panel>
@@ -3773,6 +3807,7 @@ export function ContextStudio({
                 workspacePath={workspacePath}
                 onChangeExecutionTarget={handleChangeExecutionTarget}
                 onChangePermissionProfile={handleChangePermissionProfile}
+                continuityKey={chatInputContinuityKey}
               />
             </div>
           )}

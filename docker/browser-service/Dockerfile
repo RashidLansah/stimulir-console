@@ -11,7 +11,7 @@
 # - noVNC for live viewing (agent mode)
 # - Multi-model support via HybrIE AI Studio
 
-FROM ghcr.io/tosi-n/agent-ping:0.1.0 AS agent_ping_runtime
+FROM ghcr.io/tosi-n/agent-ping:0.2.0 AS agent_ping_runtime
 FROM ghcr.io/tosi-n/mailcli:v0.1.12 AS mailcli_runtime
 FROM ghcr.io/tosi-n/accountingcli:v0.1.10 AS accountingcli_runtime
 
@@ -60,6 +60,8 @@ RUN apt-get update && apt-get install -y \
     wget \
     curl \
     git \
+    nodejs \
+    npm \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
@@ -72,6 +74,12 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 # Embed agent-ping so execution-engine can host browser + ping in one container.
 COPY --from=agent_ping_runtime /usr/local/bin/agent-ping /usr/local/bin/agent-ping
+
+# Embed Chat SDK runtime so execution-engine can host channel adapters in-process.
+RUN mkdir -p /opt/embedded-chat-adapter
+COPY embedded-chat-adapter/package.json /opt/embedded-chat-adapter/package.json
+RUN cd /opt/embedded-chat-adapter && npm install --omit=dev
+COPY embedded-chat-adapter /opt/embedded-chat-adapter
 
 # Embed tool API code so execution-engine can expose mail/accounting endpoints
 # without requiring extra containers.
@@ -156,6 +164,7 @@ ENV NO_COLOR=1
 # 5900: VNC server
 # 6080: noVNC web client
 # 8888: browser execution API
+# 8092: embedded Chat SDK adapter runtime (localhost only)
 # 8001: embedded mailcli API
 # 8002: embedded accountingcli API
 # 8003: optional doccli API (disabled by default)
@@ -165,6 +174,9 @@ EXPOSE 5900 6080 8888 8001 8002 8003
 HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 \
     CMD bash -lc 'set -e; \
         curl -fsS http://localhost:8888/health >/dev/null; \
+        if [ "${EXECUTION_ENGINE_ENABLE_CHAT_ADAPTER_RUNTIME:-true}" = "true" ]; then \
+            curl -fsS "http://localhost:${CHAT_ADAPTER_PORT:-8092}/health" >/dev/null; \
+        fi; \
         if [ "${EXECUTION_ENGINE_ENABLE_EMBEDDED_TOOLS:-true}" = "true" ] && [ "${EXECUTION_ENGINE_ENABLE_MAILCLI:-true}" = "true" ]; then \
             curl -fsS "http://localhost:${MAILCLI_PORT:-8001}/health" >/dev/null; \
         fi; \

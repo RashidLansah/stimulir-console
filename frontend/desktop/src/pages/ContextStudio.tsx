@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { MonthYearSelector } from '@/components/layout/MonthYearSelector';
 import { useScopeStore } from '@/lib/stores/scope-store';
 import { useBusiness } from '@/lib/business-context';
@@ -23,6 +23,7 @@ import {
   LOCAL_CHAT_HISTORY_CHANGED_EVENT,
   type LocalChatHistorySession,
 } from '@/lib/agent-chat/history';
+import { readOverlayState, writeOverlayState } from '@/lib/ui/popover-continuity';
 
 function toMonthKey(year: number, month: number): string {
   return `${year}-${String(month).padStart(2, '0')}`;
@@ -76,10 +77,17 @@ function ContextStudioHistoryButton({
   activeSessionId,
   onSelectSession,
 }: ContextStudioHistoryButtonProps) {
+  const location = useLocation();
   const [isOpen, setIsOpen] = useState(false);
   const [sessions, setSessions] = useState<LocalChatHistorySession[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
   const dropdownRef = useRef<HTMLDivElement | null>(null);
+  const continuityHydratedRef = useRef<string | null>(null);
+  const continuityStateKey = useMemo(
+    () =>
+      `stimulir_overlay:context-studio-history:${domain}:${businessProfileId || 'no-profile'}:${monthKey}:${fallbackTaskId || 'workspace'}:${location.pathname}`,
+    [businessProfileId, domain, fallbackTaskId, location.pathname, monthKey]
+  );
 
   const refreshSessions = useCallback(() => {
     const profileKey = String(businessProfileId || '').trim();
@@ -107,6 +115,29 @@ function ContextStudioHistoryButton({
   useEffect(() => {
     refreshSessions();
   }, [refreshSessions]);
+
+  useEffect(() => {
+    if (continuityHydratedRef.current === continuityStateKey) return;
+    const persisted = readOverlayState<{
+      is_open?: boolean;
+      search_query?: string;
+    }>(continuityStateKey);
+    if (persisted) {
+      setIsOpen(Boolean(persisted.is_open));
+      if (typeof persisted.search_query === 'string') {
+        setSearchQuery(persisted.search_query);
+      }
+    }
+    continuityHydratedRef.current = continuityStateKey;
+  }, [continuityStateKey]);
+
+  useEffect(() => {
+    if (continuityHydratedRef.current !== continuityStateKey) return;
+    writeOverlayState(continuityStateKey, {
+      is_open: isOpen,
+      search_query: searchQuery,
+    });
+  }, [continuityStateKey, isOpen, searchQuery]);
 
   const filteredSessions = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();

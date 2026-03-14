@@ -16,6 +16,9 @@ from app.models.user import SignupStatus, User, ProfileMember, UserRole
 from app.models.profile_invite import ProfileInvite, ProfileInviteStatus
 from app.models.integration import IntegrationConnection, ConnectionStatus
 from app.models.business_settings import BusinessSettings
+from app.models.finance_oauth import FinanceOAuthConnection
+from app.models.engineering_ops import EngineeringIntegrationConfig
+from app.models.tool_connections import MailToolConnection
 from app.api import deps, rbac
 from app.services.profile_invites import normalize_invite_email, send_profile_invite_email
 from app.services.autumn import AutumnError
@@ -28,6 +31,33 @@ from posthog import new_context, identify_context
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
+
+PROFILE_INTEGRATION_PRIORITY = (
+    "stimulir_ledger",
+    "xero",
+    "quickbooks",
+    "free_agent",
+    "truelayer",
+    "attio",
+    "stripe",
+    "gmail",
+    "outlook",
+    "slack",
+    "teams",
+    "telegram",
+    "whatsapp",
+    "github_mcp",
+    "linear_mcp",
+    "notion_mcp",
+)
+PROFILE_INTEGRATION_PRIORITY_RANK = {
+    provider: index for index, provider in enumerate(PROFILE_INTEGRATION_PRIORITY)
+}
+PROFILE_INTEGRATION_STATUS_RANK = {
+    ConnectionStatus.ACTIVE.value: 0,
+    ConnectionStatus.EXPIRED.value: 1,
+    ConnectionStatus.ERROR.value: 2,
+}
 
 
 async def _resolve_current_user_id(current_user: dict, db: AsyncSession) -> uuid.UUID:
@@ -92,6 +122,7 @@ def _serialize_business_profile(
     *,
     task_count: Optional[int] = None,
     integration: Optional[dict] = None,
+    integrations: Optional[list[dict]] = None,
 ) -> dict:
     return {
         "id": str(profile.id),
@@ -107,15 +138,37 @@ def _serialize_business_profile(
         "version": profile.version,
         "task_count": task_count,
         "integration": integration,
+        "integrations": integrations or [],
     }
 
 
 async def _get_profile_integrations(
     db: AsyncSession,
     profile_ids: list[uuid.UUID],
-) -> dict[uuid.UUID, dict]:
+) -> dict[uuid.UUID, list[dict]]:
     if not profile_ids:
         return {}
+
+    integrations_by_profile: dict[uuid.UUID, dict[str, dict]] = {}
+
+    def _integration_sort_key(item: dict) -> tuple[int, int, str]:
+        status = str(item.get("status") or ConnectionStatus.ERROR.value)
+        provider = str(item.get("provider") or "").strip().lower()
+        tenant = str(item.get("tenant_name") or "").strip().lower()
+        return (
+            PROFILE_INTEGRATION_STATUS_RANK.get(status, 9),
+            PROFILE_INTEGRATION_PRIORITY_RANK.get(provider, 999),
+            tenant,
+        )
+
+    def _upsert_integration(profile_id: uuid.UUID, item: dict) -> None:
+        provider = str(item.get("provider") or "").strip().lower()
+        if not provider:
+            return
+        profile_items = integrations_by_profile.setdefault(profile_id, {})
+        existing = profile_items.get(provider)
+        if existing is None or _integration_sort_key(item) < _integration_sort_key(existing):
+            profile_items[provider] = item
 
     integrations_result = await db.execute(
         select(
@@ -130,15 +183,16 @@ async def _get_profile_integrations(
             IntegrationConnection.status != ConnectionStatus.DISCONNECTED.value,
         )
     )
-    integrations_by_profile: dict[uuid.UUID, dict] = {}
     for business_profile_id, provider, status, tenant_name, last_sync_at in integrations_result.all():
-        if business_profile_id not in integrations_by_profile:
-            integrations_by_profile[business_profile_id] = {
+        _upsert_integration(
+            business_profile_id,
+            {
                 "provider": provider,
                 "status": status,
                 "tenant_name": tenant_name,
                 "last_sync_at": last_sync_at,
-            }
+            },
+        )
 
     ledger_settings_result = await db.execute(
         select(
@@ -151,14 +205,106 @@ async def _get_profile_integrations(
         )
     )
     for business_profile_id, ledger_connected_at in ledger_settings_result.all():
-        integrations_by_profile[business_profile_id] = {
-            "provider": "stimulir_ledger",
-            "status": "active",
-            "tenant_name": "Stimulir Ledger",
-            "last_sync_at": ledger_connected_at,
-        }
+        _upsert_integration(
+            business_profile_id,
+            {
+                "provider": "stimulir_ledger",
+                "status": ConnectionStatus.ACTIVE.value,
+                "tenant_name": "Stimulir Ledger",
+                "last_sync_at": ledger_connected_at,
+            },
+        )
 
-    return integrations_by_profile
+    finance_oauth_result = await db.execute(
+        select(
+            FinanceOAuthConnection.business_profile_id,
+            FinanceOAuthConnection.provider,
+            FinanceOAuthConnection.status,
+            FinanceOAuthConnection.external_workspace_name,
+            FinanceOAuthConnection.external_account_name,
+            FinanceOAuthConnection.last_validated_at,
+            FinanceOAuthConnection.updated_at,
+        )
+        .where(
+            FinanceOAuthConnection.business_profile_id.in_(profile_ids),
+            FinanceOAuthConnection.enabled.is_(True),
+            FinanceOAuthConnection.status != ConnectionStatus.DISCONNECTED.value,
+        )
+    )
+    for (
+        business_profile_id,
+        provider,
+        status,
+        external_workspace_name,
+        external_account_name,
+        last_validated_at,
+        updated_at,
+    ) in finance_oauth_result.all():
+        _upsert_integration(
+            business_profile_id,
+            {
+                "provider": provider,
+                "status": status,
+                "tenant_name": external_workspace_name or external_account_name,
+                "last_sync_at": last_validated_at or updated_at,
+            },
+        )
+
+    engineering_result = await db.execute(
+        select(
+            EngineeringIntegrationConfig.business_profile_id,
+            EngineeringIntegrationConfig.provider,
+            EngineeringIntegrationConfig.last_validated_at,
+            EngineeringIntegrationConfig.updated_at,
+        )
+        .where(
+            EngineeringIntegrationConfig.business_profile_id.in_(profile_ids),
+            EngineeringIntegrationConfig.enabled.is_(True),
+            EngineeringIntegrationConfig.token_encrypted.is_not(None),
+        )
+    )
+    for business_profile_id, provider, last_validated_at, updated_at in engineering_result.all():
+        _upsert_integration(
+            business_profile_id,
+            {
+                "provider": provider,
+                "status": ConnectionStatus.ACTIVE.value,
+                "tenant_name": None,
+                "last_sync_at": last_validated_at or updated_at,
+            },
+        )
+
+    mail_result = await db.execute(
+        select(
+            MailToolConnection.business_profile_id,
+            MailToolConnection.provider,
+            MailToolConnection.connected_email,
+            MailToolConnection.updated_at,
+        )
+        .where(
+            MailToolConnection.business_profile_id.in_([str(profile_id) for profile_id in profile_ids]),
+            MailToolConnection.token_encrypted.is_not(None),
+        )
+    )
+    for business_profile_id_raw, provider, connected_email, updated_at in mail_result.all():
+        try:
+            business_profile_id = uuid.UUID(str(business_profile_id_raw))
+        except Exception:
+            continue
+        _upsert_integration(
+            business_profile_id,
+            {
+                "provider": provider,
+                "status": ConnectionStatus.ACTIVE.value,
+                "tenant_name": connected_email,
+                "last_sync_at": updated_at,
+            },
+        )
+
+    return {
+        profile_id: sorted(provider_items.values(), key=_integration_sort_key)
+        for profile_id, provider_items in integrations_by_profile.items()
+    }
 
 # Pydantic models
 class MemberOut(BaseModel):
@@ -257,6 +403,7 @@ class BusinessProfileOut(BaseModel):
 
     # Integration info
     integration: Optional[ProfileIntegrationOut] = None
+    integrations: List[ProfileIntegrationOut] = Field(default_factory=list)
 
     class Config:
         from_attributes = True
@@ -391,16 +538,15 @@ async def list_business_profiles(
     integrations_by_profile = await _get_profile_integrations(db, profile_ids)
     profile_list = []
     for profile in profiles:
-        active_integration = integrations_by_profile.get(profile.id)
-        integration_data = None
-        if active_integration:
-            integration_data = active_integration
+        profile_integrations = integrations_by_profile.get(profile.id, [])
+        integration_data = profile_integrations[0] if profile_integrations else None
 
         profile_list.append(
             _serialize_business_profile(
                 profile,
                 task_count=task_counts.get(profile.id, 0),
                 integration=integration_data,
+                integrations=profile_integrations,
             )
         )
 
@@ -418,7 +564,8 @@ async def get_business_profile(
     integrations_by_profile = await _get_profile_integrations(db, [profile_uuid])
     return _serialize_business_profile(
         profile,
-        integration=integrations_by_profile.get(profile_uuid),
+        integration=(integrations_by_profile.get(profile_uuid) or [None])[0],
+        integrations=integrations_by_profile.get(profile_uuid, []),
     )
 
 @router.put("/{profile_id}", response_model=BusinessProfileOut)

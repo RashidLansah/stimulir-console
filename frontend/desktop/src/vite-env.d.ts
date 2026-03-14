@@ -163,6 +163,7 @@ interface Window {
         url?: string;
         forceReload?: boolean;
         navigate?: boolean;
+        resetSession?: boolean;
       }) => Promise<{
         success: boolean;
         error?: string;
