@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { render, screen } from '@testing-library/react';
 import type { ReactNode } from 'react';
+import { MemoryRouter } from 'react-router-dom';
 import { ContextStudio } from './ContextStudio';
 import { ToastProvider } from '@/components/ui/toaster';
 import { AppDialogProvider } from '@/components/ui/app-dialog';
@@ -75,9 +76,11 @@ vi.mock('@/lib/api/client', () => ({
 
 describe('ContextStudio tool pin visibility', () => {
   const renderStudio = (node: ReactNode) => render(
-    <ToastProvider>
-      <AppDialogProvider>{node}</AppDialogProvider>
-    </ToastProvider>
+    <MemoryRouter>
+      <ToastProvider>
+        <AppDialogProvider>{node}</AppDialogProvider>
+      </ToastProvider>
+    </MemoryRouter>
   );
 
   it('does not render header badges for toolsIntended-only metadata', () => {

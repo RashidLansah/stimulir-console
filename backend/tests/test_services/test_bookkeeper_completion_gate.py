@@ -46,6 +46,41 @@ async def test_evidence_gate_rejects_on_amount_mismatch():
 
 
 @pytest.mark.asyncio
+async def test_evidence_gate_approves_when_inline_reconcile_confirmed():
+    task_data = {"extracted_data": {"amount": 90.00}}
+    result = {
+        "evidence": {
+            "final_url": "https://go.xero.com/BankRec/BankRec.aspx?accountID=abc",
+            "inline_reconcile_confirmed": True,
+            "verified_amount": "90.00",
+            "verified_vendor": "Anthropic, PBC",
+        }
+    }
+
+    out = await _verify_reconciliation_evidence(task_data, result)
+    assert out["verified"] is True
+    assert out["reason"] == "inline_reconcile_confirmed"
+
+
+@pytest.mark.asyncio
+async def test_evidence_gate_does_not_approve_from_preclick_inline_match_only():
+    task_data = {"extracted_data": {"amount": 90.00}}
+    result = {
+        "evidence": {
+            "final_url": "https://go.xero.com/BankRec/BankRec.aspx?accountID=abc",
+            "matched_statement_visible": True,
+            "ok_button_visible": True,
+            "verified_amount": "90.00",
+            "verified_vendor": "Anthropic, PBC",
+        }
+    }
+
+    out = await _verify_reconciliation_evidence(task_data, result)
+    assert out["verified"] is False
+    assert out["reason"] == "not_in_reconciled_list"
+
+
+@pytest.mark.asyncio
 async def test_evidence_gate_does_not_approve_from_history_text_alone():
     task_data = {"extracted_data": {"amount": 18.56, "contact_name": "Supabase"}}
     result = {

@@ -20,7 +20,6 @@ import {
 import { useNavigation, useRoute } from '@react-navigation/native';
 import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import type { RouteProp } from '@react-navigation/native';
-import * as WebBrowser from 'expo-web-browser';
 
 import type { OpsDomain } from '../lib/ops-domain';
 import type { RootStackParamList } from '../navigation/types';
@@ -2319,7 +2318,7 @@ export function TaskDetailScreen() {
     },
     []
   );
-  const openInAppWebViewViaDeepLink = useCallback(
+  const openManagedAuthNativeRoute = useCallback(
     async (url: string, requestId?: string): Promise<boolean> => {
       const normalizedRequestId = String(requestId || '').trim();
       const normalizeTargetUrl = (value: string): string => {
@@ -2340,65 +2339,24 @@ export function TaskDetailScreen() {
       const target = normalizeTargetUrl(url);
       if (!target) return false;
       try {
-        const requestQuery = normalizedRequestId ? `&request_id=${encodeURIComponent(normalizedRequestId)}` : '';
-        const deepLink = `stimulir://managed-auth?url=${encodeURIComponent(target)}${requestQuery}`;
-        await Linking.openURL(deepLink);
-        return true;
-      } catch {
-        // Fall through to direct navigation.
-      }
-      try {
         navigation.navigate('ManagedAuth', {
           url: target,
-          title: 'Managed Auth',
+          title: `${managedAuthProviderName} Managed Auth`,
           ...(normalizedRequestId ? { requestId: normalizedRequestId } : {}),
         });
         return true;
       } catch {
-        return false;
+        try {
+          const requestQuery = normalizedRequestId ? `&request_id=${encodeURIComponent(normalizedRequestId)}` : '';
+          const deepLink = `stimulir://managed-auth?url=${encodeURIComponent(target)}${requestQuery}`;
+          await Linking.openURL(deepLink);
+          return true;
+        } catch {
+          return false;
+        }
       }
     },
-    [navigation]
-  );
-  const openManagedAuthSystemBrowser = useCallback(
-    async (url: string, requestId: string): Promise<'completed' | 'opened' | 'failed'> => {
-      const normalizedRequestId = String(requestId || '').trim();
-      let target = String(url || '').trim();
-      if (!target || !normalizedRequestId) return 'failed';
-      try {
-        const parsed = new URL(target);
-        const isLocalHost = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
-        if (parsed.protocol === 'http:' && !isLocalHost) {
-          parsed.protocol = 'https:';
-        }
-        parsed.searchParams.set('request_id', normalizedRequestId);
-        parsed.searchParams.set(
-          'return_url',
-          `stimulir://managed-auth-complete?request_id=${encodeURIComponent(normalizedRequestId)}`
-        );
-        target = parsed.toString();
-      } catch {
-        return 'failed';
-      }
-
-      try {
-        const result = await WebBrowser.openAuthSessionAsync(
-          target,
-          'stimulir://managed-auth-complete'
-        );
-        if (result.type === 'success') {
-          await completeBrowserContextTakeover(normalizedRequestId, {});
-          return 'completed';
-        }
-        if (result.type === 'cancel' || result.type === 'dismiss') {
-          return 'opened';
-        }
-      } catch {
-        return 'failed';
-      }
-      return 'failed';
-    },
-    []
+    [managedAuthProviderName, navigation]
   );
   const fetchExecutionDetail = useCallback(async (): Promise<TaskExecutionDetail | null> => {
     if (fixturesEnabled || entity.kind !== 'task' || !entity.id) return null;
@@ -2444,28 +2402,11 @@ export function TaskDetailScreen() {
           const response = await startBrowserContextTakeover(requestId);
           const viewerUrl = String(response?.viewer_url_mobile || response?.viewer_url || '').trim();
           if (viewerUrl) {
-            const prefersSystemBrowser = managedAuthProvider === 'xero';
-            if (prefersSystemBrowser) {
-              const systemBrowserResult = await openManagedAuthSystemBrowser(viewerUrl, requestId);
-              if (systemBrowserResult === 'completed') {
-                setTakeoverMessage('Snapshot captured. Automation resumed and will re-queue shortly.');
-              } else if (systemBrowserResult === 'opened') {
-                setTakeoverMessage('Takeover opened in your browser. Complete login, tap Snapshot session, and return to Stimulir if it does not reopen automatically.');
-              } else {
-                const openedInApp = await openInAppWebViewViaDeepLink(viewerUrl, requestId);
-                if (openedInApp) {
-                  setTakeoverMessage('Takeover started in-app. Complete login and tap Snapshot session; automation resumes automatically.');
-                } else {
-                  setTakeoverMessage('Takeover started. Unable to open managed auth view automatically; complete login, then tap Resume Automation.');
-                }
-              }
+            const openedInApp = await openManagedAuthNativeRoute(viewerUrl, requestId);
+            if (openedInApp) {
+              setTakeoverMessage(`Takeover started in native ${managedAuthProviderName} managed auth. Complete login and tap Snapshot session; automation resumes automatically.`);
             } else {
-              const openedInApp = await openInAppWebViewViaDeepLink(viewerUrl, requestId);
-              if (openedInApp) {
-                setTakeoverMessage('Takeover started in-app. Complete login and tap Snapshot session; automation resumes automatically.');
-              } else {
-                setTakeoverMessage('Takeover started. Unable to open managed auth view automatically; complete login, then tap Resume Automation.');
-              }
+              setTakeoverMessage('Takeover started. Unable to open the native managed auth screen automatically; complete login, then tap Resume Automation.');
             }
           } else {
             setTakeoverMessage('Takeover started. Open the managed auth session, then tap Resume Automation.');
@@ -2486,7 +2427,7 @@ export function TaskDetailScreen() {
         setTakeoverLoading(false);
       }
     },
-    [entity.id, entity.kind, executionDetail, fetchExecutionDetail, openInAppWebViewViaDeepLink]
+    [entity.id, entity.kind, executionDetail, fetchExecutionDetail, managedAuthProviderName, openManagedAuthNativeRoute]
   );
 
   useEffect(() => {

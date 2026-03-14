@@ -341,6 +341,188 @@ def _extract_reconcile_count_from_page_content(lowered_content: str) -> int | No
         return None
 
 
+async def _page_has_visible_ok_button(page: Any) -> bool:
+    try:
+        locator = page.locator(
+            'button:has-text("OK"), input[type="button"][value="OK"], input[type="submit"][value="OK"], a:has-text("OK")'
+        )
+        return await locator.count() > 0
+    except Exception:
+        return False
+
+
+async def _attempt_deterministic_inline_ok(
+    *,
+    page: Any,
+    expected_vendor: str | None,
+    expected_amount: str | None,
+    expected_reference: str | None,
+) -> dict[str, Any]:
+    """Finish Xero inline reconciliation when the agent stops at the visible OK action."""
+    vendor = str(expected_vendor or "").strip()
+    amount = str(expected_amount or "").strip()
+    reference = str(expected_reference or "").strip()
+
+    try:
+        before_url = str(getattr(page, "url", None) or "") or None
+    except Exception:
+        before_url = None
+
+    try:
+        before_html = (await page.content()) or ""
+        before_lower = before_html.lower()
+    except Exception:
+        before_lower = ""
+
+    before_count = _extract_reconcile_count_from_page_content(before_lower)
+
+    click_result = await page.evaluate(
+        """
+        ({ vendor, amount, reference }) => {
+          const norm = (value) => String(value || "").replace(/\\s+/g, " ").trim().toLowerCase();
+          const isVisible = (el) => {
+            if (!el) return false;
+            const style = window.getComputedStyle(el);
+            if (!style || style.visibility === "hidden" || style.display === "none") return false;
+            const rect = el.getBoundingClientRect();
+            return rect.width > 0 && rect.height > 0;
+          };
+
+          const vendorToken = norm(vendor);
+          const amountToken = norm(amount);
+          const referenceToken = norm(reference);
+
+          const buttons = Array.from(
+            document.querySelectorAll('button, input[type="button"], input[type="submit"], a')
+          ).filter((el) => {
+            if (!isVisible(el)) return false;
+            const text = norm(el.innerText || el.value || "");
+            return text === "ok";
+          });
+
+          const candidateContainers = [];
+          const elements = Array.from(document.querySelectorAll("body *")).filter((el) => isVisible(el));
+          for (const el of elements) {
+            const text = norm(el.innerText || "");
+            if (!text) continue;
+
+            const referenceMatch = referenceToken && text.includes(referenceToken);
+            const vendorAmountMatch =
+              vendorToken && amountToken && text.includes(vendorToken) && text.includes(amountToken);
+            const vendorOnlyMatch = vendorToken && text.includes(vendorToken);
+            if (!(referenceMatch || vendorAmountMatch || vendorOnlyMatch)) continue;
+
+            let node = el;
+            for (let depth = 0; node && depth < 6; depth += 1) {
+              const nodeText = norm(node.innerText || "");
+              const hasVendor = !vendorToken || nodeText.includes(vendorToken);
+              const hasAmount = !amountToken || nodeText.includes(amountToken);
+              const hasReference = !referenceToken || nodeText.includes(referenceToken);
+              if (hasVendor && hasAmount && hasReference) {
+                candidateContainers.push(node);
+                break;
+              }
+              node = node.parentElement;
+            }
+          }
+
+          const uniqueContainers = Array.from(new Set(candidateContainers)).filter(isVisible);
+          let best = null;
+          for (const container of uniqueContainers) {
+            const rect = container.getBoundingClientRect();
+            for (const button of buttons) {
+              const bRect = button.getBoundingClientRect();
+              const verticallyAligned = !(bRect.bottom < rect.top - 40 || bRect.top > rect.bottom + 40);
+              const rightOfContainer = bRect.left >= rect.right - 120;
+              const score =
+                Math.abs(bRect.left - rect.right) +
+                Math.abs((bRect.top + bRect.bottom) / 2 - (rect.top + rect.bottom) / 2);
+              if (verticallyAligned && rightOfContainer) {
+                if (!best || score < best.score) {
+                  best = { button, score, matchStrategy: "container" };
+                }
+              }
+            }
+          }
+
+          if (!best && buttons.length === 1 && uniqueContainers.length >= 1) {
+            best = { button: buttons[0], score: 0, matchStrategy: "single-visible-ok" };
+          }
+
+          if (!best) {
+            return {
+              clicked: false,
+              matchStrategy: null,
+              okButtonCount: buttons.length,
+              candidateCount: uniqueContainers.length,
+            };
+          }
+
+          best.button.click();
+          return {
+            clicked: true,
+            matchStrategy: best.matchStrategy,
+            okButtonCount: buttons.length,
+            candidateCount: uniqueContainers.length,
+          };
+        }
+        """,
+        {"vendor": vendor, "amount": amount, "reference": reference},
+    )
+
+    if not isinstance(click_result, dict) or not click_result.get("clicked"):
+        return {
+            "clicked": False,
+            "confirmed": False,
+            "before_url": before_url,
+            "after_url": before_url,
+            "before_count": before_count,
+            "after_count": before_count,
+            "statement_line_disappeared": False,
+            "match_strategy": click_result.get("matchStrategy") if isinstance(click_result, dict) else None,
+        }
+
+    try:
+        if hasattr(page, "wait_for_load_state"):
+            await page.wait_for_load_state("domcontentloaded", timeout=5_000)
+    except Exception:
+        pass
+    await asyncio.sleep(2.0)
+
+    try:
+        after_url = str(getattr(page, "url", None) or "") or before_url
+    except Exception:
+        after_url = before_url
+
+    try:
+        after_html = (await page.content()) or ""
+        after_lower = after_html.lower()
+    except Exception:
+        after_lower = ""
+
+    after_count = _extract_reconcile_count_from_page_content(after_lower)
+    still_has_reference = bool(reference and reference.lower() in after_lower)
+    still_has_vendor_amount = bool(
+        vendor and amount and vendor.lower() in after_lower and amount.lower() in after_lower
+    )
+    statement_line_disappeared = not still_has_reference and not still_has_vendor_amount
+    count_decreased = bool(
+        before_count is not None and after_count is not None and after_count < before_count
+    )
+    moved_to_reconciled = "reconciled-transactions" in str(after_url or "").lower()
+
+    return {
+        "clicked": True,
+        "confirmed": bool(statement_line_disappeared or count_decreased or moved_to_reconciled),
+        "before_url": before_url,
+        "after_url": after_url,
+        "before_count": before_count,
+        "after_count": after_count,
+        "statement_line_disappeared": statement_line_disappeared,
+        "match_strategy": click_result.get("matchStrategy"),
+    }
+
+
 async def _build_bookkeeper_evidence(
     *,
     history: list[dict[str, Any]],
@@ -386,16 +568,21 @@ async def _build_bookkeeper_evidence(
     # Expected values can be provided by caller (backend) or inferred from output.
     expected_vendor = None
     expected_amount = None
+    expected_reference = None
     if isinstance(extension_context, dict):
         expected_vendor = extension_context.get("expected_vendor")
         expected_amount = extension_context.get("expected_amount")
+        expected_reference = extension_context.get("expected_reference")
     if expected_vendor is None and isinstance(output, dict):
         expected_vendor = output.get("vendor_entered") or output.get("contact_name")
     if expected_amount is None and isinstance(output, dict):
         expected_amount = output.get("amount_reconciled") or output.get("amount")
+    if expected_reference is None and isinstance(output, dict):
+        expected_reference = output.get("reference") or output.get("invoice_number")
 
     vendor_token = str(expected_vendor).strip() if expected_vendor else None
     amount_token = _format_amount_token(expected_amount)
+    reference_token = str(expected_reference).strip() if expected_reference else None
 
     verified_in_reconciled_list = False
     if page_content_lower and reconciled_list_url and (vendor_token or amount_token):
@@ -421,6 +608,16 @@ async def _build_bookkeeper_evidence(
     evidence["verified_in_reconciled_list"] = verified_in_reconciled_list
     evidence["verified_amount"] = amount_token
     evidence["verified_vendor"] = vendor_token
+    evidence["verified_reference"] = reference_token
+    evidence["matched_statement_visible"] = bool(
+        page_content_lower
+        and (vendor_token or amount_token or reference_token)
+        and ("payment:" in page_content_lower or "find & match" in page_content_lower)
+        and (not vendor_token or vendor_token.lower() in page_content_lower)
+        and (not amount_token or amount_token.lower() in page_content_lower)
+        and (not reference_token or reference_token.lower() in page_content_lower)
+    )
+    evidence["ok_button_visible"] = await _page_has_visible_ok_button(page) if page is not None else False
 
     # Policy debug (never required for success).
     evidence["policy_login_xero_observed"] = bool(policy_login_blocked.get("hit"))
@@ -895,6 +1092,67 @@ async def execute_task(request: ExecuteRequest):
                 )
             except Exception:
                 evidence = None
+
+            if (
+                page is not None
+                and isinstance(evidence, dict)
+                and evidence.get("matched_statement_visible")
+                and evidence.get("ok_button_visible")
+                and not evidence.get("clicked_ok_confirmed")
+                and not evidence.get("verified_in_reconciled_list")
+            ):
+                try:
+                    deterministic_ok = await _attempt_deterministic_inline_ok(
+                        page=page,
+                        expected_vendor=evidence.get("verified_vendor"),
+                        expected_amount=evidence.get("verified_amount"),
+                        expected_reference=evidence.get("verified_reference"),
+                    )
+                except Exception:
+                    deterministic_ok = {"clicked": False, "confirmed": False}
+
+                if isinstance(evidence, dict):
+                    evidence["deterministic_ok_clicked"] = bool(deterministic_ok.get("clicked"))
+                    evidence["inline_reconcile_confirmed"] = bool(deterministic_ok.get("confirmed"))
+                    evidence["deterministic_ok_match_strategy"] = deterministic_ok.get("match_strategy")
+
+                if deterministic_ok.get("clicked"):
+                    try:
+                        refreshed = await _build_bookkeeper_evidence(
+                            history=history,
+                            page=page,
+                            output=coerced,
+                            extension_context=request.extension_context if isinstance(request.extension_context, dict) else None,
+                            policy_login_blocked=policy_login_blocked,
+                        )
+                    except Exception:
+                        refreshed = evidence
+
+                    if isinstance(refreshed, dict):
+                        refreshed["deterministic_ok_clicked"] = True
+                        refreshed["inline_reconcile_confirmed"] = bool(deterministic_ok.get("confirmed"))
+                        refreshed["deterministic_ok_match_strategy"] = deterministic_ok.get("match_strategy")
+                        refreshed["clicked_ok_confirmed"] = bool(
+                            refreshed.get("clicked_ok_confirmed")
+                            or deterministic_ok.get("confirmed")
+                        )
+                        refreshed["statement_line_disappeared"] = bool(
+                            refreshed.get("statement_line_disappeared")
+                            or deterministic_ok.get("statement_line_disappeared")
+                        )
+                        evidence = refreshed
+
+                    if deterministic_ok.get("confirmed"):
+                        if not isinstance(coerced, dict):
+                            coerced = {}
+                        coerced.setdefault("reconciled", True)
+                        coerced.setdefault("success", True)
+                        coerced.setdefault("method", "inline_ok_deterministic")
+                        if isinstance(evidence, dict) and evidence.get("verified_amount"):
+                            coerced.setdefault("amount_reconciled", evidence.get("verified_amount"))
+                        if isinstance(evidence, dict) and evidence.get("verified_vendor"):
+                            coerced.setdefault("vendor_entered", evidence.get("verified_vendor"))
+                        success = True
 
         return ExecuteResponse(
             success=success,

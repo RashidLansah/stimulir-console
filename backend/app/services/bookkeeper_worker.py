@@ -1978,6 +1978,10 @@ async def _execute_browser_step(task_data: Dict[str, Any], step_name: str) -> Di
             ),
             "amount": extracted_for_expected.get("amount"),
             "currency": extracted_for_expected.get("currency"),
+            "reference": (
+                extracted_for_expected.get("reference")
+                or extracted_for_expected.get("invoice_number")
+            ),
         }
 
         execute_timeout_s = float(
@@ -2375,10 +2379,16 @@ def _summarize_evidence(evidence: Dict[str, Any]) -> Dict[str, Any]:
         "reconcile_count_after": evidence.get("reconcile_count_after"),
         "statement_line_disappeared": evidence.get("statement_line_disappeared"),
         "clicked_ok_confirmed": evidence.get("clicked_ok_confirmed"),
+        "deterministic_ok_clicked": evidence.get("deterministic_ok_clicked"),
+        "inline_reconcile_confirmed": evidence.get("inline_reconcile_confirmed"),
+        "deterministic_ok_match_strategy": evidence.get("deterministic_ok_match_strategy"),
         "reconciled_list_url": evidence.get("reconciled_list_url"),
         "verified_in_reconciled_list": evidence.get("verified_in_reconciled_list"),
         "verified_amount": evidence.get("verified_amount"),
         "verified_vendor": evidence.get("verified_vendor"),
+        "verified_reference": evidence.get("verified_reference"),
+        "matched_statement_visible": evidence.get("matched_statement_visible"),
+        "ok_button_visible": evidence.get("ok_button_visible"),
         "policy_login_xero_observed": evidence.get("policy_login_xero_observed"),
         "policy_urls": (evidence.get("policy_urls") or [])[:3] if isinstance(evidence.get("policy_urls"), list) else None,
     }
@@ -2389,6 +2399,7 @@ async def _verify_reconciliation_evidence(task_data: Dict[str, Any], result: Dic
 
     Accept if either:
     - evidence.verified_in_reconciled_list == true AND amount matches expected (±0.01) AND we have a go.xero.com URL
+    - OR evidence.inline_reconcile_confirmed == true AND amount matches expected (±0.01) AND we have a go.xero.com URL
     - OR the reconcile counter decreases (best-effort) while staying within go.xero.com
 
     Note: Xero's primary bank reconciliation flow often confirms success inline (the statement
@@ -2430,6 +2441,7 @@ async def _verify_reconciliation_evidence(task_data: Dict[str, Any], result: Dic
 
     vendor_ok = bool(evidence.get("verified_vendor"))
     in_reconciled = bool(evidence.get("verified_in_reconciled_list"))
+    inline_confirmed = bool(evidence.get("inline_reconcile_confirmed"))
 
     final_url = str(evidence.get("final_url") or "") or None
     reconciled_list_url = str(evidence.get("reconciled_list_url") or "") or None
@@ -2468,6 +2480,15 @@ async def _verify_reconciliation_evidence(task_data: Dict[str, Any], result: Dic
             "reconcile_count_after": after_i,
         }
 
+    if inline_confirmed and amount_ok and vendor_ok and url_ok:
+        return {
+            "verified": True,
+            "reason": "inline_reconcile_confirmed",
+            "amount_ok": amount_ok,
+            "vendor_ok": vendor_ok,
+            "final_url": final_url,
+        }
+
     if in_reconciled and amount_ok and url_ok:
         return {
             "verified": True,
@@ -2478,7 +2499,11 @@ async def _verify_reconciliation_evidence(task_data: Dict[str, Any], result: Dic
         }
 
     # Enumerate a deterministic failure reason for durable traces.
-    if not in_reconciled:
+    if inline_confirmed and not amount_ok:
+        reason = "amount_mismatch"
+    elif inline_confirmed and not url_ok:
+        reason = "missing_final_url"
+    elif not in_reconciled:
         reason = "not_in_reconciled_list"
     elif not amount_ok:
         reason = "amount_mismatch"
@@ -2841,6 +2866,7 @@ async def _emit_bookkeeper_step_traces(
         counter_decreased
         or evidence.get("statement_line_disappeared")
         or evidence.get("verified_in_reconciled_list")
+        or evidence.get("inline_reconcile_confirmed")
     )
 
     steps = {
@@ -2860,7 +2886,10 @@ async def _emit_bookkeeper_step_traces(
         ),
         "filled_description": "description" in history_text and "typed" in history_text,
         "clicked_ok": bool(clicked_ok_by_evidence or clicked_ok_by_text),
-        "verify_reconciled_list": bool(evidence.get("verified_in_reconciled_list")),
+        "verify_reconciled_list": bool(
+            evidence.get("verified_in_reconciled_list")
+            or evidence.get("inline_reconcile_confirmed")
+        ),
     }
 
     heuristic_steps = {
