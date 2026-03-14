@@ -8,7 +8,7 @@ from uuid import UUID
 from sqlalchemy import and_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.integration import ConnectionSource, ConnectionStatus, NangoConnection
+from app.models.integration import ConnectionSource, ConnectionStatus, IntegrationConnection
 from app.models.tool_connections import AccountingToolConnection, MailToolConnection
 
 
@@ -165,11 +165,11 @@ async def sync_accounting_projection_from_tool_truth(
         return tool_status
 
     result = await db.execute(
-        select(NangoConnection).where(
+        select(IntegrationConnection).where(
             and_(
-                NangoConnection.business_profile_id == UUID(str(business_profile_id)),
-                NangoConnection.provider == str(provider).strip().lower(),
-                NangoConnection.connected_by == UUID(str(owner_user_id)),
+                IntegrationConnection.business_profile_id == UUID(str(business_profile_id)),
+                IntegrationConnection.provider == str(provider).strip().lower(),
+                IntegrationConnection.connected_by == UUID(str(owner_user_id)),
             )
         )
     )
@@ -181,7 +181,7 @@ async def sync_accounting_projection_from_tool_truth(
     now = datetime.utcnow()
     changed = False
     for row in rows:
-        if row.source != ConnectionSource.TOOL_ACCOUNTING.value:
+        if row.source != ConnectionSource.ACCOUNTINGCLI.value:
             continue
         if row.status == ConnectionStatus.DISCONNECTED.value:
             continue

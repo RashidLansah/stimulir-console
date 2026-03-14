@@ -1,4 +1,3 @@
-from app.services.nango import NangoService, NangoError, nango_service
 from app.services.storage_state import (
     convert_to_storage_state,
     validate_storage_state,
@@ -28,10 +27,6 @@ except Exception:  # pragma: no cover - optional import for lightweight test env
     browser_use_service = None
 
 __all__ = [
-    # Nango
-    "NangoService",
-    "NangoError",
-    "nango_service",
     # Worker
     "WorkerExecutor",
     "run_worker",

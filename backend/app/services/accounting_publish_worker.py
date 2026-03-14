@@ -15,7 +15,7 @@ from sqlalchemy import and_, or_, select, update
 from app.core.config import settings
 from app.core.database import get_async_session
 from app.models.finance_documents import FinanceDocument
-from app.models.integration import ConnectionSource, NangoConnection
+from app.models.integration import ConnectionSource, IntegrationConnection
 from app.models.task import Task, TaskStatus, TaskType
 from app.services import durable_sessions as ds
 from app.services.choreo_runtime import choreo
@@ -545,9 +545,9 @@ async def _resolve_task_connection_context(task: Task) -> tuple[str | None, str 
 
     if task.source_connection_id:
         async with get_async_session() as db:
-            connection = await db.get(NangoConnection, task.source_connection_id)
+            connection = await db.get(IntegrationConnection, task.source_connection_id)
             if connection:
-                connection_source = _to_text(connection.source).lower() or ConnectionSource.NANGO.value
+                connection_source = _to_text(connection.source).lower() or ConnectionSource.LEGACY.value
                 if (
                     connection_source == ConnectionSource.TRUELAYER.value
                     and provider

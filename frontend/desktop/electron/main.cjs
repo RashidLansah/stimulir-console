@@ -50,6 +50,7 @@ const LOCAL_DEV_SUPPORTED_ACTIONS = [
   'docker_run',
 ];
 const STIMULIR_BUNDLE_ID = 'com.stimulir.console';
+const STIMULIR_APP_NAME = 'Stimulir';
 
 let mainWindow = null;
 let activeVoiceSpeechProcess = null;
@@ -60,6 +61,17 @@ const localDevSessions = new Map();
 const localDevActions = new Map();
 const managedAuthWindows = new Map();
 const managedAuthLastEventByProvider = new Map();
+
+try {
+  app.setName(STIMULIR_APP_NAME);
+  if (process.platform === 'darwin') {
+    app.setAboutPanelOptions({
+      applicationName: STIMULIR_APP_NAME,
+    });
+  }
+} catch (_error) {
+  // Best-effort app identity normalization for macOS menu bar and About panel.
+}
 
 if (process.platform === 'win32') {
   try {
@@ -150,6 +162,7 @@ function createWindow() {
     height: 840,
     minWidth: 1100,
     minHeight: 700,
+    title: STIMULIR_APP_NAME,
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       nodeIntegration: false,
@@ -166,6 +179,13 @@ function createWindow() {
 
   mainWindow.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL) => {
     console.warn('[electron] did-fail-load', { errorCode, errorDescription, validatedURL });
+  });
+
+  mainWindow.webContents.on('page-title-updated', (event) => {
+    event.preventDefault();
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.setTitle(STIMULIR_APP_NAME);
+    }
   });
 
   mainWindow.webContents.on('render-process-gone', (_event, details) => {

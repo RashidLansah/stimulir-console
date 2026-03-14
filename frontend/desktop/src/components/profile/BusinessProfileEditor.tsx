@@ -203,6 +203,30 @@ const MAIL_PROVIDER_META: Record<MailProvider, { label: string; blurb: string; p
   gmail: { label: 'Gmail', blurb: 'Mailbox sync, attachment capture and ingestion triggers', preview: false },
   outlook: { label: 'Outlook', blurb: 'Mailbox sync, attachment capture and ingestion triggers', preview: true },
 };
+const MAIL_OAUTH_RECENT_OUTCOME_MS = 15_000;
+
+function isMailProvider(value: string): value is MailProvider {
+  return value === 'gmail' || value === 'outlook';
+}
+
+function closePopupSafely(popup: Window | null | undefined) {
+  if (!popup) return;
+  try {
+    popup.close();
+  } catch {
+    // ignore
+  }
+}
+
+function isPopupClosed(popup: Window | null | undefined): boolean {
+  if (!popup) return true;
+  try {
+    return popup.closed;
+  } catch {
+    // Cross-origin popup state can be unavailable under COOP/COEP.
+    return false;
+  }
+}
 
 const BUSINESS_OPS_PROVIDER_META: Record<
   BusinessOpsProvider,
@@ -500,6 +524,11 @@ export function BusinessProfileEditor({
   const mcpPopupRef = useRef<Window | null>(null);
   const mcpStatusPollIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const mcpStatusPollTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const recentMailOAuthOutcomeRef = useRef<{ provider: MailProvider | null; connected: boolean; at: number }>({
+    provider: null,
+    connected: false,
+    at: 0,
+  });
   const aiWorkspaceRequestSeqRef = useRef(0);
   const lastTeamFetchProfileRef = useRef<string | null>(null);
   const lastIntegrationsFetchProfileRef = useRef<string | null>(null);
@@ -532,14 +561,7 @@ export function BusinessProfileEditor({
   }, []);
 
   const closeMailPopup = useCallback(() => {
-    const popup = mailPopupRef.current;
-    if (popup && !popup.closed) {
-      try {
-        popup.close();
-      } catch {
-        // ignore
-      }
-    }
+    closePopupSafely(mailPopupRef.current);
     mailPopupRef.current = null;
   }, []);
 
@@ -555,14 +577,7 @@ export function BusinessProfileEditor({
   }, []);
 
   const closeBusinessOpsPopup = useCallback(() => {
-    const popup = businessOpsPopupRef.current;
-    if (popup && !popup.closed) {
-      try {
-        popup.close();
-      } catch {
-        // ignore
-      }
-    }
+    closePopupSafely(businessOpsPopupRef.current);
     businessOpsPopupRef.current = null;
   }, []);
 
@@ -578,14 +593,7 @@ export function BusinessProfileEditor({
   }, []);
 
   const closeMcpPopup = useCallback(() => {
-    const popup = mcpPopupRef.current;
-    if (popup && !popup.closed) {
-      try {
-        popup.close();
-      } catch {
-        // ignore
-      }
-    }
+    closePopupSafely(mcpPopupRef.current);
     mcpPopupRef.current = null;
   }, []);
 
@@ -740,6 +748,37 @@ export function BusinessProfileEditor({
     const accounts = ledgerSectionData.accounts || [];
     return accounts.filter((row) => row.account_type === 'asset' || row.account_type === 'liability');
   }, [ledgerSectionData.accounts]);
+
+  const rememberMailOAuthOutcome = useCallback((provider: MailProvider, connected: boolean) => {
+    recentMailOAuthOutcomeRef.current = {
+      provider,
+      connected,
+      at: Date.now(),
+    };
+  }, []);
+
+  const wasMailOAuthRecentlyHandled = useCallback((provider: MailProvider) => {
+    const last = recentMailOAuthOutcomeRef.current;
+    return last.provider === provider && Date.now() - last.at < MAIL_OAUTH_RECENT_OUTCOME_MS;
+  }, []);
+
+  const isMailStatusConnectedForCurrentUser = useCallback((statusData: Partial<MailOAuthStatus> | null | undefined) => {
+    const nextStatus = String(statusData?.status || 'not_connected');
+    const ownerUserId = statusData?.owner_user_id ? String(statusData.owner_user_id) : null;
+    const ownerEmail = statusData?.owner_email ? String(statusData.owner_email).trim().toLowerCase() : null;
+    const connectedEmail = statusData?.connected_email ? String(statusData.connected_email).trim().toLowerCase() : null;
+    const ownershipScope = String(statusData?.ownership_scope || 'user').toLowerCase();
+    const currentUserId = String(user?.id || '').trim();
+    const currentUserEmail = String(user?.email || '').trim().toLowerCase();
+    const idMatches = Boolean(ownerUserId && currentUserId && ownerUserId === currentUserId);
+    const emailMatches = Boolean(
+      currentUserEmail &&
+      ((ownerEmail && ownerEmail === currentUserEmail) ||
+        (connectedEmail && connectedEmail === currentUserEmail))
+    );
+    const isOwnedByCurrentUser = ownerUserId ? (idMatches || emailMatches) : true;
+    return nextStatus === 'connected' && ownershipScope === 'user' && isOwnedByCurrentUser;
+  }, [user?.email, user?.id]);
 
   const fetchLedgerSection = useCallback(async (
     key: LedgerDrilldownKey,
@@ -1039,7 +1078,7 @@ export function BusinessProfileEditor({
         if (!settled) {
           clearMcpOAuthPolling();
           setConnectingMcpProvider((current) => (current === provider ? null : current));
-          addToast('OAuth status refresh timed out. If OAuth completed, click Verify.', 'warning');
+          addToast('OAuth status refresh timed out. If OAuth completed, reopen the integration card to refresh status.', 'warning');
         }
       }, 120000);
 
@@ -1248,7 +1287,7 @@ export function BusinessProfileEditor({
   const handleConnect = async (provider: Provider) => {
     if (!profile) return;
 
-    const isTrueLayer = provider.key === 'truelayer' || (provider.source ?? 'nango') === 'truelayer';
+    const isTrueLayer = provider.key === 'truelayer' || (provider.source ?? 'accountingcli') === 'truelayer';
     if (
       !isTrueLayer &&
       activeExternalAccountingProvider &&
@@ -1328,7 +1367,7 @@ export function BusinessProfileEditor({
       cleanup();
 
       try {
-        // Call callback to verify with Nango and create DB record
+        // Finalize the accountingcli-backed OAuth callback and persist the integration row
         await apiClient.post('/api/v1/integrations/callback', null, {
           params: {
             provider: provider.key,
@@ -1480,7 +1519,7 @@ export function BusinessProfileEditor({
           setConnecting(false);
           return;
         }
-        if (oauthWindow?.closed && !hasCompleted) {
+        if (isPopupClosed(oauthWindow) && !hasCompleted) {
           // Give OAuth callback handlers a moment to process.
           setTimeout(() => {
             if (!hasCompleted) {
@@ -1677,7 +1716,7 @@ export function BusinessProfileEditor({
           cleanup();
           return;
         }
-        if (oauthWindow.closed) {
+        if (isPopupClosed(oauthWindow)) {
           settled = true;
           cleanup();
           clearRenewalFlow();
@@ -1705,27 +1744,6 @@ export function BusinessProfileEditor({
       addToast(String(detail), 'error');
     } finally {
       setUpdatingSyncIntegrationId((current) => (current === targetIntegration.id ? null : current));
-    }
-  };
-
-  const handleVerifyNango = async (providerKey: string) => {
-    if (!profile) return;
-    setConnecting(true);
-    try {
-      const response = await apiClient.post('/api/v1/integrations/verify-nango', null, {
-        params: {
-          provider: providerKey,
-          business_profile_id: profile.id
-        }
-      });
-
-      addToast(response.data.message || 'Connection synced successfully!', 'success');
-      await fetchIntegrationData();
-    } catch (error: any) {
-      const detail = error.response?.data?.detail || 'No connection found in Nango. Please complete OAuth first.';
-      addToast(detail, 'error');
-    } finally {
-      setConnecting(false);
     }
   };
 
@@ -1845,6 +1863,7 @@ export function BusinessProfileEditor({
 
   const handleConnectMail = async (provider: MailProvider) => {
     if (!profile) return;
+    recentMailOAuthOutcomeRef.current = { provider: null, connected: false, at: 0 };
     setConnectingMailProvider(provider);
     try {
       const returnTo = `${window.location.pathname}${window.location.search}${window.location.hash}`;
@@ -1869,8 +1888,14 @@ export function BusinessProfileEditor({
 
       let settled = false;
       const settleMailFlow = async (opts?: { connected?: boolean }) => {
-        if (settled) return;
+        if (settled || wasMailOAuthRecentlyHandled(provider)) {
+          clearMailOAuthPolling();
+          closeMailPopup();
+          setConnectingMailProvider((current) => (current === provider ? null : current));
+          return;
+        }
         settled = true;
+        rememberMailOAuthOutcome(provider, Boolean(opts?.connected));
         clearMailOAuthPolling();
         if (opts?.connected) {
           closeMailPopup();
@@ -1886,21 +1911,7 @@ export function BusinessProfileEditor({
           const statusRes = await apiClient.get(`/api/v1/tool-mail/oauth/${provider}/status`, {
             params: { business_profile_id: profile.id },
           });
-          const nextStatus = String(statusRes.data?.status || 'not_connected');
-          const ownerUserId = statusRes.data?.owner_user_id ? String(statusRes.data.owner_user_id) : null;
-          const ownerEmail = statusRes.data?.owner_email ? String(statusRes.data.owner_email).trim().toLowerCase() : null;
-          const connectedEmail = statusRes.data?.connected_email ? String(statusRes.data.connected_email).trim().toLowerCase() : null;
-          const ownershipScope = String(statusRes.data?.ownership_scope || 'user').toLowerCase();
-          const currentUserId = String(user?.id || '').trim();
-          const currentUserEmail = String(user?.email || '').trim().toLowerCase();
-          const idMatches = Boolean(ownerUserId && currentUserId && ownerUserId === currentUserId);
-          const emailMatches = Boolean(
-            currentUserEmail &&
-            ((ownerEmail && ownerEmail === currentUserEmail) ||
-              (connectedEmail && connectedEmail === currentUserEmail))
-          );
-          const isOwnedByCurrentUser = ownerUserId ? (idMatches || emailMatches) : true;
-          if (nextStatus === 'connected' && ownershipScope === 'user' && isOwnedByCurrentUser) {
+          if (isMailStatusConnectedForCurrentUser(statusRes.data)) {
             await settleMailFlow({ connected: true });
           }
         } catch (statusError: any) {
@@ -2006,6 +2017,32 @@ export function BusinessProfileEditor({
           return;
         }
         if (source && source !== 'business_profile_editor') return;
+        if (isMailProvider(providerKey)) {
+          closeMailPopup();
+          if (wasMailOAuthRecentlyHandled(providerKey)) {
+            clearMailOAuthPolling();
+            setConnectingMailProvider((current) => (current === providerKey ? null : current));
+            return;
+          }
+          let connected = false;
+          try {
+            const statusRes = await apiClient.get(`/api/v1/tool-mail/oauth/${providerKey}/status`, {
+              params: { business_profile_id: profile.id },
+            });
+            connected = isMailStatusConnectedForCurrentUser(statusRes.data);
+          } catch (error) {
+            console.error(`Failed verifying ${providerKey} after OAuth callback:`, error);
+          }
+          if (connected) {
+            rememberMailOAuthOutcome(providerKey, true);
+            clearMailOAuthPolling();
+            await fetchIntegrationData();
+            setConnecting(false);
+            setConnectingMailProvider((current) => (current === providerKey ? null : current));
+            addToast(`${MAIL_PROVIDER_META[providerKey].label} connected. Status refreshed.`, 'success');
+          }
+          return;
+        }
         clearMailOAuthPolling();
         closeMailPopup();
         let callbackErrorMessage: string | null = null;
@@ -2062,6 +2099,10 @@ export function BusinessProfileEditor({
         }
         if (source && source !== 'business_profile_editor') return;
         clearMailOAuthPolling();
+        closeMailPopup();
+        if (isMailProvider(providerKey)) {
+          rememberMailOAuthOutcome(providerKey, false);
+        }
         setConnectingMailProvider(null);
         setConnecting(false);
         if (accountingFlowKey) {
@@ -2156,9 +2197,12 @@ export function BusinessProfileEditor({
     fetchBusinessOpsIntegrations,
     fetchIntegrationData,
     fetchMcpIntegrations,
+    isMailStatusConnectedForCurrentUser,
     isCreating,
     isOverlord,
     profile,
+    rememberMailOAuthOutcome,
+    wasMailOAuthRecentlyHandled,
   ]);
 
   const fetchMembers = async () => {
@@ -2378,7 +2422,7 @@ export function BusinessProfileEditor({
   );
 
   const accountingProviders = providers.filter((provider) => {
-    const source = provider.source ?? 'nango';
+    const source = provider.source ?? 'accountingcli';
     return provider.key !== 'truelayer' && source !== 'truelayer';
   });
 
@@ -2394,7 +2438,7 @@ export function BusinessProfileEditor({
   );
 
   const bankProviders = providers.filter((provider) => {
-    const source = provider.source ?? 'nango';
+    const source = provider.source ?? 'accountingcli';
     return provider.key === 'truelayer' || source === 'truelayer';
   });
 
@@ -2931,9 +2975,8 @@ export function BusinessProfileEditor({
     const superadminOnly = Boolean(provider.superadmin_only);
     const canUseProvider = !superadminOnly || isOverlord;
     const providerEnabled = Boolean(provider.available) && canUseProvider;
-    const providerSource = provider.source ?? 'nango';
+    const providerSource = provider.source ?? 'accountingcli';
     const isTrueLayer = provider.key === 'truelayer';
-    const isNango = providerSource === 'nango';
     const ownershipScope =
       provider.ownership_scope ?? (isTrueLayer ? 'business' : 'user');
     const allProviderIntegrations = getVisibleProviderIntegrations(provider.key);
@@ -3093,7 +3136,7 @@ export function BusinessProfileEditor({
                 finance
               </span>
               <span className="rounded-md border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
-                source: {providerSource === 'tool_accounting' ? 'tool' : providerSource}
+                source: {providerSource}
               </span>
               <span className="rounded-md border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
                 {ownershipScope === 'business' ? 'business scope' : 'user scope'}
@@ -3218,17 +3261,6 @@ export function BusinessProfileEditor({
                 </span>
                 {syncing ? 'Syncing…' : 'Sync Now'}
               </button>
-              {isNango ? (
-                <button
-                  type="button"
-                  onClick={() => handleVerifyNango(provider.key)}
-                  disabled={connecting || ledgerLocksProvider}
-                  className="w-full sm:w-auto px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-50"
-                  title="Refresh from Nango if OAuth completed externally"
-                >
-                  Verify
-                </button>
-              ) : null}
               <button
                 type="button"
                 onClick={() => void handleDisconnect(providerIntegration!)}

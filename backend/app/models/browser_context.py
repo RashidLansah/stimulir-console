@@ -126,8 +126,8 @@ class PreAuthorizedDomain(Base):
     reason = Column(String, nullable=True)  # e.g., "gmail_integration", "calendar_integration"
 
     # Integration that created this authorization
-    integration_type = Column(String, nullable=True)  # e.g., "nango:google-mail", "nango:google-calendar"
-    connection_id = Column(String, nullable=True)  # Reference to Nango connection
+    integration_type = Column(String, nullable=True)  # e.g., "oauth:google-mail", "oauth:google-calendar"
+    connection_id = Column(String, nullable=True)  # Reference to the owning integration connection
 
     # Active flag (can be disabled without deletion)
     is_active = Column(Boolean, default=True)

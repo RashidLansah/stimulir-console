@@ -15,7 +15,7 @@ from app.api.business_scope import (
 # from app.api.websocket import broadcast_task_created, broadcast_task_updated, broadcast_task_deleted
 from sqlalchemy import cast, String, or_
 from app.models.task import Task, TaskStatus, TaskType
-from app.models.integration import NangoConnection
+from app.models.integration import IntegrationConnection
 from app.models.user import ProfileMember
 from pydantic import BaseModel, field_validator
 from typing import List, Optional, Any
@@ -87,13 +87,13 @@ def _parse_uuid_safe(value: Any) -> UUID | None:
 def _provider_uses_tool_source(provider: str) -> bool:
     provider_key = str(provider or "").strip().lower()
     if provider_key == "xero":
-        source = str(getattr(settings, "ACCOUNTING_XERO_SOURCE", "tool") or "tool").strip().lower()
+        source = str(getattr(settings, "ACCOUNTING_XERO_SOURCE", "accountingcli") or "accountingcli").strip().lower()
         return source in {"tool", "tool_accounting", "accountingcli"}
     if provider_key == "quickbooks":
-        source = str(getattr(settings, "ACCOUNTING_PROVIDER_QUICKBOOKS_SOURCE", "tool") or "tool").strip().lower()
+        source = str(getattr(settings, "ACCOUNTING_PROVIDER_QUICKBOOKS_SOURCE", "accountingcli") or "accountingcli").strip().lower()
         return source in {"tool", "tool_accounting", "accountingcli"}
     if provider_key == "free_agent":
-        source = str(getattr(settings, "ACCOUNTING_PROVIDER_FREE_AGENT_SOURCE", "tool") or "tool").strip().lower()
+        source = str(getattr(settings, "ACCOUNTING_PROVIDER_FREE_AGENT_SOURCE", "accountingcli") or "accountingcli").strip().lower()
         return source in {"tool", "tool_accounting", "accountingcli"}
     return False
 
@@ -843,7 +843,7 @@ async def update_task(
                 and db_task.task_type == TaskType.RECONCILIATION.value
                 and db_task.source_connection_id
             ):
-                source_conn = await db.get(NangoConnection, db_task.source_connection_id)
+                source_conn = await db.get(IntegrationConnection, db_task.source_connection_id)
                 if source_conn:
                     provider_name = str(source_conn.provider or provider_name or "").strip().lower() or None
                     if source_conn.connected_by:

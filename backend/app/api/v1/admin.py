@@ -28,11 +28,12 @@ from app.core.config import settings
 from app.api.v1.worker import LOW_CONFIDENCE_THRESHOLD, _probe_http_health, _role_includes
 import httpx
 from app.models.integration import (
-    NangoConnection,
+    IntegrationConnection,
     PlatformIntegrationSetting,
     SyncTelemetry,
     IntegrationAuditLog,
     IntegrationAlert,
+    ConnectionSource,
     ConnectionStatus,
     SyncStatus,
     AlertStatus,
@@ -42,7 +43,6 @@ from app.models.finance_oauth import FinanceOAuthConnection
 from app.models.platform_access import PlatformAIAccessSetting
 from app.models.engineering_ops import EngineeringIntegrationConfig
 from app.api import deps
-from app.services.nango import nango_service, NangoError
 from app.services.audit_mode import resolve_audit_mode_for_new_task
 from app.api.v1.webhooks import create_tasks_from_bank_transactions
 from app.models.agent_trace import AgentChat
@@ -91,6 +91,86 @@ PLATFORM_PROVIDER_DEFAULTS: Dict[str, Dict[str, bool]] = {
     "notion_mcp": {"enabled": True, "is_preview": False, "superadmin_only": True},
 }
 ALL_PROVIDER_KEYS = tuple(PLATFORM_PROVIDER_DEFAULTS.keys())
+LEGACY_CONNECTION_SOURCE = "legacy"
+
+
+def _normalize_connection_source(raw: str) -> str:
+    value = str(raw or "").strip().lower()
+    if value in {"tool", "tool_accounting", "accountingcli"}:
+        return ConnectionSource.ACCOUNTINGCLI.value
+    if value in {"truelayer", "open_banking", "open-banking"}:
+        return ConnectionSource.TRUELAYER.value
+    return value
+
+
+def _provider_source(provider: str) -> str:
+    if provider == "truelayer":
+        return ConnectionSource.TRUELAYER.value
+    if provider == "xero":
+        configured = _normalize_connection_source(settings.ACCOUNTING_XERO_SOURCE)
+        return ConnectionSource.ACCOUNTINGCLI.value if configured == LEGACY_CONNECTION_SOURCE else (configured or ConnectionSource.ACCOUNTINGCLI.value)
+    if provider == "quickbooks":
+        configured = _normalize_connection_source(settings.ACCOUNTING_PROVIDER_QUICKBOOKS_SOURCE)
+        return ConnectionSource.ACCOUNTINGCLI.value if configured == LEGACY_CONNECTION_SOURCE else (configured or ConnectionSource.ACCOUNTINGCLI.value)
+    if provider == "free_agent":
+        configured = _normalize_connection_source(settings.ACCOUNTING_PROVIDER_FREE_AGENT_SOURCE)
+        return ConnectionSource.ACCOUNTINGCLI.value if configured == LEGACY_CONNECTION_SOURCE else (configured or ConnectionSource.ACCOUNTINGCLI.value)
+    return ""
+
+
+def _connection_source(connection: IntegrationConnection) -> str:
+    raw = _normalize_connection_source(getattr(connection, "source", ""))
+    if raw in {
+        ConnectionSource.ACCOUNTINGCLI.value,
+        ConnectionSource.TRUELAYER.value,
+        "finance_oauth",
+        "mailcli",
+        "mcp",
+        "stimulir",
+        LEGACY_CONNECTION_SOURCE,
+    }:
+        return raw
+    connection_id = str(getattr(connection, "connection_id", "") or "").strip()
+    if connection_id.startswith(("accountingcli:", "tool_accounting:")):
+        return ConnectionSource.ACCOUNTINGCLI.value
+    if connection.provider == "truelayer":
+        return ConnectionSource.TRUELAYER.value
+    return LEGACY_CONNECTION_SOURCE
+
+
+def _connection_matches_selected_provider_source(connection: IntegrationConnection) -> bool:
+    source = _connection_source(connection)
+    if source == LEGACY_CONNECTION_SOURCE:
+        return False
+    expected = _provider_source(connection.provider)
+    if not expected:
+        return True
+    return source == expected
+
+
+def _accountingcli_base_url() -> str:
+    base = resolve_tool_base_url(str(settings.ACCOUNTINGCLI_URL or "").strip())
+    if not base:
+        raise HTTPException(status_code=500, detail="ACCOUNTINGCLI_URL not configured")
+    return base.rstrip("/")
+
+
+def _accountingcli_headers() -> dict[str, str]:
+    if not settings.ACCOUNTINGCLI_INTERNAL_API_KEY:
+        raise HTTPException(status_code=500, detail="ACCOUNTINGCLI_INTERNAL_API_KEY not configured")
+    return {"X-Internal-API-Key": settings.ACCOUNTINGCLI_INTERNAL_API_KEY}
+
+
+async def _accountingcli_post(path: str, *, json_body: dict[str, Any], params: dict[str, Any] | None = None) -> dict[str, Any]:
+    async with httpx.AsyncClient(timeout=120.0) as client:
+        response = await client.post(
+            f"{_accountingcli_base_url()}{path}",
+            headers=_accountingcli_headers(),
+            params=params,
+            json=json_body,
+        )
+        response.raise_for_status()
+        return response.json()
 
 AI_TOGGLE_SCOPE = Literal["workspace", "worker", "feature"]
 
@@ -888,7 +968,7 @@ async def _collect_provider_keys(db: AsyncSession) -> List[str]:
             ordered.append(provider)
             seen.add(provider)
 
-    for provider in (await db.execute(select(NangoConnection.provider).distinct())).scalars().all():
+    for provider in (await db.execute(select(IntegrationConnection.provider).distinct())).scalars().all():
         if provider and not _is_deprecated_provider(provider) and provider not in seen:
             ordered.append(provider)
             seen.add(provider)
@@ -1774,10 +1854,10 @@ async def delete_console_user(
 
     integration_ref_count = (
         await db.execute(
-            select(func.count(NangoConnection.id)).where(
+            select(func.count(IntegrationConnection.id)).where(
                 or_(
-                    NangoConnection.connected_by == user.id,
-                    NangoConnection.disconnected_by == user.id,
+                    IntegrationConnection.connected_by == user.id,
+                    IntegrationConnection.disconnected_by == user.id,
                 )
             )
         )
@@ -1980,10 +2060,10 @@ async def list_all_businesses(
         owners_by_profile[profile_id] = email
 
     integrations_result = await db.execute(
-        select(NangoConnection)
+        select(IntegrationConnection)
         .where(
-            NangoConnection.business_profile_id.in_(profile_ids),
-            NangoConnection.status != ConnectionStatus.DISCONNECTED.value
+            IntegrationConnection.business_profile_id.in_(profile_ids),
+            IntegrationConnection.status != ConnectionStatus.DISCONNECTED.value
         )
     )
     integrations_by_profile = {}
@@ -2119,7 +2199,7 @@ class AdminConnectionOut(BaseModel):
     business_profile_id: uuid.UUID
     business_name: Optional[str]
     provider: str
-    source: str = "nango"
+    source: str
     connection_id: str
     tenant_name: Optional[str]
     status: str
@@ -3025,74 +3105,75 @@ async def admin_list_integrations(
             normalized,
         )
 
-    query = select(NangoConnection, BusinessProfile.name.label("business_name"), User.email.label("connected_by_email"))\
-        .join(BusinessProfile, NangoConnection.business_profile_id == BusinessProfile.id)\
-        .outerjoin(User, NangoConnection.connected_by == User.id)
+    query = select(IntegrationConnection, BusinessProfile.name.label("business_name"), User.email.label("connected_by_email"))\
+        .join(BusinessProfile, IntegrationConnection.business_profile_id == BusinessProfile.id)\
+        .outerjoin(User, IntegrationConnection.connected_by == User.id)
 
     if status_filter:
-        query = query.where(NangoConnection.status == status_filter)
+        query = query.where(IntegrationConnection.status == status_filter)
     if provider:
-        query = query.where(NangoConnection.provider == provider)
+        query = query.where(IntegrationConnection.provider == provider)
     if business_id:
-        query = query.where(NangoConnection.business_profile_id == business_id)
+        query = query.where(IntegrationConnection.business_profile_id == business_id)
 
-    query = query.order_by(desc(NangoConnection.created_at))
+    query = query.order_by(desc(IntegrationConnection.created_at))
 
     result = await db.execute(query)
     rows = result.all()
 
-    nango_connections = [
+    connection_rows = [
         AdminConnectionOut(
-            id=row.NangoConnection.id,
-            business_profile_id=row.NangoConnection.business_profile_id,
+            id=row.IntegrationConnection.id,
+            business_profile_id=row.IntegrationConnection.business_profile_id,
             business_name=row.business_name,
-            provider=row.NangoConnection.provider,
-            source="nango",
-            connection_id=row.NangoConnection.connection_id,
-            tenant_name=row.NangoConnection.tenant_name,
-            status=row.NangoConnection.status,
-            enabled=bool(getattr(row.NangoConnection, "enabled", True)),
+            provider=row.IntegrationConnection.provider,
+            source=_connection_source(row.IntegrationConnection),
+            connection_id=row.IntegrationConnection.connection_id,
+            tenant_name=row.IntegrationConnection.tenant_name,
+            status=row.IntegrationConnection.status,
+            enabled=bool(getattr(row.IntegrationConnection, "enabled", True)),
             business_integrations_enabled=business_integrations_enabled.get(
-                row.NangoConnection.business_profile_id, True
+                row.IntegrationConnection.business_profile_id, True
             ),
             business_provider_enabled=business_provider_overrides.get(
-                row.NangoConnection.business_profile_id, {}
+                row.IntegrationConnection.business_profile_id, {}
             ).get(
-                row.NangoConnection.provider,
-                _default_business_provider_enabled(row.NangoConnection.provider),
+                row.IntegrationConnection.provider,
+                _default_business_provider_enabled(row.IntegrationConnection.provider),
             ),
             platform_provider_enabled=platform_provider_enabled.get(
-                row.NangoConnection.provider,
-                _default_platform_provider_enabled(row.NangoConnection.provider),
+                row.IntegrationConnection.provider,
+                _default_platform_provider_enabled(row.IntegrationConnection.provider),
             ),
             platform_provider_superadmin_only=bool(
                 platform_provider_settings_map.get(
-                    row.NangoConnection.provider,
+                    row.IntegrationConnection.provider,
                     {},
                 ).get(
                     "superadmin_only",
-                    _default_platform_provider_superadmin_only(row.NangoConnection.provider),
+                    _default_platform_provider_superadmin_only(row.IntegrationConnection.provider),
                 )
             ),
             effective_enabled=(
-                bool(getattr(row.NangoConnection, "enabled", True))
-                and business_integrations_enabled.get(row.NangoConnection.business_profile_id, True)
-                and business_provider_overrides.get(row.NangoConnection.business_profile_id, {}).get(
-                    row.NangoConnection.provider,
-                    _default_business_provider_enabled(row.NangoConnection.provider),
+                bool(getattr(row.IntegrationConnection, "enabled", True))
+                and business_integrations_enabled.get(row.IntegrationConnection.business_profile_id, True)
+                and business_provider_overrides.get(row.IntegrationConnection.business_profile_id, {}).get(
+                    row.IntegrationConnection.provider,
+                    _default_business_provider_enabled(row.IntegrationConnection.provider),
                 )
                 and platform_provider_enabled.get(
-                    row.NangoConnection.provider,
-                    _default_platform_provider_enabled(row.NangoConnection.provider),
+                    row.IntegrationConnection.provider,
+                    _default_platform_provider_enabled(row.IntegrationConnection.provider),
                 )
             ),
-            error_message=row.NangoConnection.error_message,
-            connected_at=row.NangoConnection.connected_at,
-            last_sync_at=row.NangoConnection.last_sync_at,
+            error_message=row.IntegrationConnection.error_message,
+            connected_at=row.IntegrationConnection.connected_at,
+            last_sync_at=row.IntegrationConnection.last_sync_at,
             connected_by_email=row.connected_by_email
         )
         for row in rows
-        if not _is_deprecated_provider(row.NangoConnection.provider)
+        if not _is_deprecated_provider(row.IntegrationConnection.provider)
+        and _connection_matches_selected_provider_source(row.IntegrationConnection)
     ]
 
     mcp_query = (
@@ -3258,7 +3339,7 @@ async def admin_list_integrations(
             )
         )
 
-    merged = nango_connections + mcp_connections + mail_connections
+    merged = connection_rows + mcp_connections + mail_connections
     merged.sort(key=lambda c: c.connected_at or datetime.min, reverse=True)
     return merged
 
@@ -3300,11 +3381,11 @@ async def admin_integration_health(
     nango_rows = (
         await db.execute(
             select(
-                NangoConnection.provider,
-                NangoConnection.status,
-                NangoConnection.enabled,
-                NangoConnection.business_profile_id,
-                NangoConnection.last_sync_at,
+                IntegrationConnection.provider,
+                IntegrationConnection.status,
+                IntegrationConnection.enabled,
+                IntegrationConnection.business_profile_id,
+                IntegrationConnection.last_sync_at,
             )
         )
     ).all()
@@ -3415,7 +3496,7 @@ async def admin_integration_health(
     # Recent failures (last 24h)
     recent_failures = (await db.execute(
         select(func.count(SyncTelemetry.id))
-        .join(NangoConnection, SyncTelemetry.connection_id == NangoConnection.id)
+        .join(IntegrationConnection, SyncTelemetry.connection_id == IntegrationConnection.id)
         .where(
             SyncTelemetry.status == SyncStatus.FAILED.value,
             SyncTelemetry.created_at >= yesterday
@@ -3449,15 +3530,15 @@ async def admin_telemetry_dashboard(
         to_date = datetime.utcnow()
 
     base_query = select(SyncTelemetry).join(
-        NangoConnection,
-        SyncTelemetry.connection_id == NangoConnection.id,
+        IntegrationConnection,
+        SyncTelemetry.connection_id == IntegrationConnection.id,
     ).where(
         SyncTelemetry.created_at >= from_date,
         SyncTelemetry.created_at <= to_date,
     )
 
     if provider:
-        base_query = base_query.where(NangoConnection.provider == provider)
+        base_query = base_query.where(IntegrationConnection.provider == provider)
 
     result = await db.execute(base_query)
     syncs = result.scalars().all()
@@ -3481,8 +3562,8 @@ async def admin_telemetry_dashboard(
     for s in syncs:
         # Get provider from connection
         conn_result = await db.execute(
-            select(NangoConnection.provider).where(
-                NangoConnection.id == s.connection_id,
+            select(IntegrationConnection.provider).where(
+                IntegrationConnection.id == s.connection_id,
             )
         )
         prov = conn_result.scalar_one_or_none()
@@ -3508,9 +3589,9 @@ async def admin_recent_failures(
     """Get recent failed syncs across all businesses"""
 
     nango_result = await db.execute(
-        select(SyncTelemetry, NangoConnection.provider, BusinessProfile.name.label("business_name"))
-        .join(NangoConnection, SyncTelemetry.connection_id == NangoConnection.id)
-        .join(BusinessProfile, NangoConnection.business_profile_id == BusinessProfile.id)
+        select(SyncTelemetry, IntegrationConnection.provider, BusinessProfile.name.label("business_name"))
+        .join(IntegrationConnection, SyncTelemetry.connection_id == IntegrationConnection.id)
+        .join(BusinessProfile, IntegrationConnection.business_profile_id == BusinessProfile.id)
         .where(
             SyncTelemetry.status == SyncStatus.FAILED.value,
         )
@@ -3582,10 +3663,10 @@ async def admin_list_alerts(
     query = select(
         IntegrationAlert,
         BusinessProfile.name.label("business_name"),
-        NangoConnection.provider.label("provider")
+        IntegrationConnection.provider.label("provider")
     )\
         .join(BusinessProfile, IntegrationAlert.business_profile_id == BusinessProfile.id)\
-        .outerjoin(NangoConnection, IntegrationAlert.connection_id == NangoConnection.id)
+        .outerjoin(IntegrationConnection, IntegrationAlert.connection_id == IntegrationConnection.id)
 
     if status_filter:
         query = query.where(IntegrationAlert.status == status_filter)
@@ -3757,7 +3838,7 @@ async def admin_set_integration_enabled(
     admin: User = Depends(superadmin_only),
 ):
     """Enable/disable a specific integration connection (Nango or MCP)."""
-    nango_result = await db.execute(select(NangoConnection).where(NangoConnection.id == connection_id))
+    nango_result = await db.execute(select(IntegrationConnection).where(IntegrationConnection.id == connection_id))
     nango_connection = nango_result.scalar_one_or_none()
     if nango_connection:
         nango_connection.enabled = bool(request.enabled)
@@ -3769,7 +3850,7 @@ async def admin_set_integration_enabled(
                 action="admin_integration_enabled_toggled",
                 provider=nango_connection.provider,
                 connection_id=nango_connection.id,
-                details={"enabled": bool(request.enabled), "source": "nango"},
+                details={"enabled": bool(request.enabled), "source": _connection_source(nango_connection)},
                 ip_address=req.client.host if req.client else None,
                 is_admin_action=True,
             )
@@ -3777,7 +3858,7 @@ async def admin_set_integration_enabled(
         await db.commit()
         return AdminIntegrationEnabledResponse(
             id=nango_connection.id,
-            source="nango",
+            source=_connection_source(nango_connection),
             enabled=bool(nango_connection.enabled),
             business_profile_id=nango_connection.business_profile_id,
         )
@@ -3981,7 +4062,7 @@ async def admin_force_resync(
     if request is None:
         request = AdminResyncRequest()
 
-    result = await db.execute(select(NangoConnection).where(NangoConnection.id == connection_id))
+    result = await db.execute(select(IntegrationConnection).where(IntegrationConnection.id == connection_id))
     connection = result.scalar_one_or_none()
 
     if not connection:
@@ -4026,6 +4107,7 @@ async def admin_force_resync(
         _default_platform_provider_enabled(connection.provider),
     ):
         raise HTTPException(status_code=400, detail=f"Provider {connection.provider} is disabled at platform level")
+    source = _connection_source(connection)
 
     # Create telemetry record
     telemetry = SyncTelemetry(
@@ -4052,10 +4134,25 @@ async def admin_force_resync(
     db.add(audit_log)
 
     try:
-        result = await nango_service.trigger_sync(
-            provider=connection.provider,
-            connection_id=connection.connection_id
-        )
+        if source == ConnectionSource.ACCOUNTINGCLI.value:
+            result = await _accountingcli_post(
+                f"/internal/sync/{connection.provider}",
+                json_body={
+                    "business_profile_id": str(connection.business_profile_id),
+                    "user_id": str(connection.connected_by or ""),
+                    "sync_types": ["bank-transactions"],
+                },
+            )
+        elif source == ConnectionSource.TRUELAYER.value:
+            raise HTTPException(status_code=501, detail="Admin TrueLayer resync should use owner-facing flow")
+        else:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Legacy {connection.provider} connections are no longer supported. "
+                    "Reconnect using the current accountingcli integration."
+                ),
+            )
 
         telemetry.status = SyncStatus.SUCCESS.value
         telemetry.completed_at = datetime.utcnow()
@@ -4079,14 +4176,14 @@ async def admin_force_resync(
             "tasks_created": tasks_created
         }
 
-    except NangoError as e:
+    except httpx.HTTPError as e:
         telemetry.status = SyncStatus.FAILED.value
         telemetry.completed_at = datetime.utcnow()
-        telemetry.error_message = e.message
+        telemetry.error_message = str(e)
 
         await db.commit()
 
-        raise HTTPException(status_code=500, detail=f"Sync failed: {e.message}")
+        raise HTTPException(status_code=500, detail=f"Sync failed: {str(e)}")
 
 
 @router.post("/integrations/{connection_id}/disconnect")
@@ -4099,19 +4196,24 @@ async def admin_force_disconnect(
 ):
     """Force disconnect as admin (with audit logging)"""
 
-    result = await db.execute(select(NangoConnection).where(NangoConnection.id == connection_id))
+    result = await db.execute(select(IntegrationConnection).where(IntegrationConnection.id == connection_id))
     connection = result.scalar_one_or_none()
 
     if not connection:
         raise HTTPException(status_code=404, detail="Connection not found")
 
-    try:
-        await nango_service.delete_connection(
-            provider=connection.provider,
-            connection_id=connection.connection_id
-        )
-    except NangoError:
-        pass  # Continue even if Nango deletion fails
+    source = _connection_source(connection)
+    if source == ConnectionSource.ACCOUNTINGCLI.value:
+        try:
+            await _accountingcli_post(
+                f"/internal/oauth/{connection.provider}/disconnect",
+                json_body={
+                    "business_profile_id": str(connection.business_profile_id),
+                    "user_id": str(connection.connected_by or ""),
+                },
+            )
+        except httpx.HTTPError:
+            logger.warning("accountingcli admin disconnect call failed for connection %s", connection_id)
 
     connection.status = ConnectionStatus.DISCONNECTED.value
     connection.disconnected_at = datetime.utcnow()
@@ -5591,12 +5693,12 @@ async def inject_test_bank_transactions(
     # Link injected tasks to the active Xero connection when available so
     # ingestion can resolve user-scoped accounting catalogs (account/tax codes).
     active_xero_connection_result = await db.execute(
-        select(NangoConnection).where(
-            NangoConnection.business_profile_id == business_id,
-            NangoConnection.provider == "xero",
-            NangoConnection.status == ConnectionStatus.ACTIVE.value,
-            NangoConnection.enabled.is_(True),
-        ).order_by(desc(NangoConnection.updated_at))
+        select(IntegrationConnection).where(
+            IntegrationConnection.business_profile_id == business_id,
+            IntegrationConnection.provider == "xero",
+            IntegrationConnection.status == ConnectionStatus.ACTIVE.value,
+            IntegrationConnection.enabled.is_(True),
+        ).order_by(desc(IntegrationConnection.updated_at))
     )
     active_xero_connection = active_xero_connection_result.scalars().first()
 

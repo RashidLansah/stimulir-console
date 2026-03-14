@@ -44,12 +44,6 @@ class Settings(BaseSettings):
     SUPABASE_ANON_KEY: str
     SUPABASE_SERVICE_ROLE_KEY: str
 
-    # Nango Integration
-    # Get Secret Key from: https://app.nango.dev -> Settings -> Secrets
-    NANGO_SECRET_KEY: str = ""
-    NANGO_BASE_URL: str = "https://api.nango.dev"
-    NANGO_WEBHOOK_SECRET: str = ""
-
     # TrueLayer Open Banking
     TRUELAYER_ENV: str = "sandbox"  # sandbox | live
     TRUELAYER_CLIENT_ID: str = ""
@@ -93,11 +87,10 @@ class Settings(BaseSettings):
     FINANCE_DOCUMENTS_SIGNED_URL_TTL_SECONDS: int = 900
 
     # Accounting provider routing:
-    # - nango: use Nango integration flow
-    # - tool: use internal accountingcli flow
-    ACCOUNTING_XERO_SOURCE: str = "tool"
-    ACCOUNTING_PROVIDER_QUICKBOOKS_SOURCE: str = "tool"
-    ACCOUNTING_PROVIDER_FREE_AGENT_SOURCE: str = "tool"
+    # - accountingcli/tool/tool_accounting: use internal accountingcli flow
+    ACCOUNTING_XERO_SOURCE: str = "accountingcli"
+    ACCOUNTING_PROVIDER_QUICKBOOKS_SOURCE: str = "accountingcli"
+    ACCOUNTING_PROVIDER_FREE_AGENT_SOURCE: str = "accountingcli"
     # Publish approved reconciliation tasks via accounting provider APIs.
     # Browser bookkeeper remains available as independent fallback lane.
     ACCOUNTING_PUBLISH_ON_APPROVAL_ENABLED: bool = True

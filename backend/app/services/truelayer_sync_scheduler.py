@@ -28,7 +28,7 @@ from app.models.integration import (
     IntegrationProvider,
     ConnectionSource,
     IntegrationAuditLog,
-    NangoConnection,
+    IntegrationConnection,
     PlatformIntegrationSetting,
     SyncStatus,
     SyncTelemetry,
@@ -96,7 +96,7 @@ async def _business_provider_enabled(db: AsyncSession, business_profile_id, prov
 def _record_audit(
     db: AsyncSession,
     *,
-    connection: NangoConnection,
+    connection: IntegrationConnection,
     action: str,
     details: dict[str, Any],
 ) -> None:
@@ -113,13 +113,13 @@ def _record_audit(
     )
 
 
-def _mark_connection_expired(connection: NangoConnection, message: str) -> None:
+def _mark_connection_expired(connection: IntegrationConnection, message: str) -> None:
     connection.status = ConnectionStatus.EXPIRED.value
     connection.error_message = message
     connection.error_code = "consent_expired"
 
 
-async def _sync_connection(db: AsyncSession, connection: NangoConnection, *, now: datetime) -> bool:
+async def _sync_connection(db: AsyncSession, connection: IntegrationConnection, *, now: datetime) -> bool:
     open_banking = await _get_open_banking_connection(db, connection.id)
     if open_banking is None:
         logger.warning("Skipping TrueLayer sync for connection=%s: metadata row missing", connection.id)
@@ -290,14 +290,14 @@ async def run_once(limit: Optional[int] = None) -> dict[str, int]:
 
     async with get_async_session() as db:
         result = await db.execute(
-            select(NangoConnection)
+            select(IntegrationConnection)
             .where(
-                NangoConnection.provider == IntegrationProvider.TRUELAYER.value,
-                NangoConnection.enabled.is_(True),
-                NangoConnection.disconnected_at.is_(None),
-                NangoConnection.status != ConnectionStatus.DISCONNECTED.value,
+                IntegrationConnection.provider == IntegrationProvider.TRUELAYER.value,
+                IntegrationConnection.enabled.is_(True),
+                IntegrationConnection.disconnected_at.is_(None),
+                IntegrationConnection.status != ConnectionStatus.DISCONNECTED.value,
             )
-            .order_by(NangoConnection.last_sync_at.asc().nullsfirst(), desc(NangoConnection.updated_at))
+            .order_by(IntegrationConnection.last_sync_at.asc().nullsfirst(), desc(IntegrationConnection.updated_at))
             .limit(max_rows)
         )
         connections = list(result.scalars().all())

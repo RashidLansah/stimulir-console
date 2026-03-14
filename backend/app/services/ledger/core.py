@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.models.business_settings import BusinessSettings, get_default_settings
 from app.models.finance_oauth import FinanceOAuthConnection
-from app.models.integration import ConnectionStatus, NangoConnection
+from app.models.integration import ConnectionStatus, IntegrationConnection
 from app.models.ledger import (
     AuditChain,
     ExternalAccountMapping,
@@ -549,17 +549,17 @@ async def list_liquidity_sources(
     if "truelayer" in normalized_providers:
         truelayer_rows = (
             await db.execute(
-                select(OpenBankingConnection, NangoConnection)
+                select(OpenBankingConnection, IntegrationConnection)
                 .join(
-                    NangoConnection,
-                    NangoConnection.id == OpenBankingConnection.integration_connection_id,
+                    IntegrationConnection,
+                    IntegrationConnection.id == OpenBankingConnection.integration_connection_id,
                 )
                 .where(
                     OpenBankingConnection.business_profile_id == business_profile_id,
-                    NangoConnection.status != ConnectionStatus.DISCONNECTED.value,
-                    NangoConnection.disconnected_at.is_(None),
+                    IntegrationConnection.status != ConnectionStatus.DISCONNECTED.value,
+                    IntegrationConnection.disconnected_at.is_(None),
                 )
-                .order_by(NangoConnection.updated_at.desc(), OpenBankingConnection.updated_at.desc())
+                .order_by(IntegrationConnection.updated_at.desc(), OpenBankingConnection.updated_at.desc())
             )
         ).all()
         for open_banking, connection in truelayer_rows:

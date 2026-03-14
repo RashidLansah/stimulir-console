@@ -428,69 +428,6 @@ def test_apply_accounting_context_sets_trace_statuses_in_result_meta():
     assert accounting_meta["trace"]["invoice_count"] == 0
 
 
-@pytest.mark.asyncio
-async def test_resolve_active_nango_connection_uses_preferred_connection_when_available():
-    preferred_id = str(uuid4())
-    db = _FakeDb([_FakeConnection(preferred_id)])
-
-    result = await finance_ingestion._resolve_active_nango_connection_id(
-        db,
-        business_profile_id=str(uuid4()),
-        provider="xero",
-        preferred_connection_uuid=uuid4(),
-    )
-
-    assert result == preferred_id
-    assert db.calls == 1
-
-
-@pytest.mark.asyncio
-async def test_resolve_active_nango_connection_skips_tool_accounting_id_without_fallback():
-    db = _FakeDb([_FakeConnection("tool_accounting:xero"), _FakeConnection("nango-live-123")])
-
-    result = await finance_ingestion._resolve_active_nango_connection_id(
-        db,
-        business_profile_id=str(uuid4()),
-        provider="xero",
-        preferred_connection_uuid=uuid4(),
-    )
-
-    assert result is None
-    assert db.calls == 1
-
-
-@pytest.mark.asyncio
-async def test_nango_xero_rows_records_auth_state_when_xero_returns_authentication_unsuccessful(monkeypatch):
-    class _FakeNangoService:
-        async def get_xero_accounts(self, connection_id: str):
-            raise RuntimeError("403 Forbidden AuthenticationUnsuccessful")
-
-        async def get_xero_tax_rates(self, connection_id: str):
-            raise RuntimeError("403 Forbidden AuthenticationUnsuccessful")
-
-        async def get_xero_invoices(self, connection_id: str, page: int = 1):
-            raise RuntimeError("403 Forbidden AuthenticationUnsuccessful")
-
-        async def get_xero_authorized_tenants(self, connection_id: str):
-            return {
-                "configured_tenant_id": "tenant-123",
-                "tenants": [],
-            }
-
-    monkeypatch.setattr(finance_ingestion, "nango_service", _FakeNangoService())
-
-    account_rows, tax_rows, invoice_rows, diagnostics = await finance_ingestion._nango_xero_rows(
-        connection_id="nango-connection-1"
-    )
-
-    assert account_rows == []
-    assert tax_rows == []
-    assert invoice_rows == []
-    assert diagnostics["auth_state"] == "no_authorized_tenants"
-    assert diagnostics["configured_tenant_id"] == "tenant-123"
-    assert diagnostics["authorized_tenants_count"] == 0
-
-
 def test_normalize_account_code_catalog_handles_xero_pascal_case_fields():
     rows = [
         {

@@ -80,7 +80,6 @@ import {
   updateBusinessAuditSettings,
   updateEngineeringIntegration,
   validateEngineeringIntegration,
-  verifyNangoIntegration,
 } from '../lib/api';
 import { fixturesEnabled } from '../lib/parity-fixtures';
 import { colors, radii, spacing, typography } from '../lib/theme';
@@ -1893,15 +1892,15 @@ function BusinessProfileEditorModal({
           last_sync_at: new Date().toISOString(),
           sync_frequency: 'manual',
           enabled_syncs: [],
-          source: 'nango',
+          source: 'accountingcli',
           owner_user_id: 'fixture-user',
           ownership_scope: 'user',
         },
       ];
       setIntegrationProviders([
-        { key: 'xero', display_name: 'Xero', logo: '', available: true, scopes: [], source: 'nango' },
-        { key: 'quickbooks', display_name: 'QuickBooks', logo: '', available: false, scopes: [], source: 'nango' },
-        { key: 'free_agent', display_name: 'FreeAgent', logo: '', available: false, scopes: [], source: 'nango' },
+        { key: 'xero', display_name: 'Xero', logo: '', available: true, scopes: [], source: 'accountingcli' },
+        { key: 'quickbooks', display_name: 'QuickBooks', logo: '', available: false, scopes: [], source: 'accountingcli' },
+        { key: 'free_agent', display_name: 'FreeAgent', logo: '', available: false, scopes: [], source: 'accountingcli' },
         { key: 'truelayer', display_name: 'TrueLayer', logo: '', available: true, scopes: [], source: 'truelayer', ownership_scope: 'business' },
       ]);
       setAccountingIntegrations(fixtureRows);
@@ -2382,7 +2381,7 @@ function BusinessProfileEditorModal({
   };
 
   const accountingProviders = integrationProviders.filter((provider) => {
-    const source = provider.source || 'nango';
+    const source = provider.source || 'accountingcli';
     return provider.key !== 'truelayer' && source !== 'truelayer' && source !== 'finance_oauth';
   });
 
@@ -2392,7 +2391,7 @@ function BusinessProfileEditorModal({
     ) || null;
 
   const bankProviders = integrationProviders.filter((provider) => {
-    const source = provider.source || 'nango';
+    const source = provider.source || 'accountingcli';
     return (provider.key === 'truelayer' || source === 'truelayer') && source !== 'finance_oauth';
   });
 
@@ -2476,7 +2475,7 @@ function BusinessProfileEditorModal({
       } else {
         Alert.alert(
           'OAuth complete',
-          `${provider.display_name} OAuth finished. Status refreshed; if still pending, tap Verify.`
+          `${provider.display_name} OAuth finished. Status refreshed.`
         );
       }
     } catch (error: any) {
@@ -2705,24 +2704,6 @@ function BusinessProfileEditorModal({
         },
       ]
     );
-  };
-
-  const verifyAccountingProvider = async (providerKey: string) => {
-    if (!profile?.id || fixturesEnabled) return;
-    setConnectingIntegration(true);
-    try {
-      await verifyNangoIntegration({
-        provider: providerKey,
-        businessProfileId: profile.id,
-      });
-      await loadIntegrationData();
-      Alert.alert('Verified', 'Integration state refreshed from provider.');
-    } catch (error: any) {
-      const message = typeof error?.message === 'string' ? error.message : 'Verification failed';
-      Alert.alert('Verify failed', message);
-    } finally {
-      setConnectingIntegration(false);
-    }
   };
 
   const syncAccountingProvider = async (targetIntegration: IntegrationConnection) => {
@@ -3982,8 +3963,7 @@ function BusinessProfileEditorModal({
                               label: superadminOnly && !isOverlord ? 'Superadmin only' : 'Disabled',
                               dotColor: colors.mutedForeground,
                             };
-                        const providerSource = provider.source || 'nango';
-                        const isNango = providerSource === 'nango';
+                        const providerSource = provider.source || 'accountingcli';
                         const canConnect = Boolean(
                           providerEnabled &&
                           !ledgerLocksProvider &&
@@ -4039,7 +4019,7 @@ function BusinessProfileEditorModal({
 
                             <View style={styles.integrationChipRow}>
                               <IntegrationChip label="finance" />
-                              <IntegrationChip label={`source: ${providerSource === 'tool_accounting' ? 'tool' : providerSource}`} />
+                              <IntegrationChip label={`source: ${providerSource}`} />
                               <IntegrationChip label="user scope" />
                               <IntegrationChip label={status.label} />
                             </View>
@@ -4082,15 +4062,6 @@ function BusinessProfileEditorModal({
                                       {syncingIntegration ? 'Syncing…' : 'Sync Now'}
                                     </Text>
                                   </TouchableOpacity>
-                                  {isNango ? (
-                                    <TouchableOpacity
-                                      style={[styles.integrationActionBtn, styles.integrationActionBtnPrimary]}
-                                      onPress={() => void verifyAccountingProvider(provider.key)}
-                                      disabled={connectingIntegration}
-                                    >
-                                      <Text style={styles.integrationActionPrimaryText}>Verify</Text>
-                                    </TouchableOpacity>
-                                  ) : null}
                                   <TouchableOpacity
                                     style={[styles.integrationActionBtn, styles.integrationActionBtnGhost]}
                                     onPress={() => void disconnectAccountingProvider(providerIntegration!)}
@@ -4153,7 +4124,7 @@ function BusinessProfileEditorModal({
                         const providerIntegrationCount = providerIntegrations.length;
                         const isCurrent = providerIntegrationCount > 0;
                         const isPreview = Boolean(provider.is_preview);
-                        const providerSource = provider.source || 'nango';
+                        const providerSource = provider.source || 'accountingcli';
                         const isTrueLayer = provider.key === 'truelayer' || providerSource === 'truelayer';
                         const superadminOnly = Boolean(provider.superadmin_only);
                         const canUseProvider = !superadminOnly || isOverlord;
@@ -4230,7 +4201,7 @@ function BusinessProfileEditorModal({
 
                             <View style={styles.integrationChipRow}>
                               <IntegrationChip label="finance" />
-                              <IntegrationChip label={`source: ${providerSource === 'tool_accounting' ? 'tool' : providerSource}`} />
+                              <IntegrationChip label={`source: ${providerSource}`} />
                               <IntegrationChip label={ownershipScope === 'business' ? 'business scope' : 'user scope'} />
                               <IntegrationChip label={status.label} />
                               {providerIntegrationCount > 0 ? (

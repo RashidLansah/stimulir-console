@@ -1300,23 +1300,6 @@ export async function sendArtifactEmail(params: {
   });
 }
 
-export async function verifyNangoIntegration(params: {
-  provider: string;
-  businessProfileId: string;
-  nangoConnectionId?: string;
-}): Promise<{ message: string; integration?: IntegrationConnection; nango_connection_id?: string }> {
-  const qs = new URLSearchParams({
-    provider: params.provider,
-    business_profile_id: params.businessProfileId,
-  });
-  if (params.nangoConnectionId) {
-    qs.set('nango_connection_id', params.nangoConnectionId);
-  }
-  return authFetch(`/api/v1/integrations/verify-nango?${qs.toString()}`, {
-    method: 'POST',
-  });
-}
-
 export async function resyncIntegration(
   connectionId: string,
   payload?: { month?: string; sync_types?: string[] }

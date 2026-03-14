@@ -7,10 +7,10 @@ import { publicAssetPath } from '@/lib/public-assets';
 type CallbackStatus = 'loading' | 'success' | 'error';
 
 /**
- * OAuth callback page for Nango integrations.
+ * OAuth callback page for popup-based integrations.
  *
  * This page is opened in a popup window during the OAuth flow.
- * After OAuth completes, Nango redirects here with connection info.
+ * After OAuth completes, the provider returns here with connection info.
  *
  * We send a postMessage to the parent window and display a status message.
  */
@@ -23,7 +23,7 @@ export function IntegrationsCallback() {
       // Parse URL parameters
       const params = new URLSearchParams(window.location.search);
 
-      // Nango passes these parameters after OAuth
+      // Tool-backed OAuth providers return these parameters after authorization.
       const connectionId = params.get('connection_id');
       // MCP OAuth callback (Pattern A) uses provider/status params.
       const provider = params.get('provider');
@@ -36,6 +36,7 @@ export function IntegrationsCallback() {
       const pendingId = params.get('pending_id') || undefined;
       const safeReturnTo = sanitizeInternalPath(returnTo);
       const fallbackReturnTo = safeReturnTo || readReturnTo() || resolveBackToAppPath();
+      const isMcpProvider = typeof provider === 'string' && provider.endsWith('_mcp');
       const attemptCloseWindow = () => {
         try {
           window.close();
@@ -80,10 +81,12 @@ export function IntegrationsCallback() {
             connection_id: connectionId || undefined,
             ...payloadBase,
           });
-          const mcpSuccessEvent = publishOAuthEvent({
-            type: 'MCP_OAUTH_SUCCESS',
-            ...payloadBase,
-          });
+          const mcpSuccessEvent = isMcpProvider
+            ? publishOAuthEvent({
+              type: 'MCP_OAUTH_SUCCESS',
+              ...payloadBase,
+            })
+            : null;
           if (window.opener) {
             window.opener.postMessage(
               {
@@ -98,19 +101,21 @@ export function IntegrationsCallback() {
               },
               window.location.origin
             );
-            window.opener.postMessage(
-              {
-                // Back-compat: older listeners used ENGINEERING_OAUTH_*.
-                type: 'MCP_OAUTH_SUCCESS',
-                event_id: mcpSuccessEvent.event_id,
-                provider,
-                source,
-                businessProfileId,
-                returnTo,
-                pendingId,
-              },
-              window.location.origin
-            );
+            if (mcpSuccessEvent) {
+              window.opener.postMessage(
+                {
+                  // Back-compat: older listeners used ENGINEERING_OAUTH_*.
+                  type: 'MCP_OAUTH_SUCCESS',
+                  event_id: mcpSuccessEvent.event_id,
+                  provider,
+                  source,
+                  businessProfileId,
+                  returnTo,
+                  pendingId,
+                },
+                window.location.origin
+              );
+            }
             navigateBackToReturn();
           } else {
             navigateBackToReturn();
@@ -132,10 +137,12 @@ export function IntegrationsCallback() {
           type: 'OAUTH_ERROR',
           ...payloadBase,
         });
-        const mcpErrorEvent = publishOAuthEvent({
-          type: 'MCP_OAUTH_ERROR',
-          ...payloadBase,
-        });
+        const mcpErrorEvent = isMcpProvider
+          ? publishOAuthEvent({
+            type: 'MCP_OAUTH_ERROR',
+            ...payloadBase,
+          })
+          : null;
         if (window.opener) {
           window.opener.postMessage(
             {
@@ -147,22 +154,24 @@ export function IntegrationsCallback() {
               businessProfileId,
               returnTo,
               pendingId,
-            },
-            window.location.origin
-          );
-          window.opener.postMessage(
-            {
-              type: 'MCP_OAUTH_ERROR',
-              event_id: mcpErrorEvent.event_id,
-              provider,
-              error: errorDescription || error || 'Authorization failed',
-              source,
-              businessProfileId,
-              returnTo,
-              pendingId,
-            },
-            window.location.origin
-          );
+              },
+              window.location.origin
+            );
+          if (mcpErrorEvent) {
+            window.opener.postMessage(
+              {
+                type: 'MCP_OAUTH_ERROR',
+                event_id: mcpErrorEvent.event_id,
+                provider,
+                error: errorDescription || error || 'Authorization failed',
+                source,
+                businessProfileId,
+                returnTo,
+                pendingId,
+              },
+              window.location.origin
+            );
+          }
         } else {
           navigateBackToReturn();
         }

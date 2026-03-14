@@ -19,8 +19,8 @@ class IntegrationProvider(str, enum.Enum):
 
 
 class ConnectionSource(str, enum.Enum):
-    NANGO = "nango"
-    TOOL_ACCOUNTING = "tool_accounting"
+    LEGACY = "legacy"
+    ACCOUNTINGCLI = "accountingcli"
     TRUELAYER = "truelayer"
 
 
@@ -88,27 +88,28 @@ class PlatformIntegrationSetting(Base):
 
 
 # =============================================================================
-# NANGO CONNECTION
+# INTEGRATION CONNECTION
 # =============================================================================
 
-class NangoConnection(Base):
+class IntegrationConnection(Base):
     """
     Stores OAuth connections to accounting providers.
-    This table now stores both Nango and tool-accounting sourced connections.
+    This table stores historical legacy connections as well as current
+    accountingcli-sourced connections.
 
     User-scoped semantics: each user can have at most one active credential per
     (business_profile_id, provider). Historical/disconnected rows are retained.
     """
-    __tablename__ = "nango_connections"
+    __tablename__ = "integration_connections"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     business_profile_id = Column(UUID(as_uuid=True), ForeignKey("business_profiles.id"), nullable=False)
 
-    # Nango identifiers
+    # Provider identifiers
     provider = Column(String, nullable=False)  # "xero", "quickbooks", "free_agent"
-    connection_id = Column(String, nullable=False, unique=True)  # From Nango
+    connection_id = Column(String, nullable=False, unique=True)
     # Some legacy databases do not yet have this column. Keep it deferred so
-    # read paths that load NangoConnection rows do not fail by selecting it.
+    # read paths that load IntegrationConnection rows do not fail by selecting it.
     _source = deferred(Column("source", String, nullable=True))
 
     # Multi-tenant support (e.g., Xero organizations)
@@ -137,7 +138,7 @@ class NangoConnection(Base):
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
     # Relationships
-    business_profile = relationship("BusinessProfile", back_populates="nango_connections")
+    business_profile = relationship("BusinessProfile", back_populates="integration_connections")
     connected_by_user = relationship("User", foreign_keys=[connected_by])
     disconnected_by_user = relationship("User", foreign_keys=[disconnected_by])
     sync_telemetry = relationship("SyncTelemetry", back_populates="connection", cascade="all, delete-orphan")
@@ -152,7 +153,7 @@ class NangoConnection(Base):
 
     __table_args__ = (
         Index(
-            "uq_nango_connection_active_owner_provider",
+            "uq_integration_connection_active_owner_provider",
             "business_profile_id",
             "provider",
             "connected_by",
@@ -168,12 +169,16 @@ class NangoConnection(Base):
         # deployments where the `source` column does not exist yet.
         raw = str(self.__dict__.get("_source", "") or "").strip().lower()
         if raw:
+            if raw == "tool_accounting":
+                return ConnectionSource.ACCOUNTINGCLI.value
+            if raw not in {ConnectionSource.ACCOUNTINGCLI.value, ConnectionSource.TRUELAYER.value}:
+                return ConnectionSource.LEGACY.value
             return raw
-        if (self.connection_id or "").startswith("tool_accounting:"):
-            return ConnectionSource.TOOL_ACCOUNTING.value
+        if (self.connection_id or "").startswith(("accountingcli:", "tool_accounting:")):
+            return ConnectionSource.ACCOUNTINGCLI.value
         if (self.connection_id or "").startswith("truelayer:"):
             return ConnectionSource.TRUELAYER.value
-        return ConnectionSource.NANGO.value
+        return ConnectionSource.LEGACY.value
 
     @source.setter
     def source(self, value: str) -> None:
@@ -191,11 +196,11 @@ class SyncTelemetry(Base):
     __tablename__ = "sync_telemetry"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    connection_id = Column(UUID(as_uuid=True), ForeignKey("nango_connections.id"), nullable=False)
+    connection_id = Column(UUID(as_uuid=True), ForeignKey("integration_connections.id"), nullable=False)
 
     # Sync details
     sync_type = Column(String, nullable=False)  # "bank-transactions", "invoices", etc.
-    nango_sync_id = Column(String, nullable=True)  # From Nango webhook
+    legacy_sync_id = Column("nango_sync_id", String, nullable=True)  # Historical webhook sync identifier
 
     # Status
     status = Column(String, nullable=False, default=SyncStatus.RUNNING.value)
@@ -219,7 +224,7 @@ class SyncTelemetry(Base):
     created_at = Column(DateTime, default=datetime.utcnow)
 
     # Relationships
-    connection = relationship("NangoConnection", back_populates="sync_telemetry")
+    connection = relationship("IntegrationConnection", back_populates="sync_telemetry")
     triggered_by_user = relationship("User", foreign_keys=[triggered_by_user_id])
 
 
@@ -247,7 +252,7 @@ class IntegrationAuditLog(Base):
     #          data_accessed, settings_changed, admin_resync, admin_disconnect
 
     provider = Column(String, nullable=True)  # xero, quickbooks, free_agent
-    connection_id = Column(UUID(as_uuid=True), ForeignKey("nango_connections.id", ondelete="SET NULL"), nullable=True)
+    connection_id = Column(UUID(as_uuid=True), ForeignKey("integration_connections.id", ondelete="SET NULL"), nullable=True)
 
     # Additional context
     details = Column(JSON, default={})  # Action-specific data
@@ -276,7 +281,7 @@ class IntegrationAlert(Base):
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     business_profile_id = Column(UUID(as_uuid=True), ForeignKey("business_profiles.id"), nullable=False)
-    connection_id = Column(UUID(as_uuid=True), ForeignKey("nango_connections.id", ondelete="SET NULL"), nullable=True)
+    connection_id = Column(UUID(as_uuid=True), ForeignKey("integration_connections.id", ondelete="SET NULL"), nullable=True)
 
     # Alert details
     alert_type = Column(String, nullable=False)
@@ -301,6 +306,6 @@ class IntegrationAlert(Base):
 
     # Relationships
     business_profile = relationship("BusinessProfile")
-    connection = relationship("NangoConnection", back_populates="alerts")
+    connection = relationship("IntegrationConnection", back_populates="alerts")
     acknowledged_by_user = relationship("User", foreign_keys=[acknowledged_by])
     resolved_by_user = relationship("User", foreign_keys=[resolved_by])

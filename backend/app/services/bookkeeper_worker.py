@@ -23,7 +23,7 @@ from sqlalchemy import select
 
 from app.core.config import settings
 from app.core.database import get_async_session
-from app.models.integration import NangoConnection
+from app.models.integration import IntegrationConnection
 from app.models.task import Task, TaskStatus, TaskType
 from app.services import durable_sessions as ds
 from app.services.choreo_runtime import choreo
@@ -1208,7 +1208,7 @@ async def _load_bookkeeper_task(task_id: str) -> Optional[Dict[str, Any]]:
             )
             if task.source_connection_id:
                 try:
-                    source_conn = await db.get(NangoConnection, task.source_connection_id)
+                    source_conn = await db.get(IntegrationConnection, task.source_connection_id)
                     if source_conn:
                         provider = _to_text(source_conn.provider).lower() or provider
                         if source_conn.connected_by:

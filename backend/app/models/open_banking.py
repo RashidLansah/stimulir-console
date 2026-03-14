@@ -17,7 +17,7 @@ class OpenBankingConnection(Base):
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     integration_connection_id = Column(
         UUID(as_uuid=True),
-        ForeignKey("nango_connections.id", ondelete="CASCADE"),
+        ForeignKey("integration_connections.id", ondelete="CASCADE"),
         nullable=False,
         unique=True,
         index=True,
@@ -51,7 +51,7 @@ class OpenBankingConnection(Base):
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
 
-    integration_connection = relationship("NangoConnection", back_populates="open_banking_connection")
+    integration_connection = relationship("IntegrationConnection", back_populates="open_banking_connection")
     business_profile = relationship("BusinessProfile")
     consent_owner = relationship("User", foreign_keys=[consent_owner_user_id])
 
@@ -77,7 +77,7 @@ class OpenBankingOAuthState(Base):
     flow_type = Column(String(32), nullable=False, default="connect")
     integration_connection_id = Column(
         UUID(as_uuid=True),
-        ForeignKey("nango_connections.id", ondelete="SET NULL"),
+        ForeignKey("integration_connections.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
     )
@@ -91,7 +91,7 @@ class OpenBankingOAuthState(Base):
 
     business_profile = relationship("BusinessProfile")
     creator = relationship("User", foreign_keys=[created_by])
-    integration_connection = relationship("NangoConnection", foreign_keys=[integration_connection_id])
+    integration_connection = relationship("IntegrationConnection", foreign_keys=[integration_connection_id])
 
     __table_args__ = (
         Index(

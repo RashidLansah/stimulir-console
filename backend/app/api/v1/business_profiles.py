@@ -14,7 +14,7 @@ from app.core.config import settings
 from app.models.task import BusinessProfile, Task, TaskStatus
 from app.models.user import SignupStatus, User, ProfileMember, UserRole
 from app.models.profile_invite import ProfileInvite, ProfileInviteStatus
-from app.models.integration import NangoConnection, ConnectionStatus
+from app.models.integration import IntegrationConnection, ConnectionStatus
 from app.models.business_settings import BusinessSettings
 from app.api import deps, rbac
 from app.services.profile_invites import normalize_invite_email, send_profile_invite_email
@@ -119,15 +119,15 @@ async def _get_profile_integrations(
 
     integrations_result = await db.execute(
         select(
-            NangoConnection.business_profile_id,
-            NangoConnection.provider,
-            NangoConnection.status,
-            NangoConnection.tenant_name,
-            NangoConnection.last_sync_at,
+            IntegrationConnection.business_profile_id,
+            IntegrationConnection.provider,
+            IntegrationConnection.status,
+            IntegrationConnection.tenant_name,
+            IntegrationConnection.last_sync_at,
         )
         .where(
-            NangoConnection.business_profile_id.in_(profile_ids),
-            NangoConnection.status != ConnectionStatus.DISCONNECTED.value,
+            IntegrationConnection.business_profile_id.in_(profile_ids),
+            IntegrationConnection.status != ConnectionStatus.DISCONNECTED.value,
         )
     )
     integrations_by_profile: dict[uuid.UUID, dict] = {}

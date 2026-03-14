@@ -1,9 +1,22 @@
 import { app, BrowserWindow, Notification, ipcMain } from 'electron'
 import path from 'path'
 
+const STIMULIR_APP_NAME = 'Stimulir'
+
 // Handle creating/removing shortcuts on Windows when installing/uninstalling.
 if (require('electron-squirrel-startup')) {
   app.quit()
+}
+
+try {
+  app.setName(STIMULIR_APP_NAME)
+  if (process.platform === 'darwin') {
+    app.setAboutPanelOptions({
+      applicationName: STIMULIR_APP_NAME,
+    })
+  }
+} catch {
+  // Best-effort app identity normalization for macOS menu bar and About panel.
 }
 
 let mainWindow: BrowserWindow | null = null
@@ -13,6 +26,7 @@ const createWindow = () => {
   mainWindow = new BrowserWindow({
     width: 1200,
     height: 800,
+    title: STIMULIR_APP_NAME,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       nodeIntegration: false,
@@ -27,6 +41,13 @@ const createWindow = () => {
   } else {
     mainWindow.loadFile(path.join(__dirname, '../dist/index.html'))
   }
+
+  mainWindow.webContents.on('page-title-updated', (event) => {
+    event.preventDefault()
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.setTitle(STIMULIR_APP_NAME)
+    }
+  })
 
   // Open the DevTools.
   // mainWindow.webContents.openDevTools()

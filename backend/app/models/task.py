@@ -51,7 +51,7 @@ class BusinessProfile(Base):
 
     tasks = relationship("Task", back_populates="business_profile")
     members = relationship("app.models.user.ProfileMember", back_populates="profile")
-    nango_connections = relationship("app.models.integration.NangoConnection", back_populates="business_profile", cascade="all, delete-orphan")
+    integration_connections = relationship("app.models.integration.IntegrationConnection", back_populates="business_profile", cascade="all, delete-orphan")
 
 class Task(Base):
     __tablename__ = "tasks"
@@ -67,7 +67,7 @@ class Task(Base):
     business_profile_id = Column(UUID(as_uuid=True), ForeignKey("business_profiles.id"), nullable=True)
 
     # Source Tracking (for integration-created tasks)
-    source_connection_id = Column(UUID(as_uuid=True), ForeignKey("nango_connections.id"), nullable=True)
+    source_connection_id = Column(UUID(as_uuid=True), ForeignKey("integration_connections.id"), nullable=True)
     source_status = Column(String, default=SourceStatus.ACTIVE.value)
 
     # Execution mode (determines how task is executed)
@@ -119,7 +119,7 @@ class Task(Base):
 
     # Relationships
     business_profile = relationship("BusinessProfile", back_populates="tasks")
-    source_connection = relationship("NangoConnection", back_populates="tasks")
+    source_connection = relationship("IntegrationConnection", back_populates="tasks")
     context_requests = relationship("ContextRequest", back_populates="task", cascade="all, delete-orphan")
     browser_context_requests = relationship("BrowserContextRequest", back_populates="task", cascade="all, delete-orphan")
 

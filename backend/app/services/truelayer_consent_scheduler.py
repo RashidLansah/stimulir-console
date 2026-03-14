@@ -18,7 +18,7 @@ from app.api.v1.integrations import (
 from app.api.v1.notifications import create_notification
 from app.core.config import settings
 from app.core.database import engine, get_async_session
-from app.models.integration import AlertSeverity, AlertType, ConnectionSource, ConnectionStatus, NangoConnection
+from app.models.integration import AlertSeverity, AlertType, ConnectionSource, ConnectionStatus, IntegrationConnection
 from app.models.notification import NotificationPriority, NotificationType
 from app.models.open_banking import OpenBankingConnection
 from app.models.user import ProfileMember, User, UserRole
@@ -64,7 +64,7 @@ async def _list_business_admins(db: AsyncSession, business_profile_id) -> list[U
 async def _send_reminder_notifications(
     db: AsyncSession,
     *,
-    connection: NangoConnection,
+    connection: IntegrationConnection,
     consent_expires_at: datetime,
     reminder_key: str,
     now: datetime,
@@ -130,14 +130,14 @@ async def process_truelayer_consent_reminders(limit: int | None = None) -> dict[
 
     async with get_async_session() as db:
         result = await db.execute(
-            select(NangoConnection, OpenBankingConnection)
+            select(IntegrationConnection, OpenBankingConnection)
             .join(
                 OpenBankingConnection,
-                OpenBankingConnection.integration_connection_id == NangoConnection.id,
+                OpenBankingConnection.integration_connection_id == IntegrationConnection.id,
             )
             .where(
-                NangoConnection.provider == "truelayer",
-                NangoConnection.disconnected_at.is_(None),
+                IntegrationConnection.provider == "truelayer",
+                IntegrationConnection.disconnected_at.is_(None),
                 OpenBankingConnection.consent_expires_at.is_not(None),
             )
             .order_by(OpenBankingConnection.consent_expires_at.asc())

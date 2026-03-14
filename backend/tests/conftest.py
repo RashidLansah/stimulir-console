@@ -124,7 +124,7 @@ def sample_bank_transaction_data():
 def sample_integration_data():
     """Sample integration data for testing."""
     return {
-        "connection_id": "nango-connection-123",
+        "connection_id": "integration-connection-123",
         "provider": "xero",
         "business_profile_id": str(uuid4()),
         "status": "active",
@@ -166,17 +166,6 @@ def mock_auth_service():
         "is_superadmin": False
     })
     return auth_service
-
-
-@pytest.fixture
-def mock_nango_service():
-    """Mock Nango service."""
-    nango_service = MagicMock()
-    nango_service.get_xero_bank_transactions = AsyncMock(return_value={
-        "BankTransactions": []
-    })
-    nango_service.get_connection = AsyncMock(return_value=None)
-    return nango_service
 
 
 @pytest.fixture

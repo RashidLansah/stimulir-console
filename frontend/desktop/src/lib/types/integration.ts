@@ -9,7 +9,7 @@ export interface Provider {
   is_preview?: boolean;
   superadmin_only?: boolean;
   scopes: string[];
-  source?: 'nango' | 'tool_accounting' | 'truelayer' | 'finance_oauth';
+  source?: 'accountingcli' | 'truelayer' | 'finance_oauth';
   ownership_scope?: 'user' | 'business';
 }
 
@@ -32,7 +32,7 @@ export interface Integration {
   connected_account_count?: number | null;
   sync_frequency: string;
   enabled_syncs: string[];
-  source?: 'nango' | 'tool_accounting' | 'truelayer' | 'finance_oauth';
+  source?: 'accountingcli' | 'truelayer' | 'finance_oauth';
 }
 
 export interface FinanceOAuthConnection {

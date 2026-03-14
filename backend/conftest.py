@@ -99,26 +99,6 @@ def sample_user_id():
 
 
 @pytest.fixture
-def mock_nango_response():
-    """Mock Nango API response."""
-    return {
-        "success": True,
-        "BankTransactions": [
-            {
-                "BankTransactionID": "txn-123",
-                "Type": "SPEND",
-                "Contact": {"Name": "Test Vendor", "ContactID": "contact-123"},
-                "LineAmount": 100.50,
-                "CurrencyCode": "GBP",
-                "Date": "2024-01-15",
-                "Reference": "INV-001",
-                "BankAccount": {"Name": "Business Account"}
-            }
-        ]
-    }
-
-
-@pytest.fixture
 def mock_supabase_storage_response():
     """Mock Supabase storage response."""
     return {

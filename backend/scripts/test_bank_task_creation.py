@@ -19,7 +19,7 @@ import sys
 sys.path.insert(0, '.')
 
 from app.core.config import settings
-from app.models.integration import NangoConnection
+from app.models.integration import IntegrationConnection
 from app.api.v1.webhooks import create_tasks_from_bank_transactions
 
 
@@ -36,9 +36,9 @@ async def main():
         # Find active Xero connections
         from sqlalchemy import select
         result = await db.execute(
-            select(NangoConnection).where(
-                NangoConnection.provider == "xero",
-                NangoConnection.status == "active"
+            select(IntegrationConnection).where(
+                IntegrationConnection.provider == "xero",
+                IntegrationConnection.status == "active"
             )
         )
         connections = result.scalars().all()
@@ -48,7 +48,7 @@ async def main():
             print("   Please reconnect Xero in the Console first.")
 
             # Show all connections
-            result = await db.execute(select(NangoConnection))
+            result = await db.execute(select(IntegrationConnection))
             all_conns = result.scalars().all()
             if all_conns:
                 print("\n   Existing connections:")

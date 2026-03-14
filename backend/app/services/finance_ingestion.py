@@ -18,13 +18,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 
 from app.core.config import settings
-from app.models.integration import ConnectionStatus, NangoConnection
+from app.models.integration import ConnectionStatus, IntegrationConnection
 from app.models.finance_documents import FinanceDocument, IngestionRun
 from app.models.task import Task
 from app.services.confidence_scale import normalize_confidence_to_percent
 from app.services.finance_documents import DocumentCreateInput, create_finance_document
 from app.services.growth_llm import get_growth_llm
-from app.services.nango import NangoError, nango_service
 from app.services.prompt_assembly import assemble_prompt
 from app.services.prompt_manager import PromptManager
 from app.services.tool_endpoint_resolver import resolve_tool_base_url
@@ -742,10 +741,6 @@ def _provider_for_accounting(extracted: dict[str, Any]) -> str | None:
     provider = _to_text(extracted.get("accounting_provider") or extracted.get("provider")).lower()
     if provider in {"xero", "quickbooks", "free_agent", "sage"}:
         return provider
-
-    source = _to_text(extracted.get("source")).lower()
-    if source.startswith("nango_xero"):
-        return "xero"
 
     if extracted.get("xero_transaction_id"):
         return "xero"
@@ -3480,132 +3475,6 @@ async def _fetch_accounting_catalog(
     return [], None, last_error, "catalog_unavailable"
 
 
-async def _resolve_active_nango_connection_id(
-    db: AsyncSession,
-    *,
-    business_profile_id: str,
-    provider: str,
-    preferred_connection_uuid: UUID | None = None,
-) -> str | None:
-    # Security hardening: only use the task-scoped source connection.
-    # Do not fall back to "latest active connection" for the whole business.
-    active_status = ConnectionStatus.ACTIVE.value
-
-    if preferred_connection_uuid is not None:
-        preferred_res = await db.execute(
-            select(NangoConnection).where(
-                NangoConnection.id == preferred_connection_uuid,
-                NangoConnection.business_profile_id == UUID(str(business_profile_id)),
-                NangoConnection.provider == provider,
-                NangoConnection.status == active_status,
-                NangoConnection.enabled.is_(True),
-            )
-        )
-        preferred = preferred_res.scalar_one_or_none()
-        if preferred and _to_text(preferred.connection_id) and not _to_text(preferred.connection_id).startswith("tool_accounting:"):
-            return _to_text(preferred.connection_id)
-
-    return None
-
-
-async def _nango_xero_rows(
-    *,
-    connection_id: str,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
-    def _nango_error_text(exc: Exception) -> str:
-        if isinstance(exc, NangoError):
-            parts: list[str] = []
-            if _to_text(exc.message):
-                parts.append(_to_text(exc.message))
-            if exc.status_code:
-                parts.append(f"status={exc.status_code}")
-            details = exc.details if isinstance(exc.details, dict) else {}
-            if details:
-                endpoint = _to_text(details.get("endpoint"))
-                if endpoint:
-                    parts.append(f"endpoint={endpoint}")
-                response_text = _to_text(details.get("response"))
-                if response_text:
-                    parts.append(response_text)
-            return " | ".join(parts) if parts else str(exc)
-        return str(exc)
-
-    account_rows: list[dict[str, Any]] = []
-    tax_rows: list[dict[str, Any]] = []
-    invoice_rows: list[dict[str, Any]] = []
-    diagnostics: dict[str, Any] = {
-        "accounts_error": None,
-        "tax_error": None,
-        "invoices_error": None,
-        "auth_state": None,
-        "configured_tenant_id": None,
-        "authorized_tenants_count": None,
-        "auth_probe_error": None,
-    }
-
-    try:
-        accounts_payload = await nango_service.get_xero_accounts(connection_id=connection_id)
-        account_rows = _extract_rows_from_payload(
-            accounts_payload,
-            keys=("Accounts", "accounts", "data", "rows"),
-        )
-    except Exception as exc:
-        diagnostics["accounts_error"] = _nango_error_text(exc)
-
-    try:
-        tax_payload = await nango_service.get_xero_tax_rates(connection_id=connection_id)
-        tax_rows = _extract_rows_from_payload(
-            tax_payload,
-            keys=("TaxRates", "taxRates", "tax_rates", "taxes", "data", "rows"),
-        )
-    except Exception as exc:
-        diagnostics["tax_error"] = _nango_error_text(exc)
-
-    try:
-        invoices_payload = await nango_service.get_xero_invoices(connection_id=connection_id, page=1)
-        invoice_rows = _extract_invoice_rows(invoices_payload)
-    except Exception as exc:
-        diagnostics["invoices_error"] = _nango_error_text(exc)
-
-    auth_error_values = [
-        _to_text(diagnostics.get("accounts_error")),
-        _to_text(diagnostics.get("tax_error")),
-        _to_text(diagnostics.get("invoices_error")),
-    ]
-    auth_failure_detected = any(
-        "authenticationunsuccessful" in value.lower()
-        for value in auth_error_values
-        if value
-    )
-
-    if auth_failure_detected:
-        try:
-            tenant_diag = await nango_service.get_xero_authorized_tenants(connection_id=connection_id)
-            configured_tenant_id = _to_text(tenant_diag.get("configured_tenant_id")) or None
-            tenants_raw = tenant_diag.get("tenants")
-            tenants = [row for row in tenants_raw if isinstance(row, dict)] if isinstance(tenants_raw, list) else []
-            tenant_ids = {
-                _to_text(row.get("tenantId") or row.get("tenant_id") or row.get("id"))
-                for row in tenants
-            }
-            tenant_ids.discard("")
-
-            diagnostics["configured_tenant_id"] = configured_tenant_id
-            diagnostics["authorized_tenants_count"] = len(tenants)
-
-            if not tenants:
-                diagnostics["auth_state"] = "no_authorized_tenants"
-            elif configured_tenant_id and configured_tenant_id not in tenant_ids:
-                diagnostics["auth_state"] = "configured_tenant_not_authorized"
-            else:
-                diagnostics["auth_state"] = "tenant_authorized"
-        except Exception as exc:
-            diagnostics["auth_state"] = "auth_probe_failed"
-            diagnostics["auth_probe_error"] = str(exc)
-
-    return account_rows, tax_rows, invoice_rows, diagnostics
-
-
 async def _accounting_context(
     *,
     db: AsyncSession,
@@ -3624,12 +3493,12 @@ async def _accounting_context(
     if source_connection_uuid is not None:
         try:
             source_conn_res = await db.execute(
-                select(NangoConnection).where(
-                    NangoConnection.id == source_connection_uuid,
-                    NangoConnection.business_profile_id == UUID(str(business_profile_id)),
-                    NangoConnection.provider == provider,
-                    NangoConnection.status == ConnectionStatus.ACTIVE.value,
-                    NangoConnection.enabled.is_(True),
+                select(IntegrationConnection).where(
+                    IntegrationConnection.id == source_connection_uuid,
+                    IntegrationConnection.business_profile_id == UUID(str(business_profile_id)),
+                    IntegrationConnection.provider == provider,
+                    IntegrationConnection.status == ConnectionStatus.ACTIVE.value,
+                    IntegrationConnection.enabled.is_(True),
                 )
             )
             source_conn = source_conn_res.scalar_one_or_none()
@@ -3776,115 +3645,6 @@ async def _accounting_context(
         tax_code_catalog_status = "catalog_unavailable"
         invoice_status = "invoice_unavailable"
 
-    nango_fallback_used = False
-    nango_connection_id: str | None = None
-    nango_accounts_error: str | None = None
-    nango_tax_error: str | None = None
-    nango_invoices_error: str | None = None
-    nango_auth_state: str | None = None
-    nango_configured_tenant_id: str | None = None
-    nango_authorized_tenants_count: int | None = None
-    nango_auth_probe_error: str | None = None
-    needs_nango_catalog = (
-        account_code_catalog_status in {"catalog_unavailable", "catalog_empty"}
-        or tax_code_catalog_status in {"catalog_unavailable", "catalog_empty"}
-        or not account_code_catalog
-        or not tax_code_catalog
-    )
-    needs_nango_invoices = (
-        invoice_status in {"invoice_unavailable", "invoice_empty"}
-        or (not invoice_match and not invoice_candidates)
-    )
-    if provider == "xero" and (needs_nango_catalog or needs_nango_invoices):
-        try:
-            nango_connection_id = await _resolve_active_nango_connection_id(
-                db,
-                business_profile_id=business_profile_id,
-                provider=provider,
-                preferred_connection_uuid=source_connection_uuid,
-            )
-        except Exception as conn_exc:
-            nango_invoices_error = str(conn_exc)
-            nango_connection_id = None
-        if nango_connection_id:
-            nango_fallback_used = True
-            (
-                nango_account_rows,
-                nango_tax_rows,
-                nango_invoice_rows,
-                nango_diag,
-            ) = await _nango_xero_rows(connection_id=nango_connection_id)
-
-            nango_accounts_error = _to_text(nango_diag.get("accounts_error")) or None
-            nango_tax_error = _to_text(nango_diag.get("tax_error")) or None
-            nango_invoices_error = _to_text(nango_diag.get("invoices_error")) or None
-            nango_auth_state = _to_text(nango_diag.get("auth_state")) or None
-            nango_configured_tenant_id = _to_text(nango_diag.get("configured_tenant_id")) or None
-            auth_count = nango_diag.get("authorized_tenants_count")
-            if isinstance(auth_count, int):
-                nango_authorized_tenants_count = auth_count
-            elif isinstance(auth_count, str) and auth_count.strip().isdigit():
-                nango_authorized_tenants_count = int(auth_count.strip())
-            nango_auth_probe_error = _to_text(nango_diag.get("auth_probe_error")) or None
-
-            nango_account_catalog = _normalize_account_code_catalog(nango_account_rows)
-            nango_tax_catalog = _normalize_tax_code_catalog(nango_tax_rows)
-
-            if nango_account_catalog:
-                if not account_code_catalog:
-                    account_code_catalog = nango_account_catalog
-                if account_code_catalog_status != "catalog_available":
-                    account_code_catalog_status = "catalog_available"
-                if not account_code_source:
-                    account_code_source = "nango_xero_accounts"
-            elif account_code_catalog_status != "catalog_available":
-                account_code_catalog_status = (
-                    "catalog_unavailable" if nango_accounts_error else "catalog_empty"
-                )
-
-            if nango_tax_catalog:
-                if not tax_code_catalog:
-                    tax_code_catalog = nango_tax_catalog
-                if tax_code_catalog_status != "catalog_available":
-                    tax_code_catalog_status = "catalog_available"
-                if not tax_code_source:
-                    tax_code_source = "nango_xero_tax_rates"
-            elif tax_code_catalog_status != "catalog_available":
-                tax_code_catalog_status = (
-                    "catalog_unavailable" if nango_tax_error else "catalog_empty"
-                )
-
-            if nango_account_rows and not account_code_error:
-                account_code_error = None
-            elif nango_accounts_error and not account_code_error:
-                account_code_error = nango_accounts_error
-
-            if nango_tax_rows and not tax_code_error:
-                tax_code_error = None
-            elif nango_tax_error and not tax_code_error:
-                tax_code_error = nango_tax_error
-
-            if nango_invoice_rows and (invoice_status != "invoice_available" or not invoice_match):
-                invoice_count = len(nango_invoice_rows)
-                invoice_status = "invoice_available"
-                invoice_match_result = _match_accounting_invoice_rows(
-                    rows=nango_invoice_rows,
-                    extracted=extracted,
-                    provider=provider,
-                    account_codes=account_code_catalog,
-                    tax_codes=tax_code_catalog,
-                )
-                if invoice_match_result.get("matched"):
-                    invoice_match = invoice_match_result.get("best_match")
-                invoice_candidates = invoice_match_result.get("candidates") or []
-            elif invoice_status != "invoice_available":
-                if nango_invoices_error:
-                    invoice_status = "invoice_unavailable"
-                    if not invoice_error:
-                        invoice_error = nango_invoices_error
-                else:
-                    invoice_status = "invoice_empty"
-
     return {
         "provider": provider,
         "matched": bool(matched_bank_row),
@@ -3906,16 +3666,6 @@ async def _accounting_context(
             "invoice": invoice_status,
             "invoice_count": invoice_count,
             "invoice_error": invoice_error,
-            "fallback_used": nango_fallback_used,
-            "fallback_source": "nango_xero" if nango_fallback_used else None,
-            "fallback_connection_id": nango_connection_id,
-            "fallback_accounts_error": nango_accounts_error,
-            "fallback_tax_error": nango_tax_error,
-            "fallback_invoices_error": nango_invoices_error,
-            "fallback_auth_state": nango_auth_state,
-            "fallback_configured_tenant_id": nango_configured_tenant_id,
-            "fallback_authorized_tenants_count": nango_authorized_tenants_count,
-            "fallback_auth_probe_error": nango_auth_probe_error,
             "source_connection_user_id": source_connection_owner_user_id,
         },
     }
@@ -4131,11 +3881,11 @@ async def run_ingestion_for_task(
         if not mail_owner_user_id and task.source_connection_id:
             try:
                 source_conn_res = await db.execute(
-                    select(NangoConnection).where(
-                        NangoConnection.id == task.source_connection_id,
-                        NangoConnection.business_profile_id == UUID(str(business_profile_id)),
-                        NangoConnection.status == ConnectionStatus.ACTIVE.value,
-                        NangoConnection.enabled.is_(True),
+                    select(IntegrationConnection).where(
+                        IntegrationConnection.id == task.source_connection_id,
+                        IntegrationConnection.business_profile_id == UUID(str(business_profile_id)),
+                        IntegrationConnection.status == ConnectionStatus.ACTIVE.value,
+                        IntegrationConnection.enabled.is_(True),
                     )
                 )
                 source_conn = source_conn_res.scalar_one_or_none()

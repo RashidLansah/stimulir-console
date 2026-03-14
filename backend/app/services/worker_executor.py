@@ -212,7 +212,7 @@ class WorkerExecutor:
 
     async def _check_browser_service(self) -> bool:
         """Check if browser service is available (LEGACY - not used when CHOREO_ENABLED=true).
-        
+
         This method is part of the legacy WorkerExecutor and is only active when
         CHOREO_ENABLED=false. When choreo is enabled, research uses choreo_worker.py
         which has its own browser service configuration via RESEARCH_BROWSER_SERVICE_URL.
@@ -503,22 +503,17 @@ class WorkerExecutor:
 
     async def _execute_api_mode(self, db: AsyncSession, task: Task) -> Dict[str, Any]:
         """
-        Execute a task in API mode using Nango connectors.
+        Execute a task in API mode using accountingcli-backed provider connectors.
 
         For API mode, we don't need browser context from the extension.
         """
         logger.info(f"Executing task {task.id} in API mode")
 
-        # Import Nango service
-        from app.services.nango import NangoService
-
         try:
-            nango = NangoService()
-
             # Execute based on task type
             if task.task_type == TaskType.BANK_TRANSACTION.value:
                 # For bank transactions, we typically categorize or reconcile
-                result = await self._execute_bank_transaction_api(nango, task)
+                result = await self._execute_bank_transaction_api(task)
             else:
                 # Generic API execution
                 result = {"success": True, "message": "API mode execution completed"}
@@ -537,13 +532,13 @@ class WorkerExecutor:
                 "confidence": 0.0,
             }
 
-    async def _execute_bank_transaction_api(self, nango, task: Task) -> Dict[str, Any]:
+    async def _execute_bank_transaction_api(self, task: Task) -> Dict[str, Any]:
         """Execute bank transaction categorization via API."""
         # Extract transaction data
         extracted_data = task.extracted_data or {}
 
-        # For now, just return success
-        # In production, this would call Nango to fetch accounting context
+        # For now, just return success.
+        # Production accounting context is resolved through the internal tool services.
         return {
             "categorized": True,
             "category": extracted_data.get("suggested_category"),

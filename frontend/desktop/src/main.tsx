@@ -134,7 +134,7 @@ const routes = [
         element: withSuspense(<AuthCallbackPage />),
   },
   {
-    // OAuth callback for Nango integrations (opened in popup)
+    // OAuth callback for popup-based integrations.
     path: "/integrations/callback",
     element: withSuspense(<IntegrationsCallbackPage />),
   },
