@@ -1862,7 +1862,6 @@ function BusinessProfileEditorModal({
   const [communicationMessages, setCommunicationMessages] = useState<AgentPingMessage[]>([]);
   const [communicationDraft, setCommunicationDraft] = useState('');
   const [loadingCommunicationMessages, setLoadingCommunicationMessages] = useState(false);
-  const [refreshingCommunication, setRefreshingCommunication] = useState(false);
   const [sendingCommunication, setSendingCommunication] = useState(false);
   const [syncingLinear, setSyncingLinear] = useState(false);
   const [loadingMcpIntegrations, setLoadingMcpIntegrations] = useState(false);
@@ -2302,8 +2301,10 @@ function BusinessProfileEditorModal({
       setCommunicationSessions([]);
       return [];
     }
-    if (!options.silent) {
-      setRefreshingCommunication(true);
+    if (visibleCommunicationProviders.length === 0) {
+      setCommunicationSessions([]);
+      setCommunicationInbox(null);
+      return [];
     }
     try {
       const sessions = await fetchAgentPingSessions();
@@ -2325,13 +2326,11 @@ function BusinessProfileEditorModal({
       return rows;
     } catch (error: any) {
       const message = typeof error?.message === 'string' ? error.message : 'Unable to load communication activity';
-      Alert.alert('Unable to load communication activity', message);
+      if (!options.silent) {
+        Alert.alert('Unable to load communication activity', message);
+      }
       setCommunicationSessions([]);
       return [];
-    } finally {
-      if (!options.silent) {
-        setRefreshingCommunication(false);
-      }
     }
   };
 
@@ -2525,7 +2524,7 @@ function BusinessProfileEditorModal({
     void loadLedgerOverview();
     void loadBusinessOpsIntegrationData();
     void loadMailIntegrationData();
-    void loadCommunicationSessionData({ silent: true });
+    void loadAiWorkspaceAccessData();
     void loadMcpIntegrationData();
   }, [activeTab, isCreating, profile?.id, visible, isOverlord]);
   useEffect(() => {
@@ -2537,6 +2536,32 @@ function BusinessProfileEditorModal({
     () => new Map(integrationProviders.map((provider) => [provider.key, provider])),
     [integrationProviders]
   );
+  const enabledWorkspaceKeys = useMemo(() => {
+    const keys = new Set<string>();
+    for (const row of aiWorkspaceAccess?.workspaces || []) {
+      const workspaceKey = String(row.workspace || row.key || '').trim().toLowerCase();
+      if (!row.effective_enabled || !row.accessible) continue;
+      if (workspaceKey === 'finance' || workspaceKey === 'engineering' || workspaceKey === 'growth') {
+        keys.add(workspaceKey);
+      }
+    }
+    return keys;
+  }, [aiWorkspaceAccess]);
+  const visibleCommunicationProviders = useMemo(() => {
+    return COMMUNICATION_PROVIDER_ORDER.filter((provider) => {
+      const providerToggle = platformProviderToggles[provider];
+      const providerInfo = providerInfoByKey.get(provider);
+      const superadminOnly = Boolean(providerToggle?.superadmin_only ?? providerInfo?.superadmin_only);
+      const providerEnabled = providerToggle?.enabled ?? providerInfo?.platform_enabled ?? true;
+      return providerEnabled && (!superadminOnly || isOverlord);
+    });
+  }, [isOverlord, platformProviderToggles, providerInfoByKey]);
+  const visibleMcpProviderItems = useMemo(() => {
+    if (loadingAiWorkspaceAccess && !aiWorkspaceAccess) return [];
+    const hasWorkspaceAccessData = Boolean(aiWorkspaceAccess?.workspaces?.length);
+    if (!hasWorkspaceAccessData) return [...MCP_ITEMS];
+    return MCP_ITEMS.filter((item) => item.domains.some((domain) => enabledWorkspaceKeys.has(domain)));
+  }, [aiWorkspaceAccess, aiWorkspaceAccess?.workspaces, enabledWorkspaceKeys, loadingAiWorkspaceAccess]);
   const communicationSessionsByProvider = useMemo(() => {
     const grouped: Record<CommunicationProvider, AgentPingSession[]> = {
       slack: [],
@@ -2561,6 +2586,25 @@ function BusinessProfileEditorModal({
     }
     return grouped;
   }, [communicationSessions]);
+
+  useEffect(() => {
+    if (!visible || isCreating || activeTab !== 'integrations' || !profile?.id || loadingIntegrations) return;
+    if (visibleCommunicationProviders.length === 0) {
+      setCommunicationSessions([]);
+      setCommunicationInbox(null);
+      setCommunicationMessages([]);
+      setCommunicationDraft('');
+      return;
+    }
+    void loadCommunicationSessionData({ silent: true });
+  }, [
+    activeTab,
+    isCreating,
+    loadingIntegrations,
+    profile?.id,
+    visible,
+    visibleCommunicationProviders,
+  ]);
 
   const getProviderIntegrations = (providerKey: string): IntegrationConnection[] => {
     return accountingIntegrations.filter(
@@ -4778,28 +4822,17 @@ function BusinessProfileEditorModal({
                   </View>
                 </View>
 
-                <View style={styles.inlineSection}>
-                  <View style={styles.inlineSectionHeaderRow}>
+                {visibleCommunicationProviders.length > 0 ? (
+                  <View style={styles.inlineSection}>
                     <View style={styles.inlineSectionHeaderTextWrap}>
                       <Text style={styles.inlineSectionTitle}>Communication Integrations</Text>
                       <Text style={styles.tabPlaceholderBody}>
-                        Execution-engine channel sessions routed through agent-ping. Open an inbox when a provider has delivered at least one session for this business.
+                        Active communication channels appear here once a session exists.
                       </Text>
                     </View>
-                    <TouchableOpacity
-                      style={[styles.integrationActionBtn, styles.integrationActionBtnGhost]}
-                      onPress={() => void loadCommunicationSessionData()}
-                      disabled={refreshingCommunication}
-                    >
-                      <Icon name="refresh-cw" size={13} color={colors.foreground} />
-                      <Text style={styles.integrationActionGhostText}>
-                        {refreshingCommunication ? 'Refreshing…' : 'Refresh'}
-                      </Text>
-                    </TouchableOpacity>
-                  </View>
 
-                  <View style={styles.integrationCardsStack}>
-                    {COMMUNICATION_PROVIDER_ORDER.map((providerKey) => {
+                    <View style={styles.integrationCardsStack}>
+                      {visibleCommunicationProviders.map((providerKey) => {
                       const meta = COMMUNICATION_PROVIDER_META[providerKey];
                       const providerToggle = platformProviderToggles[providerKey];
                       const providerInfo = providerInfoByKey.get(providerKey);
@@ -4899,105 +4932,106 @@ function BusinessProfileEditorModal({
                           </View>
                         </View>
                       );
-                    })}
-                  </View>
-
-                  {communicationInbox ? (
-                    <View style={styles.communicationLogCard}>
-                      <View style={styles.communicationLogHeader}>
-                        <View style={styles.communicationLogHeaderTextWrap}>
-                          <Text style={styles.integrationProviderName}>
-                            {COMMUNICATION_PROVIDER_META[communicationInbox.provider].label} activity log
-                          </Text>
-                          <Text style={styles.tabPlaceholderBody}>
-                            Recent sessions and replies for this business.
-                          </Text>
-                        </View>
-                        <TouchableOpacity
-                          style={[styles.integrationActionBtn, styles.integrationActionBtnGhost]}
-                          onPress={() => setCommunicationInbox(null)}
-                        >
-                          <Text style={styles.integrationActionGhostText}>Close</Text>
-                        </TouchableOpacity>
-                      </View>
-
-                      <View style={styles.communicationSessionList}>
-                        {communicationSessionsByProvider[communicationInbox.provider].map((session) => {
-                          const active = communicationInbox.sessionKey === session.session_key;
-                          const peerLabel = String(((session.last_route || {}) as Record<string, unknown>).peer_id || session.session_key || '').trim();
-                          return (
-                            <TouchableOpacity
-                              key={session.session_key}
-                              style={[styles.communicationSessionItem, active ? styles.communicationSessionItemActive : null]}
-                              onPress={() => void selectCommunicationSession(communicationInbox.provider, session.session_key)}
-                            >
-                              <Text style={styles.communicationSessionPeer}>{peerLabel || session.session_key}</Text>
-                              <Text style={styles.communicationSessionMeta}>Session {session.session_key}</Text>
-                              <Text style={styles.communicationSessionMeta}>
-                                Updated {new Date(session.updated_at).toLocaleString()}
-                              </Text>
-                            </TouchableOpacity>
-                          );
-                        })}
-                      </View>
-
-                      <View style={styles.communicationMessageList}>
-                        {loadingCommunicationMessages ? (
-                          <Text style={styles.tabPlaceholderBody}>Loading conversation…</Text>
-                        ) : communicationMessages.length === 0 ? (
-                          <Text style={styles.tabPlaceholderBody}>No messages yet.</Text>
-                        ) : (
-                          communicationMessages
-                            .slice()
-                            .reverse()
-                            .map((message) => (
-                              <View
-                                key={message.id}
-                                style={[
-                                  styles.communicationMessageBubble,
-                                  message.direction === 'outbound' ? styles.communicationMessageBubbleOutbound : null,
-                                ]}
-                              >
-                                <View style={styles.communicationMessageMetaRow}>
-                                  <Text style={styles.communicationMessageMeta}>{message.direction.toUpperCase()}</Text>
-                                  <Text style={styles.communicationMessageMeta}>
-                                    {new Date(message.created_at).toLocaleString()}
-                                  </Text>
-                                </View>
-                                <Text style={styles.communicationMessageBody}>{message.content || 'No text content'}</Text>
-                              </View>
-                            ))
-                        )}
-                      </View>
-
-                      <View style={styles.communicationComposer}>
-                        <TextInput
-                          value={communicationDraft}
-                          onChangeText={setCommunicationDraft}
-                          placeholder={`Reply on ${COMMUNICATION_PROVIDER_META[communicationInbox.provider].label}...`}
-                          multiline
-                          style={styles.communicationComposerInput}
-                        />
-                        <TouchableOpacity
-                          style={[
-                            styles.integrationActionBtn,
-                            styles.integrationActionBtnPrimary,
-                            (!communicationDraft.trim() || sendingCommunication) && styles.integrationActionBtnDisabled,
-                          ]}
-                          onPress={() => void sendCommunicationReply()}
-                          disabled={!communicationDraft.trim() || sendingCommunication}
-                        >
-                          <Icon name="send" size={13} color={colors.primaryForeground} />
-                          <Text style={styles.integrationActionPrimaryText}>
-                            {sendingCommunication ? 'Sending…' : 'Send'}
-                          </Text>
-                        </TouchableOpacity>
-                      </View>
+                      })}
                     </View>
-                  ) : null}
-                </View>
 
-                {isOverlord ? (
+                    {communicationInbox ? (
+                      <View style={styles.communicationLogCard}>
+                        <View style={styles.communicationLogHeader}>
+                          <View style={styles.communicationLogHeaderTextWrap}>
+                            <Text style={styles.integrationProviderName}>
+                              {COMMUNICATION_PROVIDER_META[communicationInbox.provider].label} activity log
+                            </Text>
+                            <Text style={styles.tabPlaceholderBody}>
+                              Recent sessions and replies for this business.
+                            </Text>
+                          </View>
+                          <TouchableOpacity
+                            style={[styles.integrationActionBtn, styles.integrationActionBtnGhost]}
+                            onPress={() => setCommunicationInbox(null)}
+                          >
+                            <Text style={styles.integrationActionGhostText}>Close</Text>
+                          </TouchableOpacity>
+                        </View>
+
+                        <View style={styles.communicationSessionList}>
+                          {communicationSessionsByProvider[communicationInbox.provider].map((session) => {
+                            const active = communicationInbox.sessionKey === session.session_key;
+                            const peerLabel = String(((session.last_route || {}) as Record<string, unknown>).peer_id || session.session_key || '').trim();
+                            return (
+                              <TouchableOpacity
+                                key={session.session_key}
+                                style={[styles.communicationSessionItem, active ? styles.communicationSessionItemActive : null]}
+                                onPress={() => void selectCommunicationSession(communicationInbox.provider, session.session_key)}
+                              >
+                                <Text style={styles.communicationSessionPeer}>{peerLabel || session.session_key}</Text>
+                                <Text style={styles.communicationSessionMeta}>Session {session.session_key}</Text>
+                                <Text style={styles.communicationSessionMeta}>
+                                  Updated {new Date(session.updated_at).toLocaleString()}
+                                </Text>
+                              </TouchableOpacity>
+                            );
+                          })}
+                        </View>
+
+                        <View style={styles.communicationMessageList}>
+                          {loadingCommunicationMessages ? (
+                            <Text style={styles.tabPlaceholderBody}>Loading conversation…</Text>
+                          ) : communicationMessages.length === 0 ? (
+                            <Text style={styles.tabPlaceholderBody}>No messages yet.</Text>
+                          ) : (
+                            communicationMessages
+                              .slice()
+                              .reverse()
+                              .map((message) => (
+                                <View
+                                  key={message.id}
+                                  style={[
+                                    styles.communicationMessageBubble,
+                                    message.direction === 'outbound' ? styles.communicationMessageBubbleOutbound : null,
+                                  ]}
+                                >
+                                  <View style={styles.communicationMessageMetaRow}>
+                                    <Text style={styles.communicationMessageMeta}>{message.direction.toUpperCase()}</Text>
+                                    <Text style={styles.communicationMessageMeta}>
+                                      {new Date(message.created_at).toLocaleString()}
+                                    </Text>
+                                  </View>
+                                  <Text style={styles.communicationMessageBody}>{message.content || 'No text content'}</Text>
+                                </View>
+                              ))
+                          )}
+                        </View>
+
+                        <View style={styles.communicationComposer}>
+                          <TextInput
+                            value={communicationDraft}
+                            onChangeText={setCommunicationDraft}
+                            placeholder={`Reply on ${COMMUNICATION_PROVIDER_META[communicationInbox.provider].label}...`}
+                            multiline
+                            style={styles.communicationComposerInput}
+                          />
+                          <TouchableOpacity
+                            style={[
+                              styles.integrationActionBtn,
+                              styles.integrationActionBtnPrimary,
+                              (!communicationDraft.trim() || sendingCommunication) && styles.integrationActionBtnDisabled,
+                            ]}
+                            onPress={() => void sendCommunicationReply()}
+                            disabled={!communicationDraft.trim() || sendingCommunication}
+                          >
+                            <Icon name="send" size={13} color={colors.primaryForeground} />
+                            <Text style={styles.integrationActionPrimaryText}>
+                              {sendingCommunication ? 'Sending…' : 'Send'}
+                            </Text>
+                          </TouchableOpacity>
+                        </View>
+                      </View>
+                    ) : null}
+                  </View>
+                ) : null}
+
+                {isOverlord && visibleMcpProviderItems.length > 0 ? (
                   <View style={styles.inlineSection}>
                     <Text style={styles.inlineSectionTitle}>Agent Tools (MCP)</Text>
                     <Text style={styles.tabPlaceholderBody}>
@@ -5009,7 +5043,7 @@ function BusinessProfileEditorModal({
                       <Text style={styles.tabPlaceholderBody}>Loading MCP integrations...</Text>
                     ) : (
                       <View style={styles.integrationCardsStack}>
-                        {MCP_ITEMS.map((item) => {
+                        {visibleMcpProviderItems.map((item) => {
                           const row = mcpIntegrations[item.key];
                           const statusLabel = mcpStatusLabel(row);
                           const connected = statusLabel === 'Connected';

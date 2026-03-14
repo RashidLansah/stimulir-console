@@ -696,14 +696,16 @@ async def bookkeep_reconciliation(ctx, step):
             "task_type": "bookkeeping",
         })
 
+        reconciliation_step_name = _resolve_reconciliation_step_name(task_data)
+
         # Step 2: Execute reconciliation — Agent 1
         await _emit_trace(task_id, ds.DurableSessionEventTypes.BROWSER_EXECUTION_STARTED, {
-            "step": "bank-reconciliation",
+            "step": reconciliation_step_name.replace("_", "-"),
             "agent": "bookkeeper-agent-1",
         })
         reconciliation_result = await step.run(
-            "bank-reconciliation",
-            lambda: _execute_browser_step(task_data, "bank_reconciliation")
+            reconciliation_step_name.replace("_", "-"),
+            lambda: _execute_browser_step(task_data, reconciliation_step_name)
         )
 
         # Store execution history in extracted_data for frontend timeline
@@ -719,7 +721,7 @@ async def bookkeep_reconciliation(ctx, step):
             )
 
         await _emit_trace(task_id, ds.DurableSessionEventTypes.BROWSER_EXECUTION_COMPLETED, {
-            "step": "bank-reconciliation",
+            "step": reconciliation_step_name.replace("_", "-"),
             "agent": "bookkeeper-agent-1",
             "success": bool(reconciliation_result.get("success")),
             "matched": bool(reconciliation_result.get("reconciled", reconciliation_result.get("matched", False))),
@@ -762,8 +764,8 @@ async def bookkeep_reconciliation(ctx, step):
 
             await asyncio.sleep(5)  # brief pause — give Xero SSO session time to propagate
             reconciliation_result = await step.run(
-                f"bank-reconciliation-grace-retry-{grace_retries_used}",
-                lambda: _execute_browser_step(task_data, "bank_reconciliation"),
+                f"{reconciliation_step_name.replace('_', '-')}-grace-retry-{grace_retries_used}",
+                lambda: _execute_browser_step(task_data, reconciliation_step_name),
             )
             # Re-collect history from grace retry result for timeline/cursor persistence below.
             history = reconciliation_result.get("history") or history
@@ -1994,6 +1996,11 @@ async def _execute_browser_step(task_data: Dict[str, Any], step_name: str) -> Di
             and _to_text(accounting_publish.get("status")).lower() == "published"
             and _to_text(payment_meta.get("status")).lower() == "paid"
         )
+        expected["reconciliation_mode"] = (
+            "paid_match_ok"
+            if step_name == "bank_reconciliation_paid_match"
+            else "standard"
+        )
         expected["provider_record_id"] = _to_text(accounting_publish.get("provider_record_id")) or None
         expected["payment_record_id"] = _to_text(payment_meta.get("provider_record_id")) or None
         expected["payment_status"] = _to_text(payment_meta.get("status")).lower() or None
@@ -2223,6 +2230,28 @@ async def _execute_browser_step(task_data: Dict[str, Any], step_name: str) -> Di
     except Exception as e:
         logger.error(f"Browser step {step_name} failed for task {task_id}: {e}")
         return {"error": str(e), "matched": False}
+
+
+def _resolve_reconciliation_step_name(task_data: Dict[str, Any]) -> str:
+    extracted = task_data.get("extracted_data") if isinstance(task_data.get("extracted_data"), dict) else {}
+    accounting_publish = (
+        extracted.get("accounting_publish", {})
+        if isinstance(extracted.get("accounting_publish"), dict)
+        else {}
+    )
+    payment_meta = (
+        accounting_publish.get("payment", {})
+        if isinstance(accounting_publish.get("payment"), dict)
+        else {}
+    )
+
+    if (
+        extracted.get("bookkeeper_terminal_state") == "published_api_pending_browser_reconciliation"
+        and _to_text(accounting_publish.get("status")).lower() == "published"
+        and _to_text(payment_meta.get("status")).lower() == "paid"
+    ):
+        return "bank_reconciliation_paid_match"
+    return "bank_reconciliation"
 
 
 async def _verify_reconciliation(task_data: Dict[str, Any], result: Dict[str, Any]) -> Dict[str, Any]:

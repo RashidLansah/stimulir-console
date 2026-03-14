@@ -144,6 +144,9 @@ function withManagedAuthEmbed(rawUrl: string): string {
     if (!parsed.searchParams.has('embed')) {
       parsed.searchParams.set('embed', '1');
     }
+    if (!parsed.searchParams.has('mobile')) {
+      parsed.searchParams.set('mobile', '1');
+    }
     return parsed.toString();
   } catch {
     return next;
@@ -262,6 +265,7 @@ export function ManagedAuthScreen() {
     if (!msg || typeof (msg as any).type !== 'string') return;
 
     if (msg.type === 'managed-auth:iframe-src') {
+      if (usesHostedManagedAuthPage) return;
       const innerSrc = String(msg.src || '').trim();
       if (!innerSrc) return;
       const next = withManagedAuthEmbed(unwrapManagedAuthUrl(innerSrc));
@@ -289,7 +293,9 @@ export function ManagedAuthScreen() {
     if (msg.type === 'stimulir_managed_auth' && msg.action === 'snapshot_complete') {
       void resumeAutomationAndClose('snapshot_event');
     }
-  }, [resumeAutomationAndClose]);
+  }, [resumeAutomationAndClose, usesHostedManagedAuthPage]);
+
+  const showNativeResumeButton = Boolean(requestId && !usesHostedManagedAuthPage);
 
   const injectedJavaScriptBeforeContentLoaded = useMemo(() => {
     return `(() => {
@@ -360,7 +366,7 @@ export function ManagedAuthScreen() {
           <TouchableOpacity style={styles.headerActionBtn} onPress={() => webRef.current?.reload()}>
             <Text style={styles.headerActionText}>Reload</Text>
           </TouchableOpacity>
-          {requestId ? (
+          {showNativeResumeButton ? (
             <TouchableOpacity
               style={[styles.headerActionBtn, styles.headerActionPrimary, resumeLoading && styles.headerActionDisabled]}
               onPress={() => void resumeAutomationAndClose('manual')}
@@ -374,13 +380,13 @@ export function ManagedAuthScreen() {
         </View>
       </View>
 
-      <View style={styles.noticeBar}>
-        <Text style={styles.noticeText}>
-          {usesHostedManagedAuthPage
-            ? 'Complete login in the embedded browser, then tap Snapshot session in-page. Resume runs automatically after snapshot.'
-            : 'Complete login in the embedded browser, then tap Snapshot + Resume above.'}
-        </Text>
-      </View>
+      {usesHostedManagedAuthPage ? null : (
+        <View style={styles.noticeBar}>
+          <Text style={styles.noticeText}>
+            Complete login in the embedded browser, then tap Snapshot + Resume above.
+          </Text>
+        </View>
+      )}
 
       {!targetUrl ? (
         <View style={styles.center}>
@@ -391,10 +397,13 @@ export function ManagedAuthScreen() {
           <WebView
             ref={webRef}
             source={{ uri: targetUrl }}
+            automaticallyAdjustContentInsets={false}
+            contentInsetAdjustmentBehavior="never"
             sharedCookiesEnabled
             thirdPartyCookiesEnabled
             javaScriptEnabled
             domStorageEnabled
+            allowsBackForwardNavigationGestures
             onMessage={handleWebMessage}
             onLoadEnd={() => {
               setReady(true);
@@ -407,6 +416,7 @@ export function ManagedAuthScreen() {
               return true;
             }}
             injectedJavaScriptBeforeContentLoaded={injectedJavaScriptBeforeContentLoaded}
+            scalesPageToFit={false}
             setSupportMultipleWindows={false}
             onError={(event) => {
               setLoadError(event.nativeEvent.description || 'Failed to load managed auth page.');
@@ -448,11 +458,13 @@ const styles = StyleSheet.create({
   header: {
     minHeight: 56,
     paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm,
     borderBottomWidth: 1,
     borderBottomColor: colors.border,
     backgroundColor: colors.card,
     flexDirection: 'row',
     alignItems: 'center',
+    flexWrap: 'wrap',
     gap: spacing.sm,
   },
   backBtn: {
@@ -478,13 +490,14 @@ const styles = StyleSheet.create({
     color: colors.foreground,
     fontWeight: '700',
     flex: 1,
+    minWidth: 140,
     textAlign: 'center',
   },
   headerActions: {
-    minWidth: 148,
     flexDirection: 'row',
     justifyContent: 'flex-end',
     alignItems: 'center',
+    flexWrap: 'wrap',
     gap: spacing.xs,
   },
   headerActionBtn: {

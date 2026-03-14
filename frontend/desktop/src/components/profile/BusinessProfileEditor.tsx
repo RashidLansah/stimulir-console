@@ -536,7 +536,6 @@ export function BusinessProfileEditor({
   const [communicationMessages, setCommunicationMessages] = useState<AgentPingMessage[]>([]);
   const [communicationDraft, setCommunicationDraft] = useState('');
   const [loadingCommunicationMessages, setLoadingCommunicationMessages] = useState(false);
-  const [refreshingCommunication, setRefreshingCommunication] = useState(false);
   const [sendingCommunication, setSendingCommunication] = useState(false);
 
   // MCP integrations (business-scoped, secure tokens stored server-side)
@@ -591,6 +590,15 @@ export function BusinessProfileEditor({
     () => new Map(providers.map((provider) => [provider.key, provider])),
     [providers]
   );
+  const visibleCommunicationProviders = useMemo(() => {
+    return COMMUNICATION_PROVIDER_ORDER.filter((provider) => {
+      const providerToggle = platformProviderToggles[provider];
+      const providerInfo = providerInfoByKey.get(provider);
+      const superadminOnly = providerToggle?.superadmin_only ?? providerInfo?.superadmin_only ?? false;
+      const providerEnabled = providerToggle?.enabled ?? providerInfo?.platform_enabled ?? true;
+      return providerEnabled && (!superadminOnly || isOverlord);
+    });
+  }, [isOverlord, platformProviderToggles, providerInfoByKey]);
   const communicationSessionsByProvider = useMemo(() => {
     const grouped: Record<CommunicationProvider, AgentPingSession[]> = {
       slack: [],
@@ -1164,8 +1172,10 @@ export function BusinessProfileEditor({
         setCommunicationSessions([]);
         return [];
       }
-      if (!silent) {
-        setRefreshingCommunication(true);
+      if (visibleCommunicationProviders.length === 0) {
+        setCommunicationSessions([]);
+        setCommunicationInbox(null);
+        return [];
       }
       try {
         const sessions = await agentPingChatApi.listSessions();
@@ -1195,13 +1205,9 @@ export function BusinessProfileEditor({
         }
         setCommunicationSessions([]);
         return [];
-      } finally {
-        if (!silent) {
-          setRefreshingCommunication(false);
-        }
       }
     },
-    [addToast, profile?.id]
+    [addToast, profile?.id, visibleCommunicationProviders.length]
   );
 
   const loadCommunicationMessages = useCallback(
@@ -1350,24 +1356,41 @@ export function BusinessProfileEditor({
         gmail: toMailStatus(gmailRes),
         outlook: toMailStatus(outlookRes),
       });
-      await fetchCommunicationSessions({ silent: true });
     } catch (error) {
       console.error('Failed to fetch mail OAuth statuses:', error);
       setMailStatuses({
         gmail: { status: 'not_connected', connected_email: null, owner_user_id: null, owner_email: null, ownership_scope: 'user' },
         outlook: { status: 'not_connected', connected_email: null, owner_user_id: null, owner_email: null, ownership_scope: 'user' },
       });
-      await fetchCommunicationSessions({ silent: true });
     } finally {
       setLoadingIntegration(false);
     }
-  }, [currentUserEmail, currentUserId, fetchCommunicationSessions, isOverlord, profile]);
+  }, [currentUserEmail, currentUserId, isOverlord, profile]);
 
   useEffect(() => {
     if (communicationInbox?.sessionKey) return;
     setCommunicationMessages([]);
     setCommunicationDraft('');
   }, [communicationInbox?.sessionKey]);
+
+  useEffect(() => {
+    if (activeTab !== 'integrations' || !profileId || isCreating || loadingIntegration) return;
+    if (visibleCommunicationProviders.length === 0) {
+      setCommunicationSessions([]);
+      setCommunicationInbox(null);
+      setCommunicationMessages([]);
+      setCommunicationDraft('');
+      return;
+    }
+    void fetchCommunicationSessions({ silent: true });
+  }, [
+    activeTab,
+    fetchCommunicationSessions,
+    isCreating,
+    loadingIntegration,
+    profileId,
+    visibleCommunicationProviders,
+  ]);
 
   useEffect(() => {
     if (activeTab === 'team' && profileId && !isCreating) {
@@ -2656,6 +2679,7 @@ export function BusinessProfileEditor({
   );
 
   const visibleMcpProviderItems = useMemo(() => {
+    if (loadingAiWorkspaceAccess && !aiWorkspaceAccess) return [];
     const hasWorkspaceAccessData = Boolean(aiWorkspaceAccess?.workspaces?.length);
     if (!hasWorkspaceAccessData) return [...mcpProviderItems];
 
@@ -2667,7 +2691,7 @@ export function BusinessProfileEditor({
       );
       return usedIn.some((domain) => enabledWorkspaceKeys.has(domain));
     });
-  }, [aiWorkspaceAccess?.workspaces, enabledWorkspaceKeys, mcpProviderItems]);
+  }, [aiWorkspaceAccess, aiWorkspaceAccess?.workspaces, enabledWorkspaceKeys, loadingAiWorkspaceAccess, mcpProviderItems]);
 
   const renderLedgerSectionContent = () => {
     if (!activeLedgerSection) return null;
@@ -4171,27 +4195,19 @@ export function BusinessProfileEditor({
                   </div>
                 </div>
 
-                <div className="rounded-xl border border-border bg-secondary/20 p-4">
-                  <div className="mb-3 flex items-start justify-between gap-3">
-                    <div>
-                      <h3 className="text-sm font-semibold text-foreground">Communication Integrations</h3>
-                      <p className="text-xs text-muted-foreground">
-                        Communication channels run through the execution-engine gateway. Review active conversations and reply from here once a channel session exists.
-                      </p>
+                {visibleCommunicationProviders.length > 0 ? (
+                  <div className="rounded-xl border border-border bg-secondary/20 p-4">
+                    <div className="mb-3">
+                      <div>
+                        <h3 className="text-sm font-semibold text-foreground">Communication Integrations</h3>
+                        <p className="text-xs text-muted-foreground">
+                          Active communication channels appear here once a session exists.
+                        </p>
+                      </div>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => void fetchCommunicationSessions()}
-                      disabled={refreshingCommunication}
-                      className="inline-flex items-center gap-2 rounded-lg border border-border bg-card px-3 py-2 text-xs font-medium text-muted-foreground hover:bg-secondary/40 disabled:opacity-50"
-                    >
-                      <RefreshCw className={cn('h-3.5 w-3.5', refreshingCommunication && 'animate-spin')} />
-                      {refreshingCommunication ? 'Refreshing...' : 'Refresh'}
-                    </button>
-                  </div>
 
-                  <div className="space-y-2">
-                    {COMMUNICATION_PROVIDER_ORDER.map((provider) => {
+                    <div className="space-y-2">
+                      {visibleCommunicationProviders.map((provider) => {
                       const meta = COMMUNICATION_PROVIDER_META[provider];
                       const providerToggle = platformProviderToggles[provider];
                       const providerInfo = providerInfoByKey.get(provider);
@@ -4315,112 +4331,113 @@ export function BusinessProfileEditor({
                           </div>
                         </div>
                       );
-                    })}
-                  </div>
+                      })}
+                    </div>
 
-                  {communicationInbox ? (
-                    <div className="mt-4 rounded-xl border border-border bg-card">
-                      <div className="flex items-center justify-between gap-3 border-b border-border px-4 py-3">
-                        <div>
-                          <h4 className="text-sm font-semibold text-foreground">
-                            {COMMUNICATION_PROVIDER_META[communicationInbox.provider].label} activity log
-                          </h4>
-                          <p className="text-xs text-muted-foreground">
-                            Recent agent-ping sessions for this business. Replies go back through the same channel route.
-                          </p>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => setCommunicationInbox(null)}
-                          className="rounded-lg border border-border bg-secondary/30 px-3 py-1.5 text-xs font-medium text-muted-foreground hover:bg-secondary/50"
-                        >
-                          Close
-                        </button>
-                      </div>
-
-                      <div className="grid gap-0 lg:grid-cols-[280px_minmax(0,1fr)]">
-                        <div className="border-b border-border lg:border-b-0 lg:border-r border-border p-3">
-                          <div className="space-y-2">
-                            {communicationSessionsByProvider[communicationInbox.provider].map((session) => {
-                              const active = communicationInbox.sessionKey === session.session_key;
-                              return (
-                                <button
-                                  key={session.session_key}
-                                  type="button"
-                                  onClick={() => void handleSelectCommunicationSession(communicationInbox.provider, session.session_key)}
-                                  className={cn(
-                                    'w-full rounded-xl border px-3 py-2 text-left transition-colors',
-                                    active ? 'border-primary/50 bg-primary/5' : 'border-border bg-secondary/20 hover:bg-secondary/40'
-                                  )}
-                                >
-                                  <p className="text-sm font-medium text-foreground truncate">
-                                    {formatCommunicationPeerLabel(session)}
-                                  </p>
-                                  <p className="mt-1 text-[11px] text-muted-foreground">
-                                    Session {session.session_key}
-                                  </p>
-                                  <p className="mt-1 text-[11px] text-muted-foreground">
-                                    Updated {new Date(session.updated_at).toLocaleString()}
-                                  </p>
-                                </button>
-                              );
-                            })}
+                    {communicationInbox ? (
+                      <div className="mt-4 rounded-xl border border-border bg-card">
+                        <div className="flex items-center justify-between gap-3 border-b border-border px-4 py-3">
+                          <div>
+                            <h4 className="text-sm font-semibold text-foreground">
+                              {COMMUNICATION_PROVIDER_META[communicationInbox.provider].label} activity log
+                            </h4>
+                            <p className="text-xs text-muted-foreground">
+                              Recent agent-ping sessions for this business. Replies go back through the same channel route.
+                            </p>
                           </div>
+                          <button
+                            type="button"
+                            onClick={() => setCommunicationInbox(null)}
+                            className="rounded-lg border border-border bg-secondary/30 px-3 py-1.5 text-xs font-medium text-muted-foreground hover:bg-secondary/50"
+                          >
+                            Close
+                          </button>
                         </div>
 
-                        <div className="flex min-h-[320px] flex-col p-3">
-                          <div className="flex-1 space-y-3 overflow-y-auto rounded-xl border border-border bg-secondary/10 p-3">
-                            {loadingCommunicationMessages ? (
-                              <p className="text-sm text-muted-foreground">Loading conversation...</p>
-                            ) : communicationMessages.length === 0 ? (
-                              <p className="text-sm text-muted-foreground">No messages in this session yet.</p>
-                            ) : (
-                              communicationMessages
-                                .slice()
-                                .reverse()
-                                .map((message) => (
-                                  <div
-                                    key={message.id}
+                        <div className="grid gap-0 lg:grid-cols-[280px_minmax(0,1fr)]">
+                          <div className="border-b border-border lg:border-b-0 lg:border-r border-border p-3">
+                            <div className="space-y-2">
+                              {communicationSessionsByProvider[communicationInbox.provider].map((session) => {
+                                const active = communicationInbox.sessionKey === session.session_key;
+                                return (
+                                  <button
+                                    key={session.session_key}
+                                    type="button"
+                                    onClick={() => void handleSelectCommunicationSession(communicationInbox.provider, session.session_key)}
                                     className={cn(
-                                      'rounded-xl border border-border px-3 py-2 text-sm',
-                                      message.direction === 'outbound' ? 'bg-primary/5' : 'bg-card'
+                                      'w-full rounded-xl border px-3 py-2 text-left transition-colors',
+                                      active ? 'border-primary/50 bg-primary/5' : 'border-border bg-secondary/20 hover:bg-secondary/40'
                                     )}
                                   >
-                                    <div className="mb-1 flex items-center justify-between gap-3 text-[11px] text-muted-foreground">
-                                      <span className="uppercase tracking-wide">{message.direction}</span>
-                                      <span>{new Date(message.created_at).toLocaleString()}</span>
-                                    </div>
-                                    <div className="whitespace-pre-wrap text-foreground">
-                                      {message.content || 'No text content'}
-                                    </div>
-                                  </div>
-                                ))
-                            )}
+                                    <p className="text-sm font-medium text-foreground truncate">
+                                      {formatCommunicationPeerLabel(session)}
+                                    </p>
+                                    <p className="mt-1 text-[11px] text-muted-foreground">
+                                      Session {session.session_key}
+                                    </p>
+                                    <p className="mt-1 text-[11px] text-muted-foreground">
+                                      Updated {new Date(session.updated_at).toLocaleString()}
+                                    </p>
+                                  </button>
+                                );
+                              })}
+                            </div>
                           </div>
 
-                          <div className="mt-3 flex gap-2">
-                            <textarea
-                              value={communicationDraft}
-                              onChange={(event) => setCommunicationDraft(event.target.value)}
-                              placeholder={`Reply on ${COMMUNICATION_PROVIDER_META[communicationInbox.provider].label}...`}
-                              rows={3}
-                              className="min-h-[84px] flex-1 rounded-xl border border-border bg-background px-3 py-2 text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-primary/20"
-                            />
-                            <button
-                              type="button"
-                              onClick={() => void handleSendCommunicationReply()}
-                              disabled={sendingCommunication || !communicationDraft.trim() || !communicationInbox.sessionKey}
-                              className="inline-flex items-center justify-center gap-2 self-end rounded-xl bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:opacity-90 disabled:opacity-50"
-                            >
-                              <SendHorizontal className="h-4 w-4" />
-                              {sendingCommunication ? 'Sending...' : 'Send'}
-                            </button>
+                          <div className="flex min-h-[320px] flex-col p-3">
+                            <div className="flex-1 space-y-3 overflow-y-auto rounded-xl border border-border bg-secondary/10 p-3">
+                              {loadingCommunicationMessages ? (
+                                <p className="text-sm text-muted-foreground">Loading conversation...</p>
+                              ) : communicationMessages.length === 0 ? (
+                                <p className="text-sm text-muted-foreground">No messages in this session yet.</p>
+                              ) : (
+                                communicationMessages
+                                  .slice()
+                                  .reverse()
+                                  .map((message) => (
+                                    <div
+                                      key={message.id}
+                                      className={cn(
+                                        'rounded-xl border border-border px-3 py-2 text-sm',
+                                        message.direction === 'outbound' ? 'bg-primary/5' : 'bg-card'
+                                      )}
+                                    >
+                                      <div className="mb-1 flex items-center justify-between gap-3 text-[11px] text-muted-foreground">
+                                        <span className="uppercase tracking-wide">{message.direction}</span>
+                                        <span>{new Date(message.created_at).toLocaleString()}</span>
+                                      </div>
+                                      <div className="whitespace-pre-wrap text-foreground">
+                                        {message.content || 'No text content'}
+                                      </div>
+                                    </div>
+                                  ))
+                              )}
+                            </div>
+
+                            <div className="mt-3 flex gap-2">
+                              <textarea
+                                value={communicationDraft}
+                                onChange={(event) => setCommunicationDraft(event.target.value)}
+                                placeholder={`Reply on ${COMMUNICATION_PROVIDER_META[communicationInbox.provider].label}...`}
+                                rows={3}
+                                className="min-h-[84px] flex-1 rounded-xl border border-border bg-background px-3 py-2 text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-primary/20"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => void handleSendCommunicationReply()}
+                                disabled={sendingCommunication || !communicationDraft.trim() || !communicationInbox.sessionKey}
+                                className="inline-flex items-center justify-center gap-2 self-end rounded-xl bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:opacity-90 disabled:opacity-50"
+                              >
+                                <SendHorizontal className="h-4 w-4" />
+                                {sendingCommunication ? 'Sending...' : 'Send'}
+                              </button>
+                            </div>
                           </div>
                         </div>
                       </div>
-                    </div>
-                  ) : null}
-                </div>
+                    ) : null}
+                  </div>
+                ) : null}
 
                 {isOverlord && visibleMcpProviderItems.length > 0 ? (
                   <div className="rounded-xl border border-border bg-secondary/20 p-4">

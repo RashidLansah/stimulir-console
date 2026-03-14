@@ -858,7 +858,10 @@ def _render_takeover_page(session_id: str) -> str:
 
 
 def _render_takeover_page_v2(
-    session_id: str, provider: str = "xero", return_url: Optional[str] = None
+    session_id: str,
+    provider: str = "xero",
+    return_url: Optional[str] = None,
+    mobile: bool = False,
 ) -> str:
     """Render the takeover UI.
 
@@ -882,6 +885,7 @@ def _render_takeover_page_v2(
     session_id_json = json.dumps(session_id)
     return_url_json = json.dumps(str(return_url or "").strip())
     port_str = str(NOVNC_PUBLIC_PORT)
+    body_class = "mobile-embed" if mobile else ""
 
     html = """<!doctype html>
 <html lang="en">
@@ -988,9 +992,47 @@ def _render_takeover_page_v2(
         .row { grid-template-columns: 1fr; }
         .actions { grid-template-columns: 1fr; }
       }
+      body.mobile-embed .top {
+        position: sticky;
+        top: 0;
+        z-index: 10;
+        padding: 10px 12px;
+        justify-content: flex-end;
+      }
+      body.mobile-embed .brand {
+        display: none;
+      }
+      body.mobile-embed .title {
+        font-size: 15px;
+      }
+      body.mobile-embed .sub {
+        display: none;
+      }
+      body.mobile-embed .main {
+        grid-template-columns: 1fr;
+        gap: 10px;
+        padding: 10px;
+      }
+      body.mobile-embed .card .hd,
+      body.mobile-embed .card .bd {
+        padding: 10px;
+      }
+      body.mobile-embed .actions {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        width: 100%;
+      }
+      body.mobile-embed .actions .btn {
+        min-width: 0;
+        width: 100%;
+      }
+      body.mobile-embed iframe {
+        height: min(60dvh, 640px);
+        min-height: 420px;
+      }
     </style>
   </head>
-  <body>
+  <body class="__BODY_CLASS__">
     <div class="wrap">
       <div class="top">
         <div class="brand">
@@ -1512,14 +1554,18 @@ def _render_takeover_page_v2(
         .replace("__POLICY_MODE_LABEL__", policy_mode_label)
         .replace("__MANUAL_HINT__", manual_hint)
         .replace("__ASSISTED_DISABLED__", "true" if assisted_disabled else "false")
+        .replace("__BODY_CLASS__", body_class)
     )
 
 
-def _render_takeover_page_google(session_id: str, return_url: Optional[str] = None) -> str:
+def _render_takeover_page_google(
+    session_id: str, return_url: Optional[str] = None, mobile: bool = False
+) -> str:
     """Minimal provider-specific takeover UI for Google sessions."""
     session_id_json = json.dumps(session_id)
     return_url_json = json.dumps(str(return_url or "").strip())
     port_str = str(NOVNC_PUBLIC_PORT)
+    body_class = "mobile-embed" if mobile else ""
 
     html = """<!doctype html>
 <html lang="en">
@@ -1552,12 +1598,40 @@ def _render_takeover_page_google(session_id: str, return_url: Optional[str] = No
       @media (max-width: 980px) {
         iframe { min-height: 58vh; }
       }
+      body.mobile-embed .top {
+        position: sticky;
+        top: 0;
+        z-index: 10;
+        padding: 10px 12px;
+        justify-content: flex-end;
+      }
+      body.mobile-embed .brand-copy {
+        display: none;
+      }
+      body.mobile-embed .sub {
+        display: none;
+      }
+      body.mobile-embed .main {
+        padding: 8px;
+        gap: 8px;
+      }
+      body.mobile-embed .actions {
+        width: 100%;
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+      body.mobile-embed .actions .btn {
+        width: 100%;
+      }
+      body.mobile-embed iframe {
+        min-height: 60vh;
+      }
     </style>
   </head>
-  <body>
+  <body class="__BODY_CLASS__">
     <div class="wrap">
       <div class="top">
-        <div>
+        <div class="brand-copy">
           <div class="title">Stimulir Managed Auth</div>
           <div class="sub">Provider: Google</div>
         </div>
@@ -1705,6 +1779,7 @@ def _render_takeover_page_google(session_id: str, return_url: Optional[str] = No
         html.replace("__SESSION_ID_JSON__", session_id_json)
         .replace("__RETURN_URL_JSON__", return_url_json)
         .replace("__NOVNC_PORT__", port_str)
+        .replace("__BODY_CLASS__", body_class)
     )
 
 
@@ -1745,9 +1820,10 @@ async def session_view(session_id: str, request: Request) -> str:
         raise HTTPException(status_code=404, detail="session not found")
     await _ensure_not_expired(sess)
     return_url = str(request.query_params.get("return_url") or "").strip() or None
+    mobile = str(request.query_params.get("mobile") or "").strip() == "1"
     if sess.provider == "google":
-        return _render_takeover_page_google(session_id, return_url=return_url)
-    return _render_takeover_page_v2(session_id, sess.provider, return_url=return_url)
+        return _render_takeover_page_google(session_id, return_url=return_url, mobile=mobile)
+    return _render_takeover_page_v2(session_id, sess.provider, return_url=return_url, mobile=mobile)
 
 
 class AssistedLoginRequest(BaseModel):

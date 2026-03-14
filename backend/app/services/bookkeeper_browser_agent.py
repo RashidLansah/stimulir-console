@@ -124,6 +124,7 @@ class BookkeeperBrowserAgent:
                     "expected_currency": (expected or {}).get("currency"),
                     "expected_reference": (expected or {}).get("reference"),
                     "published_paid_match_ready": bool((expected or {}).get("published_paid_match_ready")),
+                    "reconciliation_mode": (expected or {}).get("reconciliation_mode"),
                     "published_provider_record_id": (expected or {}).get("provider_record_id"),
                     "published_payment_record_id": (expected or {}).get("payment_record_id"),
                     "published_payment_status": (expected or {}).get("payment_status"),

@@ -15,7 +15,12 @@ if "supabase" not in sys.modules:
 
 from app.services.bookkeeper_browser_agent import BookkeeperBrowserAgent
 from app.services.bookkeeper_prompts import _enforce_prompt_guardrails
-from app.services.bookkeeper_worker import _classify_blocked_reason, _compute_context_quality, decide_xero_login_policy
+from app.services.bookkeeper_worker import (
+    _classify_blocked_reason,
+    _compute_context_quality,
+    _resolve_reconciliation_step_name,
+    decide_xero_login_policy,
+)
 from app.services import bookkeeper_worker as bw
 
 
@@ -77,6 +82,53 @@ def test_prompt_contract_disallows_login_when_allow_login_false():
 
     assert "allow_login=false" in prompt
     assert "NEVER navigate to login.xero.com" in prompt
+
+
+def test_paid_match_prompt_contract_forbids_create_form_entry():
+    prompt = _enforce_prompt_guardrails(
+        "bank_reconciliation_paid_match",
+        "Base prompt",
+        {
+            "xero_email": "demo@example.com",
+            "xero_password": "secret",
+            "has_stored_cookies": "true",
+            "auth_state": "authenticated",
+            "allow_login": "false",
+            "published_paid_match_ready": "true",
+        },
+    )
+
+    assert "If the exact matched payment row is visible and the OK button is visible, click OK immediately." in prompt
+    assert "Do NOT type into account code, contact, description, tax, or create-form fields" in prompt
+    assert "Do NOT switch to Create unless no exact paid match row exists" in prompt
+
+
+def test_paid_match_step_selected_after_publish_and_payment():
+    task_data = {
+        "extracted_data": {
+            "bookkeeper_terminal_state": "published_api_pending_browser_reconciliation",
+            "accounting_publish": {
+                "status": "published",
+                "payment": {"status": "paid"},
+            },
+        }
+    }
+
+    assert _resolve_reconciliation_step_name(task_data) == "bank_reconciliation_paid_match"
+
+
+def test_standard_step_selected_without_paid_publish_handoff():
+    task_data = {
+        "extracted_data": {
+            "bookkeeper_terminal_state": "bookkeeping",
+            "accounting_publish": {
+                "status": "published",
+                "payment": {"status": "pending"},
+            },
+        }
+    }
+
+    assert _resolve_reconciliation_step_name(task_data) == "bank_reconciliation"
 
 
 def test_policy_blocks_login_nav_when_authenticated():

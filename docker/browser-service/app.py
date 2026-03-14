@@ -360,6 +360,12 @@ def _published_paid_match_ready(extension_context: dict | None) -> bool:
     return str(raw or "").strip().lower() in {"true", "1", "yes", "on"}
 
 
+def _reconciliation_mode(extension_context: dict | None) -> str:
+    if not isinstance(extension_context, dict):
+        return "standard"
+    return str(extension_context.get("reconciliation_mode") or "standard").strip().lower() or "standard"
+
+
 async def _attempt_deterministic_inline_ok(
     *,
     page: Any,
@@ -1102,21 +1108,22 @@ async def execute_task(request: ExecuteRequest):
             except Exception:
                 evidence = None
 
-            published_paid_match_ready = _published_paid_match_ready(
-                request.extension_context if isinstance(request.extension_context, dict) else None
-            )
+            extension_context = request.extension_context if isinstance(request.extension_context, dict) else None
+            published_paid_match_ready = _published_paid_match_ready(extension_context)
+            reconciliation_mode = _reconciliation_mode(extension_context)
+            evidence_dict = evidence if isinstance(evidence, dict) else {}
 
             should_attempt_deterministic_ok = bool(
                 page is not None
-                and isinstance(evidence, dict)
-                and not evidence.get("clicked_ok_confirmed")
-                and not evidence.get("verified_in_reconciled_list")
+                and not evidence_dict.get("clicked_ok_confirmed")
+                and not evidence_dict.get("verified_in_reconciled_list")
                 and (
                     (
-                        evidence.get("matched_statement_visible")
-                        and evidence.get("ok_button_visible")
+                        evidence_dict.get("matched_statement_visible")
+                        and evidence_dict.get("ok_button_visible")
                     )
                     or published_paid_match_ready
+                    or reconciliation_mode == "paid_match_ok"
                 )
             )
 
@@ -1124,18 +1131,21 @@ async def execute_task(request: ExecuteRequest):
                 try:
                     deterministic_ok = await _attempt_deterministic_inline_ok(
                         page=page,
-                        expected_vendor=evidence.get("verified_vendor"),
-                        expected_amount=evidence.get("verified_amount"),
-                        expected_reference=evidence.get("verified_reference"),
+                        expected_vendor=evidence_dict.get("verified_vendor")
+                        or (extension_context or {}).get("expected_vendor"),
+                        expected_amount=evidence_dict.get("verified_amount")
+                        or (extension_context or {}).get("expected_amount"),
+                        expected_reference=evidence_dict.get("verified_reference")
+                        or (extension_context or {}).get("expected_reference"),
                     )
                 except Exception:
                     deterministic_ok = {"clicked": False, "confirmed": False}
 
-                if isinstance(evidence, dict):
-                    evidence["deterministic_ok_clicked"] = bool(deterministic_ok.get("clicked"))
-                    evidence["inline_reconcile_confirmed"] = bool(deterministic_ok.get("confirmed"))
-                    evidence["deterministic_ok_match_strategy"] = deterministic_ok.get("match_strategy")
-                    evidence["published_paid_match_ready"] = published_paid_match_ready
+                evidence_dict["deterministic_ok_clicked"] = bool(deterministic_ok.get("clicked"))
+                evidence_dict["inline_reconcile_confirmed"] = bool(deterministic_ok.get("confirmed"))
+                evidence_dict["deterministic_ok_match_strategy"] = deterministic_ok.get("match_strategy")
+                evidence_dict["published_paid_match_ready"] = published_paid_match_ready
+                evidence_dict["reconciliation_mode"] = reconciliation_mode
 
                 if deterministic_ok.get("clicked"):
                     try:
@@ -1143,16 +1153,18 @@ async def execute_task(request: ExecuteRequest):
                             history=history,
                             page=page,
                             output=coerced,
-                            extension_context=request.extension_context if isinstance(request.extension_context, dict) else None,
+                            extension_context=extension_context,
                             policy_login_blocked=policy_login_blocked,
                         )
                     except Exception:
-                        refreshed = evidence
+                        refreshed = evidence_dict
 
                     if isinstance(refreshed, dict):
                         refreshed["deterministic_ok_clicked"] = True
                         refreshed["inline_reconcile_confirmed"] = bool(deterministic_ok.get("confirmed"))
                         refreshed["deterministic_ok_match_strategy"] = deterministic_ok.get("match_strategy")
+                        refreshed["published_paid_match_ready"] = published_paid_match_ready
+                        refreshed["reconciliation_mode"] = reconciliation_mode
                         refreshed["clicked_ok_confirmed"] = bool(
                             refreshed.get("clicked_ok_confirmed")
                             or deterministic_ok.get("confirmed")
@@ -1174,6 +1186,8 @@ async def execute_task(request: ExecuteRequest):
                         if isinstance(evidence, dict) and evidence.get("verified_vendor"):
                             coerced.setdefault("vendor_entered", evidence.get("verified_vendor"))
                         success = True
+                else:
+                    evidence = evidence_dict
 
         return ExecuteResponse(
             success=success,

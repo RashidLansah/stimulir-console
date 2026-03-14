@@ -66,6 +66,8 @@ async def get_bookkeeper_prompt_async(step_name: str, task_data: Dict[str, Any])
 
         prompt_key = f"bookkeeper_{step_name}"
         prompt_content = _PROMPTS_CACHE.get(prompt_key)
+        if not prompt_content and step_name == "bank_reconciliation_paid_match":
+            prompt_content = _PROMPTS_CACHE.get("bookkeeper_bank_reconciliation")
 
         if not prompt_content:
             raise RuntimeError(
@@ -143,7 +145,7 @@ def _enforce_prompt_guardrails(step_name: str, rendered_prompt: str, variables: 
     This protects execution when DB prompt versions drift and omit critical
     login constraints.
     """
-    if step_name not in {"xero_login", "bank_reconciliation"}:
+    if step_name not in {"xero_login", "bank_reconciliation", "bank_reconciliation_paid_match"}:
         return rendered_prompt
 
     xero_email = (variables.get("xero_email") or "").strip()
@@ -181,7 +183,7 @@ def _enforce_prompt_guardrails(step_name: str, rendered_prompt: str, variables: 
 """
 
     deterministic_hint = ""
-    if step_name == "bank_reconciliation":
+    if step_name in {"bank_reconciliation", "bank_reconciliation_paid_match"}:
         deterministic_hint = """
 
 == RECONCILIATION COMPLETION CONTRACT (MANDATORY) ==
@@ -195,7 +197,7 @@ def _enforce_prompt_guardrails(step_name: str, rendered_prompt: str, variables: 
   - `amount_reconciled` and `currency` (if visible)
 - Use reconciled-list navigation only as fallback evidence when immediate line-level confirmation is not available.
 """
-        if str(variables.get("published_paid_match_ready") or "").strip().lower() in {"true", "1", "yes"}:
+        if step_name == "bank_reconciliation_paid_match" or str(variables.get("published_paid_match_ready") or "").strip().lower() in {"true", "1", "yes"}:
             deterministic_hint += """
 
 == API-PUBLISHED PAID BILL HANDOFF (MANDATORY) ==
@@ -203,12 +205,14 @@ def _enforce_prompt_guardrails(step_name: str, rendered_prompt: str, variables: 
 - Treat the green matched payment row as the target record, not as a discovery hint.
 - Stay on the Match tab for the target statement line.
 - If the exact matched payment row is visible and the OK button is visible, click OK immediately.
+- Do NOT type into account code, contact, description, tax, or create-form fields while the green matched payment row is visible.
+- Do NOT switch to Create unless no exact paid match row exists for the target statement line.
 - Do NOT open or rely on Find & Match for this path unless no exact matched payment row is present.
 - Use Find & Match only as fallback when the paid bill match is not already present.
 """
 
     resume_hint = ""
-    if step_name == "bank_reconciliation":
+    if step_name in {"bank_reconciliation", "bank_reconciliation_paid_match"}:
         resume_url = (variables.get("resume_last_url") or "").strip()
         resume_milestone = (variables.get("resume_milestone") or "").strip()
         if resume_url or resume_milestone:
