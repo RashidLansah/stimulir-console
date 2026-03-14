@@ -97,6 +97,13 @@ function inferMacBuildFlavor(key) {
   return 'Universal';
 }
 
+function extractReleaseVersion(release) {
+  const raw = String(release?.tag_name || release?.name || '').trim();
+  if (!raw) return '';
+  const match = raw.match(/v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?/);
+  return match ? match[0].replace(/^v/, '') : raw.replace(/^v/, '');
+}
+
 function inferVariantId(key) {
   const flavor = inferMacBuildFlavor(key).toLowerCase();
   if (flavor === 'apple silicon') return 'apple-silicon';
@@ -158,11 +165,13 @@ function buildVariantObjects(objects, latestMeta) {
 }
 
 function buildHtml(params) {
-  const { latestDmg, variants } = params;
+  const { latestDmg, variants, release } = params;
 
   const preferredFlavor = latestDmg ? inferMacBuildFlavor(latestDmg.key) : 'Universal';
   const updatedAt = latestDmg?.lastModified ? formatDate(latestDmg.lastModified) : 'Unknown';
   const dmgHref = latestDmg ? escapeHtml(encodeURI(`/${latestDmg.key}`)) : '';
+  const releaseVersion = extractReleaseVersion(release);
+  const releaseVersionLabel = releaseVersion ? `v${releaseVersion}` : 'Version unavailable';
   const variantCards = variants.length > 0
     ? variants
         .map((variant) => {
@@ -622,7 +631,7 @@ function buildHtml(params) {
             <div class="brand__sub">Desktop downloads</div>
           </div>
         </div>
-        <div class="topbar__pill">macOS desktop · direct download</div>
+        <div class="topbar__pill">macOS desktop · ${escapeHtml(releaseVersionLabel)}</div>
       </header>
 
       <section class="hero">
@@ -644,11 +653,15 @@ function buildHtml(params) {
                     : `<div class="downloadButton downloadButton--disabled">No macOS build available</div>`}
                   <div class="downloadMeta">
                     ${latestDmg
-                      ? `${escapeHtml(preferredFlavor)} build · ${escapeHtml(formatBytes(latestDmg.size))} · updated ${escapeHtml(updatedAt)}`
+                      ? `${escapeHtml(releaseVersionLabel)} · ${escapeHtml(preferredFlavor)} build · ${escapeHtml(formatBytes(latestDmg.size))} · updated ${escapeHtml(updatedAt)}`
                       : 'Latest DMG is not available in the release bucket.'}
                   </div>
                 </div>
                 <div class="hero__facts">
+                  <div class="fact">
+                    <div class="fact__label">Version</div>
+                    <div class="fact__value">${escapeHtml(releaseVersionLabel)}</div>
+                  </div>
                   <div class="fact">
                     <div class="fact__label">Recommended build</div>
                     <div class="fact__value">${escapeHtml(preferredFlavor)}</div>
@@ -761,11 +774,20 @@ async function main() {
     }
   }
 
+  let release = null;
+  if (args.release) {
+    try {
+      release = JSON.parse(await fs.readFile(args.release, 'utf8'));
+    } catch {
+      release = null;
+    }
+  }
+
   const preferredDmgKey = parseLatestMacPath(latestMacYml);
   const latestDmg = latestMeta || pickLatestDmg(objects, preferredDmgKey);
   const variants = buildVariantObjects(objects, latestMeta);
 
-  const html = buildHtml({ latestDmg, variants });
+  const html = buildHtml({ latestDmg, variants, release });
   await fs.mkdir(path.dirname(outPath), { recursive: true });
   await fs.writeFile(outPath, html, 'utf8');
 }
