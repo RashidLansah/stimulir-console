@@ -172,6 +172,13 @@ export function ManagedAuthScreen() {
     return withManagedAuthEmbed(unwrapped);
   }, [requestedUrl]);
   const [targetUrl, setTargetUrl] = useState<string>(resolvedRequestedUrl);
+  const usesHostedManagedAuthPage = useMemo(() => {
+    try {
+      return new URL(targetUrl).pathname.startsWith('/sessions/');
+    } catch {
+      return false;
+    }
+  }, [targetUrl]);
 
   useEffect(() => {
     setReady(false);
@@ -369,7 +376,9 @@ export function ManagedAuthScreen() {
 
       <View style={styles.noticeBar}>
         <Text style={styles.noticeText}>
-          Complete login in the embedded browser, then tap Snapshot session in-page. Resume runs automatically after snapshot.
+          {usesHostedManagedAuthPage
+            ? 'Complete login in the embedded browser, then tap Snapshot session in-page. Resume runs automatically after snapshot.'
+            : 'Complete login in the embedded browser, then tap Snapshot + Resume above.'}
         </Text>
       </View>
 

@@ -1983,6 +1983,20 @@ async def _execute_browser_step(task_data: Dict[str, Any], step_name: str) -> Di
                 or extracted_for_expected.get("invoice_number")
             ),
         }
+        accounting_publish = (
+            extracted_for_expected.get("accounting_publish", {})
+            if isinstance(extracted_for_expected.get("accounting_publish"), dict)
+            else {}
+        )
+        payment_meta = accounting_publish.get("payment", {}) if isinstance(accounting_publish.get("payment"), dict) else {}
+        expected["published_paid_match_ready"] = bool(
+            extracted_for_expected.get("bookkeeper_terminal_state") == "published_api_pending_browser_reconciliation"
+            and _to_text(accounting_publish.get("status")).lower() == "published"
+            and _to_text(payment_meta.get("status")).lower() == "paid"
+        )
+        expected["provider_record_id"] = _to_text(accounting_publish.get("provider_record_id")) or None
+        expected["payment_record_id"] = _to_text(payment_meta.get("provider_record_id")) or None
+        expected["payment_status"] = _to_text(payment_meta.get("status")).lower() or None
 
         execute_timeout_s = float(
             getattr(settings, "BOOKKEEPER_BROWSER_EXECUTE_TIMEOUT_SECONDS", 1800) or 1800

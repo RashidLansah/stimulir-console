@@ -6,7 +6,7 @@ Follows the same pattern as research_prompts.py:
 """
 import logging
 import re
-from typing import Any, Dict, Optional
+from typing import Any, Dict
 
 logger = logging.getLogger(__name__)
 
@@ -118,6 +118,17 @@ async def get_bookkeeper_prompt_async(step_name: str, task_data: Dict[str, Any])
             "resume_last_url": resume.get("last_url", ""),
             "resume_milestone": resume.get("milestone", ""),
             "resume_at": resume.get("updated_at", ""),
+            "published_paid_match_ready": (
+                "true"
+                if (
+                    extracted_data.get("bookkeeper_terminal_state") == "published_api_pending_browser_reconciliation"
+                    and isinstance(extracted_data.get("accounting_publish"), dict)
+                    and str(extracted_data["accounting_publish"].get("status") or "").strip().lower() == "published"
+                    and isinstance(extracted_data["accounting_publish"].get("payment"), dict)
+                    and str(extracted_data["accounting_publish"]["payment"].get("status") or "").strip().lower() == "paid"
+                )
+                else ""
+            ),
         }
 
         logger.debug(f"Rendering prompt for {step_name} with xero_email={_XERO_LOGIN_EMAIL[:5]}... has_stored_cookies={variables.get('has_stored_cookies', 'NOT_SET')}")
@@ -183,6 +194,17 @@ def _enforce_prompt_guardrails(step_name: str, rendered_prompt: str, variables: 
   - `verification_method` (one of: "line_disappeared", "ui_reconciled_badge", "reconciled_list", "already_reconciled")
   - `amount_reconciled` and `currency` (if visible)
 - Use reconciled-list navigation only as fallback evidence when immediate line-level confirmation is not available.
+"""
+        if str(variables.get("published_paid_match_ready") or "").strip().lower() in {"true", "1", "yes"}:
+            deterministic_hint += """
+
+== API-PUBLISHED PAID BILL HANDOFF (MANDATORY) ==
+- This bill has already been created in Xero and marked paid by the API path.
+- Treat the green matched payment row as the target record, not as a discovery hint.
+- Stay on the Match tab for the target statement line.
+- If the exact matched payment row is visible and the OK button is visible, click OK immediately.
+- Do NOT open or rely on Find & Match for this path unless no exact matched payment row is present.
+- Use Find & Match only as fallback when the paid bill match is not already present.
 """
 
     resume_hint = ""

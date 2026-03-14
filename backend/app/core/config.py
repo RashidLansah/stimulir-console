@@ -183,6 +183,8 @@ class Settings(BaseSettings):
     # If unset, backend falls back to AGENT_AUTH_PUBLIC_URL.
     AGENT_AUTH_DESKTOP_PUBLIC_URL: str = ""
     AGENT_AUTH_MOBILE_PUBLIC_URL: str = ""
+    # Public noVNC listener port used by the managed-auth browser surface.
+    AGENT_AUTH_NOVNC_PUBLIC_PORT: int = 6083
     # Daily batch schedule for demand radar (cron format: hour)
     GROWTH_RADAR_BATCH_HOUR: int = 6  # 6 AM UTC by default
     # Exa API key for web/people/company search in Growth Radar

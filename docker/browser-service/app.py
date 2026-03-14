@@ -351,6 +351,15 @@ async def _page_has_visible_ok_button(page: Any) -> bool:
         return False
 
 
+def _published_paid_match_ready(extension_context: dict | None) -> bool:
+    if not isinstance(extension_context, dict):
+        return False
+    raw = extension_context.get("published_paid_match_ready")
+    if isinstance(raw, bool):
+        return raw
+    return str(raw or "").strip().lower() in {"true", "1", "yes", "on"}
+
+
 async def _attempt_deterministic_inline_ok(
     *,
     page: Any,
@@ -1093,14 +1102,25 @@ async def execute_task(request: ExecuteRequest):
             except Exception:
                 evidence = None
 
-            if (
+            published_paid_match_ready = _published_paid_match_ready(
+                request.extension_context if isinstance(request.extension_context, dict) else None
+            )
+
+            should_attempt_deterministic_ok = bool(
                 page is not None
                 and isinstance(evidence, dict)
-                and evidence.get("matched_statement_visible")
-                and evidence.get("ok_button_visible")
                 and not evidence.get("clicked_ok_confirmed")
                 and not evidence.get("verified_in_reconciled_list")
-            ):
+                and (
+                    (
+                        evidence.get("matched_statement_visible")
+                        and evidence.get("ok_button_visible")
+                    )
+                    or published_paid_match_ready
+                )
+            )
+
+            if should_attempt_deterministic_ok:
                 try:
                     deterministic_ok = await _attempt_deterministic_inline_ok(
                         page=page,
@@ -1115,6 +1135,7 @@ async def execute_task(request: ExecuteRequest):
                     evidence["deterministic_ok_clicked"] = bool(deterministic_ok.get("clicked"))
                     evidence["inline_reconcile_confirmed"] = bool(deterministic_ok.get("confirmed"))
                     evidence["deterministic_ok_match_strategy"] = deterministic_ok.get("match_strategy")
+                    evidence["published_paid_match_ready"] = published_paid_match_ready
 
                 if deterministic_ok.get("clicked"):
                     try:

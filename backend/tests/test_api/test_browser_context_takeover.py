@@ -139,6 +139,73 @@ async def test_takeover_start_idempotent(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_takeover_start_mobile_returns_direct_novnc_url(monkeypatch):
+    request_id = uuid4()
+    agent_auth_session_id = str(uuid4())
+    business_profile_id = uuid4()
+    context_request = SimpleNamespace(
+        id=request_id,
+        business_profile_id=business_profile_id,
+        task_id=uuid4(),
+        domains=[".xero.com"],
+        status=BrowserContextRequestStatus.PENDING.value,
+        expires_at=datetime.utcnow() + timedelta(minutes=5),
+        decline_reason=None,
+        context_metadata={},
+    )
+
+    db = AsyncMock()
+    db.execute = AsyncMock(side_effect=[_ScalarResult(context_request), _ScalarResult(None)])
+    db.get = AsyncMock(return_value=None)
+    db.commit = AsyncMock()
+
+    class _CreateResponse:
+        status_code = 200
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "session_id": agent_auth_session_id,
+                "viewer_url": f"http://agent-auth-service:8888/sessions/{agent_auth_session_id}",
+            }
+
+    class _FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, _url, json=None):
+            return _CreateResponse()
+
+    monkeypatch.setattr(browser_context.rbac, "get_user_role_in_profile", AsyncMock(return_value="admin"))
+    monkeypatch.setattr(browser_context.settings, "AGENT_AUTH_SERVICE_URL", "http://agent-auth-service:8888")
+    monkeypatch.setattr(browser_context.settings, "AGENT_AUTH_PUBLIC_URL", "https://api.stimulir.com:8893")
+    monkeypatch.setattr(browser_context.settings, "AGENT_AUTH_NOVNC_PUBLIC_PORT", 6083)
+    monkeypatch.setattr(browser_context.httpx, "AsyncClient", _FakeAsyncClient)
+
+    response = await browser_context.start_takeover(
+        request_id,
+        x_stimulir_client_platform="mobile",
+        db=db,
+        current_user={"id": str(uuid4())},
+    )
+
+    assert response.agent_auth_session_id == agent_auth_session_id
+    assert response.viewer_url == f"https://api.stimulir.com:8893/sessions/{agent_auth_session_id}"
+    assert (
+        response.viewer_url_mobile
+        == "https://api.stimulir.com:6083/vnc.html?autoconnect=true&reconnect=true&resize=remote&path=websockify&host=api.stimulir.com&port=6083"
+    )
+
+
+@pytest.mark.asyncio
 async def test_direct_push_merges_provider_cookie_scope(monkeypatch):
     business_profile_id = uuid4()
     stored_context = SimpleNamespace(

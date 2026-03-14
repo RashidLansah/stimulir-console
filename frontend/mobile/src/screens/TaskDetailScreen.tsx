@@ -2404,7 +2404,7 @@ export function TaskDetailScreen() {
           if (viewerUrl) {
             const openedInApp = await openManagedAuthNativeRoute(viewerUrl, requestId);
             if (openedInApp) {
-              setTakeoverMessage(`Takeover started in native ${managedAuthProviderName} managed auth. Complete login and tap Snapshot session; automation resumes automatically.`);
+              setTakeoverMessage(`Takeover started in native ${managedAuthProviderName} managed auth. Complete login, then tap Snapshot + Resume.`);
             } else {
               setTakeoverMessage('Takeover started. Unable to open the native managed auth screen automatically; complete login, then tap Resume Automation.');
             }

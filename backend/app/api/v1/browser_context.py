@@ -30,7 +30,7 @@ from pydantic import BaseModel, Field
 from typing import List, Optional, Iterable
 from datetime import datetime, timedelta
 from uuid import UUID
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse, urlunparse
 import uuid
 import logging
 import httpx
@@ -235,6 +235,34 @@ def _build_agent_auth_viewer_url(base_url: str, session_id: str) -> Optional[str
     if not base or not sid:
         return None
     return f"{base}/sessions/{sid}"
+
+
+def _build_agent_auth_novnc_url(base_url: str) -> Optional[str]:
+    base = str(base_url or "").strip()
+    if not base:
+        return None
+    try:
+        parsed = urlparse(base)
+        hostname = str(parsed.hostname or "").strip()
+        if not hostname:
+            return None
+        scheme = parsed.scheme or "https"
+        novnc_port = int(getattr(settings, "AGENT_AUTH_NOVNC_PUBLIC_PORT", 6083) or 6083)
+        default_port = 443 if scheme == "https" else 80
+        netloc = hostname if novnc_port == default_port else f"{hostname}:{novnc_port}"
+        query = urlencode(
+            {
+                "autoconnect": "true",
+                "reconnect": "true",
+                "resize": "remote",
+                "path": "websockify",
+                "host": hostname,
+                "port": str(novnc_port),
+            }
+        )
+        return urlunparse((scheme, netloc, "/vnc.html", "", query, ""))
+    except Exception:
+        return None
 
 
 def _normalize_client_platform(value: Optional[str]) -> str:
@@ -881,7 +909,7 @@ async def start_takeover(
             or existing_viewer_url
         )
         existing_viewer_url_mobile = (
-            _build_agent_auth_viewer_url(mobile_public_url, existing_agent_auth_session_id)
+            _build_agent_auth_novnc_url(mobile_public_url)
             or existing_viewer_url_mobile
             or existing_viewer_url
         )
@@ -1017,7 +1045,11 @@ async def start_takeover(
                 else:
                     viewer_url = payload_viewer_url
                 viewer_url_desktop = str(payload.get("viewer_url_desktop") or "").strip() or viewer_url
-                viewer_url_mobile = str(payload.get("viewer_url_mobile") or "").strip() or viewer_url
+                viewer_url_mobile = (
+                    _build_agent_auth_novnc_url(_select_agent_auth_public_url("mobile") or selected_public_url)
+                    or str(payload.get("viewer_url_mobile") or "").strip()
+                    or viewer_url
+                )
                 if agent_auth_session_id:
                     metadata["agent_auth_session_id"] = agent_auth_session_id
                     metadata["agent_auth_service_url"] = service_url
