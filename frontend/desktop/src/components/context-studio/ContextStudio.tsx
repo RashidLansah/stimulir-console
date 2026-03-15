@@ -3433,8 +3433,8 @@ export function ContextStudio({
     ) : null;
 
   const extAppCardBlock =
-    extAppCards.length > 0 ? (
-      <ExtAppCardHost cards={extAppCards} />
+    (extAppCards?.length ?? 0) > 0 ? (
+      <ExtAppCardHost cards={extAppCards || []} />
     ) : null;
 
   const handleInlineOpenArtifact = useCallback((payload: ParsedArtifactPayload, sourceMessageId?: string) => {

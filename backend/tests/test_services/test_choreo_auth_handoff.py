@@ -22,6 +22,7 @@ from app.services.choreo_worker import (
     _is_ingestion_retryable_infra_error,
     _should_retry_ingestion_before_research,
     _infer_managed_auth_provider,
+    _queued_task_queue_kind,
     _queued_task_needs_reenqueue,
     emit_ingestion_event,
     emit_research_event,
@@ -266,19 +267,45 @@ def test_queued_task_needs_reenqueue_when_timestamp_missing():
     assert _queued_task_needs_reenqueue({}, now, cooldown_seconds=120) is True
 
 
+def test_queued_task_queue_kind_defaults_to_ingestion_for_plain_source_task():
+    extracted = {
+        "provider": "xero",
+        "source": "admin_test_injection",
+        "contact_name": "Anthropic, PBC",
+    }
+    assert _queued_task_queue_kind(extracted) == "ingestion"
+
+
+def test_queued_task_queue_kind_preserves_research_for_reauth_resume_task():
+    extracted = {
+        "provider": "xero",
+        "reauth_handoff_required": True,
+        "needs_context_reason": "Xero login required to continue browser research",
+    }
+    assert _queued_task_queue_kind(extracted) == "research"
+
+
 def test_queued_task_needs_reenqueue_false_when_recently_enqueued():
     now = datetime(2026, 3, 5, 12, 0, 0)
     extracted = {
         "research_last_enqueued_at": (now - timedelta(seconds=30)).isoformat(),
     }
-    assert _queued_task_needs_reenqueue(extracted, now, cooldown_seconds=120) is False
+    assert _queued_task_needs_reenqueue(extracted, now, queue_kind="research", cooldown_seconds=120) is False
+
+
+def test_queued_task_needs_reenqueue_self_heals_plain_task_back_to_ingestion():
+    now = datetime(2026, 3, 5, 12, 0, 0)
+    extracted = {
+        "research_last_enqueued_at": (now - timedelta(seconds=30)).isoformat(),
+    }
+    assert _queued_task_needs_reenqueue(extracted, now, queue_kind="ingestion", cooldown_seconds=120) is True
 
 
 def test_queued_task_needs_reenqueue_true_when_stale_zulu_timestamp():
     now = datetime(2026, 3, 5, 12, 0, 0)
     stale = (now - timedelta(minutes=10)).replace(tzinfo=timezone.utc).isoformat().replace("+00:00", "Z")
     extracted = {"research_last_enqueued_at": stale}
-    assert _queued_task_needs_reenqueue(extracted, now, cooldown_seconds=120) is True
+    assert _queued_task_needs_reenqueue(extracted, now, queue_kind="research", cooldown_seconds=120) is True
 
 
 @pytest.mark.asyncio

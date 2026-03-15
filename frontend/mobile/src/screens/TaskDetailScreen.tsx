@@ -2031,6 +2031,7 @@ export function TaskDetailScreen() {
       taskId: task.id,
       prompt: prompt || undefined,
       title: task.summary || 'Task chat',
+      source: 'task',
     });
   }, [activeDomain, askText, navigation, task]);
 

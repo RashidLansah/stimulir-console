@@ -25,7 +25,8 @@ export type RootStackParamList = {
     taskIds?: string[];
     prompt?: string;
     title?: string;
+    source?: 'home' | 'inbox' | 'task';
   };
-  ChatThreadSession: { opsDomain: OpsDomain; sessionId: string; title?: string };
+  ChatThreadSession: { opsDomain: OpsDomain; sessionId: string; title?: string; source?: 'home' | 'inbox' | 'task' };
   WebApp: { url?: string } | undefined;
 };

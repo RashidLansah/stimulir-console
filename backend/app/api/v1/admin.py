@@ -5769,6 +5769,7 @@ async def inject_test_bank_transactions(
             from app.services.choreo_worker import emit_ingestion_event
             for task in created_tasks:
                 await emit_ingestion_event(str(task.id), str(business_id), db=db)
+            await db.commit()
             logger.info(f"Sent Choreo ingestion events for {len(created_tasks)} injected test tasks")
         except Exception as e:
             logger.warning(f"Failed to send Choreo ingestion events for injected tasks: {e}")

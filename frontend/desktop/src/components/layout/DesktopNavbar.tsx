@@ -9,6 +9,13 @@ import { StimulirLogo } from '@/components/brand/StimulirLogo';
 import type { DesktopHeaderDensity } from '@/lib/hooks/useDesktopHeaderLayout';
 import { cn } from '@/lib/utils';
 
+const STATUS_DOT_CLASS: Record<string, string> = {
+  pending: 'bg-yellow-500',
+  approved: 'bg-green-500',
+  rejected: 'bg-red-500',
+  needs_context: 'bg-blue-500',
+};
+
 export interface DesktopNavbarStatusPill {
   id: string;
   label: string;
@@ -43,6 +50,9 @@ export function DesktopNavbarIdentity({
 
 export function DesktopNavbarActionStrip({
   density,
+  allowWrap = true,
+  compactStatusPills = false,
+  iconOnlyFilters = false,
   workersOpen,
   onToggleWorkers,
   pills,
@@ -59,6 +69,9 @@ export function DesktopNavbarActionStrip({
   trailingExtras,
 }: {
   density: DesktopHeaderDensity;
+  allowWrap?: boolean;
+  compactStatusPills?: boolean;
+  iconOnlyFilters?: boolean;
   workersOpen: boolean;
   onToggleWorkers: () => void;
   pills: DesktopNavbarStatusPill[];
@@ -101,7 +114,8 @@ export function DesktopNavbarActionStrip({
     <div
       className={cn(
         'flex min-w-0 shrink-0 items-center justify-end overflow-visible',
-        density === 'dense' ? 'gap-1.5 flex-wrap' : density === 'compact' ? 'gap-2 flex-wrap' : 'gap-2'
+        density === 'dense' ? 'gap-1.5' : density === 'compact' ? 'gap-2' : 'gap-2',
+        allowWrap ? 'flex-wrap' : 'flex-nowrap'
       )}
     >
       {leadingExtras}
@@ -114,8 +128,19 @@ export function DesktopNavbarActionStrip({
             type="button"
             onClick={pill.onClick}
             className={cn(pillClass, pill.active ? pill.activeClassName : pill.idleClassName)}
+            title={compactStatusPills ? pill.label : undefined}
+            aria-label={pill.label}
           >
-            {pill.count} {pill.label}
+            {compactStatusPills ? (
+              <span className="flex items-center gap-1.5">
+                <span className={cn('h-2 w-2 rounded-full', STATUS_DOT_CLASS[pill.id] ?? 'bg-muted-foreground')} />
+                <span>{pill.count}</span>
+              </span>
+            ) : (
+              <>
+                {pill.count} {pill.label}
+              </>
+            )}
           </button>
         ))}
       </div>
@@ -125,6 +150,7 @@ export function DesktopNavbarActionStrip({
         isOpen={filtersOpen}
         onToggle={onToggleFilters}
         density={density}
+        iconOnly={iconOnlyFilters}
       />
       <button type="button" onClick={onRefresh} disabled={refreshing} className={iconButtonClass} title="Refresh task counts">
         <RefreshCw

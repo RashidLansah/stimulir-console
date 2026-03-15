@@ -6,6 +6,9 @@ interface DesktopHeaderLayout {
   density: DesktopHeaderDensity;
   isStacked: boolean;
   showSeparators: boolean;
+  allowWrap: boolean;
+  compactStatusPills: boolean;
+  iconOnlyFilters: boolean;
   width: number;
 }
 
@@ -38,6 +41,9 @@ export function useDesktopHeaderLayout(mode: 'chat' | 'govern'): DesktopHeaderLa
     density,
     isStacked: false,
     showSeparators: width >= separatorsBreakpoint,
+    allowWrap: width < 1120,
+    compactStatusPills: width < 1600,
+    iconOnlyFilters: width < 1500,
     width,
   };
 }

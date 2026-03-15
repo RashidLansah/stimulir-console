@@ -378,7 +378,7 @@ async def _build_engineering_assembled_prompt(
     business_profile_id: str,
     context: Optional[Dict[str, Any]] = None,
     persona_selection: PersonaSelection,
-    current_user: dict[str, Any],
+    current_user: Optional[dict[str, Any]] = None,
     profile_name: Optional[str] = None,
     profile_industry: Optional[str] = None,
 ) -> str:

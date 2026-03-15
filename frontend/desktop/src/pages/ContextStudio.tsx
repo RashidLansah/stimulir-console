@@ -849,11 +849,7 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
             <div
               className={cn(
                 'flex min-w-0 items-center justify-end overflow-visible pl-3',
-                headerLayout.density === 'dense'
-                  ? 'flex-wrap gap-y-2'
-                  : headerLayout.density === 'compact'
-                    ? 'flex-wrap gap-y-2'
-                    : '',
+                headerLayout.allowWrap ? 'flex-wrap gap-y-2' : 'flex-nowrap',
                 headerGroupGapClass
               )}
             >
@@ -870,6 +866,9 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
               />
               <DesktopNavbarActionStrip
                 density={headerLayout.density}
+                allowWrap={headerLayout.allowWrap}
+                compactStatusPills={headerLayout.compactStatusPills}
+                iconOnlyFilters={headerLayout.iconOnlyFilters}
                 workersOpen={showLivePopover}
                 onToggleWorkers={() => setShowLivePopover((current) => !current)}
                 pills={

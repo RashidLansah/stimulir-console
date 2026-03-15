@@ -206,8 +206,13 @@ def test_finance_action_execute_runs_attio_task_creation(finance_action_client):
     body = response.json()
     assert body["success"] is True
     assert body["result"]["task_id"] == "task_123"
-    fake_db.add.assert_called_once()
-    added_action = fake_db.add.call_args.args[0]
+    added_action = None
+    for call in fake_db.add.call_args_list:
+        candidate = call.args[0] if call.args else None
+        if getattr(candidate, "action_type", None) == "attio_create_task":
+            added_action = candidate
+            break
+    assert added_action is not None
     assert added_action.action_type == "attio_create_task"
     assert added_action.payload["business_profile_id"] == str(business_profile_id)
     fake_db.commit.assert_awaited()

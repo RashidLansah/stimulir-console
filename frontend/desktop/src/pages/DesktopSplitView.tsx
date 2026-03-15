@@ -2841,11 +2841,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
             <div
               className={cn(
                 'flex min-w-0 items-center justify-end overflow-visible pl-3',
-                headerLayout.density === 'dense'
-                  ? 'flex-wrap gap-y-2'
-                  : headerLayout.density === 'compact'
-                    ? 'flex-wrap gap-y-2'
-                    : '',
+                headerLayout.allowWrap ? 'flex-wrap gap-y-2' : 'flex-nowrap',
                 headerGroupGapClass
               )}
             >
@@ -2868,6 +2864,9 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
               />
               <DesktopNavbarActionStrip
                 density={headerLayout.density}
+                allowWrap={headerLayout.allowWrap}
+                compactStatusPills={headerLayout.compactStatusPills}
+                iconOnlyFilters={headerLayout.iconOnlyFilters}
                 workersOpen={showLivePopover}
                 onToggleWorkers={() => setShowLivePopover(!showLivePopover)}
                 pills={quickFilters

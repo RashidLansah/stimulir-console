@@ -117,7 +117,7 @@ function sanitizeSessionTitle(title: string): string {
     .trim();
 }
 
-function stripHiddenPlanningMarkup(content: string): string {
+function stripHiddenPlanningMarkup(content: string, trimEdges = true): string {
   if (!content) return '';
 
   let cleaned = String(content);
@@ -155,7 +155,7 @@ function stripHiddenPlanningMarkup(content: string): string {
     .replace(/<\/?available_capabilities[^>]*>/gi, '')
     .replace(/\n{3,}/g, '\n\n');
 
-  return cleaned.trim();
+  return trimEdges ? cleaned.trim() : cleaned;
 }
 
 function inferArtifactPreferences(
@@ -217,9 +217,9 @@ function slugifyArtifactIdentifier(value: string): string {
 function appendStreamChunk(accumulated: string, incoming: string): string {
   const next = String(incoming || '');
   if (!next) return accumulated;
-  if (!accumulated) return stripHiddenPlanningMarkup(next);
-  if (next.startsWith(accumulated)) return stripHiddenPlanningMarkup(next);
-  if (accumulated.endsWith(next)) return stripHiddenPlanningMarkup(accumulated);
+  if (!accumulated) return stripHiddenPlanningMarkup(next, false);
+  if (next.startsWith(accumulated)) return stripHiddenPlanningMarkup(next, false);
+  if (accumulated.endsWith(next)) return stripHiddenPlanningMarkup(accumulated, false);
   const normalize = (value: string) => value.replace(/\s+/g, ' ').trim();
   const normalizedAccumulated = normalize(accumulated);
   const normalizedNext = normalize(next);
@@ -233,7 +233,8 @@ function appendStreamChunk(accumulated: string, incoming: string): string {
       return lineBreaks * 8 + hardWraps * 2 + multiSpaceRuns;
     };
     return stripHiddenPlanningMarkup(
-      structureScore(next) >= structureScore(accumulated) ? next : accumulated
+      structureScore(next) >= structureScore(accumulated) ? next : accumulated,
+      false,
     );
   }
 
@@ -244,17 +245,17 @@ function appendStreamChunk(accumulated: string, incoming: string): string {
     const fullMatchIdx = next.lastIndexOf(accumulated);
     if (fullMatchIdx >= 0) {
       const suffix = next.slice(fullMatchIdx + accumulated.length);
-      return stripHiddenPlanningMarkup(suffix ? accumulated + suffix : accumulated);
+      return stripHiddenPlanningMarkup(suffix ? accumulated + suffix : accumulated, false);
     }
   }
 
   const maxOverlap = Math.min(accumulated.length, next.length);
   for (let overlap = maxOverlap; overlap > 0; overlap -= 1) {
     if (accumulated.slice(-overlap) === next.slice(0, overlap)) {
-      return stripHiddenPlanningMarkup(accumulated + next.slice(overlap));
+      return stripHiddenPlanningMarkup(accumulated + next.slice(overlap), false);
     }
   }
-  return stripHiddenPlanningMarkup(accumulated + next);
+  return stripHiddenPlanningMarkup(accumulated + next, false);
 }
 
 function hashAttachments(attachments: ChatAttachment[]): string {

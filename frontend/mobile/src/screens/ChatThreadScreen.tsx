@@ -22,7 +22,7 @@ import Markdown from 'react-native-markdown-display';
 import { WebView } from 'react-native-webview';
 
 import { fetchTaskById, getGrowthLead, getGrowthSignal, simpleChat, simpleChatStream, type SimpleChatMessage } from '../lib/api';
-import { colors, radii, spacing, typography } from '../lib/theme';
+import { colors, mobileMetrics, radii, spacing, typography } from '../lib/theme';
 import {
   createEmptyChatSession,
   getLocalChatSession,
@@ -39,12 +39,14 @@ import { Icon, type IconName } from '../components/mobile/Icon';
 import { parseArtifactsFromText, type ParsedArtifact } from '../lib/artifacts';
 import { useMonthScope, monthScopeKey } from '../state/month-scope';
 import { useProfiles } from '../state/profile';
+import { useOpsDomain } from '../state/ops-domain';
 import type { Task } from '../types/api';
 import { mapGrowthBoardCardToTask, mapLeadToGrowthBoardCard, mapSignalToGrowthBoardCard } from '../lib/growth-board-mapper';
 import { useBusinessAiAccess } from '../hooks/useBusinessAiAccess';
 import { FinanceArtifactPanel, isFinanceArtifact } from '../components/mobile/FinanceArtifactPanel';
 import { GridArtifactPanel, isGridArtifact } from '../components/mobile/GridArtifactPanel';
 import { MobileSegmentedControl } from '../components/mobile/MobileSegmentedControl';
+import { BusinessSheet } from '../components/mobile/BusinessSheet';
 
 type Nav = NativeStackNavigationProp<RootStackParamList>;
 
@@ -447,13 +449,19 @@ function streamActivityIcon(activity: string): IconName {
 export function ChatThreadScreen() {
   const navigation = useNavigation<Nav>();
   const route = useRoute<any>();
-  const { height: windowHeight } = useWindowDimensions();
+  const { width: windowWidth, height: windowHeight } = useWindowDimensions();
   const scrollRef = useRef<ScrollView | null>(null);
   const sessionIdRef = useRef<string>('');
   const sendInFlightRef = useRef(false);
   const { monthScope } = useMonthScope();
-  const { profiles, selectedProfileId } = useProfiles();
-  const { isWorkerAccessible } = useBusinessAiAccess(selectedProfileId);
+  const { profiles, selectedProfileId, setSelectedProfileId } = useProfiles();
+  const { setOpsDomain } = useOpsDomain();
+  const { availableWorkspaces, defaultWorkspace, getWorkspace, isWorkerAccessible, isWorkspaceAccessible } = useBusinessAiAccess(selectedProfileId);
+  const compactWidth = windowWidth <= 440;
+  const shortHeight = windowHeight <= 760;
+  const compactUi = compactWidth || shortHeight;
+  const topChevronSize = compactUi ? 12 : 14;
+  const toolbarIconSize = compactUi ? 18 : 20;
 
   const mode: 'new' | 'session' = route.name === 'ChatThreadSession' ? 'session' : 'new';
   const routeDomain = normalizeOpsDomain(route.params?.opsDomain || 'finance');
@@ -471,6 +479,14 @@ export function ChatThreadScreen() {
     return Array.from(new Set(ids));
   }, [route.params?.taskId, route.params?.taskIds]);
   const isTaskThread = routeTaskIds.length > 0;
+  const entrySource: 'home' | 'inbox' | 'task' = useMemo(() => {
+    const source = route.params?.source;
+    if (source === 'home' || source === 'inbox' || source === 'task') return source;
+    if (mode === 'session') return 'inbox';
+    if (isTaskThread) return 'task';
+    return 'home';
+  }, [isTaskThread, mode, route.params?.source]);
+  const useHomeChrome = entrySource === 'home';
 
   const [loading, setLoading] = useState(mode === 'session');
   const [messages, setMessages] = useState<UiMessage[]>([]);
@@ -483,6 +499,7 @@ export function ChatThreadScreen() {
   const [toolsOpen, setToolsOpen] = useState(false);
   const [toolQuery, setToolQuery] = useState('');
   const [artifactsOpen, setArtifactsOpen] = useState(false);
+  const [businessOpen, setBusinessOpen] = useState(false);
   const [openArtifact, setOpenArtifact] = useState<ParsedArtifact | null>(null);
   const [streamNowMs, setStreamNowMs] = useState<number>(() => Date.now());
   const artifactDrawerMinHeight = Math.round(windowHeight * 0.75);
@@ -499,6 +516,19 @@ export function ChatThreadScreen() {
   const activeProfileName = useMemo(
     () => profiles.find((profile) => profile.id === selectedProfileId)?.name || 'All businesses',
     [profiles, selectedProfileId]
+  );
+  const activeProfile = useMemo(
+    () => profiles.find((profile) => profile.id === selectedProfileId) || null,
+    [profiles, selectedProfileId]
+  );
+  const workspaceOptions = useMemo(
+    () =>
+      availableWorkspaces.map((value) => ({
+        value,
+        label: value === 'engineering' ? 'Engineering' : value === 'growth' ? 'Growth' : 'Finance',
+        preview: Boolean(getWorkspace(value)?.is_preview),
+      })),
+    [availableWorkspaces, getWorkspace]
   );
   const toolsIntended = useMemo(() => {
     if (routeDomain !== 'growth') return toolsIntendedForDomain(routeDomain);
@@ -1005,6 +1035,21 @@ export function ChatThreadScreen() {
     return items.filter((item) => `${item.name} ${item.handle} ${item.desc}`.toLowerCase().includes(query));
   }, [allowedToolSet, routeDomain, toolQuery]);
 
+  useEffect(() => {
+    if (!useHomeChrome || availableWorkspaces.length === 0) return;
+    if (isWorkspaceAccessible(routeDomain)) return;
+    navigation.replace('ChatThreadNew', { opsDomain: defaultWorkspace, source: 'home' });
+  }, [availableWorkspaces.length, defaultWorkspace, isWorkspaceAccessible, navigation, routeDomain, useHomeChrome]);
+
+  const handlePrimaryModeChange = useCallback(
+    (next: PrimaryMode) => {
+      if (next === 'govern') {
+        navigation.navigate('Main', { screen: 'Home', params: { opsDomain: routeDomain } });
+      }
+    },
+    [navigation, routeDomain]
+  );
+
   const navigateTab = useCallback(
     (tab: BottomTabKey) => {
       const screen = tab === 'home' ? 'Home' : tab === 'inbox' ? 'Inbox' : tab === 'live' ? 'Live' : 'More';
@@ -1110,45 +1155,76 @@ export function ChatThreadScreen() {
     <SafeAreaView style={styles.safe}>
       <View style={styles.root}>
         <View style={styles.headerShell}>
-          <View style={styles.header}>
-            <TouchableOpacity style={styles.backButton} onPress={() => navigation.goBack()}>
-              <Icon name="arrow-left" size={16} color={colors.foreground} />
-              <Text style={styles.backText}>Back</Text>
-            </TouchableOpacity>
+          {useHomeChrome ? (
+            <View style={[styles.topBar, compactUi && styles.topBarCompact]}>
+              <TouchableOpacity
+                style={[styles.headerChip, styles.headerChipCompany, compactUi && styles.headerChipCompact]}
+                onPress={() => setBusinessOpen(true)}
+              >
+                <Text style={[styles.headerChipText, compactUi && styles.headerChipTextCompact]} numberOfLines={1}>
+                  {activeProfile?.name || 'Select business'}
+                </Text>
+                <Icon name="chevron-down" size={topChevronSize} color={colors.mutedForeground} />
+              </TouchableOpacity>
 
-            <View style={styles.headerCenter}>
-              <Text style={styles.headerTitle} numberOfLines={1} ellipsizeMode="tail">
-                {sessionTitle}
-              </Text>
-              <Text style={styles.headerSub} numberOfLines={1} ellipsizeMode="tail">
-                {activeProfileName} · {monthKey}
-              </Text>
+              <View style={styles.topBarModeSlot}>
+                <MobileSegmentedControl<PrimaryMode>
+                  value="chat"
+                  onChange={handlePrimaryModeChange}
+                  compact={compactUi}
+                  style={styles.topBarModeControl}
+                  items={[
+                    {
+                      value: 'chat',
+                      label: 'Chat',
+                      icon: <Icon name="message-square-text" size={toolbarIconSize} color={colors.foreground} />,
+                    },
+                    {
+                      value: 'govern',
+                      label: 'Govern',
+                      icon: <Icon name="settings" size={toolbarIconSize} color={colors.mutedForeground} />,
+                    },
+                  ]}
+                />
+              </View>
             </View>
-            <MobileSegmentedControl<PrimaryMode>
-              value="chat"
-              onChange={(next) => {
-                if (next === 'govern') {
-                  navigation.navigate('Main', { screen: 'Home', params: { opsDomain: routeDomain } });
-                }
-              }}
-              items={[
-                {
-                  value: 'chat',
-                  label: 'Chat',
-                  icon: <Icon name="message-square-text" size={16} color={colors.foreground} />,
-                  iconOnly: true,
-                },
-                {
-                  value: 'govern',
-                  label: 'Govern',
-                  icon: <Icon name="settings" size={16} color={colors.mutedForeground} />,
-                  iconOnly: true,
-                },
-              ]}
-              compact
-              style={styles.headerModeInline}
-            />
-          </View>
+          ) : (
+            <View style={styles.header}>
+              <TouchableOpacity style={styles.backButton} onPress={() => navigation.goBack()}>
+                <Icon name="arrow-left" size={16} color={colors.foreground} />
+                <Text style={styles.backText}>Back</Text>
+              </TouchableOpacity>
+
+              <View style={styles.headerCenter}>
+                <Text style={styles.headerTitle} numberOfLines={1} ellipsizeMode="tail">
+                  {sessionTitle}
+                </Text>
+                <Text style={styles.headerSub} numberOfLines={1} ellipsizeMode="tail">
+                  {activeProfileName} · {monthKey}
+                </Text>
+              </View>
+              <MobileSegmentedControl<PrimaryMode>
+                value="chat"
+                onChange={handlePrimaryModeChange}
+                items={[
+                  {
+                    value: 'chat',
+                    label: 'Chat',
+                    icon: <Icon name="message-square-text" size={16} color={colors.foreground} />,
+                    iconOnly: true,
+                  },
+                  {
+                    value: 'govern',
+                    label: 'Govern',
+                    icon: <Icon name="settings" size={16} color={colors.mutedForeground} />,
+                    iconOnly: true,
+                  },
+                ]}
+                compact
+                style={styles.headerModeInline}
+              />
+            </View>
+          )}
           {allArtifacts.length > 0 ? (
             <View style={styles.headerArtifactsRow}>
               <TouchableOpacity style={styles.headerArtifactsButton} onPress={() => setArtifactsOpen(true)}>
@@ -1330,6 +1406,27 @@ export function ChatThreadScreen() {
           </ScrollView>
         )}
 
+        <BusinessSheet
+          visible={businessOpen}
+          profiles={profiles}
+          selectedProfileId={selectedProfileId}
+          opsDomain={routeDomain}
+          workspaceOptions={workspaceOptions}
+          compact={compactUi}
+          short={shortHeight}
+          onSelectProfile={(id) => {
+            void setSelectedProfileId(id);
+            setBusinessOpen(false);
+            navigation.replace('ChatThreadNew', { opsDomain: routeDomain, source: 'home' });
+          }}
+          onSelectDomain={(nextDomain) => {
+            void setOpsDomain(nextDomain);
+            setBusinessOpen(false);
+            navigation.replace('ChatThreadNew', { opsDomain: nextDomain, source: 'home' });
+          }}
+          onClose={() => setBusinessOpen(false)}
+        />
+
         <KeyboardAvoidingView
           style={styles.bottomDock}
           behavior={Platform.OS === 'ios' ? 'padding' : undefined}
@@ -1357,7 +1454,7 @@ export function ChatThreadScreen() {
             <Text style={styles.disclaimer}>Stimulir may make mistakes. Verify important information.</Text>
           </View>
 
-          <MobileBottomTabs active="inbox" onNavigate={navigateTab} />
+          <MobileBottomTabs active={entrySource === 'inbox' ? 'inbox' : 'home'} onNavigate={navigateTab} />
         </KeyboardAvoidingView>
 
         <Modal visible={toolsOpen} transparent animationType="fade" onRequestClose={() => setToolsOpen(false)}>
@@ -1535,6 +1632,56 @@ function AttachmentButton({ label, disabled }: { label: string; disabled?: boole
 const styles = StyleSheet.create({
   safe: { flex: 1, backgroundColor: colors.background },
   root: { flex: 1, backgroundColor: colors.background },
+  topBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: spacing.md,
+    paddingTop: spacing.sm,
+    paddingBottom: spacing.xs,
+  },
+  topBarCompact: {
+    paddingTop: spacing.xs,
+    paddingBottom: spacing.xxs,
+  },
+  headerChip: {
+    minHeight: mobileMetrics.headerControlHeight,
+    borderRadius: radii.lg,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    paddingHorizontal: spacing.lg,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  headerChipCompact: {
+    minHeight: 38,
+    paddingHorizontal: spacing.md,
+  },
+  headerChipCompany: {
+    flex: 2,
+    minWidth: 0,
+  },
+  topBarModeSlot: {
+    flex: 1.35,
+    minWidth: 0,
+    marginLeft: spacing.sm,
+  },
+  topBarModeControl: {
+    width: '100%',
+  },
+  headerChipText: {
+    ...typography.bodyStrong,
+    color: colors.foreground,
+    fontWeight: '600',
+    fontSize: 13,
+    lineHeight: 18,
+    flexShrink: 1,
+  },
+  headerChipTextCompact: {
+    fontSize: 12,
+    lineHeight: 16,
+  },
   headerShell: {
     borderBottomWidth: 1,
     borderBottomColor: colors.border,

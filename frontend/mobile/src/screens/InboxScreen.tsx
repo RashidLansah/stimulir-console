@@ -29,6 +29,18 @@ import { fixturesEnabled, getFixtureChatSessions, getFixtureNotifications } from
 type Nav = NativeStackNavigationProp<RootStackParamList>;
 type Tab = 'chats' | 'notifications';
 
+function toFriendlyNotificationError(error: unknown): string {
+  const status = Number((error as any)?.status || 0);
+  if (status >= 500) {
+    return 'Unable to load notifications right now.';
+  }
+  const message = String((error as any)?.detail || (error as any)?.message || '').trim();
+  if (!message) {
+    return 'Unable to load notifications right now.';
+  }
+  return message.length > 140 ? 'Unable to load notifications right now.' : message;
+}
+
 function formatRelative(dateString: string): string {
   const ts = +new Date(dateString);
   if (!Number.isFinite(ts)) return '';
@@ -88,7 +100,7 @@ export function InboxScreen() {
       });
       setNotifications(rows);
     } catch (err: any) {
-      setError(err?.message || 'Failed to load notifications');
+      setError(toFriendlyNotificationError(err));
     }
   }, [opsDomain, selectedProfileId]);
 
@@ -137,7 +149,7 @@ export function InboxScreen() {
         </View>
         <TouchableOpacity
           style={[styles.newButton, compactUi && styles.newButtonCompact]}
-          onPress={() => navigation.navigate('ChatThreadNew', { opsDomain })}
+          onPress={() => navigation.navigate('ChatThreadNew', { opsDomain, source: 'inbox' })}
         >
           <Text style={styles.newButtonPlus}>+</Text>
           <Text style={styles.newButtonText} numberOfLines={1}>
@@ -190,6 +202,7 @@ export function InboxScreen() {
                   navigation.navigate('ChatThreadSession', {
                     opsDomain,
                     sessionId: item.id,
+                    source: 'inbox',
                   })
                 }
               >

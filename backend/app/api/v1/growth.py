@@ -7950,7 +7950,7 @@ async def get_context_studio_system_prompt(
     db: AsyncSession,
     mode: str,
     persona_selection: PersonaSelection,
-    current_user: dict[str, Any],
+    current_user: Optional[dict[str, Any]] = None,
     user_prompt: str = "",
     context: Optional[Dict[str, Any]] = None,
 ) -> str:

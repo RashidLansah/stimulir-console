@@ -17,6 +17,7 @@ interface TaskFiltersProps {
   isOpen: boolean;
   onToggle: () => void;
   density?: DesktopHeaderDensity;
+  iconOnly?: boolean;
 }
 
 const FILTER_BUTTON_DENSITY_STYLES: Record<
@@ -71,6 +72,7 @@ export function TaskFilters({
   isOpen,
   onToggle,
   density = 'roomy',
+  iconOnly = false,
 }: TaskFiltersProps) {
   const activeFiltersCount =
     filters.status.length +
@@ -139,6 +141,9 @@ export function TaskFilters({
       <button
         ref={toggleRef}
         onClick={onToggle}
+        type="button"
+        title="Filters"
+        aria-label="Filters"
         className={cn(
           'flex shrink-0 items-center whitespace-nowrap border border-border bg-card transition-colors',
           buttonStyles.button,
@@ -146,7 +151,7 @@ export function TaskFilters({
         )}
       >
         <Filter className={cn(buttonStyles.icon, isOpen && "text-primary")} />
-        <span className={cn('font-medium', buttonStyles.text)}>Filters</span>
+        {!iconOnly ? <span className={cn('font-medium', buttonStyles.text)}>Filters</span> : null}
         {activeFiltersCount > 0 && (
           <span className="px-2 py-0.5 text-xs font-bold rounded-full bg-accent text-accent-foreground">
             {activeFiltersCount}

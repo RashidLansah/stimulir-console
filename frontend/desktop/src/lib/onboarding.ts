@@ -103,7 +103,7 @@ export function resolveAppAccessPhase(input: {
   }
 
   const hasAnyProfile = profiles.length > 0;
-  const hasPlan = hasCompletedPlanOnboarding(user) || !Boolean(user.signup_requested_at);
+  const hasPlan = hasCompletedPlanOnboarding(user) || !user.signup_requested_at;
   const hasSetupDomain = hasExplicitDefaultOpsDomain(user);
   const completedSetup = hasCompletedSetupCheckpoint(user);
   const legacyReady = hasNonDraftBusinessProfile(profiles) && hasPlan;

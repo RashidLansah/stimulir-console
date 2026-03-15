@@ -8,6 +8,7 @@ from typing import Any, Awaitable, Callable, Dict, Iterable, Literal, Optional
 from uuid import UUID
 
 from fastapi import HTTPException, Request
+from fastapi.encoders import jsonable_encoder
 from sqlalchemy import and_, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -53,6 +54,11 @@ class CapabilityExecutionError(Exception):
         super().__init__(message)
         self.message = message
         self.status_code = status_code
+
+
+def _json_safe(value: Any) -> Any:
+    """Normalize capability payloads before writing them into JSONB columns."""
+    return jsonable_encoder(value)
 
 
 @dataclass(frozen=True)
@@ -1790,7 +1796,7 @@ async def _handle_list_notifications(
         db=db,
         current_user=current_user,
     )
-    payload = response.model_dump() if hasattr(response, "model_dump") else dict(response)
+    payload = response.model_dump(mode="json") if hasattr(response, "model_dump") else _json_safe(dict(response))
     return {
         "success": True,
         "data": {
@@ -1813,7 +1819,7 @@ async def _handle_get_notification_unread_count(
         db=db,
         current_user=current_user,
     )
-    payload = response.model_dump() if hasattr(response, "model_dump") else dict(response)
+    payload = response.model_dump(mode="json") if hasattr(response, "model_dump") else _json_safe(dict(response))
     return {
         "success": True,
         "data": {"count": int(payload.get("count") or 0)},
@@ -2670,7 +2676,7 @@ async def _handle_open_notification(
         db=db,
         current_user=current_user,
     )
-    payload = result.model_dump() if hasattr(result, "model_dump") else dict(result)
+    payload = result.model_dump(mode="json") if hasattr(result, "model_dump") else _json_safe(dict(result))
     deep_link_path = str(payload.get("deep_link_path") or "").strip()
     ui_actions = [_toast("info", "Notification opened.")]
     if deep_link_path:
@@ -2735,7 +2741,7 @@ async def _handle_clear_notifications(
         db=db,
         current_user=current_user,
     )
-    payload = result.model_dump() if hasattr(result, "model_dump") else dict(result)
+    payload = result.model_dump(mode="json") if hasattr(result, "model_dump") else _json_safe(dict(result))
     return {
         "success": True,
         "data": {"result": payload},
@@ -2840,7 +2846,7 @@ async def execute_capability(
             "title": title,
             "message": message,
         }
-        invocation.result = {
+        invocation.result = _json_safe({
             "success": False,
             "requiresConfirmation": {
                 "invocationId": str(invocation.id),
@@ -2848,7 +2854,7 @@ async def execute_capability(
                 "message": message,
             },
             "cards": [_pending_confirmation_card(invocation_id=invocation.id, title=title, message=message)],
-        }
+        })
         await db.flush()
         return invocation, invocation.result
 
@@ -2881,26 +2887,27 @@ async def execute_capability(
     except CapabilityExecutionError as exc:
         invocation.status = "failed"
         invocation.error = exc.message
-        invocation.result = {"success": False, "error": exc.message}
+        invocation.result = _json_safe({"success": False, "error": exc.message})
         invocation.completed_at = datetime.utcnow()
         await db.flush()
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
     except HTTPException as exc:
         invocation.status = "failed"
         invocation.error = str(exc.detail)
-        invocation.result = {"success": False, "error": str(exc.detail)}
+        invocation.result = _json_safe({"success": False, "error": str(exc.detail)})
         invocation.completed_at = datetime.utcnow()
         await db.flush()
         raise
     except Exception as exc:
         invocation.status = "failed"
         invocation.error = str(exc)
-        invocation.result = {"success": False, "error": str(exc)}
+        invocation.result = _json_safe({"success": False, "error": str(exc)})
         invocation.completed_at = datetime.utcnow()
         await db.flush()
         raise
 
     invocation.status = "completed"
+    result = _json_safe(result)
     invocation.result = result
     invocation.completed_at = datetime.utcnow()
 
@@ -2977,7 +2984,7 @@ async def handle_ui_event(
     invocation.ui_state = ui_state
 
     normalized_event = str(event_type or "").strip().lower()
-    result_payload = invocation.result if isinstance(invocation.result, dict) else {"success": True}
+    result_payload = _json_safe(invocation.result) if isinstance(invocation.result, dict) else {"success": True}
     if normalized_event == "dismiss":
         invocation.status = "dismissed"
         invocation.completed_at = datetime.utcnow()
@@ -3009,7 +3016,7 @@ async def handle_ui_event(
                     _toast("success", "OAuth flow completed."),
                 ],
             }
-            invocation.result = result_payload
+            invocation.result = _json_safe(result_payload)
         elif status == "error":
             invocation.status = "failed"
             invocation.completed_at = datetime.utcnow()
@@ -3020,9 +3027,9 @@ async def handle_ui_event(
                 "cards": [],
                 "uiActions": [_toast("error", error_message)],
             }
-            invocation.result = result_payload
+            invocation.result = _json_safe(result_payload)
 
     await db.flush()
     if not isinstance(invocation.result, dict):
-        invocation.result = result_payload
-    return invocation, result_payload
+        invocation.result = _json_safe(result_payload)
+    return invocation, _json_safe(result_payload)

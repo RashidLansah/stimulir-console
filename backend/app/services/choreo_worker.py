@@ -3919,7 +3919,7 @@ async def _backfill_pending_tasks():
 
     LOW_CONFIDENCE_THRESHOLD = 50
 
-    events_to_emit: list[tuple[str, str]] = []
+    events_to_emit: list[tuple[str, str, str]] = []
 
     async with get_async_session() as db:
         now = datetime.utcnow()
@@ -3980,8 +3980,9 @@ async def _backfill_pending_tasks():
         if promoted.rowcount:
             logger.info(f"Promoted {promoted.rowcount} legacy pending bank_transaction task(s) -> queued leased")
 
-        # Step 3: Find queued tasks that need a fresh research enqueue.
-        # Use sequence-backed idempotency so a previous dedupe cannot strand rows.
+        # Step 3: Find queued tasks that need a fresh enqueue.
+        # Preserve the intended lane so ingestion-first tasks do not get
+        # silently downgraded into research during queue recovery.
         result = await db.execute(
             select(Task).where(
                 and_(
@@ -4000,8 +4001,9 @@ async def _backfill_pending_tasks():
 
         if tasks:
             for task in tasks:
-                if _queued_task_needs_reenqueue(task.extracted_data, now):
-                    events_to_emit.append((str(task.id), str(task.business_profile_id)))
+                queue_kind = _queued_task_queue_kind(task.extracted_data)
+                if _queued_task_needs_reenqueue(task.extracted_data, now, queue_kind=queue_kind):
+                    events_to_emit.append((str(task.id), str(task.business_profile_id), queue_kind))
             logger.info(
                 "Startup backfill: queued candidates=%s events_to_emit=%s cooldown_seconds=%s",
                 len(tasks),
@@ -4011,12 +4013,18 @@ async def _backfill_pending_tasks():
         else:
             logger.info("No pending low-confidence tasks to backfill")
 
-    for task_id, business_profile_id in events_to_emit:
+    for task_id, business_profile_id, queue_kind in events_to_emit:
         try:
-            await _emit_research_event_with_seq(
-                task_id=task_id,
-                business_profile_id=business_profile_id,
-            )
+            if queue_kind == "research":
+                await _emit_research_event_with_seq(
+                    task_id=task_id,
+                    business_profile_id=business_profile_id,
+                )
+            else:
+                await emit_ingestion_event(
+                    task_id=task_id,
+                    business_profile_id=business_profile_id,
+                )
         except Exception as e:
             logger.warning("Startup backfill: failed to enqueue task %s: %s", task_id, e)
 
@@ -4065,8 +4073,8 @@ async def _cleanup_tick_once() -> CleanupStats:
     """Run one cleanup tick for research queue lease hygiene + promotion."""
     from sqlalchemy import update, and_, or_, func, select
 
-    promoted_events: list[tuple[str, str]] = []
-    reenqueue_events: list[tuple[str, str]] = []
+    promoted_events: list[tuple[str, str, str]] = []
+    reenqueue_events: list[tuple[str, str, str]] = []
     leases_reset = 0
     exhausted_failed = 0
     events_emitted = 0
@@ -4172,7 +4180,7 @@ async def _cleanup_tick_once() -> CleanupStats:
             promoted_rows = promoted.all()
             if promoted_rows:
                 promoted_events = [
-                    (str(tid), str(bpid))
+                    (str(tid), str(bpid), "ingestion")
                     for (tid, bpid) in promoted_rows
                 ]
                 logger.info(
@@ -4203,8 +4211,9 @@ async def _cleanup_tick_once() -> CleanupStats:
             )
             queued_rows = queued_result.all()
             for task_id, business_profile_id, extracted_data in queued_rows:
-                if _queued_task_needs_reenqueue(extracted_data, now):
-                    reenqueue_events.append((str(task_id), str(business_profile_id)))
+                queue_kind = _queued_task_queue_kind(extracted_data)
+                if _queued_task_needs_reenqueue(extracted_data, now, queue_kind=queue_kind):
+                    reenqueue_events.append((str(task_id), str(business_profile_id), queue_kind))
             if reenqueue_events:
                 logger.info(
                     "Lease cleanup: queued_reenqueue candidates=%s due=%s cooldown_seconds=%s",
@@ -4218,17 +4227,23 @@ async def _cleanup_tick_once() -> CleanupStats:
 
     # Send Choreo events outside the DB session so we don't hold a connection
     # while doing network I/O.
-    seen_pairs: set[tuple[str, str]] = set()
+    seen_pairs: set[tuple[str, str, str]] = set()
     events_to_emit = promoted_events + reenqueue_events
-    for task_id, business_profile_id in events_to_emit:
-        if (task_id, business_profile_id) in seen_pairs:
+    for task_id, business_profile_id, queue_kind in events_to_emit:
+        if (task_id, business_profile_id, queue_kind) in seen_pairs:
             continue
-        seen_pairs.add((task_id, business_profile_id))
+        seen_pairs.add((task_id, business_profile_id, queue_kind))
         try:
-            await _emit_research_event_with_seq(
-                task_id=task_id,
-                business_profile_id=business_profile_id,
-            )
+            if queue_kind == "research":
+                await _emit_research_event_with_seq(
+                    task_id=task_id,
+                    business_profile_id=business_profile_id,
+                )
+            else:
+                await emit_ingestion_event(
+                    task_id=task_id,
+                    business_profile_id=business_profile_id,
+                )
             events_emitted += 1
         except Exception as e:
             logger.warning(f"Lease cleanup: failed to enqueue queued task {task_id}: {e}")
@@ -4411,14 +4426,48 @@ def _queued_task_needs_reenqueue(
     extracted_data: Any,
     now: datetime,
     *,
+    queue_kind: Optional[str] = None,
     cooldown_seconds: int = RESEARCH_QUEUE_REENQUEUE_COOLDOWN_SECONDS,
 ) -> bool:
     if not isinstance(extracted_data, dict):
         return True
-    last_enqueued_at = _parse_iso_datetime(extracted_data.get("research_last_enqueued_at"))
+    effective_queue_kind = queue_kind or _queued_task_queue_kind(extracted_data)
+    last_enqueued_at = _parse_iso_datetime(extracted_data.get(f"{effective_queue_kind}_last_enqueued_at"))
     if not last_enqueued_at:
         return True
     return (now - last_enqueued_at).total_seconds() >= max(0, int(cooldown_seconds))
+
+
+def _queued_task_queue_kind(extracted_data: Any) -> str:
+    """Infer which queue a stranded bank_transaction task should re-enter.
+
+    Default to ingestion for fresh/source tasks. Preserve research for tasks
+    that already show browser/auth-resume state so we do not regress context
+    handoff flows back into the ingestion lane.
+    """
+    if not isinstance(extracted_data, dict):
+        return "ingestion"
+
+    research_markers = (
+        extracted_data.get("research_results"),
+        extracted_data.get("browserExecution"),
+        extracted_data.get("resume_context_request_id"),
+        extracted_data.get("resume_input_request_id"),
+    )
+    if any(marker for marker in research_markers):
+        return "research"
+
+    if any(
+        _is_truthy_flag(extracted_data.get(key))
+        for key in ("reauth_handoff_required", "auth_blocked", "reauth_required")
+    ):
+        return "research"
+
+    reason_text = str(extracted_data.get("needs_context_reason") or "").strip()
+    if reason_text:
+        return "research"
+
+    return "ingestion"
 
 
 async def _next_enqueue_seq(*, db, task_uuid: UUID, queue_kind: str) -> int:

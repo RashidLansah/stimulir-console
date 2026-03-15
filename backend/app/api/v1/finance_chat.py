@@ -2475,7 +2475,7 @@ async def _build_finance_assembled_prompt(
     preferred_artifact_type: str,
     visualization_required: bool,
     persona_selection: PersonaSelection,
-    current_user: dict[str, Any],
+    current_user: Optional[dict[str, Any]] = None,
 ) -> str:
     """Build finance system prompt using modular assembly + artifact augmentation."""
     ctx = context or {}
