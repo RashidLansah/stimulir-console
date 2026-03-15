@@ -3,6 +3,7 @@ import { cn } from '@/lib/utils';
 import { Filter, X, TrendingUp, TrendingDown, Minus, FileText, Receipt, RefreshCw, Banknote } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { useEffect, useRef } from 'react';
+import type { DesktopHeaderDensity } from '@/lib/hooks/useDesktopHeaderLayout';
 
 export interface TaskFiltersState {
   status: string[];
@@ -15,7 +16,33 @@ interface TaskFiltersProps {
   onChange: (filters: TaskFiltersState) => void;
   isOpen: boolean;
   onToggle: () => void;
+  density?: DesktopHeaderDensity;
 }
+
+const FILTER_BUTTON_DENSITY_STYLES: Record<
+  DesktopHeaderDensity,
+  {
+    button: string;
+    icon: string;
+    text: string;
+  }
+> = {
+  roomy: {
+    button: 'gap-2 px-3 py-2 rounded-xl',
+    icon: 'w-4 h-4',
+    text: 'text-sm',
+  },
+  compact: {
+    button: 'gap-1.5 px-2.5 py-1.5 rounded-xl',
+    icon: 'w-4 h-4',
+    text: 'text-[13px]',
+  },
+  dense: {
+    button: 'gap-1.5 px-2 py-1.5 rounded-lg',
+    icon: 'w-3.5 h-3.5',
+    text: 'text-[12px]',
+  },
+};
 
 const STATUS_OPTIONS = [
   { value: 'pending', label: 'Pending', color: 'bg-yellow-100 text-yellow-800 border-yellow-200' },
@@ -38,13 +65,20 @@ const CONFIDENCE_RANGES = [
   { label: 'Very Low (<50%)', min: 0, max: 49, icon: TrendingDown, color: 'text-red-600' },
 ];
 
-export function TaskFilters({ filters, onChange, isOpen, onToggle }: TaskFiltersProps) {
-  const activeFiltersCount = 
-    filters.status.length + 
-    filters.type.length + 
+export function TaskFilters({
+  filters,
+  onChange,
+  isOpen,
+  onToggle,
+  density = 'roomy',
+}: TaskFiltersProps) {
+  const activeFiltersCount =
+    filters.status.length +
+    filters.type.length +
     (filters.confidenceRange[0] > 0 || filters.confidenceRange[1] < 100 ? 1 : 0);
   const panelRef = useRef<HTMLDivElement | null>(null);
   const toggleRef = useRef<HTMLButtonElement | null>(null);
+  const buttonStyles = FILTER_BUTTON_DENSITY_STYLES[density];
 
   useEffect(() => {
     if (!isOpen) return;
@@ -100,18 +134,19 @@ export function TaskFilters({ filters, onChange, isOpen, onToggle }: TaskFilters
   };
 
   return (
-    <div className="relative">
+    <div className="relative shrink-0">
       {/* Filter Toggle Button */}
       <button
         ref={toggleRef}
         onClick={onToggle}
         className={cn(
-          "flex items-center gap-2 px-3 py-2 rounded-xl border border-border bg-card transition-colors",
+          'flex shrink-0 items-center whitespace-nowrap border border-border bg-card transition-colors',
+          buttonStyles.button,
           isOpen ? "bg-accent text-foreground border-primary/25" : "text-foreground hover:bg-secondary/60"
         )}
       >
-        <Filter className={cn("w-4 h-4", isOpen && "text-primary")} />
-        <span className="text-sm font-medium">Filters</span>
+        <Filter className={cn(buttonStyles.icon, isOpen && "text-primary")} />
+        <span className={cn('font-medium', buttonStyles.text)}>Filters</span>
         {activeFiltersCount > 0 && (
           <span className="px-2 py-0.5 text-xs font-bold rounded-full bg-accent text-accent-foreground">
             {activeFiltersCount}

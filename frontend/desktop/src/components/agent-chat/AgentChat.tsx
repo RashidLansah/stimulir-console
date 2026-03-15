@@ -45,6 +45,7 @@ import { ActionProposalCard } from './ActionProposalCard';
 import { AutoModeActionCard } from './AutoModeActionCard';
 import { BrowserViewPopover } from './BrowserViewPopover';
 import { AgentPingChatPanel } from './AgentPingChatPanel';
+import { ExtAppCardHost } from './ExtAppCardHost';
 import { useLocation } from 'react-router-dom';
 import { readOverlayState, writeOverlayState } from '@/lib/ui/popover-continuity';
 
@@ -181,6 +182,7 @@ export function AgentChat({
     isStreaming,
     error,
     pendingActions,
+    extAppCards,
     // Auto mode state
     autoModeAction,
     autoExecuteEnabled,
@@ -618,6 +620,8 @@ export function AgentChat({
               />
             </div>
           )}
+
+          {extAppCards.length > 0 ? <ExtAppCardHost cards={extAppCards} className="border-t-0 bg-transparent px-4 py-3" /> : null}
 
           {/* Pending Actions (for non-auto modes) */}
           {mode !== 'auto' && pendingActions && pendingActions.length > 0 && (

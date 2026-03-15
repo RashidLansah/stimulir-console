@@ -44,6 +44,7 @@ import { mapGrowthBoardCardToTask, mapLeadToGrowthBoardCard, mapSignalToGrowthBo
 import { useBusinessAiAccess } from '../hooks/useBusinessAiAccess';
 import { FinanceArtifactPanel, isFinanceArtifact } from '../components/mobile/FinanceArtifactPanel';
 import { GridArtifactPanel, isGridArtifact } from '../components/mobile/GridArtifactPanel';
+import { MobileSegmentedControl } from '../components/mobile/MobileSegmentedControl';
 
 type Nav = NativeStackNavigationProp<RootStackParamList>;
 
@@ -67,6 +68,7 @@ type UiToolCall = {
   status: 'running' | 'completed' | 'error';
   detail?: string;
 };
+type PrimaryMode = 'chat' | 'govern';
 
 type MobileEntityRef =
   | { kind: 'task'; id: string }
@@ -1107,26 +1109,55 @@ export function ChatThreadScreen() {
   return (
     <SafeAreaView style={styles.safe}>
       <View style={styles.root}>
-        <View style={styles.header}>
-          <TouchableOpacity style={styles.backButton} onPress={() => navigation.goBack()}>
-            <Icon name="arrow-left" size={16} color={colors.foreground} />
-            <Text style={styles.backText}>Back</Text>
-          </TouchableOpacity>
+        <View style={styles.headerShell}>
+          <View style={styles.header}>
+            <TouchableOpacity style={styles.backButton} onPress={() => navigation.goBack()}>
+              <Icon name="arrow-left" size={16} color={colors.foreground} />
+              <Text style={styles.backText}>Back</Text>
+            </TouchableOpacity>
 
-          <View style={styles.headerCenter}>
-            <Text style={styles.headerTitle} numberOfLines={1} ellipsizeMode="tail">
-              {sessionTitle}
-            </Text>
-            <Text style={styles.headerSub} numberOfLines={1} ellipsizeMode="tail">
-              {activeProfileName} · {monthKey}
-            </Text>
+            <View style={styles.headerCenter}>
+              <Text style={styles.headerTitle} numberOfLines={1} ellipsizeMode="tail">
+                {sessionTitle}
+              </Text>
+              <Text style={styles.headerSub} numberOfLines={1} ellipsizeMode="tail">
+                {activeProfileName} · {monthKey}
+              </Text>
+            </View>
+            <MobileSegmentedControl<PrimaryMode>
+              value="chat"
+              onChange={(next) => {
+                if (next === 'govern') {
+                  navigation.navigate('Main', { screen: 'Home', params: { opsDomain: routeDomain } });
+                }
+              }}
+              items={[
+                {
+                  value: 'chat',
+                  label: 'Chat',
+                  icon: <Icon name="message-square-text" size={16} color={colors.foreground} />,
+                  iconOnly: true,
+                },
+                {
+                  value: 'govern',
+                  label: 'Govern',
+                  icon: <Icon name="settings" size={16} color={colors.mutedForeground} />,
+                  iconOnly: true,
+                },
+              ]}
+              compact
+              style={styles.headerModeInline}
+            />
           </View>
-
-          <TouchableOpacity style={styles.headerArtifactsButton} onPress={() => setArtifactsOpen(true)}>
-            <Text style={styles.headerArtifactsText} numberOfLines={1} ellipsizeMode="tail">
-              Artifacts ({allArtifacts.length})
-            </Text>
-          </TouchableOpacity>
+          {allArtifacts.length > 0 ? (
+            <View style={styles.headerArtifactsRow}>
+              <TouchableOpacity style={styles.headerArtifactsButton} onPress={() => setArtifactsOpen(true)}>
+                <Text style={styles.headerArtifactsText} numberOfLines={1} ellipsizeMode="tail">
+                  Artifacts ({allArtifacts.length})
+                </Text>
+              </TouchableOpacity>
+            </View>
+          ) : null}
         </View>
 
         {loading ? (
@@ -1504,12 +1535,15 @@ function AttachmentButton({ label, disabled }: { label: string; disabled?: boole
 const styles = StyleSheet.create({
   safe: { flex: 1, backgroundColor: colors.background },
   root: { flex: 1, backgroundColor: colors.background },
-  header: {
-    height: 63,
+  headerShell: {
     borderBottomWidth: 1,
     borderBottomColor: colors.border,
     backgroundColor: colors.card,
+  },
+  header: {
     paddingHorizontal: spacing.md,
+    paddingTop: spacing.sm,
+    paddingBottom: spacing.sm,
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.sm,
@@ -1530,6 +1564,14 @@ const styles = StyleSheet.create({
   headerCenter: { flex: 1, minWidth: 0, alignItems: 'center', paddingHorizontal: spacing.xs },
   headerTitle: { ...typography.bodyStrong, color: colors.foreground, fontWeight: '700', maxWidth: '100%' },
   headerSub: { ...typography.caption, color: colors.mutedForeground, marginTop: 1, maxWidth: '100%' },
+  headerModeInline: {
+    flexShrink: 0,
+  },
+  headerArtifactsRow: {
+    paddingHorizontal: spacing.md,
+    paddingBottom: spacing.sm,
+    alignItems: 'flex-end',
+  },
   headerArtifactsButton: {
     minWidth: 118,
     height: 38,

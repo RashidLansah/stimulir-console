@@ -217,7 +217,16 @@ function repairMultilineMarkdownTables(lines: string[]): string[] {
 export function normalizeMarkdownForDisplay(content: string): string {
   const normalized = String(content || '').replace(/\r\n/g, '\n');
   if (!normalized.trim()) return '';
-  const lines = normalized.split('\n');
+  const financeHeading =
+    '(?:Situation|Stance|Business Stake|Confidence(?: Reason)?|Next (?:Action|Move)|Decision|Bottom Line)';
+  const repairedHeadings = normalized
+    .replace(/(^|\n)(#{1,6})(?=[A-Za-z£$€(])/g, '$1$2 ')
+    .replace(new RegExp(`([.!?])\\s*(#{2,6}\\s+${financeHeading})(?=[A-Z£$€(]|\\b)`, 'g'), '$1\n\n$2')
+    .replace(new RegExp(`(^|\\n)(#{1,6}\\s+${financeHeading})\\s*:\\s*(?=[A-Z£$€(])`, 'g'), '$1$2\n')
+    .replace(new RegExp(`(#{1,6}\\s+${financeHeading})(?=[A-Z£$€(])`, 'g'), '$1\n')
+    .replace(new RegExp(`(^|\\n)(${financeHeading})\\s*:\\s*(?=[A-Z£$€(])`, 'g'), '$1### $2\n')
+    .replace(new RegExp(`(^|\\n)(${financeHeading})(?=[A-Z£$€(])`, 'g'), '$1### $2\n');
+  const lines = repairedHeadings.split('\n');
   const repaired: string[] = [];
   for (const line of lines) {
     const expanded = expandCollapsedMarkdownTableLine(line);
@@ -235,6 +244,49 @@ function normalizeArtifactContent(type: ArtifactType, content: string): string {
 
 export function normalizeArtifactContentForType(type: ArtifactType | string | undefined, content: string): string {
   return normalizeArtifactContent(normalizeType(type), content);
+}
+
+function artifactAttr(attrs: string, name: string): string | undefined {
+  return new RegExp(`\\b${name}="([^"]+)"`, 'i').exec(attrs)?.[1];
+}
+
+function looksLikeArtifactAttrs(attrs: string): boolean {
+  return /\b(identifier|id|title|type)=/i.test(String(attrs || ''));
+}
+
+function extractLooseArtifacts(text: string): ParsedArtifactPayload[] {
+  const results: ParsedArtifactPayload[] = [];
+  const pattern = /antArtifact([^>]*)>([\s\S]*?)(?:<\/antArtifact>|$)/gi;
+  let match: RegExpExecArray | null;
+
+  while ((match = pattern.exec(text)) !== null) {
+    if (match.index > 0 && text[match.index - 1] === '<') continue;
+    const attrs = match[1] || '';
+    if (!looksLikeArtifactAttrs(attrs)) continue;
+    const rawType = artifactAttr(attrs, 'type');
+    const artifactType = normalizeType(rawType);
+    results.push({
+      id: artifactAttr(attrs, 'id'),
+      identifier: artifactAttr(attrs, 'identifier') || artifactAttr(attrs, 'id'),
+      title: artifactAttr(attrs, 'title') || 'Generated artifact',
+      type: artifactType,
+      content: normalizeArtifactContentForType(artifactType, match[2] || ''),
+    });
+  }
+
+  return results;
+}
+
+function findLastLooseArtifactIndex(text: string): number {
+  const pattern = /antArtifact([^>]*)>/gi;
+  let lastIndex = -1;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(text)) !== null) {
+    if (match.index > 0 && text[match.index - 1] === '<') continue;
+    if (!looksLikeArtifactAttrs(match[1] || '')) continue;
+    lastIndex = match.index;
+  }
+  return lastIndex;
 }
 
 // Parses Claude-style artifact tags in assistant output.
@@ -263,13 +315,21 @@ export function parseArtifactsFromText(text: string): ParsedArtifactPayload[] {
     });
   }
 
+  if (results.length > 0) return results;
+
+  const looseArtifacts = extractLooseArtifacts(text);
+  if (looseArtifacts.length > 0) return looseArtifacts;
+
   return results;
 }
 
 export function stripArtifactMarkupFromText(text: string): string {
   if (!text) return '';
 
-  let cleaned = text.replace(/<antArtifact\b[^>]*>[\s\S]*?<\/antArtifact>/gi, '').trim();
+  let cleaned = text
+    .replace(/<antArtifact\b[^>]*>[\s\S]*?<\/antArtifact>/gi, '')
+    .replace(/(?<!<)antArtifact\b[^>]*>[\s\S]*?(?:<\/antArtifact>|$)/gi, '')
+    .trim();
 
   let lowered = cleaned.toLowerCase();
   let lastCloseTag = lowered.lastIndexOf('</antartifact>');
@@ -289,6 +349,11 @@ export function stripArtifactMarkupFromText(text: string): string {
     if (candidates.some((candidate) => candidate.startsWith(tail))) {
       cleaned = cleaned.slice(0, lastLt).trimEnd();
     }
+  }
+
+  const looseArtifactIndex = findLastLooseArtifactIndex(cleaned);
+  if (looseArtifactIndex !== -1) {
+    cleaned = cleaned.slice(0, looseArtifactIndex).trimEnd();
   }
 
   cleaned = cleaned

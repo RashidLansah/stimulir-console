@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { cn } from '@/lib/utils';
+import type { DesktopHeaderDensity } from '@/lib/hooks/useDesktopHeaderLayout';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { useIsMobile } from '@/lib/hooks/useIsMobile';
 import { readOverlayState, writeOverlayState } from '@/lib/ui/popover-continuity';
@@ -19,14 +20,49 @@ import { Badge } from '@/components/ui/badge';
 
 type BusinessSwitcherVariant = 'default' | 'header';
 
+const HEADER_DENSITY_STYLES: Record<
+  DesktopHeaderDensity,
+  {
+    shell: string;
+    title: string;
+    subtitle: string;
+    textWidth: string;
+    chevron: string;
+  }
+> = {
+  roomy: {
+    shell: 'gap-3 rounded-xl px-3 py-2',
+    title: 'text-sm leading-tight',
+    subtitle: 'text-[11px] leading-none',
+    textWidth: 'max-w-[228px]',
+    chevron: 'h-4 w-4',
+  },
+  compact: {
+    shell: 'gap-2 rounded-xl px-2.5 py-1.5',
+    title: 'text-[13px] leading-tight',
+    subtitle: 'text-[10px] leading-none',
+    textWidth: 'max-w-[180px]',
+    chevron: 'h-3.5 w-3.5',
+  },
+  dense: {
+    shell: 'gap-1.5 rounded-lg px-2 py-1.25',
+    title: 'text-[12px] leading-tight',
+    subtitle: 'text-[10px] leading-none',
+    textWidth: 'max-w-[150px]',
+    chevron: 'h-3 w-3',
+  },
+};
+
 export function BusinessSwitcher({
   variant = 'default',
   subtitle,
   mobileMode = 'dropdown',
+  density = 'roomy',
 }: {
   variant?: BusinessSwitcherVariant;
   subtitle?: string;
   mobileMode?: 'dropdown' | 'navigate';
+  density?: DesktopHeaderDensity;
 }) {
   const { activeProfile, profiles, setActiveProfile, loading } = useBusiness();
   const [isOpen, setIsOpen] = useState(false);
@@ -77,6 +113,7 @@ export function BusinessSwitcher({
   }
 
   const isHeader = variant === 'header';
+  const headerStyles = HEADER_DENSITY_STYLES[density];
   const resolvedSubtitle = subtitle ?? activeProfile?.industry ?? 'Accounting';
   const { availableWorkspaceDomains, defaultWorkspace, getWorkspace } = useBusinessAiAccess();
 
@@ -161,7 +198,7 @@ export function BusinessSwitcher({
         className={cn(
           'group flex items-center transition-colors',
           isHeader
-            ? 'gap-3 rounded-xl border border-border bg-card px-3 py-2 hover:bg-secondary/60'
+            ? cn('border border-border bg-card hover:bg-secondary/60', headerStyles.shell)
             : 'gap-2 rounded-lg border border-transparent px-2 py-1.5 hover:border-border hover:bg-secondary sm:gap-3 sm:px-3 sm:py-2'
         )}
       >
@@ -171,11 +208,11 @@ export function BusinessSwitcher({
           </div>
         ) : null}
 
-         <div className={cn('min-w-0 text-left', isHeader ? 'block' : 'hidden sm:block')}>
+         <div className={cn('min-w-0 text-left', isHeader ? cn('block', headerStyles.textWidth) : 'hidden sm:block')}>
            <p
             className={cn(
               'truncate font-semibold text-foreground',
-              isHeader ? 'text-sm leading-tight' : 'max-w-[100px] text-sm leading-none lg:max-w-[120px]'
+              isHeader ? headerStyles.title : 'max-w-[100px] text-sm leading-none lg:max-w-[120px]'
             )}
            >
              {activeProfile?.name || 'Select Business'}
@@ -184,7 +221,7 @@ export function BusinessSwitcher({
              <p
                className={cn(
                  'mt-1 truncate text-muted-foreground',
-                 isHeader ? 'text-[11px] leading-none' : 'text-[10px] font-bold uppercase tracking-wider'
+                 isHeader ? headerStyles.subtitle : 'text-[10px] font-bold uppercase tracking-wider'
                )}
              >
                {resolvedSubtitle}
@@ -194,7 +231,8 @@ export function BusinessSwitcher({
 
         <ChevronDown
           className={cn(
-            'h-4 w-4 flex-shrink-0 transition-transform',
+            'flex-shrink-0 transition-transform',
+            isHeader ? headerStyles.chevron : 'h-4 w-4',
             isHeader ? 'text-muted-foreground/80 group-hover:text-foreground' : 'text-muted-foreground',
             isOpen && 'rotate-180'
           )}

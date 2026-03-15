@@ -2,6 +2,10 @@ import { type ReactNode } from 'react';
 import { hasCompletedPlanOnboarding, useAuth } from '@/lib/auth/auth-context';
 import { Navigate, useLocation } from 'react-router-dom';
 import { storeReturnToLocation } from '@/lib/navigation/continuity';
+import { useBusiness } from '@/lib/business-context';
+import { isChatFirstOnboardingEnabled } from '@/lib/flags';
+import { getDefaultOpsDomain, resolveAppAccessPhase } from '@/lib/onboarding';
+import { getOpsChatPath } from '@/lib/ops/routing';
 
 function AuthGateFallback() {
   return (
@@ -15,9 +19,12 @@ function AuthGateFallback() {
 
 export function RequireAuth({ children }: { children: ReactNode }) {
   const { user, loading, isSynced } = useAuth();
+  const { profiles, loading: businessLoading } = useBusiness();
   const location = useLocation();
+  const chatFirstOnboarding = isChatFirstOnboardingEnabled();
+  const setupSessionId = new URLSearchParams(location.search).get('session');
 
-  if (loading) {
+  if (loading || (chatFirstOnboarding && user?.signup_status === 'approved' && businessLoading)) {
     return <AuthGateFallback />;
   }
 
@@ -36,6 +43,11 @@ export function RequireAuth({ children }: { children: ReactNode }) {
     user.signup_status === 'approved' &&
     Boolean(user.signup_requested_at) &&
     !hasCompletedPlanOnboarding(user);
+  const accessPhase = resolveAppAccessPhase({
+    user,
+    profiles,
+    featureEnabled: chatFirstOnboarding,
+  });
 
   if (!isSynced && user.signup_status === null && user.signup_status !== 'approved') {
     return <AuthGateFallback />;
@@ -53,7 +65,22 @@ export function RequireAuth({ children }: { children: ReactNode }) {
     return <Navigate to="/signup/status" state={{ from: location }} replace />;
   }
 
-  if (needsPlanSelection && location.pathname !== '/signup/plan') {
+  if (chatFirstOnboarding) {
+    if (accessPhase === 'needs_setup' && location.pathname !== '/setup/chat' && location.pathname !== '/signup/plan') {
+      return <Navigate to="/setup/chat" state={{ from: location }} replace />;
+    }
+
+    if (accessPhase === 'ready' && location.pathname === '/setup/chat') {
+      return (
+        <Navigate
+          to={getOpsChatPath(getDefaultOpsDomain(user), { sessionId: setupSessionId })}
+          replace
+        />
+      );
+    }
+  }
+
+  if (!chatFirstOnboarding && needsPlanSelection && location.pathname !== '/signup/plan') {
     return <Navigate to="/signup/plan" state={{ from: location }} replace />;
   }
 

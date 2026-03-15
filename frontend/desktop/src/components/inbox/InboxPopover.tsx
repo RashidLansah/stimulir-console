@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bell,
   Check,
@@ -19,6 +19,15 @@ import { AnimatePresence, motion } from 'framer-motion';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { cn } from '@/lib/utils';
 import apiClient from '@/lib/api/client';
+import {
+  clearNotificationsViaCapability,
+  deleteNotificationViaCapability,
+  getUnreadNotificationCountViaCapability,
+  listNotificationsViaCapability,
+  markAllNotificationsReadViaCapability,
+  markNotificationReadViaCapability,
+  openNotificationViaCapability,
+} from '@/lib/api/notifications';
 import { useBusiness } from '@/lib/business-context';
 import { useToast } from '@/components/ui/toaster';
 import { AgentInputForm } from '@/components/context/AgentInputForm';
@@ -28,10 +37,13 @@ import {
   getHistoryTagClass,
   getHistoryTags,
   getLocalChatHistorySessions,
+  LOCAL_CHAT_HISTORY_CHANGED_EVENT,
   type LocalChatHistorySession,
 } from '@/lib/agent-chat/history';
+import { readLastOpsChatPath } from '@/lib/ops/routing';
 import { readOverlayState, writeOverlayState } from '@/lib/ui/popover-continuity';
 import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
+import type { DesktopHeaderDensity } from '@/lib/hooks/useDesktopHeaderLayout';
 
 const VISIBILITY_RESUME_REFRESH_MS = 60_000;
 
@@ -117,16 +129,29 @@ function writeSeenMap(map: SeenMap) {
   localStorage.setItem(CHAT_SEEN_KEY, JSON.stringify(map));
 }
 
+function markHistorySessionSeen(
+  sessionId: string,
+  seenMap: SeenMap,
+  setSeenMap: React.Dispatch<React.SetStateAction<SeenMap>>,
+) {
+  if (!sessionId) return;
+  const nextSeen = { ...seenMap, [sessionId]: new Date().toISOString() };
+  setSeenMap(nextSeen);
+  writeSeenMap(nextSeen);
+}
+
 export function InboxPopover({
   fallbackTaskId,
   currentMonthKey,
   currentOpsDomain,
   onOpenTask,
+  density = 'roomy',
 }: {
   fallbackTaskId: string | null;
   currentMonthKey: string;
   currentOpsDomain: 'finance' | 'engineering' | 'growth';
   onOpenTask: (taskId: string) => void;
+  density?: DesktopHeaderDensity;
 }) {
   const navigate = useNavigate();
   const location = useLocation();
@@ -214,6 +239,87 @@ export function InboxPopover({
     });
   }, [historyOperationFilter, historySearchQuery, historySessions]);
 
+  const currentMode = useMemo<'chat' | 'govern'>(() => {
+    if (location.pathname.includes('/setup/chat')) return 'chat';
+    if (location.pathname.includes('/ops/') && (location.pathname.includes('/chat') || location.pathname.includes('/context/'))) {
+      return 'chat';
+    }
+    return 'govern';
+  }, [location.pathname]);
+
+  const resolveOpsBasePath = useCallback(
+    (domain?: string) => {
+      if (domain === 'engineering_ops') return '/ops/engineering';
+      if (domain === 'growth_ops') return '/ops/growth';
+      if (domain === 'finance_ops') return '/ops/finance';
+      return currentOpsDomain === 'engineering'
+        ? '/ops/engineering'
+        : currentOpsDomain === 'growth'
+          ? '/ops/growth'
+          : '/ops/finance';
+    },
+    [currentOpsDomain]
+  );
+
+  const currentChatPath = useMemo(() => {
+    const routePath = `${location.pathname}${location.search}${location.hash}`;
+    const currentBasePath = resolveOpsBasePath();
+    const isCurrentChatRoute =
+      routePath.startsWith(`${currentBasePath}/chat`) ||
+      routePath.startsWith(`${currentBasePath}/context/`);
+
+    if (currentMode === 'chat' && isCurrentChatRoute) {
+      return routePath;
+    }
+
+    return readLastOpsChatPath(currentOpsDomain, activeProfile?.id, currentMonthKey);
+  }, [
+    activeProfile?.id,
+    currentMode,
+    currentMonthKey,
+    currentOpsDomain,
+    location.hash,
+    location.pathname,
+    location.search,
+    resolveOpsBasePath,
+  ]);
+
+  const currentChatDescriptor = useMemo(() => {
+    if (!currentChatPath) return null;
+
+    const [pathname, queryString = ''] = currentChatPath.split('?');
+    const [search = ''] = queryString.split('#');
+    const params = new URLSearchParams(search);
+    const sessionId = String(params.get('session') || '').trim();
+    const monthKey = String(params.get('month') || currentMonthKey).trim();
+    const matchedSession = sessionId
+      ? historySessions.find((session) => session.id === sessionId) || null
+      : null;
+    const isWorkspaceThread = pathname.includes('/chat');
+
+    return {
+      path: currentChatPath,
+      session: matchedSession,
+      sessionId,
+      monthKey,
+      title: matchedSession?.title || (currentMode === 'chat' ? 'Current chat' : 'Recent chat'),
+      summary:
+        matchedSession?.metadata?.summary?.trim() ||
+        (isWorkspaceThread ? 'Workspace chat' : 'Task chat'),
+      tags: matchedSession
+        ? getHistoryTags(matchedSession)
+        : [currentMode === 'chat' ? 'Current chat' : 'Recent chat', monthKey].filter(Boolean),
+    };
+  }, [currentChatPath, currentMode, currentMonthKey, historySessions]);
+
+  const prioritizedHistorySessions = useMemo(() => {
+    const currentSessionId = currentChatDescriptor?.session?.id;
+    if (!currentSessionId) return filteredHistorySessions;
+    const match = filteredHistorySessions.find((session) => session.id === currentSessionId);
+    if (!match) return filteredHistorySessions;
+    return [match, ...filteredHistorySessions.filter((session) => session.id !== currentSessionId)];
+  }, [currentChatDescriptor?.session?.id, filteredHistorySessions]);
+
   const unseenChatCount = useMemo(() => {
     return filteredHistorySessions.filter((session) => {
       const seenAt = seenMap[session.id];
@@ -252,19 +358,9 @@ export function InboxPopover({
 
   const badgeCount = unseenChatCount + unreadCount;
 
-  const resolveOpsBasePath = React.useCallback(
-    (domain?: string) => {
-      if (domain === 'engineering_ops') return '/ops/engineering';
-      if (domain === 'growth_ops') return '/ops/growth';
-      if (domain === 'finance_ops') return '/ops/finance';
-      return currentOpsDomain === 'engineering'
-        ? '/ops/engineering'
-        : currentOpsDomain === 'growth'
-          ? '/ops/growth'
-          : '/ops/finance';
-    },
-    [currentOpsDomain]
-  );
+  const refreshHistorySessions = useCallback(() => {
+    setHistorySessions(getLocalChatHistorySessions({ allowedDomains }).slice(0, 30));
+  }, [allowedDomains]);
 
   // Close on click outside
   useEffect(() => {
@@ -279,12 +375,16 @@ export function InboxPopover({
 
   const fetchUnreadCount = async () => {
     try {
-      const params: Record<string, string> = {};
       if (activeProfile?.id) {
-        params.business_profile_id = activeProfile.id;
+        const count = await getUnreadNotificationCountViaCapability({
+          businessProfileId: activeProfile.id,
+          opsDomain: currentOpsDomain,
+        });
+        setUnreadCount(count);
+      } else {
+        const response = await apiClient.get('/api/v1/notifications/unread-count');
+        setUnreadCount(response.data.count);
       }
-      const response = await apiClient.get('/api/v1/notifications/unread-count', { params });
-      setUnreadCount(response.data.count);
     } catch (error) {
       console.log('Failed to fetch unread count:', error);
     }
@@ -293,13 +393,19 @@ export function InboxPopover({
   const fetchNotifications = async () => {
     setLoading(true);
     try {
-      const params: Record<string, any> = { limit: 20 };
       if (activeProfile?.id) {
-        params.business_profile_id = activeProfile.id;
+        const response = await listNotificationsViaCapability({
+          businessProfileId: activeProfile.id,
+          opsDomain: currentOpsDomain,
+          limit: 20,
+        });
+        setNotifications(response.notifications as unknown as Notification[]);
+        setUnreadCount(response.unreadCount);
+      } else {
+        const response = await apiClient.get('/api/v1/notifications/', { params: { limit: 20 } });
+        setNotifications(response.data.notifications);
+        setUnreadCount(response.data.unread_count);
       }
-      const response = await apiClient.get('/api/v1/notifications/', { params });
-      setNotifications(response.data.notifications);
-      setUnreadCount(response.data.unread_count);
     } catch (error) {
       console.log('Failed to fetch notifications:', error);
     } finally {
@@ -309,7 +415,11 @@ export function InboxPopover({
 
   const markAsRead = async (notificationId: string) => {
     try {
-      await apiClient.post(`/api/v1/notifications/${notificationId}/read`);
+      await markNotificationReadViaCapability({
+        notificationId,
+        businessProfileId: activeProfile?.id,
+        opsDomain: currentOpsDomain,
+      });
       setNotifications((prev) => prev.map((n) => (n.id === notificationId ? { ...n, is_read: true } : n)));
       setUnreadCount((prev) => Math.max(0, prev - 1));
     } catch (error) {
@@ -319,8 +429,12 @@ export function InboxPopover({
 
   const openNotification = async (notification: Notification) => {
     try {
-      const resp = await apiClient.post(`/api/v1/notifications/${notification.id}/open`);
-      const deepLinkPath: string | undefined = resp?.data?.deep_link_path;
+      const result = await openNotificationViaCapability({
+        notificationId: notification.id,
+        businessProfileId: activeProfile?.id,
+        opsDomain: currentOpsDomain,
+      });
+      const deepLinkPath: string | undefined = result?.deep_link_path;
 
       // Keep local inbox state consistent (open marks read server-side).
       const wasUnread = !notification.is_read;
@@ -338,11 +452,10 @@ export function InboxPopover({
 
   const markAllAsRead = async () => {
     try {
-      const params: Record<string, string> = {};
-      if (activeProfile?.id) {
-        params.business_profile_id = activeProfile.id;
-      }
-      await apiClient.post('/api/v1/notifications/mark-all-read', null, { params });
+      await markAllNotificationsReadViaCapability({
+        businessProfileId: activeProfile?.id,
+        opsDomain: currentOpsDomain,
+      });
       setNotifications((prev) => prev.map((n) => ({ ...n, is_read: true })));
       setUnreadCount(0);
     } catch (error) {
@@ -353,7 +466,11 @@ export function InboxPopover({
   const deleteNotification = async (notificationId: string, e: React.MouseEvent) => {
     e.stopPropagation();
     try {
-      await apiClient.delete(`/api/v1/notifications/${notificationId}`);
+      await deleteNotificationViaCapability({
+        notificationId,
+        businessProfileId: activeProfile?.id,
+        opsDomain: currentOpsDomain,
+      });
       const wasUnread = notifications.find((n) => n.id === notificationId)?.is_read === false;
       setNotifications((prev) => prev.filter((n) => n.id !== notificationId));
       if (wasUnread) {
@@ -366,11 +483,10 @@ export function InboxPopover({
 
   const clearAllNotifications = async () => {
     try {
-      const params: Record<string, string> = {};
-      if (activeProfile?.id) {
-        params.business_profile_id = activeProfile.id;
-      }
-      await apiClient.delete('/api/v1/notifications/clear-all', { params });
+      await clearNotificationsViaCapability({
+        businessProfileId: activeProfile?.id,
+        opsDomain: currentOpsDomain,
+      });
       setNotifications([]);
       setUnreadCount(0);
     } catch (error) {
@@ -468,13 +584,33 @@ export function InboxPopover({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeProfile?.id]);
 
-  // When opening the inbox, refresh both sources.
+  useEffect(() => {
+    refreshHistorySessions();
+  }, [refreshHistorySessions]);
+
+  useEffect(() => {
+    const handleHistoryChanged = () => refreshHistorySessions();
+    const handleStorage = (event: StorageEvent) => {
+      if (event.key === 'stimulir_chat_sessions' || event.key?.startsWith('stimulir_chat_messages_')) {
+        refreshHistorySessions();
+      }
+    };
+
+    window.addEventListener(LOCAL_CHAT_HISTORY_CHANGED_EVENT, handleHistoryChanged);
+    window.addEventListener('storage', handleStorage);
+    return () => {
+      window.removeEventListener(LOCAL_CHAT_HISTORY_CHANGED_EVENT, handleHistoryChanged);
+      window.removeEventListener('storage', handleStorage);
+    };
+  }, [refreshHistorySessions]);
+
+  // When opening the inbox, refresh notifications from the API.
   useEffect(() => {
     if (!isOpen) return;
-    setHistorySessions(getLocalChatHistorySessions({ allowedDomains }).slice(0, 30));
+    refreshHistorySessions();
     fetchNotifications();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isOpen, activeProfile?.id, allowedDomains]);
+  }, [isOpen, activeProfile?.id, refreshHistorySessions]);
 
   const openChatSession = (sessionItem: LocalChatHistorySession) => {
     const basePath = resolveOpsBasePath(sessionItem.metadata?.domain);
@@ -485,11 +621,7 @@ export function InboxPopover({
 
     if (isWorkspaceThread) {
       navigate(`${basePath}/chat?thread=workspace&month=${monthKey}&session=${sessionItem.id}`);
-
-      const nextSeen = { ...seenMap, [sessionItem.id]: new Date().toISOString() };
-      setSeenMap(nextSeen);
-      writeSeenMap(nextSeen);
-
+      markHistorySessionSeen(sessionItem.id, seenMap, setSeenMap);
       setIsOpen(false);
       return;
     }
@@ -501,13 +633,18 @@ export function InboxPopover({
     }
 
     navigate(`${basePath}/context/${taskIdFromHistory}?month=${monthKey}&session=${sessionItem.id}`);
-
-    const nextSeen = { ...seenMap, [sessionItem.id]: new Date().toISOString() };
-    setSeenMap(nextSeen);
-    writeSeenMap(nextSeen);
-
+    markHistorySessionSeen(sessionItem.id, seenMap, setSeenMap);
     setIsOpen(false);
   };
+
+  const openCurrentChat = useCallback(() => {
+    if (!currentChatDescriptor?.path) return;
+    navigate(currentChatDescriptor.path);
+    if (currentChatDescriptor.sessionId) {
+      markHistorySessionSeen(currentChatDescriptor.sessionId, seenMap, setSeenMap);
+    }
+    setIsOpen(false);
+  }, [currentChatDescriptor?.path, currentChatDescriptor?.sessionId, navigate, seenMap]);
 
   const triggerNewChat = () => {
     if (!activeProfile?.id) {
@@ -533,13 +670,23 @@ export function InboxPopover({
       <button
         onClick={() => setIsOpen((prev) => !prev)}
         className={cn(
-          'relative p-1.5 sm:p-2 rounded-xl border border-border bg-card hover:bg-secondary/60 transition-colors',
+          'relative border border-border bg-card transition-colors hover:bg-secondary/60',
+          density === 'dense'
+            ? 'rounded-lg p-1.5'
+            : density === 'compact'
+              ? 'rounded-xl p-1.75'
+              : 'rounded-xl p-2',
           isOpen && 'bg-accent text-foreground ring-1 ring-primary/25'
         )}
         title="Inbox"
         aria-label="Inbox"
       >
-        <MessageCircle className="w-4 h-4 sm:w-5 sm:h-5 text-muted-foreground" />
+        <MessageCircle
+          className={cn(
+            density === 'dense' ? 'h-3.5 w-3.5' : 'h-4 w-4',
+            'text-muted-foreground'
+          )}
+        />
         {badgeCount > 0 && (
           <span className="absolute -right-0.5 -top-0.5 inline-flex min-w-[16px] items-center justify-center rounded-full bg-red-500 px-1 text-[10px] font-semibold text-white">
             {badgeCount > 99 ? '99+' : badgeCount}
@@ -669,8 +816,39 @@ export function InboxPopover({
                   </div>
                 ) : (
                   <div className="p-2">
-                    {filteredHistorySessions.map((sessionItem) => {
+                    {currentChatDescriptor && !currentChatDescriptor.session ? (
+                      <div className="mb-2 rounded-lg border border-primary/25 bg-primary/5">
+                        <button
+                          onClick={openCurrentChat}
+                          className="w-full rounded-lg px-2 py-2 text-left"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <p className="truncate text-sm font-medium text-foreground">
+                              {currentChatDescriptor.title}
+                            </p>
+                            <span className="mt-1 h-2 w-2 shrink-0 rounded-full bg-primary" />
+                          </div>
+                          {currentChatDescriptor.summary ? (
+                            <p className="truncate text-[11px] text-muted-foreground">
+                              {currentChatDescriptor.summary}
+                            </p>
+                          ) : null}
+                          <div className="mt-1 flex flex-wrap gap-1">
+                            {currentChatDescriptor.tags.map((tag) => (
+                              <span
+                                key={tag}
+                                className={cn('rounded-full border px-2 py-0.5 text-[10px]', getHistoryTagClass(tag))}
+                              >
+                                {tag}
+                              </span>
+                            ))}
+                          </div>
+                        </button>
+                      </div>
+                    ) : null}
+                    {prioritizedHistorySessions.map((sessionItem) => {
                       const tags = getHistoryTags(sessionItem);
+                      const isCurrent = currentChatDescriptor?.session?.id === sessionItem.id;
                       const sessionSummary = sessionItem.metadata?.summary?.trim();
                       const isUnseen = (() => {
                         const seenAt = seenMap[sessionItem.id];
@@ -679,7 +857,13 @@ export function InboxPopover({
                       })();
 
                       return (
-                        <div key={sessionItem.id} className="group relative rounded-lg hover:bg-secondary/50">
+                        <div
+                          key={sessionItem.id}
+                          className={cn(
+                            'group relative rounded-lg hover:bg-secondary/50',
+                            isCurrent && 'bg-primary/5 ring-1 ring-primary/25'
+                          )}
+                        >
                           <button
                             onClick={() => openChatSession(sessionItem)}
                             className="w-full rounded-lg px-2 py-2 pr-9 text-left"
@@ -697,6 +881,11 @@ export function InboxPopover({
                               {new Date(sessionItem.updatedAt).toLocaleString()}
                             </p>
                             <div className="mt-1 flex flex-wrap gap-1">
+                              {isCurrent ? (
+                                <span className={cn('rounded-full border px-2 py-0.5 text-[10px]', getHistoryTagClass('Current chat'))}>
+                                  {currentMode === 'chat' ? 'Current chat' : 'Recent chat'}
+                                </span>
+                              ) : null}
                               {tags.map((tag) => (
                                 <span
                                   key={tag}

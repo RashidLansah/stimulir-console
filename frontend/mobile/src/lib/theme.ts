@@ -3,16 +3,16 @@
 
 export const colors = {
   // Core surfaces
-  background: '#fafafa',
+  background: '#fcfaf8',
   foreground: '#020817',
   card: '#ffffff',
-  border: '#e2e8f0',
-  borderSoft: '#e6e6e6',
-  secondary: '#f6f2ee',
-  secondarySoft: 'rgba(241,245,249,0.3)',
-  cardSoft: 'rgba(241,245,249,0.2)',
-  cardMuted: '#f5f5f5',
-  mutedForeground: '#64748b',
+  border: '#e8e2dc',
+  borderSoft: '#efe7e0',
+  secondary: '#f7f3ef',
+  secondarySoft: 'rgba(247,243,239,0.72)',
+  cardSoft: 'rgba(247,243,239,0.52)',
+  cardMuted: '#f8f4f1',
+  mutedForeground: '#757575',
   mutedForegroundSoft: 'rgba(117,117,117,0.7)',
 
   // Brand
@@ -31,7 +31,7 @@ export const colors = {
   warningBorder: '#fff085',
   info: '#0f172a',
   infoSoft: '#f6f2ee',
-  infoBorder: 'rgba(15,23,42,0.2)',
+  infoBorder: 'rgba(117,117,117,0.18)',
   reject: '#c10007',
   rejectSoft: '#fef2f2',
   rejectBorder: '#ffc9c9',

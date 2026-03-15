@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import apiClient from '@/lib/api/client';
+import { capabilitiesApi } from '@/lib/api/capabilities';
 import { useBusiness } from '@/lib/business-context';
 import { useAuth } from '@/lib/auth/auth-context';
+import { buildGovernCapabilityScope } from '@/lib/capabilities/scope';
 import { useScopeStore } from '@/lib/stores/scope-store';
 import { applyMonthScopeToTasks } from '@/lib/tasks/month-filter';
 import type { OpsDomain } from '../MobileOpsShell';
@@ -541,17 +543,49 @@ export function useMobileTasks({ opsDomain, viewMode }: { opsDomain: OpsDomain; 
     setAllTasks((prev) => prev.map((t) => (t.id === taskId ? { ...t, status: newStatus } : t)));
 
     try {
-      const payload: any = { status: newStatus };
-      if (newStatus === 'approved' || newStatus === 'rejected') {
-        payload.verified_at = new Date().toISOString();
-      } else if (newStatus === 'pending') {
-        payload.verified_at = null;
+      if (newStatus === 'approved' || newStatus === 'rejected' || newStatus === 'pending' || newStatus === 'needs_context') {
+        const key =
+          newStatus === 'approved'
+            ? 'approve_task'
+            : newStatus === 'rejected'
+              ? 'reject_task'
+              : newStatus === 'pending'
+                ? 'requeue_task'
+                : 'request_context';
+        const response = await capabilitiesApi.execute({
+          key,
+          scope: buildGovernCapabilityScope({
+            businessProfileId: activeProfile?.id,
+            opsDomain,
+            monthKey,
+            taskId,
+            modeContext: viewMode,
+            filters,
+          }),
+          args:
+            newStatus === 'needs_context'
+              ? {
+                  taskId,
+                  message:
+                    opsDomain === 'engineering'
+                      ? 'Human review or missing implementation context is required before the agent can continue.'
+                      : 'Additional context is required before the agent can continue.',
+                }
+              : { taskId },
+          confirmed: true,
+        });
+        const nextTask = response.result.data?.task as Task | undefined;
+        if (nextTask?.id === taskId) {
+          setAllTasks((prev) => prev.map((item) => (item.id === taskId ? nextTask : item)));
+        }
+      } else {
+        const payload: any = { status: newStatus };
+        await apiClient.put(`/api/v1/tasks/${taskId}`, payload);
       }
-      await apiClient.put(`/api/v1/tasks/${taskId}`, payload);
     } catch {
       setAllTasks((prev) => prev.map((t) => (t.id === taskId ? { ...t, status: old } : t)));
     }
-  }, [allTasks]);
+  }, [activeProfile?.id, allTasks, filters, monthKey, opsDomain, viewMode]);
 
   const skipTask = useCallback((taskId: string) => {
     // Pure client-side: move to the end of current queue (like desktop swipe).

@@ -155,12 +155,7 @@ export function TasksScreen() {
 
   // Drawers
   const [businessOpen, setBusinessOpen] = useState(false);
-  const [monthOpen, setMonthOpen] = useState(false);
   const [filterOpen, setFilterOpen] = useState(false);
-
-  // Month
-  const now = new Date();
-  const [selectedMonth, setSelectedMonth] = useState(now.getMonth() + 1);
 
   const wsLabels = useMemo(() => getWorkspaceLabels(opsDomain), [opsDomain]);
   const boardColumns = useMemo(() => getBoardColumns(opsDomain), [opsDomain]);
@@ -240,8 +235,6 @@ export function TasksScreen() {
     }
   }, [mutating, tasks, filteredTasks.length]);
 
-  const monthLabel = `${MONTHS[selectedMonth - 1]} ${now.getFullYear()}`;
-
   return (
     <SafeAreaView style={styles.safe}>
       {/* ── Top bar ── */}
@@ -250,10 +243,6 @@ export function TasksScreen() {
           <Text style={styles.chipText} numberOfLines={1}>
             {activeProfile?.name || 'All businesses'}
           </Text>
-          <Icon name="chevron-down" size={14} color={colors.foreground} />
-        </TouchableOpacity>
-        <TouchableOpacity style={styles.chip} onPress={() => setMonthOpen(true)}>
-          <Text style={styles.chipText}>{monthLabel}</Text>
           <Icon name="chevron-down" size={14} color={colors.foreground} />
         </TouchableOpacity>
       </View>
@@ -346,13 +335,6 @@ export function TasksScreen() {
         onSelectProfile={setSelectedProfileId}
         onSelectDomain={(d) => void setOpsDomain(d)}
         onClose={() => setBusinessOpen(false)}
-      />
-      <MonthDrawer
-        visible={monthOpen}
-        selectedMonth={selectedMonth}
-        year={now.getFullYear()}
-        onSelect={(m) => { setSelectedMonth(m); setMonthOpen(false); }}
-        onClose={() => setMonthOpen(false)}
       />
       <FilterDrawer
         visible={filterOpen}

@@ -1,10 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Filter, RefreshCw, ChevronDown, List, Columns3, Layers, CheckSquare, Square, X, Building2, Check, Zap } from 'lucide-react';
+import { Filter, RefreshCw, ChevronDown, List, Columns3, Layers, CheckSquare, Square, X, Building2, Check, Zap, MessageSquareText, SlidersHorizontal } from 'lucide-react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { cn } from '@/lib/utils';
 import { useBusiness } from '@/lib/business-context';
-import { useScopeStore } from '@/lib/stores/scope-store';
 import apiClient from '@/lib/api/client';
 import { useToast } from '@/components/ui/toaster';
 import type { OpsDomain } from '../MobileOpsShell';
@@ -17,6 +16,7 @@ import { SwipeArea } from '@/components/tasks/SwipeArea';
 import type { Task } from '@/components/tasks/TaskCard';
 import { TaskCardMini } from '@/components/tasks/TaskCardMini';
 import { leadsApi, signalsApi } from '@/lib/api/growth';
+import { resyncIntegrationViaCapability } from '@/lib/api/integrations';
 import type { PipelineStage } from '@/lib/types/growth';
 import { useBusinessAiAccess, type OpsWorkspace } from '@/lib/hooks/useBusinessAiAccess';
 import { Badge } from '@/components/ui/badge';
@@ -26,12 +26,6 @@ interface IntegrationConnectionSummary {
   provider?: string | null;
   source?: string | null;
   status?: string | null;
-}
-
-function monthLabel(monthKey: string) {
-  const [yy, mm] = monthKey.split('-').map((v) => Number(v));
-  const d = new Date(yy || 2026, Math.max(0, (mm || 1) - 1), 1);
-  return d.toLocaleString(undefined, { month: 'short', year: 'numeric' });
 }
 
 function toMini(task: Task) {
@@ -48,14 +42,14 @@ function toMini(task: Task) {
   } as any;
 }
 
+type MobilePrimaryMode = 'chat' | 'govern';
+
 export function MobileHome({ opsDomain }: { opsDomain: OpsDomain }) {
   const navigate = useNavigate();
   const basePath = useMobileBasePath();
   const { activeProfile, profiles, setActiveProfile } = useBusiness();
   const { addToast } = useToast();
   const { availableWorkspaceDomains, getFeature, getWorkspace } = useBusinessAiAccess();
-  const monthScope = useScopeStore((s) => s.monthScope);
-  const setMonthScope = useScopeStore((s) => s.setMonthScope);
 
   const [viewMode, setViewMode] = useState<MobileViewMode>(opsDomain === 'engineering' || opsDomain === 'growth' ? 'kanban' : 'swipe');
   const [filtersOpen, setFiltersOpen] = useState(false);
@@ -63,7 +57,6 @@ export function MobileHome({ opsDomain }: { opsDomain: OpsDomain }) {
   const [selectionMode, setSelectionMode] = useState(false);
   const [growthMoveOpen, setGrowthMoveOpen] = useState(false);
   const [businessOpen, setBusinessOpen] = useState(false);
-  const [monthOpen, setMonthOpen] = useState(false);
   const [leasedLaneSyncing, setLeasedLaneSyncing] = useState(false);
   const longPressTimerRef = useRef<number | null>(null);
   const ignoreNextClickRef = useRef(false);
@@ -282,7 +275,12 @@ export function MobileHome({ opsDomain }: { opsDomain: OpsDomain }) {
 
       const results = await Promise.allSettled(
         activeTrueLayerRows.map((row) =>
-          apiClient.post(`/api/v1/integrations/${row.id}/resync`, { month: monthKey })
+          resyncIntegrationViaCapability({
+            businessProfileId: activeProfile.id,
+            integrationId: row.id,
+            month: monthKey,
+            opsDomain,
+          })
         )
       );
       const successCount = results.filter((result) => result.status === 'fulfilled').length;
@@ -353,14 +351,18 @@ export function MobileHome({ opsDomain }: { opsDomain: OpsDomain }) {
             <ChevronDown className="h-4 w-4 text-muted-foreground" />
           </button>
 
-          <button
-            type="button"
-            onClick={() => setMonthOpen(true)}
-            className="inline-flex items-center gap-2 rounded-xl border border-border bg-card px-3 py-2 text-sm font-semibold text-foreground shadow-sm"
-          >
-            {monthLabel(monthKey)}
-            <ChevronDown className="h-4 w-4 text-muted-foreground" />
-          </button>
+          <MobileSegmentedControl<MobilePrimaryMode>
+            value="govern"
+            onChange={(next) => {
+              if (next === 'chat') {
+                navigate(`${basePath}/inbox/new`);
+              }
+            }}
+            items={[
+              { value: 'chat', label: 'Chat', icon: <MessageSquareText className="h-4 w-4" /> },
+              { value: 'govern', label: 'Govern', icon: <SlidersHorizontal className="h-4 w-4" /> },
+            ]}
+          />
         </div>
 
         <div className="mt-2 flex flex-nowrap items-center gap-2 min-w-0 max-[390px]:flex-wrap">
@@ -845,73 +847,6 @@ export function MobileHome({ opsDomain }: { opsDomain: OpsDomain }) {
                   <div className="mt-2 text-[11px] text-muted-foreground">
                     Workspace is part of the company switcher.
                   </div>
-                </div>
-              </div>
-            </motion.div>
-          </>
-        ) : null}
-      </AnimatePresence>
-
-      {/* Month picker sheet */}
-      <AnimatePresence>
-        {monthOpen ? (
-          <>
-            <motion.div
-              key="month-backdrop"
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
-              className="fixed inset-0 z-50 bg-black/20"
-              onClick={() => setMonthOpen(false)}
-            />
-            <motion.div
-              key="month-sheet"
-              initial={{ y: 40, opacity: 0 }}
-              animate={{ y: 0, opacity: 1 }}
-              exit={{ y: 40, opacity: 0 }}
-              transition={{ type: 'spring', stiffness: 320, damping: 32 }}
-              className="fixed inset-x-0 bottom-0 z-[60] overflow-hidden rounded-t-3xl border border-border bg-card shadow-2xl pb-[calc(env(safe-area-inset-bottom)+12px)]"
-            >
-              <div className="flex items-center justify-between border-b border-border px-4 py-4">
-                <div>
-                  <div className="text-sm font-bold">Month</div>
-                  <div className="text-xs text-muted-foreground">{monthLabel(monthKey)}</div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setMonthOpen(false)}
-                  className="rounded-xl border border-border bg-card p-2 hover:bg-secondary/60"
-                  aria-label="Close"
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              </div>
-              <div className="px-3 py-3">
-                <div className="grid grid-cols-3 gap-2">
-                  {Array.from({ length: 12 }).map((_, idx) => {
-                    const m = idx + 1;
-                    const d = new Date(monthScope.year, idx, 1);
-                    const label = d.toLocaleString(undefined, { month: 'short' });
-                    const active = monthScope.month === m;
-                    return (
-                      <button
-                        key={m}
-                        type="button"
-                        onClick={() => {
-                          setMonthScope({ year: monthScope.year, month: m });
-                          setMonthOpen(false);
-                        }}
-                        className={cn(
-                          'rounded-xl border px-2 py-3 text-xs font-bold transition-colors',
-                          active
-                            ? 'border-primary/25 bg-[hsl(var(--accent,28_30%_95%))] text-foreground'
-                            : 'border-border bg-card hover:bg-secondary/60 text-muted-foreground'
-                        )}
-                      >
-                        {label}
-                      </button>
-                    );
-                  })}
                 </div>
               </div>
             </motion.div>

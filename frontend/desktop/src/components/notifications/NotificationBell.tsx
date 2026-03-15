@@ -5,6 +5,15 @@ import { useLocation, useNavigate } from 'react-router-dom';
 import { cn } from '@/lib/utils';
 import { useBusiness } from '@/lib/business-context';
 import apiClient from '@/lib/api/client';
+import {
+  clearNotificationsViaCapability,
+  deleteNotificationViaCapability,
+  getUnreadNotificationCountViaCapability,
+  listNotificationsViaCapability,
+  markAllNotificationsReadViaCapability,
+  markNotificationReadViaCapability,
+  openNotificationViaCapability,
+} from '@/lib/api/notifications';
 import { AgentInputForm } from '../context/AgentInputForm';
 import { useAppDialog } from '@/components/ui/app-dialog';
 import { readOverlayState, writeOverlayState } from '@/lib/ui/popover-continuity';
@@ -106,6 +115,11 @@ export function NotificationBell({ onOpenTask }: NotificationBellProps) {
   const lastUnreadCountRef = useRef<number | null>(null);
   const lastNotifiedIdRef = useRef<string | null>(null);
   const { activeProfile } = useBusiness();
+  const currentOpsDomain = useMemo<'finance' | 'engineering' | 'growth'>(() => {
+    if (location.pathname.includes('/ops/engineering')) return 'engineering';
+    if (location.pathname.includes('/ops/growth')) return 'growth';
+    return 'finance';
+  }, [location.pathname]);
   const continuityKey = useMemo(
     () => `stimulir:popover:notification_bell:v1:${activeProfile?.id || 'none'}:${location.pathname}`,
     [activeProfile?.id, location.pathname]
@@ -187,13 +201,12 @@ export function NotificationBell({ onOpenTask }: NotificationBellProps) {
 
   const fetchUnreadCount = async () => {
     try {
-      const params: Record<string, string> = {};
-      if (activeProfile?.id) {
-        params.business_profile_id = activeProfile.id;
-      }
-      const response = await apiClient.get('/api/v1/notifications/unread-count', { params });
-
-      const nextCount = Number(response.data.count || 0);
+      const nextCount = activeProfile?.id
+        ? await getUnreadNotificationCountViaCapability({
+            businessProfileId: activeProfile.id,
+            opsDomain: currentOpsDomain,
+          })
+        : Number((await apiClient.get('/api/v1/notifications/unread-count')).data.count || 0);
       const prevCount = lastUnreadCountRef.current;
       lastUnreadCountRef.current = nextCount;
       setUnreadCount(nextCount);
@@ -201,8 +214,13 @@ export function NotificationBell({ onOpenTask }: NotificationBellProps) {
       // Desktop (Electron): show OS notification when unread increases and app is not visible.
       if (isElectron && prevCount !== null && nextCount > prevCount && document.visibilityState !== 'visible') {
         try {
-          const listResp = await apiClient.get('/api/v1/notifications/', { params: { ...params, limit: 1 } });
-          const newest = listResp?.data?.notifications?.[0];
+          const newest = activeProfile?.id
+            ? (await listNotificationsViaCapability({
+                businessProfileId: activeProfile.id,
+                opsDomain: currentOpsDomain,
+                limit: 1,
+              })).notifications?.[0]
+            : (await apiClient.get('/api/v1/notifications/', { params: { limit: 1 } }))?.data?.notifications?.[0];
           const newestId = newest?.id ? String(newest.id) : null;
           if (newestId && newestId !== lastNotifiedIdRef.current) {
             lastNotifiedIdRef.current = newestId;
@@ -229,13 +247,19 @@ export function NotificationBell({ onOpenTask }: NotificationBellProps) {
   const fetchNotifications = async () => {
     setLoading(true);
     try {
-      const params: Record<string, any> = { limit: 20 };
       if (activeProfile?.id) {
-        params.business_profile_id = activeProfile.id;
+        const response = await listNotificationsViaCapability({
+          businessProfileId: activeProfile.id,
+          opsDomain: currentOpsDomain,
+          limit: 20,
+        });
+        setNotifications(response.notifications as unknown as Notification[]);
+        setUnreadCount(response.unreadCount);
+      } else {
+        const response = await apiClient.get('/api/v1/notifications/', { params: { limit: 20 } });
+        setNotifications(response.data.notifications);
+        setUnreadCount(response.data.unread_count);
       }
-      const response = await apiClient.get('/api/v1/notifications/', { params });
-      setNotifications(response.data.notifications);
-      setUnreadCount(response.data.unread_count);
     } catch (error) {
       console.log('Failed to fetch notifications:', error);
     } finally {
@@ -245,7 +269,11 @@ export function NotificationBell({ onOpenTask }: NotificationBellProps) {
 
   const markAsRead = async (notificationId: string) => {
     try {
-      await apiClient.post(`/api/v1/notifications/${notificationId}/read`);
+      await markNotificationReadViaCapability({
+        notificationId,
+        businessProfileId: activeProfile?.id,
+        opsDomain: currentOpsDomain,
+      });
       setNotifications(prev =>
         prev.map(n => n.id === notificationId ? { ...n, is_read: true } : n)
       );
@@ -257,8 +285,12 @@ export function NotificationBell({ onOpenTask }: NotificationBellProps) {
 
   const openNotification = async (notification: Notification) => {
     try {
-      const resp = await apiClient.post(`/api/v1/notifications/${notification.id}/open`);
-      const deepLinkPath: string | undefined = resp?.data?.deep_link_path;
+      const result = await openNotificationViaCapability({
+        notificationId: notification.id,
+        businessProfileId: activeProfile?.id,
+        opsDomain: currentOpsDomain,
+      });
+      const deepLinkPath: string | undefined = result?.deep_link_path;
 
       const wasUnread = !notification.is_read;
       setNotifications(prev => prev.map(n => n.id === notification.id ? { ...n, is_read: true } : n));
@@ -274,11 +306,10 @@ export function NotificationBell({ onOpenTask }: NotificationBellProps) {
 
   const markAllAsRead = async () => {
     try {
-      const params: Record<string, string> = {};
-      if (activeProfile?.id) {
-        params.business_profile_id = activeProfile.id;
-      }
-      await apiClient.post('/api/v1/notifications/mark-all-read', null, { params });
+      await markAllNotificationsReadViaCapability({
+        businessProfileId: activeProfile?.id,
+        opsDomain: currentOpsDomain,
+      });
       setNotifications(prev => prev.map(n => ({ ...n, is_read: true })));
       setUnreadCount(0);
     } catch (error) {
@@ -289,7 +320,11 @@ export function NotificationBell({ onOpenTask }: NotificationBellProps) {
   const deleteNotification = async (notificationId: string, e: React.MouseEvent) => {
     e.stopPropagation(); // Prevent triggering the notification click
     try {
-      await apiClient.delete(`/api/v1/notifications/${notificationId}`);
+      await deleteNotificationViaCapability({
+        notificationId,
+        businessProfileId: activeProfile?.id,
+        opsDomain: currentOpsDomain,
+      });
       // Check if notification was unread before removing from state
       const wasUnread = notifications.find(n => n.id === notificationId)?.is_read === false;
       setNotifications(prev => prev.filter(n => n.id !== notificationId));
@@ -303,11 +338,10 @@ export function NotificationBell({ onOpenTask }: NotificationBellProps) {
 
   const clearAllNotifications = async () => {
     try {
-      const params: Record<string, string> = {};
-      if (activeProfile?.id) {
-        params.business_profile_id = activeProfile.id;
-      }
-      await apiClient.delete('/api/v1/notifications/clear-all', { params });
+      await clearNotificationsViaCapability({
+        businessProfileId: activeProfile?.id,
+        opsDomain: currentOpsDomain,
+      });
       setNotifications([]);
       setUnreadCount(0);
     } catch (error) {

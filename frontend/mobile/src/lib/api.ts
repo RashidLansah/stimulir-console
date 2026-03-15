@@ -444,6 +444,16 @@ async function authFetch(path: string, init?: RequestInit) {
   return res.json();
 }
 
+async function resolveCapabilityBusinessProfileId(explicit?: string | null): Promise<string | null> {
+  const provided = String(explicit || '').trim();
+  if (provided) return provided;
+  const { data } = await supabase.auth.getSession();
+  const selectedProfileId = String(
+    (await readSelectedBusinessProfileId(data.session?.user?.id || null)) || ''
+  ).trim();
+  return selectedProfileId || null;
+}
+
 export async function login(email: string, password: string) {
   const { error } = await supabase.auth.signInWithPassword({ email, password });
   if (error) throw error;
@@ -542,6 +552,8 @@ export async function getBankStatementJob(jobId: string): Promise<BankStatementJ
 
 export async function updateTaskDetails(params: {
   taskId: string;
+  businessProfileId?: string | null;
+  opsDomain?: CapabilityOpsDomain;
   summary?: string | null;
   amount?: number | null;
   currency?: string | null;
@@ -557,9 +569,27 @@ export async function updateTaskDetails(params: {
 }): Promise<Task> {
   const payload: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(params)) {
-    if (key === 'taskId') continue;
+    if (key === 'taskId' || key === 'businessProfileId' || key === 'opsDomain') continue;
     if (typeof value === 'undefined') continue;
     payload[key] = value;
+  }
+  if (params.businessProfileId) {
+    const response = await executeCapability({
+      key: 'update_task_details',
+      scope: {
+        businessProfileId: params.businessProfileId,
+        opsDomain: params.opsDomain || 'finance_ops',
+        mode: 'govern',
+        modeContext: 'task',
+        taskId: params.taskId,
+      },
+      args: {
+        taskId: params.taskId,
+        details: payload,
+      },
+      confirmed: true,
+    });
+    return response.result.data?.task as Task;
   }
   return authFetch(`/api/v1/tasks/${encodeURIComponent(params.taskId)}/details`, {
     method: 'PATCH',
@@ -720,6 +750,25 @@ export async function runGrowthExperiment(params: {
   experimentId: string;
   businessProfileId?: string;
 }): Promise<{ success: boolean; message: string; task_id?: string }> {
+  const businessProfileId = await resolveCapabilityBusinessProfileId(params.businessProfileId);
+  if (businessProfileId) {
+    const response = await executeCapability({
+      key: 'run_growth_experiment',
+      scope: {
+        businessProfileId,
+        opsDomain: 'growth_ops',
+        mode: 'govern',
+        modeContext: 'workspace',
+      },
+      args: { experimentId: params.experimentId },
+      confirmed: true,
+    });
+    return (response.result.data?.result || { success: true, message: 'Experiment queued.' }) as {
+      success: boolean;
+      message: string;
+      task_id?: string;
+    };
+  }
   const qs = new URLSearchParams();
   if (params.businessProfileId) qs.set('business_profile_id', params.businessProfileId);
   const suffix = qs.toString() ? `?${qs.toString()}` : '';
@@ -888,6 +937,27 @@ export async function runGrowthRadar(payload: {
   platforms?: string[];
   business_profile_id?: string;
 }): Promise<{ success: boolean; message: string }> {
+  const businessProfileId = await resolveCapabilityBusinessProfileId(payload.business_profile_id);
+  if (businessProfileId) {
+    const response = await executeCapability({
+      key: 'run_growth_radar',
+      scope: {
+        businessProfileId,
+        opsDomain: 'growth_ops',
+        mode: 'govern',
+        modeContext: 'workspace',
+      },
+      args: {
+        topicIds: payload.topic_ids || [],
+        platforms: payload.platforms || [],
+      },
+      confirmed: true,
+    });
+    return (response.result.data?.result || { success: true, message: 'Growth radar queued.' }) as {
+      success: boolean;
+      message: string;
+    };
+  }
   return authFetch('/api/v1/growth/radar/run', {
     method: 'POST',
     body: JSON.stringify(payload),
@@ -917,6 +987,7 @@ export async function analyzeGrowthSignals(signalIds: string[]): Promise<{
 
 export async function updateGrowthSignal(params: {
   id: string;
+  businessProfileId?: string | null;
   source?: string | null;
   source_url?: string | null;
   title?: string | null;
@@ -926,9 +997,23 @@ export async function updateGrowthSignal(params: {
 }): Promise<GrowthSignal> {
   const payload: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(params)) {
-    if (key === 'id') continue;
+    if (key === 'id' || key === 'businessProfileId') continue;
     if (typeof value === 'undefined') continue;
     payload[key] = value;
+  }
+  if (params.businessProfileId) {
+    const response = await executeCapability({
+      key: 'update_growth_signal',
+      scope: {
+        businessProfileId: params.businessProfileId,
+        opsDomain: 'growth_ops',
+        mode: 'govern',
+        modeContext: 'task',
+      },
+      args: { signalId: params.id, signal: payload },
+      confirmed: true,
+    });
+    return response.result.data?.signal as GrowthSignal;
   }
   return authFetch(`/api/v1/growth/signals/${encodeURIComponent(params.id)}`, {
     method: 'PUT',
@@ -942,6 +1027,7 @@ export async function getGrowthLead(id: string): Promise<GrowthLead> {
 
 export async function updateGrowthLead(params: {
   id: string;
+  businessProfileId?: string | null;
   email?: string | null;
   name?: string | null;
   linkedin_url?: string | null;
@@ -954,9 +1040,23 @@ export async function updateGrowthLead(params: {
 }): Promise<GrowthLead> {
   const payload: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(params)) {
-    if (key === 'id') continue;
+    if (key === 'id' || key === 'businessProfileId') continue;
     if (typeof value === 'undefined') continue;
     payload[key] = value;
+  }
+  if (params.businessProfileId) {
+    const response = await executeCapability({
+      key: 'update_growth_lead',
+      scope: {
+        businessProfileId: params.businessProfileId,
+        opsDomain: 'growth_ops',
+        mode: 'govern',
+        modeContext: 'task',
+      },
+      args: { leadId: params.id, lead: payload },
+      confirmed: true,
+    });
+    return response.result.data?.lead as GrowthLead;
   }
   return authFetch(`/api/v1/growth/leads/${encodeURIComponent(params.id)}`, {
     method: 'PUT',
@@ -964,14 +1064,42 @@ export async function updateGrowthLead(params: {
   });
 }
 
-export async function qualifyGrowthSignal(id: string): Promise<GrowthLead> {
+export async function qualifyGrowthSignal(id: string, businessProfileId?: string | null): Promise<GrowthLead> {
+  if (businessProfileId) {
+    const response = await executeCapability({
+      key: 'qualify_growth_signal',
+      scope: {
+        businessProfileId,
+        opsDomain: 'growth_ops',
+        mode: 'govern',
+        modeContext: 'task',
+      },
+      args: { signalId: id, lead: {} },
+      confirmed: true,
+    });
+    return response.result.data?.lead as GrowthLead;
+  }
   return authFetch(`/api/v1/growth/signals/${encodeURIComponent(id)}/qualify`, {
     method: 'POST',
     body: JSON.stringify({}),
   });
 }
 
-export async function dismissGrowthSignal(id: string, reason?: string): Promise<void> {
+export async function dismissGrowthSignal(id: string, reason?: string, businessProfileId?: string | null): Promise<void> {
+  if (businessProfileId) {
+    await executeCapability({
+      key: 'dismiss_growth_signal',
+      scope: {
+        businessProfileId,
+        opsDomain: 'growth_ops',
+        mode: 'govern',
+        modeContext: 'task',
+      },
+      args: { signalId: id, reason },
+      confirmed: true,
+    });
+    return;
+  }
   await authFetch(`/api/v1/growth/signals/${encodeURIComponent(id)}/dismiss`, {
     method: 'POST',
     body: JSON.stringify({ reason }),
@@ -980,9 +1108,28 @@ export async function dismissGrowthSignal(id: string, reason?: string): Promise<
 
 export async function updateGrowthLeadStage(params: {
   id: string;
+  businessProfileId?: string | null;
   stage: string;
   notes?: string;
 }): Promise<GrowthLead> {
+  if (params.businessProfileId) {
+    const response = await executeCapability({
+      key: 'update_growth_lead_stage',
+      scope: {
+        businessProfileId: params.businessProfileId,
+        opsDomain: 'growth_ops',
+        mode: 'govern',
+        modeContext: 'task',
+      },
+      args: {
+        leadId: params.id,
+        stage: params.stage,
+        notes: params.notes,
+      },
+      confirmed: true,
+    });
+    return response.result.data?.lead as GrowthLead;
+  }
   return authFetch(`/api/v1/growth/leads/${encodeURIComponent(params.id)}/stage`, {
     method: 'POST',
     body: JSON.stringify({
@@ -992,7 +1139,21 @@ export async function updateGrowthLeadStage(params: {
   });
 }
 
-export async function unqualifyGrowthLead(id: string): Promise<{ success: boolean; message: string }> {
+export async function unqualifyGrowthLead(id: string, businessProfileId?: string | null): Promise<{ success: boolean; message: string }> {
+  if (businessProfileId) {
+    const response = await executeCapability({
+      key: 'unqualify_growth_lead',
+      scope: {
+        businessProfileId,
+        opsDomain: 'growth_ops',
+        mode: 'govern',
+        modeContext: 'task',
+      },
+      args: { leadId: id },
+      confirmed: true,
+    });
+    return (response.result.data?.result || { success: true }) as { success: boolean; message: string };
+  }
   return authFetch(`/api/v1/growth/leads/${encodeURIComponent(id)}/unqualify`, {
     method: 'POST',
     body: JSON.stringify({}),
@@ -1011,6 +1172,96 @@ export async function updateTaskStatus(params: {
   return authFetch(`/api/v1/tasks/${encodeURIComponent(params.taskId)}` , {
     method: 'PUT',
     body: JSON.stringify(payload),
+  });
+}
+
+export type CapabilityOpsDomain = 'finance_ops' | 'growth_ops' | 'engineering_ops';
+export type CapabilityMode = 'chat' | 'govern';
+export type CapabilityModeContext = 'workspace' | 'task' | 'swipe' | 'list' | 'board' | 'setup';
+
+export type CapabilityScope = {
+  businessProfileId?: string | null;
+  opsDomain: CapabilityOpsDomain;
+  monthKey?: string | null;
+  taskId?: string | null;
+  topicId?: string | null;
+  sessionId?: string | null;
+  mode: CapabilityMode;
+  modeContext?: CapabilityModeContext | null;
+  filters?: {
+    statuses?: string[];
+    assignee?: string[];
+    taskTypes?: string[];
+    search?: string | null;
+  };
+};
+
+export type ExtAppCard = {
+  cardId: string;
+  type:
+    | 'business_profile_confirm'
+    | 'plan_selection'
+    | 'integration_connect'
+    | 'domain_preferences'
+    | 'enter_workspace'
+    | 'pending_confirmation';
+  status: 'pending' | 'in_progress' | 'complete' | 'failed' | 'dismissed';
+  title: string;
+  payload: Record<string, unknown>;
+  resumeToken?: string | null;
+  requiresConfirmation?: boolean | null;
+};
+
+export type CapabilityExecuteResponse = {
+  invocationId: string;
+  result: {
+    success: boolean;
+    data?: Record<string, any>;
+    uiActions?: Array<{
+      type: 'navigate' | 'refresh' | 'toast';
+      path?: string | null;
+      targets?: string[] | null;
+      tone?: 'info' | 'success' | 'warning' | 'error' | null;
+      message?: string | null;
+    }>;
+    cards?: ExtAppCard[];
+    requiresConfirmation?: {
+      invocationId: string;
+      title: string;
+      message: string;
+    } | null;
+    auditId?: string | null;
+    error?: string | null;
+  };
+};
+
+export async function executeCapability(params: {
+  key: string;
+  scope: CapabilityScope;
+  args?: Record<string, unknown>;
+  confirmed?: boolean;
+}): Promise<CapabilityExecuteResponse> {
+  return authFetch('/api/v1/capabilities/execute', {
+    method: 'POST',
+    body: JSON.stringify({
+      key: params.key,
+      scope: params.scope,
+      args: params.args || {},
+      confirmed: Boolean(params.confirmed),
+    }),
+  });
+}
+
+export async function confirmCapability(params: {
+  invocationId: string;
+  scope: CapabilityScope;
+}): Promise<CapabilityExecuteResponse> {
+  return authFetch('/api/v1/capabilities/confirm', {
+    method: 'POST',
+    body: JSON.stringify({
+      invocationId: params.invocationId,
+      scope: params.scope,
+    }),
   });
 }
 
@@ -1105,6 +1356,25 @@ export async function fetchNotifications(params?: {
   limit?: number;
   offset?: number;
 }): Promise<NotificationItem[]> {
+  const businessProfileId = await resolveCapabilityBusinessProfileId(params?.businessProfileId);
+  if (businessProfileId) {
+    const response = await executeCapability({
+      key: 'list_notifications',
+      scope: {
+        businessProfileId,
+        opsDomain: 'finance_ops',
+        mode: 'govern',
+        modeContext: 'workspace',
+      },
+      args: {
+        limit: params?.limit ?? 30,
+        offset: params?.offset ?? 0,
+        unreadOnly: params?.unreadOnly ?? false,
+      },
+      confirmed: true,
+    });
+    return (response.result.data?.notifications || []) as NotificationItem[];
+  }
   const qs = new URLSearchParams({
     limit: String(params?.limit ?? 30),
     offset: String(params?.offset ?? 0),
@@ -1116,6 +1386,21 @@ export async function fetchNotifications(params?: {
 }
 
 export async function markNotificationRead(notificationId: string): Promise<void> {
+  const businessProfileId = await resolveCapabilityBusinessProfileId();
+  if (businessProfileId) {
+    await executeCapability({
+      key: 'mark_notification_read',
+      scope: {
+        businessProfileId,
+        opsDomain: 'finance_ops',
+        mode: 'govern',
+        modeContext: 'workspace',
+      },
+      args: { notificationId },
+      confirmed: true,
+    });
+    return;
+  }
   await authFetch(`/api/v1/notifications/${notificationId}/read`, {
     method: 'POST',
   });
@@ -1124,6 +1409,24 @@ export async function markNotificationRead(notificationId: string): Promise<void
 export async function openNotification(
   notificationId: string
 ): Promise<{ deep_link_path: string; continuation_context: any }> {
+  const businessProfileId = await resolveCapabilityBusinessProfileId();
+  if (businessProfileId) {
+    const response = await executeCapability({
+      key: 'open_notification',
+      scope: {
+        businessProfileId,
+        opsDomain: 'finance_ops',
+        mode: 'govern',
+        modeContext: 'workspace',
+      },
+      args: { notificationId },
+      confirmed: true,
+    });
+    return (response.result.data?.result || {
+      deep_link_path: '',
+      continuation_context: {},
+    }) as { deep_link_path: string; continuation_context: any };
+  }
   return authFetch(`/api/v1/notifications/${notificationId}/open`, {
     method: 'POST',
   });
@@ -1143,6 +1446,23 @@ export async function fetchIntegrations(params?: {
   businessProfileId?: string;
   scope?: 'mine' | 'business';
 }): Promise<IntegrationConnection[]> {
+  const businessProfileId = await resolveCapabilityBusinessProfileId(params?.businessProfileId);
+  if (businessProfileId) {
+    const response = await executeCapability({
+      key: 'list_integrations',
+      scope: {
+        businessProfileId,
+        opsDomain: 'finance_ops',
+        mode: 'govern',
+        modeContext: 'workspace',
+      },
+      args: {
+        scope: params?.scope || 'mine',
+      },
+      confirmed: true,
+    });
+    return (response.result.data?.integrations || []) as IntegrationConnection[];
+  }
   const qs = new URLSearchParams();
   if (params?.businessProfileId) {
     qs.set('business_profile_id', params.businessProfileId);
@@ -1156,6 +1476,23 @@ export async function fetchFinanceOAuthConnections(params: {
   businessProfileId: string;
   provider?: 'attio' | 'stripe';
 }): Promise<FinanceOAuthConnection[]> {
+  const businessProfileId = await resolveCapabilityBusinessProfileId(params.businessProfileId);
+  if (businessProfileId) {
+    const response = await executeCapability({
+      key: 'list_finance_oauth_connections',
+      scope: {
+        businessProfileId,
+        opsDomain: 'finance_ops',
+        mode: 'govern',
+        modeContext: 'workspace',
+      },
+      args: {
+        provider: params.provider,
+      },
+      confirmed: true,
+    });
+    return (response.result.data?.connections || []) as FinanceOAuthConnection[];
+  }
   const qs = new URLSearchParams();
   if (params.provider) qs.set('provider', params.provider);
   const suffix = qs.toString() ? `?${qs.toString()}` : '';
@@ -1167,6 +1504,27 @@ export async function startFinanceOAuth(params: {
   provider: 'attio' | 'stripe';
   redirectUri?: string;
 }): Promise<{ auth_url: string; state: string }> {
+  const businessProfileId = await resolveCapabilityBusinessProfileId(params.businessProfileId);
+  if (businessProfileId) {
+    const response = await executeCapability({
+      key: 'connect_integration',
+      scope: {
+        businessProfileId,
+        opsDomain: 'finance_ops',
+        mode: 'govern',
+        modeContext: 'workspace',
+      },
+      args: {
+        provider: params.provider,
+        redirectUri: params.redirectUri,
+      },
+      confirmed: true,
+    });
+    return {
+      auth_url: String(response.result.data?.authUrl || ''),
+      state: '',
+    };
+  }
   return authFetch(`/api/v1/finance-oauth/${encodeURIComponent(params.businessProfileId)}/${encodeURIComponent(params.provider)}/start`, {
     method: 'POST',
     body: JSON.stringify({
@@ -1179,6 +1537,21 @@ export async function disconnectFinanceOAuth(params: {
   businessProfileId: string;
   provider: 'attio' | 'stripe';
 }): Promise<FinanceOAuthConnection> {
+  const businessProfileId = await resolveCapabilityBusinessProfileId(params.businessProfileId);
+  if (businessProfileId) {
+    const response = await executeCapability({
+      key: 'disconnect_integration',
+      scope: {
+        businessProfileId,
+        opsDomain: 'finance_ops',
+        mode: 'govern',
+        modeContext: 'workspace',
+      },
+      args: { provider: params.provider },
+      confirmed: true,
+    });
+    return (response.result.data?.connection || {}) as FinanceOAuthConnection;
+  }
   return authFetch(`/api/v1/finance-oauth/${encodeURIComponent(params.businessProfileId)}/connections/${encodeURIComponent(params.provider)}`, {
     method: 'DELETE',
   });
@@ -1189,6 +1562,27 @@ export async function connectIntegration(params: {
   businessProfileId: string;
   redirectUri?: string;
 }): Promise<{ auth_url: string; connection_id: string }> {
+  const businessProfileId = await resolveCapabilityBusinessProfileId(params.businessProfileId);
+  if (businessProfileId) {
+    const response = await executeCapability({
+      key: 'connect_integration',
+      scope: {
+        businessProfileId,
+        opsDomain: 'finance_ops',
+        mode: 'govern',
+        modeContext: 'workspace',
+      },
+      args: {
+        provider: params.provider,
+        redirectUri: params.redirectUri,
+      },
+      confirmed: true,
+    });
+    return {
+      auth_url: String(response.result.data?.authUrl || ''),
+      connection_id: String(response.result.data?.connectionId || ''),
+    };
+  }
   return authFetch('/api/v1/integrations/connect', {
     method: 'POST',
     body: JSON.stringify({
@@ -1221,6 +1615,25 @@ export async function startMailOAuth(params: {
   businessProfileId: string;
   referrerUrl?: string;
 }): Promise<{ authorization_url?: string; auth_url?: string }> {
+  const businessProfileId = await resolveCapabilityBusinessProfileId(params.businessProfileId);
+  if (businessProfileId) {
+    const response = await executeCapability({
+      key: 'connect_mail_oauth',
+      scope: {
+        businessProfileId,
+        opsDomain: 'finance_ops',
+        mode: 'govern',
+        modeContext: 'workspace',
+      },
+      args: {
+        provider: params.provider,
+        referrerUrl: params.referrerUrl,
+      },
+      confirmed: true,
+    });
+    const authUrl = String(response.result.data?.authUrl || '');
+    return { authorization_url: authUrl, auth_url: authUrl };
+  }
   return authFetch(`/api/v1/tool-mail/oauth/${encodeURIComponent(params.provider)}/authorize-url`, {
     method: 'POST',
     body: JSON.stringify({
@@ -1240,6 +1653,29 @@ export async function fetchMailOAuthStatus(params: {
   owner_email?: string | null;
   ownership_scope?: 'user' | 'business' | string;
 }> {
+  const businessProfileId = await resolveCapabilityBusinessProfileId(params.businessProfileId);
+  if (businessProfileId) {
+    const response = await executeCapability({
+      key: 'get_mail_oauth_status',
+      scope: {
+        businessProfileId,
+        opsDomain: 'finance_ops',
+        mode: 'govern',
+        modeContext: 'workspace',
+      },
+      args: {
+        provider: params.provider,
+      },
+      confirmed: true,
+    });
+    return (response.result.data?.status || {}) as {
+      status: string;
+      connected_email?: string | null;
+      owner_user_id?: string | null;
+      owner_email?: string | null;
+      ownership_scope?: 'user' | 'business' | string;
+    };
+  }
   const qs = new URLSearchParams({
     business_profile_id: params.businessProfileId,
   });
@@ -1250,6 +1686,21 @@ export async function disconnectMailOAuth(params: {
   provider: 'gmail' | 'outlook';
   businessProfileId: string;
 }): Promise<{ disconnected: boolean }> {
+  const businessProfileId = await resolveCapabilityBusinessProfileId(params.businessProfileId);
+  if (businessProfileId) {
+    await executeCapability({
+      key: 'disconnect_mail_oauth',
+      scope: {
+        businessProfileId,
+        opsDomain: 'finance_ops',
+        mode: 'govern',
+        modeContext: 'workspace',
+      },
+      args: { provider: params.provider },
+      confirmed: true,
+    });
+    return { disconnected: true };
+  }
   return authFetch(`/api/v1/tool-mail/oauth/${encodeURIComponent(params.provider)}/disconnect`, {
     method: 'POST',
     body: JSON.stringify({
@@ -1325,6 +1776,25 @@ export async function resyncIntegration(
   connectionId: string,
   payload?: { month?: string; sync_types?: string[] }
 ): Promise<{ message?: string; sync_id?: string }> {
+  const businessProfileId = await resolveCapabilityBusinessProfileId();
+  if (businessProfileId) {
+    const response = await executeCapability({
+      key: 'resync_integration',
+      scope: {
+        businessProfileId,
+        opsDomain: 'finance_ops',
+        mode: 'govern',
+        modeContext: 'workspace',
+      },
+      args: {
+        integrationId: connectionId,
+        month: payload?.month,
+        syncTypes: payload?.sync_types,
+      },
+      confirmed: true,
+    });
+    return (response.result.data?.result || {}) as { message?: string; sync_id?: string };
+  }
   const body: Record<string, unknown> = {};
   if (payload?.month) body.month = payload.month;
   if (Array.isArray(payload?.sync_types) && payload?.sync_types.length > 0) {
@@ -1342,6 +1812,24 @@ export async function updateIntegration(
     sync_frequency?: 'manual' | 'weekly' | 'twice_weekly' | string;
   }
 ): Promise<{ message?: string }> {
+  const businessProfileId = await resolveCapabilityBusinessProfileId();
+  if (businessProfileId) {
+    const response = await executeCapability({
+      key: 'update_integration_settings',
+      scope: {
+        businessProfileId,
+        opsDomain: 'finance_ops',
+        mode: 'govern',
+        modeContext: 'workspace',
+      },
+      args: {
+        integrationId: connectionId,
+        syncFrequency: payload.sync_frequency,
+      },
+      confirmed: true,
+    });
+    return (response.result.data?.connection || {}) as { message?: string };
+  }
   return authFetch(`/api/v1/integrations/${encodeURIComponent(connectionId)}`, {
     method: 'PATCH',
     body: JSON.stringify(payload),
@@ -1360,6 +1848,29 @@ export async function extendTrueLayerIntegration(
   auth_url?: string | null;
   consent_expires_at?: string | null;
 }> {
+  const businessProfileId = await resolveCapabilityBusinessProfileId();
+  if (businessProfileId) {
+    const response = await executeCapability({
+      key: 'renew_integration_consent',
+      scope: {
+        businessProfileId,
+        opsDomain: 'finance_ops',
+        mode: 'govern',
+        modeContext: 'workspace',
+      },
+      args: {
+        integrationId: connectionId,
+        redirectUri: payload?.redirect_uri,
+        consentConfirmed: payload?.consent_confirmed ?? true,
+      },
+      confirmed: true,
+    });
+    return {
+      status: String(response.result.data?.status || ''),
+      connection_id: String(response.result.data?.connectionId || '') || undefined,
+      auth_url: (response.result.data?.authUrl as string | null | undefined) ?? null,
+    };
+  }
   return authFetch(`/api/v1/integrations/${encodeURIComponent(connectionId)}/extend`, {
     method: 'POST',
     body: JSON.stringify({
@@ -1370,6 +1881,21 @@ export async function extendTrueLayerIntegration(
 }
 
 export async function disconnectIntegration(connectionId: string): Promise<void> {
+  const businessProfileId = await resolveCapabilityBusinessProfileId();
+  if (businessProfileId) {
+    await executeCapability({
+      key: 'disconnect_integration',
+      scope: {
+        businessProfileId,
+        opsDomain: 'finance_ops',
+        mode: 'govern',
+        modeContext: 'workspace',
+      },
+      args: { integrationId: connectionId },
+      confirmed: true,
+    });
+    return;
+  }
   await authFetch(`/api/v1/integrations/${encodeURIComponent(connectionId)}`, {
     method: 'DELETE',
   });
@@ -1589,6 +2115,27 @@ export async function fetchBillingCustomer(params?: {
 }
 
 export async function billingCheckout(request: BillingCheckoutRequest): Promise<BillingActionResponse> {
+  const businessProfileId = await resolveCapabilityBusinessProfileId(request.business_profile_id);
+  if (businessProfileId) {
+    const response = await executeCapability({
+      key: 'select_plan',
+      scope: {
+        businessProfileId,
+        opsDomain: 'finance_ops',
+        mode: 'govern',
+        modeContext: 'workspace',
+      },
+      args: {
+        productId: request.product_id,
+        productIds: request.product_ids,
+        successUrl: request.success_url,
+        checkout: true,
+        options: request.options,
+      },
+      confirmed: true,
+    });
+    return (response.result.data || { url: null, data: {} }) as BillingActionResponse;
+  }
   return authFetch('/api/v1/billing/checkout', {
     method: 'POST',
     body: JSON.stringify(request),
@@ -1596,6 +2143,26 @@ export async function billingCheckout(request: BillingCheckoutRequest): Promise<
 }
 
 export async function billingAttach(request: BillingAttachRequest): Promise<BillingActionResponse> {
+  const businessProfileId = await resolveCapabilityBusinessProfileId(request.business_profile_id);
+  if (businessProfileId) {
+    const response = await executeCapability({
+      key: 'select_plan',
+      scope: {
+        businessProfileId,
+        opsDomain: 'finance_ops',
+        mode: 'govern',
+        modeContext: 'workspace',
+      },
+      args: {
+        productId: request.product_id,
+        productIds: request.product_ids,
+        checkout: false,
+        options: request.options,
+      },
+      confirmed: true,
+    });
+    return (response.result.data || { url: null, data: {} }) as BillingActionResponse;
+  }
   return authFetch('/api/v1/billing/attach', {
     method: 'POST',
     body: JSON.stringify(request),
@@ -1603,6 +2170,24 @@ export async function billingAttach(request: BillingAttachRequest): Promise<Bill
 }
 
 export async function billingCancel(request: BillingCancelRequest): Promise<BillingActionResponse> {
+  const businessProfileId = await resolveCapabilityBusinessProfileId(request.business_profile_id);
+  if (businessProfileId) {
+    const response = await executeCapability({
+      key: 'cancel_plan',
+      scope: {
+        businessProfileId,
+        opsDomain: 'finance_ops',
+        mode: 'govern',
+        modeContext: 'workspace',
+      },
+      args: {
+        productId: request.product_id,
+        cancelImmediately: request.cancel_immediately,
+      },
+      confirmed: true,
+    });
+    return (response.result.data || { url: null, data: {} }) as BillingActionResponse;
+  }
   return authFetch('/api/v1/billing/cancel', {
     method: 'POST',
     body: JSON.stringify(request),
@@ -1610,6 +2195,26 @@ export async function billingCancel(request: BillingCancelRequest): Promise<Bill
 }
 
 export async function openBillingPortal(request: BillingPortalRequest): Promise<BillingPortalResponse> {
+  const businessProfileId = await resolveCapabilityBusinessProfileId(request.business_profile_id);
+  if (businessProfileId) {
+    const response = await executeCapability({
+      key: 'open_billing_portal',
+      scope: {
+        businessProfileId,
+        opsDomain: 'finance_ops',
+        mode: 'govern',
+        modeContext: 'workspace',
+      },
+      args: {
+        returnUrl: request.return_url,
+      },
+      confirmed: true,
+    });
+    return {
+      customer_id: String(response.result.data?.customerId || ''),
+      url: String(response.result.data?.url || ''),
+    };
+  }
   return authFetch('/api/v1/billing/portal', {
     method: 'POST',
     body: JSON.stringify(request),
@@ -1722,6 +2327,28 @@ export async function updateBusinessProfile(
   profileId: string,
   payload: Partial<BusinessProfileMutation>
 ): Promise<BusinessProfile> {
+  const businessProfileId = await resolveCapabilityBusinessProfileId(profileId);
+  if (businessProfileId) {
+    const response = await executeCapability({
+      key: 'update_business_profile',
+      scope: {
+        businessProfileId,
+        opsDomain: 'finance_ops',
+        mode: 'govern',
+        modeContext: 'workspace',
+      },
+      args: {
+        profileId,
+        name: payload.name,
+        industry: payload.industry,
+        metadata: payload.metadata,
+        vendorPatterns: payload.vendor_patterns,
+        approvalWorkflows: payload.approval_workflows,
+      },
+      confirmed: true,
+    });
+    return (response.result.data?.businessProfile || {}) as BusinessProfile;
+  }
   return authFetch(`/api/v1/business-profiles/${encodeURIComponent(profileId)}`, {
     method: 'PUT',
     body: JSON.stringify(payload),

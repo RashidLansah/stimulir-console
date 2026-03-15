@@ -189,7 +189,10 @@ class PromptAssembly:
 
         # ── 4. Output hygiene ─────────────────────────────────────────────
         parts.append(OUTPUT_HYGIENE)
-        parts.append(TOOL_INTENT_SCHEMA)
+        # Planner/tool-intent contracts should not be injected into the
+        # user-facing response lane. When we need a dedicated planner turn, it
+        # should get its own prompt path rather than sharing the main chat
+        # assembly used for visible assistant responses.
 
         # ── 5. Runtime context ────────────────────────────────────────────
         ctx = runtime_context or {}

@@ -378,6 +378,7 @@ async def _build_engineering_assembled_prompt(
     business_profile_id: str,
     context: Optional[Dict[str, Any]] = None,
     persona_selection: PersonaSelection,
+    current_user: dict[str, Any],
     profile_name: Optional[str] = None,
     profile_industry: Optional[str] = None,
 ) -> str:
@@ -584,6 +585,7 @@ async def engineering_chat(
             business_profile_id=str(scope.business_profile_id),
             context=ctx,
             persona_selection=persona_selection,
+            current_user=current_user,
             profile_name=str(profile.name or ""),
             profile_industry=str(profile.industry or ""),
         )
@@ -784,6 +786,7 @@ async def engineering_chat_stream(
         business_profile_id=str(scope.business_profile_id),
         context=ctx,
         persona_selection=persona_selection,
+        current_user=current_user,
         profile_name=str(profile.name or ""),
         profile_industry=str(profile.industry or ""),
     )
@@ -899,6 +902,7 @@ async def _engineering_chat_stream_impl(
         business_profile_id=str(business_profile_id),
         context=ctx,
         persona_selection=persona_selection,
+        current_user=current_user,
         profile_name=str(profile.name or ""),
         profile_industry=str(profile.industry or ""),
     )

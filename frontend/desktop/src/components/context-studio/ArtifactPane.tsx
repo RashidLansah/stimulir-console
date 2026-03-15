@@ -104,12 +104,54 @@ function normalizeArtifactActionControl(
 }
 
 function HtmlArtifactFrame({ content, title }: { content: string; title: string }) {
+  const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const [frameHeight, setFrameHeight] = useState(420);
+
+  useEffect(() => {
+    const iframe = iframeRef.current;
+    if (!iframe) return;
+
+    let resizeTimer: number | null = null;
+
+    const updateHeight = () => {
+      try {
+        const doc = iframe.contentDocument;
+        if (!doc) return;
+        const bodyHeight = doc.body ? doc.body.scrollHeight : 0;
+        const rootHeight = doc.documentElement ? doc.documentElement.scrollHeight : 0;
+        const nextHeight = Math.max(420, bodyHeight, rootHeight);
+        setFrameHeight(nextHeight);
+      } catch {
+        setFrameHeight(420);
+      }
+    };
+
+    const handleLoad = () => {
+      updateHeight();
+      if (resizeTimer) {
+        window.clearTimeout(resizeTimer);
+      }
+      resizeTimer = window.setTimeout(updateHeight, 120);
+    };
+
+    iframe.addEventListener('load', handleLoad);
+    handleLoad();
+
+    return () => {
+      iframe.removeEventListener('load', handleLoad);
+      if (resizeTimer) {
+        window.clearTimeout(resizeTimer);
+      }
+    };
+  }, [content]);
+
   return (
     <iframe
+      ref={iframeRef}
       srcDoc={content}
       sandbox="allow-same-origin allow-popups"
-      className="h-full min-h-[420px] w-full rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))]"
-      style={{ display: 'block' }}
+      className="w-full rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))]"
+      style={{ display: 'block', height: `${frameHeight}px` }}
       scrolling="auto"
       title={title}
     />
@@ -168,6 +210,13 @@ export function ArtifactContent({
     () => validateEditableArtifactDraft(artifact.type, draftContent),
     [artifact.type, draftContent]
   );
+  const previewValidationErrorHidden =
+    supportsSourceEditing &&
+    !isEditingSource &&
+    saveState === 'error' &&
+    saveError === draftValidation.message;
+  const effectiveSaveState = previewValidationErrorHidden ? 'idle' : saveState;
+  const effectiveSaveError = previewValidationErrorHidden ? null : saveError;
   const normalizedMarkdownContent = useMemo(
     () => normalizeMarkdownForDisplay(normalizeArtifactContentForType('text/markdown', previewArtifact.content || '')),
     [previewArtifact.content]
@@ -217,8 +266,10 @@ export function ArtifactContent({
     }
 
     if (!draftValidation.valid) {
-      setSaveState('error');
-      setSaveError(draftValidation.message);
+      if (isEditingSource) {
+        setSaveState('error');
+        setSaveError(draftValidation.message);
+      }
       return;
     }
 
@@ -247,7 +298,15 @@ export function ArtifactContent({
         window.clearTimeout(saveTimerRef.current);
       }
     };
-  }, [artifact, draftContent, draftValidation, lastSavedDraftContent, onSaveArtifact, saveState, supportsSourceEditing]);
+  }, [artifact, draftContent, draftValidation, isEditingSource, lastSavedDraftContent, onSaveArtifact, saveState, supportsSourceEditing]);
+
+  useEffect(() => {
+    if (!supportsSourceEditing) return;
+    if (!isEditingSource && draftValidation.valid && saveState === 'error' && saveError === draftValidation.message) {
+      setSaveState('idle');
+      setSaveError(null);
+    }
+  }, [draftValidation, isEditingSource, saveError, saveState, supportsSourceEditing]);
 
   if (showSource) {
     return (
@@ -299,7 +358,7 @@ export function ArtifactContent({
     <div
       className={
         rendersHtmlIframe
-          ? "h-full min-w-0 bg-[hsl(var(--chat-bg,30_25%_98%))] p-3"
+          ? "min-h-full h-full min-w-0 bg-[hsl(var(--chat-bg,30_25%_98%))] p-3"
           : "min-h-full min-w-0 bg-[hsl(var(--chat-bg,30_25%_98%))] p-4"
       }
     >
@@ -317,17 +376,17 @@ export function ArtifactContent({
             <div className="flex items-center gap-3">
               <p
                 className={
-                  saveState === 'error'
+                  effectiveSaveState === 'error'
                     ? 'text-xs text-red-600'
                     : 'text-xs text-[hsl(var(--chat-muted,30_10%_55%))]'
                 }
               >
-                {saveState === 'saving'
+                {effectiveSaveState === 'saving'
                   ? 'Auto-saving changes...'
-                  : saveState === 'saved'
+                  : effectiveSaveState === 'saved'
                   ? 'Changes auto-saved.'
-                  : saveState === 'error'
-                  ? saveError || 'Failed to auto-save artifact.'
+                  : effectiveSaveState === 'error'
+                  ? effectiveSaveError || 'Failed to auto-save artifact.'
                   : 'Ready to edit.'}
               </p>
               <button
@@ -1069,12 +1128,6 @@ export function ArtifactPane({
     content: selectedRevision?.content ?? artifact.content,
     updatedAt: selectedRevision?.updatedAt ?? artifact.updatedAt,
   };
-  const usesIframeScroll =
-    !showSource &&
-    displayedArtifact.status !== 'streaming' &&
-    displayedArtifact.type === 'text/html' &&
-    !looksLikeMarkdownInHtml(displayedArtifact.content || '');
-
   const revisionOptions = [...revisions].sort((a, b) => b.version - a.version);
   const copyButtonLabel = copyStatus === 'done' ? 'Copied' : copyStatus === 'error' ? 'Copy failed' : 'Copy';
   const downloadButtonLabel =
@@ -1462,11 +1515,7 @@ export function ArtifactPane({
 
       {/* Content */}
       <div
-        className={
-          usesIframeScroll
-            ? "min-h-0 flex-1 overflow-x-hidden overflow-y-hidden bg-[hsl(var(--chat-bg,30_25%_98%))]"
-            : "min-h-0 flex-1 overflow-y-auto overflow-x-hidden bg-[hsl(var(--chat-bg,30_25%_98%))]"
-        }
+        className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden bg-[hsl(var(--chat-bg,30_25%_98%))]"
       >
         <div ref={artifactRenderRef}>
           <ArtifactContent

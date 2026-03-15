@@ -19,6 +19,7 @@ from app.services.bookkeeper_worker import (
     _classify_blocked_reason,
     _compute_context_quality,
     _resolve_reconciliation_step_name,
+    _select_bookkeeper_retry_model,
     decide_xero_login_policy,
 )
 from app.services import bookkeeper_worker as bw
@@ -289,6 +290,7 @@ async def test_execute_prefers_takeover_storage_state_over_cookie_fallback(monke
 
     async def _fake_execute(*, storage_state: dict, **kwargs):
         seen["execute_storage_state"] = storage_state
+        seen["execute_model"] = kwargs.get("model")
         return {
             "success": True,
             "result": {"reconciled": True, "amount_reconciled": "18.56", "method": "match"},
@@ -314,6 +316,25 @@ async def test_execute_prefers_takeover_storage_state_over_cookie_fallback(monke
 
     assert out["success"] is True
     assert out["bookkeeper_auth_handoff_source"] == "storage_state"
+    assert seen["execute_model"] == "MiniMaxAI/MiniMax-M2.1"
     assert fallback_context_mock.await_count == 0
     assert isinstance(seen["probe_storage_state"].get("origins"), list)
     assert isinstance(seen["execute_storage_state"].get("origins"), list)
+
+
+def test_retry_model_selection_uses_primary_before_tail_retries(monkeypatch):
+    monkeypatch.setattr(bw.settings, "BOOKKEEPER_RETRY_PRIMARY_MODEL", "MiniMaxAI/MiniMax-M2.1")
+    monkeypatch.setattr(bw.settings, "BOOKKEEPER_RETRY_SECONDARY_MODEL", "zai-org/GLM-4.7-FP8")
+    monkeypatch.setattr(bw.settings, "BOOKKEEPER_RETRY_SECONDARY_START_ATTEMPT", 5)
+
+    selected = _select_bookkeeper_retry_model({"attempt_count": 4}, phase="execute")
+    assert selected == "MiniMaxAI/MiniMax-M2.1"
+
+
+def test_retry_model_selection_switches_to_secondary_on_tail_retries(monkeypatch):
+    monkeypatch.setattr(bw.settings, "BOOKKEEPER_RETRY_PRIMARY_MODEL", "MiniMaxAI/MiniMax-M2.1")
+    monkeypatch.setattr(bw.settings, "BOOKKEEPER_RETRY_SECONDARY_MODEL", "zai-org/GLM-4.7-FP8")
+    monkeypatch.setattr(bw.settings, "BOOKKEEPER_RETRY_SECONDARY_START_ATTEMPT", 5)
+
+    selected = _select_bookkeeper_retry_model({"attempt_count": 5}, phase="execute")
+    assert selected == "zai-org/GLM-4.7-FP8"

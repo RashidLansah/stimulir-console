@@ -4,6 +4,7 @@ import Svg, { Circle, Line, Path, Polyline, Rect } from 'react-native-svg';
 
 export type IconName =
   | 'arrow-left'
+  | 'bot'
   | 'building-2'
   | 'board'
   | 'camera'
@@ -117,6 +118,21 @@ export function Icon({
           <Path d="M4.925 19.067a10 10 0 0 1 0-14.134" {...common} />
           <Path d="M7.753 16.239a6 6 0 0 1 0-8.478" {...common} />
           <Circle cx="12" cy="12" r="2" {...common} />
+        </>
+      ) : null}
+
+      {name === 'bot' ? (
+        <>
+          <Rect x="7" y="8" width="10" height="10" rx="2" {...common} />
+          <Path d="M12 4v4" {...common} />
+          <Path d="M9 8V6h6v2" {...common} />
+          <Circle cx="10" cy="12" r="1" fill={color} stroke="none" />
+          <Circle cx="14" cy="12" r="1" fill={color} stroke="none" />
+          <Path d="M10 15h4" {...common} />
+          <Path d="M7 12H5" {...common} />
+          <Path d="M19 12h-2" {...common} />
+          <Path d="M10 18v2" {...common} />
+          <Path d="M14 18v2" {...common} />
         </>
       ) : null}
 

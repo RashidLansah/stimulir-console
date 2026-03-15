@@ -215,6 +215,23 @@ export const simpleChatApi = {
       const decoder = new TextDecoder();
       const sseState = createSseParseState();
 
+      const extractCompletedText = (data: Record<string, any>): string => {
+        const direct = typeof data.content === 'string' ? data.content : '';
+        if (direct.trim()) return direct;
+
+        const item = data?.data?.item || data?.item;
+        const contentItems = Array.isArray(item?.content) ? item.content : [];
+        const textParts = contentItems
+          .map((part: Record<string, any>) => {
+            if (typeof part?.text === 'string') return part.text;
+            if (typeof part?.content === 'string') return part.content;
+            return '';
+          })
+          .filter((part: string) => part.length > 0);
+
+        return textParts.join('');
+      };
+
       const dispatchDataLine = (dataStr: string, eventName?: string): SseDispatchResult => {
         if (dataStr.trim() === '[DONE]') {
           onDone();
@@ -239,6 +256,14 @@ export const simpleChatApi = {
           if (data.type === 'done') {
             onDone();
             return 'done';
+          }
+          if (data.type === 'item.completed' || data.type === 'message_complete') {
+            const completedContent = extractCompletedText(data);
+            onEvent?.({
+              ...data,
+              content: completedContent,
+            });
+            return 'continue';
           }
           if (data.type === 'error') {
             onEvent?.(data);
@@ -338,6 +363,23 @@ export const growthSimpleChatApi = {
       const decoder = new TextDecoder();
       const sseState = createSseParseState();
 
+      const extractCompletedText = (data: Record<string, any>): string => {
+        const direct = typeof data.content === 'string' ? data.content : '';
+        if (direct.trim()) return direct;
+
+        const item = data?.data?.item || data?.item;
+        const contentItems = Array.isArray(item?.content) ? item.content : [];
+        const textParts = contentItems
+          .map((part: Record<string, any>) => {
+            if (typeof part?.text === 'string') return part.text;
+            if (typeof part?.content === 'string') return part.content;
+            return '';
+          })
+          .filter((part: string) => part.length > 0);
+
+        return textParts.join('');
+      };
+
       const dispatchDataLine = (dataStr: string, eventName?: string): SseDispatchResult => {
         if (dataStr.trim() === '[DONE]') {
           onDone();
@@ -361,6 +403,14 @@ export const growthSimpleChatApi = {
           if (data.type === 'done') {
             onDone();
             return 'done';
+          }
+          if (data.type === 'item.completed' || data.type === 'message_complete') {
+            const completedContent = extractCompletedText(data);
+            onEvent?.({
+              ...data,
+              content: completedContent,
+            });
+            return 'continue';
           }
           if (data.type === 'error') {
             onEvent?.(data);

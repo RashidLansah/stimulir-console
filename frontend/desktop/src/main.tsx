@@ -4,19 +4,23 @@ import { createBrowserRouter, createHashRouter, RouterProvider, Navigate, useLoc
 import { QueryClientProvider } from '@tanstack/react-query'
 import { PersistQueryClientProvider } from '@tanstack/react-query-persist-client'
 import App from './App'
-import { AuthProvider } from './lib/auth/auth-context'
+import { AuthProvider, useAuth } from './lib/auth/auth-context'
 import { BusinessProvider } from './lib/business-context'
 import { ToastProvider } from './components/ui/toaster'
 import { RequireAuth } from './components/auth/RequireAuth'
 import { RequireOverlord } from './components/auth/RequireOverlord'
 import { ErrorBoundary } from './components/errors/ErrorBoundary'
 import { installNativeBridge } from './lib/native/native-bridge'
-import apiClient from './lib/api/client'
+import { openNotificationViaCapability } from './lib/api/notifications'
 import { readLastRoute, resolveLaunchPath } from './lib/navigation/continuity'
 import { queryClient, queryPersister, queryPersistOptions } from '@/lib/query/client'
 import './index.css'
 import { AppDialogProvider } from './components/ui/app-dialog'
 import { ResponsiveOpsRoute } from './pages/mobile/ResponsiveOpsRoute'
+import { useBusiness } from './lib/business-context'
+import { isChatFirstOnboardingEnabled } from './lib/flags'
+import { getDefaultOpsDomain, resolveAppAccessPhase } from './lib/onboarding'
+import { getOpsChatPath } from './lib/ops/routing'
 
 const TaskFeedPage = lazy(async () => {
   const module = await import('./pages/TaskFeed');
@@ -104,6 +108,33 @@ function MobileAppRedirect() {
 }
 
 function IndexRouteRedirect() {
+  const { user, loading } = useAuth();
+  const { profiles, loading: businessLoading } = useBusiness();
+  const chatFirstOnboarding = isChatFirstOnboardingEnabled();
+
+  if (!chatFirstOnboarding) {
+    return <Navigate to={resolveLaunchPath()} replace />;
+  }
+
+  if (loading || (user?.signup_status === 'approved' && businessLoading)) {
+    return <RouteFallback />;
+  }
+
+  if (!user) {
+    return <Navigate to="/login" replace />;
+  }
+
+  const accessPhase = resolveAppAccessPhase({
+    user,
+    profiles,
+    featureEnabled: chatFirstOnboarding,
+  });
+  if (accessPhase === 'needs_setup') {
+    return <Navigate to="/setup/chat" replace />;
+  }
+  if (accessPhase === 'ready') {
+    return <Navigate to={getOpsChatPath(getDefaultOpsDomain(user))} replace />;
+  }
   return <Navigate to={resolveLaunchPath()} replace />;
 }
 
@@ -145,6 +176,16 @@ const routes = [
       {
         index: true,
         element: <IndexRouteRedirect />,
+      },
+      {
+        path: "setup/chat",
+        element: withSuspense(
+          <RequireAuth>
+            <ErrorBoundary name="Setup Chat">
+              <ContextStudioPage defaultThreadType="setup" />
+            </ErrorBoundary>
+          </RequireAuth>
+        ),
       },
       {
         path: "ops/finance/*",
@@ -319,8 +360,11 @@ try {
       const fallbackPath = String(payload?.deepLinkPath || '').trim();
       try {
         if (notificationId) {
-          const resp = await apiClient.post(`/api/v1/notifications/${encodeURIComponent(notificationId)}/open`);
-          const deepLinkPath: string | undefined = resp?.data?.deep_link_path;
+          const result = await openNotificationViaCapability({
+            notificationId,
+            opsDomain: 'finance',
+          });
+          const deepLinkPath: string | undefined = result?.deep_link_path;
           const path = (deepLinkPath || fallbackPath || '').trim();
           if (path) router.navigate(path);
           return;

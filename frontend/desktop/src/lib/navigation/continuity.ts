@@ -133,10 +133,13 @@ export function resolveLaunchPath(): string {
   return readLastAppRoute() || resolveDomainFallbackPath();
 }
 
-export function resolvePostAuthPath(state: unknown): string {
+export function resolvePostAuthPath(state: unknown, options?: { preferRoot?: boolean }): string {
   const fromState = resolvePathFromRouterState(state);
   if (fromState) return fromState;
-  return readReturnTo() || readLastRoute() || resolveDomainFallbackPath();
+  const returnTo = readReturnTo();
+  if (returnTo) return returnTo;
+  if (options?.preferRoot) return '/';
+  return readLastRoute() || resolveDomainFallbackPath();
 }
 
 export function resolveBackToAppPath(): string {

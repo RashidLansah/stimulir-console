@@ -5,6 +5,7 @@ import { Loader2, Mail } from 'lucide-react';
 import { publicAssetPath } from '@/lib/public-assets';
 import { cn } from '@/lib/utils';
 import { clearReturnTo, resolvePostAuthPath } from '@/lib/navigation/continuity';
+import { isChatFirstOnboardingEnabled } from '@/lib/flags';
 
 export function Login() {
   const [email, setEmail] = useState('');
@@ -57,8 +58,12 @@ export function Login() {
   } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
+  const preferRootPostAuth = isChatFirstOnboardingEnabled();
 
-  const from = useMemo(() => resolvePostAuthPath(location.state), [location.state]);
+  const from = useMemo(
+    () => resolvePostAuthPath(location.state, { preferRoot: preferRootPostAuth }),
+    [location.state, preferRootPostAuth]
+  );
 
   useEffect(() => {
     const params = new URLSearchParams(location.search);

@@ -261,6 +261,38 @@ describe('ArtifactPane', () => {
       expect(screen.getByText('£1,500')).toBeTruthy();
     });
 
+    it('does not keep finance JSON validation errors pinned in preview mode', async () => {
+      const onSaveArtifact = vi.fn().mockResolvedValue(undefined);
+
+      render(
+        <ArtifactPane
+          artifact={makeArtifact({
+            type: 'application/vnd.stimulir.finance+json',
+            content: JSON.stringify({
+              kind: 'kpi',
+              id: 'mrr',
+              label: 'MRR',
+              value: '£1,240',
+            }),
+          })}
+          {...defaultProps}
+          onSaveArtifact={onSaveArtifact}
+        />
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: 'Edit source' }));
+      fireEvent.change(screen.getByLabelText('Edit artifact source'), {
+        target: { value: '{"kind":"kpi"' },
+      });
+
+      expect(screen.getAllByText('Fix the finance JSON shape before auto-save can continue.').length).toBeGreaterThan(0);
+
+      fireEvent.click(screen.getByRole('button', { name: 'Show preview' }));
+
+      expect(screen.queryByText('Fix the finance JSON shape before auto-save can continue.')).toBeNull();
+      expect(screen.getByText('Ready to edit.')).toBeTruthy();
+    });
+
     it('uses a taller default viewport for larger grid artifacts', () => {
       const rows = new Array(16).fill(null).map((_, index) => ({
         row_id: `row-${index + 1}`,

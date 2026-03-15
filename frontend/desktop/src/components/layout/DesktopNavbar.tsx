@@ -1,0 +1,168 @@
+import type { ReactNode } from 'react';
+import { PanelRightClose, PanelRightOpen, RefreshCw } from 'lucide-react';
+import { BusinessSwitcher } from '@/components/profile/BusinessSwitcher';
+import { InboxPopover } from '@/components/inbox/InboxPopover';
+import { UserProfile } from '@/components/auth/UserProfile';
+import { LiveButton } from '@/components/tasks/WorkerStatusPanel';
+import { TaskFilters, type TaskFiltersState } from '@/components/tasks/TaskFilters';
+import { StimulirLogo } from '@/components/brand/StimulirLogo';
+import type { DesktopHeaderDensity } from '@/lib/hooks/useDesktopHeaderLayout';
+import { cn } from '@/lib/utils';
+
+export interface DesktopNavbarStatusPill {
+  id: string;
+  label: string;
+  count: number;
+  active: boolean;
+  onClick: () => void;
+  activeClassName: string;
+  idleClassName: string;
+}
+
+export function DesktopNavbarIdentity({
+  monthKey,
+  density,
+}: {
+  monthKey: string;
+  density: DesktopHeaderDensity;
+}) {
+  return (
+    <div className={cn('flex min-w-0 shrink-0 items-center', density === 'dense' ? 'gap-2' : density === 'compact' ? 'gap-2.5' : 'gap-3')}>
+      <div
+        className={cn(
+          'flex items-center justify-center bg-card shadow-sm ring-1 ring-border',
+          density === 'dense' ? 'h-8 w-8 rounded-lg' : 'h-9 w-9 rounded-xl'
+        )}
+      >
+        <StimulirLogo size={density === 'dense' ? 18 : 22} />
+      </div>
+      <BusinessSwitcher variant="header" subtitle={monthKey} density={density} />
+    </div>
+  );
+}
+
+export function DesktopNavbarActionStrip({
+  density,
+  workersOpen,
+  onToggleWorkers,
+  pills,
+  filters,
+  onChangeFilters,
+  filtersOpen,
+  onToggleFilters,
+  onRefresh,
+  refreshing,
+  inbox,
+  showProfile = true,
+  panelToggle,
+  leadingExtras,
+  trailingExtras,
+}: {
+  density: DesktopHeaderDensity;
+  workersOpen: boolean;
+  onToggleWorkers: () => void;
+  pills: DesktopNavbarStatusPill[];
+  filters: TaskFiltersState;
+  onChangeFilters: (filters: TaskFiltersState) => void;
+  filtersOpen: boolean;
+  onToggleFilters: () => void;
+  onRefresh: () => void;
+  refreshing: boolean;
+  inbox?: {
+    fallbackTaskId: string | null;
+    currentMonthKey: string;
+    currentOpsDomain: 'finance' | 'engineering' | 'growth';
+    onOpenTask: (taskId: string) => void;
+  };
+  showProfile?: boolean;
+  panelToggle?: {
+    isOpen: boolean;
+    onToggle: () => void;
+  };
+  leadingExtras?: ReactNode;
+  trailingExtras?: ReactNode;
+}) {
+  const iconButtonClass = cn(
+    'inline-flex items-center justify-center border border-border bg-card text-foreground transition-colors hover:bg-secondary/60 disabled:opacity-50',
+    density === 'dense'
+      ? 'h-8 w-8 rounded-lg'
+      : density === 'compact'
+        ? 'h-9 w-9 rounded-xl'
+        : 'h-10 w-10 rounded-xl'
+  );
+  const pillClass =
+    density === 'dense'
+      ? 'rounded-full border px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap transition-colors'
+      : density === 'compact'
+        ? 'rounded-full border px-2 py-0.5 text-[10px] font-medium whitespace-nowrap transition-colors'
+        : 'rounded-full border px-2.5 py-1 text-[11px] font-medium whitespace-nowrap transition-colors';
+
+  return (
+    <div
+      className={cn(
+        'flex min-w-0 shrink-0 items-center justify-end overflow-visible',
+        density === 'dense' ? 'gap-1.5 flex-wrap' : density === 'compact' ? 'gap-2 flex-wrap' : 'gap-2'
+      )}
+    >
+      {leadingExtras}
+      <LiveButton onClick={onToggleWorkers} isActive={workersOpen} density={density} />
+      <div className={cn('h-6 w-px bg-border', density === 'dense' && 'hidden')} />
+      <div className="flex shrink-0 items-center gap-1">
+        {pills.map((pill) => (
+          <button
+            key={pill.id}
+            type="button"
+            onClick={pill.onClick}
+            className={cn(pillClass, pill.active ? pill.activeClassName : pill.idleClassName)}
+          >
+            {pill.count} {pill.label}
+          </button>
+        ))}
+      </div>
+      <TaskFilters
+        filters={filters}
+        onChange={onChangeFilters}
+        isOpen={filtersOpen}
+        onToggle={onToggleFilters}
+        density={density}
+      />
+      <button type="button" onClick={onRefresh} disabled={refreshing} className={iconButtonClass} title="Refresh task counts">
+        <RefreshCw
+          className={cn(
+            density === 'dense' ? 'h-3.5 w-3.5 text-muted-foreground' : 'h-4 w-4 text-muted-foreground',
+            refreshing && 'animate-spin'
+          )}
+        />
+      </button>
+      {panelToggle ? (
+        <button
+          type="button"
+          onClick={panelToggle.onToggle}
+          className={cn(
+            iconButtonClass,
+            panelToggle.isOpen ? 'bg-accent text-foreground ring-1 ring-primary/25' : undefined
+          )}
+          title="Toggle detail panel"
+        >
+          {panelToggle.isOpen ? (
+            <PanelRightClose className={density === 'dense' ? 'h-3.5 w-3.5' : 'h-4 w-4'} />
+          ) : (
+            <PanelRightOpen className={cn(density === 'dense' ? 'h-3.5 w-3.5' : 'h-4 w-4', 'text-muted-foreground')} />
+          )}
+        </button>
+      ) : null}
+      {inbox || showProfile ? <div className={cn('h-6 w-px bg-border', density === 'dense' && 'hidden')} /> : null}
+      {inbox ? (
+        <InboxPopover
+          fallbackTaskId={inbox.fallbackTaskId}
+          currentMonthKey={inbox.currentMonthKey}
+          currentOpsDomain={inbox.currentOpsDomain}
+          onOpenTask={inbox.onOpenTask}
+          density={density}
+        />
+      ) : null}
+      {showProfile ? <UserProfile density={density} /> : null}
+      {trailingExtras}
+    </div>
+  );
+}

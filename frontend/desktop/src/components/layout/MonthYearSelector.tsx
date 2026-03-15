@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, Calendar, ChevronDown } from 'lucide-react';
+import type { DesktopHeaderDensity } from '@/lib/hooks/useDesktopHeaderLayout';
 import { useScopeStore } from '@/lib/stores/scope-store';
+import { cn } from '@/lib/utils';
 
 const MONTHS = [
   'Jan',
@@ -17,12 +19,46 @@ const MONTHS = [
   'Dec',
 ];
 
-export function MonthYearSelector() {
+const MONTH_SELECTOR_DENSITY_STYLES: Record<
+  DesktopHeaderDensity,
+  {
+    container: string;
+    navButton: string;
+    trigger: string;
+    icon: string;
+    minWidth: string;
+  }
+> = {
+  roomy: {
+    container: 'gap-1 rounded-lg px-1 py-1',
+    navButton: 'h-7 w-7 rounded-md',
+    trigger: 'gap-2 rounded-md px-3 py-1 text-sm',
+    icon: 'h-3.5 w-3.5',
+    minWidth: 'min-w-[126px]',
+  },
+  compact: {
+    container: 'gap-0.5 rounded-lg px-0.5 py-0.5',
+    navButton: 'h-[26px] w-[26px] rounded-md',
+    trigger: 'gap-1.5 rounded-md px-2 py-1 text-[13px]',
+    icon: 'h-3.5 w-3.5',
+    minWidth: 'min-w-[114px]',
+  },
+  dense: {
+    container: 'gap-0.5 rounded-lg px-0.5 py-0.5',
+    navButton: 'h-6 w-6 rounded-md',
+    trigger: 'gap-1 rounded-md px-1.5 py-0.5 text-[12px]',
+    icon: 'h-3 w-3',
+    minWidth: 'min-w-[104px]',
+  },
+};
+
+export function MonthYearSelector({ density = 'roomy' }: { density?: DesktopHeaderDensity }) {
   const { monthScope, setMonthScope } = useScopeStore();
   const [isPickerOpen, setIsPickerOpen] = useState(false);
   const [draftMonth, setDraftMonth] = useState(monthScope.month);
   const [draftYear, setDraftYear] = useState(monthScope.year);
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const styles = MONTH_SELECTOR_DENSITY_STYLES[density];
 
   const label = useMemo(() => {
     return `${MONTHS[monthScope.month - 1]} ${monthScope.year}`;
@@ -81,36 +117,36 @@ export function MonthYearSelector() {
   }, [isPickerOpen]);
 
   return (
-    <div ref={containerRef} className="relative flex items-center gap-1 rounded-lg border border-border bg-secondary/50 px-1 py-1">
+    <div ref={containerRef} className={cn('relative flex shrink-0 items-center border border-border bg-secondary/50', styles.container)}>
       <button
         type="button"
         onClick={() => shift(-1)}
-        className="inline-flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground hover:bg-card hover:text-foreground"
+        className={cn('inline-flex items-center justify-center text-muted-foreground hover:bg-card hover:text-foreground', styles.navButton)}
         aria-label="Previous month"
       >
-        <ChevronLeft className="h-4 w-4" />
+        <ChevronLeft className={styles.icon} />
       </button>
       <button
         type="button"
         onClick={openPicker}
-        className="inline-flex items-center gap-2 rounded-md bg-card px-3 py-1 text-sm font-medium text-foreground hover:bg-secondary"
+        className={cn('inline-flex items-center justify-center bg-card font-medium text-foreground hover:bg-secondary', styles.trigger, styles.minWidth)}
         aria-label="Open month and year picker"
       >
-        <Calendar className="h-3.5 w-3.5 text-muted-foreground" />
-        <span>{label}</span>
-        <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
+        <Calendar className={cn('text-muted-foreground', styles.icon)} />
+        <span className="whitespace-nowrap">{label}</span>
+        <ChevronDown className={cn('text-muted-foreground', styles.icon)} />
       </button>
       <button
         type="button"
         onClick={() => shift(1)}
-        className="inline-flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground hover:bg-card hover:text-foreground"
+        className={cn('inline-flex items-center justify-center text-muted-foreground hover:bg-card hover:text-foreground', styles.navButton)}
         aria-label="Next month"
       >
-        <ChevronRight className="h-4 w-4" />
+        <ChevronRight className={styles.icon} />
       </button>
 
       {isPickerOpen && (
-        <div className="absolute left-8 top-10 z-50 w-48 rounded-lg border border-border bg-card p-3 shadow-xl">
+        <div className="absolute left-6 top-10 z-50 w-48 rounded-lg border border-border bg-card p-3 shadow-xl">
           <div className="space-y-3">
             <div>
               <label htmlFor="month-picker" className="mb-1 block text-xs font-medium text-muted-foreground">Month</label>

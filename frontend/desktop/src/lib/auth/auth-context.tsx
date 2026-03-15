@@ -203,6 +203,7 @@ interface AuthContextType {
     signupJobRole: string,
   ) => Promise<void>
   completePlanOnboarding: (selectedPlanId?: string | null) => Promise<void>
+  updateUserMetadata: (metadata: Record<string, unknown>) => Promise<void>
   signInWithGoogle: () => Promise<void>
   signInWithMagicLink: (email: string) => Promise<void>
   syncUserWithBackend: (sessionOverride?: Session | null) => Promise<void>
@@ -210,7 +211,7 @@ interface AuthContextType {
   getToken: () => Promise<string | null>
 }
 
-interface SyncedUser extends User {
+export interface SyncedUser extends User {
   is_superadmin: boolean
   signup_status: string | null
   signup_business_name: string | null
@@ -742,6 +743,42 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     await syncUserWithBackend(nextSession)
   }
 
+  const updateUserMetadata = async (metadata: Record<string, unknown>) => {
+    if (!session?.user) {
+      throw new Error('No active session. Please sign in again.')
+    }
+
+    const nextMetadata = Object.entries(metadata || {}).reduce<Record<string, unknown>>((acc, [key, value]) => {
+      if (!key) return acc
+      acc[key] = value
+      return acc
+    }, {})
+
+    if (Object.keys(nextMetadata).length === 0) {
+      return
+    }
+
+    const { data, error } = await supabase.auth.updateUser({
+      data: nextMetadata,
+    })
+    if (error) throw error
+
+    const refreshed = await supabase.auth.refreshSession()
+    if (refreshed.error) throw refreshed.error
+
+    const nextSession = refreshed.data.session ?? session
+    setSession(nextSession)
+    if (nextSession?.user) {
+      setUser(prevUser => buildSyncedUser(nextSession.user, prevUser))
+      broadcastSessionToExtension(nextSession)
+    } else if (data.user) {
+      setUser(prevUser => buildSyncedUser(data.user, prevUser))
+    }
+    setLoading(false)
+    setIsSynced(false)
+    await syncUserWithBackend(nextSession)
+  }
+
   const signInWithGoogle = async () => {
     const w = window as any
     const redirectTo = w.__STIMULIR_NATIVE__ ? 'stimulir://auth/callback' : `${window.location.origin}/auth/callback`
@@ -791,6 +828,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         signUpWithPassword,
         completeSignupBusinessDetails,
         completePlanOnboarding,
+        updateUserMetadata,
         syncUserWithBackend,
         signInWithGoogle,
         signInWithMagicLink,

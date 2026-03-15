@@ -59,6 +59,7 @@ class BookkeeperBrowserAgent:
         auth_state: str = "unknown",
         allow_login: bool = True,
         expected: Dict[str, Any] | None = None,
+        model: str | None = None,
         record_session: bool = True,
     ) -> Dict[str, Any]:
         """
@@ -130,6 +131,7 @@ class BookkeeperBrowserAgent:
                     "published_payment_status": (expected or {}).get("payment_status"),
                 },
                 "task_id": task_id,
+                "model": model,
                 "agent_name": "bookkeeper-agent-1",
                 "record_session": record_session,
                 "include_branding": False,
@@ -211,6 +213,7 @@ class BookkeeperBrowserAgent:
         task_id: str,
         storage_state: Dict[str, Any] = None,
         prompt: str = "",
+        model: str | None = None,
     ) -> Dict[str, Any]:
         """
         Agent 2: Read-only browser verification that the reconciled transaction appears
@@ -229,6 +232,7 @@ class BookkeeperBrowserAgent:
             "task_id": task_id,
             "storage_state": storage_state or {},
             "task_description": prompt,
+            "model": model,
         }
 
         try:

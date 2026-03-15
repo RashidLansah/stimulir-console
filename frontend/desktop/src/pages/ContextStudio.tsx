@@ -1,29 +1,45 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { MonthYearSelector } from '@/components/layout/MonthYearSelector';
+import { PrimaryModeSwitcher } from '@/components/layout/ModeSwitchers';
+import { type TaskFiltersState } from '@/components/tasks/TaskFilters';
+import { WorkerStatusPopover } from '@/components/tasks/WorkerStatusPanel';
+import { InboxPopover } from '@/components/inbox/InboxPopover';
+import { UserProfile } from '@/components/auth/UserProfile';
 import { useScopeStore } from '@/lib/stores/scope-store';
 import { useBusiness } from '@/lib/business-context';
 import { readContextPack, type ContextPack } from '@/lib/agent-chat/context-pack';
 import type { ChatAttachment } from '@/lib/types/agent-chat';
 import { ContextStudio as WorkspaceContextStudio, type ContextStudioPinnedItem } from '@/components/context-studio/ContextStudio';
-import { experimentsApi, growthOpsApi, leadsApi } from '@/lib/api/growth';
+import { SetupFlowCards, type SetupFlowState } from '@/components/context-studio/SetupFlowCards';
+import { ExtAppCardHost } from '@/components/agent-chat/ExtAppCardHost';
+import apiClient from '@/lib/api/client';
+import { experimentsApi, growthOpsApi, leadsApi, signalsApi } from '@/lib/api/growth';
 import { useToast } from '@/components/ui/toaster';
 import { useAuth } from '@/lib/auth/auth-context';
 import { DeveloperWorker } from '@/components/developer-worker/DeveloperWorker';
 import type { TaskHandoffPayload } from '@/lib/types/developer-worker';
 import { cn } from '@/lib/utils';
-import { HoverTooltip } from '@/components/ui/hover-tooltip';
-import { MessageCircle, Plus, Search, X, Wrench } from 'lucide-react';
+import { X } from 'lucide-react';
 import { getToolsIntendedForOpsDomain } from '@/lib/context-studio/intended-tools';
 import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
-import { Badge } from '@/components/ui/badge';
+import { useDesktopHeaderLayout } from '@/lib/hooks/useDesktopHeaderLayout';
+import { DesktopNavbarActionStrip, DesktopNavbarIdentity } from '@/components/layout/DesktopNavbar';
+import { emitLocalChatHistoryChanged } from '@/lib/agent-chat/history';
+import { getDefaultOpsDomain, type OnboardingOpsDomain } from '@/lib/onboarding';
+import { readDesktopWorkspaceTasks } from '@/lib/ops/bootstrap-cache';
+import type { Task } from '@/components/tasks/TaskCard';
 import {
-  getHistoryTags,
-  getLocalChatHistorySessions,
-  LOCAL_CHAT_HISTORY_CHANGED_EVENT,
-  type LocalChatHistorySession,
-} from '@/lib/agent-chat/history';
-import { readOverlayState, writeOverlayState } from '@/lib/ui/popover-continuity';
+  getDefaultGovernViewMode,
+  getOpsChatPath,
+  getOpsGovernPath,
+  getOpsTaskChatPath,
+  readLastGovernViewMode,
+  writeLastOpsChatPath,
+} from '@/lib/ops/routing';
+import { buildGrowthBoardCards, mapGrowthBoardCardToTask } from '@/lib/growth/board-mapper';
+import { applyMonthScopeToTasks } from '@/lib/tasks/month-filter';
+import { mergeRuntimeExtAppCards, type RuntimeExtAppCard } from '@/lib/api/capabilities';
 
 function toMonthKey(year: number, month: number): string {
   return `${year}-${String(month).padStart(2, '0')}`;
@@ -44,294 +60,139 @@ function computeContextKey(input: {
   return [input.domain, input.taskId, input.monthKey, ids.join(','), seed].join('|');
 }
 
-function formatRelativeTime(dateString: string): string {
-  const date = new Date(dateString);
-  const now = new Date();
-  const diffMs = now.getTime() - date.getTime();
-  const diffSecs = Math.floor(diffMs / 1000);
-  const diffMins = Math.floor(diffSecs / 60);
-  const diffHours = Math.floor(diffMins / 60);
-  const diffDays = Math.floor(diffHours / 24);
+const DEFAULT_HEADER_FILTERS: TaskFiltersState = {
+  status: [],
+  type: [],
+  confidenceRange: [0, 100],
+};
 
-  if (diffSecs < 60) return 'just now';
-  if (diffMins < 60) return `${diffMins}m ago`;
-  if (diffHours < 24) return `${diffHours}h ago`;
-  if (diffDays < 7) return `${diffDays}d ago`;
-  return date.toLocaleDateString();
-}
+const HEADER_STATUS_PILL_STYLES: Record<string, { active: string; idle: string }> = {
+  pending: {
+    active: 'bg-yellow-200/70 text-yellow-900 border-yellow-300',
+    idle: 'bg-yellow-100/60 text-yellow-900 border-yellow-200 hover:bg-yellow-100',
+  },
+  approved: {
+    active: 'bg-green-200/70 text-green-900 border-green-300',
+    idle: 'bg-green-100/60 text-green-900 border-green-200 hover:bg-green-100',
+  },
+  rejected: {
+    active: 'bg-red-200/70 text-red-900 border-red-300',
+    idle: 'bg-red-100/60 text-red-900 border-red-200 hover:bg-red-100',
+  },
+};
 
-interface ContextStudioHistoryButtonProps {
-  domain: string;
-  monthKey: string;
-  fallbackTaskId?: string | null;
-  businessProfileId?: string | null;
-  activeSessionId?: string;
-  onSelectSession: (sessionItem: LocalChatHistorySession) => void;
-}
-
-function ContextStudioHistoryButton({
-  domain,
-  monthKey,
-  fallbackTaskId,
-  businessProfileId,
-  activeSessionId,
-  onSelectSession,
-}: ContextStudioHistoryButtonProps) {
-  const location = useLocation();
-  const [isOpen, setIsOpen] = useState(false);
-  const [sessions, setSessions] = useState<LocalChatHistorySession[]>([]);
-  const [searchQuery, setSearchQuery] = useState('');
-  const dropdownRef = useRef<HTMLDivElement | null>(null);
-  const continuityHydratedRef = useRef<string | null>(null);
-  const continuityStateKey = useMemo(
-    () =>
-      `stimulir_overlay:context-studio-history:${domain}:${businessProfileId || 'no-profile'}:${monthKey}:${fallbackTaskId || 'workspace'}:${location.pathname}`,
-    [businessProfileId, domain, fallbackTaskId, location.pathname, monthKey]
-  );
-
-  const refreshSessions = useCallback(() => {
-    const profileKey = String(businessProfileId || '').trim();
-    const domainSessions = getLocalChatHistorySessions({
-      allowedDomains: domain ? [domain] : undefined,
-    }).filter((session) => {
-      if (!profileKey) return true;
-      const sessionProfileKey = String(session.metadata?.businessProfileId || '').trim();
-      if (!sessionProfileKey) return true;
-      return sessionProfileKey === profileKey;
-    });
-    const activeScopeSessions = domainSessions.filter((session) => {
-      const metadata = session.metadata || {};
-      if (String(metadata.monthKey || '').trim() === String(monthKey || '').trim()) return true;
-      if (String(metadata.topicId || '').trim() === String(fallbackTaskId || '').trim()) return true;
-      return false;
-    });
-    const orderedSessions =
-      activeScopeSessions.length > 0
-        ? [...activeScopeSessions, ...domainSessions.filter((session) => !activeScopeSessions.some((active) => active.id === session.id))]
-        : domainSessions;
-    setSessions(orderedSessions.slice(0, 100));
-  }, [businessProfileId, domain, fallbackTaskId, monthKey]);
-
-  useEffect(() => {
-    refreshSessions();
-  }, [refreshSessions]);
-
-  useEffect(() => {
-    if (continuityHydratedRef.current === continuityStateKey) return;
-    const persisted = readOverlayState<{
-      is_open?: boolean;
-      search_query?: string;
-    }>(continuityStateKey);
-    if (persisted) {
-      setIsOpen(Boolean(persisted.is_open));
-      if (typeof persisted.search_query === 'string') {
-        setSearchQuery(persisted.search_query);
+function countHeaderStatuses(tasks: Array<{ status?: unknown }>): Record<'pending' | 'approved' | 'rejected', number> {
+  return tasks.reduce(
+    (acc, task) => {
+      const status = String(task?.status || '').trim().toLowerCase();
+      if (status === 'pending' || status === 'approved' || status === 'rejected') {
+        acc[status] += 1;
       }
+      return acc;
+    },
+    {
+      pending: 0,
+      approved: 0,
+      rejected: 0,
     }
-    continuityHydratedRef.current = continuityStateKey;
-  }, [continuityStateKey]);
-
-  useEffect(() => {
-    if (continuityHydratedRef.current !== continuityStateKey) return;
-    writeOverlayState(continuityStateKey, {
-      is_open: isOpen,
-      search_query: searchQuery,
-    });
-  }, [continuityStateKey, isOpen, searchQuery]);
-
-  const filteredSessions = useMemo(() => {
-    const query = searchQuery.trim().toLowerCase();
-    if (!query) return sessions;
-
-    return sessions.filter((sessionItem) => {
-      const haystack = [
-        sessionItem.title,
-        sessionItem.metadata?.summary,
-        ...getHistoryTags(sessionItem),
-      ]
-        .filter(Boolean)
-        .join(' ')
-        .toLowerCase();
-      return haystack.includes(query);
-    });
-  }, [searchQuery, sessions]);
-
-  const visibleSessions = useMemo(
-    () => (searchQuery.trim() ? filteredSessions : filteredSessions.slice(0, 12)),
-    [filteredSessions, searchQuery]
   );
+}
 
-  useEffect(() => {
-    const handleClickOutside = (event: MouseEvent) => {
-      if (dropdownRef.current && !dropdownRef.current.contains(event.target as Node)) {
-        setIsOpen(false);
-      }
-    };
+function mapTaskForHeader(task: Record<string, any>): Task {
+  return {
+    id: String(task.id || ''),
+    type: task.task_type,
+    summary: task.summary,
+    amount: task.extracted_data?.amount,
+    currency: task.extracted_data?.currency,
+    confidence: task.confidence_score,
+    status: task.status,
+    createdAt: task.created_at,
+    extractedData: task.extracted_data,
+    sourceStatus: task.source_status || 'active',
+    executionMode: task.execution_mode,
+    sessionRecordingUrl: task.session_recording_url,
+    sessionRecordingDuration: task.session_recording_duration,
+    sourceTaskId: task.source_task_id,
+    tags: Array.isArray(task.tags) ? [...task.tags] : [],
+    leaseExpiresAt: task.lease_expires_at,
+  };
+}
 
-    document.addEventListener('mousedown', handleClickOutside);
-    return () => document.removeEventListener('mousedown', handleClickOutside);
-  }, []);
+function isEngineeringTaskForHeader(task: Task): boolean {
+  const extracted = (task.extractedData || {}) as Record<string, any>;
+  const rawDomain = (
+    extracted.ops_domain ??
+    extracted.operation_domain ??
+    extracted.domain ??
+    ''
+  )
+    .toString()
+    .toLowerCase()
+    .trim();
+  const tagSet = new Set((task.tags || []).map((tag) => String(tag).toLowerCase().trim()));
+  const taskType = String(task.type || '').toLowerCase().trim();
 
-  useEffect(() => {
-    const handleRefresh = () => refreshSessions();
-    const handleVisibilityChange = () => {
-      if (document.visibilityState === 'visible') {
-        refreshSessions();
-      }
-    };
+  if (rawDomain === 'engineering_ops' || rawDomain === 'engineering') return true;
+  if (tagSet.has('engineering_ops') || tagSet.has('engineering')) return true;
+  if (taskType === 'developer_task' || taskType.startsWith('engineering_')) return true;
+  return false;
+}
 
-    window.addEventListener(LOCAL_CHAT_HISTORY_CHANGED_EVENT, handleRefresh as EventListener);
-    window.addEventListener('storage', handleRefresh);
-    document.addEventListener('visibilitychange', handleVisibilityChange);
+function isGrowthTaskForHeader(task: Task): boolean {
+  const extracted = (task.extractedData || {}) as Record<string, any>;
+  const rawDomain = (
+    extracted.ops_domain ??
+    extracted.operation_domain ??
+    extracted.domain ??
+    ''
+  )
+    .toString()
+    .toLowerCase()
+    .trim();
+  const tagSet = new Set((task.tags || []).map((tag) => String(tag).toLowerCase().trim()));
+  const taskType = String(task.type || '').toLowerCase().trim();
 
-    return () => {
-      window.removeEventListener(LOCAL_CHAT_HISTORY_CHANGED_EVENT, handleRefresh as EventListener);
-      window.removeEventListener('storage', handleRefresh);
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
-    };
-  }, [refreshSessions]);
+  if (rawDomain === 'growth_ops' || rawDomain === 'growth') return true;
+  if (tagSet.has('growth_ops') || tagSet.has('growth')) return true;
+  if (taskType === 'growth_task' || taskType.startsWith('growth_')) return true;
+  return false;
+}
 
-  const badgeLabel = sessions.length > 99 ? '99+' : `${sessions.length}`;
+function matchesOpsDomainForHeader(task: Task, opsDomain: OnboardingOpsDomain): boolean {
+  if (opsDomain === 'engineering') {
+    return isEngineeringTaskForHeader(task);
+  }
+  if (opsDomain === 'growth') {
+    return isGrowthTaskForHeader(task);
+  }
+  return !isEngineeringTaskForHeader(task) && !isGrowthTaskForHeader(task);
+}
 
-  return (
-    <div ref={dropdownRef} className="relative">
-      <HoverTooltip
-        content={sessions.length > 0 ? 'Recent chats in this domain' : 'No saved chats in this domain yet'}
-        side="bottom"
-        bubbleClassName="max-w-none whitespace-nowrap"
-      >
-        <button
-          type="button"
-          onClick={() => setIsOpen((value) => !value)}
-          aria-label="Open recent chat history"
-          aria-expanded={isOpen}
-          className="relative inline-flex h-10 w-10 items-center justify-center rounded-xl border border-border bg-card text-foreground transition-colors hover:bg-secondary/60"
-        >
-          <MessageCircle className="h-4 w-4 text-primary" />
-          {sessions.length > 0 ? (
-            <span className="absolute -right-1 -top-1 inline-flex min-w-5 items-center justify-center rounded-full bg-red-500 px-1 py-0.5 text-[10px] font-semibold leading-none text-white shadow-sm">
-              {badgeLabel}
-            </span>
-          ) : null}
-        </button>
-      </HoverTooltip>
+function dedupeTasksByIdForHeader(tasks: Task[]): Task[] {
+  const byId = new Map<string, Task>();
+  for (const task of tasks) {
+    const id = String(task?.id || '').trim();
+    if (!id) continue;
+    byId.set(id, task);
+  }
+  return Array.from(byId.values());
+}
 
-      {isOpen ? (
-        <div className="absolute right-0 top-[calc(100%+8px)] z-50 w-[min(420px,calc(100vw-24px))] overflow-hidden rounded-2xl border border-border bg-card shadow-[var(--chat-shadow-lg)]">
-          <div className="border-b border-border px-4 py-3">
-            <p className="text-xs font-semibold uppercase tracking-[0.28em] text-[hsl(var(--chat-muted,30_10%_55%))]">
-              Recent Chats
-            </p>
-            <p className="mt-1 text-sm font-medium text-foreground">
-              {sessions.length > 0 ? `${sessions.length} saved chat${sessions.length === 1 ? '' : 's'}` : 'No saved chats yet'}
-            </p>
-          </div>
-
-          {sessions.length === 0 ? (
-            <div className="px-4 py-5 text-sm text-muted-foreground">
-              Start a chat in this domain and it will appear here.
-            </div>
-          ) : (
-            <>
-              <div className="border-b border-border px-4 py-3">
-                <label className="relative block">
-                  <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-                  <input
-                    type="search"
-                    value={searchQuery}
-                    onChange={(event) => setSearchQuery(event.target.value)}
-                    placeholder="Search saved chats"
-                    aria-label="Search saved chats"
-                    className="h-10 w-full rounded-xl border border-border bg-background pl-9 pr-3 text-sm text-foreground outline-none transition-colors placeholder:text-muted-foreground/70 focus:border-primary/40"
-                  />
-                </label>
-              </div>
-              <div className="max-h-[420px] overflow-y-auto">
-                {visibleSessions.length === 0 ? (
-                  <div className="px-4 py-5 text-sm text-muted-foreground">
-                    No chats match "{searchQuery.trim()}".
-                  </div>
-                ) : null}
-                {visibleSessions.map((sessionItem) => {
-                  const isActive = activeSessionId === sessionItem.id;
-                  const tags = getHistoryTags(sessionItem).slice(0, 3);
-
-                  return (
-                    <button
-                      key={sessionItem.id}
-                      type="button"
-                      onClick={() => {
-                        onSelectSession(sessionItem);
-                        setIsOpen(false);
-                      }}
-                      className={cn(
-                        'w-full border-b border-border/70 px-4 py-3 text-left transition-colors last:border-b-0 hover:bg-secondary/40',
-                        isActive && 'bg-[hsl(var(--chat-accent-soft,28_30%_95%))]/70'
-                      )}
-                    >
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-2">
-                            <p className="truncate text-[13px] font-semibold text-foreground">
-                              {sessionItem.title || 'Untitled chat'}
-                            </p>
-                            {isActive ? (
-                              <span className="rounded-full bg-primary/10 px-1.5 py-0.5 text-[10px] font-semibold text-primary">
-                                Open
-                              </span>
-                            ) : null}
-                          </div>
-                          {sessionItem.metadata?.summary ? (
-                            <p className="mt-1 truncate text-[11px] text-muted-foreground">
-                              {sessionItem.metadata.summary}
-                            </p>
-                          ) : null}
-                          <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                            <span className="rounded-full bg-secondary/70 px-2 py-0.5 text-[10px] font-medium text-muted-foreground">
-                              {sessionItem.messageCount} messages
-                            </span>
-                            {tags.map((tag) => (
-                              <span
-                                key={`${sessionItem.id}:${tag}`}
-                                className="rounded-full bg-[hsl(var(--chat-accent-soft,27_40%_94%))] px-2 py-0.5 text-[10px] font-medium text-[hsl(var(--chat-muted,30_10%_45%))]"
-                              >
-                                {tag}
-                              </span>
-                            ))}
-                          </div>
-                        </div>
-                        <div className="flex-shrink-0 text-right">
-                          <p className="text-[11px] font-medium text-muted-foreground">
-                            {formatRelativeTime(sessionItem.updatedAt)}
-                          </p>
-                          <p className="mt-1 text-[10px] text-muted-foreground/80">
-                            {new Date(sessionItem.updatedAt).toLocaleDateString([], {
-                              day: '2-digit',
-                              month: 'short',
-                            })}
-                          </p>
-                        </div>
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-              {!searchQuery.trim() && sessions.length > visibleSessions.length ? (
-                <div className="border-t border-border px-4 py-2 text-[11px] text-muted-foreground">
-                  Showing the latest {visibleSessions.length}. Use search to find older chats in this scope.
-                </div>
-              ) : null}
-            </>
-          )}
-        </div>
-      ) : null}
-    </div>
+function mapRowsToScopedHeaderTasks(
+  rows: Array<Record<string, any>>,
+  opsDomain: OnboardingOpsDomain,
+  monthScope: { year: number; month: number }
+): Task[] {
+  const scopedTasks = dedupeTasksByIdForHeader(
+    rows.map(mapTaskForHeader).filter((task) => matchesOpsDomainForHeader(task, opsDomain))
   );
+  return applyMonthScopeToTasks(scopedTasks, monthScope, opsDomain);
 }
 
 interface ContextStudioProps {
   opsDomain?: 'finance' | 'engineering' | 'growth';
-  defaultThreadType?: 'task' | 'workspace';
+  defaultThreadType?: 'task' | 'workspace' | 'setup';
 }
 
 /**
@@ -343,12 +204,10 @@ interface ContextStudioProps {
  */
 export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task' }: ContextStudioProps) {
   const { taskId: routeTaskId = '' } = useParams();
+  const location = useLocation();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
-
   const requestedThreadType = String(searchParams.get('thread') || '').trim();
-  const threadType: 'task' | 'workspace' =
-    defaultThreadType === 'workspace' || requestedThreadType === 'workspace' ? 'workspace' : 'task';
   const freshToken = String(searchParams.get('fresh') || '').trim();
   const seed = searchParams.get('seed') || '';
   const prompt = searchParams.get('prompt') || '';
@@ -357,28 +216,58 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
   );
   const ctxRef = searchParams.get('ctxRef') || '';
   const sessionRef = searchParams.get('session') || '';
+  const isSetupThread = defaultThreadType === 'setup';
+  const threadType: 'task' | 'workspace' | 'setup' = isSetupThread
+    ? 'setup'
+    : defaultThreadType === 'workspace' || requestedThreadType === 'workspace'
+      ? 'workspace'
+      : 'task';
 
   const { activeProfile } = useBusiness();
-  const { loading: aiAccessLoading, isWorkspaceAccessible, isWorkerActionable, getFeature } = useBusinessAiAccess();
+  const { loading: aiAccessLoading, isWorkspaceAccessible, isWorkerActionable } = useBusinessAiAccess();
   const { addToast } = useToast();
-  const { session } = useAuth();
+  const { session, user } = useAuth();
   const { monthScope, setMonthScope } = useScopeStore();
+  const [setupFlowState, setSetupFlowState] = useState<SetupFlowState | null>(null);
+  const [setupExtAppCards, setSetupExtAppCards] = useState<RuntimeExtAppCard[]>([]);
 
-  const domainTag = opsDomain === 'engineering' ? 'engineering_ops' : opsDomain === 'growth' ? 'growth_ops' : 'finance_ops';
-  const opsBasePath = opsDomain === 'engineering' ? '/ops/engineering' : opsDomain === 'growth' ? '/ops/growth' : '/ops/finance';
-  const toolsIntended = useMemo(() => getToolsIntendedForOpsDomain(opsDomain), [opsDomain]);
+  const activeOpsDomain: OnboardingOpsDomain = isSetupThread
+    ? setupFlowState?.defaultOpsDomain || getDefaultOpsDomain(user)
+    : opsDomain;
+  const opsContextDomain =
+    activeOpsDomain === 'engineering'
+      ? 'engineering_ops'
+      : activeOpsDomain === 'growth'
+        ? 'growth_ops'
+        : 'finance_ops';
+  const sessionDomainTag = isSetupThread ? 'setup' : opsContextDomain;
+  const toolsIntended = useMemo(() => getToolsIntendedForOpsDomain(activeOpsDomain), [activeOpsDomain]);
   const growthAvailableTools = useMemo(() => {
-    if (opsDomain !== 'growth') return undefined;
+    if (activeOpsDomain !== 'growth') return undefined;
     const tools: Array<'growth_radar' | 'growth_experiment' | 'growth_apply_lead'> = [];
     if (isWorkerActionable('growth_radar')) tools.push('growth_radar');
     if (isWorkerActionable('market_simulation')) tools.push('growth_experiment');
     if (isWorkerActionable('growth_worker')) tools.push('growth_apply_lead');
     return tools;
-  }, [isWorkerActionable, opsDomain]);
-  const contextStudioPreview = Boolean(getFeature('context_studio')?.is_preview);
+  }, [activeOpsDomain, isWorkerActionable]);
 
-  // Keep month scope in sync with URL (preserves existing deep links).
   useEffect(() => {
+    if (threadType !== 'setup') {
+      setSetupExtAppCards([]);
+    }
+  }, [threadType, sessionRef]);
+
+  useEffect(() => {
+    document.documentElement.classList.add('finance-ops-theme');
+    document.body.classList.add('finance-ops-theme');
+    return () => {
+      document.documentElement.classList.remove('finance-ops-theme');
+      document.body.classList.remove('finance-ops-theme');
+    };
+  }, []);
+
+  useEffect(() => {
+    if (isSetupThread) return;
     const paramMonth = searchParams.get('month');
     if (!paramMonth) return;
     const [yy, mm] = paramMonth.split('-').map((v) => Number(v));
@@ -386,37 +275,44 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
       setMonthScope({ year: yy, month: mm });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [isSetupThread]);
 
   const monthKey = useMemo(() => toMonthKey(monthScope.year, monthScope.month), [monthScope.year, monthScope.month]);
   const sessionTopicId = useMemo(() => {
+    if (threadType === 'setup') {
+      return `setup:${session?.user?.id || 'anonymous'}`;
+    }
     if (threadType === 'workspace') {
-      return `workspace:${domainTag}:${activeProfile?.id || 'global'}:${monthKey}`;
+      return `workspace:${opsContextDomain}:${activeProfile?.id || 'global'}:${monthKey}`;
     }
     return routeTaskId || 'unknown-task';
-  }, [activeProfile?.id, domainTag, monthKey, routeTaskId, threadType]);
-  const scopeKey = useMemo(
-    () => (threadType === 'workspace' ? sessionTopicId : `${sessionTopicId}:${monthKey}`),
-    [monthKey, sessionTopicId, threadType]
-  );
+  }, [activeProfile?.id, monthKey, opsContextDomain, routeTaskId, session?.user?.id, threadType]);
+  const scopeKey = useMemo(() => {
+    if (threadType === 'setup') {
+      return `setup:${session?.user?.id || 'anonymous'}:${activeProfile?.id || 'no-profile'}`;
+    }
+    return threadType === 'workspace' ? sessionTopicId : `${sessionTopicId}:${monthKey}`;
+  }, [activeProfile?.id, monthKey, session?.user?.id, sessionTopicId, threadType]);
   const contextPersistKey = useMemo(() => {
+    if (threadType === 'setup') return '';
     const profileKey = activeProfile?.id || 'no-profile';
     return `stimulir_context_pins:${opsDomain}:${profileKey}:${scopeKey}`;
-  }, [activeProfile?.id, opsDomain, scopeKey]);
+  }, [activeProfile?.id, opsDomain, scopeKey, threadType]);
 
-  // Mirror existing behavior: ensure `month=` is always present.
   useEffect(() => {
+    if (isSetupThread) return;
     if (searchParams.get('month') === monthKey) return;
     const next = new URLSearchParams(searchParams);
     next.set('month', monthKey);
     setSearchParams(next, { replace: true });
-  }, [monthKey, searchParams, setSearchParams]);
+  }, [isSetupThread, monthKey, searchParams, setSearchParams]);
 
   const [frozenContext, setFrozenContext] = useState<ContextPack | null>(() => {
-    if (sessionRef) return null; // prefer session-stored context pack when resuming
+    if (threadType === 'setup') return null;
+    if (sessionRef) return null;
     if (!ctxRef) {
       try {
-        const raw = localStorage.getItem(contextPersistKey);
+        const raw = contextPersistKey ? localStorage.getItem(contextPersistKey) : null;
         return raw ? (JSON.parse(raw) as ContextPack) : null;
       } catch {
         return null;
@@ -425,17 +321,16 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
     const pack = readContextPack(ctxRef);
     if (pack) return pack;
     try {
-      const raw = localStorage.getItem(contextPersistKey);
+      const raw = contextPersistKey ? localStorage.getItem(contextPersistKey) : null;
       return raw ? (JSON.parse(raw) as ContextPack) : null;
     } catch {
       return null;
     }
   });
 
-  // Apply ctxRef when present and not resuming an existing session.
   useEffect(() => {
-    if (!ctxRef) return;
-    if (sessionRef) return;
+    if (threadType === 'setup') return;
+    if (!ctxRef || sessionRef || !contextPersistKey) return;
     const pack = readContextPack(ctxRef);
     if (pack) {
       setFrozenContext(pack);
@@ -447,19 +342,21 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
     } catch {
       setFrozenContext(null);
     }
-  }, [contextPersistKey, ctxRef, sessionRef]);
+  }, [contextPersistKey, ctxRef, sessionRef, threadType]);
 
   useEffect(() => {
-    if (ctxRef || sessionRef) return;
+    if (threadType === 'setup') return;
+    if (ctxRef || sessionRef || !contextPersistKey) return;
     try {
       const raw = localStorage.getItem(contextPersistKey);
       setFrozenContext(raw ? (JSON.parse(raw) as ContextPack) : null);
     } catch {
       setFrozenContext(null);
     }
-  }, [contextPersistKey, ctxRef, sessionRef]);
+  }, [contextPersistKey, ctxRef, sessionRef, threadType]);
 
   useEffect(() => {
+    if (threadType === 'setup' || !contextPersistKey) return;
     if (!frozenContext) {
       try {
         localStorage.removeItem(contextPersistKey);
@@ -473,9 +370,9 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
     } catch {
       // noop
     }
-  }, [contextPersistKey, frozenContext]);
+  }, [contextPersistKey, frozenContext, threadType]);
 
-  const pinnedTasks = frozenContext?.tasks || [];
+  const pinnedTasks = threadType === 'setup' ? [] : frozenContext?.tasks || [];
   const [devWorkerOpen, setDevWorkerOpen] = useState(false);
   const [devWorkerHandoff, setDevWorkerHandoff] = useState<TaskHandoffPayload | null>(null);
   const [devWorkerNonce, setDevWorkerNonce] = useState(0);
@@ -486,79 +383,52 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
     return `engineering-dev:${userId}:${profileId}:${sessionTopicId}`;
   }, [activeProfile?.id, session?.user?.id, sessionTopicId]);
 
-  const triggerDevWorkerHandoff = useCallback(() => {
-    if (opsDomain !== 'engineering' || threadType !== 'task') return;
-    const primary =
-      pinnedTasks.find((t) => t.id === routeTaskId) ||
-      pinnedTasks[0] ||
-      null;
-    const summary = primary?.summary || `Engineering task ${routeTaskId}`;
-    const status = (primary?.status || 'pending') as any;
-    const taskType = (primary?.type || 'engineering_linear_issue') as any;
-
-    setDevWorkerHandoff({
-      task_id: routeTaskId,
-      summary,
-      status,
-      lane: 'executing',
-      business_profile_id: activeProfile?.id || undefined,
-      task_type: taskType,
-    });
-    setDevWorkerNonce((v) => v + 1);
-    setDevWorkerOpen(true);
-    addToast('Sent task context to Developer Worker', 'success', 2000);
-  }, [activeProfile?.id, addToast, opsDomain, pinnedTasks, routeTaskId, threadType]);
-
   const contextKey = useMemo(() => {
     return computeContextKey({
-      domain: frozenContext?.domain || domainTag,
+      domain: frozenContext?.domain || sessionDomainTag,
       taskId: sessionTopicId,
       monthKey,
-      pinnedTaskIds: pinnedTasks.map((t) => t.id),
+      pinnedTaskIds: pinnedTasks.map((task) => task.id),
       seed,
     });
-  }, [domainTag, frozenContext?.domain, monthKey, pinnedTasks, seed, sessionTopicId]);
+  }, [frozenContext?.domain, monthKey, pinnedTasks, seed, sessionDomainTag, sessionTopicId]);
 
-  // Auto-resume most recent matching session (same logic as legacy ContextStudio).
   const autoResumeSessionId = useMemo(() => {
-    if (sessionRef) return '';
-    if (freshToken) return '';
-    if (prompt) return ''; // prompt implies "start new run", not resume
+    if (sessionRef || freshToken || prompt) return '';
     try {
       const raw = localStorage.getItem('stimulir_chat_sessions');
       const sessions = raw ? (JSON.parse(raw) as any[]) : [];
 
-      const sessionContextKey = (s: any): string => {
-        if (typeof s?.metadata?.contextKey === 'string' && s.metadata.contextKey) {
-          return s.metadata.contextKey;
+      const sessionContextKey = (candidate: any): string => {
+        if (typeof candidate?.metadata?.contextKey === 'string' && candidate.metadata.contextKey) {
+          return candidate.metadata.contextKey;
         }
-        const pack = s?.metadata?.contextPack;
+        const pack = candidate?.metadata?.contextPack;
         if (!pack || !Array.isArray(pack.tasks)) return '';
         return computeContextKey({
-          domain: pack.domain || s?.metadata?.domain || domainTag,
-          taskId: s?.metadata?.topicId || sessionTopicId,
-          monthKey: pack.monthKey || s?.metadata?.monthKey || monthKey,
-          pinnedTaskIds: pack.tasks.map((t: any) => t?.id).filter(Boolean),
+          domain: pack.domain || candidate?.metadata?.domain || sessionDomainTag,
+          taskId: candidate?.metadata?.topicId || sessionTopicId,
+          monthKey: pack.monthKey || candidate?.metadata?.monthKey || monthKey,
+          pinnedTaskIds: pack.tasks.map((task: any) => task?.id).filter(Boolean),
           seed: pack.seed,
         });
       };
 
       const matches = sessions
-        .filter((s) => s?.id && typeof s.id === 'string')
-        .filter((s) => s?.metadata?.domain === domainTag)
-        .filter((s) => s?.metadata?.topicId === sessionTopicId)
-        .filter((s) => s?.metadata?.monthKey === monthKey)
-        .filter((s) => (ctxRef ? sessionContextKey(s) === contextKey : true))
+        .filter((candidate) => candidate?.id && typeof candidate.id === 'string')
+        .filter((candidate) => candidate?.metadata?.domain === sessionDomainTag)
+        .filter((candidate) => candidate?.metadata?.topicId === sessionTopicId)
+        .filter((candidate) => threadType === 'setup' || candidate?.metadata?.monthKey === monthKey)
+        .filter((candidate) => (ctxRef ? sessionContextKey(candidate) === contextKey : true))
         .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
       return matches[0]?.id || '';
     } catch {
       return '';
     }
-  }, [contextKey, ctxRef, domainTag, freshToken, monthKey, prompt, sessionRef, sessionTopicId]);
+  }, [contextKey, ctxRef, freshToken, monthKey, prompt, sessionDomainTag, sessionRef, sessionTopicId, threadType]);
 
   useEffect(() => {
-    if (sessionRef) return;
-    if (!autoResumeSessionId) return;
+    if (sessionRef || !autoResumeSessionId) return;
     const next = new URLSearchParams(searchParams);
     next.set('session', autoResumeSessionId);
     setSearchParams(next, { replace: true });
@@ -569,18 +439,18 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
     try {
       const raw = localStorage.getItem('stimulir_chat_sessions');
       const sessions = raw ? (JSON.parse(raw) as any[]) : [];
-      const idx = sessions.findIndex((s) => s.id === sessionId);
-      if (idx < 0) return;
-      sessions[idx] = {
-        ...sessions[idx],
+      const index = sessions.findIndex((candidate) => candidate.id === sessionId);
+      if (index < 0) return;
+      sessions[index] = {
+        ...sessions[index],
         metadata: {
-          ...(sessions[idx].metadata || {}),
+          ...(sessions[index].metadata || {}),
           contextKey: pack
             ? computeContextKey({
-                domain: pack.domain || sessions[idx]?.metadata?.domain || domainTag,
-                taskId: sessions[idx]?.metadata?.topicId || sessionTopicId,
-                monthKey: pack.monthKey || sessions[idx]?.metadata?.monthKey || monthKey,
-                pinnedTaskIds: pack.tasks.map((t) => t.id),
+                domain: pack.domain || sessions[index]?.metadata?.domain || sessionDomainTag,
+                taskId: sessions[index]?.metadata?.topicId || sessionTopicId,
+                monthKey: pack.monthKey || sessions[index]?.metadata?.monthKey || monthKey,
+                pinnedTaskIds: pack.tasks.map((task) => task.id),
                 seed: pack.seed,
               })
             : undefined,
@@ -590,17 +460,41 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
         updatedAt: new Date().toISOString(),
       };
       localStorage.setItem('stimulir_chat_sessions', JSON.stringify(sessions));
+      emitLocalChatHistoryChanged();
     } catch {
       // noop
     }
-  }, [domainTag, monthKey, sessionTopicId]);
+  }, [monthKey, sessionDomainTag, sessionTopicId]);
+
+  const updateLocalSessionMetadata = useCallback(
+    (sessionId: string, buildNextMetadata: (currentMetadata: Record<string, any>) => Record<string, any>) => {
+      if (!sessionId || !sessionId.startsWith('local-')) return;
+      try {
+        const raw = localStorage.getItem('stimulir_chat_sessions');
+        const sessions = raw ? (JSON.parse(raw) as any[]) : [];
+        const index = sessions.findIndex((candidate) => candidate.id === sessionId);
+        if (index < 0) return;
+        const currentMetadata = (sessions[index]?.metadata || {}) as Record<string, any>;
+        sessions[index] = {
+          ...sessions[index],
+          metadata: buildNextMetadata(currentMetadata),
+          updatedAt: new Date().toISOString(),
+        };
+        localStorage.setItem('stimulir_chat_sessions', JSON.stringify(sessions));
+        emitLocalChatHistoryChanged();
+      } catch {
+        // noop
+      }
+    },
+    []
+  );
 
   const pinnedItems: ContextStudioPinnedItem[] = useMemo(() => {
-    return pinnedTasks.map((t) => ({
-      id: t.id,
-      title: t.summary,
-      subtitle: `${t.status || 'unknown'}${t.type ? ` · ${t.type}` : ''}`,
-      json: t,
+    return pinnedTasks.map((task) => ({
+      id: task.id,
+      title: task.summary,
+      subtitle: `${task.status || 'unknown'}${task.type ? ` · ${task.type}` : ''}`,
+      json: task,
     }));
   }, [pinnedTasks]);
 
@@ -621,7 +515,7 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
   const handleRemovePinnedTask = useCallback(
     (removeId: string) => {
       if (!frozenContext) return;
-      const nextTasks = frozenContext.tasks.filter((t) => t.id !== removeId);
+      const nextTasks = frozenContext.tasks.filter((task) => task.id !== removeId);
       const next: ContextPack = {
         ...frozenContext,
         tasks: nextTasks,
@@ -640,12 +534,25 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
     if (sessionRef) persistContextPackForLocalSession(sessionRef, next);
   }, [frozenContext, persistContextPackForLocalSession, sessionRef]);
 
-  const handleExitStudio = useCallback(() => {
-    const origin = window.location.origin && window.location.origin !== 'null' ? window.location.origin : '';
-    window.location.assign(`${origin}${opsBasePath}`);
-  }, [opsBasePath]);
+  const activeChatSessionId = sessionRef || autoResumeSessionId || '';
+  const hasActiveConversation = Boolean(activeChatSessionId);
+  const headerLayout = useDesktopHeaderLayout('chat');
+  const [opsHeaderFilters, setOpsHeaderFilters] = useState<TaskFiltersState>(DEFAULT_HEADER_FILTERS);
+  const [opsHeaderFiltersOpen, setOpsHeaderFiltersOpen] = useState(false);
+  const [showLivePopover, setShowLivePopover] = useState(false);
+  const [opsHeaderRefreshing, setOpsHeaderRefreshing] = useState(false);
+  const [opsHeaderCounts, setOpsHeaderCounts] = useState<Record<'pending' | 'approved' | 'rejected', number>>({
+    pending: 0,
+    approved: 0,
+    rejected: 0,
+  });
+  const preferredGovernMode = useMemo(
+    () => readLastGovernViewMode(opsDomain, activeProfile?.id) || getDefaultGovernViewMode(opsDomain),
+    [activeProfile?.id, opsDomain]
+  );
+  const headerGroupGapClass = headerLayout.density === 'dense' ? 'gap-1.5' : headerLayout.density === 'compact' ? 'gap-2' : 'gap-3';
 
-  const handleStartNewChat = useCallback(() => {
+  const handleStartNewChatSession = useCallback(() => {
     const next = new URLSearchParams(searchParams);
     next.delete('session');
     next.delete('prompt');
@@ -655,31 +562,126 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
     } else {
       next.delete('thread');
     }
-    setSearchParams(next);
+    if (threadType === 'setup') {
+      next.delete('month');
+    }
+    setSearchParams(next, { replace: true });
   }, [searchParams, setSearchParams, threadType]);
 
-  const handleSelectHistorySession = useCallback(
-    (sessionItem: LocalChatHistorySession) => {
-      if (!sessionItem?.id) return;
-      const sessionMonthKey = sessionItem.metadata?.monthKey || monthKey;
-      const isWorkspaceThread =
-        sessionItem.metadata?.threadType === 'month_workspace' ||
-        String(sessionItem.metadata?.topicId || '').startsWith('workspace:');
+  const handleExitStudio = useCallback(() => {
+    handleStartNewChatSession();
+  }, [handleStartNewChatSession]);
 
-      if (isWorkspaceThread) {
-        navigate(`${opsBasePath}/chat?thread=workspace&month=${sessionMonthKey}&session=${sessionItem.id}`);
+  const handleToggleHeaderQuickFilter = useCallback((status: 'pending' | 'approved' | 'rejected') => {
+    setOpsHeaderFilters((current) => ({
+      ...current,
+      status: current.status.includes(status) ? current.status.filter((value) => value !== status) : [status],
+    }));
+  }, []);
+
+  const refreshOpsHeaderCounts = useCallback(
+    async (isManualRefresh = false) => {
+      if (!activeProfile?.id) {
+        setOpsHeaderCounts({ pending: 0, approved: 0, rejected: 0 });
         return;
       }
 
-      const taskIdFromHistory = sessionItem.metadata?.topicId || routeTaskId;
-      if (!taskIdFromHistory) {
-        addToast('This conversation has no linked task in the current domain.', 'error');
-        return;
+      if (isManualRefresh) {
+        setOpsHeaderRefreshing(true);
       }
 
-      navigate(`${opsBasePath}/context/${taskIdFromHistory}?month=${sessionMonthKey}&session=${sessionItem.id}`);
+      try {
+        if (activeOpsDomain === 'growth') {
+          const limit = 200;
+          const allSignals: any[] = [];
+          const allLeads: any[] = [];
+
+          for (let offset = 0; ; offset += limit) {
+            // eslint-disable-next-line no-await-in-loop
+            const page = await signalsApi.list({
+              stage: 'signal',
+              limit,
+              offset,
+              business_profile_id: activeProfile.id,
+            });
+            const rows = Array.isArray(page) ? page : [];
+            allSignals.push(...rows);
+            if (rows.length < limit) break;
+          }
+
+          for (let offset = 0; ; offset += limit) {
+            // eslint-disable-next-line no-await-in-loop
+            const page = await leadsApi.list({
+              limit,
+              offset,
+              business_profile_id: activeProfile.id,
+            });
+            const rows = Array.isArray(page) ? page : [];
+            allLeads.push(...rows);
+            if (rows.length < limit) break;
+          }
+
+          const growthTasks = applyMonthScopeToTasks(
+            buildGrowthBoardCards(allSignals, allLeads).map(mapGrowthBoardCardToTask),
+            monthScope,
+            activeOpsDomain
+          );
+          setOpsHeaderCounts(countHeaderStatuses(growthTasks));
+          return;
+        }
+
+        const limit = 200;
+        const rows: Array<Record<string, any>> = [];
+        for (let skip = 0; ; skip += limit) {
+          // eslint-disable-next-line no-await-in-loop
+          const response = await apiClient.get('/api/v1/tasks/', {
+            params: {
+              skip,
+              limit,
+              business_profile_id: activeProfile.id,
+            },
+          });
+          const page = Array.isArray(response.data) ? response.data : [];
+          rows.push(...page);
+          if (page.length < limit) break;
+        }
+
+        const scopedTasks = mapRowsToScopedHeaderTasks(rows, activeOpsDomain, monthScope);
+        setOpsHeaderCounts(countHeaderStatuses(scopedTasks));
+      } catch {
+        const cachedTasks = readDesktopWorkspaceTasks<Task>(activeProfile.id, activeOpsDomain, monthKey) || [];
+        setOpsHeaderCounts(countHeaderStatuses(cachedTasks));
+      } finally {
+        if (isManualRefresh) {
+          setOpsHeaderRefreshing(false);
+        }
+      }
     },
-    [addToast, monthKey, navigate, opsBasePath, routeTaskId]
+    [activeOpsDomain, activeProfile?.id, monthKey, monthScope]
+  );
+
+  useEffect(() => {
+    if (!activeProfile?.id) {
+      setOpsHeaderCounts({ pending: 0, approved: 0, rejected: 0 });
+      return;
+    }
+    const cachedTasks = readDesktopWorkspaceTasks<Task>(activeProfile.id, activeOpsDomain, monthKey) || [];
+    if (cachedTasks.length > 0) {
+      setOpsHeaderCounts(countHeaderStatuses(cachedTasks));
+    }
+    void refreshOpsHeaderCounts(false);
+  }, [activeOpsDomain, activeProfile?.id, monthKey, refreshOpsHeaderCounts]);
+
+  const handleOpenTaskFromInbox = useCallback(
+    (taskId: string) => {
+      if (!taskId) return;
+      navigate(
+        getOpsTaskChatPath(opsDomain, taskId, {
+          monthKey,
+        })
+      );
+    },
+    [monthKey, navigate, opsDomain]
   );
 
   const handleInvokeGrowthTool = useCallback(
@@ -687,7 +689,7 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
       tool: 'growth_radar' | 'growth_experiment' | 'growth_apply_lead',
       payload?: { pinnedItems?: ContextStudioPinnedItem[] }
     ) => {
-      if (opsDomain !== 'growth') return;
+      if (activeOpsDomain !== 'growth') return;
       if (tool === 'growth_apply_lead') {
         const leadFromPins = (payload?.pinnedItems || []).find(
           (item) => item.json?.entityType === 'lead' || item.json?.extractedData?.growth_entity_type === 'lead'
@@ -724,10 +726,102 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
       await experimentsApi.run(drafts[0].id);
       addToast(`Experiment triggered: ${drafts[0].name}`, 'success');
     },
-    [activeProfile?.id, addToast, frozenContext?.tasks, opsDomain]
+    [activeOpsDomain, activeProfile?.id, addToast, session?.user?.email, session?.user?.id]
   );
 
-  if (!aiAccessLoading && !isWorkspaceAccessible(opsDomain)) {
+  const handleSelectPrimaryMode = useCallback(
+    (mode: 'chat' | 'govern') => {
+      if (mode === 'chat' || threadType === 'setup') return;
+      writeLastOpsChatPath(
+        opsDomain,
+        `${location.pathname}${location.search}${location.hash}`,
+        activeProfile?.id,
+        monthKey,
+      );
+      const taskIdForGovern = threadType === 'task' ? routeTaskId : '';
+      const governMode = taskIdForGovern ? 'list' : preferredGovernMode;
+      navigate(
+        getOpsGovernPath(opsDomain, governMode, {
+          taskId: taskIdForGovern || undefined,
+          monthKey,
+        })
+      );
+    },
+    [activeProfile?.id, location.hash, location.pathname, location.search, monthKey, navigate, opsDomain, preferredGovernMode, routeTaskId, threadType]
+  );
+
+  useEffect(() => {
+    if (threadType === 'setup') return;
+    writeLastOpsChatPath(
+      opsDomain,
+      `${location.pathname}${location.search}${location.hash}`,
+      activeProfile?.id,
+      monthKey,
+    );
+  }, [activeProfile?.id, location.hash, location.pathname, location.search, monthKey, opsDomain, threadType]);
+
+  const handleEnterWorkspace = useCallback(
+    async (domain: OnboardingOpsDomain) => {
+      const promotedTopicId = `workspace:${
+        domain === 'engineering' ? 'engineering_ops' : domain === 'growth' ? 'growth_ops' : 'finance_ops'
+      }:${activeProfile?.id || 'global'}:${monthKey}`;
+      if (activeChatSessionId) {
+        updateLocalSessionMetadata(activeChatSessionId, (currentMetadata) => ({
+          ...currentMetadata,
+          domain: domain === 'engineering' ? 'engineering_ops' : domain === 'growth' ? 'growth_ops' : 'finance_ops',
+          threadType: 'month_workspace',
+          operationType:
+            domain === 'engineering' ? 'engineering_delivery' : domain === 'growth' ? 'growth_ops' : 'month_end_close',
+          modeContext: undefined,
+          monthKey,
+          topicId: promotedTopicId,
+          businessProfileId: activeProfile?.id,
+          businessProfileName: activeProfile?.name,
+          businessIndustry: activeProfile?.industry,
+          defaultOpsDomain: domain,
+          setupStatus: 'ready',
+          setupChecklist: setupFlowState?.checklist,
+        }));
+      }
+      navigate(
+        getOpsChatPath(domain, {
+          sessionId: activeChatSessionId || undefined,
+          monthKey,
+        }),
+        { replace: true }
+      );
+    },
+    [activeChatSessionId, activeProfile?.id, activeProfile?.industry, activeProfile?.name, monthKey, navigate, setupFlowState?.checklist, updateLocalSessionMetadata]
+  );
+
+  useEffect(() => {
+    if (threadType !== 'setup' || !activeChatSessionId) return;
+    updateLocalSessionMetadata(activeChatSessionId, (currentMetadata) => ({
+      ...currentMetadata,
+      domain: 'setup',
+      threadType: 'setup_thread',
+      operationType: 'setup',
+      topicId: sessionTopicId,
+      businessProfileId: activeProfile?.id,
+      businessProfileName: activeProfile?.name,
+      businessIndustry: activeProfile?.industry,
+      defaultOpsDomain: setupFlowState?.defaultOpsDomain || getDefaultOpsDomain(user),
+      setupStatus: setupFlowState?.status || 'draft',
+      setupChecklist: setupFlowState?.checklist,
+    }));
+  }, [
+    activeChatSessionId,
+    activeProfile?.id,
+    activeProfile?.industry,
+    activeProfile?.name,
+    sessionTopicId,
+    setupFlowState,
+    threadType,
+    updateLocalSessionMetadata,
+    user,
+  ]);
+
+  if (!isSetupThread && !aiAccessLoading && !isWorkspaceAccessible(opsDomain)) {
     return (
       <div className="finance-ops-theme flex h-full items-center justify-center px-6 text-center text-sm text-muted-foreground">
         This workspace is disabled by platform controls.
@@ -742,119 +836,213 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
         workspace={{
           scopeKey,
           title: activeProfile?.name || 'Stimulir',
-          subtitle: threadType === 'workspace' ? `${monthKey} · Workspace chat` : monthKey,
+          subtitle:
+            threadType === 'setup'
+              ? 'Chat-first onboarding'
+              : threadType === 'workspace'
+                ? `${monthKey} · Workspace chat`
+                : monthKey,
+          leftControls: <DesktopNavbarIdentity monthKey={monthKey} density={headerLayout.density} />,
+          headerDensity: headerLayout.density,
+          chromeVariant: 'ops',
           rightControls: (
-            <div className="flex items-center gap-2">
-              {contextStudioPreview ? (
-                <Badge
-                  variant="secondary"
-                  className="border-border bg-secondary/50 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground"
-                >
-                  Preview
-                </Badge>
+            <div
+              className={cn(
+                'flex min-w-0 items-center justify-end overflow-visible pl-3',
+                headerLayout.density === 'dense'
+                  ? 'flex-wrap gap-y-2'
+                  : headerLayout.density === 'compact'
+                    ? 'flex-wrap gap-y-2'
+                    : '',
+                headerGroupGapClass
+              )}
+            >
+              {threadType !== 'setup' ? (
+                <MonthYearSelector density={headerLayout.density} />
               ) : null}
-              <HoverTooltip
-                content="Start a fresh chat in this scope"
-                side="bottom"
-                bubbleClassName="max-w-none whitespace-nowrap"
-              >
-                <button
-                  type="button"
-                  onClick={handleStartNewChat}
-                  aria-label="Start a fresh chat in this scope"
-                  className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-border bg-card text-foreground transition-colors hover:bg-secondary/60"
-                >
-                  <Plus className="h-4 w-4 text-primary" />
-                </button>
-              </HoverTooltip>
-              <ContextStudioHistoryButton
-                domain={domainTag}
-                monthKey={monthKey}
-                fallbackTaskId={threadType === 'task' ? routeTaskId || null : null}
-                businessProfileId={activeProfile?.id || null}
-                activeSessionId={sessionRef || autoResumeSessionId}
-                onSelectSession={handleSelectHistorySession}
+              {threadType !== 'setup' && headerLayout.showSeparators ? <div className="h-6 w-px bg-border" /> : null}
+              <PrimaryModeSwitcher
+                activeMode="chat"
+                governDisabled={threadType === 'setup'}
+                onSelectMode={handleSelectPrimaryMode}
+                density={headerLayout.density}
+                className="shrink-0"
               />
-              <MonthYearSelector />
-              {opsDomain === 'engineering' && threadType === 'task' ? (
-                <button
-                  type="button"
-                  onClick={triggerDevWorkerHandoff}
-                  className="inline-flex items-center gap-2 rounded-xl border border-border bg-card px-3 py-2 text-xs font-semibold text-foreground transition-colors hover:bg-secondary/60"
-                  title="Send this context into the Developer Worker and start execution"
-                >
-                  <Wrench className="h-4 w-4 text-primary" />
-                  <span>Handoff</span>
-                </button>
-              ) : null}
+              <DesktopNavbarActionStrip
+                density={headerLayout.density}
+                workersOpen={showLivePopover}
+                onToggleWorkers={() => setShowLivePopover((current) => !current)}
+                pills={
+                  (['pending', 'approved', 'rejected'] as const).map((status) => ({
+                    id: status,
+                    label: status,
+                    count: opsHeaderCounts[status],
+                    active: opsHeaderFilters.status.includes(status),
+                    onClick: () => handleToggleHeaderQuickFilter(status),
+                    activeClassName: HEADER_STATUS_PILL_STYLES[status].active,
+                    idleClassName: HEADER_STATUS_PILL_STYLES[status].idle,
+                  }))
+                }
+                filters={opsHeaderFilters}
+                onChangeFilters={setOpsHeaderFilters}
+                filtersOpen={opsHeaderFiltersOpen}
+                onToggleFilters={() => setOpsHeaderFiltersOpen((current) => !current)}
+                onRefresh={() => void refreshOpsHeaderCounts(true)}
+                refreshing={opsHeaderRefreshing}
+                showProfile={false}
+              />
             </div>
           ),
-          onExit: handleExitStudio,
+          trailingControls: (
+            <>
+              <div className="h-6 w-px bg-border" />
+              <InboxPopover
+                fallbackTaskId={threadType === 'task' ? routeTaskId || null : null}
+                currentMonthKey={monthKey}
+                currentOpsDomain={opsDomain}
+                onOpenTask={handleOpenTaskFromInbox}
+                density={headerLayout.density}
+              />
+              <UserProfile density={headerLayout.density} />
+            </>
+          ),
+          showPanelToggle: true,
+          onStartNewSession: hasActiveConversation ? handleStartNewChatSession : undefined,
+          onExit: hasActiveConversation ? handleExitStudio : undefined,
         }}
         chat={{
-          transport: opsDomain === 'growth' ? 'growth' : opsDomain === 'engineering' ? 'engineering' : 'finance',
+          transport: activeOpsDomain === 'growth' ? 'growth' : activeOpsDomain === 'engineering' ? 'engineering' : 'finance',
           sessionId: sessionRef || undefined,
           onSessionCreated: (sessionId) => {
             const next = new URLSearchParams(searchParams);
             next.set('session', sessionId);
             if (threadType === 'workspace') {
               next.set('thread', 'workspace');
+            } else {
+              next.delete('thread');
+            }
+            if (threadType === 'setup') {
+              next.delete('month');
             }
             setSearchParams(next, { replace: true });
           },
           sessionTopicId,
           sessionMetadata: {
-            domain: frozenContext?.domain || domainTag,
-            threadType: frozenContext?.threadType || (threadType === 'workspace' ? 'month_workspace' : 'task_thread'),
+            domain: frozenContext?.domain || sessionDomainTag,
+            threadType:
+              frozenContext?.threadType ||
+              (threadType === 'setup'
+                ? 'setup_thread'
+                : threadType === 'workspace'
+                  ? 'month_workspace'
+                  : 'task_thread'),
             operationType:
               frozenContext?.operationType ||
-              (opsDomain === 'engineering' ? 'engineering_delivery' : opsDomain === 'growth' ? 'growth_ops' : 'month_end_close'),
-            modeContext: frozenContext?.mode || (threadType === 'workspace' ? undefined : (opsDomain === 'engineering' ? 'kanban' : 'swipe')),
-            monthKey,
+              (threadType === 'setup'
+                ? 'setup'
+                : opsDomain === 'engineering'
+                  ? 'engineering_delivery'
+                  : opsDomain === 'growth'
+                    ? 'growth_ops'
+                    : 'month_end_close'),
+            modeContext:
+              frozenContext?.mode ||
+              (threadType === 'setup'
+                ? undefined
+                : threadType === 'workspace'
+                  ? undefined
+                  : opsDomain === 'engineering'
+                    ? 'kanban'
+                    : 'swipe'),
+            monthKey: threadType === 'setup' ? undefined : monthKey,
             contextKey,
-            taskCount: frozenContext?.taskCount ?? (threadType === 'workspace' ? 0 : (routeTaskId && routeTaskId !== 'unknown-task' ? 1 : 0)),
+            topicId: sessionTopicId,
+            taskCount:
+              frozenContext?.taskCount ??
+              (threadType === 'workspace'
+                ? 0
+                : threadType === 'setup'
+                  ? 0
+                  : routeTaskId && routeTaskId !== 'unknown-task'
+                    ? 1
+                    : 0),
             businessProfileId: activeProfile?.id,
             businessProfileName: activeProfile?.name,
             businessIndustry: activeProfile?.industry,
+            defaultOpsDomain: setupFlowState?.defaultOpsDomain || activeOpsDomain,
+            setupStatus: threadType === 'setup' ? setupFlowState?.status || 'draft' : undefined,
+            setupChecklist: threadType === 'setup' ? setupFlowState?.checklist : undefined,
+            filters:
+              threadType === 'setup'
+                ? undefined
+                : {
+                    statuses: opsHeaderFilters.status,
+                    taskTypes: opsHeaderFilters.type,
+                  },
             toolsIntended,
             contextPack: frozenContext || undefined,
           },
-          autoResume: false, // wrapper manages resume via URL param for stability
+          autoResume: false,
           pinnedAttachments,
           systemPreamble: seed || undefined,
           initialPrompt: prompt || undefined,
           autoSendInitialPrompt: !!prompt,
           autoStartVoiceOnMount: autoStartVoice,
-          availableTools: opsDomain === 'growth' ? (growthAvailableTools || []) : undefined,
+          availableTools: activeOpsDomain === 'growth' ? growthAvailableTools || [] : undefined,
           onInvokeTool:
-            opsDomain === 'growth'
+            activeOpsDomain === 'growth'
               ? async (tool, payload) => {
                   await handleInvokeGrowthTool(tool, { pinnedItems: payload.pinnedItems });
                 }
               : undefined,
         }}
-        pinnedContext={{
-          items: pinnedItems,
-          onRemoveItem: frozenContext ? handleRemovePinnedTask : undefined,
-          onClear: frozenContext ? handleClearPinnedTasks : undefined,
-        }}
+        pinnedContext={
+          threadType === 'setup'
+            ? undefined
+            : {
+                items: pinnedItems,
+                onRemoveItem: frozenContext ? handleRemovePinnedTask : undefined,
+                onClear: frozenContext ? handleClearPinnedTasks : undefined,
+              }
+        }
+        inlineCards={
+          threadType === 'setup' ? (
+            <>
+              <SetupFlowCards
+                sessionId={activeChatSessionId || undefined}
+                onStateChange={setSetupFlowState}
+                onEnterWorkspace={handleEnterWorkspace}
+                onExtAppCards={(cards) => {
+                  setSetupExtAppCards((prev) => mergeRuntimeExtAppCards(prev, cards));
+                }}
+              />
+              {setupExtAppCards.length > 0 ? <ExtAppCardHost cards={setupExtAppCards} /> : null}
+            </>
+          ) : undefined
+        }
         layout={{ variant: 'fullpage', defaultMode: 'chat_only' }}
+      />
+
+      <WorkerStatusPopover
+        isOpen={showLivePopover}
+        onClose={() => setShowLivePopover(false)}
+        opsDomain={activeOpsDomain}
       />
 
       {opsDomain === 'engineering' && devWorkerOpen ? (
         <div className="fixed inset-0 z-[80] bg-black/40 backdrop-blur-sm">
-          <div className="absolute inset-y-4 right-4 left-4 flex flex-col overflow-hidden rounded-2xl border border-border bg-background shadow-2xl">
+          <div className="absolute inset-y-4 left-4 right-4 flex flex-col overflow-hidden rounded-2xl border border-border bg-background shadow-2xl">
             <div className="flex items-center justify-between border-b border-border bg-card px-4 py-3">
               <div className="min-w-0">
                 <p className="text-sm font-semibold text-foreground">Developer Worker</p>
-                <p className="text-xs text-muted-foreground truncate">{devWorkerHandoff?.summary || routeTaskId}</p>
+                <p className="truncate text-xs text-muted-foreground">{devWorkerHandoff?.summary || routeTaskId}</p>
               </div>
               <button
                 type="button"
                 onClick={() => setDevWorkerOpen(false)}
                 className={cn(
-                  "inline-flex items-center justify-center rounded-lg border border-border bg-card p-2 text-muted-foreground",
-                  "transition-colors hover:bg-secondary hover:text-foreground"
+                  'inline-flex items-center justify-center rounded-lg border border-border bg-card p-2 text-muted-foreground',
+                  'transition-colors hover:bg-secondary hover:text-foreground'
                 )}
                 aria-label="Close Developer Worker"
               >

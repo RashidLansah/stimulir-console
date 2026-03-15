@@ -240,6 +240,16 @@ async def health_check():
     }
 
 
+@app.get("/livez")
+async def liveness_check():
+    """Lightweight liveness probe for container healthchecks and local startup."""
+    return {
+        "status": "ok",
+        "version": settings.APP_VERSION or "dev",
+        "app_role": APP_ROLE,
+    }
+
+
 @app.get(f"{settings.API_V1_STR}/auth/me")
 async def read_users_me(current_user: dict = Depends(deps.get_current_user)):
     return current_user

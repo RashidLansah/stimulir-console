@@ -12,6 +12,8 @@ import {
   Image,
   Link2,
   Monitor,
+  PanelRightClose,
+  PanelRightOpen,
   Plus,
   Radar,
   Send,
@@ -23,6 +25,7 @@ import { Group, Panel, Separator } from 'react-resizable-panels';
 import { cn } from '@/lib/utils';
 import { ChatMessage } from '@/components/agent-chat/ChatMessage';
 import { ActionProposalCard } from '@/components/agent-chat/ActionProposalCard';
+import { ExtAppCardHost } from '@/components/agent-chat/ExtAppCardHost';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
   ArtifactContent,
@@ -91,6 +94,7 @@ import {
 } from '@/lib/local-runtime/preferences';
 import { readOverlayState, writeOverlayState } from '@/lib/ui/popover-continuity';
 import { useLocation } from 'react-router-dom';
+import type { DesktopHeaderDensity } from '@/lib/hooks/useDesktopHeaderLayout';
 
 function makeArtifactId(scopeKey: string, parsed: ParsedArtifactPayload): string {
   const rawIdentifier = String(parsed.identifier || parsed.id || '').trim().toLowerCase();
@@ -588,6 +592,7 @@ function ChatInputArea({
   onChangeExecutionTarget,
   onChangePermissionProfile,
   continuityKey,
+  layoutStyle = 'docked',
 }: {
   pinnedItems: ContextStudioPinnedItem[];
   onRemovePinnedItem?: (id: string) => void;
@@ -617,6 +622,7 @@ function ChatInputArea({
   onChangeExecutionTarget: (value: 'cloud' | 'local_project') => void;
   onChangePermissionProfile: (value: 'default' | 'full') => void;
   continuityKey?: string;
+  layoutStyle?: 'docked' | 'floating';
 }) {
   const showPinnedTray = pinnedItems.length > 0;
   const canOpenTools = Boolean(
@@ -989,7 +995,13 @@ function ChatInputArea({
   }, [overlayOpen]);
 
   return (
-    <div className="border-t border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] p-4">
+    <div
+      className={cn(
+        layoutStyle === 'docked'
+          ? 'border-t border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] p-4'
+          : 'bg-transparent px-4 pb-4 pt-0'
+      )}
+    >
       {showPinnedTray && (
         <div className="mx-auto mb-4 max-w-3xl">
           <div className="mb-2.5 flex items-center justify-between gap-2">
@@ -1527,8 +1539,14 @@ export interface ContextStudioProps {
     scopeKey: string;
     title: string;
     subtitle?: string;
+    leftControls?: React.ReactNode;
     rightControls?: React.ReactNode;
+    trailingControls?: React.ReactNode;
+    showPanelToggle?: boolean;
+    onStartNewSession?: () => void;
     onExit?: () => void;
+    headerDensity?: DesktopHeaderDensity;
+    chromeVariant?: 'studio' | 'ops';
   };
   chat: {
     transport: 'finance' | 'engineering' | 'growth';
@@ -1551,6 +1569,7 @@ export interface ContextStudioProps {
     onClear?: () => void;
   };
   onPinArtifactToContext?: (artifact: ArtifactRecord) => void;
+  inlineCards?: ReactNode;
   layout?: {
     variant: 'fullpage' | 'dock';
     defaultMode?: StudioMode;
@@ -1563,6 +1582,7 @@ export function ContextStudio({
   chat,
   pinnedContext,
   onPinArtifactToContext,
+  inlineCards,
   layout = { variant: 'fullpage', defaultMode: 'chat_only' },
 }: ContextStudioProps) {
   const { user } = useAuth();
@@ -2745,6 +2765,7 @@ export function ContextStudio({
     isStreaming,
     error,
     pendingActions,
+    extAppCards,
     executeAction,
     dismissAction,
     sendMessage,
@@ -3411,6 +3432,11 @@ export function ContextStudio({
       </div>
     ) : null;
 
+  const extAppCardBlock =
+    extAppCards.length > 0 ? (
+      <ExtAppCardHost cards={extAppCards} />
+    ) : null;
+
   const handleInlineOpenArtifact = useCallback((payload: ParsedArtifactPayload, sourceMessageId?: string) => {
     // For streaming cards with no content yet, open/create the live artifact shell
     // without forcing completion.
@@ -3506,6 +3532,15 @@ export function ContextStudio({
     }
     return -1;
   }, [renderMessages]);
+  const shouldFloatComposer =
+    !openSplit &&
+    renderMessages.length === 0 &&
+    pendingActions.length === 0 &&
+    !inlineCards &&
+    !resolvedVoiceSessionId &&
+    !chatError &&
+    !chatInputLoading &&
+    chatInputRequests.length === 0;
 
   useEffect(() => {
     const node = endRef.current as unknown as { scrollIntoView?: (opts?: any) => void } | null;
@@ -3587,41 +3622,199 @@ export function ContextStudio({
   );
 
   return (
-    <div className={cn('context-studio bg-[hsl(var(--chat-bg,30_25%_98%))]', layout.variant === 'fullpage' ? 'h-screen' : 'h-full')}>
+    <div
+      className={cn(
+        'context-studio',
+        workspace.chromeVariant === 'ops' ? 'finance-ops-theme bg-background' : 'bg-[hsl(var(--chat-bg,30_25%_98%))]',
+        layout.variant === 'fullpage' ? 'h-screen' : 'h-full'
+      )}
+    >
       <div className="flex h-full flex-col">
         {showHeader ? (
-          <header className="flex items-center justify-between border-b border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] px-3 sm:px-5 py-3 shadow-[var(--chat-shadow-sm)]">
-            <div className="flex min-w-0 items-center gap-3">
-              <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-[hsl(var(--chat-surface,0_0%_100%))] shadow-[var(--chat-shadow-sm)] ring-1 ring-[hsl(var(--chat-border,0_0%_90%))]">
-                <StimulirLogo size={22} />
-              </div>
-              <div className="min-w-0">
-                <p className="truncate text-sm font-semibold tracking-tight text-foreground">
-                  {workspace.title}
-                </p>
-                {workspace.subtitle && (
-                  <p className="truncate text-[11px] font-medium text-[hsl(var(--chat-muted,30_10%_55%))]/60">
-                    {workspace.subtitle}
-                  </p>
-                )}
-              </div>
+          <header
+            className={cn(
+              'flex items-center justify-between border-b',
+              workspace.chromeVariant === 'ops'
+                ? 'border-border bg-card'
+                : 'border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] shadow-[var(--chat-shadow-sm)]',
+              workspace.headerDensity === 'dense'
+                ? 'gap-2 px-3 py-2'
+                : workspace.headerDensity === 'compact'
+                  ? 'gap-2.5 px-3 py-2.5 sm:px-4'
+                  : 'gap-3 px-3 py-3 sm:px-5'
+            )}
+          >
+            <div
+              className={cn(
+                'flex min-w-0 flex-[1_1_auto] items-center',
+                workspace.headerDensity === 'dense' ? 'gap-2' : 'gap-3'
+              )}
+            >
+              {workspace.leftControls ? (
+                workspace.leftControls
+              ) : (
+                <>
+                  <div
+                    className={cn(
+                      'flex items-center justify-center bg-[hsl(var(--chat-surface,0_0%_100%))] shadow-[var(--chat-shadow-sm)] ring-1 ring-[hsl(var(--chat-border,0_0%_90%))]',
+                      workspace.headerDensity === 'dense'
+                        ? 'h-8 w-8 rounded-lg'
+                        : workspace.headerDensity === 'compact'
+                          ? 'h-[34px] w-[34px] rounded-xl'
+                          : 'h-9 w-9 rounded-xl'
+                    )}
+                  >
+                    <StimulirLogo size={workspace.headerDensity === 'dense' ? 18 : 22} />
+                  </div>
+                  <div className="min-w-0">
+                    <p
+                      className={cn(
+                        'truncate font-semibold tracking-tight text-foreground',
+                        workspace.headerDensity === 'dense'
+                          ? 'text-[13px]'
+                          : workspace.headerDensity === 'compact'
+                            ? 'text-[13px]'
+                            : 'text-sm'
+                      )}
+                    >
+                      {workspace.title}
+                    </p>
+                    {workspace.subtitle && (
+                      <p
+                        className={cn(
+                          'truncate font-medium text-[hsl(var(--chat-muted,30_10%_55%))]/60',
+                          workspace.headerDensity === 'dense' ? 'text-[10px]' : 'text-[11px]'
+                        )}
+                      >
+                        {workspace.subtitle}
+                      </p>
+                    )}
+                  </div>
+                </>
+              )}
             </div>
-            <div className="flex items-center gap-2">
+            <div
+              className={cn(
+                'ml-auto flex min-w-0 items-center justify-end overflow-visible',
+                workspace.chromeVariant === 'ops'
+                  ? workspace.headerDensity === 'dense'
+                    ? 'gap-1.5 flex-wrap'
+                    : workspace.headerDensity === 'compact'
+                      ? 'gap-2 flex-wrap'
+                      : 'gap-2'
+                  : workspace.headerDensity === 'dense'
+                    ? 'gap-1.5 flex-wrap'
+                    : 'gap-2 flex-wrap'
+              )}
+            >
               {workspace.rightControls}
+              {workspace.showPanelToggle ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (isMobilePlatform) return;
+                    if (mode === 'split_artifact' || mode === 'artifact_fullscreen') {
+                      setMode('chat_only');
+                      return;
+                    }
+                    const targetArtifactId = openArtifactId || artifacts[0]?.id || '';
+                    if (!targetArtifactId) return;
+                    openArtifactMobile(targetArtifactId);
+                    setMode('split_artifact');
+                  }}
+                  disabled={isMobilePlatform || artifacts.length === 0}
+                  className={cn(
+                    'inline-flex items-center justify-center border text-foreground transition-colors',
+                    workspace.chromeVariant === 'ops'
+                      ? 'border-border bg-card hover:bg-secondary/60'
+                      : 'border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] shadow-[var(--chat-shadow-sm)]',
+                    workspace.headerDensity === 'dense'
+                      ? 'h-8 w-8 rounded-lg'
+                      : workspace.headerDensity === 'compact'
+                        ? 'h-9 w-9 rounded-xl'
+                        : 'h-10 w-10 rounded-xl',
+                    artifacts.length === 0 || isMobilePlatform
+                      ? 'cursor-not-allowed text-[hsl(var(--chat-muted,30_10%_55%))]/50'
+                      : workspace.chromeVariant === 'ops'
+                        ? ''
+                        : 'hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))]',
+                    (mode === 'split_artifact' || mode === 'artifact_fullscreen') &&
+                      (workspace.chromeVariant === 'ops'
+                        ? 'ring-1 ring-primary/25'
+                        : 'ring-1 ring-[hsl(var(--chat-accent,27_55%_63%))]/30')
+                  )}
+                  aria-label="Toggle artifact panel"
+                  title={artifacts.length === 0 ? 'Artifact panel opens after the first artifact is generated' : 'Toggle artifact panel'}
+                >
+                  {mode === 'split_artifact' || mode === 'artifact_fullscreen' ? (
+                    <PanelRightClose className="h-4 w-4" />
+                  ) : (
+                    <PanelRightOpen className="h-4 w-4" />
+                  )}
+                </button>
+              ) : null}
+              {workspace.onStartNewSession ? (
+                <button
+                  type="button"
+                  onClick={workspace.onStartNewSession}
+                  className={cn(
+                    'inline-flex items-center justify-center transition-colors hover:text-foreground',
+                    workspace.chromeVariant === 'ops'
+                      ? 'border border-border bg-card text-muted-foreground hover:bg-secondary/60'
+                      : 'text-[hsl(var(--chat-muted,30_10%_55%))] hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))]',
+                    workspace.headerDensity === 'dense'
+                      ? 'h-7 w-7 rounded-lg'
+                      : workspace.headerDensity === 'compact'
+                        ? 'h-[30px] w-[30px] rounded-lg'
+                        : 'h-8 w-8 rounded-xl'
+                  )}
+                  aria-label="Start new chat"
+                  title="Start new chat"
+                >
+                  <Plus className="h-4 w-4" />
+                </button>
+              ) : null}
+              {workspace.trailingControls}
               {artifacts.length > 0 && (
                 <div ref={artifactMenuRef} className="relative">
                   <button
                     type="button"
                     onClick={() => setArtifactMenuOpen((v) => !v)}
-                    className="rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] px-3 py-1.5 text-xs font-medium text-foreground shadow-[var(--chat-shadow-sm)] transition-all hover:shadow-[var(--chat-shadow-md)] hover:border-[hsl(var(--chat-accent,27_55%_63%))]/30"
+                    className={cn(
+                      'rounded-xl px-3 py-1.5 text-xs font-medium text-foreground transition-all',
+                      workspace.chromeVariant === 'ops'
+                        ? 'border border-border bg-card hover:bg-secondary/60'
+                        : 'border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] shadow-[var(--chat-shadow-sm)] hover:border-[hsl(var(--chat-accent,27_55%_63%))]/30 hover:shadow-[var(--chat-shadow-md)]'
+                    )}
                   >
                     Artifacts ({artifacts.length})
                   </button>
                   {artifactMenuOpen && (
-                    <div className="absolute right-0 top-[calc(100%+8px)] z-50 w-[min(320px,calc(100vw-24px))] overflow-hidden rounded-2xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] shadow-[var(--chat-shadow-lg)]">
-                      <div className="border-b border-[hsl(var(--chat-border,30_15%_90%))] px-4 py-2.5">
+                    <div
+                      className={cn(
+                        'absolute right-0 top-[calc(100%+8px)] z-50 w-[min(320px,calc(100vw-24px))] overflow-hidden rounded-2xl',
+                        workspace.chromeVariant === 'ops'
+                          ? 'border border-border bg-popover shadow-lg'
+                          : 'border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] shadow-[var(--chat-shadow-lg)]'
+                      )}
+                    >
+                      <div
+                        className={cn(
+                          'px-4 py-2.5',
+                          workspace.chromeVariant === 'ops'
+                            ? 'border-b border-border'
+                            : 'border-b border-[hsl(var(--chat-border,30_15%_90%))]'
+                        )}
+                      >
                         <p className="text-xs font-semibold text-foreground">Artifacts</p>
-                        <p className="text-[11px] font-medium text-[hsl(var(--chat-muted,30_10%_55%))]/70">
+                        <p
+                          className={cn(
+                            'text-[11px] font-medium',
+                            workspace.chromeVariant === 'ops'
+                              ? 'text-muted-foreground/70'
+                              : 'text-[hsl(var(--chat-muted,30_10%_55%))]/70'
+                          )}
+                        >
                           Latest first
                         </p>
                       </div>
@@ -3630,8 +3823,10 @@ export function ContextStudio({
                           <div
                             key={artifact.id}
                             className={cn(
-                              'px-4 py-3 transition-colors hover:bg-[hsl(var(--chat-bg,0_0%_98%))]',
-                              openArtifactId === artifact.id && 'bg-[hsl(var(--chat-accent-soft,28_30%_95%))]/60'
+                              'px-4 py-3 transition-colors',
+                              workspace.chromeVariant === 'ops' ? 'hover:bg-secondary/60' : 'hover:bg-[hsl(var(--chat-bg,0_0%_98%))]',
+                              openArtifactId === artifact.id &&
+                                (workspace.chromeVariant === 'ops' ? 'bg-accent/70' : 'bg-[hsl(var(--chat-accent-soft,28_30%_95%))]/60')
                             )}
                           >
                             <button
@@ -3647,11 +3842,25 @@ export function ContextStudio({
                                   <p className="truncate text-[13px] font-semibold text-foreground">
                                     {artifact.title}
                                   </p>
-                                  <p className="truncate text-[11px] font-medium text-[hsl(var(--chat-muted,30_10%_55%))]/70">
+                                  <p
+                                    className={cn(
+                                      'truncate text-[11px] font-medium',
+                                      workspace.chromeVariant === 'ops'
+                                        ? 'text-muted-foreground/70'
+                                        : 'text-[hsl(var(--chat-muted,30_10%_55%))]/70'
+                                    )}
+                                  >
                                     {artifact.type} · v{artifact.version}
                                   </p>
                                 </div>
-                                <p className="flex-shrink-0 text-[11px] font-medium text-[hsl(var(--chat-muted,30_10%_55%))]/55">
+                                <p
+                                  className={cn(
+                                    'flex-shrink-0 text-[11px] font-medium',
+                                    workspace.chromeVariant === 'ops'
+                                      ? 'text-muted-foreground/55'
+                                      : 'text-[hsl(var(--chat-muted,30_10%_55%))]/55'
+                                  )}
+                                >
                                   {new Date(artifact.updatedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                                 </p>
                               </div>
@@ -3661,7 +3870,12 @@ export function ContextStudio({
                                 <button
                                   type="button"
                                   onClick={() => onPinArtifactToContext(artifact)}
-                                  className="rounded-lg border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] px-2 py-1 text-[11px] font-semibold text-foreground hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))]"
+                                  className={cn(
+                                    'rounded-lg px-2 py-1 text-[11px] font-semibold text-foreground',
+                                    workspace.chromeVariant === 'ops'
+                                      ? 'border border-border bg-card hover:bg-secondary/60'
+                                      : 'border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))]'
+                                  )}
                                 >
                                   Pin To Context
                                 </button>
@@ -3678,7 +3892,17 @@ export function ContextStudio({
                 <button
                   type="button"
                   onClick={workspace.onExit}
-                  className="inline-flex h-8 w-8 items-center justify-center rounded-xl text-[hsl(var(--chat-muted,30_10%_55%))] hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] hover:text-foreground transition-colors"
+                  className={cn(
+                    'inline-flex items-center justify-center transition-colors hover:text-foreground',
+                    workspace.chromeVariant === 'ops'
+                      ? 'border border-border bg-card text-muted-foreground hover:bg-secondary/60'
+                      : 'text-[hsl(var(--chat-muted,30_10%_55%))] hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))]',
+                    workspace.headerDensity === 'dense'
+                      ? 'h-7 w-7 rounded-lg'
+                      : workspace.headerDensity === 'compact'
+                        ? 'h-[30px] w-[30px] rounded-lg'
+                        : 'h-8 w-8 rounded-xl'
+                  )}
                   aria-label="Close"
                   title="Close"
                 >
@@ -3722,6 +3946,8 @@ export function ContextStudio({
               <Panel id="chat" minSize="22" maxSize="78" className="min-h-0">
                 <div className="flex h-full min-h-0 flex-col">
                   {chatMessages}
+                  {inlineCards}
+                  {extAppCardBlock}
                   {pendingActionCards}
                   <ChatInputArea
                     pinnedItems={mergedPinnedItems}
@@ -3777,38 +4003,80 @@ export function ContextStudio({
             </Group>
           ) : (
             <div className="flex h-full min-h-0 flex-col">
-              {chatMessages}
-              {pendingActionCards}
-              <ChatInputArea
-                pinnedItems={mergedPinnedItems}
-                onRemovePinnedItem={handleRemovePinnedItem}
-                onClearPinnedItems={handleClearPinnedItems}
-                pinnedTrayCollapsed={pinnedTrayCollapsed}
-                onTogglePinnedTray={() => setPinnedTrayCollapsed(!pinnedTrayCollapsed)}
-                input={input}
-                setInput={setInput}
-                handleSend={handleSend}
-                isLoading={isLoading}
-                developerWorkerEnabled
-                developerWorkerAttached={developerWorkerAttached}
-                  onEnsureDeveloperWorker={ensureDeveloperWorkerPinned}
-                  onEnsureTool={ensureToolPinned}
-                  availableTools={chat.availableTools}
-                toolTags={toolTags}
-                onInvokeTool={handleInvokeTool}
-                activeTool={activeTool}
-                isMobilePlatform={isMobilePlatform}
-                voiceControl={voiceControl}
-                onAttachBankStatement={chat.transport === 'finance' ? handleAttachBankStatement : undefined}
-                bankStatementUploadBusy={bankStatementUploadBusy}
-                executionTarget={executionTarget}
-                permissionProfile={permissionProfile}
-                localModeAllowed={localModeAllowed}
-                workspacePath={workspacePath}
-                onChangeExecutionTarget={handleChangeExecutionTarget}
-                onChangePermissionProfile={handleChangePermissionProfile}
-                continuityKey={chatInputContinuityKey}
-              />
+              {shouldFloatComposer ? (
+                <div className="flex min-h-0 flex-1 justify-center overflow-y-auto px-4 pt-10 sm:px-6 sm:pt-14">
+                  <div className="w-full max-w-3xl">
+                    <ChatInputArea
+                      pinnedItems={mergedPinnedItems}
+                      onRemovePinnedItem={handleRemovePinnedItem}
+                      onClearPinnedItems={handleClearPinnedItems}
+                      pinnedTrayCollapsed={pinnedTrayCollapsed}
+                      onTogglePinnedTray={() => setPinnedTrayCollapsed(!pinnedTrayCollapsed)}
+                      input={input}
+                      setInput={setInput}
+                      handleSend={handleSend}
+                      isLoading={isLoading}
+                      developerWorkerEnabled
+                      developerWorkerAttached={developerWorkerAttached}
+                      onEnsureDeveloperWorker={ensureDeveloperWorkerPinned}
+                      onEnsureTool={ensureToolPinned}
+                      availableTools={chat.availableTools}
+                      toolTags={toolTags}
+                      onInvokeTool={handleInvokeTool}
+                      activeTool={activeTool}
+                      isMobilePlatform={isMobilePlatform}
+                      voiceControl={voiceControl}
+                      onAttachBankStatement={chat.transport === 'finance' ? handleAttachBankStatement : undefined}
+                      bankStatementUploadBusy={bankStatementUploadBusy}
+                      executionTarget={executionTarget}
+                      permissionProfile={permissionProfile}
+                      localModeAllowed={localModeAllowed}
+                      workspacePath={workspacePath}
+                      onChangeExecutionTarget={handleChangeExecutionTarget}
+                      onChangePermissionProfile={handleChangePermissionProfile}
+                      continuityKey={chatInputContinuityKey}
+                      layoutStyle="floating"
+                    />
+                  </div>
+                </div>
+              ) : (
+                <>
+                  {chatMessages}
+                  {inlineCards}
+                  {extAppCardBlock}
+                  {pendingActionCards}
+                  <ChatInputArea
+                    pinnedItems={mergedPinnedItems}
+                    onRemovePinnedItem={handleRemovePinnedItem}
+                    onClearPinnedItems={handleClearPinnedItems}
+                    pinnedTrayCollapsed={pinnedTrayCollapsed}
+                    onTogglePinnedTray={() => setPinnedTrayCollapsed(!pinnedTrayCollapsed)}
+                    input={input}
+                    setInput={setInput}
+                    handleSend={handleSend}
+                    isLoading={isLoading}
+                    developerWorkerEnabled
+                    developerWorkerAttached={developerWorkerAttached}
+                    onEnsureDeveloperWorker={ensureDeveloperWorkerPinned}
+                    onEnsureTool={ensureToolPinned}
+                    availableTools={chat.availableTools}
+                    toolTags={toolTags}
+                    onInvokeTool={handleInvokeTool}
+                    activeTool={activeTool}
+                    isMobilePlatform={isMobilePlatform}
+                    voiceControl={voiceControl}
+                    onAttachBankStatement={chat.transport === 'finance' ? handleAttachBankStatement : undefined}
+                    bankStatementUploadBusy={bankStatementUploadBusy}
+                    executionTarget={executionTarget}
+                    permissionProfile={permissionProfile}
+                    localModeAllowed={localModeAllowed}
+                    workspacePath={workspacePath}
+                    onChangeExecutionTarget={handleChangeExecutionTarget}
+                    onChangePermissionProfile={handleChangePermissionProfile}
+                    continuityKey={chatInputContinuityKey}
+                  />
+                </>
+              )}
             </div>
           )}
         </div>

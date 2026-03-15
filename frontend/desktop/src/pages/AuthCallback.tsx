@@ -3,6 +3,7 @@ import { useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '@/lib/auth/auth-context';
 import { Loader2, CheckCircle } from 'lucide-react';
 import { clearReturnTo, resolvePostAuthPath } from '@/lib/navigation/continuity';
+import { isChatFirstOnboardingEnabled } from '@/lib/flags';
 
 export function AuthCallback() {
   const { user, loading } = useAuth();
@@ -10,7 +11,11 @@ export function AuthCallback() {
   const location = useLocation();
   const [callbackError, setCallbackError] = useState<string | null>(null);
   const [graceElapsed, setGraceElapsed] = useState(false);
-  const targetPath = useMemo(() => resolvePostAuthPath(location.state), [location.state]);
+  const preferRootPostAuth = isChatFirstOnboardingEnabled();
+  const targetPath = useMemo(
+    () => resolvePostAuthPath(location.state, { preferRoot: preferRootPostAuth }),
+    [location.state, preferRootPostAuth]
+  );
 
   const parsedCallbackError = useMemo(() => {
     const searchParams = new URLSearchParams(window.location.search);

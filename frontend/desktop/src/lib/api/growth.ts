@@ -4,6 +4,7 @@
  */
 
 import apiClient, { getRuntimeBusinessProfileId } from './client';
+import { capabilitiesApi } from './capabilities';
 import type {
   GrowthProject,
   ProjectCreate,
@@ -80,6 +81,15 @@ function withGrowthBusinessProfile<T extends Record<string, unknown>>(params?: T
 function growthConfig<T extends Record<string, unknown>>(params?: T, explicit?: string) {
   const scopedParams = withGrowthBusinessProfile(params, explicit);
   return scopedParams ? { params: scopedParams } : undefined;
+}
+
+function growthCapabilityScope(explicitBusinessProfileId?: string) {
+  return {
+    businessProfileId: resolveGrowthBusinessProfileId(explicitBusinessProfileId),
+    opsDomain: 'growth_ops' as const,
+    mode: 'govern' as const,
+    modeContext: 'workspace' as const,
+  };
 }
 
 // =============================================================================
@@ -187,6 +197,27 @@ export const topicsApi = {
     platforms?: string[],
     businessProfileId?: string
   ): Promise<{ success: boolean; message: string }> => {
+    const scopedBusinessProfileId = resolveGrowthBusinessProfileId(businessProfileId);
+    if (scopedBusinessProfileId) {
+      const response = await capabilitiesApi.execute({
+        key: 'run_growth_radar',
+        scope: {
+          businessProfileId: scopedBusinessProfileId,
+          opsDomain: 'growth_ops',
+          mode: 'govern',
+          modeContext: 'workspace',
+        },
+        args: {
+          topicIds,
+          platforms,
+        },
+        confirmed: true,
+      });
+      return (response.result.data?.result || { success: false, message: 'Failed to queue radar run' }) as {
+        success: boolean;
+        message: string;
+      };
+    }
     const res = await apiClient.post(`${GROWTH_BASE}/radar/run`, {
       topic_ids: topicIds,
       platforms: platforms,
@@ -498,8 +529,24 @@ export const growthOpsApi = {
   },
 
   runRadar: async (payload: { topic_ids?: string[]; platforms?: string[]; business_profile_id: string }): Promise<{ success: boolean; message: string }> => {
-    const res = await apiClient.post(`${GROWTH_BASE}/radar/run`, payload);
-    return res.data;
+    const response = await capabilitiesApi.execute({
+      key: 'run_growth_radar',
+      scope: {
+        businessProfileId: payload.business_profile_id,
+        opsDomain: 'growth_ops',
+        mode: 'govern',
+        modeContext: 'workspace',
+      },
+      args: {
+        topicIds: payload.topic_ids,
+        platforms: payload.platforms,
+      },
+      confirmed: true,
+    });
+    return (response.result.data?.result || { success: false, message: 'Failed to queue radar run' }) as {
+      success: boolean;
+      message: string;
+    };
   },
 
   getWorkerTasks: async (params: {
@@ -578,7 +625,12 @@ export const signalsApi = {
   },
 
   delete: async (id: string): Promise<void> => {
-    await apiClient.delete(`${GROWTH_BASE}/signals/${id}`, growthConfig());
+    await capabilitiesApi.execute({
+      key: 'delete_growth_signal',
+      scope: growthCapabilityScope(),
+      args: { signalId: id },
+      confirmed: true,
+    });
   },
 
   deleteAll: async (): Promise<{ success: boolean; deleted_count: number }> => {
@@ -592,17 +644,38 @@ export const signalsApi = {
   },
 
   update: async (id: string, data: SignalUpdate): Promise<DemandSignal> => {
-    const res = await apiClient.put(`${GROWTH_BASE}/signals/${id}`, data, growthConfig());
-    return res.data;
+    const response = await capabilitiesApi.execute({
+      key: 'update_growth_signal',
+      scope: growthCapabilityScope(),
+      args: {
+        signalId: id,
+        signal: data,
+      },
+      confirmed: true,
+    });
+    return response.result.data?.signal as DemandSignal;
   },
 
   qualify: async (id: string, leadData?: Partial<LeadCreate>): Promise<GrowthLead> => {
-    const res = await apiClient.post(`${GROWTH_BASE}/signals/${id}/qualify`, leadData || {}, growthConfig());
-    return res.data;
+    const response = await capabilitiesApi.execute({
+      key: 'qualify_growth_signal',
+      scope: growthCapabilityScope(),
+      args: {
+        signalId: id,
+        lead: leadData || {},
+      },
+      confirmed: true,
+    });
+    return response.result.data?.lead as GrowthLead;
   },
 
   dismiss: async (id: string, reason?: string): Promise<void> => {
-    await apiClient.post(`${GROWTH_BASE}/signals/${id}/dismiss`, { reason }, growthConfig());
+    await capabilitiesApi.execute({
+      key: 'dismiss_growth_signal',
+      scope: growthCapabilityScope(),
+      args: { signalId: id, reason },
+      confirmed: true,
+    });
   },
 
   unqualify: async (id: string): Promise<{ success: boolean; message: string }> => {
@@ -720,17 +793,39 @@ export const leadsApi = {
   },
 
   update: async (id: string, data: LeadUpdate): Promise<GrowthLead> => {
-    const res = await apiClient.put(`${GROWTH_BASE}/leads/${id}`, data, growthConfig());
-    return res.data;
+    const response = await capabilitiesApi.execute({
+      key: 'update_growth_lead',
+      scope: growthCapabilityScope(),
+      args: {
+        leadId: id,
+        lead: data,
+      },
+      confirmed: true,
+    });
+    return response.result.data?.lead as GrowthLead;
   },
 
   delete: async (id: string): Promise<void> => {
-    await apiClient.delete(`${GROWTH_BASE}/leads/${id}`, growthConfig());
+    await capabilitiesApi.execute({
+      key: 'delete_growth_lead',
+      scope: growthCapabilityScope(),
+      args: { leadId: id },
+      confirmed: true,
+    });
   },
 
   updateStage: async (id: string, data: LeadStageUpdate): Promise<GrowthLead> => {
-    const res = await apiClient.post(`${GROWTH_BASE}/leads/${id}/stage`, data, growthConfig());
-    return res.data;
+    const response = await capabilitiesApi.execute({
+      key: 'update_growth_lead_stage',
+      scope: growthCapabilityScope(),
+      args: {
+        leadId: id,
+        stage: data.stage,
+        notes: data.reason,
+      },
+      confirmed: true,
+    });
+    return response.result.data?.lead as GrowthLead;
   },
 
   assign: async (id: string, data: LeadAssignUpdate): Promise<GrowthLead> => {
@@ -744,8 +839,13 @@ export const leadsApi = {
   },
 
   unqualify: async (id: string): Promise<{ success: boolean; message: string }> => {
-    const res = await apiClient.post(`${GROWTH_BASE}/leads/${id}/unqualify`, null, growthConfig());
-    return res.data;
+    const response = await capabilitiesApi.execute({
+      key: 'unqualify_growth_lead',
+      scope: growthCapabilityScope(),
+      args: { leadId: id },
+      confirmed: true,
+    });
+    return (response.result.data?.result || { success: true }) as { success: boolean; message: string };
   },
 };
 
@@ -1024,6 +1124,26 @@ export const experimentsApi = {
     id: string,
     options?: { businessProfileId?: string }
   ): Promise<{ success: boolean; message: string }> => {
+    const scopedBusinessProfileId = resolveGrowthBusinessProfileId(options?.businessProfileId);
+    if (scopedBusinessProfileId) {
+      const response = await capabilitiesApi.execute({
+        key: 'run_growth_experiment',
+        scope: {
+          businessProfileId: scopedBusinessProfileId,
+          opsDomain: 'growth_ops',
+          mode: 'govern',
+          modeContext: 'workspace',
+        },
+        args: {
+          experimentId: id,
+        },
+        confirmed: true,
+      });
+      return (response.result.data?.result || { success: false, message: 'Failed to queue experiment run' }) as {
+        success: boolean;
+        message: string;
+      };
+    }
     const res = await apiClient.post(`${GROWTH_BASE}/experiments/${id}/run`, null, {
       params: withGrowthBusinessProfile(undefined, options?.businessProfileId),
     });

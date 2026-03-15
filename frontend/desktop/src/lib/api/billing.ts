@@ -1,4 +1,5 @@
 import apiClient from './client';
+import { capabilitiesApi } from './capabilities';
 
 export type BillingScenario =
   | 'scheduled'
@@ -177,21 +178,96 @@ export const billingApi = {
   },
 
   checkout: async (request: BillingCheckoutRequest): Promise<BillingActionResponse> => {
+    if (request.business_profile_id) {
+      const response = await capabilitiesApi.execute({
+        key: 'select_plan',
+        scope: {
+          businessProfileId: request.business_profile_id,
+          opsDomain: 'finance_ops',
+          mode: 'govern',
+          modeContext: 'workspace',
+        },
+        args: {
+          productId: request.product_id,
+          productIds: request.product_ids,
+          checkout: true,
+          successUrl: request.success_url,
+          options: request.options,
+        },
+        confirmed: true,
+      });
+      return (response.result.data || { url: null, data: {} }) as BillingActionResponse;
+    }
     const res = await apiClient.post('/api/v1/billing/checkout', request);
     return res.data as BillingActionResponse;
   },
 
   attach: async (request: BillingAttachRequest): Promise<BillingActionResponse> => {
+    if (request.business_profile_id) {
+      const response = await capabilitiesApi.execute({
+        key: 'select_plan',
+        scope: {
+          businessProfileId: request.business_profile_id,
+          opsDomain: 'finance_ops',
+          mode: 'govern',
+          modeContext: 'workspace',
+        },
+        args: {
+          productId: request.product_id,
+          productIds: request.product_ids,
+          checkout: false,
+          options: request.options,
+        },
+        confirmed: true,
+      });
+      return (response.result.data || { url: null, data: {} }) as BillingActionResponse;
+    }
     const res = await apiClient.post('/api/v1/billing/attach', request);
     return res.data as BillingActionResponse;
   },
 
   cancel: async (request: BillingCancelRequest): Promise<BillingActionResponse> => {
+    if (request.business_profile_id) {
+      const response = await capabilitiesApi.execute({
+        key: 'cancel_plan',
+        scope: {
+          businessProfileId: request.business_profile_id,
+          opsDomain: 'finance_ops',
+          mode: 'govern',
+          modeContext: 'workspace',
+        },
+        args: {
+          productId: request.product_id,
+          cancelImmediately: request.cancel_immediately,
+        },
+        confirmed: true,
+      });
+      return (response.result.data || { url: null, data: {} }) as BillingActionResponse;
+    }
     const res = await apiClient.post('/api/v1/billing/cancel', request);
     return res.data as BillingActionResponse;
   },
 
   openPortal: async (request?: BillingPortalRequest): Promise<BillingPortalResponse> => {
+    if (request?.business_profile_id) {
+      const response = await capabilitiesApi.execute({
+        key: 'open_billing_portal',
+        scope: {
+          businessProfileId: request.business_profile_id,
+          opsDomain: 'finance_ops',
+          mode: 'govern',
+          modeContext: 'workspace',
+        },
+        args: {
+          returnUrl: request.return_url,
+        },
+        confirmed: true,
+      });
+      return {
+        customer_id: String(response.result.data?.customerId || ''),
+        url: String(response.result.data?.url || ''),
+      };
+    }
     const res = await apiClient.post('/api/v1/billing/portal', request || {});
     return res.data as BillingPortalResponse;
   },

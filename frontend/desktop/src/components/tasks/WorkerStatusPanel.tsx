@@ -1,5 +1,5 @@
 import { useState, useEffect, useMemo, useRef } from 'react';
-import { Clock, Globe, Cpu, RefreshCw, X, ChevronRight, Zap, Search, ArrowLeft, FileText, Brain, CheckCircle, XCircle, AlertTriangle, Eye, Play, Terminal } from 'lucide-react';
+import { Clock, Globe, Cpu, RefreshCw, X, ChevronRight, Zap, Search, ArrowLeft, FileText, Brain, CheckCircle, XCircle, AlertTriangle, Eye, Play, Terminal, Bot } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { useAuth } from '@/lib/auth/auth-context';
 import { useBusiness } from '@/lib/business-context';
@@ -14,6 +14,7 @@ import { growthOpsApi, workerApi, type GrowthOpsStatusResponse, type GrowthWorke
 import { useAppDialog } from '@/components/ui/app-dialog';
 import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
 import { readOverlayState, writeOverlayState } from '@/lib/ui/popover-continuity';
+import type { DesktopHeaderDensity } from '@/lib/hooks/useDesktopHeaderLayout';
 
 // View modes for the popover
 type ViewMode = 'overview' | 'researched' | 'failed' | 'task-detail';
@@ -1896,12 +1897,46 @@ export function WorkerStatusPopover({
 }
 
 // Export the Live button component for use in header
-export function LiveButton({ onClick, isActive }: { onClick: () => void; isActive: boolean }) {
+const LIVE_BUTTON_DENSITY_STYLES: Record<
+  DesktopHeaderDensity,
+  {
+    shell: string;
+    icon: string;
+    indicator: string;
+  }
+> = {
+  roomy: {
+    shell: 'h-10 w-10 rounded-xl',
+    icon: 'h-4 w-4',
+    indicator: 'right-2 top-2 h-2.5 w-2.5',
+  },
+  compact: {
+    shell: 'h-9 w-9 rounded-xl',
+    icon: 'h-4 w-4',
+    indicator: 'right-1.5 top-1.5 h-2.5 w-2.5',
+  },
+  dense: {
+    shell: 'h-8 w-8 rounded-lg',
+    icon: 'h-3.5 w-3.5',
+    indicator: 'right-1.5 top-1.5 h-2 w-2',
+  },
+};
+
+export function LiveButton({
+  onClick,
+  isActive,
+  density = 'roomy',
+}: {
+  onClick: () => void;
+  isActive: boolean;
+  density?: DesktopHeaderDensity;
+}) {
   const { session } = useAuth();
   const { activeProfile } = useBusiness();
   const [hasActivity, setHasActivity] = useState(false);
   const lastVisibleCheckAtRef = useRef(0);
   const checkInFlightRef = useRef(false);
+  const styles = LIVE_BUTTON_DENSITY_STYLES[density];
 
   useEffect(() => {
     if (!session?.access_token || !activeProfile?.id) return;
@@ -2020,18 +2055,24 @@ export function LiveButton({ onClick, isActive }: { onClick: () => void; isActiv
   return (
     <button
       onClick={onClick}
+      aria-label="Open worker status"
+      title={hasActivity ? 'Worker activity is live' : 'Open worker status'}
       className={cn(
-        "flex items-center gap-2 px-3 py-2 rounded-xl border border-border bg-white text-sm font-medium transition-colors hover:bg-secondary/20 dark:bg-card",
+        'relative inline-flex items-center justify-center border border-border bg-white text-sm font-medium transition-colors hover:bg-secondary/20 dark:bg-card',
+        styles.shell,
         isActive && "bg-white ring-1 ring-primary/25 dark:bg-card",
         hasActivity && !isActive && "border-emerald-300 bg-white text-emerald-800 hover:bg-emerald-50 dark:border-emerald-700 dark:bg-card dark:text-emerald-300 dark:hover:bg-emerald-900/10",
         isActive ? "text-foreground" : hasActivity ? "text-emerald-800 dark:text-emerald-300" : "text-muted-foreground"
       )}
     >
-      <div className={cn(
-        "w-2 h-2 rounded-full",
-        hasActivity ? "bg-emerald-500 animate-pulse" : "bg-muted-foreground/60"
-      )} />
-      Live
+      <Bot className={styles.icon} />
+      <span
+        className={cn(
+          'absolute rounded-full border border-white dark:border-card',
+          styles.indicator,
+          hasActivity ? "bg-emerald-500 animate-pulse" : "bg-muted-foreground/50"
+        )}
+      />
     </button>
   );
 }

@@ -69,6 +69,15 @@ import {
   readLatestOAuthEvent,
   type OAuthEventPayload,
 } from '@/lib/integrations/oauth-events';
+import {
+  connectIntegrationViaCapability,
+  connectMailOAuthViaCapability,
+  disconnectIntegrationViaCapability,
+  disconnectMailOAuthViaCapability,
+  renewIntegrationConsentViaCapability,
+  resyncIntegrationViaCapability,
+  updateIntegrationSettingsViaCapability,
+} from '@/lib/api/integrations';
 
 type McpProvider = 'github_mcp' | 'linear_mcp' | 'notion_mcp';
 type MailProvider = 'gmail' | 'outlook';
@@ -1602,13 +1611,15 @@ export function BusinessProfileEditor({
         return_to: returnTo,
       });
       const redirectUri = `${window.location.origin}/integrations/callback?${callbackParams.toString()}`;
-      const response = await apiClient.post('/api/v1/integrations/connect', {
-        business_profile_id: profile.id,
+      const response = await connectIntegrationViaCapability({
+        businessProfileId: profile.id,
         provider: provider.key,
-        redirect_uri: redirectUri,
+        redirectUri,
+        opsDomain: 'finance',
       });
 
-      const { auth_url, connection_id } = response.data;
+      const auth_url = String(response.authUrl || '').trim();
+      const connection_id = String(response.connectionId || '').trim();
       persistAccountingFlow(connection_id);
 
       // Open OAuth window
@@ -1701,6 +1712,7 @@ export function BusinessProfileEditor({
   };
 
   const handleDisconnect = async (targetIntegration: Integration) => {
+    if (!profile?.id) return;
     const shouldDisconnect = await confirm({
       title: 'Disconnect Integration',
       message: 'Are you sure you want to disconnect? This will stop syncing data.',
@@ -1710,7 +1722,11 @@ export function BusinessProfileEditor({
     if (!shouldDisconnect) return;
 
     try {
-      await apiClient.delete(`/api/v1/integrations/${targetIntegration.id}`);
+      await disconnectIntegrationViaCapability({
+        businessProfileId: profile.id,
+        integrationId: targetIntegration.id,
+        opsDomain: 'finance',
+      });
       await fetchIntegrationData();
       addToast('Integration disconnected', 'success');
     } catch (error: any) {
@@ -1768,13 +1784,19 @@ export function BusinessProfileEditor({
   };
 
   const handleSync = async (targetIntegration: Integration) => {
+    if (!profile?.id) return;
     setSyncing(true);
     try {
       const payload =
         targetIntegration.provider === 'truelayer' || targetIntegration.source === 'truelayer'
           ? { month: workspaceMonthKey }
           : undefined;
-      await apiClient.post(`/api/v1/integrations/${targetIntegration.id}/resync`, payload);
+      await resyncIntegrationViaCapability({
+        businessProfileId: profile.id,
+        integrationId: targetIntegration.id,
+        opsDomain: 'finance',
+        month: payload?.month as string | undefined,
+      });
       addToast('Sync triggered', 'success');
       await fetchIntegrationData();
     } catch (error) {
@@ -1839,19 +1861,22 @@ export function BusinessProfileEditor({
         return_to: returnTo,
       });
       const redirectUri = `${window.location.origin}/integrations/callback?${callbackParams.toString()}`;
-      const response = await apiClient.post(`/api/v1/integrations/${targetIntegration.id}/extend`, {
-        redirect_uri: redirectUri,
-        consent_confirmed: true,
+      const response = await renewIntegrationConsentViaCapability({
+        businessProfileId: profile.id,
+        integrationId: targetIntegration.id,
+        redirectUri,
+        consentConfirmed: true,
+        opsDomain: 'finance',
       });
 
-      if (response.data?.status === 'completed') {
+      if (response.status === 'completed') {
         await fetchIntegrationData();
         addToast('Bank consent renewed', 'success');
         setConnecting(false);
         return;
       }
 
-      const authUrl = String(response.data?.auth_url || '').trim();
+      const authUrl = String(response.authUrl || '').trim();
       if (!authUrl) {
         throw new Error('No renewal authorization URL returned');
       }
@@ -1892,10 +1917,14 @@ export function BusinessProfileEditor({
   };
 
   const handleSyncFrequencyChange = async (targetIntegration: Integration, syncFrequency: string) => {
+    if (!profile?.id) return;
     setUpdatingSyncIntegrationId(targetIntegration.id);
     try {
-      await apiClient.patch(`/api/v1/integrations/${targetIntegration.id}`, {
-        sync_frequency: syncFrequency,
+      await updateIntegrationSettingsViaCapability({
+        businessProfileId: profile.id,
+        integrationId: targetIntegration.id,
+        syncFrequency,
+        opsDomain: 'finance',
       });
       await fetchIntegrationData();
       addToast('Sync schedule updated', 'success');
@@ -1937,8 +1966,13 @@ export function BusinessProfileEditor({
     try {
       const returnTo = `${window.location.pathname}${window.location.search}${window.location.hash}`;
       storeReturnTo(returnTo);
-      const response = await apiClient.post(`/api/v1/finance-oauth/${profile.id}/${provider}/start`);
-      const authUrl = String(response.data?.auth_url || '').trim();
+      const response = await connectIntegrationViaCapability({
+        businessProfileId: profile.id,
+        provider,
+        redirectUri: undefined,
+        opsDomain: 'finance',
+      });
+      const authUrl = String(response.authUrl || '').trim();
       if (!authUrl) {
         addToast('No auth URL returned', 'error');
         setConnectingBusinessOpsProvider(null);
@@ -2010,7 +2044,11 @@ export function BusinessProfileEditor({
 
     setConnectingBusinessOpsProvider(provider);
     try {
-      await apiClient.delete(`/api/v1/finance-oauth/${profile.id}/connections/${provider}`);
+      await disconnectIntegrationViaCapability({
+        businessProfileId: profile.id,
+        provider,
+        opsDomain: 'finance',
+      });
       await fetchBusinessOpsIntegrations();
       addToast('Disconnected', 'success');
     } catch (error: any) {
@@ -2028,11 +2066,13 @@ export function BusinessProfileEditor({
     try {
       const returnTo = `${window.location.pathname}${window.location.search}${window.location.hash}`;
       storeReturnTo(returnTo);
-      const res = await apiClient.post(`/api/v1/tool-mail/oauth/${provider}/authorize-url`, {
-        business_profile_id: profile.id,
-        referrer_url: window.location.href,
+      const res = await connectMailOAuthViaCapability({
+        provider,
+        businessProfileId: profile.id,
+        referrerUrl: window.location.href,
+        opsDomain: 'finance',
       });
-      const authUrl = res.data?.authorization_url || res.data?.auth_url;
+      const authUrl = res.authUrl;
       if (!authUrl || typeof authUrl !== 'string') {
         addToast(`No auth URL returned for ${MAIL_PROVIDER_META[provider].label}`, 'error');
         setConnectingMailProvider(null);
@@ -2114,8 +2154,10 @@ export function BusinessProfileEditor({
 
     setConnectingMailProvider(provider);
     try {
-      await apiClient.post(`/api/v1/tool-mail/oauth/${provider}/disconnect`, {
-        business_profile_id: profile.id,
+      await disconnectMailOAuthViaCapability({
+        provider,
+        businessProfileId: profile.id,
+        opsDomain: 'finance',
       });
       addToast('Disconnected', 'success');
       await fetchIntegrationData();

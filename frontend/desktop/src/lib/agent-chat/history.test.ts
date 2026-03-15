@@ -57,7 +57,7 @@ describe('chat history helpers', () => {
     expect(sessions[0].id).toBe('2');
   });
 
-  it('filters out non-finance sessions', () => {
+  it('keeps all chat sessions visible before workspace access resolves', () => {
     localStorage.setItem(
       'stimulir_chat_sessions',
       JSON.stringify([
@@ -77,14 +77,14 @@ describe('chat history helpers', () => {
           createdAt: '2026-01-01',
           updatedAt: '2026-01-04',
           messageCount: 1,
-          metadata: { domain: 'growth_engine' },
+          metadata: { domain: 'growth_ops' },
         },
       ])
     );
 
     const sessions = getLocalChatHistorySessions();
-    expect(sessions).toHaveLength(1);
-    expect(sessions[0].id).toBe('finance');
+    expect(sessions).toHaveLength(2);
+    expect(sessions[0].id).toBe('growth');
   });
 
   it('allows engineering ops sessions only when explicitly permitted', () => {
@@ -118,8 +118,13 @@ describe('chat history helpers', () => {
     expect(overlordSessions).toHaveLength(2);
 
     const defaultSessions = getLocalChatHistorySessions();
-    expect(defaultSessions).toHaveLength(1);
-    expect(defaultSessions[0].id).toBe('finance');
+    expect(defaultSessions).toHaveLength(2);
+    expect(defaultSessions[0].id).toBe('engineering');
+  });
+
+  it('falls back to all chat domains when workspace access has not resolved yet', () => {
+    expect(getAllowedChatDomains()).toEqual(['finance_ops', 'engineering_ops', 'growth_ops']);
+    expect(getAllowedChatDomains([])).toEqual(['finance_ops', 'engineering_ops', 'growth_ops']);
   });
 
   it('retains finance session summaries in metadata', () => {

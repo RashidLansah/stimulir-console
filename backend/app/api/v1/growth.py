@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 """
 Growth Engine API Endpoints
 
@@ -36,6 +38,7 @@ from app.core.tenant_scope import pop_growth_scope, push_growth_scope
 from app.core.database import get_db
 from app.services.persona_router import PersonaSelection, select_persona
 from app.services.business_provider_context import augment_business_provider_prompt_context
+from app.services.chat_capability_manifest import build_capability_scope
 from app.services.prompt_calibration import build_prompt_calibration_variables
 from app.services.response_quality_gate import (
     QualityFailureCode,
@@ -7947,6 +7950,7 @@ async def get_context_studio_system_prompt(
     db: AsyncSession,
     mode: str,
     persona_selection: PersonaSelection,
+    current_user: dict[str, Any],
     user_prompt: str = "",
     context: Optional[Dict[str, Any]] = None,
 ) -> str:
@@ -8186,6 +8190,7 @@ async def chat_completion(
         db,
         request.mode,
         persona_selection,
+        current_user,
         last_user_message,
         billing_context,
     )
@@ -8400,6 +8405,7 @@ async def chat_completion_stream(
         db,
         request.mode,
         persona_selection,
+        current_user,
         last_user_message,
         chat_context,
     )
@@ -8423,6 +8429,7 @@ async def chat_completion_stream(
             db,
             request.mode,
             persona_selection,
+            current_user,
             last_user_message,
             artifact_context,
         )
@@ -8529,7 +8536,10 @@ def detect_action_intent(message: str, attachments: List[ChatAttachment] = None)
     return None
 
 
-def get_action_system_prompt(mode: str, attachments: List[ChatAttachment] = None) -> str:
+def get_action_system_prompt(
+    mode: str,
+    attachments: List[ChatAttachment] = None,
+) -> str:
     """Get system prompt for action-aware chat."""
 
     base_prompt = """You are a Growth Engine AI assistant that can both answer questions AND propose actions.
@@ -8571,7 +8581,6 @@ Keep non-action responses structured, specific, and complete; do not force a sho
     }
 
     prompt = base_prompt + mode_instructions.get(mode, mode_instructions["chat"])
-
     # Add attachment context
     if attachments:
         prompt += "\n\n--- ATTACHED DATA ---\n"
@@ -8609,6 +8618,68 @@ Keep non-action responses structured, specific, and complete; do not force a sho
     return prompt
 
 
+async def execute_growth_action_proposal(
+    *,
+    db: AsyncSession,
+    current_user: dict[str, Any],
+    action: ActionProposal,
+    source: str = "chat_action",
+) -> ExecuteActionResponse:
+    from app.models.agent_actions import AgentAction, ActionStatus
+    from app.services.agent_collaboration import execute_action
+
+    logger.info(f"Executing action: {action.action_type} - {action.title}")
+
+    try:
+        agent_action = AgentAction(
+            action_type=action.action_type,
+            title=action.title,
+            description=action.description,
+            target_type=action.target_type,
+            target_id=UUID(action.target_id) if action.target_id else None,
+            payload=action.payload,
+            reasoning=action.reasoning,
+            confidence=action.confidence,
+            status=ActionStatus.APPROVED.value,
+            reviewed_by=current_user.get("email", "unknown"),
+            reviewed_at=datetime.utcnow(),
+            context={"source": source},
+        )
+        db.add(agent_action)
+        await db.flush()
+
+        try:
+            result = await execute_action(db, agent_action)
+            agent_action.status = ActionStatus.EXECUTED.value
+            agent_action.executed_at = datetime.utcnow()
+            agent_action.execution_result = result
+            await db.commit()
+
+            return ExecuteActionResponse(
+                success=True,
+                message=f"Action '{action.title}' executed successfully",
+                result=result,
+            )
+        except Exception as exec_error:
+            agent_action.status = ActionStatus.FAILED.value
+            agent_action.error_message = str(exec_error)
+            await db.commit()
+
+            logger.exception(f"Action execution failed: {exec_error}")
+            return ExecuteActionResponse(
+                success=False,
+                error=f"Action execution failed: {str(exec_error)}",
+            )
+
+    except Exception as e:
+        await db.rollback()
+        logger.exception(f"Execute action error: {e}")
+        return ExecuteActionResponse(
+            success=False,
+            error=str(e),
+        )
+
+
 def extract_action_from_response(content: str) -> Optional[ActionProposal]:
     """Extract action proposal from LLM response if present."""
     import re
@@ -8643,6 +8714,7 @@ def clean_response_content(content: str) -> str:
     # Remove JSON blocks that contain action_type
     pattern = r'```json\s*\{[^}]*"action_type"[^}]*\}[\s\S]*?```'
     cleaned = re.sub(pattern, '', content)
+    cleaned = strip_artifact_markup_for_stream(cleaned)
     # Clean up extra whitespace
     cleaned = re.sub(r'\n{3,}', '\n\n', cleaned)
     return cleaned.strip()
@@ -8779,6 +8851,8 @@ class ExecuteActionResponse(BaseModel):
 @router.post("/chat/action/execute", response_model=ExecuteActionResponse)
 async def execute_chat_action(
     request: ExecuteActionRequest,
+    http_request: Request,
+    x_business_profile_id: Optional[str] = Header(default=None, alias="X-Business-Profile-Id"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user),
 ):
@@ -8786,72 +8860,62 @@ async def execute_chat_action(
     Execute a confirmed action from the chat interface.
     Creates an AgentAction record and executes it.
     """
-    from app.models.agent_actions import AgentAction, ActionStatus
-    from app.services.agent_collaboration import execute_action
-    from uuid import UUID
-
     if not request.confirmed:
         return ExecuteActionResponse(
             success=False,
             error="Action not confirmed by user",
         )
 
-    action = request.action
-    logger.info(f"Executing action: {action.action_type} - {action.title}")
+    from app.services.capabilities_gateway import execute_capability
 
+    action_context = dict(request.action.payload or {})
     try:
-        # Create an AgentAction record for audit trail
-        agent_action = AgentAction(
-            action_type=action.action_type,
-            title=action.title,
-            description=action.description,
-            target_type=action.target_type,
-            target_id=UUID(action.target_id) if action.target_id else None,
-            payload=action.payload,
-            reasoning=action.reasoning,
-            confidence=action.confidence,
-            status=ActionStatus.APPROVED.value,
-            reviewed_by=current_user.get("email", "unknown"),
-            reviewed_at=datetime.utcnow(),
-            context={"source": "chat_action"},
+        scope = await resolve_authorized_business_scope(
+            db=db,
+            current_user=current_user,
+            request=http_request,
+            x_business_profile_id=x_business_profile_id,
+            body_context=action_context,
+            required=False,
+            context="growth action execution",
         )
-        db.add(agent_action)
-        await db.flush()
-
-        # Execute the action
-        try:
-            result = await execute_action(db, agent_action)
-
-            # Update status to executed
-            agent_action.status = ActionStatus.EXECUTED.value
-            agent_action.executed_at = datetime.utcnow()
-            agent_action.execution_result = result
-            await db.commit()
-
-            return ExecuteActionResponse(
-                success=True,
-                message=f"Action '{action.title}' executed successfully",
-                result=result,
-            )
-        except Exception as exec_error:
-            # Update status to failed
-            agent_action.status = ActionStatus.FAILED.value
-            agent_action.error_message = str(exec_error)
-            await db.commit()
-
-            logger.exception(f"Action execution failed: {exec_error}")
-            return ExecuteActionResponse(
-                success=False,
-                error=f"Action execution failed: {str(exec_error)}",
-            )
-
-    except Exception as e:
-        await db.rollback()
-        logger.exception(f"Execute action error: {e}")
+    except HTTPException as exc:
         return ExecuteActionResponse(
             success=False,
-            error=str(e),
+            error=str(exc.detail or "You do not have access to this business profile"),
         )
+
+    if scope is None:
+        return await execute_growth_action_proposal(
+            db=db,
+            current_user=current_user,
+            action=request.action,
+            source="chat_action_legacy",
+        )
+
+    invocation, result = await execute_capability(
+        db=db,
+        request=http_request,
+        current_user=current_user,
+        key="execute_action_proposal",
+        scope=build_capability_scope(
+            context=action_context,
+            business_profile_id=str(scope.business_profile_id),
+            ops_domain="growth_ops",
+            mode="chat",
+            default_mode_context="workspace",
+        ),
+        args={"action": request.action.model_dump()},
+        authorized_scope=scope,
+        confirmed=True,
+    )
+    await db.commit()
+    return ExecuteActionResponse(
+        success=bool(result.get("success")),
+        message=(result.get("data") or {}).get("message"),
+        result=(result.get("data") or {}).get("result"),
+        error=result.get("error"),
+    )
 
 
 # =============================================================================

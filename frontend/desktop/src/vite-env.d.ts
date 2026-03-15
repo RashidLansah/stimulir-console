@@ -6,6 +6,7 @@ interface ImportMetaEnv {
   readonly VITE_API_URL: string
   readonly VITE_WS_URL?: string  // DEPRECATED: WebSocket replaced by REST polling
   readonly VITE_VOICE_MODE_AUTO_GREETING_PROMPT?: string
+  readonly VITE_CHAT_FIRST_ONBOARDING?: string
 }
 
 interface ImportMeta {

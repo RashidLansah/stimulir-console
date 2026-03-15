@@ -38,6 +38,7 @@ from app.services.persona_router import PersonaSelection, select_persona
 from app.services.trace_logger import ChatTraceLogger
 from app.services.prompt_assembly import assemble_prompt
 from app.services.prompt_calibration import build_prompt_calibration_variables
+from app.services.chat_capability_manifest import build_capability_scope
 from app.services.response_quality_gate import (
     QualityFailureCode,
     QualityGateError,
@@ -46,9 +47,12 @@ from app.services.response_quality_gate import (
 from app.services.context_studio_artifacts import (
     GRID_ARTIFACT_TYPE,
     redact_uuids,
+    extract_artifacts_from_text as shared_extract_artifacts_from_text,
     extract_pinned_tasks_from_messages,
     looks_like_html_style_fragment,
     normalize_markdown_artifact_content,
+    serialize_artifact_block as shared_serialize_artifact_block,
+    strip_artifact_markup_for_stream as shared_strip_artifact_markup_for_stream,
     strip_meta_lines,
     truncate_visible_at_first_angle_bracket,
 )
@@ -636,7 +640,12 @@ async def _build_revenue_summary_turn(
             },
         },
     ]
-    chat = f"{stance} {business_stake} Confidence reason: {confidence_reason} Next action: {next_action}"
+    chat = _format_finance_chat_sections(
+        situation=stance,
+        business_stake=business_stake,
+        confidence_reason=confidence_reason,
+        next_action=next_action,
+    )
     return chat, artifacts
 
 
@@ -714,7 +723,12 @@ async def _build_revenue_breakdown_turn(
             },
         },
     ]
-    chat = f"{stance} {business_stake} Confidence reason: {confidence_reason} Next action: {next_action}"
+    chat = _format_finance_chat_sections(
+        situation=stance,
+        business_stake=business_stake,
+        confidence_reason=confidence_reason,
+        next_action=next_action,
+    )
     return chat, artifacts
 
 
@@ -870,7 +884,12 @@ async def _build_invoice_health_turn(
             },
         },
     ]
-    chat = f"{stance} {business_stake} Confidence reason: {confidence_reason} Next action: {next_action}"
+    chat = _format_finance_chat_sections(
+        situation=stance,
+        business_stake=business_stake,
+        confidence_reason=confidence_reason,
+        next_action=next_action,
+    )
     return chat, artifacts
 
 
@@ -1016,7 +1035,12 @@ def _build_live_approval_state_turn(
             }
         )
 
-    chat = f"{stance} Business stake: {business_stake} Confidence reason: {confidence_reason} Next action: {next_action}"
+    chat = _format_finance_chat_sections(
+        situation=stance,
+        business_stake=business_stake,
+        confidence_reason=confidence_reason,
+        next_action=next_action,
+    )
     return chat, artifacts
 
 
@@ -1758,52 +1782,31 @@ async def execute_finance_chat_action(
     if scope is None:
         return ExecuteActionResponse(success=False, error="Missing business scope")
 
-    target_id: Optional[UUID] = None
-    if action.target_id:
-        try:
-            target_id = UUID(action.target_id)
-        except Exception:
-            target_id = None
+    from app.services.capabilities_gateway import execute_capability
 
-    agent_action = AgentAction(
-        action_type=action.action_type,
-        title=action.title,
-        description=action.description,
-        target_type=action.target_type,
-        target_id=target_id,
-        payload={**(action.payload or {}), "business_profile_id": str(scope.business_profile_id)},
-        reasoning=action.reasoning,
-        confidence=action.confidence,
-        status=ActionStatus.APPROVED.value,
-        reviewed_by=current_user.get("email", "unknown"),
-        reviewed_at=datetime.utcnow(),
-        context={
-            "source": "finance_chat_action",
-            "business_profile_id": str(scope.business_profile_id),
-            "chat_session_id": (action.payload or {}).get("chat_session_id"),
-        },
+    invocation, result = await execute_capability(
+        db=db,
+        request=http_request,
+        current_user=current_user,
+        key="execute_action_proposal",
+        scope=build_capability_scope(
+            context=action_context,
+            business_profile_id=str(scope.business_profile_id),
+            ops_domain="finance_ops",
+            mode="chat",
+            default_mode_context="workspace",
+        ),
+        args={"action": action.model_dump()},
+        authorized_scope=scope,
+        confirmed=True,
     )
-    db.add(agent_action)
-
-    try:
-        await db.flush()
-        result = await execute_action(db, agent_action)
-        agent_action.status = ActionStatus.EXECUTED.value
-        agent_action.executed_at = datetime.utcnow()
-        agent_action.execution_result = result
-        await db.commit()
-        return ExecuteActionResponse(
-            success=True,
-            message=f"Action '{action.title}' executed successfully",
-            result=result,
-        )
-    except Exception as exc:
-        logger.exception("Finance action execution failed")
-        agent_action.status = ActionStatus.FAILED.value
-        agent_action.executed_at = datetime.utcnow()
-        agent_action.error_message = str(exc)
-        await db.commit()
-        return ExecuteActionResponse(success=False, error=str(exc))
+    await db.commit()
+    return ExecuteActionResponse(
+        success=bool(result.get("success")),
+        message=(result.get("data") or {}).get("message"),
+        result=(result.get("data") or {}).get("result"),
+        error=result.get("error"),
+    )
 
 
 def _parse_session_summary_json(raw: str) -> Dict[str, str]:
@@ -2271,32 +2274,7 @@ def _extract_unclosed_artifact_from_text(content: str) -> Optional[Dict[str, Any
 
 
 def _extract_artifacts_from_text(content: str) -> List[Dict[str, Any]]:
-    if not content:
-        return []
-
-    artifacts: List[Dict[str, Any]] = []
-    ant_pattern = re.compile(r"<antArtifact([^>]*)>([\s\S]*?)</antArtifact>", re.IGNORECASE)
-    for match in ant_pattern.finditer(content):
-        attrs = match.group(1) or ""
-        body = (match.group(2) or "").strip()
-
-        def _attr(name: str) -> Optional[str]:
-            found = re.search(rf"\b{name}=\"([^\"]+)\"", attrs, flags=re.IGNORECASE)
-            return found.group(1) if found else None
-
-        artifacts.append(
-            _normalize_artifact(
-                {
-                    "id": _attr("id"),
-                    "identifier": _attr("identifier") or _attr("id"),
-                    "title": _attr("title") or "Generated artifact",
-                    "type": _attr("type") or "text/markdown",
-                    "content": body,
-                }
-            )
-        )
-
-    return artifacts
+    return shared_extract_artifacts_from_text(content)
 
 
 def _parse_artifacts_from_text(content: str) -> List[Dict[str, Any]]:
@@ -2333,36 +2311,7 @@ def _parse_artifacts_from_text(content: str) -> List[Dict[str, Any]]:
 
 
 def _strip_artifact_markup_for_stream(content: str) -> str:
-    if not content:
-        return ""
-
-    cleaned = re.sub(r"<antArtifact\b[^>]*>[\s\S]*?</antArtifact>", "", content, flags=re.IGNORECASE)
-
-    lowered = cleaned.lower()
-    last_close = lowered.rfind("</antartifact>")
-    # When the model starts streaming an artifact tag token-by-token, we must not emit partial
-    # "<ant..." fragments; the client appends deltas and cannot retract previously streamed text.
-    last_partial = lowered.rfind("<ant")
-    if last_partial != -1 and last_partial > last_close:
-        cleaned = cleaned[:last_partial]
-
-    # Also trim any dangling '<' prefixes that could become '<antArtifact' (or '</antArtifact') in the
-    # next streamed delta. We only trim when the tail is a prefix of the artifact tags to avoid
-    # eating legitimate '<' characters in normal prose.
-    lowered = cleaned.lower()
-    last_close = lowered.rfind("</antartifact>")
-    last_lt = lowered.rfind("<")
-    if last_lt != -1 and last_lt > last_close:
-        tail = lowered[last_lt:]
-        candidates = ("<antartifact", "</antartifact", "<antartifactcontent", "</antartifactcontent")
-        if any(candidate.startswith(tail) for candidate in candidates):
-            cleaned = cleaned[:last_lt]
-
-    cleaned = re.sub(r"</?antArtifact[^>]*>", "", cleaned, flags=re.IGNORECASE)
-    cleaned = re.sub(r"^\[Image\s+\d+\]\s*$", "", cleaned, flags=re.MULTILINE)
-    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
-
-    return redact_uuids(cleaned)
+    return shared_strip_artifact_markup_for_stream(content)
 
 
 def _build_trace_kwargs(context: Optional[Dict[str, Any]], current_user: Optional[dict]) -> Dict[str, Any]:
@@ -2479,7 +2428,15 @@ def _finance_artifact_augmentation(
             "- Primary deliverable: one canonical artifact block.\n"
             "- Chat commentary is mandatory and must be streamed before artifact output.\n"
             "- Provide detailed chat commentary with enough depth to stand alone.\n"
-            "- Use clear markdown sections and include: situation, business stake, confidence reason, and next action.\n"
+            "- Use this exact visible markdown structure before the artifact:\n"
+            "  ### Situation\n"
+            "  ...\n"
+            "  ### Business Stake\n"
+            "  ...\n"
+            "  ### Confidence\n"
+            "  ...\n"
+            "  ### Next Action\n"
+            "  ...\n"
             "- Include concrete data points (counts, exposure amounts, status mix) from attached tasks.\n"
             f"{artifact_wrapper}"
             "- The artifact IS the deliverable. Do not duplicate full artifact content in chat.\n"
@@ -2518,6 +2475,7 @@ async def _build_finance_assembled_prompt(
     preferred_artifact_type: str,
     visualization_required: bool,
     persona_selection: PersonaSelection,
+    current_user: dict[str, Any],
 ) -> str:
     """Build finance system prompt using modular assembly + artifact augmentation."""
     ctx = context or {}
@@ -2610,7 +2568,6 @@ async def _build_finance_assembled_prompt(
             f"{live_finance_snapshot_status}\n"
             "</live_finance_snapshot_status>"
         )
-
     parts = [assembled]
     if extra_sections:
         parts.append("\n\n".join(extra_sections))
@@ -2618,17 +2575,64 @@ async def _build_finance_assembled_prompt(
     return "\n\n".join(parts)
 
 
-def _serialize_artifact_block(artifact: Dict[str, Any]) -> str:
-    def _attr(value: Any) -> str:
-        # Keep the XML-ish wrapper parseable even if the model includes quotes/newlines.
-        return str(value or "").replace('"', "'").replace("\n", " ").strip()
+async def execute_finance_action_proposal(
+    *,
+    db: AsyncSession,
+    current_user: dict[str, Any],
+    action: ActionProposal,
+    business_profile_id: UUID,
+    source: str = "finance_chat_action",
+) -> ExecuteActionResponse:
+    target_id: Optional[UUID] = None
+    if action.target_id:
+        try:
+            target_id = UUID(action.target_id)
+        except Exception:
+            target_id = None
 
-    return (
-        f"<antArtifact identifier=\"{_attr(artifact.get('identifier'))}\" type=\"{_attr(artifact.get('type'))}\" "
-        f"title=\"{_attr(artifact.get('title'))}\">\n"
-        f"{artifact['content']}\n"
-        "</antArtifact>"
+    agent_action = AgentAction(
+        action_type=action.action_type,
+        title=action.title,
+        description=action.description,
+        target_type=action.target_type,
+        target_id=target_id,
+        payload={**(action.payload or {}), "business_profile_id": str(business_profile_id)},
+        reasoning=action.reasoning,
+        confidence=action.confidence,
+        status=ActionStatus.APPROVED.value,
+        reviewed_by=current_user.get("email", "unknown"),
+        reviewed_at=datetime.utcnow(),
+        context={
+            "source": source,
+            "business_profile_id": str(business_profile_id),
+            "chat_session_id": (action.payload or {}).get("chat_session_id"),
+        },
     )
+    db.add(agent_action)
+
+    try:
+        await db.flush()
+        result = await execute_action(db, agent_action)
+        agent_action.status = ActionStatus.EXECUTED.value
+        agent_action.executed_at = datetime.utcnow()
+        agent_action.execution_result = result
+        await db.commit()
+        return ExecuteActionResponse(
+            success=True,
+            message=f"Action '{action.title}' executed successfully",
+            result=result,
+        )
+    except Exception as exc:
+        logger.exception("Finance action execution failed")
+        agent_action.status = ActionStatus.FAILED.value
+        agent_action.executed_at = datetime.utcnow()
+        agent_action.error_message = str(exc)
+        await db.commit()
+        return ExecuteActionResponse(success=False, error=str(exc))
+
+
+def _serialize_artifact_block(artifact: Dict[str, Any]) -> str:
+    return shared_serialize_artifact_block(artifact)
 
 
 def _build_artifact_only_chat_summary(
@@ -2673,6 +2677,30 @@ def _build_artifact_only_chat_summary(
     if _clean_plain_text(user_prompt):
         lines.append("- Open the artifact card for the full details.")
     return "\n".join(lines[:3])
+
+
+def _format_finance_chat_sections(
+    *,
+    situation: str,
+    business_stake: str,
+    confidence_reason: str,
+    next_action: str,
+) -> str:
+    return "\n".join(
+        [
+            "### Situation",
+            situation.strip(),
+            "",
+            "### Business Stake",
+            business_stake.strip(),
+            "",
+            "### Confidence",
+            confidence_reason.strip(),
+            "",
+            "### Next Action",
+            next_action.strip(),
+        ]
+    ).strip()
 
 
 _REQUIRED_SIGNAL_ORDER = ("stance", "business_stake", "confidence_reason", "next_action")
@@ -3330,6 +3358,7 @@ async def finance_chat_completion(
         preferred_artifact_type=preferred_artifact_type,
         visualization_required=visualization_required,
         persona_selection=persona_selection,
+        current_user=current_user,
     )
 
     try:
@@ -3599,6 +3628,7 @@ async def finance_chat_stream(
         preferred_artifact_type=preferred_artifact_type,
         visualization_required=visualization_required,
         persona_selection=persona_selection,
+        current_user=current_user,
     )
     if require_artifact:
         chat_system_prompt = (
@@ -3697,6 +3727,7 @@ async def finance_chat_stream_vercel_debug(
         preferred_artifact_type=preferred_artifact_type,
         visualization_required=visualization_required,
         persona_selection=persona_selection,
+        current_user=current_user,
     )
 
     async def generate():

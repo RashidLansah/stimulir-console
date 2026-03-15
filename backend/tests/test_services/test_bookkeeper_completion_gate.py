@@ -211,7 +211,10 @@ def test_success_true_never_sets_policy_login_blocked():
 
 @pytest.mark.asyncio
 async def test_verification_step_treats_endpoint_mismatch_as_non_fatal(monkeypatch):
+    seen: dict = {}
+
     async def _fake_verify_reconciliation(**kwargs):
+        seen["model"] = kwargs.get("model")
         return {
             "verified": False,
             "found_transaction": None,
@@ -225,12 +228,14 @@ async def test_verification_step_treats_endpoint_mismatch_as_non_fatal(monkeypat
 
     task_data = {
         "id": "task-1",
+        "attempt_count": 1,
         "extracted_data": {"contact_name": "Acme", "amount": "49.99", "currency": "GBP"},
     }
     out = await bw._execute_verification_step(task_data, {"_storage_state": {"cookies": [], "origins": []}})
     assert out["verified"] is False
     assert out["skipped"] is True
     assert out["non_fatal_error"] is True
+    assert seen["model"] == "MiniMaxAI/MiniMax-M2.1"
 
 
 @pytest.mark.asyncio
@@ -253,3 +258,26 @@ async def test_verification_step_raises_for_other_verification_errors(monkeypatc
     }
     with pytest.raises(RuntimeError):
         await bw._execute_verification_step(task_data, {"_storage_state": {"cookies": [], "origins": []}})
+
+
+@pytest.mark.asyncio
+async def test_verification_step_switches_to_secondary_model_on_tail_retry(monkeypatch):
+    seen: dict = {}
+
+    async def _fake_verify_reconciliation(**kwargs):
+        seen["model"] = kwargs.get("model")
+        return {"verified": False, "found_transaction": None, "skipped": True}
+
+    monkeypatch.setattr(
+        "app.services.bookkeeper_browser_agent.bookkeeper_browser_agent.verify_reconciliation",
+        _fake_verify_reconciliation,
+    )
+
+    task_data = {
+        "id": "task-3",
+        "attempt_count": 5,
+        "extracted_data": {"contact_name": "Acme", "amount": "49.99", "currency": "GBP"},
+    }
+    out = await bw._execute_verification_step(task_data, {"_storage_state": {"cookies": [], "origins": []}})
+    assert out["verified"] is False
+    assert seen["model"] == "zai-org/GLM-4.7-FP8"

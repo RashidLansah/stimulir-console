@@ -1,4 +1,4 @@
-import { MessageSquareText, ClipboardList, Radio, MoreHorizontal } from 'lucide-react';
+import { MessageSquareText, ClipboardList, Bot, MoreHorizontal } from 'lucide-react';
 import { useEffect, useRef } from 'react';
 import { cn } from '@/lib/utils';
 
@@ -19,7 +19,7 @@ export function MobileBottomTabs({
   const items: Array<{ id: TabId; label: string; icon: React.ReactNode }> = [
     { id: 'home', label: 'Task', icon: <ClipboardList className="h-5 w-5" /> },
     { id: 'inbox', label: 'Inbox', icon: <MessageSquareText className="h-5 w-5" /> },
-    { id: 'live', label: 'Live', icon: <Radio className="h-5 w-5" /> },
+    { id: 'live', label: 'Workers', icon: <Bot className="h-5 w-5" /> },
     { id: 'more', label: 'More', icon: <MoreHorizontal className="h-5 w-5" /> },
   ];
 

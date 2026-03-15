@@ -96,6 +96,7 @@ class VerifyReconciliationRequest(BaseModel):
     task_id: str | None = None
     storage_state: dict | None = None
     task_description: str | None = None  # Pre-rendered prompt from bookkeeper_prompts
+    model: str | None = None
 
 
 class VerifyReconciliationResponse(BaseModel):
@@ -1264,7 +1265,7 @@ async def verify_reconciliation(request: VerifyReconciliationRequest):
         browser = await runtime.create_browser(storage_state_path=storage_state_path)
 
         agent_name = BOOKKEEPER_AGENT_2
-        llm = runtime.build_llm(None, agent_name=agent_name)
+        llm = runtime.build_llm(request.model, agent_name=agent_name)
         agent = runtime.build_agent(
             task=task_description,
             llm=llm,

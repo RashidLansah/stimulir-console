@@ -103,6 +103,12 @@ class Settings(BaseSettings):
     ACCOUNTING_PUBLISH_CHOREO_TIMEOUT_SECONDS: int = 300
     ACCOUNTING_PUBLISH_CHOREO_CONCURRENCY: int = 10
     ACCOUNTING_PUBLISH_TASK_MAX_ATTEMPTS: int = 6
+    # Bookkeeper browser model retry policy:
+    # - Use the primary model for early attempts to maximize repeatability.
+    # - Switch to the secondary model only on tail retries for model diversity.
+    BOOKKEEPER_RETRY_PRIMARY_MODEL: str = "MiniMaxAI/MiniMax-M2.1"
+    BOOKKEEPER_RETRY_SECONDARY_MODEL: str = "zai-org/GLM-4.7-FP8"
+    BOOKKEEPER_RETRY_SECONDARY_START_ATTEMPT: int = 5
 
     # Alert Configuration
     ALERT_STALE_DATA_THRESHOLD_HOURS: int = 24
@@ -502,6 +508,9 @@ class Settings(BaseSettings):
     SANDBOX_AGENT_TIMEOUT_SECONDS: int = 90
     # Per-event idle guard for chat streaming. Set > 0 to enable, 0 to disable.
     SANDBOX_CHAT_STREAM_IDLE_TIMEOUT_SECONDS: int = 0
+    # Abort or fall back when the sandbox keeps emitting internal events
+    # without ever producing visible assistant output.
+    SANDBOX_CHAT_NO_VISIBLE_OUTPUT_TIMEOUT_SECONDS: int = 45
 
     # GitHub App (EngineeringOps write access)
     GITHUB_APP_ID: str = ""

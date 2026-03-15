@@ -28,6 +28,16 @@ from app.services.credit_meter import (
     extract_run_domains,
     track_credits_usage,
 )
+from app.services.context_studio_artifacts import (
+    extract_artifacts_from_text,
+    normalize_chat_markdown_content,
+    looks_like_html_style_fragment,
+    serialize_artifact_block,
+    strip_artifact_markup_for_stream,
+    strip_meta_lines,
+    truncate_visible_at_first_angle_bracket,
+    wrap_bare_html_as_artifact,
+)
 from app.services.growth_llm import get_growth_llm
 from app.services.llm_runtime import redact_reasoning_text
 from app.services.sandbox_agent_service import SandboxAgentUnavailableError, sandbox_agent_service
@@ -365,6 +375,41 @@ class WorkspaceToolRuntimeOrchestrator:
             return accumulated + emit, emit
         return accumulated + raw, raw
 
+    def _finalize_stream_content(self, content: str) -> tuple[str, List[Dict[str, Any]]]:
+        raw_content = str(content or "")
+        if not raw_content.strip():
+            return "", []
+
+        artifacts = extract_artifacts_from_text(raw_content)
+        if not artifacts:
+            wrapped_html = wrap_bare_html_as_artifact(
+                raw_content,
+                title="Generated artifact",
+                preferred_type="text/html",
+            )
+            if wrapped_html:
+                visible_text, html_artifact = wrapped_html
+                artifacts = [html_artifact]
+            else:
+                visible_text = strip_artifact_markup_for_stream(raw_content).strip()
+        else:
+            visible_text = strip_artifact_markup_for_stream(raw_content).strip()
+
+        if artifacts:
+            visible_text = truncate_visible_at_first_angle_bracket(visible_text).strip()
+            visible_text = strip_meta_lines(visible_text).strip()
+            if looks_like_html_style_fragment(visible_text):
+                visible_text = ""
+        if visible_text:
+            visible_text = normalize_chat_markdown_content(visible_text)
+
+        artifact_blocks = "\n\n".join(serialize_artifact_block(artifact) for artifact in artifacts if artifact.get("content"))
+        if artifact_blocks and visible_text:
+            return f"{visible_text}\n\n{artifact_blocks}".strip(), artifacts
+        if artifact_blocks:
+            return artifact_blocks, artifacts
+        return visible_text, artifacts
+
     async def _iter_direct_llm_events(
         self,
         *,
@@ -660,6 +705,17 @@ class WorkspaceToolRuntimeOrchestrator:
             idle_timeout_seconds = int(
                 getattr(settings, "SANDBOX_CHAT_STREAM_IDLE_TIMEOUT_SECONDS", 0) or 0
             )
+            no_visible_output_timeout_seconds = max(
+                15,
+                int(
+                    getattr(
+                        settings,
+                        "SANDBOX_CHAT_NO_VISIBLE_OUTPUT_TIMEOUT_SECONDS",
+                        min(45, sandbox_timeout_seconds),
+                    )
+                    or min(45, sandbox_timeout_seconds)
+                ),
+            )
             content_emitted = False
             awaiting_agent_input = False
             reasoning_phase_emitted = False
@@ -670,6 +726,7 @@ class WorkspaceToolRuntimeOrchestrator:
             runtime_tool_action_count = 0
             seen_tool_call_ids: set[str] = set()
             artifact_marker_window = ""
+            artifact_event_seen = False
             fallback_used = False
 
             def _is_artifact_marker_pending(window: str) -> bool:
@@ -724,6 +781,7 @@ class WorkspaceToolRuntimeOrchestrator:
                     task_id=str((context or {}).get("task_id") or "").strip() or None,
                 )
                 active_source_kind = "sandbox"
+                active_source_started_at = time.monotonic()
                 if idle_timeout_seconds > 0:
                     active_source: AsyncGenerator[Dict[str, Any], None] = self._iter_events_with_idle_timeout(
                         source=source,
@@ -733,6 +791,7 @@ class WorkspaceToolRuntimeOrchestrator:
                     active_source = source
             else:
                 active_source_kind = "direct_llm"
+                active_source_started_at = time.monotonic()
                 active_source = self._iter_direct_llm_events(
                     prompt=prompt,
                     system_prompt=system_prompt,
@@ -746,6 +805,16 @@ class WorkspaceToolRuntimeOrchestrator:
                             continue
                         event_type = str(event.get("type") or "").strip()
                         data = event.get("data") if isinstance(event.get("data"), dict) else {}
+                        no_visible_output_timed_out = (
+                            active_source_kind == "sandbox"
+                            and (not content_emitted)
+                            and (not artifact_event_seen)
+                            and (not awaiting_agent_input)
+                            and (
+                                time.monotonic() - active_source_started_at
+                                >= no_visible_output_timeout_seconds
+                            )
+                        )
 
                         if event_type == "item.delta":
                             delta = str(data.get("delta") or event.get("delta") or "")
@@ -800,6 +869,7 @@ class WorkspaceToolRuntimeOrchestrator:
                             continue
 
                         if event_type in {"artifact_start", "artifact_delta", "artifact_complete", "artifact_error"}:
+                            artifact_event_seen = True
                             if not artifact_phase_emitted:
                                 artifact_phase_emitted = True
                                 yield self._sse({"type": "phase", "phase": "validating_artifact"})
@@ -807,6 +877,29 @@ class WorkspaceToolRuntimeOrchestrator:
                             payload.update(data)
                             yield self._sse(payload)
                             continue
+
+                        if no_visible_output_timed_out:
+                            if decision.mode == "auto" and (not fallback_used):
+                                fallback_pending = True
+                                fallback_used = True
+                                logger.warning(
+                                    "Sandbox stream produced no visible output after %ss; falling back to direct LLM stream.",
+                                    no_visible_output_timeout_seconds,
+                                )
+                                break
+
+                            yield self._sse(
+                                {
+                                    "type": "error",
+                                    "error": (
+                                        "Sandbox runtime did not produce visible output in time. "
+                                        "Try again or switch runtime."
+                                    ),
+                                    "error_code": "sandbox_no_visible_output_timeout",
+                                }
+                            )
+                            yield self._sse({"type": "done"})
+                            return
 
                         if event_type == "phase":
                             phase_value = str(data.get("phase") or event.get("phase") or "").strip()
@@ -927,6 +1020,7 @@ class WorkspaceToolRuntimeOrchestrator:
 
                 if fallback_pending:
                     active_source_kind = "direct_llm"
+                    active_source_started_at = time.monotonic()
                     active_source = self._iter_direct_llm_events(
                         prompt=prompt,
                         system_prompt=system_prompt,
@@ -956,6 +1050,33 @@ class WorkspaceToolRuntimeOrchestrator:
             return
 
         if content_emitted:
+            final_content, recovered_artifacts = self._finalize_stream_content(streamed_text_accumulated)
+            if recovered_artifacts and not artifact_event_seen:
+                if not artifact_phase_emitted:
+                    artifact_phase_emitted = True
+                    yield self._sse({"type": "phase", "phase": "validating_artifact"})
+                for artifact in recovered_artifacts:
+                    artifact_payload = {
+                        "id": artifact.get("id"),
+                        "identifier": artifact.get("identifier") or artifact.get("id"),
+                        "title": artifact.get("title") or "Generated artifact",
+                        "type": artifact.get("type") or "text/markdown",
+                        "content": artifact.get("content") or "",
+                    }
+                    yield self._sse({"type": "artifact_start", "artifact": {k: v for k, v in artifact_payload.items() if k != "content"}})
+                    yield self._sse({"type": "artifact_complete", "artifact": artifact_payload})
+            if final_content:
+                yield self._sse(
+                    {
+                        "type": "item.completed",
+                        "data": {
+                            "item": {
+                                "item_id": "item-final",
+                                "content": [{"type": "text", "text": final_content}],
+                            }
+                        },
+                    }
+                )
             if not finalizing_phase_emitted:
                 yield self._sse({"type": "phase", "phase": "finalizing"})
             run_duration_seconds = max(time.monotonic() - run_started_at, 0.0)

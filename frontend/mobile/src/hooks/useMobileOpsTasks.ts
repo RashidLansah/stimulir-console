@@ -3,6 +3,7 @@ import EventSource from 'react-native-sse';
 
 import {
   dismissGrowthSignal,
+  executeCapability,
   fetchTasksPage,
   fetchGrowthLeadsPage,
   fetchGrowthSignalsPage,
@@ -12,6 +13,7 @@ import {
   updateTaskStatus as updateNativeTaskStatus,
 } from '../lib/api';
 import { API_URL } from '../lib/config';
+import { buildGovernCapabilityScope } from '../lib/capabilities';
 import {
   buildGrowthBoardCards,
   growthLaneOrder,
@@ -533,12 +535,12 @@ export function useMobileOpsTasks(params: {
           if (taskId.startsWith('growth-signal:')) {
             const signalId = taskId.split(':')[1] || '';
             if (newStatus === 'approved') {
-              await qualifyGrowthSignal(signalId);
+              await qualifyGrowthSignal(signalId, selectedProfileId);
               await refresh(false);
               return true;
             }
             if (newStatus === 'rejected') {
-              await dismissGrowthSignal(signalId);
+              await dismissGrowthSignal(signalId, undefined, selectedProfileId);
               await refresh(false);
               return true;
             }
@@ -549,12 +551,12 @@ export function useMobileOpsTasks(params: {
           if (taskId.startsWith('growth-lead:')) {
             const leadId = taskId.split(':')[1] || '';
             if (newStatus === 'approved') {
-              await updateGrowthLeadStage({ id: leadId, stage: 'converted' });
+              await updateGrowthLeadStage({ id: leadId, stage: 'converted', businessProfileId: selectedProfileId });
               await refresh(false);
               return true;
             }
             if (newStatus === 'rejected') {
-              await unqualifyGrowthLead(leadId);
+              await unqualifyGrowthLead(leadId, selectedProfileId);
               await refresh(false);
               return true;
             }
@@ -568,8 +570,44 @@ export function useMobileOpsTasks(params: {
               : newStatus === 'pending'
                 ? null
                 : undefined;
-
-          await updateNativeTaskStatus({ taskId, status: newStatus, verifiedAt });
+          if (newStatus === 'approved' || newStatus === 'rejected' || newStatus === 'pending' || newStatus === 'needs_context') {
+            const key =
+              newStatus === 'approved'
+                ? 'approve_task'
+                : newStatus === 'rejected'
+                  ? 'reject_task'
+                  : newStatus === 'pending'
+                    ? 'requeue_task'
+                    : 'request_context';
+            const response = await executeCapability({
+              key,
+              scope: buildGovernCapabilityScope({
+                businessProfileId: selectedProfileId,
+                opsDomain,
+                monthKey: monthScopeKey(monthScope),
+                taskId,
+                modeContext: viewMode,
+                filters,
+              }),
+              args:
+                newStatus === 'needs_context'
+                  ? {
+                      taskId,
+                      message:
+                        opsDomain === 'engineering'
+                          ? 'Human review or missing implementation context is required before the agent can continue.'
+                          : 'Additional context is required before the agent can continue.',
+                    }
+                  : { taskId },
+              confirmed: true,
+            });
+            const nextTask = response.result?.data?.task as Task | undefined;
+            if (nextTask?.id === taskId) {
+              setAllTasks((current) => current.map((task) => (task.id === taskId ? nextTask : task)));
+            }
+          } else {
+            await updateNativeTaskStatus({ taskId, status: newStatus, verifiedAt });
+          }
         }
 
         return true;
@@ -578,7 +616,7 @@ export function useMobileOpsTasks(params: {
         return false;
       }
     },
-    [allTasks, refresh]
+    [allTasks, filters, monthScope, opsDomain, refresh, selectedProfileId, viewMode]
   );
 
   const skipTask = useCallback((taskId: string) => {

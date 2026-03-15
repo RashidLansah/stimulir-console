@@ -2004,6 +2004,7 @@ async def _execute_browser_step(task_data: Dict[str, Any], step_name: str) -> Di
         expected["provider_record_id"] = _to_text(accounting_publish.get("provider_record_id")) or None
         expected["payment_record_id"] = _to_text(payment_meta.get("provider_record_id")) or None
         expected["payment_status"] = _to_text(payment_meta.get("status")).lower() or None
+        selected_model = _select_bookkeeper_retry_model(task_data, phase="execute")
 
         execute_timeout_s = float(
             getattr(settings, "BOOKKEEPER_BROWSER_EXECUTE_TIMEOUT_SECONDS", 1800) or 1800
@@ -2021,6 +2022,7 @@ async def _execute_browser_step(task_data: Dict[str, Any], step_name: str) -> Di
                     auth_state=auth_state,
                     allow_login=allow_login,
                     expected=expected,
+                    model=selected_model,
                     record_session=True,
                 ),
                 timeout=execute_timeout_s,
@@ -2069,6 +2071,7 @@ async def _execute_browser_step(task_data: Dict[str, Any], step_name: str) -> Di
             task_result["auth_probe_at"] = task_data["extracted_data"].get("auth_probe_at")
             task_result["auth_profile_state"] = auth_profile_state
             task_result["bookkeeper_auth_handoff_source"] = auth_handoff_source
+            task_result["model_used"] = selected_model
             task_result["_storage_state"] = storage_state
 
             # One-shot takeover storage_state should be consumed on first successful run
@@ -2225,6 +2228,7 @@ async def _execute_browser_step(task_data: Dict[str, Any], step_name: str) -> Di
                 "auth_profile_state": auth_profile_state,
                 "reauth_requested_at": reauth_requested_at if blocked_reason in AUTH_WALL_BLOCK_REASONS else None,
                 "bookkeeper_auth_handoff_source": auth_handoff_source,
+                "model_used": selected_model,
             }
 
     except Exception as e:
@@ -2252,6 +2256,46 @@ def _resolve_reconciliation_step_name(task_data: Dict[str, Any]) -> str:
     ):
         return "bank_reconciliation_paid_match"
     return "bank_reconciliation"
+
+
+def _select_bookkeeper_retry_model(
+    task_data: Dict[str, Any],
+    *,
+    phase: str = "execute",
+) -> str:
+    """Choose the browser model from task attempt count.
+
+    Policy:
+    - attempts 1..N-1: primary model for repeatability
+    - attempts N..max: secondary model for tail-retry diversity
+    """
+    fallback_primary = "MiniMaxAI/MiniMax-M2.1"
+    primary = (_to_text(getattr(settings, "BOOKKEEPER_RETRY_PRIMARY_MODEL", "")) or fallback_primary).strip()
+    secondary = (_to_text(getattr(settings, "BOOKKEEPER_RETRY_SECONDARY_MODEL", "")) or primary).strip()
+
+    try:
+        switch_attempt = int(getattr(settings, "BOOKKEEPER_RETRY_SECONDARY_START_ATTEMPT", 5) or 5)
+    except (TypeError, ValueError):
+        switch_attempt = 5
+    switch_attempt = max(1, switch_attempt)
+
+    try:
+        attempt_count = int(task_data.get("attempt_count") or 1)
+    except (TypeError, ValueError):
+        attempt_count = 1
+    attempt_count = max(1, attempt_count)
+
+    selected = secondary if attempt_count >= switch_attempt else primary
+    logger.info(
+        "bookkeeper_retry_model phase=%s attempt=%s switch_attempt=%s model=%s primary=%s secondary=%s",
+        phase,
+        attempt_count,
+        switch_attempt,
+        selected,
+        primary,
+        secondary,
+    )
+    return selected
 
 
 async def _verify_reconciliation(task_data: Dict[str, Any], result: Dict[str, Any]) -> Dict[str, Any]:
@@ -3005,6 +3049,7 @@ async def _execute_verification_step(
 
     prompt = get_verification_prompt(vendor=vendor, amount=amount, currency=currency)
     verify_timeout_s = float(getattr(settings, "BOOKKEEPER_VERIFY_TIMEOUT_SECONDS", 120) or 120)
+    selected_model = _select_bookkeeper_retry_model(task_data, phase="verify")
 
     try:
         result = await asyncio.wait_for(
@@ -3015,6 +3060,7 @@ async def _execute_verification_step(
                 task_id=str(task_id),
                 storage_state=storage_state,
                 prompt=prompt,
+                model=selected_model,
             ),
             timeout=verify_timeout_s,
         )
@@ -3043,6 +3089,8 @@ async def _execute_verification_step(
             }
         raise RuntimeError(f"Verification agent error for task {task_id}: {error}")
 
+    if isinstance(result, dict):
+        result.setdefault("model_used", selected_model)
     return result
 
 

@@ -24,6 +24,16 @@ describe('artifact parser', () => {
     expect(parsed[0].identifier).toBe('jan-report');
   });
 
+  it('extracts malformed antArtifact blocks without a leading angle bracket', () => {
+    const text =
+      'Prepared dashboard.\n\nantArtifact identifier="rev-chart" title="Revenue Chart" type="text/html"><div>chart</div></antArtifact>';
+    const parsed = parseArtifactsFromText(text);
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0].identifier).toBe('rev-chart');
+    expect(parsed[0].type).toBe('text/html');
+    expect(parsed[0].content).toContain('<div>chart</div>');
+  });
+
   it('preserves markdown artifact content exactly (aside from outer trim/newline normalization)', () => {
     const text =
       '<antArtifact identifier="a1" title="T" type="text/markdown">' +
@@ -49,6 +59,12 @@ describe('artifact parser', () => {
   it('strips incomplete artifact markup while streaming', () => {
     const text = 'Working...\n<antArtifact identifier="a1" type="text/markdown"';
     expect(stripArtifactMarkupFromText(text)).toBe('Working...');
+  });
+
+  it('strips malformed artifact markup without a leading angle bracket', () => {
+    const text =
+      'Prepared dashboard.\n\nantArtifact identifier="rev-chart" type="text/html" title="Revenue Chart"><div>chart</div></antArtifact>';
+    expect(stripArtifactMarkupFromText(text)).toBe('Prepared dashboard.');
   });
 
   it('strips partial < prefixes while streaming', () => {
@@ -105,5 +121,22 @@ describe('artifact parser', () => {
     expect(output).toContain('| Total transactions | 5 |');
     expect(output).toContain('| Gross exposure | £267.11 |');
     expect(output).toContain('| Approved | 1 (£18.56) |');
+  });
+
+  it('repairs collapsed finance markdown section headings for display', () => {
+    const input = [
+      'SituationYour Stripe connection is live and showing March activity.',
+      '£29,542.21 was billed this month.',
+      'March is your first full month of revenue flow.## Business StakeCash exposure of £19,131.77 is sitting unreconciled.',
+      '## ConfidenceHigh because the data comes directly from Stripe.',
+      '## Next ActionPush the three open invoices to payment before close.',
+    ].join('\n');
+
+    const output = normalizeMarkdownForDisplay(input);
+
+    expect(output).toContain('### Situation');
+    expect(output).toContain('## Business Stake');
+    expect(output).toContain('## Confidence\nHigh because the data comes directly from Stripe.');
+    expect(output).toContain('## Next Action\nPush the three open invoices to payment before close.');
   });
 });

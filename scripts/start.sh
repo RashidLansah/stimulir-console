@@ -65,6 +65,22 @@ is_embedded_health_ok() {
     docker-compose exec -T execution-engine sh -lc "curl -fsS http://localhost:${port}/health >/dev/null" >/dev/null 2>&1
 }
 
+compose_service_container_id() {
+    local service="$1"
+    docker-compose ps -q "$service" 2>/dev/null | head -n1
+}
+
+compose_service_health_status() {
+    local service="$1"
+    local container_id
+    container_id="$(compose_service_container_id "$service")"
+    if [ -z "$container_id" ]; then
+        return 1
+    fi
+
+    docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$container_id" 2>/dev/null
+}
+
 is_placeholder_value() {
     local v
     v="$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')"
@@ -819,8 +835,13 @@ start_backend() {
     kill_stale_processes
 
     if [ -z "${APP_ROLE:-}" ]; then
-        export APP_ROLE=all
-        log_info "Defaulting APP_ROLE=all for local startup so backend co-hosts API and worker loops"
+        export APP_ROLE="${STIMULIR_BACKEND_APP_ROLE:-api}"
+        if [ "${APP_ROLE}" = "api" ]; then
+            log_info "Defaulting APP_ROLE=api for local startup to keep the backend HTTP server responsive"
+            log_info "Set STIMULIR_BACKEND_APP_ROLE=all if you explicitly want the backend container to co-host worker loops"
+        else
+            log_info "Defaulting APP_ROLE=${APP_ROLE} from STIMULIR_BACKEND_APP_ROLE"
+        fi
     else
         log_info "Using APP_ROLE=${APP_ROLE} for backend startup"
     fi
@@ -842,11 +863,21 @@ start_backend() {
     local max_attempts=$((backend_health_max_seconds / 2))
     local attempt=0
     while [ $attempt -lt $max_attempts ]; do
-        if curl -fsS --connect-timeout 1 --max-time 2 "http://${backend_health_host}:${BACKEND_PORT}/health" > /dev/null 2>&1; then
+        if curl -fsS --connect-timeout 1 --max-time 2 "http://${backend_health_host}:${BACKEND_PORT}/livez" > /dev/null 2>&1; then
             log_success "Backend is ready (API: http://localhost:${BACKEND_PORT})"
             log_info "API Docs: http://localhost:${BACKEND_PORT}/docs"
             return 0
         fi
+
+        local backend_health_status
+        backend_health_status="$(compose_service_health_status backend || true)"
+        if [ "$backend_health_status" = "unhealthy" ] || [ "$backend_health_status" = "exited" ]; then
+            log_error "Backend container entered ${backend_health_status} state before the readiness probe succeeded"
+            log_info "Recent backend logs:"
+            docker-compose logs --tail=40 backend | sed 's/^/  /'
+            return 1
+        fi
+
         attempt=$((attempt + 1))
         sleep 2
     done
@@ -931,7 +962,7 @@ show_status() {
     echo ""
     echo -e "${CYAN}Core Services:${NC}"
 
-    if curl -fsS "http://localhost:${BACKEND_PORT}/health" > /dev/null 2>&1; then
+    if curl -fsS "http://localhost:${BACKEND_PORT}/livez" > /dev/null 2>&1; then
         echo -e "  Backend API:            ${GREEN}RUNNING${NC} (http://localhost:${BACKEND_PORT})"
     else
         echo -e "  Backend API:            ${RED}DOWN${NC}"

@@ -5,7 +5,9 @@
 
 import { useState, useCallback, useEffect, useRef } from 'react';
 import { agentChatApi, createChatStream, simpleChatApi, growthSimpleChatApi, financeChatApi, financeActionChatApi, actionChatApi, autoModeApi, browserModeApi, codeModeApi, SimpleChatMessage } from '../api/agent-chat';
+import { capabilitiesApi, mergeRuntimeExtAppCards, toRuntimeExtAppCards, type RuntimeExtAppCard } from '../api/capabilities';
 import { formatNotionTargetScope, notionToolsApi, type NotionTarget, type OpsDomainTag } from '../api/notion-tools';
+import { buildChatCapabilityScopeFromMetadata } from '../capabilities/scope';
 import type { AutoModeActionProposal, AutoModeResponse, BrowserExecuteResponse, BrowserVncUrlResponse, CodeExecuteResponse } from '../api/agent-chat';
 import type {
   AgentMode,
@@ -39,8 +41,8 @@ interface StoredSession {
   updatedAt: string;
   messageCount: number;
   metadata?: {
-    domain?: 'finance_ops' | 'engineering_ops' | string;
-    threadType?: 'task_thread' | 'month_workspace';
+    domain?: 'finance_ops' | 'engineering_ops' | 'growth_ops' | 'setup' | string;
+    threadType?: 'task_thread' | 'month_workspace' | 'setup_thread';
     operationType?: 'month_end_close' | 'reporting' | 'forecasting' | 'board_updates' | string;
     modeContext?: 'swipe' | 'list' | 'kanban';
     monthKey?: string;
@@ -115,6 +117,47 @@ function sanitizeSessionTitle(title: string): string {
     .trim();
 }
 
+function stripHiddenPlanningMarkup(content: string): string {
+  if (!content) return '';
+
+  let cleaned = String(content);
+  const blockPatterns = [
+    /<tool_intent_schema\b[^>]*>[\s\S]*?<\/tool_intent_schema>/gi,
+    /<tool_intents\b[^>]*>[\s\S]*?<\/tool_intents>/gi,
+    /<available_capabilities\b[^>]*>[\s\S]*?<\/available_capabilities>/gi,
+    /```(?:json)?\s*\{\s*"tool_intents"\s*:\s*\[[\s\S]*?\]\s*\}\s*```/gi,
+    /(?:^|\n)\s*\{\s*"tool_intents"\s*:\s*\[[\s\S]*?\]\s*\}\s*(?=\n|$)/gi,
+  ];
+  for (const pattern of blockPatterns) {
+    cleaned = cleaned.replace(pattern, '');
+  }
+
+  const partialTagCandidates = [
+    '<tool_intent_schema',
+    '</tool_intent_schema',
+    '<tool_intents',
+    '</tool_intents',
+    '<available_capabilities',
+    '</available_capabilities',
+  ];
+  const lowered = cleaned.toLowerCase();
+  const lastLt = lowered.lastIndexOf('<');
+  if (lastLt >= 0) {
+    const tail = lowered.slice(lastLt);
+    if (partialTagCandidates.some((candidate) => candidate.startsWith(tail))) {
+      cleaned = cleaned.slice(0, lastLt);
+    }
+  }
+
+  cleaned = cleaned
+    .replace(/<\/?tool_intent_schema[^>]*>/gi, '')
+    .replace(/<\/?tool_intents[^>]*>/gi, '')
+    .replace(/<\/?available_capabilities[^>]*>/gi, '')
+    .replace(/\n{3,}/g, '\n\n');
+
+  return cleaned.trim();
+}
+
 function inferArtifactPreferences(
   userText: string,
   taskCount: number = 0,
@@ -174,9 +217,9 @@ function slugifyArtifactIdentifier(value: string): string {
 function appendStreamChunk(accumulated: string, incoming: string): string {
   const next = String(incoming || '');
   if (!next) return accumulated;
-  if (!accumulated) return next;
-  if (next.startsWith(accumulated)) return next;
-  if (accumulated.endsWith(next)) return accumulated;
+  if (!accumulated) return stripHiddenPlanningMarkup(next);
+  if (next.startsWith(accumulated)) return stripHiddenPlanningMarkup(next);
+  if (accumulated.endsWith(next)) return stripHiddenPlanningMarkup(accumulated);
   const normalize = (value: string) => value.replace(/\s+/g, ' ').trim();
   const normalizedAccumulated = normalize(accumulated);
   const normalizedNext = normalize(next);
@@ -189,7 +232,9 @@ function appendStreamChunk(accumulated: string, incoming: string): string {
       const multiSpaceRuns = (value.match(/\s{2,}/g) || []).length;
       return lineBreaks * 8 + hardWraps * 2 + multiSpaceRuns;
     };
-    return structureScore(next) >= structureScore(accumulated) ? next : accumulated;
+    return stripHiddenPlanningMarkup(
+      structureScore(next) >= structureScore(accumulated) ? next : accumulated
+    );
   }
 
   // Some providers emit "full text so far" snapshots intermittently.
@@ -199,17 +244,17 @@ function appendStreamChunk(accumulated: string, incoming: string): string {
     const fullMatchIdx = next.lastIndexOf(accumulated);
     if (fullMatchIdx >= 0) {
       const suffix = next.slice(fullMatchIdx + accumulated.length);
-      return suffix ? accumulated + suffix : accumulated;
+      return stripHiddenPlanningMarkup(suffix ? accumulated + suffix : accumulated);
     }
   }
 
   const maxOverlap = Math.min(accumulated.length, next.length);
   for (let overlap = maxOverlap; overlap > 0; overlap -= 1) {
     if (accumulated.slice(-overlap) === next.slice(0, overlap)) {
-      return accumulated + next.slice(overlap);
+      return stripHiddenPlanningMarkup(accumulated + next.slice(overlap));
     }
   }
-  return accumulated + next;
+  return stripHiddenPlanningMarkup(accumulated + next);
 }
 
 function hashAttachments(attachments: ChatAttachment[]): string {
@@ -359,12 +404,14 @@ function composeContentWithArtifact(
   } | null,
   trailingChatContent = '',
 ): string {
+  const cleanedChat = stripHiddenPlanningMarkup(chatContent);
+  const cleanedTrailing = stripHiddenPlanningMarkup(trailingChatContent);
   if (!artifact) {
-    return trailingChatContent ? `${chatContent}${trailingChatContent}` : chatContent;
+    return cleanedTrailing ? `${cleanedChat}${cleanedTrailing}` : cleanedChat;
   }
   const artifactBlock = buildArtifactBlock(artifact);
-  const head = chatContent ? `${chatContent}\n\n${artifactBlock}` : artifactBlock;
-  return trailingChatContent ? `${head}\n\n${trailingChatContent}` : head;
+  const head = cleanedChat ? `${cleanedChat}\n\n${artifactBlock}` : artifactBlock;
+  return cleanedTrailing ? `${head}\n\n${cleanedTrailing}` : head;
 }
 
 // Generate title from first message (fallback)
@@ -501,6 +548,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
   const [useSimpleMode, setUseSimpleMode] = useState(true); // Use simple API by default
   const [useStreaming, setUseStreaming] = useState(() => transport !== 'engineering');
   const [pendingActions, setPendingActions] = useState<ActionProposal[]>([]); // Proposed actions awaiting confirmation
+  const [extAppCards, setExtAppCards] = useState<RuntimeExtAppCard[]>([]);
 
   type NotionPickerState = {
     businessProfileId: string;
@@ -556,12 +604,13 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
         setIsStreaming(true);
         setStreamingMessageId(event.messageId || null);
         if (event.data.content) {
+          const initialContent = stripHiddenPlanningMarkup(event.data.content);
           // Add initial assistant message
           const newMessage: ChatMessage = {
             id: event.messageId || `msg-${Date.now()}`,
             sessionId: event.sessionId,
             role: 'assistant',
-            content: event.data.content,
+            content: initialContent,
             status: 'streaming',
             createdAt: event.timestamp,
           };
@@ -575,7 +624,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
         if (event.messageId && event.data.content) {
           setMessages(prev => prev.map(msg =>
             msg.id === event.messageId
-              ? { ...msg, content: msg.content + event.data.content }
+              ? { ...msg, content: appendStreamChunk(String(msg.content || ''), String(event.data.content || '')) }
               : msg
           ));
         }
@@ -919,17 +968,18 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
       const isCancel = /^(cancel|dismiss|reject|decline|no|nope|stop)\b/i.test(trimmed);
 
       const appendAssistant = (assistantContent: string) => {
+        const cleanAssistantContent = stripHiddenPlanningMarkup(assistantContent);
         const msg: ChatMessage = {
           id: `assistant-${Date.now()}`,
           sessionId: currentSession?.id || 'local',
           role: 'assistant',
-          content: assistantContent,
+          content: cleanAssistantContent,
           status: 'complete',
           createdAt: new Date().toISOString(),
         };
         setMessages((prev) => [...prev, msg]);
         onMessage?.(msg);
-        conversationRef.current.push({ role: 'assistant', content: assistantContent });
+        conversationRef.current.push({ role: 'assistant', content: cleanAssistantContent });
       };
 
       const renderDestinationList = (results: NotionTarget[], query: string) => {
@@ -1294,7 +1344,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
           }
 
           if (codeResponse.success) {
-            accumulatedContent = codeResponse.output || '';
+            accumulatedContent = stripHiddenPlanningMarkup(codeResponse.output || '');
 
             // Store execution info
             if (codeResponse.execution_id) {
@@ -1316,6 +1366,8 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
             if (codeResponse.error) {
               responseContent += '\n\n**Error:**\n```\n' + codeResponse.error + '\n```';
             }
+
+            responseContent = stripHiddenPlanningMarkup(responseContent);
 
             // Update assistant message
             const completedAssistantMessage: ChatMessage = {
@@ -1401,7 +1453,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
 
           if (browserResponse.success) {
             // Use clean content (no raw logs)
-            accumulatedContent = browserResponse.content || '';
+            accumulatedContent = stripHiddenPlanningMarkup(browserResponse.content || '');
 
             // Store execution info
             if (browserResponse.execution_id) {
@@ -1417,6 +1469,8 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
               responseContent += '\n\n**Extracted Data:**\n```json\n' +
                 JSON.stringify(browserResponse.extracted_data, null, 2) + '\n```';
             }
+
+            responseContent = stripHiddenPlanningMarkup(responseContent);
 
             // Update assistant message with structured fields
             // Steps and thinking go into collapsible ThinkingBlock
@@ -1513,7 +1567,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
           });
 
           if (autoResponse.success) {
-            accumulatedContent = autoResponse.content || '';
+            accumulatedContent = stripHiddenPlanningMarkup(autoResponse.content || '');
 
             // Store Auto mode session ID
             if (autoResponse.session_id) {
@@ -1545,6 +1599,8 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
               responseContent += '\n\n**Extracted Data:**\n```json\n' +
                 JSON.stringify(autoResponse.extracted_data, null, 2) + '\n```';
             }
+
+            responseContent = stripHiddenPlanningMarkup(responseContent);
 
             // Update assistant message with structured fields (like Browser mode)
             // Steps and thinking go into collapsible ThinkingBlock
@@ -1639,6 +1695,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
       const sandboxWorkspacePath = String(
         sessionMetadata.sandboxWorkspacePath ?? sessionMetadata.sandbox_workspace_path ?? ''
       ).trim();
+      const sandboxRuntimeAllowedForTurn = transport === 'engineering';
       const financeContext = {
         domain: sessionMetadata.domain || 'finance_ops',
         operation_type: sessionMetadata.operationType || 'month_end_close',
@@ -1659,17 +1716,21 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
         task_ids: (attachments || [])
           .filter((att) => att.type === 'task')
           .map((att) => att.id),
-        sandbox_enabled: sandboxEnabled,
-        sandbox_mode: sandboxMode,
-        sandbox_execution_target:
-          sandboxExecutionTarget === 'cloud' || sandboxExecutionTarget === 'local_project'
-            ? sandboxExecutionTarget
-            : undefined,
-        sandbox_permission_profile:
-          sandboxPermissionProfile === 'default' || sandboxPermissionProfile === 'full'
-            ? sandboxPermissionProfile
-            : undefined,
-        sandbox_workspace_path: sandboxWorkspacePath || undefined,
+        ...(sandboxRuntimeAllowedForTurn
+          ? {
+              sandbox_enabled: sandboxEnabled,
+              sandbox_mode: sandboxMode,
+              sandbox_execution_target:
+                sandboxExecutionTarget === 'cloud' || sandboxExecutionTarget === 'local_project'
+                  ? sandboxExecutionTarget
+                  : undefined,
+              sandbox_permission_profile:
+                sandboxPermissionProfile === 'default' || sandboxPermissionProfile === 'full'
+                  ? sandboxPermissionProfile
+                  : undefined,
+              sandbox_workspace_path: sandboxWorkspacePath || undefined,
+            }
+          : {}),
       };
 
       // Check if we have attachments - use action-aware API for non-chat modes.
@@ -1695,7 +1756,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
           });
 
           if (actionResponse.success) {
-            accumulatedContent = actionResponse.content || '';
+            accumulatedContent = stripHiddenPlanningMarkup(actionResponse.content || '');
 
             if (actionResponse.proposed_actions && actionResponse.proposed_actions.length > 0) {
               setPendingActions(actionResponse.proposed_actions);
@@ -1769,7 +1830,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
           });
 
           if (actionResponse.success) {
-            accumulatedContent = actionResponse.content || '';
+            accumulatedContent = stripHiddenPlanningMarkup(actionResponse.content || '');
 
             // Check for proposed actions
             if (actionResponse.proposed_actions && actionResponse.proposed_actions.length > 0) {
@@ -2096,6 +2157,21 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                           activity: phaseLabel,
                           activityStartedAt: changed ? nowIso : (msg.activityStartedAt || nowIso),
                         }
+                      : msg
+                  ));
+                }
+              }
+
+              if (eventType === 'item.completed' || eventType === 'message_complete') {
+                const completedContent = stripHiddenPlanningMarkup(String(event.content || ''));
+                if (completedContent.trim()) {
+                  accumulatedContent = completedContent;
+                  trailingContentAfterArtifact = '';
+                  artifactStreamStarted = false;
+                  streamingArtifact = null;
+                  setMessages(prev => prev.map(msg =>
+                    msg.id === assistantMsgId
+                      ? { ...msg, content: completedContent }
                       : msg
                   ));
                 }
@@ -2496,6 +2572,10 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
   }, [session]);
 
   useEffect(() => {
+    setExtAppCards([]);
+  }, [session?.id]);
+
+  useEffect(() => {
     pendingActionsRef.current = pendingActions;
   }, [pendingActions]);
 
@@ -2514,49 +2594,28 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
   const executeAction = useCallback(async (action: ActionProposal): Promise<{ success: boolean; message?: string; error?: string }> => {
     try {
       const actionType = String(action.action_type || '');
+      const meta = (sessionRef.current?.context?.metadata || session?.context?.metadata || {}) as Record<string, any>;
+      const capabilityScope = buildChatCapabilityScopeFromMetadata({
+        ...meta,
+        sessionId: session?.id || meta.sessionId || meta.session_id,
+      });
 
-      if (actionType.startsWith('notion_')) {
-        const meta = (sessionRef.current?.context?.metadata || session?.context?.metadata || {}) as Record<string, any>;
-        const businessProfileId = String(meta.businessProfileId || '').trim();
-        if (!businessProfileId) {
-          throw new Error('No business profile selected for this chat');
-        }
-
-        const resp = await notionToolsApi.executeAction({
-          business_profile_id: businessProfileId,
-          confirmed: true,
-          proposal: action as any,
-        });
-
-        const urlSuffix = resp.urls && resp.urls.length > 0 ? `\n${resp.urls.join('\n')}` : '';
-        const content = resp.success
-          ? `${resp.message || `Notion action executed: ${action.title}`}${urlSuffix}`
-          : `Notion action failed: ${resp.error || 'Unknown error'}`;
-
-        const resultMessage: ChatMessage = {
-          id: `action-result-${Date.now()}`,
-          sessionId: session?.id || 'local',
-          role: 'assistant',
-          content,
-          status: 'complete',
-          createdAt: new Date().toISOString(),
-        };
-        setMessages((prev) => [...prev, resultMessage]);
-
-        setPendingActions((prev) => prev.filter((a) => a !== action));
-        return { success: !!resp.success, message: resp.message, error: resp.error };
+      const execution = await capabilitiesApi.execute({
+        key: 'execute_action_proposal',
+        scope: capabilityScope,
+        args: { action },
+        confirmed: true,
+      });
+      const runtimeCards = toRuntimeExtAppCards(execution, capabilityScope);
+      if (runtimeCards.length > 0) {
+        setExtAppCards((prev) => mergeRuntimeExtAppCards(prev, runtimeCards));
       }
-
-      const response =
-        actionType === 'attio_create_task'
-          ? await financeActionChatApi.executeAction({
-              action,
-              confirmed: true,
-            })
-          : await actionChatApi.executeAction({
-              action,
-              confirmed: true,
-            });
+      const response = {
+        success: !!execution.result?.success,
+        message: execution.result?.data?.message as string | undefined,
+        result: execution.result?.data?.result as Record<string, any> | undefined,
+        error: execution.result?.error || undefined,
+      };
 
       // Add result message to chat
       const resultUrl = String(response.result?.url || '').trim();
@@ -2646,6 +2705,10 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
   // Clear all pending actions
   const clearPendingActions = useCallback(() => {
     setPendingActions([]);
+  }, []);
+
+  const clearExtAppCards = useCallback(() => {
+    setExtAppCards([]);
   }, []);
 
   // =========================================================================
@@ -2748,6 +2811,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
     isStreaming,
     error,
     pendingActions, // Proposed actions awaiting confirmation
+    extAppCards,
 
     // Auto mode state
     autoModeAction,
@@ -2781,6 +2845,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
     executeAction,
     dismissAction,
     clearPendingActions,
+    clearExtAppCards,
 
     // Auto mode actions
     executeAutoModeAction,

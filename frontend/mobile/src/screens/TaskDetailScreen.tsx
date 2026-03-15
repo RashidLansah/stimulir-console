@@ -36,6 +36,7 @@ import {
   analyzeGrowthSignals,
   completeBrowserContextTakeover,
   createDocumentAccessUrl,
+  executeCapability,
   getBankStatementJob,
   startBrowserContextTakeover,
   dismissGrowthSignal,
@@ -54,6 +55,7 @@ import {
   updateTaskStatus,
   type DocumentAccessUrlResponse,
 } from '../lib/api';
+import { buildGovernCapabilityScope } from '../lib/capabilities';
 import { fixturesEnabled, getFixtureTaskById } from '../lib/parity-fixtures';
 import { mapGrowthBoardCardToTask, mapLeadToGrowthBoardCard, mapSignalToGrowthBoardCard } from '../lib/growth-board-mapper';
 import { useOpsDomain } from '../state/ops-domain';
@@ -1863,7 +1865,16 @@ export function TaskDetailScreen() {
           payload.vat_number = normalizeOptionalText(editForm.vatNumber);
         }
 
-        const updated = await updateTaskDetails(payload);
+        const updated = await updateTaskDetails({
+          ...payload,
+          businessProfileId: task.business_profile_id || null,
+          opsDomain:
+            activeDomain === 'growth'
+              ? 'growth_ops'
+              : activeDomain === 'engineering'
+                ? 'engineering_ops'
+                : 'finance_ops',
+        });
         setTask(updated);
         setEditOpen(false);
         return;
@@ -1873,6 +1884,7 @@ export function TaskDetailScreen() {
         const source = normalizeSignalSource(editForm.vendor);
         const signalPayload: Parameters<typeof updateGrowthSignal>[0] = {
           id: entity.id,
+          businessProfileId: task.business_profile_id || null,
           title: normalizeOptionalText(editForm.summary),
           content: normalizeOptionalText(editForm.description),
         };
@@ -1886,6 +1898,7 @@ export function TaskDetailScreen() {
       if (entity.kind === 'growth-lead') {
         await updateGrowthLead({
           id: entity.id,
+          businessProfileId: task.business_profile_id || null,
           name: normalizeOptionalText(editForm.leadName || editForm.summary),
           company_name: normalizeOptionalText(editForm.leadCompany || editForm.vendor),
           job_title: normalizeOptionalText(editForm.leadTitle),
@@ -1899,7 +1912,7 @@ export function TaskDetailScreen() {
           .trim()
           .toLowerCase();
         if (nextStage && GROWTH_LEAD_STAGE_OPTIONS.includes(nextStage as (typeof GROWTH_LEAD_STAGE_OPTIONS)[number]) && nextStage !== currentStage) {
-          await updateGrowthLeadStage({ id: entity.id, stage: nextStage });
+          await updateGrowthLeadStage({ id: entity.id, stage: nextStage, businessProfileId: task.business_profile_id || null });
         }
 
         const updatedLead = await getGrowthLead(entity.id);
@@ -1927,12 +1940,12 @@ export function TaskDetailScreen() {
         if (!fixturesEnabled) {
           if (entity.kind === 'growth-signal') {
             if (status === 'approved') {
-              await qualifyGrowthSignal(entity.id);
+              await qualifyGrowthSignal(entity.id, task.business_profile_id || null);
               navigation.goBack();
               return;
             }
             if (status === 'rejected') {
-              await dismissGrowthSignal(entity.id);
+              await dismissGrowthSignal(entity.id, undefined, task.business_profile_id || null);
               navigation.goBack();
               return;
             }
@@ -1942,22 +1955,58 @@ export function TaskDetailScreen() {
 
           if (entity.kind === 'growth-lead') {
             if (status === 'approved') {
-              await updateGrowthLeadStage({ id: entity.id, stage: 'converted' });
+              await updateGrowthLeadStage({ id: entity.id, stage: 'converted', businessProfileId: task.business_profile_id || null });
               navigation.goBack();
               return;
             }
             if (status === 'rejected') {
-              await unqualifyGrowthLead(entity.id);
+              await unqualifyGrowthLead(entity.id, task.business_profile_id || null);
               navigation.goBack();
               return;
             }
             if (status === 'needs_context') {
-              await updateGrowthLeadStage({ id: entity.id, stage: 'engaged' });
+              await updateGrowthLeadStage({ id: entity.id, stage: 'engaged', businessProfileId: task.business_profile_id || null });
               await load();
               return;
             }
             await load();
             return;
+          }
+
+          if (status === 'approved' || status === 'rejected' || status === 'pending' || status === 'needs_context') {
+            const key =
+              status === 'approved'
+                ? 'approve_task'
+                : status === 'rejected'
+                  ? 'reject_task'
+                  : status === 'pending'
+                    ? 'requeue_task'
+                    : 'request_context';
+            const response = await executeCapability({
+              key,
+              scope: buildGovernCapabilityScope({
+                businessProfileId: task.business_profile_id || null,
+                opsDomain: activeDomain,
+                taskId: entity.id,
+                modeContext: 'task',
+              }),
+              args:
+                status === 'needs_context'
+                  ? {
+                      taskId: entity.id,
+                      message:
+                        activeDomain === 'engineering'
+                          ? 'Human review or missing implementation context is required before the agent can continue.'
+                          : 'Additional context is required before the agent can continue.',
+                    }
+                  : { taskId: entity.id },
+              confirmed: true,
+            });
+            const updatedTask = response.result?.data?.task as Task | undefined;
+            if (updatedTask) {
+              setTask(updatedTask);
+              return;
+            }
           }
 
           const verifiedAt = ['approved', 'rejected'].includes(status) ? new Date().toISOString() : undefined;
@@ -1970,7 +2019,7 @@ export function TaskDetailScreen() {
         setMutating(false);
       }
     },
-    [entity.id, entity.kind, load, mutating, navigation, task]
+    [activeDomain, entity.id, entity.kind, load, mutating, navigation, task]
   );
 
   const openAskThread = useCallback(() => {

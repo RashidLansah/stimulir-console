@@ -1,6 +1,6 @@
 export interface ChatHistoryMeta {
-  domain?: 'finance_ops' | 'engineering_ops' | string;
-  threadType?: 'task_thread' | 'month_workspace';
+  domain?: 'finance_ops' | 'engineering_ops' | 'growth_ops' | 'setup' | string;
+  threadType?: 'task_thread' | 'month_workspace' | 'setup_thread';
   modeContext?: 'swipe' | 'list' | 'kanban';
   monthKey?: string;
   taskCount?: number;
@@ -25,6 +25,7 @@ const CHAT_MESSAGES_KEY = 'stimulir_chat_messages';
 const FINANCE_DOMAIN = 'finance_ops';
 const ENGINEERING_DOMAIN = 'engineering_ops';
 const GROWTH_DOMAIN = 'growth_ops';
+const ALL_CHAT_DOMAINS = [FINANCE_DOMAIN, ENGINEERING_DOMAIN, GROWTH_DOMAIN] as const;
 export const LOCAL_CHAT_HISTORY_CHANGED_EVENT = 'stimulir:chat-history-changed';
 
 export function emitLocalChatHistoryChanged(): void {
@@ -33,13 +34,20 @@ export function emitLocalChatHistoryChanged(): void {
 }
 
 export function getAllowedChatDomains(input?: boolean | Array<'finance' | 'engineering' | 'growth'>): string[] {
+  if (typeof input === 'undefined') {
+    return [...ALL_CHAT_DOMAINS];
+  }
+
   if (Array.isArray(input)) {
     const keys = new Set(input.map((value) => String(value).trim().toLowerCase()));
+    if (keys.size === 0) {
+      return [...ALL_CHAT_DOMAINS];
+    }
     const domains: string[] = [];
     if (keys.has('finance')) domains.push(FINANCE_DOMAIN);
     if (keys.has('engineering')) domains.push(ENGINEERING_DOMAIN);
     if (keys.has('growth')) domains.push(GROWTH_DOMAIN);
-    return domains.length > 0 ? domains : [FINANCE_DOMAIN];
+    return domains.length > 0 ? domains : [...ALL_CHAT_DOMAINS];
   }
 
   const isOverlord = Boolean(input);
@@ -50,7 +58,7 @@ export function getLocalChatHistorySessions(options?: { allowedDomains?: string[
   try {
     const raw = localStorage.getItem(CHAT_SESSIONS_KEY);
     const parsed = raw ? (JSON.parse(raw) as LocalChatHistorySession[]) : [];
-    const allowed = new Set(options?.allowedDomains?.length ? options.allowedDomains : [FINANCE_DOMAIN]);
+    const allowed = new Set(options?.allowedDomains?.length ? options.allowedDomains : [...ALL_CHAT_DOMAINS]);
 
     // History is restricted to explicitly allowed domains only.
     const scoped = parsed.filter((session) => allowed.has(session.metadata?.domain || ''));
@@ -100,6 +108,7 @@ export function getHistoryTags(session: LocalChatHistorySession): string[] {
   const tags: string[] = [];
   if (session.metadata?.threadType === 'task_thread') tags.push('Task Thread');
   if (session.metadata?.threadType === 'month_workspace') tags.push('Month Workspace');
+  if (session.metadata?.threadType === 'setup_thread') tags.push('Setup Thread');
   if (session.metadata?.operationType) tags.push(session.metadata.operationType.replaceAll('_', ' '));
   if (session.metadata?.modeContext) tags.push(session.metadata.modeContext);
   if (session.metadata?.monthKey) tags.push(session.metadata.monthKey);
@@ -112,6 +121,7 @@ export function getHistoryTagClass(tag: string): string {
 
   if (normalized === 'task thread') return 'bg-blue-100 text-blue-700 border-blue-200';
   if (normalized === 'month workspace') return 'bg-emerald-100 text-emerald-700 border-emerald-200';
+  if (normalized === 'setup thread') return 'bg-amber-100 text-amber-700 border-amber-200';
   if (normalized === 'swipe') return 'bg-indigo-100 text-indigo-700 border-indigo-200';
   if (normalized === 'list') return 'bg-violet-100 text-violet-700 border-violet-200';
   if (normalized === 'kanban') return 'bg-cyan-100 text-cyan-700 border-cyan-200';

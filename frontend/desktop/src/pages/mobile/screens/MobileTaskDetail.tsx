@@ -4,6 +4,7 @@ import { Camera, FileText, Image, Plus } from 'lucide-react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { Beaker, Link2, Radar, Terminal, UserPlus, X } from 'lucide-react';
 import apiClient from '@/lib/api/client';
+import { capabilitiesApi } from '@/lib/api/capabilities';
 import type { OpsDomain } from '../MobileOpsShell';
 import type { Task } from '@/components/tasks/TaskCard';
 import { TaskDetailPanel, type TaskEditCapabilities, type TaskEditableDraft } from '@/components/tasks/TaskDetailPanel';
@@ -11,6 +12,7 @@ import { MobileActionBar } from '../components/MobileActionBar';
 import { useToast } from '@/components/ui/toaster';
 import { useMobileBasePath } from '../MobileNavContext';
 import { parseMobileEntityId, type MobileEntityRef } from '../lib/entity-id';
+import { buildGovernCapabilityScope } from '@/lib/capabilities/scope';
 import { leadsApi, signalsApi } from '@/lib/api/growth';
 import { mapGrowthBoardCardToTask, mapLeadToGrowthBoardCard, mapSignalToGrowthBoardCard } from '@/lib/growth/board-mapper';
 import {
@@ -218,6 +220,42 @@ export function MobileTaskDetail({ opsDomain }: { opsDomain: OpsDomain }) {
     setTask({ ...task, status });
     try {
       if (entity.kind === 'task') {
+        if (status === 'approved' || status === 'rejected' || status === 'pending' || status === 'needs_context') {
+          const key =
+            status === 'approved'
+              ? 'approve_task'
+              : status === 'rejected'
+                ? 'reject_task'
+                : status === 'pending'
+                  ? 'requeue_task'
+                  : 'request_context';
+          const response = await capabilitiesApi.execute({
+            key,
+            scope: buildGovernCapabilityScope({
+              businessProfileId: activeProfile?.id || null,
+              opsDomain,
+              taskId: task.id,
+              modeContext: 'task',
+            }),
+            args:
+              status === 'needs_context'
+                ? {
+                    taskId: task.id,
+                    message:
+                      opsDomain === 'engineering'
+                        ? 'Human review or missing implementation context is required before the agent can continue.'
+                        : 'Additional context is required before the agent can continue.',
+                  }
+                : { taskId: task.id },
+            confirmed: true,
+          });
+          const nextTask = response.result.data?.task;
+          if (nextTask) {
+            setTask(mapTask(nextTask));
+            return;
+          }
+        }
+
         const payload: any = { status };
         if (status === 'approved' || status === 'rejected') payload.verified_at = new Date().toISOString();
         if (status === 'pending') payload.verified_at = null;
@@ -309,8 +347,21 @@ export function MobileTaskDetail({ opsDomain }: { opsDomain: OpsDomain }) {
         payload.tax_code = draft.taxCode;
         payload.vat_number = draft.vatNumber;
       }
-      const response = await apiClient.patch(`/api/v1/tasks/${task.id}/details`, payload);
-      const updated = mapTask(response.data);
+      const response = await capabilitiesApi.execute({
+        key: 'update_task_details',
+        scope: buildGovernCapabilityScope({
+          businessProfileId: activeProfile?.id || null,
+          opsDomain,
+          taskId: task.id,
+          modeContext: 'task',
+        }),
+        args: {
+          taskId: task.id,
+          details: payload,
+        },
+        confirmed: true,
+      });
+      const updated = mapTask(response.result.data?.task);
       setTask(updated);
       addToast('Task details saved', 'success', 1800);
       return updated;

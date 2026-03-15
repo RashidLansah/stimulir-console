@@ -109,6 +109,22 @@ _UUID_RE = re.compile(
     re.IGNORECASE,
 )
 
+_PLANNING_XML_BLOCK_PATTERNS = (
+    re.compile(r"<tool_intent_schema\b[^>]*>[\s\S]*?</tool_intent_schema>", re.IGNORECASE),
+    re.compile(r"<tool_intents\b[^>]*>[\s\S]*?</tool_intents>", re.IGNORECASE),
+    re.compile(r"<available_capabilities\b[^>]*>[\s\S]*?</available_capabilities>", re.IGNORECASE),
+)
+
+_PLANNING_JSON_BLOCK_PATTERNS = (
+    re.compile(r"```(?:json)?\s*\{\s*\"tool_intents\"\s*:\s*\[[\s\S]*?\]\s*\}\s*```", re.IGNORECASE),
+    re.compile(r"(?m)^\s*\{\s*\"tool_intents\"\s*:\s*\[[\s\S]*?\]\s*\}\s*$", re.IGNORECASE),
+)
+
+_LOOSE_ARTIFACT_PATTERN = re.compile(r"antArtifact([^>]*)>([\s\S]*?)(?:</antArtifact>|$)", re.IGNORECASE)
+_CHAT_SECTION_HEADING_PATTERN = (
+    r"(?:Situation|Stance|Business Stake|Confidence(?: Reason)?|Next (?:Action|Move)|Decision|Bottom Line)"
+)
+
 
 def slugify(value: str) -> str:
     slug = re.sub(r"[^a-zA-Z0-9]+", "-", (value or "artifact").strip().lower()).strip("-")
@@ -136,6 +152,85 @@ def clean_artifact_body(content: str) -> str:
     cleaned = re.sub(r"\s*<\/?antArtifactContent>$", "", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"^\s*/\s*<antArtifact>\s*$", "", cleaned, flags=re.IGNORECASE | re.MULTILINE)
     return cleaned.strip()
+
+
+def normalize_chat_markdown_content(content: str) -> str:
+    text = str(content or "").replace("\r\n", "\n")
+    if not text.strip():
+        return ""
+
+    # Repair missing spaces after heading markers: `###Heading` -> `### Heading`
+    text = re.sub(r"(^|\n)(#{1,6})(?=[A-Za-z£$€(])", r"\1\2 ", text)
+
+    # When section headings are collapsed into the previous sentence, split them back out.
+    text = re.sub(
+        rf"([.!?])\s*(#{1,6}\s*{_CHAT_SECTION_HEADING_PATTERN})(?=[A-Z£$€(])",
+        r"\1\n\n\2\n",
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(
+        rf"(^|\n)\s*(#{1,6}\s*{_CHAT_SECTION_HEADING_PATTERN})\s*:\s*(?=[A-Z£$€(])",
+        r"\1\2\n",
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(
+        rf"(^|\n)\s*(#{1,6}\s*{_CHAT_SECTION_HEADING_PATTERN})(?=[A-Z£$€(])",
+        r"\1\2\n",
+        text,
+        flags=re.IGNORECASE,
+    )
+
+    # Repair bare labels with no markdown marker: `SituationYour ...`
+    text = re.sub(
+        rf"(^|\n)\s*({_CHAT_SECTION_HEADING_PATTERN})\s*:\s*(?=[A-Z£$€(])",
+        r"\1### \2\n",
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(
+        rf"(^|\n)\s*({_CHAT_SECTION_HEADING_PATTERN})(?=[A-Z£$€(])",
+        r"\1### \2\n",
+        text,
+        flags=re.IGNORECASE,
+    )
+
+    # Ensure headings are visually separated from prior prose.
+    text = re.sub(
+        rf"([^\n])\n(#{1,6}\s*{_CHAT_SECTION_HEADING_PATTERN})",
+        r"\1\n\n\2",
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+def _artifact_attr(name: str, attrs: str) -> Optional[str]:
+    found = re.search(rf"\b{name}=\"([^\"]+)\"", attrs or "", flags=re.IGNORECASE)
+    return found.group(1) if found else None
+
+
+def _looks_like_artifact_attrs(attrs: str) -> bool:
+    return bool(re.search(r"\b(identifier|id|title|type)=", attrs or "", flags=re.IGNORECASE))
+
+
+def _find_last_loose_artifact_start(text: str) -> int:
+    if not text:
+        return -1
+
+    last_index = -1
+    lowered = text.lower()
+    for match in _LOOSE_ARTIFACT_PATTERN.finditer(text):
+        idx = match.start()
+        if idx > 0 and lowered[idx - 1] == "<":
+            continue
+        attrs = match.group(1) or ""
+        if not _looks_like_artifact_attrs(attrs):
+            continue
+        last_index = idx
+    return last_index
 
 
 def _split_pipe_cells(value: str) -> List[str]:
@@ -397,35 +492,42 @@ def _extract_unclosed_artifact_from_text(content: str) -> Optional[Dict[str, Any
     if not content:
         return None
 
-    open_pattern = re.compile(r"<antArtifact([^>]*)>", re.IGNORECASE)
-    matches = list(open_pattern.finditer(content))
-    if not matches:
-        return None
+    for pattern, allow_loose_open in (
+        (re.compile(r"<antArtifact([^>]*)>", re.IGNORECASE), False),
+        (_LOOSE_ARTIFACT_PATTERN, True),
+    ):
+        matches = list(pattern.finditer(content))
+        if not matches:
+            continue
 
-    match = matches[-1]
-    attrs = match.group(1) or ""
-    tail = content[match.end() :]
+        match = matches[-1]
+        match_start = match.start()
+        if allow_loose_open and match_start > 0 and content[match_start - 1] == "<":
+            continue
 
-    if re.search(r"</antArtifact>", tail, flags=re.IGNORECASE):
-        return None
+        attrs = match.group(1) or ""
+        if allow_loose_open and not _looks_like_artifact_attrs(attrs):
+            continue
 
-    def _attr(name: str) -> Optional[str]:
-        found = re.search(rf"\b{name}=\"([^\"]+)\"", attrs, flags=re.IGNORECASE)
-        return found.group(1) if found else None
+        tail = content[match.end() :]
+        if re.search(r"</antArtifact>", tail, flags=re.IGNORECASE):
+            continue
 
-    body = tail.strip()
-    if not body:
-        return None
+        body = tail.strip()
+        if not body:
+            continue
 
-    return normalize_artifact(
-        {
-            "id": _attr("id"),
-            "identifier": _attr("identifier") or _attr("id"),
-            "title": _attr("title") or "Generated artifact",
-            "type": _attr("type") or "text/markdown",
-            "content": body,
-        }
-    )
+        return normalize_artifact(
+            {
+                "id": _artifact_attr("id", attrs),
+                "identifier": _artifact_attr("identifier", attrs) or _artifact_attr("id", attrs),
+                "title": _artifact_attr("title", attrs) or "Generated artifact",
+                "type": _artifact_attr("type", attrs) or "text/markdown",
+                "content": body,
+            }
+        )
+
+    return None
 
 
 def extract_artifacts_from_text(content: str) -> List[Dict[str, Any]]:
@@ -438,17 +540,37 @@ def extract_artifacts_from_text(content: str) -> List[Dict[str, Any]]:
         attrs = match.group(1) or ""
         body = (match.group(2) or "").strip()
 
-        def _attr(name: str) -> Optional[str]:
-            found = re.search(rf"\b{name}=\"([^\"]+)\"", attrs, flags=re.IGNORECASE)
-            return found.group(1) if found else None
-
         artifacts.append(
             normalize_artifact(
                 {
-                    "id": _attr("id"),
-                    "identifier": _attr("identifier") or _attr("id"),
-                    "title": _attr("title") or "Generated artifact",
-                    "type": _attr("type") or "text/markdown",
+                    "id": _artifact_attr("id", attrs),
+                    "identifier": _artifact_attr("identifier", attrs) or _artifact_attr("id", attrs),
+                    "title": _artifact_attr("title", attrs) or "Generated artifact",
+                    "type": _artifact_attr("type", attrs) or "text/markdown",
+                    "content": body,
+                }
+            )
+        )
+
+    if artifacts:
+        return artifacts
+
+    for match in _LOOSE_ARTIFACT_PATTERN.finditer(content):
+        if match.start() > 0 and content[match.start() - 1] == "<":
+            continue
+        attrs = match.group(1) or ""
+        if not _looks_like_artifact_attrs(attrs):
+            continue
+        body = (match.group(2) or "").strip()
+        if not body:
+            continue
+        artifacts.append(
+            normalize_artifact(
+                {
+                    "id": _artifact_attr("id", attrs),
+                    "identifier": _artifact_attr("identifier", attrs) or _artifact_attr("id", attrs),
+                    "title": _artifact_attr("title", attrs) or "Generated artifact",
+                    "type": _artifact_attr("type", attrs) or "text/markdown",
                     "content": body,
                 }
             )
@@ -462,6 +584,16 @@ def strip_artifact_markup_for_stream(content: str) -> str:
         return ""
 
     cleaned = re.sub(r"<antArtifact\b[^>]*>[\s\S]*?</antArtifact>", "", content, flags=re.IGNORECASE)
+    cleaned = re.sub(
+        r"(?<!<)antArtifact\b[^>]*>[\s\S]*?(?:</antArtifact>|$)",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    for pattern in _PLANNING_XML_BLOCK_PATTERNS:
+        cleaned = pattern.sub("", cleaned)
+    for pattern in _PLANNING_JSON_BLOCK_PATTERNS:
+        cleaned = pattern.sub("", cleaned)
 
     lowered = cleaned.lower()
     last_close = lowered.rfind("</antartifact>")
@@ -469,19 +601,64 @@ def strip_artifact_markup_for_stream(content: str) -> str:
     if last_partial != -1 and last_partial > last_close:
         cleaned = cleaned[:last_partial]
 
+    loose_partial = _find_last_loose_artifact_start(cleaned)
+    if loose_partial != -1:
+        loose_close = lowered.rfind("</antartifact>")
+        if loose_partial > loose_close:
+            cleaned = cleaned[:loose_partial]
+            lowered = cleaned.lower()
+
+    planning_last_close = max(
+        lowered.rfind("</tool_intent_schema>"),
+        lowered.rfind("</tool_intents>"),
+        lowered.rfind("</available_capabilities>"),
+    )
+    for marker in ("<tool_intent_schema", "<tool_intents", "<available_capabilities"):
+        last_partial = lowered.rfind(marker)
+        if last_partial != -1 and last_partial > planning_last_close:
+            cleaned = cleaned[:last_partial]
+            lowered = cleaned.lower()
+            break
+
     lowered = cleaned.lower()
     last_close = lowered.rfind("</antartifact>")
     last_lt = lowered.rfind("<")
     if last_lt != -1 and last_lt > last_close:
         tail = lowered[last_lt:]
-        candidates = ("<antartifact", "</antartifact", "<antartifactcontent", "</antartifactcontent")
+        candidates = (
+            "<antartifact",
+            "</antartifact",
+            "<antartifactcontent",
+            "</antartifactcontent",
+            "<tool_intent_schema",
+            "</tool_intent_schema",
+            "<tool_intents",
+            "</tool_intents",
+            "<available_capabilities",
+            "</available_capabilities",
+        )
         if any(candidate.startswith(tail) for candidate in candidates):
             cleaned = cleaned[:last_lt]
 
     cleaned = re.sub(r"</?antArtifact[^>]*>", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"</?tool_intent_schema[^>]*>", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"</?tool_intents[^>]*>", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"</?available_capabilities[^>]*>", "", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"^\[Image\s+\d+\]\s*$", "", cleaned, flags=re.MULTILINE)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
     return redact_uuids(cleaned)
+
+
+def serialize_artifact_block(artifact: Dict[str, Any]) -> str:
+    def _attr(value: Any) -> str:
+        return str(value or "").replace('"', "'").replace("\n", " ").strip()
+
+    return (
+        f"<antArtifact identifier=\"{_attr(artifact.get('identifier') or artifact.get('id'))}\" "
+        f"type=\"{_attr(artifact.get('type'))}\" title=\"{_attr(artifact.get('title'))}\">\n"
+        f"{artifact.get('content') or ''}\n"
+        "</antArtifact>"
+    )
 
 
 def truncate_visible_at_first_angle_bracket(text: str) -> str:

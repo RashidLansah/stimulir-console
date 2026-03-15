@@ -43,6 +43,7 @@ import { colors, mobileMetrics, radii, spacing, typography } from '../lib/theme'
 
 type Nav = NativeStackNavigationProp<RootStackParamList>;
 type HomeRoute = RouteProp<MainTabParamList, 'Home'>;
+type PrimaryMode = 'chat' | 'govern';
 
 type HeaderStat = {
   id: string;
@@ -355,7 +356,7 @@ export function OpsScreen() {
   const route = useRoute<HomeRoute>();
   const { profiles, selectedProfileId, setSelectedProfileId, loading: profilesLoading } = useProfiles();
   const { opsDomain, setOpsDomain } = useOpsDomain();
-  const { monthScope, setMonthScope } = useMonthScope();
+  const { monthScope } = useMonthScope();
   const {
     availableWorkspaces,
     defaultWorkspace,
@@ -369,7 +370,6 @@ export function OpsScreen() {
 
   // Baseline visuals should match the original compact webview look on iPhone sizes.
   const compactWidth = screenWidth <= 440;
-  const tinyWidth = screenWidth <= 360;
   const shortHeight = screenHeight <= 760;
   const compactUi = compactWidth || shortHeight;
   const topChevronSize = compactUi ? 12 : 14;
@@ -379,12 +379,19 @@ export function OpsScreen() {
 
   const [viewMode, setViewMode] = useState<MobileViewMode>(defaultViewModeForDomain(opsDomain));
   const [businessOpen, setBusinessOpen] = useState(false);
-  const [monthOpen, setMonthOpen] = useState(false);
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [leasedLaneSyncing, setLeasedLaneSyncing] = useState(false);
 
   const [selectionMode, setSelectionMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const handleSelectPrimaryMode = useCallback(
+    (next: PrimaryMode) => {
+      if (next === 'chat') {
+        navigation.navigate('ChatThreadNew', { opsDomain });
+      }
+    },
+    [navigation, opsDomain]
+  );
 
   const {
     loading,
@@ -769,14 +776,26 @@ export function OpsScreen() {
           <Icon name="chevron-down" size={topChevronSize} color={colors.mutedForeground} />
         </TouchableOpacity>
 
-        <View style={[styles.topBarSpacer, tinyWidth && styles.topBarSpacerCompact]} />
-
-        <TouchableOpacity style={[styles.headerChip, styles.headerChipMonth, compactUi && styles.headerChipCompact]} onPress={() => setMonthOpen(true)}>
-          <Text style={[styles.headerChipText, compactUi && styles.headerChipTextCompact]} numberOfLines={1}>
-            {monthLabel(monthScope)}
-          </Text>
-          <Icon name="chevron-down" size={topChevronSize} color={colors.mutedForeground} />
-        </TouchableOpacity>
+        <View style={styles.topBarModeSlot}>
+          <MobileSegmentedControl<PrimaryMode>
+            value="govern"
+            onChange={handleSelectPrimaryMode}
+            compact={compactUi}
+            style={styles.topBarModeControl}
+            items={[
+              {
+                value: 'chat',
+                label: 'Chat',
+                icon: <Icon name="message-square-text" size={toolbarIconSize} color={colors.mutedForeground} />,
+              },
+              {
+                value: 'govern',
+                label: 'Govern',
+                icon: <Icon name="settings" size={toolbarIconSize} color={colors.foreground} />,
+              },
+            ]}
+          />
+        </View>
       </View>
 
       <View style={[styles.toolbar, compactUi && styles.toolbarCompact]}>
@@ -1119,18 +1138,6 @@ export function OpsScreen() {
           setBusinessOpen(false);
         }}
         onClose={() => setBusinessOpen(false)}
-      />
-
-      <MonthSheet
-        visible={monthOpen}
-        monthScope={monthScope}
-        compact={compactUi}
-        short={shortHeight}
-        onSelectMonth={(month) => {
-          void setMonthScope({ ...monthScope, month });
-          setMonthOpen(false);
-        }}
-        onClose={() => setMonthOpen(false)}
       />
 
       <FilterSheet
@@ -1711,6 +1718,14 @@ const styles = StyleSheet.create({
   headerChipCompany: {
     flex: 2,
     minWidth: 0,
+  },
+  topBarModeSlot: {
+    flex: 1.35,
+    minWidth: 0,
+    marginLeft: spacing.sm,
+  },
+  topBarModeControl: {
+    width: '100%',
   },
   topBarSpacer: {
     flex: 1,

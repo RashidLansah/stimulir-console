@@ -11,8 +11,9 @@ import {
 import { motion, AnimatePresence } from 'framer-motion';
 import { cn } from '@/lib/utils';
 import { readOverlayState, writeOverlayState } from '@/lib/ui/popover-continuity';
+import type { DesktopHeaderDensity } from '@/lib/hooks/useDesktopHeaderLayout';
 
-export function UserProfile() {
+export function UserProfile({ density = 'roomy' }: { density?: DesktopHeaderDensity }) {
   const { user, signOut } = useAuth();
   const [isOpen, setIsOpen] = useState(false);
   const [avatarError, setAvatarError] = useState(false);
@@ -72,9 +73,25 @@ export function UserProfile() {
     <div className="relative" ref={dropdownRef}>
       <button
         onClick={() => setIsOpen(!isOpen)}
-        className="flex items-center gap-2 p-1.5 hover:bg-secondary rounded-lg transition-colors"
+        className={cn(
+          'flex items-center transition-colors hover:bg-secondary',
+          density === 'dense'
+            ? 'gap-1.5 rounded-lg p-1'
+            : density === 'compact'
+              ? 'gap-1.5 rounded-lg p-1.25'
+              : 'gap-2 rounded-lg p-1.5'
+        )}
       >
-        <div className="w-8 h-8 rounded-full bg-primary/10 flex items-center justify-center text-primary font-medium text-sm">
+        <div
+          className={cn(
+            'flex items-center justify-center rounded-full bg-primary/10 text-primary font-medium',
+            density === 'dense'
+              ? 'h-7 w-7 text-xs'
+              : density === 'compact'
+                ? 'h-7.5 w-7.5 text-sm'
+                : 'h-8 w-8 text-sm'
+          )}
+        >
           {avatarUrl && !avatarError ? (
             <img
               src={avatarUrl}
@@ -86,7 +103,13 @@ export function UserProfile() {
             getInitials(user.email || 'User')
           )}
         </div>
-        <ChevronDown className={cn("w-4 h-4 text-muted-foreground transition-transform", isOpen && "rotate-180")} />
+        <ChevronDown
+          className={cn(
+            density === 'dense' ? 'w-3.5 h-3.5' : 'w-4 h-4',
+            'text-muted-foreground transition-transform',
+            isOpen && 'rotate-180'
+          )}
+        />
       </button>
 
       <AnimatePresence>

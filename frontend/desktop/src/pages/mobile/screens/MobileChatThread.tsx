@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { ArrowLeft } from 'lucide-react';
+import { ArrowLeft, MessageSquareText, SlidersHorizontal } from 'lucide-react';
 import type { OpsDomain } from '../MobileOpsShell';
+import { useMobileBasePath } from '../MobileNavContext';
+import { MobileSegmentedControl } from '../components/MobileSegmentedControl';
 import { useBusiness } from '@/lib/business-context';
 import { useScopeStore } from '@/lib/stores/scope-store';
 import { ContextStudio } from '@/components/context-studio/ContextStudio';
@@ -18,6 +20,7 @@ import { useContextStudioStore } from '@/lib/stores/context-studio-store';
 import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
 
 type Mode = 'new' | 'session';
+type MobilePrimaryMode = 'chat' | 'govern';
 
 function domainTag(opsDomain: OpsDomain): string {
   return opsDomain === 'engineering' ? 'engineering_ops' : opsDomain === 'growth' ? 'growth_ops' : 'finance_ops';
@@ -63,6 +66,7 @@ async function fetchThreadTaskForEntity(parsed: MobileEntityRef, opsDomain: OpsD
 
 export function MobileChatThread({ opsDomain, mode }: { opsDomain: OpsDomain; mode: Mode }) {
   const navigate = useNavigate();
+  const basePath = useMobileBasePath();
   const { sessionId = '' } = useParams();
   const [searchParams] = useSearchParams();
   const { activeProfile } = useBusiness();
@@ -243,7 +247,7 @@ export function MobileChatThread({ opsDomain, mode }: { opsDomain: OpsDomain; mo
   return (
     <div className="flex h-full flex-col overflow-hidden bg-background pb-[calc(var(--mobile-tabs-h,4rem)+env(safe-area-inset-bottom))]">
       <header className="flex-shrink-0 border-b border-border bg-card px-3 py-3">
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-2">
           <button
             type="button"
             onClick={() => navigate(-1)}
@@ -256,7 +260,21 @@ export function MobileChatThread({ opsDomain, mode }: { opsDomain: OpsDomain; mo
             <div className="text-sm font-bold text-foreground">{threadType === 'task' ? 'AI Chat' : 'AI Chat'}</div>
             <div className="truncate text-xs text-muted-foreground">{scopedTitle} · {monthKey}</div>
           </div>
-          {artifactCount > 0 ? (
+          <MobileSegmentedControl<MobilePrimaryMode>
+            value="chat"
+            onChange={(next) => {
+              if (next === 'govern') {
+                navigate(basePath);
+              }
+            }}
+            items={[
+              { value: 'chat', label: 'Chat', icon: <MessageSquareText className="h-4 w-4" /> },
+              { value: 'govern', label: 'Govern', icon: <SlidersHorizontal className="h-4 w-4" /> },
+            ]}
+          />
+        </div>
+        {artifactCount > 0 ? (
+          <div className="mt-2 flex justify-end">
             <button
               type="button"
               onClick={openLatestArtifact}
@@ -264,10 +282,8 @@ export function MobileChatThread({ opsDomain, mode }: { opsDomain: OpsDomain; mo
             >
               Artifacts ({artifactCount})
             </button>
-          ) : (
-            <div className="w-[116px]" />
-          )}
-        </div>
+          </div>
+        ) : null}
       </header>
 
       <div className="flex-1 min-h-0 overflow-hidden">
@@ -276,6 +292,7 @@ export function MobileChatThread({ opsDomain, mode }: { opsDomain: OpsDomain; mo
             scopeKey,
             title: threadType === 'task' ? 'Task chat' : 'Workspace chat',
             subtitle: `${scopedTitle} · ${monthKey}`,
+            chromeVariant: 'ops',
           }}
           chat={{
             transport: transportTag(opsDomain),

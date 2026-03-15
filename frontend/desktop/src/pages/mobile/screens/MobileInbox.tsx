@@ -10,9 +10,10 @@ import {
   getHistoryTagClass,
   getHistoryTags,
   getLocalChatHistorySessions,
+  LOCAL_CHAT_HISTORY_CHANGED_EVENT,
   type LocalChatHistorySession,
 } from '@/lib/agent-chat/history';
-import apiClient from '@/lib/api/client';
+import { listNotificationsViaCapability } from '@/lib/api/notifications';
 import { useBusiness } from '@/lib/business-context';
 import { useMobileBasePath } from '../MobileNavContext';
 import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
@@ -121,19 +122,41 @@ export function MobileInbox({ opsDomain }: { opsDomain: OpsDomain }) {
   const fetchNotifications = useCallback(async () => {
     setLoadingNotifications(true);
     try {
-      const params: Record<string, any> = { limit: 30 };
-      if (activeProfile?.id) params.business_profile_id = activeProfile.id;
-      const resp = await apiClient.get('/api/v1/notifications/', { params });
-      setNotifications(resp.data.notifications || []);
-      setUnreadCount(resp.data.unread_count || 0);
+      const response = await listNotificationsViaCapability({
+        businessProfileId: activeProfile?.id,
+        opsDomain,
+        limit: 30,
+      });
+      setNotifications((response.notifications || []) as unknown as Notification[]);
+      setUnreadCount(response.unreadCount || 0);
     } finally {
       setLoadingNotifications(false);
     }
-  }, [activeProfile?.id]);
+  }, [activeProfile?.id, opsDomain]);
 
-  useEffect(() => {
+  const refreshSessions = useCallback(() => {
     setSessions(getLocalChatHistorySessions({ allowedDomains }).slice(0, 80));
   }, [allowedDomains]);
+
+  useEffect(() => {
+    refreshSessions();
+  }, [refreshSessions]);
+
+  useEffect(() => {
+    const handleHistoryChanged = () => refreshSessions();
+    const handleStorage = (event: StorageEvent) => {
+      if (event.key === 'stimulir_chat_sessions' || event.key?.startsWith('stimulir_chat_messages_')) {
+        refreshSessions();
+      }
+    };
+
+    window.addEventListener(LOCAL_CHAT_HISTORY_CHANGED_EVENT, handleHistoryChanged);
+    window.addEventListener('storage', handleStorage);
+    return () => {
+      window.removeEventListener(LOCAL_CHAT_HISTORY_CHANGED_EVENT, handleHistoryChanged);
+      window.removeEventListener('storage', handleStorage);
+    };
+  }, [refreshSessions]);
 
   useEffect(() => {
     if (tab !== 'notifications') return;
@@ -216,44 +239,43 @@ export function MobileInbox({ opsDomain }: { opsDomain: OpsDomain }) {
                 const tags = getHistoryTags(s);
                 return (
                   <div key={s.id} className="rounded-2xl border border-border bg-card p-3 shadow-sm">
-                    <button
-                      type="button"
-                      onClick={() => navigate(`${basePath}/inbox/${s.id}`)}
-                      className="w-full text-left"
-                    >
-                      <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-start justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() => navigate(`${basePath}/inbox/${s.id}`)}
+                        className="min-w-0 flex-1 text-left"
+                      >
                         <div className="min-w-0">
                           <div className="text-sm font-semibold text-foreground line-clamp-2">{s.title}</div>
                           <div className="mt-1 text-xs text-muted-foreground">
                             {formatRelativeTime(s.updatedAt)} · {s.messageCount} messages
                           </div>
                         </div>
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            deleteLocalChatHistorySession(s.id);
-                            setSessions((prev) => prev.filter((x) => x.id !== s.id));
-                          }}
-                          className="rounded-xl border border-border bg-card p-2 text-muted-foreground hover:bg-secondary/60"
-                          aria-label="Delete chat"
-                        >
-                          <Trash2 className="h-4 w-4" />
-                        </button>
-                      </div>
-                      {tags.length > 0 ? (
-                        <div className="mt-2 flex flex-wrap gap-2">
-                          {tags.slice(0, 5).map((t) => (
-                            <span
-                              key={t}
-                              className={cn('rounded-full border px-2 py-0.5 text-[11px] font-semibold', getHistoryTagClass(t))}
-                            >
-                              {t}
-                            </span>
-                          ))}
-                        </div>
-                      ) : null}
-                    </button>
+                        {tags.length > 0 ? (
+                          <div className="mt-2 flex flex-wrap gap-2">
+                            {tags.slice(0, 5).map((t) => (
+                              <span
+                                key={t}
+                                className={cn('rounded-full border px-2 py-0.5 text-[11px] font-semibold', getHistoryTagClass(t))}
+                              >
+                                {t}
+                              </span>
+                            ))}
+                          </div>
+                        ) : null}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          deleteLocalChatHistorySession(s.id);
+                          setSessions((prev) => prev.filter((x) => x.id !== s.id));
+                        }}
+                        className="rounded-xl border border-border bg-card p-2 text-muted-foreground hover:bg-secondary/60"
+                        aria-label="Delete chat"
+                      >
+                        <Trash2 className="h-4 w-4" />
+                      </button>
+                    </div>
                   </div>
                 );
               })

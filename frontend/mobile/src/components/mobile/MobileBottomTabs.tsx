@@ -23,7 +23,7 @@ export function MobileBottomTabs({
     <View style={[styles.root, compact && styles.rootCompact, tiny && styles.rootTiny]}>
       <TabButton active={active === 'home'} compact={compact} label="Task" iconName="clipboard" onPress={() => onNavigate('home')} />
       <TabButton active={active === 'inbox'} compact={compact} label="Inbox" iconName="message-square-text" onPress={() => onNavigate('inbox')} />
-      <TabButton active={active === 'live'} compact={compact} label="Live" iconName="radio" liveActive={liveActive} onPress={() => onNavigate('live')} />
+      <TabButton active={active === 'live'} compact={compact} label="Workers" iconName="bot" liveActive={liveActive} onPress={() => onNavigate('live')} />
       <TabButton active={active === 'more'} compact={compact} label="More" iconName="more-horizontal" onPress={() => onNavigate('more')} />
     </View>
   );

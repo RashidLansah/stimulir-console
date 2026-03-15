@@ -117,6 +117,7 @@ export interface ChatMessage {
   role: MessageRole;
   content: string;
   status: MessageStatus;
+  metadata?: Record<string, any>;
   attachments?: ChatAttachment[];
   toolCalls?: ToolCall[];
   reasoning?: string;
@@ -317,6 +318,7 @@ export interface UseAgentChatOptions {
 
 // Import Auto mode types from API
 import type { AutoModeActionProposal, BrowserVncUrlResponse } from '../api/agent-chat';
+import type { RuntimeExtAppCard } from '../api/capabilities';
 
 export interface UseAgentChatReturn {
   // State
@@ -327,6 +329,7 @@ export interface UseAgentChatReturn {
   isStreaming: boolean;
   error: string | null;
   pendingActions: ActionProposal[]; // Proposed actions awaiting confirmation
+  extAppCards: RuntimeExtAppCard[];
 
   // Auto mode state
   autoModeAction: AutoModeActionProposal | null;
@@ -364,6 +367,7 @@ export interface UseAgentChatReturn {
   executeAction: (action: ActionProposal) => Promise<{ success: boolean; message?: string; error?: string }>;
   dismissAction: (action: ActionProposal) => void;
   clearPendingActions: () => void;
+  clearExtAppCards: () => void;
 
   // Auto mode actions
   executeAutoModeAction: (action: AutoModeActionProposal, autoExecuted?: boolean) => Promise<{ success: boolean; message?: string; error?: string }>;

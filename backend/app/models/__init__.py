@@ -63,6 +63,7 @@ from app.models.signup_action_token import SignupActionToken, SignupActionType
 from app.models.profile_invite import ProfileInvite, ProfileInviteStatus
 from app.models.ops_outbox import OpsOutboxEvent, OpsOutboxStatus
 from app.models.platform_access import PlatformAIAccessSetting
+from app.models.capability_invocation import CapabilityInvocation
 from app.models.ledger import (
     AuditChain,
     EconomicEvent,

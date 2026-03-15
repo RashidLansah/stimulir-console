@@ -4,21 +4,26 @@ import { Task, TaskCard } from '@/components/tasks/TaskCard';
 import { TaskDetailPanel, type TaskEditCapabilities, type TaskEditableDraft } from '@/components/tasks/TaskDetailPanel';
 import { LeadSidePanel } from '@/components/growth/LeadSidePanel';
 import { TaskValidationChatBar } from '@/components/tasks/TaskValidationChatBar';
-import { TaskFilters, TaskFiltersState } from '@/components/tasks/TaskFilters';
+import { type TaskFiltersState } from '@/components/tasks/TaskFilters';
 import { SessionReplayViewer, BrowserSession } from '@/components/replay/SessionReplayViewer';
-import { LiveButton, WorkerStatusPopover, type GrowthContextSelection } from '@/components/tasks/WorkerStatusPanel';
+import { WorkerStatusPopover, type GrowthContextSelection } from '@/components/tasks/WorkerStatusPanel';
 import { UserProfile } from '@/components/auth/UserProfile';
-import { BusinessSwitcher } from '@/components/profile/BusinessSwitcher';
 import { MonthYearSelector } from '@/components/layout/MonthYearSelector';
+import { GovernSubmodeSwitcher, PrimaryModeSwitcher } from '@/components/layout/ModeSwitchers';
 import { InboxPopover } from '@/components/inbox/InboxPopover';
+import { DesktopNavbarActionStrip, DesktopNavbarIdentity } from '@/components/layout/DesktopNavbar';
+import { StimulirLogo } from '@/components/brand/StimulirLogo';
 import { useToast } from '@/components/ui/toaster';
 import apiClient from '@/lib/api/client';
+import { capabilitiesApi } from '@/lib/api/capabilities';
 import { useAuth } from '@/lib/auth/auth-context';
 import { useBusiness } from '@/lib/business-context';
+import { buildGovernCapabilityScope } from '@/lib/capabilities/scope';
 import { useScopeStore, type MonthScope } from '@/lib/stores/scope-store';
 import { cn } from '@/lib/utils';
 import { traceLoad } from '@/lib/debug/load-trace';
 import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
+import { useDesktopHeaderLayout } from '@/lib/hooks/useDesktopHeaderLayout';
 import {
   readBootstrapTaskPage,
   readDesktopWorkspaceTasks,
@@ -29,23 +34,19 @@ import {
   X,
   MessageSquare,
   SkipForward,
-  PanelRightOpen,
-  PanelRightClose,
   RefreshCw,
   Zap,
-  LayoutGrid,
-  Layers,
   Building2,
   Filter,
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { applyMonthScopeToTasks } from '@/lib/tasks/month-filter';
 import { computeNextSelection } from '@/lib/tasks/selection';
 import { isSelectAllShortcut } from '@/lib/tasks/keyboard-shortcuts';
 import { buildContextPack, saveContextPack } from '@/lib/agent-chat/context-pack';
-import { StimulirLogo } from '@/components/brand/StimulirLogo';
 import { leadsApi, signalsApi } from '@/lib/api/growth';
+import { resyncIntegrationViaCapability } from '@/lib/api/integrations';
 import {
   buildGrowthBoardCards,
   mapGrowthBoardCardToTask,
@@ -58,6 +59,18 @@ import {
   pollUntilTerminal,
   uploadBankStatement,
 } from '@/lib/api/bank-statements';
+import {
+  getDefaultGovernViewMode,
+  getGovernViewModeFromPathname,
+  getOpsBasePath,
+  getOpsChatPath,
+  getOpsGovernPath,
+  getOpsTaskChatPath,
+  readLastOpsChatPath,
+  readLastGovernViewMode,
+  writeLastGovernViewMode,
+  type GovernViewMode,
+} from '@/lib/ops/routing';
 
 
 // Mock session data for demo
@@ -95,7 +108,7 @@ const MOCK_SESSION: BrowserSession = {
   ],
 };
 
-type ViewMode = 'swipe' | 'list' | 'kanban';
+type ViewMode = GovernViewMode;
 type KanbanStatus = 'pending' | 'needs_context' | 'approved' | 'rejected' | 'leased' | 'failed';
 type BoardLane = KanbanStatus | GrowthPipelineLane;
 type OpsDomain = 'finance' | 'engineering' | 'growth';
@@ -658,14 +671,6 @@ const getFilterStatus = (task: Task, opsDomain: OpsDomain): string => {
   return task.status;
 };
 
-const KanbanIcon = ({ className }: { className?: string }) => (
-  <span className={cn("inline-grid grid-cols-3 items-end gap-0.5", className)}>
-    <span className="h-3 w-1 rounded-sm bg-current" />
-    <span className="h-3 w-1 rounded-sm bg-current" />
-    <span className="h-3 w-1 rounded-sm bg-current" />
-  </span>
-);
-
 interface DesktopSplitViewProps {
   opsDomain?: OpsDomain;
 }
@@ -774,6 +779,8 @@ function writeDesktopUiState(key: string, value: PersistedDesktopUiState): void 
 }
 
 export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProps) {
+  const location = useLocation();
+  const navigate = useNavigate();
   const [tasks, setTasks] = useState<Task[]>([]);
   const [allTasks, setAllTasks] = useState<Task[]>([]);
   const [loading, setLoading] = useState(true);
@@ -815,10 +822,26 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
   );
   const skipNextUiPersistRef = useRef(true);
   const { addToast } = useToast();
-  const navigate = useNavigate();
   const monthScope = useScopeStore((state) => state.monthScope);
   const scopeHydrated = useScopeStore((state) => state.hasHydrated);
   const monthKey = `${monthScope.year}-${String(monthScope.month).padStart(2, '0')}`;
+  const headerLayout = useDesktopHeaderLayout('govern');
+  const basePath = getOpsBasePath(opsDomain);
+  const requestedTaskId = useMemo(
+    () => String(new URLSearchParams(location.search).get('taskId') || '').trim(),
+    [location.search]
+  );
+  const routeViewMode = useMemo(
+    () => getGovernViewModeFromPathname(location.pathname, opsDomain),
+    [location.pathname, opsDomain]
+  );
+  const preferredGovernMode = useMemo(
+    () =>
+      routeViewMode ||
+      readLastGovernViewMode(opsDomain, activeProfile?.id) ||
+      getDefaultGovernViewMode(opsDomain),
+    [activeProfile?.id, opsDomain, routeViewMode]
+  );
   const taskFetchScopeKey = useMemo(
     () => `${opsDomain}:${activeProfile?.id || 'none'}:${monthKey}`,
     [activeProfile?.id, monthKey, opsDomain]
@@ -846,6 +869,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
   const voiceModePending = Boolean(activeProfile?.id) && !voiceModeFeature && aiAccessLoading && !aiAccessData;
   const voiceModeVisible = voiceModeEnabled || voiceModePending;
   const voiceModePreview = Boolean(voiceModeFeature?.is_preview);
+  const headerGroupGapClass = headerLayout.density === 'dense' ? 'gap-1.5' : headerLayout.density === 'compact' ? 'gap-2' : 'gap-3';
 
   useEffect(() => {
     // Ensure portals (e.g. LiveSessionModal) inherit the Finance Ops theme variables.
@@ -869,13 +893,13 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
 
   useEffect(() => {
     const persisted = readDesktopUiState(continuityStateKey, opsDomain);
-    setViewMode(persisted?.viewMode || defaultViewModeForDomain(opsDomain));
+    setViewMode(routeViewMode || persisted?.viewMode || defaultViewModeForDomain(opsDomain));
     setFilters(persisted?.filters || DEFAULT_TASK_FILTERS());
     setFocusedTaskId(persisted?.focusedTaskId || null);
     setShowLivePopover(Boolean(persisted?.showLivePopover));
     setIsFiltersOpen(Boolean(persisted?.filtersOpen));
     skipNextUiPersistRef.current = true;
-  }, [continuityStateKey, opsDomain]);
+  }, [continuityStateKey, opsDomain, routeViewMode]);
 
   useEffect(() => {
     if (skipNextUiPersistRef.current) {
@@ -890,6 +914,21 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
       filtersOpen: isFiltersOpen,
     });
   }, [continuityStateKey, filters, focusedTaskId, isFiltersOpen, opsDomain, showLivePopover, viewMode]);
+
+  useEffect(() => {
+    writeLastGovernViewMode(opsDomain, viewMode, activeProfile?.id);
+  }, [activeProfile?.id, opsDomain, viewMode]);
+
+  useEffect(() => {
+    if (location.pathname !== basePath && location.pathname !== `${basePath}/`) return;
+    navigate(
+      getOpsGovernPath(opsDomain, preferredGovernMode, {
+        taskId: requestedTaskId || undefined,
+        monthKey,
+      }),
+      { replace: true }
+    );
+  }, [basePath, location.pathname, monthKey, navigate, opsDomain, preferredGovernMode, requestedTaskId]);
 
   useEffect(() => {
     const update = () => {
@@ -1080,6 +1119,45 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
       navigate(`${contextPathBase}/${taskId}?${params.toString()}`);
     },
     [monthScope.month, monthScope.year, navigate, viewMode, contextDomain, contextPathBase]
+  );
+
+  const handleSelectPrimaryMode = useCallback(
+    (mode: 'chat' | 'govern') => {
+      if (mode === 'govern') return;
+      const lastChatPath = readLastOpsChatPath(opsDomain, activeProfile?.id, monthKey);
+      if (lastChatPath) {
+        navigate(lastChatPath);
+        return;
+      }
+      const taskIdForChat = selectedTask?.id || requestedTaskId || '';
+      if (taskIdForChat) {
+        navigate(
+          getOpsTaskChatPath(opsDomain, taskIdForChat, {
+            monthKey,
+          })
+        );
+        return;
+      }
+      navigate(
+        getOpsChatPath(opsDomain, {
+          monthKey,
+        })
+      );
+    },
+    [activeProfile?.id, monthKey, navigate, opsDomain, requestedTaskId, selectedTask?.id]
+  );
+
+  const handleSelectGovernSubmode = useCallback(
+    (mode: ViewMode) => {
+      const taskIdForRoute = selectedTask?.id || requestedTaskId || '';
+      navigate(
+        getOpsGovernPath(opsDomain, mode, {
+          taskId: taskIdForRoute || undefined,
+          monthKey,
+        })
+      );
+    },
+    [monthKey, navigate, opsDomain, requestedTaskId, selectedTask?.id]
   );
 
   const handleGrowthWorkerSelect = useCallback(
@@ -1436,7 +1514,12 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
 
       const results = await Promise.allSettled(
         activeTrueLayerIntegrations.map((row) =>
-          apiClient.post(`/api/v1/integrations/${row.id}/resync`, { month: monthKey })
+          resyncIntegrationViaCapability({
+            businessProfileId: activeProfile.id,
+            integrationId: row.id,
+            month: monthKey,
+            opsDomain,
+          })
         )
       );
       const successCount = results.filter((result) => result.status === 'fulfilled').length;
@@ -1503,6 +1586,17 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
       setSelectedTask(match);
     }
   }, [allTasks, selectedTask]);
+
+  useEffect(() => {
+    if (!requestedTaskId) return;
+    const match = allTasks.find((task) => task.id === requestedTaskId);
+    if (!match) return;
+    setSelectedTask((current) => (current?.id === match.id ? current : match));
+    setIsPanelOpen(true);
+    if (viewMode === 'swipe') {
+      setFocusedTaskId(match.id);
+    }
+  }, [allTasks, requestedTaskId, viewMode]);
 
   const kanbanTasks = useMemo(() => {
     let filtered = [...allTasks];
@@ -1869,8 +1963,14 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
     } else {
       setFilters({ status: [], type: [], confidenceRange: [0, 100] });
     }
-    setViewMode('list');
-  }, []);
+    navigate(
+      getOpsGovernPath(opsDomain, 'list', {
+        taskId: task.id,
+        monthKey,
+      }),
+      { replace: true }
+    );
+  }, [monthKey, navigate, opsDomain]);
 
   const openTaskFromNotification = useCallback(async (taskId: string) => {
     const existingTask = allTasks.find((task) => task.id === taskId);
@@ -1932,6 +2032,14 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
     // For approve/reject - update status
     const originalStatus = task.status;
     const newStatus = direction === "right" ? 'approved' : 'rejected';
+    const capabilityScope = buildGovernCapabilityScope({
+      businessProfileId: activeProfile?.id,
+      opsDomain,
+      monthKey,
+      taskId,
+      modeContext: viewMode,
+      filters,
+    });
 
     // Undo function to revert the action
     const handleUndo = async () => {
@@ -1943,7 +2051,29 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
 
       // Revert in database
       try {
-        await apiClient.put(`/api/v1/tasks/${taskId}`, { status: originalStatus, verified_at: null });
+        if (originalStatus === 'pending') {
+          await capabilitiesApi.execute({
+            key: 'requeue_task',
+            scope: capabilityScope,
+            args: { taskId },
+            confirmed: true,
+          });
+        } else if (originalStatus === 'needs_context') {
+          await capabilitiesApi.execute({
+            key: 'request_context',
+            scope: capabilityScope,
+            args: {
+              taskId,
+              message:
+                opsDomain === 'engineering'
+                  ? 'Human review or missing implementation context is required before the agent can continue.'
+                  : 'Additional context is required before the agent can continue.',
+            },
+            confirmed: true,
+          });
+        } else {
+          await apiClient.put(`/api/v1/tasks/${taskId}`, { status: originalStatus, verified_at: null });
+        }
         addToast("Action undone", "info", 2000);
       } catch (error) {
         console.error("Failed to undo:", error);
@@ -1968,9 +2098,11 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
 
     // API call to persist status change
     try {
-      await apiClient.put(`/api/v1/tasks/${taskId}`, {
-        status: newStatus,
-        verified_at: new Date().toISOString()
+      await capabilitiesApi.execute({
+        key: newStatus === 'approved' ? 'approve_task' : 'reject_task',
+        scope: capabilityScope,
+        args: { taskId },
+        confirmed: true,
       });
     } catch (error) {
       console.error("Failed to update task:", error);
@@ -1981,7 +2113,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
         t.id === taskId ? { ...t, status: originalStatus } : t
       ));
     }
-  }, [addToast, openContextStudio, opsDomain, tasks]);
+  }, [activeProfile?.id, addToast, filters, monthKey, openContextStudio, opsDomain, tasks, viewMode]);
 
   const handleTaskSelect = (task: Task) => {
     setSelectedTask(task);
@@ -1998,6 +2130,14 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
     if (!task) return;
 
     const oldStatus = task.status;
+    const capabilityScope = buildGovernCapabilityScope({
+      businessProfileId: activeProfile?.id,
+      opsDomain,
+      monthKey,
+      taskId,
+      modeContext: viewMode,
+      filters,
+    });
 
     // Optimistic UI update
     setAllTasks(prev => prev.map(t =>
@@ -2031,13 +2171,66 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
 
     // API call
     try {
-      const payload: any = { status: newStatus };
+      let updatedTask: Task | null = null;
       if (newStatus === 'approved' || newStatus === 'rejected') {
-        payload.verified_at = new Date().toISOString();
+        const response = await capabilitiesApi.execute({
+          key: newStatus === 'approved' ? 'approve_task' : 'reject_task',
+          scope: capabilityScope,
+          args: { taskId },
+          confirmed: true,
+        });
+        updatedTask = (response.result.data?.task as Task | undefined) || null;
+      } else if (newStatus === 'needs_context') {
+        const response = await capabilitiesApi.execute({
+          key: 'request_context',
+          scope: capabilityScope,
+          args: {
+            taskId,
+            message:
+              opsDomain === 'engineering'
+                ? 'Human review or missing implementation context is required before the agent can continue.'
+                : 'Additional context is required before the agent can continue.',
+          },
+          confirmed: true,
+        });
+        updatedTask = (response.result.data?.task as Task | undefined) || null;
+      } else if (newStatus === 'leased' && opsDomain === 'engineering') {
+        await capabilitiesApi.execute({
+          key: 'dispatch_developer_worker',
+          scope: capabilityScope,
+          args: { taskId },
+          confirmed: true,
+        });
+      } else if (newStatus === 'leased') {
+        const response = await capabilitiesApi.execute({
+          key: 'lease_task',
+          scope: capabilityScope,
+          args: { taskId },
+          confirmed: true,
+        });
+        updatedTask = (response.result.data?.task as Task | undefined) || null;
       } else if (newStatus === 'pending') {
-        payload.verified_at = null;
+        const response = await capabilitiesApi.execute({
+          key: 'requeue_task',
+          scope: capabilityScope,
+          args: { taskId },
+          confirmed: true,
+        });
+        updatedTask = (response.result.data?.task as Task | undefined) || null;
+      } else {
+        const payload: any = { status: newStatus };
+        if (newStatus === 'pending') {
+          payload.verified_at = null;
+        }
+        await apiClient.put(`/api/v1/tasks/${taskId}`, payload);
       }
-      await apiClient.put(`/api/v1/tasks/${taskId}`, payload);
+      if (updatedTask?.id === taskId) {
+        setAllTasks(prev => prev.map(t => (t.id === taskId ? updatedTask! : t)));
+        setTasks(prev => prev.map(t => (t.id === taskId ? updatedTask! : t)));
+        if (selectedTask?.id === taskId) {
+          setSelectedTask(updatedTask);
+        }
+      }
     } catch (error) {
       console.error("Failed to update task status:", error);
       addToast("Failed to update task", "error");
@@ -2052,7 +2245,68 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
         setSelectedTask(prev => prev ? { ...prev, status: oldStatus as Task['status'] } : null);
       }
     }
-  }, [allTasks, selectedTask, addToast, opsDomain]);
+  }, [activeProfile?.id, allTasks, selectedTask, addToast, filters, monthKey, opsDomain, viewMode]);
+
+  const handleReturnTaskToLease = useCallback(async (task: Task, options?: { cancelPendingContextRequests?: boolean }) => {
+    const taskId = task.id;
+    const capabilityScope = buildGovernCapabilityScope({
+      businessProfileId: activeProfile?.id,
+      opsDomain,
+      monthKey,
+      taskId,
+      modeContext: viewMode,
+      filters,
+    });
+    const previousTask = task;
+    const optimisticTask: Task = {
+      ...task,
+      status: 'leased',
+      tags: (task.tags || []).filter(tag => tag !== 'needs_context'),
+    };
+
+    setAllTasks(prev => prev.map(t => (t.id === taskId ? optimisticTask : t)));
+    setTasks(prev => prev.map(t => (t.id === taskId ? optimisticTask : t)));
+    if (selectedTask?.id === taskId) {
+      setSelectedTask(optimisticTask);
+    }
+
+    try {
+      let updatedTask: Task | null = null;
+      if (opsDomain === 'engineering') {
+        await capabilitiesApi.execute({
+          key: 'dispatch_developer_worker',
+          scope: capabilityScope,
+          args: { taskId, cancelPendingContextRequests: Boolean(options?.cancelPendingContextRequests) },
+          confirmed: true,
+        });
+      } else {
+        const response = await capabilitiesApi.execute({
+          key: 'lease_task',
+          scope: capabilityScope,
+          args: { taskId, cancelPendingContextRequests: Boolean(options?.cancelPendingContextRequests) },
+          confirmed: true,
+        });
+        updatedTask = (response.result.data?.task as Task | undefined) || null;
+      }
+
+      if (updatedTask?.id === taskId) {
+        setAllTasks(prev => prev.map(t => (t.id === taskId ? updatedTask! : t)));
+        setTasks(prev => prev.map(t => (t.id === taskId ? updatedTask! : t)));
+        if (selectedTask?.id === taskId) {
+          setSelectedTask(updatedTask);
+        }
+      }
+    } catch (error) {
+      console.error('Failed to return task to lease:', error);
+      addToast('Failed to update task status', 'error');
+      setAllTasks(prev => prev.map(t => (t.id === taskId ? previousTask : t)));
+      setTasks(prev => prev.map(t => (t.id === taskId ? previousTask : t)));
+      if (selectedTask?.id === taskId) {
+        setSelectedTask(previousTask);
+      }
+      throw error;
+    }
+  }, [activeProfile?.id, addToast, filters, monthKey, opsDomain, selectedTask?.id, viewMode]);
 
   const handleSaveDetails = useCallback(async (task: Task, draft: TaskEditableDraft): Promise<Task | void> => {
     const asNullable = (value: string): string | null => {
@@ -2170,15 +2424,30 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
       payload.tax_code = draft.taxCode;
       payload.vat_number = draft.vatNumber;
     }
-    const response = await apiClient.patch(`/api/v1/tasks/${task.id}/details`, payload);
+    const response = await capabilitiesApi.execute({
+      key: 'update_task_details',
+      scope: buildGovernCapabilityScope({
+        businessProfileId: activeProfile?.id,
+        opsDomain,
+        monthKey,
+        taskId: task.id,
+        modeContext: selectedTask?.id === task.id ? 'task' : viewMode,
+        filters,
+      }),
+      args: {
+        taskId: task.id,
+        details: payload,
+      },
+      confirmed: true,
+    });
 
-    const updatedTask = mapTask(response.data);
+    const updatedTask = mapTask(response.result.data?.task);
     setAllTasks((prev) => prev.map((item) => (item.id === updatedTask.id ? updatedTask : item)));
     setTasks((prev) => prev.map((item) => (item.id === updatedTask.id ? updatedTask : item)));
     setSelectedTask((prev) => (prev?.id === updatedTask.id ? updatedTask : prev));
     addToast('Task details saved', 'success', 2000);
     return updatedTask;
-  }, [addToast, fetchTasks]);
+  }, [activeProfile?.id, addToast, fetchTasks, filters, monthKey, opsDomain, selectedTask?.id, viewMode]);
 
   const canDropInLane = useCallback((task: Task, targetLane: BoardLane) => {
     if (opsDomain === 'growth') {
@@ -2248,35 +2517,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
     // If moving from needs_context to leased, cancel context requests first
     if (currentLane === 'needs_context' && targetLane === 'leased') {
       try {
-        // Cancel all pending context requests for this task
-        const response = await apiClient.get(`/api/v1/context/requests/task/${task.id}`);
-        const contextRequests = response.data || [];
-
-        for (const request of contextRequests) {
-          if (request.status === 'pending') {
-            await apiClient.delete(`/api/v1/context/requests/${request.id}`);
-          }
-        }
-
-        // Remove needs_context tag from task
-        const updatedTags = (task.tags || []).filter(tag => tag !== 'needs_context');
-        await apiClient.put(`/api/v1/tasks/${task.id}`, {
-          status: 'leased',
-          tags: updatedTags
-        });
-
-        // Update local state
-        setAllTasks(prev => prev.map(t =>
-          t.id === task.id ? { ...t, status: 'leased' as const, tags: updatedTags } : t
-        ));
-        setTasks(prev => prev.map(t =>
-          t.id === task.id ? { ...t, status: 'leased' as const, tags: updatedTags } : t
-        ));
-        if (selectedTask?.id === task.id) {
-          setSelectedTask(prev => prev ? { ...prev, status: 'leased' as const, tags: updatedTags } : null);
-        }
-
-        addToast('Context request cancelled, task moved to agent', 'info', 3000);
+        await handleReturnTaskToLease(task, { cancelPendingContextRequests: true });
         return;
       } catch (error) {
         console.error('Failed to cancel context request:', error);
@@ -2286,7 +2527,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
     }
 
     handleStatusChange(task.id, targetLane as KanbanStatus);
-  }, [canDropInLane, handleStatusChange, selectedTask, addToast, opsDomain, fetchTasks]);
+  }, [addToast, canDropInLane, fetchTasks, handleReturnTaskToLease, handleStatusChange, opsDomain]);
 
   const handleKanbanWheel = useCallback((event: WheelEvent) => {
     const container = kanbanScrollRef.current;
@@ -2384,7 +2625,19 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
           await signalsApi.delete(entityId);
         }
       } else {
-        await apiClient.delete(`/api/v1/tasks/${taskId}`);
+        await capabilitiesApi.execute({
+          key: 'delete_task_record',
+          scope: buildGovernCapabilityScope({
+            businessProfileId: activeProfile?.id,
+            opsDomain,
+            monthKey,
+            taskId,
+            modeContext: selectedTask?.id === taskId ? 'task' : viewMode,
+            filters,
+          }),
+          args: { taskId, cascade: true },
+          confirmed: true,
+        });
       }
     } catch (error) {
       console.error("Failed to delete task:", error);
@@ -2393,7 +2646,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
       setAllTasks(prev => [...prev, task]);
       setTasks(prev => [...prev, task]);
     }
-  }, [allTasks, selectedTask, addToast, opsDomain]);
+  }, [activeProfile?.id, addToast, allTasks, filters, monthKey, opsDomain, selectedTask?.id, viewMode]);
 
   if (loading) {
     return (
@@ -2571,134 +2824,78 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
   return (
     <div className="finance-ops-theme h-screen flex flex-col bg-background overflow-hidden">
       {/* Header */}
-      <header className="bg-card border-b border-border px-3 sm:px-4 lg:px-6 py-2 sm:py-3 lg:py-4 flex-shrink-0 relative z-40">
-        <div className="flex flex-col gap-2 sm:flex-row sm:justify-between sm:items-center">
-          <div className="flex items-center gap-2 lg:gap-3 flex-shrink-0 min-w-0">
-            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-card shadow-sm ring-1 ring-border">
-              <StimulirLogo size={22} />
-            </div>
-            <BusinessSwitcher variant="header" subtitle={monthKey} />
-          </div>
+      <header
+        className={cn(
+          'relative z-40 flex-shrink-0 border-b border-border bg-card',
+          headerLayout.density === 'dense'
+            ? 'px-3 py-2'
+            : headerLayout.density === 'compact'
+              ? 'px-3 py-2.5 sm:px-4'
+              : 'px-3 py-2 sm:px-4 sm:py-3 lg:px-6 lg:py-4'
+        )}
+      >
+        <div className={cn('flex items-center', headerGroupGapClass)}>
+          <DesktopNavbarIdentity monthKey={monthKey} density={headerLayout.density} />
 
-          <div className="flex items-center gap-1.5 sm:gap-2 lg:gap-3 min-w-0 w-full sm:w-auto overflow-x-auto sm:overflow-visible pb-1 sm:pb-0 scrollbar-hide">
-            <div className="hidden sm:block">
-              <MonthYearSelector />
-            </div>
-
-            <div className="h-6 w-px bg-border hidden xl:block" />
-
-            {/* View Mode Toggle */}
-            <div className="flex items-center rounded-xl border border-border bg-card p-0.5 sm:p-1 flex-shrink-0">
-              <button
-                onClick={() => setViewMode('swipe')}
-                className={cn(
-                  "flex items-center gap-1 lg:gap-2 px-1.5 sm:px-2 lg:px-3 py-1 sm:py-1.5 rounded-lg text-xs sm:text-sm font-medium transition-colors",
-                  viewMode === 'swipe'
-                    ? "bg-accent text-foreground ring-1 ring-primary/25"
-                    : "text-muted-foreground hover:text-foreground hover:bg-secondary/50"
-                )}
-                title={opsDomain === 'engineering' || opsDomain === 'growth' ? 'Queue view' : 'Swipe view'}
-              >
-                <Layers className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
-                <span className="hidden xl:inline">{opsDomain === 'engineering' || opsDomain === 'growth' ? 'Queue' : 'Swipe'}</span>
-              </button>
-              <button
-                onClick={() => setViewMode('list')}
-                className={cn(
-                  "flex items-center gap-1 lg:gap-2 px-1.5 sm:px-2 lg:px-3 py-1 sm:py-1.5 rounded-lg text-xs sm:text-sm font-medium transition-colors",
-                  viewMode === 'list'
-                    ? "bg-accent text-foreground ring-1 ring-primary/25"
-                    : "text-muted-foreground hover:text-foreground hover:bg-secondary/50"
-                )}
-                title="List view"
-              >
-                <LayoutGrid className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
-                <span className="hidden xl:inline">List</span>
-              </button>
-              <button
-                onClick={() => setViewMode('kanban')}
-                className={cn(
-                  "flex items-center gap-1 lg:gap-2 px-1.5 sm:px-2 lg:px-3 py-1 sm:py-1.5 rounded-lg text-xs sm:text-sm font-medium transition-colors",
-                  viewMode === 'kanban'
-                    ? "bg-accent text-foreground ring-1 ring-primary/25"
-                    : "text-muted-foreground hover:text-foreground hover:bg-secondary/50"
-                )}
-                title="Board view"
-              >
-                <KanbanIcon className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
-                <span className="hidden xl:inline">Board</span>
-              </button>
-            </div>
-
-            {/* Live Button */}
-            <LiveButton
-              onClick={() => setShowLivePopover(!showLivePopover)}
-              isActive={showLivePopover}
-            />
-
-            <div className="h-6 w-px bg-border hidden xl:block" />
-
-            <div className="hidden xl:flex items-center gap-1 text-xs min-w-0 shrink">
-              {quickFilters
-                .filter((item) => !item.hideWhenZero || (boardLaneCounts[item.id] || 0) > 0)
-                .map((item) => (
-                  <button
-                    key={item.id}
-                    onClick={() => setQuickFilter(item.id)}
-                    title={`Filter: ${item.label}`}
-                    className={cn(
-                      "rounded-full border px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap",
-                      filters.status.includes(item.id)
-                        ? (quickFilterStyles[item.id]?.active || quickFilterStyles.pending.active)
-                        : (quickFilterStyles[item.id]?.idle || quickFilterStyles.pending.idle)
-                    )}
-                  >
-                    {boardLaneCounts[item.id] || 0} <span className="hidden 2xl:inline ml-0.5">{item.label}</span>
-                  </button>
-                ))}
-            </div>
-
-            <TaskFilters
-              filters={filters}
-              onChange={setFilters}
-              isOpen={isFiltersOpen}
-              onToggle={() => setIsFiltersOpen(!isFiltersOpen)}
-            />
-
-            <button
-              onClick={() => void fetchTasks(true, 'ui.header-refresh')}
-              disabled={isRefreshing}
-              className="p-1.5 sm:p-2 rounded-xl border border-border bg-card hover:bg-secondary/60 transition-colors disabled:opacity-50 flex-shrink-0"
-              title="Refresh tasks"
-            >
-              <RefreshCw className={cn("w-4 h-4 sm:w-5 sm:h-5 text-muted-foreground", isRefreshing && "animate-spin")} />
-            </button>
-
-            <button
-              onClick={() => setIsPanelOpen(!isPanelOpen)}
+          <div className="ml-auto min-w-0 overflow-visible">
+            <div
               className={cn(
-                "p-1.5 sm:p-2 rounded-xl border border-border bg-card transition-colors hidden lg:block flex-shrink-0",
-                isPanelOpen ? "bg-accent text-foreground ring-1 ring-primary/25" : "hover:bg-secondary/60"
+                'flex min-w-0 items-center justify-end overflow-visible pl-3',
+                headerLayout.density === 'dense'
+                  ? 'flex-wrap gap-y-2'
+                  : headerLayout.density === 'compact'
+                    ? 'flex-wrap gap-y-2'
+                    : '',
+                headerGroupGapClass
               )}
-              title="Toggle detail panel"
             >
-              {isPanelOpen ? (
-                <PanelRightClose className="w-4 h-4 sm:w-5 sm:h-5" />
-              ) : (
-                <PanelRightOpen className="w-4 h-4 sm:w-5 sm:h-5 text-muted-foreground" />
-              )}
-            </button>
+              <MonthYearSelector density={headerLayout.density} />
 
-            <div className="h-6 w-px bg-border hidden xl:block" />
+              {headerLayout.showSeparators ? <div className="h-6 w-px bg-border" /> : null}
 
-            <InboxPopover
-              fallbackTaskId={selectedTask?.id || tasks[0]?.id || null}
-              currentMonthKey={monthKey}
-              currentOpsDomain={opsDomain}
-              onOpenTask={openTaskFromNotification}
-            />
-
-            <UserProfile />
+              <PrimaryModeSwitcher
+                activeMode="govern"
+                onSelectMode={handleSelectPrimaryMode}
+                density={headerLayout.density}
+                className="shrink-0"
+              />
+              <GovernSubmodeSwitcher
+                activeMode={viewMode}
+                onSelectMode={handleSelectGovernSubmode}
+                allowSwipe
+                density={headerLayout.density}
+                className="shrink-0"
+              />
+              <DesktopNavbarActionStrip
+                density={headerLayout.density}
+                workersOpen={showLivePopover}
+                onToggleWorkers={() => setShowLivePopover(!showLivePopover)}
+                pills={quickFilters
+                  .filter((item) => !item.hideWhenZero || (boardLaneCounts[item.id] || 0) > 0)
+                  .map((item) => ({
+                    id: item.id,
+                    label: item.label,
+                    count: boardLaneCounts[item.id] || 0,
+                    active: filters.status.includes(item.id),
+                    onClick: () => setQuickFilter(item.id),
+                    activeClassName: quickFilterStyles[item.id]?.active || quickFilterStyles.pending.active,
+                    idleClassName: quickFilterStyles[item.id]?.idle || quickFilterStyles.pending.idle,
+                  }))}
+                filters={filters}
+                onChangeFilters={setFilters}
+                filtersOpen={isFiltersOpen}
+                onToggleFilters={() => setIsFiltersOpen(!isFiltersOpen)}
+                onRefresh={() => void fetchTasks(true, 'ui.header-refresh')}
+                refreshing={isRefreshing}
+                panelToggle={{ isOpen: isPanelOpen, onToggle: () => setIsPanelOpen(!isPanelOpen) }}
+                inbox={{
+                  fallbackTaskId: selectedTask?.id || tasks[0]?.id || null,
+                  currentMonthKey: monthKey,
+                  currentOpsDomain: opsDomain,
+                  onOpenTask: openTaskFromNotification,
+                }}
+              />
+            </div>
           </div>
         </div>
       </header>
@@ -3106,25 +3303,10 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
                 }}
                 onDelete={handleDeleteTask}
                 onCancelContextRequest={async (taskId) => {
-                  // Move task back to leased status when context request is cancelled
                   const task = allTasks.find(t => t.id === taskId);
                   if (task) {
-                    const updatedTags = (task.tags || []).filter(tag => tag !== 'needs_context');
                     try {
-                      await apiClient.put(`/api/v1/tasks/${taskId}`, {
-                        status: 'leased',
-                        tags: updatedTags
-                      });
-                      // Update local state
-                      setAllTasks(prev => prev.map(t =>
-                        t.id === taskId ? { ...t, status: 'leased' as const, tags: updatedTags } : t
-                      ));
-                      setTasks(prev => prev.map(t =>
-                        t.id === taskId ? { ...t, status: 'leased' as const, tags: updatedTags } : t
-                      ));
-                      if (selectedTask?.id === taskId) {
-                        setSelectedTask(prev => prev ? { ...prev, status: 'leased' as const, tags: updatedTags } : null);
-                      }
+                      await handleReturnTaskToLease(task, { cancelPendingContextRequests: true });
                       addToast('Context request cancelled, task returned to agent', 'info', 3000);
                     } catch (error) {
                       console.error('Failed to update task status:', error);
@@ -3177,21 +3359,8 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
                   onCancelContextRequest={async (taskId) => {
                     const task = allTasks.find(t => t.id === taskId);
                     if (task) {
-                      const updatedTags = (task.tags || []).filter(tag => tag !== 'needs_context');
                       try {
-                        await apiClient.put(`/api/v1/tasks/${taskId}`, {
-                          status: 'leased',
-                          tags: updatedTags,
-                        });
-                        setAllTasks(prev => prev.map(t =>
-                          t.id === taskId ? { ...t, status: 'leased' as const, tags: updatedTags } : t
-                        ));
-                        setTasks(prev => prev.map(t =>
-                          t.id === taskId ? { ...t, status: 'leased' as const, tags: updatedTags } : t
-                        ));
-                        if (selectedTask?.id === taskId) {
-                          setSelectedTask(prev => prev ? { ...prev, status: 'leased' as const, tags: updatedTags } : null);
-                        }
+                        await handleReturnTaskToLease(task, { cancelPendingContextRequests: true });
                         addToast('Context request cancelled, task returned to agent', 'info', 3000);
                       } catch (error) {
                         console.error('Failed to update task status:', error);

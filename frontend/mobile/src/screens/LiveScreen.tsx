@@ -940,7 +940,7 @@ export function LiveScreen() {
         setGrowthProjects([]);
         setGrowthTopics([]);
         setSelectedGrowthProjectId(null);
-        setError('Select a business profile to view live status.');
+        setError('Select a business profile to view worker status.');
         return;
       }
 
@@ -1001,7 +1001,7 @@ export function LiveScreen() {
         setGrowthProjects([]);
         setGrowthTopics([]);
         setSelectedGrowthProjectId(null);
-        setError('Select a business profile to view live status.');
+        setError('Select a business profile to view worker status.');
         return;
       }
 
@@ -1040,7 +1040,7 @@ export function LiveScreen() {
       setGrowthProjects([]);
       setGrowthTopics([]);
       setSelectedGrowthProjectId(null);
-      setError('Select a business profile to view live status.');
+      setError('Select a business profile to view worker status.');
       return;
     }
 
@@ -1101,7 +1101,7 @@ export function LiveScreen() {
         await load();
       } catch (err: any) {
         if (!mounted) return;
-        setError(err?.message || 'Failed to load live status');
+      setError(err?.message || 'Failed to load worker status');
       } finally {
         if (mounted) setLoading(false);
       }
@@ -1116,7 +1116,7 @@ export function LiveScreen() {
     try {
       await load();
     } catch (err: any) {
-      setError(err?.message || 'Failed to refresh live status');
+      setError(err?.message || 'Failed to refresh worker status');
     } finally {
       setRefreshing(false);
     }
