@@ -269,6 +269,48 @@ async def test_watchdog_promotes_bookkeeping_task_with_fresh_enqueue_seq(monkeyp
 
 
 @pytest.mark.asyncio
+async def test_watchdog_prefers_local_rescue_for_stranded_api_publish_task(monkeypatch):
+    old = (datetime.utcnow() - timedelta(seconds=120)).isoformat()
+    task = _make_bookkeeping_task(
+        status=TaskStatus.BOOKKEEPING.value,
+        expired=False,
+        attempt_count=0,
+        max_attempts=6,
+        extracted_data={
+            "bookkeeping_mode": "api_publish",
+            "bookkeeping_enqueue_seq": 3,
+            "bookkeeper_last_enqueued_at": old,
+            "accounting_publish": {"status": "queued"},
+        },
+    )
+    task.lease_id = None
+    task.leased_by = None
+    task.leased_at = None
+    task.lease_expires_at = None
+
+    session = SimpleNamespace(
+        execute=AsyncMock(return_value=_ScalarResult([task])),
+        commit=AsyncMock(),
+    )
+    monkeypatch.setattr(bw, "get_async_session", lambda: _SessionCtx(session))
+    monkeypatch.setattr(bw, "emit_bookkeeping_event", AsyncMock())
+
+    scheduled = []
+
+    def _schedule(task_id: str, business_profile_id: str | None) -> bool:
+        scheduled.append((task_id, business_profile_id))
+        return True
+
+    monkeypatch.setattr(bw, "_schedule_local_bookkeeping_rescue", _schedule)
+
+    promoted = await bw._watchdog_promote_pending_bookkeeping()
+
+    assert promoted == 1
+    assert scheduled == [(str(task.id), str(task.business_profile_id))]
+    bw.emit_bookkeeping_event.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_backfill_increments_enqueue_seq_before_emit(monkeypatch):
     task = _make_bookkeeping_task(
         status=TaskStatus.BOOKKEEPING.value,
@@ -301,3 +343,45 @@ async def test_backfill_increments_enqueue_seq_before_emit(monkeypatch):
     assert task.extracted_data.get("bookkeeper_last_enqueued_at")
     assert len(reenqueued) == 1
     assert reenqueued[0][2] == 3
+
+
+@pytest.mark.asyncio
+async def test_backfill_prefers_local_rescue_for_stranded_api_publish_task(monkeypatch):
+    old = (datetime.utcnow() - timedelta(seconds=120)).isoformat()
+    task = _make_bookkeeping_task(
+        status=TaskStatus.BOOKKEEPING.value,
+        expired=False,
+        attempt_count=0,
+        max_attempts=6,
+        extracted_data={
+            "bookkeeping_mode": "api_publish",
+            "bookkeeping_enqueue_seq": 4,
+            "bookkeeper_last_enqueued_at": old,
+            "accounting_publish": {"status": "queued"},
+        },
+    )
+    task.lease_id = None
+    task.leased_by = None
+    task.leased_at = None
+    task.lease_expires_at = None
+
+    session = SimpleNamespace(
+        execute=AsyncMock(return_value=_ScalarResult([task])),
+        commit=AsyncMock(),
+    )
+    monkeypatch.setattr(bw, "get_async_session", lambda: _SessionCtx(session))
+    monkeypatch.setattr(bw, "emit_bookkeeping_event", AsyncMock())
+
+    scheduled = []
+
+    def _schedule(task_id: str, business_profile_id: str | None) -> bool:
+        scheduled.append((task_id, business_profile_id))
+        return True
+
+    monkeypatch.setattr(bw, "_schedule_local_bookkeeping_rescue", _schedule)
+
+    await bw._backfill_pending_tasks()
+
+    assert scheduled == [(str(task.id), str(task.business_profile_id))]
+    assert int(task.extracted_data.get("bookkeeping_enqueue_seq") or 0) == 4
+    bw.emit_bookkeeping_event.assert_not_called()
