@@ -1479,6 +1479,15 @@ async def bookkeep_reconciliation(ctx, step):
         })
 
         reconciliation_step_name = _resolve_reconciliation_step_name(task_data)
+        if reconciliation_step_name == "bank_reconciliation_paid_match":
+            from app.services.bookkeeper_paid_match_v2 import (
+                run_paid_match_v2,
+                should_use_paid_match_v2,
+            )
+
+            if should_use_paid_match_v2(task_data, reconciliation_step_name):
+                logger.info("Task %s: routing into paid-match v2 worker path", task_id)
+                return await run_paid_match_v2(ctx, step, task_data)
 
         # Step 2: Execute reconciliation — Agent 1
         await _emit_trace(task_id, ds.DurableSessionEventTypes.BROWSER_EXECUTION_STARTED, {
