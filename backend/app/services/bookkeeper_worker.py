@@ -2555,6 +2555,11 @@ async def _execute_browser_step(task_data: Dict[str, Any], step_name: str) -> Di
                 extracted_for_expected.get("reference")
                 or extracted_for_expected.get("invoice_number")
             ),
+            "description": (
+                extracted_for_expected.get("description")
+                or extracted_for_expected.get("statement_description")
+                or extracted_for_expected.get("merchant_name")
+            ),
         }
         accounting_publish = (
             extracted_for_expected.get("accounting_publish", {})

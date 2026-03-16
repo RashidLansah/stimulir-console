@@ -174,6 +174,7 @@ class BookkeeperBrowserAgent:
                     "expected_amount": (expected or {}).get("amount"),
                     "expected_currency": (expected or {}).get("currency"),
                     "expected_reference": (expected or {}).get("reference"),
+                    "expected_description": (expected or {}).get("description"),
                     "published_paid_match_ready": bool((expected or {}).get("published_paid_match_ready")),
                     "reconciliation_mode": (expected or {}).get("reconciliation_mode"),
                 },

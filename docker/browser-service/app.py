@@ -342,6 +342,107 @@ def _extract_reconcile_count_from_page_content(lowered_content: str) -> int | No
         return None
 
 
+async def _get_active_page(browser: Any | None, fallback_page: Any | None = None) -> Any | None:
+    if browser is not None:
+        try:
+            if hasattr(browser, "get_current_page"):
+                current = await browser.get_current_page()
+                if current is not None:
+                    return current
+        except Exception:
+            pass
+
+        session = getattr(browser, "session", None)
+        if session is not None:
+            try:
+                if hasattr(session, "get_current_page"):
+                    current = await session.get_current_page()
+                    if current is not None:
+                        return current
+            except Exception:
+                pass
+
+    return fallback_page
+
+
+def _derive_search_token(description: str | None) -> str | None:
+    text = str(description or "").strip().lower()
+    if not text:
+        return None
+
+    generic = {
+        "subscription",
+        "invoice",
+        "payment",
+        "purchase",
+        "card",
+        "charge",
+        "san",
+        "francisco",
+        "usa",
+        "max",
+        "plan",
+    }
+    parts = [part for part in re.split(r"[^a-z0-9.]+", text) if part]
+    for part in parts:
+        if part in generic or part.isdigit():
+            continue
+        if part.endswith("ai") and part != "ai":
+            return part[:-2]
+        return part
+    return parts[0] if parts else None
+
+
+def _page_contains_expected_statement(page_content_lower: str, description: str | None) -> bool:
+    description_text = str(description or "").strip().lower()
+    if not description_text:
+        return False
+    if description_text in page_content_lower:
+        return True
+    token = _derive_search_token(description_text)
+    return bool(token and token in page_content_lower)
+
+
+async def _inspect_paid_match_stop_state(
+    *,
+    page: Any | None,
+    extension_context: dict | None,
+    baseline_count: int | None,
+) -> dict[str, Any]:
+    if page is None:
+        return {"inline_success": False, "reconcile_count": None, "statement_visible": None, "final_url": None}
+
+    final_url = None
+    try:
+        final_url = str(getattr(page, "url", None) or "") or None
+    except Exception:
+        final_url = None
+
+    try:
+        content = (await page.content()) or ""
+    except Exception:
+        content = ""
+    lowered = content.lower()
+
+    reconcile_count = _extract_reconcile_count_from_page_content(lowered)
+    expected_description = None
+    if isinstance(extension_context, dict):
+        expected_description = extension_context.get("expected_description")
+    statement_visible = _page_contains_expected_statement(lowered, expected_description)
+    count_decreased = bool(
+        baseline_count is not None and reconcile_count is not None and reconcile_count < baseline_count
+    )
+    inline_success = count_decreased or (baseline_count is not None and statement_visible is False)
+
+    return {
+        "inline_success": inline_success,
+        "reconcile_count": reconcile_count,
+        "statement_visible": statement_visible,
+        "count_decreased": count_decreased,
+        "final_url": final_url,
+    }
+
+
 async def _build_bookkeeper_evidence(
     *,
     history: list[dict[str, Any]],
@@ -703,6 +804,12 @@ async def execute_task(request: ExecuteRequest):
     # IMPORTANT: Xero may load assets/iframes from login.xero.com even while authenticated.
     # We only want to treat *navigation/document* requests as an auth wall.
     policy_login_blocked = {"hit": False, "hit_navigation": False, "urls": []}
+    paid_match_completion = {
+        "enabled": False,
+        "triggered": False,
+        "baseline_count": None,
+        "snapshot": None,
+    }
 
     cookie_count = (
         len(request.storage_state.get("cookies", []))
@@ -727,6 +834,12 @@ async def execute_task(request: ExecuteRequest):
         llm = runtime.build_llm(request.model, agent_name=agent_name)
         task_description = request.task_description
         policy_block_login_xero = bool((request.extension_context or {}).get("policy_block_login_xero"))
+        paid_match_completion["enabled"] = bool(
+            _is_bookkeeper_agent(agent_name)
+            and isinstance(request.extension_context, dict)
+            and bool(request.extension_context.get("published_paid_match_ready"))
+            and str(request.extension_context.get("reconciliation_mode") or "").strip().lower() == "paid_match_ok"
+        )
 
         # Deterministic runtime policy: block navigation/requests to Xero login if told to.
         # This avoids relying on the model to respect prompt-only constraints.
@@ -794,7 +907,23 @@ async def execute_task(request: ExecuteRequest):
             max_steps,
             config.get_agent_max_actions_per_step(agent_name),
         )
-        result = await agent.run(max_steps=max_steps)
+        async def _on_step_end(agent_instance: Any) -> None:
+            if not paid_match_completion["enabled"] or paid_match_completion["triggered"]:
+                return
+            current_page = await _get_active_page(browser, page)
+            snapshot = await _inspect_paid_match_stop_state(
+                page=current_page,
+                extension_context=request.extension_context if isinstance(request.extension_context, dict) else None,
+                baseline_count=paid_match_completion["baseline_count"],
+            )
+            if paid_match_completion["baseline_count"] is None and snapshot.get("reconcile_count") is not None:
+                paid_match_completion["baseline_count"] = snapshot.get("reconcile_count")
+            if snapshot.get("inline_success"):
+                paid_match_completion["triggered"] = True
+                paid_match_completion["snapshot"] = snapshot
+                agent_instance.stop()
+
+        result = await agent.run(max_steps=max_steps, on_step_end=_on_step_end)
         history = _normalize_history(result)
 
         # Enforce policy even if history doesn't contain URLs (route guard is preferred).
@@ -812,13 +941,25 @@ async def execute_task(request: ExecuteRequest):
             )
 
         output = result.final_result() if hasattr(result, "final_result") else str(result)
+        current_page = await _get_active_page(browser, page)
+
+        if paid_match_completion["triggered"]:
+            snapshot = paid_match_completion.get("snapshot") or {}
+            output = {
+                "reconciled": True,
+                "method": "match",
+                "verification_method": "line_disappeared" if snapshot.get("count_decreased") else "ui_reconciled_badge",
+                "xero_transaction_url": snapshot.get("final_url"),
+                "final_url": snapshot.get("final_url"),
+                "notes": "Paid-match run stopped immediately after inline reconciliation confirmation.",
+            }
 
         # Bookkeeper reliability guardrail: synthesize missing JSON output.
         if _is_bookkeeper_agent(agent_name) and isinstance(output, str) and not output.strip():
             synthesized = await _synthesize_bookkeeper_missing_output(
                 task_description=task_description,
                 history=history,
-                page=page,
+                page=current_page,
             )
             if synthesized is not None:
                 output = synthesized
@@ -831,20 +972,22 @@ async def execute_task(request: ExecuteRequest):
         # Prefer explicit result.success when present; otherwise infer from output shape.
         success_attr = getattr(result, "success", None)
         success = bool(success_attr) if isinstance(success_attr, bool) else _infer_success_from_output(output)
+        if paid_match_completion["triggered"]:
+            success = True
 
         # If the run doesn't produce usable output but the current page is clearly a WAF/challenge,
         # surface it as an auth-block so callers trigger takeover rather than treating it as a
         # generic model/schema failure.
-        if not success and page is not None and await _detect_waf_from_page(page):
+        if not success and current_page is not None and await _detect_waf_from_page(current_page):
             output = {"reauth_required": True, "blocked_reason": "waf_block"}
 
         # If we saw *non-navigation* login.xero.com requests, attach them for debugging, but do not
         # override the agent result or force takeover.
         coerced = _coerce_json(output)
         # Attach final URL for temporal awareness/resume determinism (additive).
-        if isinstance(coerced, dict) and page is not None:
+        if isinstance(coerced, dict) and current_page is not None:
             try:
-                coerced.setdefault("final_url", str(getattr(page, "url", None) or "") or None)
+                coerced.setdefault("final_url", str(getattr(current_page, "url", None) or "") or None)
             except Exception:
                 pass
         if (
@@ -898,7 +1041,7 @@ async def execute_task(request: ExecuteRequest):
             try:
                 evidence = await _build_bookkeeper_evidence(
                     history=history,
-                    page=page,
+                    page=current_page,
                     output=coerced,
                     extension_context=request.extension_context if isinstance(request.extension_context, dict) else None,
                     policy_login_blocked=policy_login_blocked,

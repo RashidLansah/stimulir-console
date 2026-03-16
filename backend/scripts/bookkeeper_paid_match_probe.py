@@ -324,6 +324,7 @@ async def _run_probe(args: argparse.Namespace) -> int:
             "expected_amount": args.amount,
             "expected_currency": args.currency,
             "expected_reference": args.reference,
+            "expected_description": args.description,
             "published_paid_match_ready": True,
             "reconciliation_mode": "paid_match_ok",
         },

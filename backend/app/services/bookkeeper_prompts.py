@@ -18,6 +18,26 @@ _XERO_CREDENTIALS_CACHED = False
 _XERO_LOGIN_EMAIL: str = ""
 _XERO_LOGIN_PASSWORD: str = ""
 
+_GENERIC_STATEMENT_TOKENS = {
+    "subscription",
+    "invoice",
+    "payment",
+    "purchase",
+    "card",
+    "card_purchase",
+    "charge",
+    "spent",
+    "received",
+    "san",
+    "francisco",
+    "usa",
+    "gbp",
+    "usd",
+    "eur",
+    "max",
+    "plan",
+}
+
 def _ensure_xero_credentials():
     """Ensure Xero credentials are cached. Handles pydantic-settings reload edge cases."""
     global _XERO_CREDENTIALS_CACHED, _XERO_LOGIN_EMAIL, _XERO_LOGIN_PASSWORD
@@ -29,6 +49,33 @@ def _ensure_xero_credentials():
             _XERO_CREDENTIALS_CACHED = True
         except Exception as e:
             logger.error(f"Failed to cache Xero credentials: {e}")
+
+
+def _derive_statement_search_hint(description: str) -> str:
+    """Prefer the shortest distinctive merchant token over the full statement line."""
+    raw = str(description or "").strip()
+    if not raw:
+        return ""
+
+    chunks = [chunk.strip() for chunk in re.split(r"[\s/|,:;()_-]+", raw) if chunk.strip()]
+    preferred: list[str] = []
+    for chunk in chunks:
+        normalized = re.sub(r"[^a-z0-9.]+", "", chunk.lower())
+        if not normalized or normalized in _GENERIC_STATEMENT_TOKENS:
+            continue
+        if normalized.isdigit():
+            continue
+        preferred.append(chunk)
+
+    if preferred:
+        first = preferred[0]
+        compact = re.sub(r"[^a-z0-9]+", "", first.lower())
+        if compact.endswith("ai") and compact != "ai":
+            return compact[:-2]
+        return compact or first.lower()
+
+    fallback = re.sub(r"[^a-z0-9]+", " ", raw.lower()).strip()
+    return (fallback.split()[0] if fallback else "").strip()
 
 
 async def load_prompts_from_db(db) -> Dict[str, str]:
@@ -125,6 +172,7 @@ async def get_bookkeeper_prompt_async(step_name: str, task_data: Dict[str, Any])
                 else ""
             ),
         }
+        variables["statement_search_hint"] = _derive_statement_search_hint(variables.get("description") or "")
 
         if not prompt_content:
             raise RuntimeError(
@@ -195,11 +243,13 @@ def _enforce_prompt_guardrails(step_name: str, rendered_prompt: str, variables: 
 - Use reconciled-list navigation only as fallback evidence when immediate line-level confirmation is not available.
 """
         if step_name == "bank_reconciliation_paid_match" or str(variables.get("published_paid_match_ready") or "").strip().lower() in {"true", "1", "yes"}:
+            search_hint = str(variables.get("statement_search_hint") or "").strip()
             deterministic_hint += """
 
 == API-PUBLISHED PAID BILL HANDOFF (MANDATORY) ==
 - This bill has already been created in Xero and marked paid by the API path.
 - Treat the green matched payment row as the target record, not as a discovery hint.
+- Start queue search with the shortest distinctive merchant token from the statement description, not the full sentence.
 - Stay on the Match tab for the target statement line.
 - If the exact matched payment row is visible and the OK button is visible, click OK immediately.
 - Once OK is clicked, stop the run after the first clear inline confirmation. Do not navigate elsewhere to keep browsing.
@@ -208,6 +258,8 @@ def _enforce_prompt_guardrails(step_name: str, rendered_prompt: str, variables: 
 - Do NOT open or rely on Find & Match for this path unless no exact matched payment row is present.
 - Use Find & Match only as fallback when the paid bill match is not already present.
 """
+            if search_hint:
+                deterministic_hint += f"- Preferred first search query for this line: `{search_hint}`.\n"
 
     resume_hint = ""
     if step_name in {"bank_reconciliation", "bank_reconciliation_paid_match"}:

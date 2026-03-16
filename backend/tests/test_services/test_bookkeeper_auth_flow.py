@@ -14,7 +14,7 @@ if "supabase" not in sys.modules:
     sys.modules["supabase"] = supabase_stub
 
 from app.services.bookkeeper_browser_agent import BookkeeperBrowserAgent
-from app.services.bookkeeper_prompts import _enforce_prompt_guardrails
+from app.services.bookkeeper_prompts import _derive_statement_search_hint, _enforce_prompt_guardrails
 from app.services.bookkeeper_worker import (
     _classify_blocked_reason,
     _compute_context_quality,
@@ -96,6 +96,7 @@ def test_paid_match_prompt_contract_forbids_create_form_entry():
             "auth_state": "authenticated",
             "allow_login": "false",
             "published_paid_match_ready": "true",
+            "statement_search_hint": "claude",
         },
     )
 
@@ -103,6 +104,11 @@ def test_paid_match_prompt_contract_forbids_create_form_entry():
     assert "Do NOT type into account code, contact, description, tax, or create-form fields" in prompt
     assert "Do NOT switch to Create unless no exact paid match row exists" in prompt
     assert "Do NOT open or rely on Find & Match" in prompt
+    assert "Preferred first search query for this line: `claude`." in prompt
+
+
+def test_paid_match_search_hint_prefers_short_distinctive_merchant_token():
+    assert _derive_statement_search_hint("Claude.ai Subscription San Francisco Usa") == "claude"
 
 
 def test_paid_match_step_selected_after_publish_and_payment():

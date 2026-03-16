@@ -123,11 +123,12 @@
 
     == REQUIRED WORKFLOW ==
     1. Open the Mettle bank reconciliation queue.
-    2. Use the reconcile queue search box to narrow the visible statement lines using the statement description / merchant text first.
-    3. Confirm the single target statement row by amount and date.
-    4. Stay on the Match tab for that row.
-    5. If the green matched payment row is visible for the target, click OK immediately.
-    6. Wait only long enough to observe the line disappear or the queue count change, then stop immediately and return.
+    2. Use the reconcile queue search box to narrow the visible statement lines using the shortest distinctive merchant token from the statement description first.
+    {{#if statement_search_hint}}3. For this line, preferred first search query: {{statement_search_hint}}.{{/if}}
+    4. Confirm the single target statement row by amount and date.
+    5. Stay on the Match tab for that row.
+    6. If the green matched payment row is visible for the target, click OK immediately.
+    7. Wait only long enough to observe the line disappear or the queue count change, then stop immediately and return.
 
     == HARD RULES ==
     - Do NOT switch to Create while the target statement row is visible.
