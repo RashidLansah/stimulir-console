@@ -460,6 +460,7 @@ export function ChatThreadScreen() {
   const compactWidth = windowWidth <= 440;
   const shortHeight = windowHeight <= 760;
   const compactUi = compactWidth || shortHeight;
+  const horizontalPad = compactUi ? spacing.md : spacing.lg;
   const topChevronSize = compactUi ? 12 : 14;
   const toolbarIconSize = compactUi ? 18 : 20;
 
@@ -539,6 +540,105 @@ export function ChatThreadScreen() {
     return tools;
   }, [isWorkerAccessible, routeDomain]);
   const allowedToolSet = useMemo(() => new Set<ToolTag>(toolsIntended.map(canonicalizeToolTag)), [toolsIntended]);
+  const threadContentStyle = useMemo(
+    () => ({
+      paddingHorizontal: horizontalPad,
+      paddingTop: spacing.xs,
+      paddingBottom: 214,
+    }),
+    [horizontalPad]
+  );
+  const messageBlockStyle = useMemo(
+    () => ({
+      minHeight: compactUi ? 88 : 101.5,
+      paddingHorizontal: compactUi ? spacing.md : 24,
+      paddingTop: compactUi ? spacing.lg : 24,
+      paddingBottom: compactUi ? spacing.lg : 24,
+    }),
+    [compactUi]
+  );
+  const assistantMessageBlockStyle = useMemo(
+    () => ({
+      minHeight: compactUi ? 136 : 160,
+    }),
+    [compactUi]
+  );
+  const markdownStyles = useMemo(
+    () => ({
+      body: {
+        color: colors.foreground,
+        fontSize: compactUi ? 15 : 16,
+        lineHeight: compactUi ? 24 : 26,
+        letterSpacing: -0.08,
+      },
+      heading1: { color: colors.foreground, fontSize: compactUi ? 21 : 24, lineHeight: compactUi ? 29 : 32, fontWeight: '700' as const },
+      heading2: { color: colors.foreground, fontSize: compactUi ? 19 : 21, lineHeight: compactUi ? 27 : 30, fontWeight: '700' as const },
+      heading3: { color: colors.foreground, fontSize: compactUi ? 17 : 18, lineHeight: compactUi ? 24 : 26, fontWeight: '700' as const },
+      paragraph: { color: colors.foreground, fontSize: compactUi ? 15 : 16, lineHeight: compactUi ? 24 : 26, letterSpacing: -0.08 },
+      bullet_list: { marginTop: 4, marginBottom: 8 },
+      ordered_list: { marginTop: 4, marginBottom: 8 },
+      list_item: { color: colors.foreground, fontSize: compactUi ? 15 : 16, lineHeight: compactUi ? 22 : 24 },
+      strong: { color: colors.foreground, fontWeight: '700' as const },
+      em: { color: colors.foreground },
+      blockquote: {
+        borderLeftWidth: 3,
+        borderLeftColor: colors.border,
+        color: colors.mutedForeground,
+        paddingLeft: 10,
+        marginVertical: 6,
+      },
+      code_inline: {
+        backgroundColor: colors.secondary,
+        color: colors.foreground,
+        borderRadius: 8,
+        paddingHorizontal: 6,
+        paddingVertical: 2,
+      },
+      code_block: {
+        backgroundColor: colors.secondary,
+        borderColor: colors.border,
+        borderWidth: 1,
+        borderRadius: 12,
+        padding: compactUi ? 8 : 10,
+        color: colors.foreground,
+      },
+      fence: {
+        backgroundColor: colors.secondary,
+        borderColor: colors.border,
+        borderWidth: 1,
+        borderRadius: 12,
+        padding: compactUi ? 8 : 10,
+        color: colors.foreground,
+      },
+      hr: {
+        backgroundColor: colors.border,
+        height: 1,
+        marginVertical: 10,
+      },
+      table: {
+        borderWidth: 1,
+        borderColor: colors.border,
+        width: '100%' as const,
+        alignSelf: 'stretch' as const,
+      },
+      th: {
+        borderWidth: 1,
+        borderColor: colors.border,
+        backgroundColor: colors.secondary,
+        color: colors.foreground,
+        paddingHorizontal: compactUi ? 4 : 6,
+        paddingVertical: compactUi ? 3 : 4,
+      },
+      td: {
+        borderWidth: 1,
+        borderColor: colors.border,
+        color: colors.foreground,
+        paddingHorizontal: compactUi ? 4 : 6,
+        paddingVertical: compactUi ? 3 : 4,
+      },
+    }),
+    [compactUi]
+  );
 
   useEffect(() => {
     const allowed = new Set<ToolTag>(toolsIntended);
@@ -1245,7 +1345,7 @@ export function ChatThreadScreen() {
             ref={(node) => {
               scrollRef.current = node;
             }}
-            contentContainerStyle={styles.thread}
+            contentContainerStyle={threadContentStyle}
             onContentSizeChange={() => scrollRef.current?.scrollToEnd({ animated: true })}
           >
             {messages.map((msg, index) => {
@@ -1282,7 +1382,15 @@ export function ChatThreadScreen() {
                   )
                 : [];
               return (
-                <View key={msg.id} style={[styles.msgBlock, isAssistant && styles.msgBlockAlt]}>
+                <View
+                  key={msg.id}
+                  style={[
+                    styles.msgBlock,
+                    messageBlockStyle,
+                    isAssistant && styles.msgBlockAlt,
+                    isAssistant && assistantMessageBlockStyle,
+                  ]}
+                >
                   <View style={[styles.msgAvatar, isAssistant && styles.msgAvatarAssistant]}>
                     {isAssistant ? (
                       <Icon name="zap" size={14} color="#c79e7a" />
@@ -1313,7 +1421,7 @@ export function ChatThreadScreen() {
                     {msg.content ? (
                       isAssistant ? (
                         <View style={styles.msgMarkdownWrap}>
-                          <Markdown style={chatMarkdownStyles}>{msg.content}</Markdown>
+                          <Markdown style={markdownStyles}>{msg.content}</Markdown>
                         </View>
                       ) : (
                         <Text style={styles.msgText}>{msg.content}</Text>

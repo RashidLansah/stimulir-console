@@ -13,7 +13,7 @@ const STATUS_DOT_CLASS: Record<string, string> = {
   pending: 'bg-yellow-500',
   approved: 'bg-green-500',
   rejected: 'bg-red-500',
-  needs_context: 'bg-blue-500',
+  needs_context: 'bg-primary',
 };
 
 export interface DesktopNavbarStatusPill {
@@ -29,12 +29,14 @@ export interface DesktopNavbarStatusPill {
 export function DesktopNavbarIdentity({
   monthKey,
   density,
+  hideSubtitle = false,
 }: {
   monthKey: string;
   density: DesktopHeaderDensity;
+  hideSubtitle?: boolean;
 }) {
   return (
-    <div className={cn('flex min-w-0 shrink-0 items-center', density === 'dense' ? 'gap-2' : density === 'compact' ? 'gap-2.5' : 'gap-3')}>
+    <div className={cn('flex min-w-0 shrink items-center', density === 'dense' ? 'gap-1.5' : density === 'compact' ? 'gap-2' : 'gap-3')}>
       <div
         className={cn(
           'flex items-center justify-center bg-card shadow-sm ring-1 ring-border',
@@ -43,7 +45,7 @@ export function DesktopNavbarIdentity({
       >
         <StimulirLogo size={density === 'dense' ? 18 : 22} />
       </div>
-      <BusinessSwitcher variant="header" subtitle={monthKey} density={density} />
+      <BusinessSwitcher variant="header" subtitle={monthKey} density={density} hideSubtitle={hideSubtitle} />
     </div>
   );
 }
@@ -98,23 +100,23 @@ export function DesktopNavbarActionStrip({
   const iconButtonClass = cn(
     'inline-flex items-center justify-center border border-border bg-card text-foreground transition-colors hover:bg-secondary/60 disabled:opacity-50',
     density === 'dense'
-      ? 'h-8 w-8 rounded-lg'
+      ? 'h-7 w-7 rounded-lg'
       : density === 'compact'
         ? 'h-9 w-9 rounded-xl'
         : 'h-10 w-10 rounded-xl'
   );
   const pillClass =
     density === 'dense'
-      ? 'rounded-full border px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap transition-colors'
+      ? 'rounded-full border px-1 py-0.5 text-[10px] font-medium whitespace-nowrap transition-colors'
       : density === 'compact'
-        ? 'rounded-full border px-2 py-0.5 text-[10px] font-medium whitespace-nowrap transition-colors'
+        ? 'rounded-full border px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap transition-colors'
         : 'rounded-full border px-2.5 py-1 text-[11px] font-medium whitespace-nowrap transition-colors';
 
   return (
     <div
       className={cn(
-        'flex min-w-0 shrink-0 items-center justify-end overflow-visible',
-        density === 'dense' ? 'gap-1.5' : density === 'compact' ? 'gap-2' : 'gap-2',
+        'flex min-w-0 shrink items-center justify-end overflow-visible',
+        density === 'dense' ? 'gap-1' : density === 'compact' ? 'gap-1.5' : 'gap-2',
         allowWrap ? 'flex-wrap' : 'flex-nowrap'
       )}
     >

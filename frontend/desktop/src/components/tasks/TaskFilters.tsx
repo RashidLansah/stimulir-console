@@ -49,7 +49,11 @@ const STATUS_OPTIONS = [
   { value: 'pending', label: 'Pending', color: 'bg-yellow-100 text-yellow-800 border-yellow-200' },
   { value: 'approved', label: 'Approved', color: 'bg-green-100 text-green-800 border-green-200' },
   { value: 'rejected', label: 'Rejected', color: 'bg-red-100 text-red-800 border-red-200' },
-  { value: 'needs_context', label: 'Needs Context', color: 'bg-blue-100 text-blue-800 border-blue-200' },
+  {
+    value: 'needs_context',
+    label: 'Needs Context',
+    color: 'bg-[hsl(var(--accent,28_30%_95%))] text-primary border-primary/30',
+  },
 ];
 
 const TYPE_OPTIONS = [

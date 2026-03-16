@@ -4,12 +4,12 @@ import secrets
 from dataclasses import dataclass
 from datetime import datetime
 from types import SimpleNamespace
-from typing import Any, Awaitable, Callable, Dict, Iterable, Literal, Optional
+from typing import Any, Awaitable, Callable, Iterable, Literal
 from uuid import UUID
 
 from fastapi import HTTPException, Request
 from fastapi.encoders import jsonable_encoder
-from sqlalchemy import and_, func, select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1 import billing as billing_api
@@ -29,9 +29,7 @@ from app.models.agent_actions import AgentAction, ActionStatus
 from app.models.capability_invocation import CapabilityInvocation
 from app.models.context import ContextRequest, ContextRequestStatus
 from app.models.growth import DemandSignal, GrowthLead, PipelineStage
-from app.models.notification import Notification
 from app.models.task import Task, TaskStatus
-from app.models.user import User
 from app.services.audit_mode import infer_task_audit_domain
 
 CapabilityKind = Literal["query", "action", "ui"]
@@ -1375,17 +1373,19 @@ async def _handle_approve_task(
     **_: Any,
 ) -> dict[str, Any]:
     task = await _get_task_in_scope(db=db, task_id=args.get("taskId"), authorized_scope=authorized_scope)
-    raw_user_id = str(current_user.get("id") or "").strip()
-    task.status = TaskStatus.APPROVED.value
-    task.verified_at = datetime.utcnow()
-    try:
-        task.verified_by = UUID(raw_user_id) if raw_user_id else None
-    except Exception:
-        task.verified_by = None
-    await db.flush()
+    response = await tasks_api.update_task(
+        task_id=task.id,
+        task_update=tasks_api.TaskUpdate(
+            status=TaskStatus.APPROVED.value,
+            verified_at=datetime.utcnow(),
+        ),
+        db=db,
+        current_user=current_user,
+    )
+    task_payload = response.model_dump() if hasattr(response, "model_dump") else _task_payload(response)
     return {
         "success": True,
-        "data": {"task": _task_payload(task)},
+        "data": {"task": task_payload},
         "uiActions": [_refresh("tasks", "task_detail"), _toast("success", f"Approved: {task.summary or 'task'}")],
     }
 
@@ -1399,17 +1399,19 @@ async def _handle_reject_task(
     **_: Any,
 ) -> dict[str, Any]:
     task = await _get_task_in_scope(db=db, task_id=args.get("taskId"), authorized_scope=authorized_scope)
-    raw_user_id = str(current_user.get("id") or "").strip()
-    task.status = TaskStatus.REJECTED.value
-    task.verified_at = datetime.utcnow()
-    try:
-        task.verified_by = UUID(raw_user_id) if raw_user_id else None
-    except Exception:
-        task.verified_by = None
-    await db.flush()
+    response = await tasks_api.update_task(
+        task_id=task.id,
+        task_update=tasks_api.TaskUpdate(
+            status=TaskStatus.REJECTED.value,
+            verified_at=datetime.utcnow(),
+        ),
+        db=db,
+        current_user=current_user,
+    )
+    task_payload = response.model_dump() if hasattr(response, "model_dump") else _task_payload(response)
     return {
         "success": True,
-        "data": {"task": _task_payload(task)},
+        "data": {"task": task_payload},
         "uiActions": [_refresh("tasks", "task_detail"), _toast("success", f"Rejected: {task.summary or 'task'}")],
     }
 

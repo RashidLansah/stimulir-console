@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 
 export type DesktopHeaderDensity = 'roomy' | 'compact' | 'dense';
+export type DesktopMonthLabelMode = 'full' | 'short' | 'initial' | 'icon';
 
 interface DesktopHeaderLayout {
   density: DesktopHeaderDensity;
@@ -9,6 +10,10 @@ interface DesktopHeaderLayout {
   allowWrap: boolean;
   compactStatusPills: boolean;
   iconOnlyFilters: boolean;
+  hideIdentitySubtitle: boolean;
+  monthLabelMode: DesktopMonthLabelMode;
+  iconOnlyPrimaryModes: boolean;
+  iconOnlyGovernModes: boolean;
   width: number;
 }
 
@@ -29,21 +34,30 @@ export function useDesktopHeaderLayout(mode: 'chat' | 'govern'): DesktopHeaderLa
     return () => window.removeEventListener('resize', update);
   }, []);
 
-  const compactBreakpoint = mode === 'chat' ? 1700 : 1640;
-  const denseBreakpoint = mode === 'chat' ? 1460 : 1400;
-  const separatorsBreakpoint = mode === 'chat' ? 1560 : 1520;
+  const compactBreakpoint = mode === 'chat' ? 1780 : 1740;
+  const denseBreakpoint = mode === 'chat' ? 1520 : 1480;
+  const separatorsBreakpoint = mode === 'chat' ? 1420 : 1380;
 
   let density: DesktopHeaderDensity = 'roomy';
   if (width < compactBreakpoint) density = 'compact';
   if (width < denseBreakpoint) density = 'dense';
 
+  let monthLabelMode: DesktopMonthLabelMode = 'full';
+  if (width < 1480) monthLabelMode = 'short';
+  if (width < 1280) monthLabelMode = 'initial';
+  if (width < 1080) monthLabelMode = 'icon';
+
   return {
     density,
     isStacked: false,
     showSeparators: width >= separatorsBreakpoint,
-    allowWrap: width < 1120,
-    compactStatusPills: width < 1600,
-    iconOnlyFilters: width < 1500,
+    allowWrap: width < 520,
+    compactStatusPills: width < 1220,
+    iconOnlyFilters: width < 980,
+    hideIdentitySubtitle: width < 1400,
+    monthLabelMode,
+    iconOnlyPrimaryModes: width < 1160,
+    iconOnlyGovernModes: width < 1360,
     width,
   };
 }

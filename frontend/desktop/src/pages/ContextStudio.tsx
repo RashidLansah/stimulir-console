@@ -550,7 +550,7 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
     () => readLastGovernViewMode(opsDomain, activeProfile?.id) || getDefaultGovernViewMode(opsDomain),
     [activeProfile?.id, opsDomain]
   );
-  const headerGroupGapClass = headerLayout.density === 'dense' ? 'gap-1.5' : headerLayout.density === 'compact' ? 'gap-2' : 'gap-3';
+  const headerGroupGapClass = headerLayout.density === 'dense' ? 'gap-1' : headerLayout.density === 'compact' ? 'gap-1.5' : 'gap-3';
 
   const handleStartNewChatSession = useCallback(() => {
     const next = new URLSearchParams(searchParams);
@@ -842,19 +842,26 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
               : threadType === 'workspace'
                 ? `${monthKey} · Workspace chat`
                 : monthKey,
-          leftControls: <DesktopNavbarIdentity monthKey={monthKey} density={headerLayout.density} />,
+          leftControls: (
+            <DesktopNavbarIdentity
+              monthKey={monthKey}
+              density={headerLayout.density}
+              hideSubtitle={headerLayout.hideIdentitySubtitle}
+            />
+          ),
           headerDensity: headerLayout.density,
           chromeVariant: 'ops',
           rightControls: (
             <div
               className={cn(
-                'flex min-w-0 items-center justify-end overflow-visible pl-3',
+                'flex min-w-0 items-center justify-end overflow-visible',
+                headerLayout.density === 'dense' ? 'pl-1' : headerLayout.density === 'compact' ? 'pl-2' : 'pl-3',
                 headerLayout.allowWrap ? 'flex-wrap gap-y-2' : 'flex-nowrap',
                 headerGroupGapClass
               )}
             >
               {threadType !== 'setup' ? (
-                <MonthYearSelector density={headerLayout.density} />
+                <MonthYearSelector density={headerLayout.density} labelMode={headerLayout.monthLabelMode} />
               ) : null}
               {threadType !== 'setup' && headerLayout.showSeparators ? <div className="h-6 w-px bg-border" /> : null}
               <PrimaryModeSwitcher
@@ -862,6 +869,7 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
                 governDisabled={threadType === 'setup'}
                 onSelectMode={handleSelectPrimaryMode}
                 density={headerLayout.density}
+                iconOnly={headerLayout.iconOnlyPrimaryModes}
                 className="shrink-0"
               />
               <DesktopNavbarActionStrip

@@ -5,10 +5,40 @@ import { MobileOpsShell, type OpsDomain } from './MobileOpsShell';
 import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
 import { useBusiness } from '@/lib/business-context';
 import { traceLoad } from '@/lib/debug/load-trace';
+import { ErrorBoundary } from '@/components/errors/ErrorBoundary';
+
+const DESKTOP_SPLIT_RETRY_KEY = 'stimulir:desktop_split_view_retry:v1';
+
+function isDynamicImportFetchError(error: unknown): boolean {
+  const message = String((error as { message?: string } | null)?.message || error || '').toLowerCase();
+  return (
+    message.includes('failed to fetch dynamically imported module') ||
+    message.includes('importing a module script failed') ||
+    message.includes('chunkloaderror') ||
+    message.includes('loading chunk')
+  );
+}
 
 const DesktopSplitView = lazy(async () => {
-  const module = await import('@/pages/DesktopSplitView');
-  return { default: module.DesktopSplitView };
+  try {
+    const module = await import('@/pages/DesktopSplitView');
+    if (typeof window !== 'undefined') {
+      sessionStorage.removeItem(DESKTOP_SPLIT_RETRY_KEY);
+    }
+    return { default: module.DesktopSplitView };
+  } catch (error) {
+    if (typeof window !== 'undefined' && isDynamicImportFetchError(error)) {
+      const currentTarget = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+      const lastRetryTarget = sessionStorage.getItem(DESKTOP_SPLIT_RETRY_KEY);
+      if (lastRetryTarget !== currentTarget) {
+        sessionStorage.setItem(DESKTOP_SPLIT_RETRY_KEY, currentTarget);
+        window.location.reload();
+        return new Promise<never>(() => {});
+      }
+      sessionStorage.removeItem(DESKTOP_SPLIT_RETRY_KEY);
+    }
+    throw error;
+  }
 });
 
 type RouteRoot = 'ops' | 'mobile';
@@ -208,7 +238,9 @@ export function ResponsiveOpsRoute({
         </div>
       }
     >
-      <DesktopSplitView opsDomain={effectiveDomain} />
+      <ErrorBoundary name="Workspace">
+        <DesktopSplitView opsDomain={effectiveDomain} />
+      </ErrorBoundary>
     </Suspense>
   );
 }

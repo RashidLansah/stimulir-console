@@ -26,7 +26,7 @@ const HEADER_DENSITY_STYLES: Record<
     shell: string;
     title: string;
     subtitle: string;
-    textWidth: string;
+    controlWidth: string;
     chevron: string;
   }
 > = {
@@ -34,21 +34,21 @@ const HEADER_DENSITY_STYLES: Record<
     shell: 'gap-3 rounded-xl px-3 py-2',
     title: 'text-sm leading-tight',
     subtitle: 'text-[11px] leading-none',
-    textWidth: 'max-w-[228px]',
+    controlWidth: 'w-[clamp(7rem,11vw,11rem)]',
     chevron: 'h-4 w-4',
   },
   compact: {
     shell: 'gap-2 rounded-xl px-2.5 py-1.5',
     title: 'text-[13px] leading-tight',
     subtitle: 'text-[10px] leading-none',
-    textWidth: 'max-w-[180px]',
+    controlWidth: 'w-[clamp(5.75rem,9vw,8rem)]',
     chevron: 'h-3.5 w-3.5',
   },
   dense: {
-    shell: 'gap-1.5 rounded-lg px-2 py-1.25',
+    shell: 'gap-1 rounded-lg px-1.5 py-1',
     title: 'text-[12px] leading-tight',
     subtitle: 'text-[10px] leading-none',
-    textWidth: 'max-w-[150px]',
+    controlWidth: 'w-[clamp(4.5rem,7vw,6.25rem)]',
     chevron: 'h-3 w-3',
   },
 };
@@ -58,11 +58,13 @@ export function BusinessSwitcher({
   subtitle,
   mobileMode = 'dropdown',
   density = 'roomy',
+  hideSubtitle = false,
 }: {
   variant?: BusinessSwitcherVariant;
   subtitle?: string;
   mobileMode?: 'dropdown' | 'navigate';
   density?: DesktopHeaderDensity;
+  hideSubtitle?: boolean;
 }) {
   const { activeProfile, profiles, setActiveProfile, loading } = useBusiness();
   const [isOpen, setIsOpen] = useState(false);
@@ -198,7 +200,7 @@ export function BusinessSwitcher({
         className={cn(
           'group flex items-center transition-colors',
           isHeader
-            ? cn('border border-border bg-card hover:bg-secondary/60', headerStyles.shell)
+            ? cn('border border-border bg-card hover:bg-secondary/60', headerStyles.shell, headerStyles.controlWidth)
             : 'gap-2 rounded-lg border border-transparent px-2 py-1.5 hover:border-border hover:bg-secondary sm:gap-3 sm:px-3 sm:py-2'
         )}
       >
@@ -208,7 +210,7 @@ export function BusinessSwitcher({
           </div>
         ) : null}
 
-         <div className={cn('min-w-0 text-left', isHeader ? cn('block', headerStyles.textWidth) : 'hidden sm:block')}>
+         <div className={cn('min-w-0 flex-1 text-left', isHeader ? 'block' : 'hidden sm:block')}>
            <p
             className={cn(
               'truncate font-semibold text-foreground',
@@ -217,7 +219,7 @@ export function BusinessSwitcher({
            >
              {activeProfile?.name || 'Select Business'}
            </p>
-           {resolvedSubtitle ? (
+           {!hideSubtitle && resolvedSubtitle ? (
              <p
                className={cn(
                  'mt-1 truncate text-muted-foreground',

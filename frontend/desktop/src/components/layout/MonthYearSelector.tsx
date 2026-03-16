@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, Calendar, ChevronDown } from 'lucide-react';
-import type { DesktopHeaderDensity } from '@/lib/hooks/useDesktopHeaderLayout';
+import type { DesktopHeaderDensity, DesktopMonthLabelMode } from '@/lib/hooks/useDesktopHeaderLayout';
 import { useScopeStore } from '@/lib/stores/scope-store';
 import { cn } from '@/lib/utils';
 
@@ -26,7 +26,7 @@ const MONTH_SELECTOR_DENSITY_STYLES: Record<
     navButton: string;
     trigger: string;
     icon: string;
-    minWidth: string;
+    triggerWidth: string;
   }
 > = {
   roomy: {
@@ -34,35 +34,73 @@ const MONTH_SELECTOR_DENSITY_STYLES: Record<
     navButton: 'h-7 w-7 rounded-md',
     trigger: 'gap-2 rounded-md px-3 py-1 text-sm',
     icon: 'h-3.5 w-3.5',
-    minWidth: 'min-w-[126px]',
+    triggerWidth: 'w-[clamp(8rem,10vw,9.5rem)]',
   },
   compact: {
     container: 'gap-0.5 rounded-lg px-0.5 py-0.5',
     navButton: 'h-[26px] w-[26px] rounded-md',
-    trigger: 'gap-1.5 rounded-md px-2 py-1 text-[13px]',
+    trigger: 'gap-1 rounded-md px-1.5 py-1 text-[12px]',
     icon: 'h-3.5 w-3.5',
-    minWidth: 'min-w-[114px]',
+    triggerWidth: 'w-[clamp(6.5rem,8.5vw,7.5rem)]',
   },
   dense: {
     container: 'gap-0.5 rounded-lg px-0.5 py-0.5',
     navButton: 'h-6 w-6 rounded-md',
-    trigger: 'gap-1 rounded-md px-1.5 py-0.5 text-[12px]',
+    trigger: 'gap-1 rounded-md px-1 py-0.5 text-[11px]',
     icon: 'h-3 w-3',
-    minWidth: 'min-w-[104px]',
+    triggerWidth: 'w-[clamp(5.25rem,7vw,6.5rem)]',
   },
 };
 
-export function MonthYearSelector({ density = 'roomy' }: { density?: DesktopHeaderDensity }) {
+function getDefaultLabelMode(density: DesktopHeaderDensity): DesktopMonthLabelMode {
+  if (density === 'roomy') return 'full';
+  if (density === 'compact') return 'short';
+  return 'initial';
+}
+
+export function MonthYearSelector({
+  density = 'roomy',
+  labelMode,
+}: {
+  density?: DesktopHeaderDensity;
+  labelMode?: DesktopMonthLabelMode;
+}) {
   const { monthScope, setMonthScope } = useScopeStore();
   const [isPickerOpen, setIsPickerOpen] = useState(false);
   const [draftMonth, setDraftMonth] = useState(monthScope.month);
   const [draftYear, setDraftYear] = useState(monthScope.year);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const styles = MONTH_SELECTOR_DENSITY_STYLES[density];
+  const resolvedLabelMode = labelMode ?? getDefaultLabelMode(density);
 
   const label = useMemo(() => {
-    return `${MONTHS[monthScope.month - 1]} ${monthScope.year}`;
-  }, [monthScope.month, monthScope.year]);
+    const month = MONTHS[monthScope.month - 1];
+    if (resolvedLabelMode === 'full') return `${month} ${monthScope.year}`;
+    if (resolvedLabelMode === 'short') return `${month} ${String(monthScope.year).slice(-2)}`;
+    if (resolvedLabelMode === 'initial') return month[0];
+    return '';
+  }, [monthScope.month, monthScope.year, resolvedLabelMode]);
+
+  const triggerWidth = useMemo(() => {
+    if (resolvedLabelMode === 'icon') {
+      return density === 'dense' ? 'w-8' : density === 'compact' ? 'w-9' : 'w-10';
+    }
+    if (resolvedLabelMode === 'initial') {
+      return density === 'dense'
+        ? 'w-[clamp(3rem,4vw,3.5rem)]'
+        : density === 'compact'
+          ? 'w-[clamp(3.25rem,4.5vw,4rem)]'
+          : 'w-[clamp(3.75rem,5vw,4.5rem)]';
+    }
+    if (resolvedLabelMode === 'short') {
+      return density === 'dense'
+        ? 'w-[clamp(4.75rem,6vw,5.5rem)]'
+        : density === 'compact'
+          ? 'w-[clamp(5.25rem,7vw,6.25rem)]'
+          : 'w-[clamp(6rem,8vw,7rem)]';
+    }
+    return styles.triggerWidth;
+  }, [density, resolvedLabelMode, styles.triggerWidth]);
 
   const years = useMemo(() => {
     const current = new Date().getFullYear();
@@ -117,7 +155,10 @@ export function MonthYearSelector({ density = 'roomy' }: { density?: DesktopHead
   }, [isPickerOpen]);
 
   return (
-    <div ref={containerRef} className={cn('relative flex shrink-0 items-center border border-border bg-secondary/50', styles.container)}>
+    <div
+      ref={containerRef}
+      className={cn('relative flex shrink-0 items-center border border-border bg-secondary/50', styles.container)}
+    >
       <button
         type="button"
         onClick={() => shift(-1)}
@@ -129,11 +170,15 @@ export function MonthYearSelector({ density = 'roomy' }: { density?: DesktopHead
       <button
         type="button"
         onClick={openPicker}
-        className={cn('inline-flex items-center justify-center bg-card font-medium text-foreground hover:bg-secondary', styles.trigger, styles.minWidth)}
+        className={cn(
+          'inline-flex items-center justify-center bg-card font-medium text-foreground hover:bg-secondary',
+          styles.trigger,
+          triggerWidth
+        )}
         aria-label="Open month and year picker"
       >
         <Calendar className={cn('text-muted-foreground', styles.icon)} />
-        <span className="whitespace-nowrap">{label}</span>
+        {resolvedLabelMode !== 'icon' ? <span className="truncate">{label}</span> : null}
         <ChevronDown className={cn('text-muted-foreground', styles.icon)} />
       </button>
       <button

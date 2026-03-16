@@ -18,13 +18,13 @@ const SWITCHER_DENSITY_STYLES: Record<
   },
   compact: {
     frame: 'rounded-xl p-0.5',
-    button: 'gap-1.5 rounded-lg px-2 py-1.25 text-[13px]',
-    icon: 'h-4 w-4',
+    button: 'gap-1 rounded-lg px-1.5 py-1 text-[12px]',
+    icon: 'h-3.5 w-3.5',
   },
   dense: {
     frame: 'rounded-lg p-0.5',
-    button: 'gap-1 rounded-md px-1.5 py-1 text-[12px]',
-    icon: 'h-3.5 w-3.5',
+    button: 'gap-0.5 rounded-md px-1 py-0.75 text-[11px]',
+    icon: 'h-3 w-3',
   },
 };
 
@@ -33,12 +33,14 @@ export function PrimaryModeSwitcher({
   onSelectMode,
   governDisabled = false,
   density = 'roomy',
+  iconOnly = false,
   className,
 }: {
   activeMode: 'chat' | 'govern';
   onSelectMode: (mode: 'chat' | 'govern') => void;
   governDisabled?: boolean;
   density?: DesktopHeaderDensity;
+  iconOnly?: boolean;
   className?: string;
 }) {
   const styles = SWITCHER_DENSITY_STYLES[density];
@@ -50,14 +52,17 @@ export function PrimaryModeSwitcher({
         onClick={() => onSelectMode('chat')}
         className={cn(
           'inline-flex items-center whitespace-nowrap font-medium transition-colors',
+          iconOnly && 'justify-center px-2',
           styles.button,
           activeMode === 'chat'
             ? 'bg-accent text-foreground ring-1 ring-primary/25'
             : 'text-muted-foreground hover:bg-secondary/60 hover:text-foreground',
         )}
+        aria-label="Chat mode"
+        title="Chat mode"
       >
         <MessageSquareText className={styles.icon} />
-        <span>Chat</span>
+        {!iconOnly ? <span>Chat</span> : null}
       </button>
       <button
         type="button"
@@ -65,16 +70,18 @@ export function PrimaryModeSwitcher({
         onClick={() => onSelectMode('govern')}
         className={cn(
           'inline-flex items-center whitespace-nowrap font-medium transition-colors',
+          iconOnly && 'justify-center px-2',
           styles.button,
           activeMode === 'govern'
             ? 'bg-accent text-foreground ring-1 ring-primary/25'
             : 'text-muted-foreground hover:bg-secondary/60 hover:text-foreground',
           governDisabled && 'cursor-not-allowed opacity-45 hover:bg-transparent hover:text-muted-foreground',
         )}
-        title={governDisabled ? 'Finish setup to unlock Govern mode' : 'Open Govern mode'}
+        aria-label={governDisabled ? 'Finish setup to unlock Govern mode' : 'Govern mode'}
+        title={governDisabled ? 'Finish setup to unlock Govern mode' : 'Govern mode'}
       >
         <SlidersHorizontal className={styles.icon} />
-        <span>Govern</span>
+        {!iconOnly ? <span>Govern</span> : null}
       </button>
     </div>
   );
@@ -85,12 +92,14 @@ export function GovernSubmodeSwitcher({
   onSelectMode,
   allowSwipe = true,
   density = 'roomy',
+  iconOnly = false,
   className,
 }: {
   activeMode: GovernViewMode;
   onSelectMode: (mode: GovernViewMode) => void;
   allowSwipe?: boolean;
   density?: DesktopHeaderDensity;
+  iconOnly?: boolean;
   className?: string;
 }) {
   const styles = SWITCHER_DENSITY_STYLES[density];
@@ -103,14 +112,17 @@ export function GovernSubmodeSwitcher({
           onClick={() => onSelectMode('swipe')}
           className={cn(
             'inline-flex items-center whitespace-nowrap font-medium transition-colors',
+            iconOnly && 'justify-center px-2',
             styles.button,
             activeMode === 'swipe'
               ? 'bg-accent text-foreground ring-1 ring-primary/25'
               : 'text-muted-foreground hover:bg-secondary/60 hover:text-foreground',
           )}
+          aria-label="Swipe view"
+          title="Swipe view"
         >
           <Layers className={styles.icon} />
-          <span>Swipe</span>
+          {!iconOnly ? <span>Swipe</span> : null}
         </button>
       ) : null}
       <button
@@ -118,28 +130,34 @@ export function GovernSubmodeSwitcher({
         onClick={() => onSelectMode('list')}
         className={cn(
           'inline-flex items-center whitespace-nowrap font-medium transition-colors',
+          iconOnly && 'justify-center px-2',
           styles.button,
           activeMode === 'list'
             ? 'bg-accent text-foreground ring-1 ring-primary/25'
             : 'text-muted-foreground hover:bg-secondary/60 hover:text-foreground',
         )}
+        aria-label="List view"
+        title="List view"
       >
         <LayoutGrid className={styles.icon} />
-        <span>List</span>
+        {!iconOnly ? <span>List</span> : null}
       </button>
       <button
         type="button"
         onClick={() => onSelectMode('kanban')}
         className={cn(
           'inline-flex items-center whitespace-nowrap font-medium transition-colors',
+          iconOnly && 'justify-center px-2',
           styles.button,
           activeMode === 'kanban'
             ? 'bg-accent text-foreground ring-1 ring-primary/25'
             : 'text-muted-foreground hover:bg-secondary/60 hover:text-foreground',
         )}
+        aria-label="Board view"
+        title="Board view"
       >
         <KanbanSquare className={styles.icon} />
-        <span>Board</span>
+        {!iconOnly ? <span>Board</span> : null}
       </button>
     </div>
   );

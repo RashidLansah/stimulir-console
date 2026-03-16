@@ -869,7 +869,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
   const voiceModePending = Boolean(activeProfile?.id) && !voiceModeFeature && aiAccessLoading && !aiAccessData;
   const voiceModeVisible = voiceModeEnabled || voiceModePending;
   const voiceModePreview = Boolean(voiceModeFeature?.is_preview);
-  const headerGroupGapClass = headerLayout.density === 'dense' ? 'gap-1.5' : headerLayout.density === 'compact' ? 'gap-2' : 'gap-3';
+  const headerGroupGapClass = headerLayout.density === 'dense' ? 'gap-1' : headerLayout.density === 'compact' ? 'gap-1.5' : 'gap-3';
 
   useEffect(() => {
     // Ensure portals (e.g. LiveSessionModal) inherit the Finance Ops theme variables.
@@ -2835,17 +2835,18 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
         )}
       >
         <div className={cn('flex items-center', headerGroupGapClass)}>
-          <DesktopNavbarIdentity monthKey={monthKey} density={headerLayout.density} />
+          <DesktopNavbarIdentity monthKey={monthKey} density={headerLayout.density} hideSubtitle={headerLayout.hideIdentitySubtitle} />
 
           <div className="ml-auto min-w-0 overflow-visible">
             <div
               className={cn(
-                'flex min-w-0 items-center justify-end overflow-visible pl-3',
+                'flex min-w-0 items-center justify-end overflow-visible',
+                headerLayout.density === 'dense' ? 'pl-1' : headerLayout.density === 'compact' ? 'pl-2' : 'pl-3',
                 headerLayout.allowWrap ? 'flex-wrap gap-y-2' : 'flex-nowrap',
                 headerGroupGapClass
               )}
             >
-              <MonthYearSelector density={headerLayout.density} />
+              <MonthYearSelector density={headerLayout.density} labelMode={headerLayout.monthLabelMode} />
 
               {headerLayout.showSeparators ? <div className="h-6 w-px bg-border" /> : null}
 
@@ -2853,6 +2854,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
                 activeMode="govern"
                 onSelectMode={handleSelectPrimaryMode}
                 density={headerLayout.density}
+                iconOnly={headerLayout.iconOnlyPrimaryModes}
                 className="shrink-0"
               />
               <GovernSubmodeSwitcher
@@ -2860,6 +2862,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
                 onSelectMode={handleSelectGovernSubmode}
                 allowSwipe
                 density={headerLayout.density}
+                iconOnly={headerLayout.iconOnlyGovernModes}
                 className="shrink-0"
               />
               <DesktopNavbarActionStrip
