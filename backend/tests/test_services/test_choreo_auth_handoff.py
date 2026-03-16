@@ -20,6 +20,7 @@ from app.services.choreo_worker import (
     _extract_ingestion_auth_handoff_signal,
     _extract_research_auth_handoff_signal,
     _is_ingestion_retryable_infra_error,
+    _queued_ingestion_task_needs_local_rescue,
     _should_retry_ingestion_before_research,
     _infer_managed_auth_provider,
     _queued_task_queue_kind,
@@ -96,6 +97,30 @@ def test_shared_choreo_loader_registers_accounting_publish_function(monkeypatch)
     _ensure_shared_choreo_functions_loaded()
     function_ids = {definition.id for definition in choreo.registry.all_definitions()}
     assert "publish-reconciliation-to-accounting" in function_ids
+
+
+def test_queued_ingestion_task_needs_local_rescue_for_repeated_enqueue_without_run():
+    now = datetime(2026, 3, 16, 15, 31, 0)
+    extracted = {
+        "ingestion_enqueue_seq": 3,
+        "ingestion_last_enqueued_at": "2026-03-16T15:29:30",
+    }
+    assert _queued_ingestion_task_needs_local_rescue(extracted, now) is True
+
+
+def test_queued_ingestion_task_needs_local_rescue_ignores_research_lane_and_fresh_enqueues():
+    now = datetime(2026, 3, 16, 15, 31, 0)
+    research_extracted = {
+        "research_results": {"foo": "bar"},
+        "ingestion_enqueue_seq": 5,
+        "ingestion_last_enqueued_at": "2026-03-16T15:20:00",
+    }
+    fresh_extracted = {
+        "ingestion_enqueue_seq": 2,
+        "ingestion_last_enqueued_at": "2026-03-16T15:30:40",
+    }
+    assert _queued_ingestion_task_needs_local_rescue(research_extracted, now) is False
+    assert _queued_ingestion_task_needs_local_rescue(fresh_extracted, now) is False
 
 
 def test_is_ingestion_retryable_infra_error_detects_top_level_status():

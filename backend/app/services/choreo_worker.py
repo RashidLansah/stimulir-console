@@ -67,6 +67,20 @@ try:
 except (TypeError, ValueError):
     _ingestion_backoff_base_raw = 2.0
 INGESTION_RETRY_BACKOFF_BASE_SECONDS = max(0.0, _ingestion_backoff_base_raw)
+try:
+    _local_ingestion_rescue_min_enqueue_seq_raw = int(
+        getattr(settings, "INGESTION_LOCAL_RESCUE_MIN_ENQUEUE_SEQ", 2) or 2
+    )
+except (TypeError, ValueError):
+    _local_ingestion_rescue_min_enqueue_seq_raw = 2
+INGESTION_LOCAL_RESCUE_MIN_ENQUEUE_SEQ = max(2, _local_ingestion_rescue_min_enqueue_seq_raw)
+try:
+    _local_ingestion_rescue_grace_seconds_raw = int(
+        getattr(settings, "INGESTION_LOCAL_RESCUE_GRACE_SECONDS", 45) or 45
+    )
+except (TypeError, ValueError):
+    _local_ingestion_rescue_grace_seconds_raw = 45
+INGESTION_LOCAL_RESCUE_GRACE_SECONDS = max(15, _local_ingestion_rescue_grace_seconds_raw)
 
 STEP_TIMEOUTS = {
     "load-task": 30,
@@ -94,6 +108,7 @@ CHOREO_WORKER_RESTART_COUNT = 0
 CHOREO_WORKER_POLL_COUNT = 0
 CHOREO_WORKER_LAST_POLL: Optional[datetime] = None
 _DUPLICATE_ENQUEUE_DROPS = 0
+_LOCAL_INGESTION_RESCUE_TASKS: dict[str, asyncio.Task[Any]] = {}
 
 
 def _ensure_shared_choreo_functions_loaded() -> None:
@@ -203,6 +218,15 @@ def _active_ingestion_run_exists_clause(now: Optional[datetime] = None):
     )
 
 
+def _any_ingestion_run_exists_clause():
+    """SQL clause: true when the task has any ingestion run row at all."""
+    from sqlalchemy import exists, select
+
+    return exists(
+        select(IngestionRun.id).where(IngestionRun.task_id == Task.id)
+    )
+
+
 def _task_not_marked_skip_research_clause():
     from sqlalchemy import String, cast, func
 
@@ -236,6 +260,15 @@ async def _task_has_active_ingestion_run(db, task_id: UUID) -> bool:
                 ),
             )
         ).limit(1)
+    )
+    return result.scalar_one_or_none() is not None
+
+
+async def _task_has_any_ingestion_run(db, task_id: UUID) -> bool:
+    from sqlalchemy import select
+
+    result = await db.execute(
+        select(IngestionRun.id).where(IngestionRun.task_id == task_id).limit(1)
     )
     return result.scalar_one_or_none() is not None
 
@@ -3920,6 +3953,7 @@ async def _backfill_pending_tasks():
     LOW_CONFIDENCE_THRESHOLD = 50
 
     events_to_emit: list[tuple[str, str, str]] = []
+    local_rescue_tasks: list[tuple[str, str]] = []
 
     async with get_async_session() as db:
         now = datetime.utcnow()
@@ -4002,16 +4036,29 @@ async def _backfill_pending_tasks():
         if tasks:
             for task in tasks:
                 queue_kind = _queued_task_queue_kind(task.extracted_data)
+                has_any_run = await _task_has_any_ingestion_run(db, task.id)
+                if not has_any_run and _queued_ingestion_task_needs_local_rescue(task.extracted_data, now):
+                    local_rescue_tasks.append((str(task.id), str(task.business_profile_id)))
+                    continue
                 if _queued_task_needs_reenqueue(task.extracted_data, now, queue_kind=queue_kind):
                     events_to_emit.append((str(task.id), str(task.business_profile_id), queue_kind))
             logger.info(
-                "Startup backfill: queued candidates=%s events_to_emit=%s cooldown_seconds=%s",
+                "Startup backfill: queued candidates=%s events_to_emit=%s local_rescues=%s cooldown_seconds=%s",
                 len(tasks),
                 len(events_to_emit),
+                len(local_rescue_tasks),
                 RESEARCH_QUEUE_REENQUEUE_COOLDOWN_SECONDS,
             )
         else:
             logger.info("No pending low-confidence tasks to backfill")
+
+    for task_id, business_profile_id in local_rescue_tasks:
+        scheduled = _schedule_local_ingestion_rescue(task_id, business_profile_id)
+        if scheduled:
+            logger.warning(
+                "Startup backfill: started backend-local ingestion rescue for task %s",
+                task_id,
+            )
 
     for task_id, business_profile_id, queue_kind in events_to_emit:
         try:
@@ -4075,6 +4122,7 @@ async def _cleanup_tick_once() -> CleanupStats:
 
     promoted_events: list[tuple[str, str, str]] = []
     reenqueue_events: list[tuple[str, str, str]] = []
+    local_rescue_tasks: list[tuple[str, str]] = []
     leases_reset = 0
     exhausted_failed = 0
     events_emitted = 0
@@ -4212,8 +4260,17 @@ async def _cleanup_tick_once() -> CleanupStats:
             queued_rows = queued_result.all()
             for task_id, business_profile_id, extracted_data in queued_rows:
                 queue_kind = _queued_task_queue_kind(extracted_data)
+                has_any_run = await _task_has_any_ingestion_run(db, task_id)
+                if not has_any_run and _queued_ingestion_task_needs_local_rescue(extracted_data, now):
+                    local_rescue_tasks.append((str(task_id), str(business_profile_id)))
+                    continue
                 if _queued_task_needs_reenqueue(extracted_data, now, queue_kind=queue_kind):
                     reenqueue_events.append((str(task_id), str(business_profile_id), queue_kind))
+            if local_rescue_tasks:
+                logger.warning(
+                    "Lease cleanup: scheduling backend-local ingestion rescue for %s queued task(s)",
+                    len(local_rescue_tasks),
+                )
             if reenqueue_events:
                 logger.info(
                     "Lease cleanup: queued_reenqueue candidates=%s due=%s cooldown_seconds=%s",
@@ -4227,6 +4284,14 @@ async def _cleanup_tick_once() -> CleanupStats:
 
     # Send Choreo events outside the DB session so we don't hold a connection
     # while doing network I/O.
+    for task_id, business_profile_id in local_rescue_tasks:
+        scheduled = _schedule_local_ingestion_rescue(task_id, business_profile_id)
+        if scheduled:
+            logger.warning(
+                "Lease cleanup: started backend-local ingestion rescue for task %s",
+                task_id,
+            )
+
     seen_pairs: set[tuple[str, str, str]] = set()
     events_to_emit = promoted_events + reenqueue_events
     for task_id, business_profile_id, queue_kind in events_to_emit:
@@ -4468,6 +4533,106 @@ def _queued_task_queue_kind(extracted_data: Any) -> str:
         return "research"
 
     return "ingestion"
+
+
+def _queued_ingestion_task_needs_local_rescue(
+    extracted_data: Any,
+    now: datetime,
+    *,
+    min_enqueue_seq: int = INGESTION_LOCAL_RESCUE_MIN_ENQUEUE_SEQ,
+    grace_seconds: int = INGESTION_LOCAL_RESCUE_GRACE_SECONDS,
+) -> bool:
+    """Detect tasks stranded before any ingestion run is ever created.
+
+    This targets the specific failure mode where ingestion events are accepted,
+    queue metadata advances, but Choreo never materializes a runnable durable
+    run. Those tasks remain queued as:
+      status='leased' AND lease_id IS NULL AND attempt_count=0
+    and can be safely rescued through the backend-local pipeline.
+    """
+    if _queued_task_queue_kind(extracted_data) != "ingestion":
+        return False
+    seq = _coerce_enqueue_seq(
+        extracted_data.get("ingestion_enqueue_seq") if isinstance(extracted_data, dict) else None
+    )
+    if seq < max(1, int(min_enqueue_seq or 1)):
+        return False
+    last_enqueued_at = _parse_iso_datetime(
+        extracted_data.get("ingestion_last_enqueued_at") if isinstance(extracted_data, dict) else None
+    )
+    if not last_enqueued_at:
+        return False
+    return (now - last_enqueued_at).total_seconds() >= max(0, int(grace_seconds))
+
+
+class _LocalPipelineCtx:
+    def __init__(self, task_id: str, business_profile_id: str):
+        self.data = {
+            "task_id": str(task_id),
+            "business_profile_id": str(business_profile_id),
+            "triggered_at": datetime.utcnow().isoformat(),
+            "source": "backend_local_rescue",
+        }
+        self.run_id = f"local-rescue:{task_id}:{uuid.uuid4()}"
+
+
+class _LocalPipelineStep:
+    def __init__(self) -> None:
+        self._completed_steps: list[str] = []
+
+    async def run(self, step_id: str, func, timeout: Optional[float] = None):
+        async def _call():
+            result = func()
+            if asyncio.iscoroutine(result):
+                result = await result
+            return result
+
+        result = await asyncio.wait_for(_call(), timeout=timeout) if timeout else await _call()
+        self._completed_steps.append(step_id)
+        return result
+
+    def get_completed_steps(self) -> list[str]:
+        return list(self._completed_steps)
+
+
+async def _run_local_ingestion_rescue(task_id: str, business_profile_id: str) -> None:
+    logger.warning(
+        "Starting backend-local ingestion rescue for stranded task %s (business_profile_id=%s)",
+        task_id,
+        business_profile_id,
+    )
+    ctx = _LocalPipelineCtx(task_id, business_profile_id)
+    step = _LocalPipelineStep()
+    try:
+        result = await _run_bank_transaction_pipeline(ctx, step, trigger_kind="ingestion")
+        logger.info(
+            "Backend-local ingestion rescue completed for task %s outcome=%s steps=%s",
+            task_id,
+            (result or {}).get("outcome"),
+            step.get_completed_steps(),
+        )
+    except Exception as exc:
+        logger.warning(
+            "Backend-local ingestion rescue failed for task %s: %s",
+            task_id,
+            exc,
+        )
+
+
+def _schedule_local_ingestion_rescue(task_id: str, business_profile_id: str) -> bool:
+    existing = _LOCAL_INGESTION_RESCUE_TASKS.get(task_id)
+    if existing and not existing.done():
+        return False
+
+    async def _runner() -> None:
+        try:
+            await _run_local_ingestion_rescue(task_id, business_profile_id)
+        finally:
+            _LOCAL_INGESTION_RESCUE_TASKS.pop(task_id, None)
+
+    task = asyncio.create_task(_runner(), name=f"ingestion-rescue:{task_id}")
+    _LOCAL_INGESTION_RESCUE_TASKS[task_id] = task
+    return True
 
 
 async def _next_enqueue_seq(*, db, task_uuid: UUID, queue_kind: str) -> int:
