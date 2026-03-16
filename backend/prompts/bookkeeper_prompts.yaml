@@ -1,6 +1,6 @@
 # Bookkeeper prompts for Xero automation
 # These prompts are synced to database on startup via PromptManager
-# 
+#
 # Structure:
 # - key: Unique identifier (prefix with bookkeeper_)
 # - name: Human-readable name
@@ -107,18 +107,59 @@
       "notes": "Any observations about the reconciliation"
     }
 
+- key: bookkeeper_bank_reconciliation_paid_match
+  name: Bank Reconciliation Paid Match
+  prompt_type: bookkeeper
+  label: production
+  content: |
+    Reconcile a bank transaction in Xero for the "Mettle" account where the bill has already been published and paid by the API.
+
+    == TRANSACTION TO RECONCILE ==
+    - Vendor/Payee: {{vendor_name}}
+    - Amount: {{currency}} {{amount}}
+    - Date: {{transaction_date}}
+    - Statement Description: {{description}}
+    {{#if invoice_reference}}- Reference: {{invoice_reference}}{{/if}}
+
+    == REQUIRED WORKFLOW ==
+    1. Open the Mettle bank reconciliation queue.
+    2. Use the reconcile queue search box to narrow the visible statement lines using the statement description / merchant text first.
+    3. Confirm the single target statement row by amount and date.
+    4. Stay on the Match tab for that row.
+    5. If the green matched payment row is visible for the target, click OK immediately.
+    6. Wait only long enough to observe the line disappear or the queue count change, then stop immediately and return.
+
+    == HARD RULES ==
+    - Do NOT switch to Create while the target statement row is visible.
+    - Do NOT type into account code, contact, description, tax, or create-form fields on this path.
+    - Do NOT use Find & Match unless no exact matched payment row is present after narrowing the queue.
+    - Once OK is clicked, do not keep browsing to other pages or tabs.
+    - Reconcile exactly one target line, then stop.
+
+    Return JSON only:
+    {
+      "reconciled": true/false,
+      "method": "match|already_reconciled",
+      "vendor_entered": "the vendor name you selected if visible",
+      "amount_reconciled": "the exact amount that was reconciled",
+      "provider_transaction_id": "transaction id or reference if visible",
+      "verification_method": "line_disappeared|ui_reconciled_badge|reconciled_list|already_reconciled",
+      "xero_transaction_url": "URL after reconciliation if visible",
+      "notes": "Only the relevant observations for this one line"
+    }
+
 - key: bookkeeper_aged_receivables
   name: Aged Receivables Check
   prompt_type: bookkeeper
   label: development
   content: |
     Check Aged Receivables Summary in Xero.
-    
+
     Steps:
     1. Navigate to Reports → Aged Receivables Summary
     2. Review overdue invoices (30, 60, 90+ days)
     3. Note any significant changes from previous period
-    
+
     Return JSON only:
     {
       "reviewed": true/false,
@@ -132,12 +173,12 @@
   label: development
   content: |
     Check Aged Payables Summary in Xero.
-    
+
     Steps:
     1. Navigate to Reports → Aged Payables Summary
     2. Review overdue bills (30, 60, 90+ days)
     3. Note any significant changes from previous period
-    
+
     Return JSON only:
     {
       "reviewed": true/false,
@@ -151,12 +192,12 @@
   label: development
   content: |
     Review Account Transactions for VAT compliance in Xero.
-    
+
     Steps:
     1. Navigate to Accounting → Advanced → Account Transactions
     2. Filter for VAT-related transactions
     3. Verify VAT codes are correctly applied
-    
+
     Return JSON only:
     {
       "reviewed": true/false,
@@ -170,12 +211,12 @@
   label: development
   content: |
     Check Trial Balance for PAYE/Wages reconciliation in Xero.
-    
+
     Steps:
     1. Navigate to Reports → Trial Balance
     2. Review Payroll Liability accounts (PAYE, NI, Pension)
     3. Verify wages expense matches payroll reports
-    
+
     Return JSON only:
     {
       "reviewed": true/false,
@@ -190,13 +231,13 @@
   label: development
   content: |
     Final Trial Balance and Balance Sheet review for month-end in Xero.
-    
+
     Steps:
     1. Navigate to Reports → Balance Sheet
     2. Review key accounts: Assets, Liabilities, Equity
     3. Check for unusual balances or missing reconciliations
     4. Verify retained earnings
-    
+
     Return JSON only:
     {
       "reviewed": true/false,

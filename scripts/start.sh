@@ -835,10 +835,9 @@ start_backend() {
     kill_stale_processes
 
     if [ -z "${APP_ROLE:-}" ]; then
-        export APP_ROLE="${STIMULIR_BACKEND_APP_ROLE:-api}"
-        if [ "${APP_ROLE}" = "api" ]; then
-            log_info "Defaulting APP_ROLE=api for local startup to keep the backend HTTP server responsive"
-            log_info "Set STIMULIR_BACKEND_APP_ROLE=all if you explicitly want the backend container to co-host worker loops"
+        export APP_ROLE="${STIMULIR_BACKEND_APP_ROLE:-all}"
+        if [ "${APP_ROLE}" = "all" ]; then
+            log_info "Defaulting APP_ROLE=all for local startup so backend co-hosts API and worker loops"
         else
             log_info "Defaulting APP_ROLE=${APP_ROLE} from STIMULIR_BACKEND_APP_ROLE"
         fi

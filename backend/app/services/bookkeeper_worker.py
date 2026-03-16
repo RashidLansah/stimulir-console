@@ -13,18 +13,24 @@ Flow:
 3. Worker leases task → executes Xero automation via HTTP API → marks as 'approved' or 'failed'
 """
 import asyncio
+import json
 import logging
+import os
+import re
 import uuid
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 from uuid import UUID
 
+import httpx
+from cryptography.fernet import Fernet, InvalidToken
 from sqlalchemy import select
 
 from app.core.config import settings
 from app.core.database import get_async_session
 from app.models.integration import IntegrationConnection
 from app.models.task import Task, TaskStatus, TaskType
+from app.models.tool_connections import AccountingToolConnection
 from app.services import durable_sessions as ds
 from app.services.choreo_runtime import choreo
 from app.services.storage_state import normalize_cookies_for_playwright
@@ -468,6 +474,450 @@ def _evaluate_api_reconciliation_rows(
     }
 
 
+def _coerce_invoice_rows(payload: Any) -> list[Dict[str, Any]]:
+    if isinstance(payload, list):
+        return [row for row in payload if isinstance(row, dict)]
+
+    if isinstance(payload, dict):
+        for key in ("Invoices", "invoices", "items", "data", "results"):
+            candidate = payload.get(key)
+            if isinstance(candidate, list):
+                return [row for row in candidate if isinstance(row, dict)]
+            if isinstance(candidate, dict):
+                for nested_key in ("Invoices", "invoices", "items", "data", "results"):
+                    nested = candidate.get(nested_key)
+                    if isinstance(nested, list):
+                        return [row for row in nested if isinstance(row, dict)]
+
+    return []
+
+
+def _extract_invoice_id(value: Any) -> Optional[str]:
+    normalized = _normalize_tx_id(value)
+    return normalized
+
+
+def _extract_invoice_number(row: Dict[str, Any]) -> Optional[str]:
+    candidates = (
+        row.get("InvoiceNumber"),
+        row.get("invoice_number"),
+        row.get("invoiceNumber"),
+    )
+    raw = row.get("raw")
+    if isinstance(raw, dict):
+        candidates = (*candidates, raw.get("InvoiceNumber"), raw.get("invoice_number"))
+    for candidate in candidates:
+        text = _to_text(candidate)
+        if text:
+            return text
+    return None
+
+
+def _extract_invoice_reference(row: Dict[str, Any]) -> Optional[str]:
+    candidates = (
+        row.get("Reference"),
+        row.get("reference"),
+    )
+    raw = row.get("raw")
+    if isinstance(raw, dict):
+        candidates = (*candidates, raw.get("Reference"), raw.get("reference"))
+    for candidate in candidates:
+        text = _to_text(candidate)
+        if text:
+            return text
+    return None
+
+
+def _extract_invoice_contact_name(row: Dict[str, Any]) -> Optional[str]:
+    contact = row.get("Contact")
+    if isinstance(contact, dict):
+        name = _to_text(contact.get("Name") or contact.get("name"))
+        if name:
+            return name
+    raw = row.get("raw")
+    if isinstance(raw, dict):
+        raw_contact = raw.get("Contact")
+        if isinstance(raw_contact, dict):
+            name = _to_text(raw_contact.get("Name") or raw_contact.get("name"))
+            if name:
+                return name
+    return None
+
+
+def _coerce_payment_rows(payload: Any) -> list[Dict[str, Any]]:
+    if isinstance(payload, list):
+        return [row for row in payload if isinstance(row, dict)]
+    if isinstance(payload, dict):
+        for key in ("Payments", "payments", "items", "data", "results"):
+            candidate = payload.get(key)
+            if isinstance(candidate, list):
+                return [row for row in candidate if isinstance(row, dict)]
+            if isinstance(candidate, dict):
+                for nested_key in ("Payments", "payments", "items", "data", "results"):
+                    nested = candidate.get(nested_key)
+                    if isinstance(nested, list):
+                        return [row for row in nested if isinstance(row, dict)]
+    return []
+
+
+def _extract_payment_id(row: Dict[str, Any]) -> Optional[str]:
+    candidates = (
+        row.get("PaymentID"),
+        row.get("payment_id"),
+        row.get("paymentId"),
+        row.get("provider_record_id"),
+        row.get("id"),
+    )
+    raw = row.get("raw")
+    if isinstance(raw, dict):
+        candidates = (*candidates, raw.get("PaymentID"), raw.get("payment_id"), raw.get("id"))
+    for candidate in candidates:
+        normalized = _normalize_tx_id(candidate)
+        if normalized:
+            return normalized
+    return None
+
+
+def _extract_payment_status(row: Dict[str, Any]) -> str:
+    status = _to_text(row.get("Status") or row.get("status"))
+    if status:
+        return status.upper()
+    raw = row.get("raw")
+    if isinstance(raw, dict):
+        status = _to_text(raw.get("Status") or raw.get("status"))
+        if status:
+            return status.upper()
+    return ""
+
+
+def _extract_payment_reconciled_flag(row: Dict[str, Any]) -> Optional[bool]:
+    for key in ("IsReconciled", "is_reconciled", "isReconciled", "reconciled"):
+        parsed = _normalize_bool(row.get(key))
+        if parsed is not None:
+            return parsed
+    raw = row.get("raw")
+    if isinstance(raw, dict):
+        for key in ("IsReconciled", "is_reconciled", "isReconciled", "reconciled"):
+            parsed = _normalize_bool(raw.get(key))
+            if parsed is not None:
+                return parsed
+    return None
+
+
+def _extract_payment_amount(row: Dict[str, Any]) -> Optional[float]:
+    candidates = (row.get("Amount"), row.get("amount"))
+    raw = row.get("raw")
+    if isinstance(raw, dict):
+        candidates = (*candidates, raw.get("Amount"), raw.get("amount"))
+    for candidate in candidates:
+        try:
+            if candidate is None:
+                continue
+            return float(candidate)
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def _extract_payment_date_value(row: Dict[str, Any]) -> Optional[datetime]:
+    def _parse(value: Any) -> Optional[datetime]:
+        if isinstance(value, datetime):
+            return value
+        text = _to_text(value)
+        if not text:
+            return None
+        match = re.search(r"/Date\((\d+)", text)
+        if match:
+            try:
+                return datetime.utcfromtimestamp(int(match.group(1)) / 1000.0)
+            except Exception:
+                return None
+        try:
+            return datetime.fromisoformat(text.replace("Z", "+00:00")).replace(tzinfo=None)
+        except Exception:
+            return None
+
+    candidates = (
+        row.get("UpdatedDateUTC"),
+        row.get("updated_at"),
+        row.get("Date"),
+        row.get("date"),
+    )
+    raw = row.get("raw")
+    if isinstance(raw, dict):
+        candidates = (*candidates, raw.get("UpdatedDateUTC"), raw.get("Date"))
+    for candidate in candidates:
+        parsed = _parse(candidate)
+        if parsed is not None:
+            return parsed
+    return None
+
+
+def _normalize_match_text(value: Any) -> str:
+    return "".join(ch for ch in _to_text(value).lower() if ch.isalnum())
+
+
+def _payment_matches_invoice_context(row: Dict[str, Any], context: Dict[str, Any]) -> bool:
+    invoice_id = _extract_invoice_id(context.get("invoice_id"))
+    invoice_number = _to_text(context.get("invoice_number"))
+    reference = _to_text(context.get("reference"))
+    vendor = _to_text(context.get("vendor"))
+    expected_amount = context.get("amount")
+
+    row_amount = _extract_payment_amount(row)
+    if expected_amount is not None and row_amount is not None:
+        if abs(float(expected_amount) - float(row_amount)) > 0.01:
+            return False
+
+    if invoice_id:
+        nested_invoice = row.get("Invoice")
+        nested_invoice_id = None
+        if isinstance(nested_invoice, dict):
+            nested_invoice_id = _extract_invoice_id(nested_invoice.get("InvoiceID") or nested_invoice.get("invoice_id"))
+        raw = row.get("raw")
+        if nested_invoice_id is None and isinstance(raw, dict):
+            raw_invoice = raw.get("Invoice")
+            if isinstance(raw_invoice, dict):
+                nested_invoice_id = _extract_invoice_id(raw_invoice.get("InvoiceID") or raw_invoice.get("invoice_id"))
+        if nested_invoice_id:
+            return nested_invoice_id == invoice_id
+
+    nested_invoice = row.get("Invoice")
+    row_invoice_number = None
+    row_reference = None
+    row_vendor = None
+    if isinstance(nested_invoice, dict):
+        row_invoice_number = _to_text(nested_invoice.get("InvoiceNumber") or nested_invoice.get("invoice_number"))
+        row_reference = _to_text(nested_invoice.get("Reference") or nested_invoice.get("reference"))
+        contact = nested_invoice.get("Contact")
+        if isinstance(contact, dict):
+            row_vendor = _to_text(contact.get("Name") or contact.get("name"))
+    raw = row.get("raw")
+    if isinstance(raw, dict):
+        raw_invoice = raw.get("Invoice")
+        if isinstance(raw_invoice, dict):
+            row_invoice_number = row_invoice_number or _to_text(raw_invoice.get("InvoiceNumber") or raw_invoice.get("invoice_number"))
+            row_reference = row_reference or _to_text(raw_invoice.get("Reference") or raw_invoice.get("reference"))
+            contact = raw_invoice.get("Contact")
+            if isinstance(contact, dict):
+                row_vendor = row_vendor or _to_text(contact.get("Name") or contact.get("name"))
+
+    if invoice_number and row_invoice_number and row_invoice_number == invoice_number:
+        return True
+    if reference and row_reference and _normalize_match_text(row_reference) == _normalize_match_text(reference):
+        return True
+    if vendor and row_vendor and _normalize_match_text(row_vendor) == _normalize_match_text(vendor):
+        return True
+    return not any((invoice_number, reference, vendor))
+
+
+def _evaluate_live_xero_payment_rows(
+    context: Dict[str, Any],
+    rows: list[Dict[str, Any]],
+) -> Dict[str, Any]:
+    filtered: list[Dict[str, Any]] = []
+    for row in rows:
+        if _extract_payment_status(row) == "DELETED":
+            continue
+        if _payment_matches_invoice_context(row, context):
+            filtered.append(row)
+
+    if not filtered:
+        return {
+            "verified": False,
+            "matched": False,
+            "reconciled": None,
+            "reason": "live_payment_not_found",
+            "matched_payment_id": None,
+        }
+
+    filtered.sort(key=lambda row: _extract_payment_date_value(row) or datetime.min, reverse=True)
+    latest = filtered[0]
+    reconciled = _extract_payment_reconciled_flag(latest)
+    matched_payment_id = _extract_payment_id(latest)
+    payment_status = _extract_payment_status(latest) or None
+
+    if reconciled is True:
+        return {
+            "verified": True,
+            "matched": True,
+            "reconciled": True,
+            "reason": "live_payment_is_reconciled",
+            "matched_payment_id": matched_payment_id,
+            "payment_status": payment_status,
+        }
+    if reconciled is False:
+        return {
+            "verified": False,
+            "matched": True,
+            "reconciled": False,
+            "reason": "live_payment_not_reconciled",
+            "matched_payment_id": matched_payment_id,
+            "payment_status": payment_status,
+        }
+    return {
+        "verified": False,
+        "matched": True,
+        "reconciled": None,
+        "reason": "live_payment_reconcile_flag_missing",
+        "matched_payment_id": matched_payment_id,
+        "payment_status": payment_status,
+    }
+
+
+def _extract_live_invoice_context(
+    task_data: Dict[str, Any],
+    reconciliation_result: Dict[str, Any],
+) -> Dict[str, Any]:
+    extracted = task_data.get("extracted_data")
+    extracted = extracted if isinstance(extracted, dict) else {}
+    accounting_publish = extracted.get("accounting_publish")
+    accounting_publish = accounting_publish if isinstance(accounting_publish, dict) else {}
+    payment_meta = accounting_publish.get("payment")
+    payment_meta = payment_meta if isinstance(payment_meta, dict) else {}
+
+    amount = extracted.get("amount")
+    try:
+        amount = float(amount) if amount is not None else None
+    except (TypeError, ValueError):
+        amount = None
+
+    return {
+        "invoice_id": _to_text(
+            accounting_publish.get("provider_record_id")
+            or reconciliation_result.get("provider_record_id")
+            or reconciliation_result.get("invoice_id")
+        )
+        or None,
+        "invoice_number": _to_text(
+            extracted.get("invoice_number")
+            or extracted.get("invoice_id")
+            or accounting_publish.get("invoice_number")
+        )
+        or None,
+        "reference": _to_text(extracted.get("reference") or accounting_publish.get("reference")) or None,
+        "vendor": _to_text(
+            extracted.get("contact_name")
+            or extracted.get("vendor_name")
+            or extracted.get("vendor")
+            or extracted.get("payee")
+        )
+        or None,
+        "amount": amount,
+        "stored_payment_id": _to_text(payment_meta.get("provider_record_id")) or None,
+    }
+
+
+def _load_accountingcli_token_key() -> str:
+    return _to_text(
+        getattr(settings, "ACCOUNTINGCLI_TOKEN_ENCRYPTION_KEY", "")
+        or os.getenv("ACCOUNTINGCLI_TOKEN_ENCRYPTION_KEY", "")
+    )
+
+
+def _decrypt_accounting_tool_token(encrypted_token: str) -> Dict[str, Any]:
+    key = _load_accountingcli_token_key()
+    if not key:
+        raise RuntimeError("ACCOUNTINGCLI_TOKEN_ENCRYPTION_KEY is not configured")
+    if not encrypted_token:
+        raise RuntimeError("missing encrypted accounting tool token")
+    try:
+        plaintext = Fernet(key.encode()).decrypt(encrypted_token.encode()).decode()
+    except InvalidToken as exc:
+        raise RuntimeError("failed to decrypt accounting tool token") from exc
+    payload = json.loads(plaintext)
+    if not isinstance(payload, dict):
+        raise RuntimeError("accounting tool token payload is invalid")
+    return payload
+
+
+async def _load_xero_tool_connection(
+    *,
+    business_profile_id: str,
+    owner_user_id: str,
+) -> Optional[AccountingToolConnection]:
+    async with get_async_session() as db:
+        result = await db.execute(
+            select(AccountingToolConnection)
+            .where(
+                AccountingToolConnection.business_profile_id == business_profile_id,
+                AccountingToolConnection.user_id == owner_user_id,
+                AccountingToolConnection.provider == "xero",
+            )
+            .order_by(AccountingToolConnection.updated_at.desc())
+        )
+        return result.scalars().first()
+
+
+async def _fetch_live_xero_invoice(
+    *,
+    business_profile_id: str,
+    owner_user_id: str,
+    invoice_id: str,
+) -> Dict[str, Any]:
+    connection = await _load_xero_tool_connection(
+        business_profile_id=business_profile_id,
+        owner_user_id=owner_user_id,
+    )
+    if not connection:
+        return {
+            "available": False,
+            "applicable": True,
+            "verified": False,
+            "reason": "missing_tool_connection",
+        }
+
+    token_payload = _decrypt_accounting_tool_token(str(connection.token_encrypted or ""))
+    access_token = _to_text(
+        token_payload.get("access_token")
+        or token_payload.get("accessToken")
+        or token_payload.get("token")
+    )
+    tenant_id = _to_text(connection.tenant_id or token_payload.get("tenant_id") or token_payload.get("tenantId"))
+    if not access_token:
+        return {
+            "available": False,
+            "applicable": True,
+            "verified": False,
+            "reason": "missing_access_token",
+        }
+    if not tenant_id:
+        return {
+            "available": False,
+            "applicable": True,
+            "verified": False,
+            "reason": "missing_tenant_id",
+        }
+
+    url = f"https://api.xero.com/api.xro/2.0/Invoices/{invoice_id}"
+    headers = {
+        "Authorization": f"Bearer {access_token}",
+        "Xero-tenant-id": tenant_id,
+        "Accept": "application/json",
+    }
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        response = await client.get(url, headers=headers)
+        if response.is_error:
+            detail = (response.text or "").strip()
+            return {
+                "available": False,
+                "applicable": True,
+                "verified": False,
+                "reason": "live_invoice_fetch_failed",
+                "http_status": response.status_code,
+                "error": detail[:500],
+            }
+        payload = response.json()
+        rows = _coerce_invoice_rows(payload)
+        return {
+            "available": True,
+            "applicable": True,
+            "verified": False,
+            "reason": "live_invoice_fetched",
+            "rows": rows,
+        }
+
+
 async def _verify_reconciliation_via_api(
     task_data: Dict[str, Any],
     reconciliation_result: Dict[str, Any],
@@ -481,47 +931,137 @@ async def _verify_reconciliation_via_api(
         return {"available": False, "applicable": False, "verified": False, "reason": "provider_not_supported"}
     if not business_profile_id or not owner_user_id:
         return {"available": False, "applicable": False, "verified": False, "reason": "missing_connection_context"}
-    if not target_transaction_id:
-        return {"available": False, "applicable": False, "verified": False, "reason": "missing_transaction_id"}
 
-    try:
-        from app.services.tool_runtime.accounting_adapter import AccountingToolAdapter
-        from app.services.tool_runtime.base import ToolIntent
+    live_invoice_context = _extract_live_invoice_context(task_data, reconciliation_result)
+    live_invoice_id = _to_text(live_invoice_context.get("invoice_id")) or None
+    live_invoice_verification: Optional[Dict[str, Any]] = None
 
-        adapter = AccountingToolAdapter()
-        args: Dict[str, Any] = {
-            "business_profile_id": business_profile_id,
-            "provider": "xero",
-        }
-        since = _derive_bank_tx_since(task_data)
-        if since:
-            args["since"] = since
+    if live_invoice_id:
+        try:
+            live_invoice_response = await _fetch_live_xero_invoice(
+                business_profile_id=business_profile_id,
+                owner_user_id=owner_user_id,
+                invoice_id=live_invoice_id,
+            )
+            if bool(live_invoice_response.get("available")):
+                invoice_rows = _coerce_invoice_rows(live_invoice_response.get("rows"))
+                matched_invoice = None
+                target_invoice_id = _extract_invoice_id(live_invoice_id)
+                for row in invoice_rows:
+                    row_invoice_id = _extract_invoice_id(
+                        row.get("InvoiceID")
+                        or row.get("invoice_id")
+                        or row.get("id")
+                    )
+                    if target_invoice_id and row_invoice_id == target_invoice_id:
+                        matched_invoice = row
+                        break
+                if matched_invoice is None and invoice_rows:
+                    matched_invoice = invoice_rows[0]
 
-        response = await adapter.execute(
-            ToolIntent(tool="accounting", operation="list_bank_transactions", args=args),
-            actor_user_id=owner_user_id,
-        )
-        rows = _coerce_bank_transaction_rows(response.get("result"))
-        verdict = _evaluate_api_reconciliation_rows(target_transaction_id, rows)
+                if matched_invoice is not None:
+                    payment_rows = _coerce_payment_rows(matched_invoice.get("Payments"))
+                    live_invoice_verification = {
+                        "available": True,
+                        "applicable": True,
+                        "provider": "xero",
+                        "invoice_id": live_invoice_id,
+                        "invoice_number": _extract_invoice_number(matched_invoice),
+                        "invoice_reference": _extract_invoice_reference(matched_invoice),
+                        "invoice_contact_name": _extract_invoice_contact_name(matched_invoice),
+                        "payments_scanned": len(payment_rows),
+                        **_evaluate_live_xero_payment_rows(live_invoice_context, payment_rows),
+                    }
+                else:
+                    live_invoice_verification = {
+                        "available": True,
+                        "applicable": True,
+                        "verified": False,
+                        "provider": "xero",
+                        "invoice_id": live_invoice_id,
+                        "reason": "live_invoice_not_found",
+                    }
+            else:
+                live_invoice_verification = {
+                    "provider": "xero",
+                    "invoice_id": live_invoice_id,
+                    **{k: v for k, v in live_invoice_response.items() if k != "rows"},
+                }
+        except Exception as exc:
+            live_invoice_verification = {
+                "available": False,
+                "applicable": True,
+                "verified": False,
+                "provider": "xero",
+                "invoice_id": live_invoice_id,
+                "reason": "live_invoice_verification_unavailable",
+                "error": str(exc)[:500],
+            }
+
+        if live_invoice_verification and live_invoice_verification.get("verified"):
+            return {
+                "target_transaction_id": target_transaction_id,
+                **live_invoice_verification,
+            }
+
+    bank_tx_verification: Optional[Dict[str, Any]] = None
+    if target_transaction_id:
+        try:
+            from app.services.tool_runtime.accounting_adapter import AccountingToolAdapter
+            from app.services.tool_runtime.base import ToolIntent
+
+            adapter = AccountingToolAdapter()
+            args: Dict[str, Any] = {
+                "business_profile_id": business_profile_id,
+                "provider": "xero",
+            }
+            since = _derive_bank_tx_since(task_data)
+            if since:
+                args["since"] = since
+
+            response = await adapter.execute(
+                ToolIntent(tool="accounting", operation="list_bank_transactions", args=args),
+                actor_user_id=owner_user_id,
+            )
+            rows = _coerce_bank_transaction_rows(response.get("result"))
+            verdict = _evaluate_api_reconciliation_rows(target_transaction_id, rows)
+            bank_tx_verification = {
+                "available": True,
+                "applicable": True,
+                "target_transaction_id": target_transaction_id,
+                "provider": "xero",
+                "rows_scanned": len(rows),
+                "since": since,
+                **verdict,
+            }
+        except Exception as exc:
+            bank_tx_verification = {
+                "available": False,
+                "applicable": True,
+                "verified": False,
+                "reason": "api_verification_unavailable",
+                "target_transaction_id": target_transaction_id,
+                "provider": "xero",
+                "error": str(exc)[:500],
+            }
+        if bank_tx_verification.get("verified"):
+            return bank_tx_verification
+
+    if live_invoice_verification is not None:
         return {
-            "available": True,
-            "applicable": True,
             "target_transaction_id": target_transaction_id,
-            "provider": "xero",
-            "rows_scanned": len(rows),
-            "since": since,
-            **verdict,
+            **live_invoice_verification,
         }
-    except Exception as exc:
-        return {
-            "available": False,
-            "applicable": True,
-            "verified": False,
-            "reason": "api_verification_unavailable",
-            "target_transaction_id": target_transaction_id,
-            "provider": "xero",
-            "error": str(exc)[:500],
-        }
+    if bank_tx_verification is not None:
+        return bank_tx_verification
+    return {
+        "available": False,
+        "applicable": False,
+        "verified": False,
+        "provider": "xero",
+        "target_transaction_id": target_transaction_id,
+        "reason": "missing_transaction_id" if not target_transaction_id else "missing_invoice_context",
+    }
 
 
 def _compute_context_quality(
@@ -2032,9 +2572,6 @@ async def _execute_browser_step(task_data: Dict[str, Any], step_name: str) -> Di
             if step_name == "bank_reconciliation_paid_match"
             else "standard"
         )
-        expected["provider_record_id"] = _to_text(accounting_publish.get("provider_record_id")) or None
-        expected["payment_record_id"] = _to_text(payment_meta.get("provider_record_id")) or None
-        expected["payment_status"] = _to_text(payment_meta.get("status")).lower() or None
         selected_model = _select_bookkeeper_retry_model(task_data, phase="execute")
 
         execute_timeout_s = float(
@@ -2497,16 +3034,12 @@ def _summarize_evidence(evidence: Dict[str, Any]) -> Dict[str, Any]:
         "reconcile_count_after": evidence.get("reconcile_count_after"),
         "statement_line_disappeared": evidence.get("statement_line_disappeared"),
         "clicked_ok_confirmed": evidence.get("clicked_ok_confirmed"),
-        "deterministic_ok_clicked": evidence.get("deterministic_ok_clicked"),
         "inline_reconcile_confirmed": evidence.get("inline_reconcile_confirmed"),
-        "deterministic_ok_match_strategy": evidence.get("deterministic_ok_match_strategy"),
         "reconciled_list_url": evidence.get("reconciled_list_url"),
         "verified_in_reconciled_list": evidence.get("verified_in_reconciled_list"),
         "verified_amount": evidence.get("verified_amount"),
         "verified_vendor": evidence.get("verified_vendor"),
         "verified_reference": evidence.get("verified_reference"),
-        "matched_statement_visible": evidence.get("matched_statement_visible"),
-        "ok_button_visible": evidence.get("ok_button_visible"),
         "policy_login_xero_observed": evidence.get("policy_login_xero_observed"),
         "policy_urls": (evidence.get("policy_urls") or [])[:3] if isinstance(evidence.get("policy_urls"), list) else None,
     }

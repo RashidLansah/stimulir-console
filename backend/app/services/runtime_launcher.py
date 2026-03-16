@@ -38,6 +38,7 @@ STRICT_REQUIRED_PROMPT_KEYS = {
     "calendar_event_search",
     "bookkeeper_xero_login",
     "bookkeeper_bank_reconciliation",
+    "bookkeeper_bank_reconciliation_paid_match",
 }
 
 

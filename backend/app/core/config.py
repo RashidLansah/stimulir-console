@@ -78,6 +78,7 @@ class Settings(BaseSettings):
 
     ACCOUNTINGCLI_URL: str = "http://accountingcli:8000"
     ACCOUNTINGCLI_INTERNAL_API_KEY: str = ""
+    ACCOUNTINGCLI_TOKEN_ENCRYPTION_KEY: str = ""
 
     DOCCLI_URL: str = "http://doccli:8000"
     DOCCLI_INTERNAL_API_KEY: str = ""

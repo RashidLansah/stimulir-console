@@ -102,6 +102,7 @@ def test_paid_match_prompt_contract_forbids_create_form_entry():
     assert "If the exact matched payment row is visible and the OK button is visible, click OK immediately." in prompt
     assert "Do NOT type into account code, contact, description, tax, or create-form fields" in prompt
     assert "Do NOT switch to Create unless no exact paid match row exists" in prompt
+    assert "Do NOT open or rely on Find & Match" in prompt
 
 
 def test_paid_match_step_selected_after_publish_and_payment():

@@ -66,13 +66,6 @@ async def get_bookkeeper_prompt_async(step_name: str, task_data: Dict[str, Any])
 
         prompt_key = f"bookkeeper_{step_name}"
         prompt_content = _PROMPTS_CACHE.get(prompt_key)
-        if not prompt_content and step_name == "bank_reconciliation_paid_match":
-            prompt_content = _PROMPTS_CACHE.get("bookkeeper_bank_reconciliation")
-
-        if not prompt_content:
-            raise RuntimeError(
-                f"Missing required prompt '{prompt_key}' in PromptManager for bookkeeper step '{step_name}'."
-            )
 
         extracted_data = task_data.get("extracted_data", {})
         research = extracted_data.get("research_results", {})
@@ -133,8 +126,12 @@ async def get_bookkeeper_prompt_async(step_name: str, task_data: Dict[str, Any])
             ),
         }
 
-        logger.debug(f"Rendering prompt for {step_name} with xero_email={_XERO_LOGIN_EMAIL[:5]}... has_stored_cookies={variables.get('has_stored_cookies', 'NOT_SET')}")
+        if not prompt_content:
+            raise RuntimeError(
+                f"Missing required prompt '{prompt_key}' in PromptManager for bookkeeper step '{step_name}'."
+            )
 
+        logger.debug(f"Rendering prompt for {step_name} with xero_email={_XERO_LOGIN_EMAIL[:5]}... has_stored_cookies={variables.get('has_stored_cookies', 'NOT_SET')}")
         rendered = _render_template(prompt_content, variables)
         return _enforce_prompt_guardrails(step_name, rendered, variables)
 
@@ -189,7 +186,7 @@ def _enforce_prompt_guardrails(step_name: str, rendered_prompt: str, variables: 
 == RECONCILIATION COMPLETION CONTRACT (MANDATORY) ==
 - Goal: reconcile exactly one target statement line, then stop.
 - If the target line already shows reconciled/completed state, return success with `reconciled=true` and reason `already_reconciled`.
-- After clicking OK/Reconcile on the target line, do not continue broad exploratory browsing.
+- After clicking OK/Reconcile on the target line, do not continue broad exploratory browsing. Stop immediately after the first clear inline confirmation.
 - Return structured output fields when available:
   - `reconciled` (boolean)
   - `provider_transaction_id` (string; transaction ID / reference if visible)
@@ -205,6 +202,7 @@ def _enforce_prompt_guardrails(step_name: str, rendered_prompt: str, variables: 
 - Treat the green matched payment row as the target record, not as a discovery hint.
 - Stay on the Match tab for the target statement line.
 - If the exact matched payment row is visible and the OK button is visible, click OK immediately.
+- Once OK is clicked, stop the run after the first clear inline confirmation. Do not navigate elsewhere to keep browsing.
 - Do NOT type into account code, contact, description, tax, or create-form fields while the green matched payment row is visible.
 - Do NOT switch to Create unless no exact paid match row exists for the target statement line.
 - Do NOT open or rely on Find & Match for this path unless no exact matched payment row is present.
