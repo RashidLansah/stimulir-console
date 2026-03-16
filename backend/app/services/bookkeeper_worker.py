@@ -181,6 +181,16 @@ def _classify_blocked_reason(text: str) -> str:
     if "credentials not configured" in lowered or "missing_credentials" in lowered:
         return "missing_credentials"
     if (
+        "auth probe exceeded" in lowered
+        or "browserstartevent" in lowered
+        or "interrupted any processing of 1 child events" in lowered
+        or "cannot connect to browser service" in lowered
+        or "browser service unhealthy" in lowered
+        or "infra_unavailable" in lowered
+        or "probe_http_" in lowered
+    ):
+        return "infra_unavailable"
+    if (
         "failed to parse structured output from model response" in lowered
         or "validation errors for actionmodelunion" in lowered
         or "invalid model output format" in lowered
@@ -805,6 +815,26 @@ async def bookkeep_reconciliation(ctx, step):
             reconciliation_result["blocked_reason"] = ""
             reconciliation_result["reauth_handoff_required"] = False
 
+        no_browser_trajectory = not bool(history) and not bool(evidence)
+        if (
+            blocked_reason in {"", "unknown", "timeout"}
+            and auth_state == "authenticated"
+            and not explicit_login_observed
+            and no_browser_trajectory
+        ):
+            blocked_reason = "infra_unavailable"
+            reconciliation_result["blocked_reason"] = blocked_reason
+            original_error = str(reconciliation_result.get("error") or "browser produced no usable trajectory")
+            if not original_error.lower().startswith("infra_unavailable:"):
+                reconciliation_result["error"] = f"infra_unavailable: {original_error}"
+            await _emit_trace(task_id, ds.DurableSessionEventTypes.RECONCILIATION_GATE_FAILED, {
+                "reason": "infra_zero_trajectory",
+                "blocked_reason": blocked_reason,
+                "auth_state": auth_state,
+                "probe_final_url": probe_final_url or None,
+                "final_url": evidence_final_url or None,
+            })
+
         if blocked_reason in AUTH_WALL_BLOCK_REASONS:
             # Persist resume cursor even on auth-wall exits (useful after takeover).
             await _store_bookkeeper_resume_cursor(
@@ -1072,10 +1102,11 @@ async def bookkeep_reconciliation(ctx, step):
         logger.error(f"Bookkeeper processing failed for task {task_id}: {e}")
         error_text = str(e)
         blocked_reason = _classify_blocked_reason(error_text)
+        infra_failure = blocked_reason == "infra_unavailable"
 
         # Track repeated failures and escalate after 3 attempts
         attempt_count = task_data.get("attempt_count", 1)
-        if attempt_count >= 3:
+        if attempt_count >= 3 and not infra_failure:
             await _emit_trace(task_id, ds.DurableSessionEventTypes.GRADUATION_FAILED, {
                 "outcome": "escalated",
                 "reason": "repeated_agent_completion_failure",
@@ -1090,7 +1121,7 @@ async def bookkeep_reconciliation(ctx, step):
             "error": error_text[:500],
             "blocked_reason": blocked_reason,
             "attempt_count": attempt_count,
-            "retryable": attempt_count < 3,
+            "retryable": True if infra_failure else attempt_count < 3,
         })
         await _fail_task(task_id, error_text)
         raise
@@ -1697,8 +1728,8 @@ async def _execute_browser_step(task_data: Dict[str, Any], step_name: str) -> Di
             except asyncio.TimeoutError:
                 return {
                     "success": False,
-                    "blocked_reason": "timeout",
-                    "error": f"timeout: auth probe exceeded {probe_timeout_s}s",
+                    "blocked_reason": "infra_unavailable",
+                    "error": f"infra_unavailable: auth probe exceeded {probe_timeout_s}s",
                 }
             probe_authenticated = bool(probe.get("authenticated"))
             probe_final_url = probe.get("final_url")
@@ -2716,6 +2747,10 @@ async def _fail_task(task_id: str, error: str) -> None:
         infra_error = any(
             s in lowered_error
             for s in (
+                "infra_unavailable",
+                "auth probe exceeded",
+                "browserstartevent",
+                "interrupted any processing of 1 child events",
                 "cannot connect to browser service",
                 "browser service unhealthy",
                 "name or service not known",

@@ -50,6 +50,46 @@ class BookkeeperBrowserAgent:
             self._service_url = settings.BOOKKEEPER_BROWSER_SERVICE_URL or "http://bookkeeper-browser-service:8888"
         return self._service_url.rstrip("/")
 
+    def _should_apply_paid_match_warmup(
+        self,
+        *,
+        expected: Dict[str, Any] | None,
+        auth_state: str,
+        attempt_index: int,
+    ) -> bool:
+        expected = expected or {}
+        return (
+            attempt_index == 0
+            and auth_state == "authenticated"
+            and bool(expected.get("published_paid_match_ready"))
+            and str(expected.get("reconciliation_mode") or "").strip().lower() == "paid_match_ok"
+        )
+
+    def _should_retry_zero_trajectory(
+        self,
+        *,
+        formatted: Dict[str, Any],
+        expected: Dict[str, Any] | None,
+        attempt_index: int,
+    ) -> bool:
+        expected = expected or {}
+        if attempt_index >= self._max_retries:
+            return False
+        if formatted.get("success"):
+            return False
+        if not bool(expected.get("published_paid_match_ready")):
+            return False
+        if str(expected.get("reconciliation_mode") or "").strip().lower() != "paid_match_ok":
+            return False
+        history = formatted.get("history") or []
+        evidence = formatted.get("evidence") or {}
+        blocked_reason = str(formatted.get("blocked_reason") or "").strip().lower()
+        return (
+            len(history) == 0
+            and not bool(evidence)
+            and blocked_reason in {"", "unknown", "timeout", "infra_unavailable"}
+        )
+
     async def execute(
         self,
         task: str,
@@ -86,6 +126,16 @@ class BookkeeperBrowserAgent:
 
         for attempt in range(self._max_retries + 1):
             try:
+                if self._should_apply_paid_match_warmup(
+                    expected=expected,
+                    auth_state=auth_state,
+                    attempt_index=attempt,
+                ):
+                    warmup_seconds = float(getattr(settings, "BOOKKEEPER_PAID_MATCH_WARMUP_SECONDS", 3.0) or 3.0)
+                    if warmup_seconds > 0:
+                        logger.info("Applying paid-match warm-up for %ss before browser execute", warmup_seconds)
+                        await asyncio.sleep(warmup_seconds)
+
                 # Xero reconciliation can legitimately take >5 minutes when the UI is slow.
                 # Keep a generous timeout to avoid client-side timeouts while the browser-service
                 # is still making progress.
@@ -147,6 +197,24 @@ class BookkeeperBrowserAgent:
                     if response.status_code == 200:
                         raw = response.json()
                         formatted = self._format_result(raw)
+
+                        if self._should_retry_zero_trajectory(
+                            formatted=formatted,
+                            expected=expected,
+                            attempt_index=attempt,
+                        ):
+                            retry_delay = float(
+                                getattr(settings, "BOOKKEEPER_ZERO_HISTORY_SUPPLEMENTAL_RETRY_DELAY_SECONDS", 4.0)
+                                or 4.0
+                            )
+                            logger.info(
+                                "Paid-match run returned zero trajectory/evidence; retrying in %ss (attempt %s/%s)",
+                                retry_delay,
+                                attempt + 1,
+                                self._max_retries + 1,
+                            )
+                            await asyncio.sleep(retry_delay)
+                            continue
 
                         # Retry once on transient action schema failures to reduce flakiness.
                         if (
@@ -388,6 +456,15 @@ class BookkeeperBrowserAgent:
             or "unbalanced parenthesis at position" in merged
         ):
             return "model_action_schema_error"
+        if (
+            "browserstartevent" in merged
+            or "interrupted any processing of 1 child events" in merged
+            or "browser service unhealthy" in merged
+            or "cannot connect to browser service" in merged
+            or "probe_http_" in merged
+            or "auth probe exceeded" in merged
+        ):
+            return "infra_unavailable"
         if (
             ("login.xero.com" in merged and "identity/user/login" in merged)
             or "requires authentication" in merged

@@ -137,6 +137,61 @@ def test_policy_blocks_login_nav_when_authenticated():
     assert reason == "policy_login_blocked"
 
 
+def test_browser_start_timeout_maps_to_infra_unavailable():
+    reason = BookkeeperBrowserAgent()._classify_blocked_reason(  # noqa: SLF001
+        "BrowserStartEvent timed out after 30.0s and interrupted any processing of 1 child events",
+        {},
+    )
+    assert reason == "infra_unavailable"
+
+
+def test_worker_classifies_auth_probe_timeout_as_infra_unavailable():
+    reason = _classify_blocked_reason("infra_unavailable: auth probe exceeded 8.0s")
+    assert reason == "infra_unavailable"
+
+
+def test_paid_match_warmup_only_applies_to_first_authenticated_paid_match_attempt():
+    agent = BookkeeperBrowserAgent()
+    should_warm = agent._should_apply_paid_match_warmup(  # noqa: SLF001
+        expected={"published_paid_match_ready": True, "reconciliation_mode": "paid_match_ok"},
+        auth_state="authenticated",
+        attempt_index=0,
+    )
+    should_not_warm = agent._should_apply_paid_match_warmup(  # noqa: SLF001
+        expected={"published_paid_match_ready": True, "reconciliation_mode": "paid_match_ok"},
+        auth_state="authenticated",
+        attempt_index=1,
+    )
+    assert should_warm is True
+    assert should_not_warm is False
+
+
+def test_paid_match_zero_trajectory_gets_same_attempt_supplemental_retry():
+    agent = BookkeeperBrowserAgent()
+    should_retry = agent._should_retry_zero_trajectory(  # noqa: SLF001
+        formatted={
+            "success": False,
+            "history": [],
+            "evidence": {},
+            "blocked_reason": "timeout",
+        },
+        expected={"published_paid_match_ready": True, "reconciliation_mode": "paid_match_ok"},
+        attempt_index=0,
+    )
+    should_not_retry = agent._should_retry_zero_trajectory(  # noqa: SLF001
+        formatted={
+            "success": False,
+            "history": [{"description": "opened page"}],
+            "evidence": {},
+            "blocked_reason": "timeout",
+        },
+        expected={"published_paid_match_ready": True, "reconciliation_mode": "paid_match_ok"},
+        attempt_index=0,
+    )
+    assert should_retry is True
+    assert should_not_retry is False
+
+
 def test_format_result_uses_structured_output_when_message_missing():
     agent = BookkeeperBrowserAgent()
     formatted = agent._format_result(  # noqa: SLF001
