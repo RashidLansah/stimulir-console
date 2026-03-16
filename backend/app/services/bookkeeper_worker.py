@@ -145,6 +145,71 @@ def _queued_bookkeeping_task_needs_local_rescue(
     return (now - last_enqueued_at).total_seconds() >= required_age
 
 
+def _queued_browser_bookkeeping_task_needs_local_rescue(
+    task: Any,
+    now: datetime,
+    *,
+    min_enqueue_seq: Optional[int] = None,
+    grace_seconds: Optional[int] = None,
+) -> bool:
+    extracted = dict(getattr(task, "extracted_data", {}) or {})
+    if _bookkeeping_mode(extracted) != "browser":
+        return False
+    if getattr(task, "lease_id", None) is not None or getattr(task, "leased_by", None):
+        return False
+
+    terminal_state = _to_text(extracted.get("bookkeeper_terminal_state")).lower()
+    if terminal_state != "published_api_pending_browser_reconciliation":
+        return False
+
+    publish_meta = extracted.get("accounting_publish")
+    publish_meta = publish_meta if isinstance(publish_meta, dict) else {}
+    payment_meta = publish_meta.get("payment")
+    payment_meta = payment_meta if isinstance(payment_meta, dict) else {}
+
+    publish_status = _to_text(publish_meta.get("status")).lower()
+    payment_status = _to_text(payment_meta.get("status")).lower()
+    auth_state = _to_text(extracted.get("auth_state")).lower()
+    if publish_status != "published" or payment_status != "paid" or auth_state != "authenticated":
+        return False
+
+    required_seq = max(1, int(min_enqueue_seq or BOOKKEEPING_LOCAL_RESCUE_MIN_ENQUEUE_SEQ))
+    seq = _coerce_enqueue_seq(extracted.get("bookkeeping_enqueue_seq"))
+    if seq < required_seq:
+        return False
+
+    last_enqueued_at = _parse_iso_datetime(extracted.get("bookkeeper_last_enqueued_at"))
+    if not last_enqueued_at:
+        return False
+
+    required_age = max(0, int(grace_seconds or BOOKKEEPING_LOCAL_RESCUE_GRACE_SECONDS))
+    return (now - last_enqueued_at).total_seconds() >= required_age
+
+
+def _bookkeeping_local_rescue_kind(
+    task: Any,
+    now: datetime,
+    *,
+    min_enqueue_seq: Optional[int] = None,
+    grace_seconds: Optional[int] = None,
+) -> Optional[str]:
+    if _queued_bookkeeping_task_needs_local_rescue(
+        task,
+        now,
+        min_enqueue_seq=min_enqueue_seq,
+        grace_seconds=grace_seconds,
+    ):
+        return "api_publish"
+    if _queued_browser_bookkeeping_task_needs_local_rescue(
+        task,
+        now,
+        min_enqueue_seq=min_enqueue_seq,
+        grace_seconds=grace_seconds,
+    ):
+        return "browser_paid_match"
+    return None
+
+
 class _LocalBookkeepingCtx:
     def __init__(self, task_id: str, business_profile_id: str | None):
         self.data = {
@@ -175,40 +240,54 @@ class _LocalBookkeepingStep:
         return list(self._completed_steps)
 
 
-async def _run_local_bookkeeping_rescue(task_id: str, business_profile_id: str | None) -> None:
-    from app.services.accounting_publish_worker import publish_reconciliation_to_accounting
-
+async def _run_local_bookkeeping_rescue(
+    task_id: str,
+    business_profile_id: str | None,
+    rescue_kind: str,
+) -> None:
     logger.warning(
-        "Starting backend-local bookkeeping rescue for stranded task %s (business_profile_id=%s)",
+        "Starting backend-local bookkeeping rescue for stranded task %s kind=%s (business_profile_id=%s)",
         task_id,
+        rescue_kind,
         business_profile_id,
     )
     ctx = _LocalBookkeepingCtx(task_id, business_profile_id)
     step = _LocalBookkeepingStep()
     try:
-        result = await publish_reconciliation_to_accounting(ctx, step)
+        if rescue_kind == "api_publish":
+            from app.services.accounting_publish_worker import publish_reconciliation_to_accounting
+
+            result = await publish_reconciliation_to_accounting(ctx, step)
+        else:
+            result = await bookkeep_reconciliation(ctx, step)
         logger.info(
-            "Backend-local bookkeeping rescue completed for task %s outcome=%s steps=%s",
+            "Backend-local bookkeeping rescue completed for task %s kind=%s outcome=%s steps=%s",
             task_id,
+            rescue_kind,
             (result or {}).get("outcome"),
             step.get_completed_steps(),
         )
     except Exception as exc:
         logger.warning(
-            "Backend-local bookkeeping rescue failed for task %s: %s",
+            "Backend-local bookkeeping rescue failed for task %s kind=%s: %s",
             task_id,
+            rescue_kind,
             exc,
         )
 
 
-def _schedule_local_bookkeeping_rescue(task_id: str, business_profile_id: str | None) -> bool:
+def _schedule_local_bookkeeping_rescue(
+    task_id: str,
+    business_profile_id: str | None,
+    rescue_kind: str,
+) -> bool:
     existing = _LOCAL_BOOKKEEPING_RESCUE_TASKS.get(task_id)
     if existing and not existing.done():
         return False
 
     async def _runner() -> None:
         try:
-            await _run_local_bookkeeping_rescue(task_id, business_profile_id)
+            await _run_local_bookkeeping_rescue(task_id, business_profile_id, rescue_kind)
         finally:
             _LOCAL_BOOKKEEPING_RESCUE_TASKS.pop(task_id, None)
 
@@ -4014,7 +4093,7 @@ async def _watchdog_promote_pending_bookkeeping() -> int:
     exhausted_count = 0
     local_rescue_count = 0
     pending_events: list[tuple[str, str | None, int]] = []
-    local_rescue_tasks: list[tuple[str, str | None]] = []
+    local_rescue_tasks: list[tuple[str, str | None, str]] = []
 
     async with get_async_session() as db:
         res = await db.execute(
@@ -4074,11 +4153,13 @@ async def _watchdog_promote_pending_bookkeeping() -> int:
             if recently_attempted or recently_enqueued:
                 continue
 
-            if _queued_bookkeeping_task_needs_local_rescue(task, now):
+            rescue_kind = _bookkeeping_local_rescue_kind(task, now)
+            if rescue_kind:
                 local_rescue_tasks.append(
                     (
                         str(task.id),
                         str(task.business_profile_id) if task.business_profile_id else None,
+                        rescue_kind,
                     )
                 )
                 local_rescue_count += 1
@@ -4116,12 +4197,13 @@ async def _watchdog_promote_pending_bookkeeping() -> int:
         except Exception as exc:
             logger.warning("Bookkeeper watchdog promote: failed to enqueue task %s: %s", task_id, exc)
 
-    for task_id, business_profile_id in local_rescue_tasks:
-        scheduled = _schedule_local_bookkeeping_rescue(task_id, business_profile_id)
+    for task_id, business_profile_id, rescue_kind in local_rescue_tasks:
+        scheduled = _schedule_local_bookkeeping_rescue(task_id, business_profile_id, rescue_kind)
         if scheduled:
             logger.warning(
-                "Bookkeeper watchdog promote: started backend-local bookkeeping rescue for task %s",
+                "Bookkeeper watchdog promote: started backend-local bookkeeping rescue for task %s kind=%s",
                 task_id,
+                rescue_kind,
             )
 
     if promoted_count or exhausted_count or local_rescue_count:
@@ -4189,6 +4271,7 @@ async def _bookkeeper_watchdog_tick_once() -> int:
                 if expired:
                     enqueue_seq = int(extracted.get("bookkeeping_enqueue_seq") or 0) + 1
                     extracted["bookkeeping_enqueue_seq"] = enqueue_seq
+                    extracted["bookkeeper_last_enqueued_at"] = now.isoformat()
                     await _emit_trace(str(task.id), "LEASE_EXPIRED_RESET", {"enqueue_seq": enqueue_seq})
                     await emit_bookkeeping_event(
                         task_id=str(task.id),
@@ -4201,6 +4284,7 @@ async def _bookkeeper_watchdog_tick_once() -> int:
                     await _emit_trace(str(task.id), "LEASE_STALLED_RESET", {"stall_count": stall_count})
                     enqueue_seq = int(extracted.get("bookkeeping_enqueue_seq") or 0) + 1
                     extracted["bookkeeping_enqueue_seq"] = enqueue_seq
+                    extracted["bookkeeper_last_enqueued_at"] = now.isoformat()
                     await emit_bookkeeping_event(
                         task_id=str(task.id),
                         business_profile_id=str(task.business_profile_id),
@@ -4465,7 +4549,7 @@ async def _backfill_pending_tasks() -> None:
 
     try:
         pending_events: list[tuple[str, str | None, int]] = []
-        local_rescue_tasks: list[tuple[str, str | None]] = []
+        local_rescue_tasks: list[tuple[str, str | None, str]] = []
         async with get_async_session() as db:
             result = await db.execute(
                 select(Task).where(
@@ -4505,11 +4589,13 @@ async def _backfill_pending_tasks() -> None:
                     task.extracted_data = extracted
                     continue
 
-                if _queued_bookkeeping_task_needs_local_rescue(task, now):
+                rescue_kind = _bookkeeping_local_rescue_kind(task, now)
+                if rescue_kind:
                     local_rescue_tasks.append(
                         (
                             str(task.id),
                             str(task.business_profile_id) if task.business_profile_id else None,
+                            rescue_kind,
                         )
                     )
                     continue
@@ -4544,12 +4630,13 @@ async def _backfill_pending_tasks() -> None:
             )
             logger.info("Backfilled bookkeeping event for task %s (enqueue_seq=%s)", task_id, seq)
 
-        for task_id, business_profile_id in local_rescue_tasks:
-            scheduled = _schedule_local_bookkeeping_rescue(task_id, business_profile_id)
+        for task_id, business_profile_id, rescue_kind in local_rescue_tasks:
+            scheduled = _schedule_local_bookkeeping_rescue(task_id, business_profile_id, rescue_kind)
             if scheduled:
                 logger.warning(
-                    "Startup backfill: started backend-local bookkeeping rescue for task %s",
+                    "Startup backfill: started backend-local bookkeeping rescue for task %s kind=%s",
                     task_id,
+                    rescue_kind,
                 )
 
     except Exception as e:

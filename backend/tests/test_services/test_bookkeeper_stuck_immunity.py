@@ -118,6 +118,7 @@ async def test_watchdog_reclaims_expired_lease_and_reenqueues(monkeypatch):
     assert task.leased_at is None
     assert task.lease_expires_at is None
     assert int(task.extracted_data.get("bookkeeping_enqueue_seq") or 0) == 1
+    assert task.extracted_data.get("bookkeeper_last_enqueued_at")
 
     assert len(reenqueued) == 1
     assert reenqueued[0][2] == 1
@@ -228,6 +229,7 @@ async def test_watchdog_reclaims_stalled_lease_without_expiry(monkeypatch):
     assert task.status == TaskStatus.BOOKKEEPING.value
     assert int(task.extracted_data.get("bookkeeper_stall_count") or 0) == 1
     assert int(task.extracted_data.get("bookkeeping_enqueue_seq") or 0) == 1
+    assert task.extracted_data.get("bookkeeper_last_enqueued_at")
     assert len(reenqueued) == 1
     assert reenqueued[0][2] == 1
     assert any(e[1] == "LEASE_STALLED_RESET" for e in emitted)
@@ -297,8 +299,8 @@ async def test_watchdog_prefers_local_rescue_for_stranded_api_publish_task(monke
 
     scheduled = []
 
-    def _schedule(task_id: str, business_profile_id: str | None) -> bool:
-        scheduled.append((task_id, business_profile_id))
+    def _schedule(task_id: str, business_profile_id: str | None, rescue_kind: str) -> bool:
+        scheduled.append((task_id, business_profile_id, rescue_kind))
         return True
 
     monkeypatch.setattr(bw, "_schedule_local_bookkeeping_rescue", _schedule)
@@ -306,7 +308,54 @@ async def test_watchdog_prefers_local_rescue_for_stranded_api_publish_task(monke
     promoted = await bw._watchdog_promote_pending_bookkeeping()
 
     assert promoted == 1
-    assert scheduled == [(str(task.id), str(task.business_profile_id))]
+    assert scheduled == [(str(task.id), str(task.business_profile_id), "api_publish")]
+    bw.emit_bookkeeping_event.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_watchdog_prefers_local_rescue_for_stranded_browser_paid_match_task(monkeypatch):
+    old = (datetime.utcnow() - timedelta(seconds=120)).isoformat()
+    task = _make_bookkeeping_task(
+        status=TaskStatus.BOOKKEEPING.value,
+        expired=False,
+        attempt_count=0,
+        max_attempts=6,
+        extracted_data={
+            "bookkeeping_mode": "browser",
+            "bookkeeping_enqueue_seq": 5,
+            "bookkeeper_last_enqueued_at": old,
+            "bookkeeper_terminal_state": "published_api_pending_browser_reconciliation",
+            "auth_state": "authenticated",
+            "accounting_publish": {
+                "status": "published",
+                "payment": {"status": "paid"},
+            },
+        },
+    )
+    task.lease_id = None
+    task.leased_by = None
+    task.leased_at = None
+    task.lease_expires_at = None
+
+    session = SimpleNamespace(
+        execute=AsyncMock(return_value=_ScalarResult([task])),
+        commit=AsyncMock(),
+    )
+    monkeypatch.setattr(bw, "get_async_session", lambda: _SessionCtx(session))
+    monkeypatch.setattr(bw, "emit_bookkeeping_event", AsyncMock())
+
+    scheduled = []
+
+    def _schedule(task_id: str, business_profile_id: str | None, rescue_kind: str) -> bool:
+        scheduled.append((task_id, business_profile_id, rescue_kind))
+        return True
+
+    monkeypatch.setattr(bw, "_schedule_local_bookkeeping_rescue", _schedule)
+
+    promoted = await bw._watchdog_promote_pending_bookkeeping()
+
+    assert promoted == 1
+    assert scheduled == [(str(task.id), str(task.business_profile_id), "browser_paid_match")]
     bw.emit_bookkeeping_event.assert_not_called()
 
 
@@ -374,14 +423,61 @@ async def test_backfill_prefers_local_rescue_for_stranded_api_publish_task(monke
 
     scheduled = []
 
-    def _schedule(task_id: str, business_profile_id: str | None) -> bool:
-        scheduled.append((task_id, business_profile_id))
+    def _schedule(task_id: str, business_profile_id: str | None, rescue_kind: str) -> bool:
+        scheduled.append((task_id, business_profile_id, rescue_kind))
         return True
 
     monkeypatch.setattr(bw, "_schedule_local_bookkeeping_rescue", _schedule)
 
     await bw._backfill_pending_tasks()
 
-    assert scheduled == [(str(task.id), str(task.business_profile_id))]
+    assert scheduled == [(str(task.id), str(task.business_profile_id), "api_publish")]
     assert int(task.extracted_data.get("bookkeeping_enqueue_seq") or 0) == 4
+    bw.emit_bookkeeping_event.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_backfill_prefers_local_rescue_for_stranded_browser_paid_match_task(monkeypatch):
+    old = (datetime.utcnow() - timedelta(seconds=120)).isoformat()
+    task = _make_bookkeeping_task(
+        status=TaskStatus.BOOKKEEPING.value,
+        expired=False,
+        attempt_count=0,
+        max_attempts=6,
+        extracted_data={
+            "bookkeeping_mode": "browser",
+            "bookkeeping_enqueue_seq": 6,
+            "bookkeeper_last_enqueued_at": old,
+            "bookkeeper_terminal_state": "published_api_pending_browser_reconciliation",
+            "auth_state": "authenticated",
+            "accounting_publish": {
+                "status": "published",
+                "payment": {"status": "paid"},
+            },
+        },
+    )
+    task.lease_id = None
+    task.leased_by = None
+    task.leased_at = None
+    task.lease_expires_at = None
+
+    session = SimpleNamespace(
+        execute=AsyncMock(return_value=_ScalarResult([task])),
+        commit=AsyncMock(),
+    )
+    monkeypatch.setattr(bw, "get_async_session", lambda: _SessionCtx(session))
+    monkeypatch.setattr(bw, "emit_bookkeeping_event", AsyncMock())
+
+    scheduled = []
+
+    def _schedule(task_id: str, business_profile_id: str | None, rescue_kind: str) -> bool:
+        scheduled.append((task_id, business_profile_id, rescue_kind))
+        return True
+
+    monkeypatch.setattr(bw, "_schedule_local_bookkeeping_rescue", _schedule)
+
+    await bw._backfill_pending_tasks()
+
+    assert scheduled == [(str(task.id), str(task.business_profile_id), "browser_paid_match")]
+    assert int(task.extracted_data.get("bookkeeping_enqueue_seq") or 0) == 6
     bw.emit_bookkeeping_event.assert_not_called()
