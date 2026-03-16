@@ -314,6 +314,20 @@ def _extract_last_url(history: List[Dict[str, Any]], output: Any) -> Optional[st
     return None
 
 
+def _should_run_browser_verification(
+    task_data: Dict[str, Any],
+    reconciliation_step_name: str,
+) -> bool:
+    if reconciliation_step_name == "bank_reconciliation_paid_match":
+        return False
+    extracted = task_data.get("extracted_data")
+    extracted = extracted if isinstance(extracted, dict) else {}
+    terminal_state = _to_text(extracted.get("bookkeeper_terminal_state")).lower()
+    if terminal_state == "published_api_pending_browser_reconciliation":
+        return False
+    return True
+
+
 def _infer_resume_milestone(history: List[Dict[str, Any]]) -> str:
     """Coarse milestone mapping from history descriptions for resume cursor."""
     text = " ".join(
@@ -1676,7 +1690,11 @@ async def bookkeep_reconciliation(ctx, step):
 
         # Step 3b: Browser verification — Agent 2 (read-only, independent confirmation).
         # Only needed when API verification did not already pass.
-        if completion_gate not in {"api"}:
+        should_run_browser_verification = _should_run_browser_verification(
+            task_data,
+            reconciliation_step_name,
+        )
+        if completion_gate not in {"api"} and should_run_browser_verification:
             await _emit_trace(task_id, ds.DurableSessionEventTypes.BROWSER_EXECUTION_STARTED, {
                 "step": "verify-reconciliation-browser",
                 "agent": "bookkeeper-agent-2",
@@ -1700,6 +1718,11 @@ async def bookkeep_reconciliation(ctx, step):
                     "gate": "browser_verification",
                     "found_transaction": browser_verification.get("found_transaction"),
                 })
+        elif completion_gate not in {"api"}:
+            await _emit_trace(task_id, ds.DurableSessionEventTypes.STEP_SKIPPED, {
+                "step_name": "verify_reconciliation_browser_fallback",
+                "reason": "paid_match_uses_api_and_evidence_only",
+            })
 
         # Step 4: Verify reconciliation entry (primary JSON contract gate — runs if Agent 2 did not confirm)
         if completion_gate not in {"browser_verification", "api"}:

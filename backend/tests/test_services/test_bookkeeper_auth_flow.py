@@ -20,6 +20,7 @@ from app.services.bookkeeper_worker import (
     _compute_context_quality,
     _emit_bookkeeper_step_traces,
     _resolve_reconciliation_step_name,
+    _should_run_browser_verification,
     _select_bookkeeper_retry_model,
     decide_xero_login_policy,
 )
@@ -166,6 +167,34 @@ def test_standard_step_selected_without_paid_publish_handoff():
     }
 
     assert _resolve_reconciliation_step_name(task_data) == "bank_reconciliation"
+
+
+def test_paid_match_skips_browser_verification_fallback():
+    task_data = {
+        "extracted_data": {
+            "bookkeeper_terminal_state": "published_api_pending_browser_reconciliation",
+            "accounting_publish": {
+                "status": "published",
+                "payment": {"status": "paid"},
+            },
+        }
+    }
+
+    assert _should_run_browser_verification(task_data, "bank_reconciliation_paid_match") is False
+
+
+def test_standard_reconciliation_keeps_browser_verification_fallback():
+    task_data = {
+        "extracted_data": {
+            "bookkeeper_terminal_state": "bookkeeping",
+            "accounting_publish": {
+                "status": "published",
+                "payment": {"status": "pending"},
+            },
+        }
+    }
+
+    assert _should_run_browser_verification(task_data, "bank_reconciliation") is True
 
 
 def test_policy_blocks_login_nav_when_authenticated():
