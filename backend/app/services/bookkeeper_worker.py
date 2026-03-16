@@ -3040,6 +3040,8 @@ def _summarize_evidence(evidence: Dict[str, Any]) -> Dict[str, Any]:
         "statement_line_disappeared": evidence.get("statement_line_disappeared"),
         "clicked_ok_confirmed": evidence.get("clicked_ok_confirmed"),
         "inline_reconcile_confirmed": evidence.get("inline_reconcile_confirmed"),
+        "published_paid_match_ready": evidence.get("published_paid_match_ready"),
+        "reconciliation_mode": evidence.get("reconciliation_mode"),
         "reconciled_list_url": evidence.get("reconciled_list_url"),
         "verified_in_reconciled_list": evidence.get("verified_in_reconciled_list"),
         "verified_amount": evidence.get("verified_amount"),
@@ -3528,6 +3530,10 @@ async def _emit_bookkeeper_step_traces(
         or evidence.get("verified_in_reconciled_list")
         or evidence.get("inline_reconcile_confirmed")
     )
+    is_paid_match = bool(
+        evidence.get("published_paid_match_ready")
+        or str(evidence.get("reconciliation_mode") or "").strip().lower() == "paid_match_ok"
+    )
 
     steps = {
         "navigate_bank_rec": (
@@ -3539,12 +3545,12 @@ async def _emit_bookkeeper_step_traces(
             "statement line" in history_text
             or ("found" in history_text and "transaction" in history_text)
         ),
-        "filled_account_code": (
+        "filled_account_code": False if is_paid_match else (
             "selected" in history_text and (
                 "account" in history_text or "463" in history_text or "software" in history_text
             )
         ),
-        "filled_description": "description" in history_text and "typed" in history_text,
+        "filled_description": False if is_paid_match else ("description" in history_text and "typed" in history_text),
         "clicked_ok": bool(clicked_ok_by_evidence or clicked_ok_by_text),
         "verify_reconciled_list": bool(
             evidence.get("verified_in_reconciled_list")

@@ -18,6 +18,7 @@ from app.services.bookkeeper_prompts import _derive_statement_search_hint, _enfo
 from app.services.bookkeeper_worker import (
     _classify_blocked_reason,
     _compute_context_quality,
+    _emit_bookkeeper_step_traces,
     _resolve_reconciliation_step_name,
     _select_bookkeeper_retry_model,
     decide_xero_login_policy,
@@ -109,6 +110,34 @@ def test_paid_match_prompt_contract_forbids_create_form_entry():
 
 def test_paid_match_search_hint_prefers_short_distinctive_merchant_token():
     assert _derive_statement_search_hint("Claude.ai Subscription San Francisco Usa") == "claude"
+
+
+@pytest.mark.asyncio
+async def test_paid_match_step_traces_suppress_generic_fill_steps(monkeypatch):
+    emitted: list[tuple[object, dict]] = []
+
+    async def _fake_emit_trace(task_id: str, event_type: object, payload: dict) -> None:
+        emitted.append((event_type, payload))
+
+    monkeypatch.setattr(bw, "_emit_trace", _fake_emit_trace)
+
+    await _emit_bookkeeper_step_traces(
+        "task-123",
+        [
+            {
+                "description": 'Selected account code 463 for the row and then clicked a "OK" button',
+            }
+        ],
+        {
+            "published_paid_match_ready": True,
+            "reconciliation_mode": "paid_match_ok",
+        },
+    )
+
+    step_events = {(event_type, payload.get("step_name")) for event_type, payload in emitted}
+    assert (bw.ds.DurableSessionEventTypes.STEP_SKIPPED, "filled_account_code") in step_events
+    assert (bw.ds.DurableSessionEventTypes.STEP_SKIPPED, "filled_description") in step_events
+    assert (bw.ds.DurableSessionEventTypes.STEP_COMPLETED, "clicked_ok") in step_events
 
 
 def test_paid_match_step_selected_after_publish_and_payment():

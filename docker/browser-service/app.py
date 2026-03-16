@@ -403,14 +403,66 @@ def _page_contains_expected_statement(page_content_lower: str, description: str 
     return bool(token and token in page_content_lower)
 
 
+def _text_indicates_paid_match_terminal_click(text: str | None) -> bool:
+    lowered = str(text or "").strip().lower()
+    if not lowered:
+        return False
+    return bool(
+        ("click" in lowered or "clicked" in lowered or "click_element" in lowered)
+        and (
+            re.search(r'\bok\b', lowered) is not None
+            or "role=button \"ok\"" in lowered
+            or "role=button 'ok'" in lowered
+            or re.search(r'\breconcile\b', lowered) is not None
+        )
+    )
+
+
+def _extract_paid_match_step_signal(agent_instance: Any) -> dict[str, Any]:
+    history_obj = getattr(agent_instance, "history", None)
+    if history_obj is None:
+        return {"clicked_ok_confirmed": False}
+
+    latest_action_text = ""
+    try:
+        action_history_fn = getattr(history_obj, "action_history", None)
+        if callable(action_history_fn):
+            action_steps = action_history_fn() or []
+            if action_steps:
+                latest_action_text = json.dumps(action_steps[-1], ensure_ascii=False).lower()
+    except Exception:
+        latest_action_text = ""
+
+    latest_step_text = ""
+    try:
+        normalized = _normalize_history(history_obj)
+        if normalized:
+            latest_step_text = str(normalized[-1].get("description", "") or "").lower()
+    except Exception:
+        latest_step_text = ""
+
+    combined = " ".join(part for part in (latest_action_text, latest_step_text) if part).strip()
+    return {
+        "clicked_ok_confirmed": _text_indicates_paid_match_terminal_click(combined),
+    }
+
+
 async def _inspect_paid_match_stop_state(
     *,
     page: Any | None,
     extension_context: dict | None,
     baseline_count: int | None,
+    step_signal: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if page is None:
-        return {"inline_success": False, "reconcile_count": None, "statement_visible": None, "final_url": None}
+        return {
+            "inline_success": False,
+            "reconcile_count": None,
+            "statement_visible": None,
+            "final_url": None,
+            "count_decreased": False,
+            "clicked_ok_confirmed": bool((step_signal or {}).get("clicked_ok_confirmed")),
+        }
 
     final_url = None
     try:
@@ -432,7 +484,12 @@ async def _inspect_paid_match_stop_state(
     count_decreased = bool(
         baseline_count is not None and reconcile_count is not None and reconcile_count < baseline_count
     )
-    inline_success = count_decreased or (baseline_count is not None and statement_visible is False)
+    clicked_ok_confirmed = bool((step_signal or {}).get("clicked_ok_confirmed"))
+    inline_success = bool(
+        clicked_ok_confirmed
+        or count_decreased
+        or (baseline_count is not None and statement_visible is False)
+    )
 
     return {
         "inline_success": inline_success,
@@ -440,6 +497,7 @@ async def _inspect_paid_match_stop_state(
         "statement_visible": statement_visible,
         "count_decreased": count_decreased,
         "final_url": final_url,
+        "clicked_ok_confirmed": clicked_ok_confirmed,
     }
 
 
@@ -518,12 +576,10 @@ async def _build_bookkeeper_evidence(
             verified_in_reconciled_list = False
 
     history_text = " ".join(str(step.get("description", "") or "") for step in (history or [])).lower()
-    evidence["clicked_ok_confirmed"] = bool(
-        'clicked a "ok"' in history_text
-        or 'clicked a role=button "ok"' in history_text
-        or 'clicked a "reconcile"' in history_text
-        or 'clicked a role=button "reconcile"' in history_text
-    )
+    evidence["clicked_ok_confirmed"] = _text_indicates_paid_match_terminal_click(history_text)
+    if isinstance(extension_context, dict):
+        evidence["published_paid_match_ready"] = bool(extension_context.get("published_paid_match_ready"))
+        evidence["reconciliation_mode"] = str(extension_context.get("reconciliation_mode") or "").strip().lower() or None
 
     evidence["verified_in_reconciled_list"] = verified_in_reconciled_list
     evidence["verified_amount"] = amount_token
@@ -910,11 +966,13 @@ async def execute_task(request: ExecuteRequest):
         async def _on_step_end(agent_instance: Any) -> None:
             if not paid_match_completion["enabled"] or paid_match_completion["triggered"]:
                 return
+            step_signal = _extract_paid_match_step_signal(agent_instance)
             current_page = await _get_active_page(browser, page)
             snapshot = await _inspect_paid_match_stop_state(
                 page=current_page,
                 extension_context=request.extension_context if isinstance(request.extension_context, dict) else None,
                 baseline_count=paid_match_completion["baseline_count"],
+                step_signal=step_signal,
             )
             if paid_match_completion["baseline_count"] is None and snapshot.get("reconcile_count") is not None:
                 paid_match_completion["baseline_count"] = snapshot.get("reconcile_count")
@@ -948,10 +1006,16 @@ async def execute_task(request: ExecuteRequest):
             output = {
                 "reconciled": True,
                 "method": "match",
-                "verification_method": "line_disappeared" if snapshot.get("count_decreased") else "ui_reconciled_badge",
+                "verification_method": (
+                    "ok_clicked"
+                    if snapshot.get("clicked_ok_confirmed")
+                    else "line_disappeared"
+                    if snapshot.get("count_decreased")
+                    else "ui_reconciled_badge"
+                ),
                 "xero_transaction_url": snapshot.get("final_url"),
                 "final_url": snapshot.get("final_url"),
-                "notes": "Paid-match run stopped immediately after inline reconciliation confirmation.",
+                "notes": "Paid-match run stopped immediately after the first inline reconciliation confirmation.",
             }
 
         # Bookkeeper reliability guardrail: synthesize missing JSON output.
