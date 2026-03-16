@@ -61,7 +61,7 @@ def _make_bookkeeping_task(
 
 
 @pytest.mark.asyncio
-async def test_execute_browser_step_probe_timeout_returns_timeout_blocked_reason(monkeypatch):
+async def test_execute_browser_step_probe_timeout_returns_infra_unavailable(monkeypatch):
     # Make probe_auth hang and keep the timeout tiny.
     monkeypatch.setattr(bw, "_ensure_xero_credentials", lambda: None)
     monkeypatch.setattr(bw.settings, "BOOKKEEPER_AUTH_PROBE_TIMEOUT_SECONDS", 0.01)
@@ -82,8 +82,8 @@ async def test_execute_browser_step_probe_timeout_returns_timeout_blocked_reason
         {"id": "task-1", "extracted_data": {}, "business_profile_id": str(uuid4())},
         "bank-reconciliation",
     )
-    assert out.get("blocked_reason") == "timeout"
-    assert "timeout" in (out.get("error") or "")
+    assert out.get("blocked_reason") == "infra_unavailable"
+    assert "auth probe exceeded" in (out.get("error") or "")
 
 
 @pytest.mark.asyncio
