@@ -69,7 +69,7 @@ WORKDIR /app
 # Copy requirements first for better caching
 COPY requirements.txt .
 
-# Install Python dependencies
+# Install Python dependencies (cache-bust: 2026-03-18)
 RUN pip install --no-cache-dir -r requirements.txt
 
 # Embed agent-ping so execution-engine can host browser + ping in one container.
