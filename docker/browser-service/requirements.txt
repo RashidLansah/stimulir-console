@@ -2,6 +2,9 @@
 
 # Browser automation
 browser-use==0.11.9
+bubus>=1.5.6
+cdp-use>=1.4.5
+browser-use-sdk>=3.3.0
 playwright>=1.42.0
 
 # LLM provider runtime (HybrIE via OpenAI-compatible API)
