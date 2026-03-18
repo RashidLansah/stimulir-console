@@ -70,7 +70,7 @@ WORKDIR /app
 COPY requirements.txt .
 
 # BuildKit cache-buster: change this ARG value to force pip reinstall
-ARG PIP_CACHE_BUST=2026-03-18-v2
+ARG PIP_CACHE_BUST=2026-03-18-v3
 RUN pip install --no-cache-dir -r requirements.txt
 
 # Embed agent-ping so execution-engine can host browser + ping in one container.
