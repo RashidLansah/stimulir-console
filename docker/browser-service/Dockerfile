@@ -69,7 +69,8 @@ WORKDIR /app
 # Copy requirements first for better caching
 COPY requirements.txt .
 
-# Install Python dependencies (cache-bust: 2026-03-18)
+# BuildKit cache-buster: change this ARG value to force pip reinstall
+ARG PIP_CACHE_BUST=2026-03-18-v2
 RUN pip install --no-cache-dir -r requirements.txt
 
 # Embed agent-ping so execution-engine can host browser + ping in one container.
