@@ -1,7 +1,7 @@
 from contextlib import asynccontextmanager
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
 from sqlalchemy.orm import sessionmaker, declarative_base
-from sqlalchemy.pool import AsyncAdaptedQueuePool
+from sqlalchemy.pool import AsyncAdaptedQueuePool, NullPool
 from app.core.config import settings
 import logging
 
@@ -32,14 +32,20 @@ if is_sqlite:
     from sqlalchemy.pool import StaticPool
     engine_kwargs["poolclass"] = StaticPool
 else:
-    # Async engines must use AsyncAdaptedQueuePool; QueuePool raises ArgumentError.
-    engine_kwargs["poolclass"] = AsyncAdaptedQueuePool if settings.ENVIRONMENT != "development" else None
-    engine_kwargs["pool_size"] = pool_size
-    engine_kwargs["max_overflow"] = max_overflow
-    engine_kwargs["pool_timeout"] = settings.DB_POOL_TIMEOUT
-    engine_kwargs["pool_pre_ping"] = settings.DB_POOL_PRE_PING
-    engine_kwargs["pool_recycle"] = settings.DB_POOL_RECYCLE_SECONDS
-    engine_kwargs["pool_use_lifo"] = True
+    # Supabase uses PgBouncer in transaction mode — use NullPool to avoid
+    # connection-state conflicts. AsyncAdaptedQueuePool can trigger
+    # "QueuePool cannot be used with asyncio engine" on some SQLAlchemy versions.
+    use_null_pool = bool(getattr(settings, "DB_USE_NULL_POOL", False))
+    if use_null_pool or "pooler.supabase" in database_url:
+        engine_kwargs["poolclass"] = NullPool
+    else:
+        engine_kwargs["poolclass"] = AsyncAdaptedQueuePool if settings.ENVIRONMENT != "development" else None
+        engine_kwargs["pool_size"] = pool_size
+        engine_kwargs["max_overflow"] = max_overflow
+        engine_kwargs["pool_timeout"] = settings.DB_POOL_TIMEOUT
+        engine_kwargs["pool_pre_ping"] = settings.DB_POOL_PRE_PING
+        engine_kwargs["pool_recycle"] = settings.DB_POOL_RECYCLE_SECONDS
+        engine_kwargs["pool_use_lifo"] = True
     engine_kwargs["connect_args"] = {
         "timeout": settings.DB_POOL_TIMEOUT,
         "command_timeout": 30,

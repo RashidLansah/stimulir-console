@@ -1,7 +1,5 @@
 """Tests for database connection - unit tests with mocking."""
 import pytest
-import asyncio
-from unittest.mock import patch, MagicMock
 
 
 class TestDatabaseUnit:
@@ -31,14 +29,14 @@ class TestDatabaseUnit:
     async def test_get_db_returns_async_generator(self):
         """Test get_db returns an async generator."""
         from app.core.database import get_db
-        
+
         gen = get_db()
         assert hasattr(gen, '__aiter__')
 
     def test_database_url_from_settings(self):
         """Test database URL is read from settings."""
         from app.core.config import settings
-        
+
         assert settings.DATABASE_URL is not None
         assert "sqlite" in settings.DATABASE_URL or "postgresql" in settings.DATABASE_URL
 
@@ -49,7 +47,7 @@ class TestDatabasePool:
     def test_pool_status_returns_dict(self):
         """Test get_pool_status returns a dictionary."""
         from app.core.database import get_pool_status
-        
+
         status = get_pool_status()
         assert isinstance(status, dict)
 
@@ -134,13 +132,17 @@ class TestDatabasePoolConfiguration:
         assert isinstance(database.max_overflow, int)
 
     def test_engine_kwargs_has_pool_settings(self):
-        """Test engine_kwargs includes pool settings for non-SQLite."""
+        """Test engine_kwargs includes pool settings for non-SQLite (unless NullPool)."""
         from app.core import database
+        from sqlalchemy.pool import NullPool
 
         if not database.is_sqlite:
-            assert 'pool_size' in database.engine_kwargs
-            assert 'max_overflow' in database.engine_kwargs
-            assert 'pool_pre_ping' in database.engine_kwargs
+            if database.engine_kwargs.get("poolclass") is NullPool:
+                assert 'pool_size' not in database.engine_kwargs
+            else:
+                assert 'pool_size' in database.engine_kwargs
+                assert 'max_overflow' in database.engine_kwargs
+                assert 'pool_pre_ping' in database.engine_kwargs
 
     def test_engine_kwargs_connect_args_exists(self):
         """Test engine_kwargs has connect_args for non-SQLite."""
