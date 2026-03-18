@@ -69,8 +69,8 @@ services:
       - WORKER_POOL_MAX=${EXECUTION_ENGINE_WORKER_POOL_MAX:-10}
       - WORKER_IDLE_TIMEOUT=${EXECUTION_ENGINE_WORKER_IDLE_TIMEOUT:-300}
       - DEFAULT_AGENT_MODEL=${EXECUTION_ENGINE_DEFAULT_AGENT_MODEL:-minimax-m2.1}
-      - BOOKKEEPER_AGENT_1_MODEL=${BOOKKEEPER_AGENT_1_MODEL:-zai-org/GLM-5}
-      - BOOKKEEPER_AGENT_2_MODEL=${BOOKKEEPER_AGENT_2_MODEL:-zai-org/GLM-5}
+      - BOOKKEEPER_AGENT_1_MODEL=${BOOKKEEPER_AGENT_1_MODEL:-moonshotai/Kimi-K2.5}
+      - BOOKKEEPER_AGENT_2_MODEL=${BOOKKEEPER_AGENT_2_MODEL:-moonshotai/Kimi-K2.5}
       - LLM_TIMEOUT_SECONDS=${EXECUTION_ENGINE_LLM_TIMEOUT_SECONDS:-180}
       - AGENT_PING_ENABLED=true
       - RUST_LOG=info
@@ -137,11 +137,11 @@ services:
       - EMAIL_FORWARD_DOMAIN=${EMAIL_FORWARD_DOMAIN:-}
       - ACCOUNTINGCLI_INTERNAL_API_KEY=${ACCOUNTINGCLI_INTERNAL_API_KEY:-accountingcli-dev-token}
       - ACCOUNTINGCLI_TOKEN_ENCRYPTION_KEY=${ACCOUNTINGCLI_TOKEN_ENCRYPTION_KEY:-ECy6sNSFCkfzGZtSiqQnCNvHivfSwcY7ZLokPmqTVhM=}
-      - ACCOUNTINGCLI_DATABASE_URL=${ACCOUNTINGCLI_DATABASE_URL:-${TOOL_DATABASE_URL:-${DATABASE_URL:-sqlite+aiosqlite:////tmp/embedded-tools/accountingcli.db}}}
+      - ACCOUNTINGCLI_DATABASE_URL=${ACCOUNTINGCLI_DATABASE_URL:-}
       - CHOREO_SERVER_URL=http://choreo:8080
       - XERO_CLIENT_ID=${XERO_CLIENT_ID:-}
       - XERO_CLIENT_SECRET=${XERO_CLIENT_SECRET:-}
-      - XERO_SCOPE=${XERO_SCOPE:-openid profile email offline_access accounting.transactions accounting.transactions.read accounting.settings accounting.settings.read accounting.contacts accounting.contacts.read accounting.attachments accounting.attachments.read}
+      - XERO_SCOPE=${XERO_SCOPE:-openid profile email offline_access accounting.invoices accounting.invoices.read accounting.payments accounting.payments.read accounting.banktransactions accounting.banktransactions.read accounting.settings accounting.settings.read accounting.contacts accounting.contacts.read accounting.attachments accounting.attachments.read}
       - XERO_AUTHORIZATION_URL=${XERO_AUTHORIZATION_URL:-https://login.xero.com/identity/connect/authorize}
       - XERO_TOKEN_URL=${XERO_TOKEN_URL:-https://identity.xero.com/connect/token}
       - XERO_REVOKE_TOKEN_URL=${XERO_REVOKE_TOKEN_URL:-}
@@ -328,6 +328,7 @@ services:
       - MAILCLI_INTERNAL_API_KEY=${MAILCLI_INTERNAL_API_KEY:-mailcli-dev-token}
       - ACCOUNTINGCLI_URL=${ACCOUNTINGCLI_URL:-http://execution-engine:8002}
       - ACCOUNTINGCLI_INTERNAL_API_KEY=${ACCOUNTINGCLI_INTERNAL_API_KEY:-accountingcli-dev-token}
+      - ACCOUNTINGCLI_TOKEN_ENCRYPTION_KEY=${ACCOUNTINGCLI_TOKEN_ENCRYPTION_KEY:-ECy6sNSFCkfzGZtSiqQnCNvHivfSwcY7ZLokPmqTVhM=}
       - DOCCLI_URL=${DOCCLI_URL:-http://execution-engine:8003}
       - DOCCLI_INTERNAL_API_KEY=${DOCCLI_INTERNAL_API_KEY:-}
       - ACCOUNTING_XERO_SOURCE=${ACCOUNTING_XERO_SOURCE:-tool}

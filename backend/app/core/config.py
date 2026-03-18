@@ -107,8 +107,8 @@ class Settings(BaseSettings):
     # Bookkeeper browser model retry policy:
     # - Use the primary model for early attempts to maximize repeatability.
     # - Switch to the secondary model only on tail retries for model diversity.
-    BOOKKEEPER_RETRY_PRIMARY_MODEL: str = "MiniMaxAI/MiniMax-M2.1"
-    BOOKKEEPER_RETRY_SECONDARY_MODEL: str = "zai-org/GLM-4.7-FP8"
+    BOOKKEEPER_RETRY_PRIMARY_MODEL: str = "moonshotai/Kimi-K2.5"
+    BOOKKEEPER_RETRY_SECONDARY_MODEL: str = "moonshotai/Kimi-K2.5"
     BOOKKEEPER_RETRY_SECONDARY_START_ATTEMPT: int = 5
     BOOKKEEPER_PAID_MATCH_V2_ENABLED: bool = True
     BOOKKEEPER_PAID_MATCH_V2_MODEL: str = ""
@@ -458,16 +458,20 @@ class Settings(BaseSettings):
     BOOKKEEPER_API_RECONCILIATION_VERIFY_ENABLED: bool = True
     BOOKKEEPER_CHOREO_TIMEOUT_SECONDS: int = 2100  # 35 minutes (buffer for verification + recording)
     BOOKKEEPER_CHOREO_FUNCTION: str = "bookkeep-reconciliation"
-    # Xero credentials are optional in session-first mode and only used by legacy login flows.
+    # DEPRECATED: Xero credentials are no longer consumed by any code path.
+    # Retained only for backward compatibility with existing .env files.
+    # Safe to remove in a future cleanup pass.
     XERO_LOGIN_EMAIL: str = ""
     XERO_LOGIN_PASSWORD: str = ""
+    # Default bank account name used when normalizing admin/test Xero publish payloads.
+    XERO_ADMIN_TEST_DEFAULT_BANK_ACCOUNT: str = "Mettle"
     # Kernel-inspired managed auth policy:
     # - session_only: never automate credential entry, require takeover on unauthenticated probe
     # - controlled_login: allow one controlled automated login attempt
     BOOKKEEPER_AUTH_MODE: str = "session_only"
     BOOKKEEPER_AUTH_PROBE_TTL_SECONDS: int = 300
-    # Timeout for deterministic auth probe (seconds). Keep small to avoid wedging worker.
-    BOOKKEEPER_AUTH_PROBE_TIMEOUT_SECONDS: float = 8.0
+    # Timeout for deterministic auth probe (seconds).
+    BOOKKEEPER_AUTH_PROBE_TIMEOUT_SECONDS: float = 20.0
     BOOKKEEPER_REAUTH_COOLDOWN_SECONDS: int = 600
     # Comma-separated domain list used for context quality checks.
     BOOKKEEPER_AUTH_REQUIRED_DOMAINS: str = ".xero.com,login.xero.com,go.xero.com"

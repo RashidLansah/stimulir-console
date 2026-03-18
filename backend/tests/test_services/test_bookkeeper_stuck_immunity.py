@@ -63,8 +63,8 @@ def _make_bookkeeping_task(
 @pytest.mark.asyncio
 async def test_execute_browser_step_probe_timeout_returns_infra_unavailable(monkeypatch):
     # Make probe_auth hang and keep the timeout tiny.
-    monkeypatch.setattr(bw, "_ensure_xero_credentials", lambda: None)
-    monkeypatch.setattr(bw.settings, "BOOKKEEPER_AUTH_PROBE_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setattr(bw, "AUTH_PROBE_TIMEOUT_S", 0.01)
+    monkeypatch.setattr(bw, "AUTH_PROBE_RETRIES", 0)
 
     async def _hang(*args, **kwargs):
         await asyncio.sleep(5)
@@ -73,17 +73,20 @@ async def test_execute_browser_step_probe_timeout_returns_infra_unavailable(monk
     from app.services import bookkeeper_browser_agent as bba
     monkeypatch.setattr(bba.bookkeeper_browser_agent, "probe_auth", _hang)
 
-    async def _fake_ctx(*args, **kwargs):
-        return {"cookies": [{"domain": ".xero.com", "name": "a", "value": "b"}], "context_age_seconds": 1.0}
+    async def _fake_load_storage_state(task_data):
+        return {
+            "storage_state": {"cookies": [{"domain": ".xero.com", "name": "a", "value": "b"}], "origins": []},
+            "age": 1.0,
+            "source": "cookies",
+        }
 
-    monkeypatch.setattr(bw, "_get_browser_context", _fake_ctx)
+    monkeypatch.setattr(bw, "_load_storage_state", _fake_load_storage_state)
 
     out = await bw._execute_browser_step(
         {"id": "task-1", "extracted_data": {}, "business_profile_id": str(uuid4())},
-        "bank-reconciliation",
     )
     assert out.get("blocked_reason") == "infra_unavailable"
-    assert "auth probe exceeded" in (out.get("error") or "")
+    assert "auth probe timeout" in (out.get("error") or "")
 
 
 @pytest.mark.asyncio

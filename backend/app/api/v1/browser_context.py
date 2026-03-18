@@ -1234,7 +1234,7 @@ async def complete_takeover(
 
                 if probe_service_url:
                     probe_timeout_s = float(
-                        getattr(settings, "BOOKKEEPER_AUTH_PROBE_TIMEOUT_SECONDS", 8.0) or 8.0
+                        getattr(settings, "BOOKKEEPER_AUTH_PROBE_TIMEOUT_SECONDS", 20.0) or 20.0
                     )
                     try:
                         async with httpx.AsyncClient(timeout=probe_timeout_s) as client:

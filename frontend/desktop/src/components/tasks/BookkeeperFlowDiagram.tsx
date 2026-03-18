@@ -1,12 +1,12 @@
 import React from 'react';
-import { 
-  CheckCircle2, 
-  XCircle, 
-  Clock, 
-  ArrowRight, 
-  LogIn, 
-  Building2, 
-  Search, 
+import {
+  CheckCircle2,
+  XCircle,
+  Clock,
+  ArrowRight,
+  LogIn,
+  Building2,
+  Search,
   FileCheck,
   AlertCircle,
   GitBranch,
@@ -34,16 +34,20 @@ interface BookkeeperFlowDiagramProps {
   phase: 'login' | 'reconciliation' | 'complete';
   currentStep?: number;
   stepResults?: Record<number, { success: boolean; duration_ms: number; error?: string }>;
+  bankAccountName?: string;
   className?: string;
 }
 
-export function BookkeeperFlowDiagram({ 
-  phase, 
-  currentStep = 0, 
+export function BookkeeperFlowDiagram({
+  phase,
+  currentStep = 0,
   stepResults = {},
-  className 
+  className,
+  ...props
 }: BookkeeperFlowDiagramProps) {
-  
+
+  const bankAccountName = props.bankAccountName || 'Bank Account';
+
   const getStepStatus = (stepNumber: number): FlowStep['status'] => {
     if (stepResults[stepNumber]) {
       return stepResults[stepNumber].success ? 'completed' : 'failed';
@@ -80,25 +84,14 @@ export function BookkeeperFlowDiagram({
           status: 'not_taken'
         },
         {
-          condition: 'Needs login',
+          condition: 'Session expired',
           steps: [
             {
               id: 'login-4',
-              label: 'Fill Email',
-              icon: <FileCheck className="w-5 h-5" />,
-              status: getStepStatus(4)
-            },
-            {
-              id: 'login-5',
-              label: 'Fill Password',
-              icon: <FileCheck className="w-5 h-5" />,
-              status: getStepStatus(5)
-            },
-            {
-              id: 'login-6',
-              label: 'Click Login',
-              icon: <ArrowRight className="w-5 h-5" />,
-              status: getStepStatus(6)
+              label: 'Request Re-authentication',
+              icon: <LogIn className="w-5 h-5" />,
+              status: getStepStatus(4),
+              details: 'Prompt user to re-authenticate session'
             }
           ],
           status: 'taken'
@@ -106,10 +99,10 @@ export function BookkeeperFlowDiagram({
       ]
     },
     {
-      id: 'login-7',
+      id: 'login-5',
       label: 'Verify Dashboard',
       icon: <CheckCircle2 className="w-5 h-5" />,
-      status: getStepStatus(7),
+      status: getStepStatus(5),
       details: 'Confirm successful login'
     }
   ];
@@ -124,10 +117,10 @@ export function BookkeeperFlowDiagram({
     },
     {
       id: 'recon-2',
-      label: 'Select Mettle Account',
+      label: `Select ${bankAccountName} Account`,
       icon: <Building2 className="w-5 h-5" />,
       status: getStepStatus(9),
-      details: 'Click Mettle bank card'
+      details: `Click ${bankAccountName} bank card`
     },
     {
       id: 'recon-3',
@@ -196,11 +189,11 @@ export function BookkeeperFlowDiagram({
     }
   ];
 
-  const renderStep = (step: FlowStep, index: number, isLast: boolean) => {
+  const renderStep = (step: FlowStep, _index: number, isLast: boolean) => {
     const isCompleted = step.status === 'completed';
     const isFailed = step.status === 'failed';
     const isCurrent = step.status === 'current';
-    
+
     return (
       <div key={step.id} className="relative">
         {/* Step Card */}
@@ -221,7 +214,7 @@ export function BookkeeperFlowDiagram({
           )}>
             {step.icon}
           </div>
-          
+
           {/* Content */}
           <div className="flex-1 min-w-0">
             <div className="flex items-center gap-2">
@@ -245,7 +238,7 @@ export function BookkeeperFlowDiagram({
             )}
           </div>
         </div>
-        
+
         {/* Connection Line */}
         {!isLast && (
           <div className={cn(
@@ -253,7 +246,7 @@ export function BookkeeperFlowDiagram({
             isCompleted ? "bg-green-500" : "bg-border"
           )} />
         )}
-        
+
         {/* Branches */}
         {step.branches && step.branches.length > 0 && (
           <div className="mt-6 ml-8 space-y-4">
@@ -262,7 +255,7 @@ export function BookkeeperFlowDiagram({
                 {/* Branch Label */}
                 <div className={cn(
                   "flex items-center gap-2 px-3 py-1.5 rounded-full text-sm font-medium mb-3 w-fit",
-                  branch.status === 'taken' 
+                  branch.status === 'taken'
                     ? "bg-green-100 text-green-700 border border-green-300"
                     : branch.status === 'not_taken'
                     ? "bg-muted text-muted-foreground border border-border"
@@ -271,7 +264,7 @@ export function BookkeeperFlowDiagram({
                   <GitBranch className="w-4 h-4" />
                   {branch.condition}
                 </div>
-                
+
                 {/* Branch Steps */}
                 {branch.steps.length > 0 && (
                   <div className="ml-6 space-y-2">
@@ -304,7 +297,7 @@ export function BookkeeperFlowDiagram({
               <p className="text-sm text-muted-foreground">Authenticate to Xero</p>
             </div>
           </div>
-          
+
           <div className="space-y-6">
             {loginFlow.map((step, index) => (
               <div key={step.id}>
@@ -327,7 +320,7 @@ export function BookkeeperFlowDiagram({
               <p className="text-sm text-muted-foreground">Match and reconcile transactions</p>
             </div>
           </div>
-          
+
           <div className="space-y-6">
             {reconciliationFlow.map((step, index) => (
               <div key={step.id}>

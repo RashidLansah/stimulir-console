@@ -53,6 +53,13 @@ PROFILE_INTEGRATION_PRIORITY = (
 PROFILE_INTEGRATION_PRIORITY_RANK = {
     provider: index for index, provider in enumerate(PROFILE_INTEGRATION_PRIORITY)
 }
+COMMUNICATION_PROFILE_PROVIDERS = {
+    "slack",
+    "teams",
+    "telegram",
+    "whatsapp",
+    "discord",
+}
 PROFILE_INTEGRATION_STATUS_RANK = {
     ConnectionStatus.ACTIVE.value: 0,
     ConnectionStatus.EXPIRED.value: 1,
@@ -140,6 +147,14 @@ def _serialize_business_profile(
         "integration": integration,
         "integrations": integrations or [],
     }
+
+
+def _get_primary_profile_integration(integrations: list[dict]) -> Optional[dict]:
+    for item in integrations:
+        provider = str(item.get("provider") or "").strip().lower()
+        if provider and provider not in COMMUNICATION_PROFILE_PROVIDERS:
+            return item
+    return None
 
 
 async def _get_profile_integrations(
@@ -539,7 +554,7 @@ async def list_business_profiles(
     profile_list = []
     for profile in profiles:
         profile_integrations = integrations_by_profile.get(profile.id, [])
-        integration_data = profile_integrations[0] if profile_integrations else None
+        integration_data = _get_primary_profile_integration(profile_integrations)
 
         profile_list.append(
             _serialize_business_profile(
@@ -562,10 +577,11 @@ async def get_business_profile(
     profile_uuid = uuid.UUID(profile_id)
     profile, _ = await _get_member_profile_or_403(profile_uuid, current_user, db)
     integrations_by_profile = await _get_profile_integrations(db, [profile_uuid])
+    profile_integrations = integrations_by_profile.get(profile_uuid, [])
     return _serialize_business_profile(
         profile,
-        integration=(integrations_by_profile.get(profile_uuid) or [None])[0],
-        integrations=integrations_by_profile.get(profile_uuid, []),
+        integration=_get_primary_profile_integration(profile_integrations),
+        integrations=profile_integrations,
     )
 
 @router.put("/{profile_id}", response_model=BusinessProfileOut)

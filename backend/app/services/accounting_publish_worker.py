@@ -23,6 +23,7 @@ from app.services.supabase_storage import supabase_storage_service
 from app.services.tool_runtime.accounting_adapter import AccountingToolAdapter
 from app.services.tool_runtime.base import ToolIntent
 from app.services.tool_connection_state import sync_accounting_projection_from_tool_truth
+from app.services.bookkeeper_constants import BookkeeperTerminalState
 
 logger = logging.getLogger(__name__)
 
@@ -308,7 +309,7 @@ def _normalize_bank_account_for_provider(
     normalized = _to_text(bank_account) or None
     if provider == "xero" and _is_admin_test_injection(extracted):
         if not normalized or normalized == "Test Bank Account":
-            return "Mettle"
+            return str(getattr(settings, "XERO_ADMIN_TEST_DEFAULT_BANK_ACCOUNT", "Mettle") or "Mettle")
     return normalized
 
 
@@ -995,7 +996,7 @@ async def _complete_task(task_id: str, publish_result: Dict[str, Any]) -> Dict[s
         # Continue through browser reconciliation after API publish success.
         if bool(getattr(settings, "ACCOUNTING_PUBLISH_CHAIN_BROWSER_RECONCILIATION", True)):
             enqueue_seq = _next_sequence(extracted, "bookkeeping_enqueue_seq")
-            extracted["bookkeeper_terminal_state"] = "published_api_pending_browser_reconciliation"
+            extracted["bookkeeper_terminal_state"] = BookkeeperTerminalState.PUBLISHED_API_PENDING_BROWSER_RECONCILIATION
             task.status = TaskStatus.BOOKKEEPING.value
             task.task_type = TaskType.BOOKKEEPING.value
             task.lease_id = None
@@ -1026,7 +1027,7 @@ async def _complete_task(task_id: str, publish_result: Dict[str, Any]) -> Dict[s
         task.lease_expires_at = None
         task.completed_at = datetime.utcnow()
         extracted["bookkeeper_success"] = True
-        extracted["bookkeeper_terminal_state"] = "published_reconciliation_api"
+        extracted["bookkeeper_terminal_state"] = BookkeeperTerminalState.PUBLISHED_RECONCILIATION_API
         task.extracted_data = extracted
         await db.commit()
         return {"status": "completed"}
@@ -1058,7 +1059,7 @@ async def _handle_publish_failure(task_id: str, error: str) -> Dict[str, Any]:
                 )
             publish_meta.update(
                 {
-                    "status": "reauth_required",
+                    "status": BookkeeperTerminalState.REAUTH_REQUIRED,
                     "mode": "api_publish",
                     "last_error": error[:500],
                     "retryable": False,
@@ -1068,7 +1069,7 @@ async def _handle_publish_failure(task_id: str, error: str) -> Dict[str, Any]:
             extracted["accounting_publish"] = publish_meta
             extracted["bookkeeper_error"] = error[:500]
             extracted["bookkeeper_error_meta"] = {
-                "blocked_reason": "reauth_required",
+                "blocked_reason": BookkeeperTerminalState.REAUTH_REQUIRED,
                 "attempt_count": int(task.attempt_count or 0),
                 "retryable": False,
                 "captured_at": datetime.utcnow().isoformat(),
@@ -1079,7 +1080,7 @@ async def _handle_publish_failure(task_id: str, error: str) -> Dict[str, Any]:
                 "Accounting connection requires reauthentication before publish can continue. "
                 f"Reason: {error[:200]}"
             )
-            extracted["bookkeeper_terminal_state"] = "reauth_required"
+            extracted["bookkeeper_terminal_state"] = BookkeeperTerminalState.REAUTH_REQUIRED
             task.status = TaskStatus.NEEDS_CONTEXT.value
             task.lease_id = None
             task.leased_by = None
@@ -1090,7 +1091,7 @@ async def _handle_publish_failure(task_id: str, error: str) -> Dict[str, Any]:
             task.extracted_data = extracted
             await db.commit()
             return {
-                "status": "reauth_required",
+                "status": BookkeeperTerminalState.REAUTH_REQUIRED,
                 "attempt_count": int(task.attempt_count or 0),
                 "max_attempts": int(task.max_attempts or 0),
                 "retryable": False,
@@ -1107,7 +1108,7 @@ async def _handle_publish_failure(task_id: str, error: str) -> Dict[str, Any]:
         if fallback_reason:
             enqueue_seq = _next_sequence(extracted, "bookkeeping_enqueue_seq")
             extracted["bookkeeping_mode"] = "browser"
-            extracted["bookkeeper_terminal_state"] = "api_publish_fallback_browser"
+            extracted["bookkeeper_terminal_state"] = BookkeeperTerminalState.API_PUBLISH_FALLBACK_BROWSER
             fallback_status = (
                 "skipped_endpoint_missing_fallback_browser"
                 if fallback_reason == "accounting_publish_endpoint_missing"

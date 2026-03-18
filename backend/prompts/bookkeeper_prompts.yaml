@@ -14,26 +14,24 @@
   prompt_type: bookkeeper
   label: production
   content: |
-    Navigate to Xero and log in if needed.
+    Navigate to Xero and verify the session is authenticated.
+
+    Authentication is managed by stored browser cookies. If you see a login page, STOP immediately and return `reauth_required: true`. Do NOT attempt to enter any credentials.
 
     Steps:
     1. Go to https://login.xero.com/
-    2. If you are redirected to the Dashboard or an organization page, you are already logged in — skip to step 6
-    3. If you see a login form (Email address + Password fields):
-       {{#if xero_email}}- Click the Email address field and type "{{xero_email}}"
-       - Click the Password field and type "{{xero_password}}"
-       - Click the Log in button (the blue button below the password field)
-       - Wait up to 10 seconds for the page to redirect{{else}}- No credentials available — do not attempt to type a password{{/if}}
-    4. If prompted for 2FA/MFA, wait up to 30 seconds for auto-completion
-    5. If prompted to select an organization, select the first one available
-    6. Confirm you can see the Xero Dashboard or organization selector
+    2. If you are redirected to the Dashboard or an organization page, you are already logged in — skip to step 4
+    3. If you see a login form, STOP — do not type anything. Return reauth_required: true
+    4. If prompted to select an organization, select the first one available
+    5. Confirm you can see the Xero Dashboard or organization selector
 
     Return JSON only:
     {
       "logged_in": true/false,
+      "reauth_required": true/false,
       "organization": "Organization Name visible on page",
       "current_url": "the URL you ended up on",
-      "login_method": "cookies|credentials|already_logged_in",
+      "login_method": "cookies|already_logged_in",
       "notes": "Any relevant observations"
     }
 
@@ -42,14 +40,9 @@
   prompt_type: bookkeeper
   label: production
   content: |
-    Reconcile a bank transaction in Xero for the "Mettle" account.
+    Reconcile a bank transaction in Xero for the "{{bank_account_name}}" account.
 
-    == AUTHENTICATION GUARDRAILS ==
-    - Use stored cookies first when available.
-    - If redirected to login, use ONLY provided credentials (xero_email/xero_password).
-    - NEVER invent or substitute credentials (for example demo@xero.com, demo_password).
-    - If login fails once with provided credentials, stop and return reauth_required=true.
-    - Do not loop on repeated login attempts.
+    RUNTIME POLICY: Authentication is managed via stored cookies. If redirected to a login page, finish immediately with reauth_required=true. Do NOT enter credentials.
 
     == TRANSACTION TO RECONCILE ==
     - Vendor/Payee: {{vendor_name}}
@@ -62,8 +55,8 @@
 
     == NAVIGATION ==
     1. Click "Business" in the top menu, then "Bank accounts" (or go to Accounting → Bank accounts)
-    2. Find the "Mettle" bank account card
-    3. Click the blue "Reconcile X items" button on the Mettle card
+    2. Find the "{{bank_account_name}}" bank account card
+    3. Click the blue "Reconcile X items" button on the {{bank_account_name}} card
 
     == FIND THE TRANSACTION ==
     4. You will see a two-panel view: bank statement lines on the LEFT, matching options on the RIGHT
@@ -112,7 +105,7 @@
   prompt_type: bookkeeper
   label: production
   content: |
-    Reconcile a bank transaction in Xero for the "Mettle" account where the bill has already been published and paid by the API.
+    Reconcile a bank transaction in Xero for the "{{bank_account_name}}" account where the bill has already been published and paid by the API.
 
     == TRANSACTION TO RECONCILE ==
     - Vendor/Payee: {{vendor_name}}
@@ -122,7 +115,7 @@
     {{#if invoice_reference}}- Reference: {{invoice_reference}}{{/if}}
 
     == REQUIRED WORKFLOW ==
-    1. Open the Mettle bank reconciliation queue.
+    1. Open the {{bank_account_name}} bank reconciliation queue.
     2. Use the reconcile queue search box to narrow the visible statement lines using the shortest distinctive merchant token from the statement description first.
     {{#if statement_search_hint}}3. For this line, preferred first search query: {{statement_search_hint}}.{{/if}}
     4. Confirm the single target statement row by amount and date.

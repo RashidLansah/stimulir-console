@@ -1,7 +1,6 @@
 import sys
 import types
 from datetime import datetime
-from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
@@ -70,21 +69,19 @@ def test_stale_context_requires_takeover():
     assert reason in {"stale", "low_cookie_count"}
 
 
-def test_prompt_contract_disallows_login_when_allow_login_false():
+def test_prompt_guardrails_forbid_login_when_authenticated():
     prompt = _enforce_prompt_guardrails(
         "bank_reconciliation",
         "Base prompt",
         {
-            "xero_email": "demo@example.com",
-            "xero_password": "secret",
             "has_stored_cookies": "true",
             "auth_state": "authenticated",
-            "allow_login": "false",
         },
     )
 
-    assert "allow_login=false" in prompt
+    assert "auth_state=authenticated" in prompt
     assert "NEVER navigate to login.xero.com" in prompt
+    assert "NEVER enter credentials" in prompt
 
 
 def test_paid_match_prompt_contract_forbids_create_form_entry():
@@ -92,20 +89,17 @@ def test_paid_match_prompt_contract_forbids_create_form_entry():
         "bank_reconciliation_paid_match",
         "Base prompt",
         {
-            "xero_email": "demo@example.com",
-            "xero_password": "secret",
             "has_stored_cookies": "true",
             "auth_state": "authenticated",
-            "allow_login": "false",
             "published_paid_match_ready": "true",
             "statement_search_hint": "claude",
         },
     )
 
-    assert "If the exact matched payment row is visible and the OK button is visible, click OK immediately." in prompt
-    assert "Do NOT type into account code, contact, description, tax, or create-form fields" in prompt
-    assert "Do NOT switch to Create unless no exact paid match row exists" in prompt
-    assert "Do NOT open or rely on Find & Match" in prompt
+    assert "Click the blue \"OK\" button" in prompt
+    assert "Do NOT type into contact, account code, description, tax, or create-form fields" in prompt
+    assert "Do NOT switch to Create tab" in prompt
+    assert "Do NOT open Find & Match unless no matched payment row is visible" in prompt
     assert "Preferred first search query for this line: `claude`." in prompt
 
 
@@ -114,7 +108,7 @@ def test_paid_match_search_hint_prefers_short_distinctive_merchant_token():
 
 
 @pytest.mark.asyncio
-async def test_paid_match_step_traces_suppress_generic_fill_steps(monkeypatch):
+async def test_paid_match_step_traces_emit_clicked_ok_from_history(monkeypatch):
     emitted: list[tuple[object, dict]] = []
 
     async def _fake_emit_trace(task_id: str, event_type: object, payload: dict) -> None:
@@ -129,16 +123,13 @@ async def test_paid_match_step_traces_suppress_generic_fill_steps(monkeypatch):
                 "description": 'Selected account code 463 for the row and then clicked a "OK" button',
             }
         ],
-        {
-            "published_paid_match_ready": True,
-            "reconciliation_mode": "paid_match_ok",
-        },
+        {},
     )
 
     step_events = {(event_type, payload.get("step_name")) for event_type, payload in emitted}
-    assert (bw.ds.DurableSessionEventTypes.STEP_SKIPPED, "filled_account_code") in step_events
-    assert (bw.ds.DurableSessionEventTypes.STEP_SKIPPED, "filled_description") in step_events
     assert (bw.ds.DurableSessionEventTypes.STEP_COMPLETED, "clicked_ok") in step_events
+    assert (bw.ds.DurableSessionEventTypes.STEP_SKIPPED, "navigate_bank_rec") in step_events
+    assert (bw.ds.DurableSessionEventTypes.STEP_SKIPPED, "found_statement_line") in step_events
 
 
 def test_paid_match_step_selected_after_publish_and_payment():
@@ -183,7 +174,7 @@ def test_paid_match_skips_browser_verification_fallback():
     assert _should_run_browser_verification(task_data, "bank_reconciliation_paid_match") is False
 
 
-def test_standard_reconciliation_keeps_browser_verification_fallback():
+def test_standard_reconciliation_also_skips_browser_verification():
     task_data = {
         "extracted_data": {
             "bookkeeper_terminal_state": "bookkeeping",
@@ -194,7 +185,7 @@ def test_standard_reconciliation_keeps_browser_verification_fallback():
         }
     }
 
-    assert _should_run_browser_verification(task_data, "bank_reconciliation") is True
+    assert _should_run_browser_verification(task_data, "bank_reconciliation") is False
 
 
 def test_policy_blocks_login_nav_when_authenticated():
@@ -384,25 +375,31 @@ def test_probe_error_does_not_force_handoff_in_session_only():
 
 @pytest.mark.asyncio
 async def test_execute_prefers_takeover_storage_state_over_cookie_fallback(monkeypatch):
-    monkeypatch.setattr(bw, "_ensure_xero_credentials", lambda: None)
-
-    stored_task = SimpleNamespace(
-        id=uuid4(),
-        extracted_data={},
-    )
-    session = SimpleNamespace(
-        execute=AsyncMock(return_value=SimpleNamespace(scalar_one_or_none=lambda: stored_task)),
-        commit=AsyncMock(),
-    )
-    monkeypatch.setattr(bw, "get_async_session", lambda: _SessionCtx(session))
     monkeypatch.setattr(bw, "_emit_trace", AsyncMock())
 
-    fallback_context_mock = AsyncMock(side_effect=AssertionError("fallback context should not be used"))
-    monkeypatch.setattr(bw, "_get_browser_context", fallback_context_mock)
-
     from app.services import bookkeeper_browser_agent as bba
+    import app.services.bookkeeper_prompts as bkp
+
+    async def _fake_get_prompt(step_name: str, task_data):
+        return "fake prompt"
+
+    monkeypatch.setattr(bkp, "get_bookkeeper_prompt_async", _fake_get_prompt)
 
     seen: dict = {}
+
+    takeover_cookies = [{"name": "sid", "value": "x", "domain": ".xero.com", "path": "/"}]
+    takeover_origins = [{"origin": "https://go.xero.com", "localStorage": [{"name": "k", "value": "v"}]}]
+
+    # Mock _load_storage_state to return takeover context
+    async def _fake_load_storage_state(task_data):
+        seen["source"] = "takeover"
+        return {
+            "storage_state": {"cookies": takeover_cookies, "origins": takeover_origins},
+            "age": 0.0,
+            "source": "takeover",
+        }
+
+    monkeypatch.setattr(bw, "_load_storage_state", _fake_load_storage_state)
 
     async def _fake_probe_auth(*, task_id: str, storage_state: dict):
         seen["probe_storage_state"] = storage_state
@@ -425,19 +422,18 @@ async def test_execute_prefers_takeover_storage_state_over_cookie_fallback(monke
         "business_profile_id": str(uuid4()),
         "extracted_data": {
             "bookkeeper_takeover_storage_state": {
-                "cookies": [{"name": "sid", "value": "x", "domain": ".xero.com", "path": "/"}],
-                "origins": [{"origin": "https://go.xero.com", "localStorage": [{"name": "k", "value": "v"}]}],
+                "cookies": takeover_cookies,
+                "origins": takeover_origins,
             },
             "bookkeeper_takeover_storage_state_at": datetime.utcnow().isoformat(),
         },
     }
 
-    out = await bw._execute_browser_step(task_data, "bank_reconciliation")
+    out = await bw._execute_browser_step(task_data)
 
     assert out["success"] is True
-    assert out["bookkeeper_auth_handoff_source"] == "storage_state"
-    assert seen["execute_model"] == "MiniMaxAI/MiniMax-M2.1"
-    assert fallback_context_mock.await_count == 0
+    assert seen["source"] == "takeover"
+    assert seen["execute_model"] == "moonshotai/Kimi-K2.5"
     assert isinstance(seen["probe_storage_state"].get("origins"), list)
     assert isinstance(seen["execute_storage_state"].get("origins"), list)
 

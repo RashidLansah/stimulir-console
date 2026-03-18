@@ -12,11 +12,10 @@ import {
   type AgentPingSession,
 } from '@/lib/api/agent-ping-chat';
 import {
-  COMMUNICATION_PROVIDER_META,
-  COMMUNICATION_PROVIDER_ORDER,
   CommunicationProviderLogo,
+  getCommunicationProviderMeta,
+  getOrderedCommunicationProviders,
   type CommunicationProvider,
-  isCommunicationProvider,
 } from '@/lib/integrations/communication';
 import { StimulirLogo } from '@/components/brand/StimulirLogo';
 import {
@@ -599,30 +598,39 @@ export function BusinessProfileEditor({
     () => new Map(providers.map((provider) => [provider.key, provider])),
     [providers]
   );
+  const communicationProviderKeys = useMemo(() => {
+    const configuredProviders = providers
+      .filter((provider) => (provider.source ?? 'accountingcli') === 'agent_ping')
+      .map((provider) => provider.key);
+    const sessionProviders = communicationSessions
+      .map((session) =>
+        String(((session.last_route as Record<string, unknown> | null | undefined) || {}).channel || '')
+          .trim()
+          .toLowerCase()
+      )
+      .filter(Boolean);
+    return getOrderedCommunicationProviders([...configuredProviders, ...sessionProviders]);
+  }, [communicationSessions, providers]);
   const visibleCommunicationProviders = useMemo(() => {
-    return COMMUNICATION_PROVIDER_ORDER.filter((provider) => {
+    return communicationProviderKeys.filter((provider) => {
       const providerToggle = platformProviderToggles[provider];
       const providerInfo = providerInfoByKey.get(provider);
       const superadminOnly = providerToggle?.superadmin_only ?? providerInfo?.superadmin_only ?? false;
       const providerEnabled = providerToggle?.enabled ?? providerInfo?.platform_enabled ?? true;
       return providerEnabled && (!superadminOnly || isOverlord);
     });
-  }, [isOverlord, platformProviderToggles, providerInfoByKey]);
+  }, [communicationProviderKeys, isOverlord, platformProviderToggles, providerInfoByKey]);
   const communicationSessionsByProvider = useMemo(() => {
-    const grouped: Record<CommunicationProvider, AgentPingSession[]> = {
-      slack: [],
-      teams: [],
-      telegram: [],
-      whatsapp: [],
-    };
+    const grouped: Record<string, AgentPingSession[]> = Object.fromEntries(
+      communicationProviderKeys.map((provider) => [provider, [] as AgentPingSession[]])
+    );
     for (const session of communicationSessions) {
       const route = (session.last_route as Record<string, unknown> | null | undefined) || {};
       const channel = String(route.channel || '').trim().toLowerCase();
-      if (isCommunicationProvider(channel)) {
-        grouped[channel].push(session);
-      }
+      if (!channel) continue;
+      (grouped[channel] ||= []).push(session);
     }
-    for (const provider of COMMUNICATION_PROVIDER_ORDER) {
+    for (const provider of Object.keys(grouped)) {
       grouped[provider].sort((a, b) => {
         const aTime = new Date(a.updated_at).getTime();
         const bTime = new Date(b.updated_at).getTime();
@@ -630,7 +638,7 @@ export function BusinessProfileEditor({
       });
     }
     return grouped;
-  }, [communicationSessions]);
+  }, [communicationProviderKeys, communicationSessions]);
 
   const clearMailOAuthPolling = useCallback(() => {
     if (mailStatusPollIntervalRef.current) {
@@ -1181,18 +1189,11 @@ export function BusinessProfileEditor({
         setCommunicationSessions([]);
         return [];
       }
-      if (visibleCommunicationProviders.length === 0) {
-        setCommunicationSessions([]);
-        setCommunicationInbox(null);
-        return [];
-      }
       try {
         const sessions = await agentPingChatApi.listSessions();
         const rows = sessions.filter((session) => {
           const businessProfileId = String(session.business_profile_id || '').trim();
-          const route = (session.last_route as Record<string, unknown> | null | undefined) || {};
-          const channel = String(route.channel || '').trim().toLowerCase();
-          return businessProfileId === profile.id && isCommunicationProvider(channel);
+          return businessProfileId === profile.id;
         });
         rows.sort((a, b) => new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime());
         setCommunicationSessions(rows);
@@ -1216,7 +1217,7 @@ export function BusinessProfileEditor({
         return [];
       }
     },
-    [addToast, profile?.id, visibleCommunicationProviders.length]
+    [addToast, profile?.id]
   );
 
   const loadCommunicationMessages = useCallback(
@@ -1295,8 +1296,11 @@ export function BusinessProfileEditor({
         });
       }
 
-      setMyAccountingIntegrations(mineRows);
-      setAccountingIntegrations(businessRows.length > 0 ? businessRows : mineRows);
+      const accountingMineRows = mineRows.filter((row) => (row.source ?? 'accountingcli') !== 'agent_ping');
+      const accountingBusinessRows = businessRows.filter((row) => (row.source ?? 'accountingcli') !== 'agent_ping');
+
+      setMyAccountingIntegrations(accountingMineRows);
+      setAccountingIntegrations(accountingBusinessRows.length > 0 ? accountingBusinessRows : accountingMineRows);
 
       if (isOverlord) {
         if (platformProviderRes.status === 'fulfilled') {
@@ -1384,13 +1388,6 @@ export function BusinessProfileEditor({
 
   useEffect(() => {
     if (activeTab !== 'integrations' || !profileId || isCreating || loadingIntegration) return;
-    if (visibleCommunicationProviders.length === 0) {
-      setCommunicationSessions([]);
-      setCommunicationInbox(null);
-      setCommunicationMessages([]);
-      setCommunicationDraft('');
-      return;
-    }
     void fetchCommunicationSessions({ silent: true });
   }, [
     activeTab,
@@ -1398,7 +1395,6 @@ export function BusinessProfileEditor({
     isCreating,
     loadingIntegration,
     profileId,
-    visibleCommunicationProviders,
   ]);
 
   useEffect(() => {
@@ -2171,10 +2167,10 @@ export function BusinessProfileEditor({
 
   const handleOpenCommunicationInbox = useCallback(
     async (provider: CommunicationProvider) => {
-      const sessions = communicationSessionsByProvider[provider];
+      const sessions = communicationSessionsByProvider[provider] || [];
       const firstSession = sessions[0];
       if (!firstSession) {
-        addToast(`No ${COMMUNICATION_PROVIDER_META[provider].label} conversations have reached this business yet.`, 'info');
+        addToast(`No ${getCommunicationProviderMeta(provider).label} conversations have reached this business yet.`, 'info');
         return;
       }
       setCommunicationInbox({ provider, sessionKey: firstSession.session_key });
@@ -2691,7 +2687,7 @@ export function BusinessProfileEditor({
 
   const accountingProviders = providers.filter((provider) => {
     const source = provider.source ?? 'accountingcli';
-    return provider.key !== 'truelayer' && source !== 'truelayer';
+    return provider.key !== 'truelayer' && source === 'accountingcli';
   });
 
   const activeExternalAccountingProvider = useMemo(
@@ -3849,7 +3845,7 @@ export function BusinessProfileEditor({
                         <div>
                           <h3 className="text-sm font-semibold text-foreground">Accounting Integrations</h3>
                           <p className="text-xs text-muted-foreground">
-                            External accounting providers are user-scoped inside this business. Your connection powers your workflows; other users' connections stay visible for reference. Stimulir Ledger remains business-scoped and locks external accounting connections until it is disconnected.
+                            Your accounting connection powers your workflows, and Stimulir Ledger augments your existing setup when enabled.
                           </p>
                         </div>
                       </div>
@@ -4250,10 +4246,10 @@ export function BusinessProfileEditor({
 
                     <div className="space-y-2">
                       {visibleCommunicationProviders.map((provider) => {
-                      const meta = COMMUNICATION_PROVIDER_META[provider];
+                      const meta = getCommunicationProviderMeta(provider);
                       const providerToggle = platformProviderToggles[provider];
                       const providerInfo = providerInfoByKey.get(provider);
-                      const sessions = communicationSessionsByProvider[provider];
+                      const sessions = communicationSessionsByProvider[provider] || [];
                       const latestSession = sessions[0] || null;
                       const isPreview = providerToggle?.is_preview ?? providerInfo?.is_preview ?? meta.preview;
                       const superadminOnly = providerToggle?.superadmin_only ?? providerInfo?.superadmin_only ?? false;
@@ -4381,7 +4377,7 @@ export function BusinessProfileEditor({
                         <div className="flex items-center justify-between gap-3 border-b border-border px-4 py-3">
                           <div>
                             <h4 className="text-sm font-semibold text-foreground">
-                              {COMMUNICATION_PROVIDER_META[communicationInbox.provider].label} activity log
+                              {getCommunicationProviderMeta(communicationInbox.provider).label} activity log
                             </h4>
                             <p className="text-xs text-muted-foreground">
                               Recent agent-ping sessions for this business. Replies go back through the same channel route.
@@ -4399,7 +4395,7 @@ export function BusinessProfileEditor({
                         <div className="grid gap-0 lg:grid-cols-[280px_minmax(0,1fr)]">
                           <div className="border-b border-border lg:border-b-0 lg:border-r border-border p-3">
                             <div className="space-y-2">
-                              {communicationSessionsByProvider[communicationInbox.provider].map((session) => {
+                              {(communicationSessionsByProvider[communicationInbox.provider] || []).map((session) => {
                                 const active = communicationInbox.sessionKey === session.session_key;
                                 return (
                                   <button
@@ -4460,7 +4456,7 @@ export function BusinessProfileEditor({
                               <textarea
                                 value={communicationDraft}
                                 onChange={(event) => setCommunicationDraft(event.target.value)}
-                                placeholder={`Reply on ${COMMUNICATION_PROVIDER_META[communicationInbox.provider].label}...`}
+                                placeholder={`Reply on ${getCommunicationProviderMeta(communicationInbox.provider).label}...`}
                                 rows={3}
                                 className="min-h-[84px] flex-1 rounded-xl border border-border bg-background px-3 py-2 text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-primary/20"
                               />

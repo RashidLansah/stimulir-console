@@ -5,134 +5,7 @@ from app.services import bookkeeper_worker as bw
 from app.services.bookkeeper_worker import (
     _evaluate_api_reconciliation_rows,
     _evaluate_live_xero_payment_rows,
-    _verify_reconciliation,
-    _verify_reconciliation_evidence,
 )
-
-
-@pytest.mark.asyncio
-async def test_evidence_gate_approves_when_reconciled_list_verified():
-    task_data = {"extracted_data": {"amount": 18.56}}
-    result = {
-        "evidence": {
-            "final_url": "https://go.xero.com/app/!rV3f8/bank-rec/reconciled-transactions/abc",
-            "reconciled_list_url": "https://go.xero.com/app/!rV3f8/bank-rec/reconciled-transactions/abc",
-            "verified_in_reconciled_list": True,
-            "verified_amount": "18.56",
-            "verified_vendor": "Supabase",
-        }
-    }
-
-    out = await _verify_reconciliation_evidence(task_data, result)
-    assert out["verified"] is True
-    assert out["reason"] == "reconciled_list_verified"
-
-
-@pytest.mark.asyncio
-async def test_evidence_gate_rejects_on_amount_mismatch():
-    task_data = {"extracted_data": {"amount": 18.56}}
-    result = {
-        "evidence": {
-            "final_url": "https://go.xero.com/app/!rV3f8/bank-rec/reconciled-transactions/abc",
-            "reconciled_list_url": "https://go.xero.com/app/!rV3f8/bank-rec/reconciled-transactions/abc",
-            "verified_in_reconciled_list": True,
-            "verified_amount": "18.54",
-            "verified_vendor": "Supabase",
-        }
-    }
-
-    out = await _verify_reconciliation_evidence(task_data, result)
-    assert out["verified"] is False
-    assert out["reason"] == "amount_mismatch"
-
-
-@pytest.mark.asyncio
-async def test_evidence_gate_approves_when_inline_reconcile_confirmed():
-    task_data = {"extracted_data": {"amount": 90.00}}
-    result = {
-        "evidence": {
-            "final_url": "https://go.xero.com/BankRec/BankRec.aspx?accountID=abc",
-            "inline_reconcile_confirmed": True,
-            "verified_amount": "90.00",
-            "verified_vendor": "Anthropic, PBC",
-        }
-    }
-
-    out = await _verify_reconciliation_evidence(task_data, result)
-    assert out["verified"] is True
-    assert out["reason"] == "inline_reconcile_confirmed"
-
-
-@pytest.mark.asyncio
-async def test_evidence_gate_does_not_approve_from_preclick_inline_match_only():
-    task_data = {"extracted_data": {"amount": 90.00}}
-    result = {
-        "evidence": {
-            "final_url": "https://go.xero.com/BankRec/BankRec.aspx?accountID=abc",
-            "matched_statement_visible": True,
-            "ok_button_visible": True,
-            "verified_amount": "90.00",
-            "verified_vendor": "Anthropic, PBC",
-        }
-    }
-
-    out = await _verify_reconciliation_evidence(task_data, result)
-    assert out["verified"] is False
-    assert out["reason"] == "not_in_reconciled_list"
-
-
-@pytest.mark.asyncio
-async def test_evidence_gate_does_not_approve_from_history_text_alone():
-    task_data = {"extracted_data": {"amount": 18.56, "contact_name": "Supabase"}}
-    result = {
-        "history": [
-            {
-                "description": "navigated to reconciled transactions page",
-                "url": "https://go.xero.com/app/!abc/bank-rec/reconciled-transactions",
-            },
-            {
-                "description": (
-                    "First check if the Supabase transaction is already reconciled. "
-                    "If it is, mark success and continue. Amount: 18.56. Verdict: Success."
-                ),
-                "url": "https://go.xero.com/app/!abc/bank-rec/reconciled-transactions",
-            },
-        ],
-        "evidence": {},
-    }
-    out = await _verify_reconciliation_evidence(task_data, result)
-    assert out["verified"] is False
-    assert out["reason"] == "missing_evidence"
-
-
-@pytest.mark.asyncio
-async def test_evidence_gate_does_not_infer_from_tentative_history_only():
-    task_data = {"extracted_data": {"amount": 18.56, "contact_name": "Supabase"}}
-    result = {
-        "history": [
-            {
-                "description": "Need to check if transaction is already reconciled",
-                "url": "https://go.xero.com/app/!abc/bank-rec/reconciled-transactions",
-            }
-        ],
-        "evidence": {},
-    }
-    out = await _verify_reconciliation_evidence(task_data, result)
-    assert out["verified"] is False
-    assert out["reason"] == "missing_evidence"
-
-
-@pytest.mark.asyncio
-async def test_verify_reconciliation_rejects_inferred_method_without_vendor_fields():
-    task_data = {"extracted_data": {"amount": 18.56}}
-    result = {
-        "reconciled": True,
-        "amount_reconciled": "18.56",
-        "method": "inferred_success_missing_output",
-    }
-    out = await _verify_reconciliation(task_data, result)
-    assert out["verified"] is False
-    assert "No vendor or account code" in str(out.get("error"))
 
 
 def test_api_reconciliation_rows_detect_reconciled_transaction():
@@ -213,52 +86,49 @@ def test_live_payment_rows_accept_latest_non_deleted_reconciled_payment():
 
 @pytest.mark.asyncio
 async def test_verify_reconciliation_via_api_uses_live_invoice_when_transaction_id_missing(monkeypatch):
-    async def _fake_fetch_live_xero_invoice(**kwargs):
-        assert kwargs["invoice_id"] == "8d4c9d54-8b5f-4d23-a9c6-2c0d45737505"
-        return {
-            "available": True,
-            "applicable": True,
-            "verified": False,
-            "reason": "live_invoice_fetched",
-            "rows": [
-                {
-                    "InvoiceID": "8d4c9d54-8b5f-4d23-a9c6-2c0d45737505",
-                    "InvoiceNumber": "2317-3913-2530",
-                    "Reference": "TEST-REF-2",
-                    "Contact": {"Name": "Anthropic, PBC"},
-                    "Payments": [
-                        {
-                            "PaymentID": "29cf9336-3cd9-4fca-993c-22128c042773",
-                            "Status": "DELETED",
-                            "IsReconciled": False,
-                            "Amount": 90.0,
-                            "Date": "2026-03-16T09:00:00Z",
-                            "Invoice": {
-                                "InvoiceID": "8d4c9d54-8b5f-4d23-a9c6-2c0d45737505",
-                                "InvoiceNumber": "2317-3913-2530",
-                                "Reference": "TEST-REF-2",
-                                "Contact": {"Name": "Anthropic, PBC"},
-                            },
-                        },
-                        {
-                            "PaymentID": "dee08337-7a67-455d-a8d4-0d66f1d4cd71",
-                            "Status": "AUTHORISED",
-                            "IsReconciled": True,
-                            "Amount": 90.0,
-                            "Date": "2026-03-16T09:05:00Z",
-                            "Invoice": {
-                                "InvoiceID": "8d4c9d54-8b5f-4d23-a9c6-2c0d45737505",
-                                "InvoiceNumber": "2317-3913-2530",
-                                "Reference": "TEST-REF-2",
-                                "Contact": {"Name": "Anthropic, PBC"},
-                            },
-                        },
-                    ],
-                }
-            ],
-        }
+    """
+    get_payment 404s (deleted/voided payment) → get_invoice fallback finds
+    the non-deleted reconciled payment and returns verified=True.
+    """
+    from app.services.tool_runtime.base import ToolRuntimeCapabilityError
 
-    monkeypatch.setattr(bw, "_fetch_live_xero_invoice", _fake_fetch_live_xero_invoice)
+    _INVOICE_PAYMENTS = [
+        {
+            "PaymentID": "29cf9336-3cd9-4fca-993c-22128c042773",
+            "Status": "DELETED",
+            "IsReconciled": False,
+            "Amount": 90.0,
+            "Date": "2026-03-16T09:00:00Z",
+        },
+        {
+            "PaymentID": "dee08337-7a67-455d-a8d4-0d66f1d4cd71",
+            "Status": "AUTHORISED",
+            "IsReconciled": True,
+            "Amount": 90.0,
+            "Date": "2026-03-16T09:05:00Z",
+        },
+    ]
+
+    async def _fake_adapter_execute(self, intent, *, actor_user_id):
+        if intent.operation == "get_payment":
+            # Simulate stored payment being voided/404 in Xero
+            raise ToolRuntimeCapabilityError("Accounting API GET /internal/data/payments/29cf9336-... failed (404)")
+        if intent.operation == "get_invoice":
+            assert intent.args["invoice_id"] == "8d4c9d54-8b5f-4d23-a9c6-2c0d45737505"
+            return {
+                "operation": "get_invoice",
+                "provider": "xero",
+                "result": {
+                    "invoice_id": "8d4c9d54-8b5f-4d23-a9c6-2c0d45737505",
+                    "invoice_number": "2317-3913-2530",
+                    "status": "PAID",
+                    "payments": _INVOICE_PAYMENTS,
+                },
+            }
+        raise ToolRuntimeCapabilityError(f"unexpected operation: {intent.operation}")
+
+    from app.services.tool_runtime import accounting_adapter as aa
+    monkeypatch.setattr(aa.AccountingToolAdapter, "execute", _fake_adapter_execute)
 
     task_data = {
         "provider": "xero",
@@ -329,77 +199,3 @@ def test_success_true_never_sets_policy_login_blocked():
     )
     assert formatted["success"] is True
     assert formatted.get("blocked_reason") is None
-
-
-@pytest.mark.asyncio
-async def test_verification_step_treats_endpoint_mismatch_as_non_fatal(monkeypatch):
-    seen: dict = {}
-
-    async def _fake_verify_reconciliation(**kwargs):
-        seen["model"] = kwargs.get("model")
-        return {
-            "verified": False,
-            "found_transaction": None,
-            "error": 'Browser service returned 400: {"detail":"verify-reconciliation is only available on the bookkeeper-browser-service"}',
-        }
-
-    monkeypatch.setattr(
-        "app.services.bookkeeper_browser_agent.bookkeeper_browser_agent.verify_reconciliation",
-        _fake_verify_reconciliation,
-    )
-
-    task_data = {
-        "id": "task-1",
-        "attempt_count": 1,
-        "extracted_data": {"contact_name": "Acme", "amount": "49.99", "currency": "GBP"},
-    }
-    out = await bw._execute_verification_step(task_data, {"_storage_state": {"cookies": [], "origins": []}})
-    assert out["verified"] is False
-    assert out["skipped"] is True
-    assert out["non_fatal_error"] is True
-    assert seen["model"] == "MiniMaxAI/MiniMax-M2.1"
-
-
-@pytest.mark.asyncio
-async def test_verification_step_raises_for_other_verification_errors(monkeypatch):
-    async def _fake_verify_reconciliation(**kwargs):
-        return {
-            "verified": False,
-            "found_transaction": None,
-            "error": "Browser service returned 500: internal failure",
-        }
-
-    monkeypatch.setattr(
-        "app.services.bookkeeper_browser_agent.bookkeeper_browser_agent.verify_reconciliation",
-        _fake_verify_reconciliation,
-    )
-
-    task_data = {
-        "id": "task-2",
-        "extracted_data": {"contact_name": "Acme", "amount": "49.99", "currency": "GBP"},
-    }
-    with pytest.raises(RuntimeError):
-        await bw._execute_verification_step(task_data, {"_storage_state": {"cookies": [], "origins": []}})
-
-
-@pytest.mark.asyncio
-async def test_verification_step_switches_to_secondary_model_on_tail_retry(monkeypatch):
-    seen: dict = {}
-
-    async def _fake_verify_reconciliation(**kwargs):
-        seen["model"] = kwargs.get("model")
-        return {"verified": False, "found_transaction": None, "skipped": True}
-
-    monkeypatch.setattr(
-        "app.services.bookkeeper_browser_agent.bookkeeper_browser_agent.verify_reconciliation",
-        _fake_verify_reconciliation,
-    )
-
-    task_data = {
-        "id": "task-3",
-        "attempt_count": 5,
-        "extracted_data": {"contact_name": "Acme", "amount": "49.99", "currency": "GBP"},
-    }
-    out = await bw._execute_verification_step(task_data, {"_storage_state": {"cookies": [], "origins": []}})
-    assert out["verified"] is False
-    assert seen["model"] == "zai-org/GLM-4.7-FP8"

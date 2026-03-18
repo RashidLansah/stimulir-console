@@ -24,8 +24,8 @@ business_integration_secret_prefix = "business-integrations"
 choreo_image = ""
 # Optional overrides for tool-service images (full image URI)
 mailcli_api_image           = "ghcr.io/tosi-n/mailcli:v0.1.12"
-accountingcli_api_image     = "ghcr.io/tosi-n/accountingcli:v0.1.10"
-accountingcli_worker_image  = "ghcr.io/tosi-n/accountingcli:v0.1.10-worker"
+accountingcli_api_image     = "ghcr.io/tosi-n/accountingcli:v0.1.15"
+accountingcli_worker_image  = "ghcr.io/tosi-n/accountingcli:v0.1.15-worker"
 doccli_api_image            = "ghcr.io/tosi-n/doccli:v0.1.2"
 doccli_worker_image         = "ghcr.io/tosi-n/doccli:v0.1.2-worker"
 

@@ -8,47 +8,17 @@ import logging
 import re
 from typing import Any, Dict
 
+from pydantic import BaseModel
+
+from app.services.bookkeeper_constants import (
+    BookkeeperTerminalState,
+    GENERIC_STATEMENT_TOKENS,
+)
+
 logger = logging.getLogger(__name__)
 
 _PROMPTS_CACHE: Dict[str, str] = {}
 _CACHE_LOADED = False
-
-# Cache Xero credentials at module load time
-_XERO_CREDENTIALS_CACHED = False
-_XERO_LOGIN_EMAIL: str = ""
-_XERO_LOGIN_PASSWORD: str = ""
-
-_GENERIC_STATEMENT_TOKENS = {
-    "subscription",
-    "invoice",
-    "payment",
-    "purchase",
-    "card",
-    "card_purchase",
-    "charge",
-    "spent",
-    "received",
-    "san",
-    "francisco",
-    "usa",
-    "gbp",
-    "usd",
-    "eur",
-    "max",
-    "plan",
-}
-
-def _ensure_xero_credentials():
-    """Ensure Xero credentials are cached. Handles pydantic-settings reload edge cases."""
-    global _XERO_CREDENTIALS_CACHED, _XERO_LOGIN_EMAIL, _XERO_LOGIN_PASSWORD
-    if not _XERO_CREDENTIALS_CACHED:
-        try:
-            from app.core.config import settings
-            _XERO_LOGIN_EMAIL = getattr(settings, "XERO_LOGIN_EMAIL", "") or ""
-            _XERO_LOGIN_PASSWORD = getattr(settings, "XERO_LOGIN_PASSWORD", "") or ""
-            _XERO_CREDENTIALS_CACHED = True
-        except Exception as e:
-            logger.error(f"Failed to cache Xero credentials: {e}")
 
 
 def _derive_statement_search_hint(description: str) -> str:
@@ -61,7 +31,7 @@ def _derive_statement_search_hint(description: str) -> str:
     preferred: list[str] = []
     for chunk in chunks:
         normalized = re.sub(r"[^a-z0-9.]+", "", chunk.lower())
-        if not normalized or normalized in _GENERIC_STATEMENT_TOKENS:
+        if not normalized or normalized in GENERIC_STATEMENT_TOKENS:
             continue
         if normalized.isdigit():
             continue
@@ -77,6 +47,190 @@ def _derive_statement_search_hint(description: str) -> str:
     fallback = re.sub(r"[^a-z0-9]+", " ", raw.lower()).strip()
     return (fallback.split()[0] if fallback else "").strip()
 
+
+# ---------------------------------------------------------------------------
+# Prompt context model — single source of truth for template variables
+# ---------------------------------------------------------------------------
+
+class BookkeeperPromptContext(BaseModel):
+    """All injectable context variables for bookkeeper prompt templates.
+
+    Constructed from task_data — single source of truth for template rendering.
+    """
+
+    # Transaction identity
+    vendor_name: str = ""
+    amount: str = ""
+    currency: str = "GBP"
+    description: str = ""
+    transaction_date: str = ""
+    category: str = ""
+    notes: str = ""
+
+    # Invoice matching
+    matched_invoice: str = ""
+    invoice_reference: str = ""
+    account_code: str = ""
+
+    # Research
+    research_confidence: str = ""
+
+    # Auth state (managed by agent-auth-service; no credentials in prompts)
+    has_stored_cookies: str = ""
+    auth_state: str = "unknown"
+
+    # Resume state
+    resume_last_url: str = ""
+    resume_milestone: str = ""
+    resume_at: str = ""
+
+    # Paid-match readiness
+    published_paid_match_ready: str = ""
+
+    # Bank reconciliation
+    bank_account_id: str = ""
+    bank_rec_url: str = ""
+    bank_account_name: str = ""
+    statement_search_hint: str = ""
+
+    @classmethod
+    def from_task_data(cls, task_data: Dict[str, Any]) -> "BookkeeperPromptContext":
+        """Extract all template variables from task_data.
+
+        Mirrors the extraction logic previously inlined in
+        ``get_bookkeeper_prompt_async`` — every edge-case guard
+        (None checks, nested ``.get()`` chains) is preserved.
+        """
+        extracted_data = task_data.get("extracted_data", {})
+        if not isinstance(extracted_data, dict):
+            extracted_data = {}
+
+        research = extracted_data.get("research_results", {})
+        if not isinstance(research, dict):
+            research = {}
+
+        matched_inv = extracted_data.get("matched_invoice", {})
+        if not isinstance(matched_inv, dict):
+            matched_inv = {}
+
+        line_items = extracted_data.get("line_items", [])
+        if not isinstance(line_items, list):
+            line_items = []
+        first_line = line_items[0] if line_items else {}
+        if not isinstance(first_line, dict):
+            first_line = {}
+
+        resume = extracted_data.get("bookkeeper_resume", {})
+        if not isinstance(resume, dict):
+            resume = {}
+
+        # --- Transaction identity ---
+        vendor_name = (
+            extracted_data.get("vendor_name")
+            or extracted_data.get("contact_name")
+            or ""
+        )
+        amount = str(extracted_data.get("amount", ""))
+        currency = extracted_data.get("currency", "GBP")
+        description = (
+            extracted_data.get("description")
+            or first_line.get("description")
+            or extracted_data.get("reference")
+            or ""
+        )
+        transaction_date = (
+            extracted_data.get("transaction_date")
+            or extracted_data.get("date", "")
+        )
+        category = extracted_data.get("category", "")
+        notes = extracted_data.get("notes", "")
+
+        # --- Invoice matching ---
+        matched_invoice_flag = "true" if matched_inv else ""
+        invoice_reference = matched_inv.get("invoice_number", "")
+        account_code = (
+            extracted_data.get("account_code")
+            or first_line.get("account_code")
+            or matched_inv.get("account_code")
+            or ""
+        )
+
+        # --- Research ---
+        research_confidence = str(research.get("overall_confidence", ""))
+
+        # --- Auth state (cookie/session context only — no credentials) ---
+        has_stored_cookies = extracted_data.get("has_stored_cookies", "")
+        auth_state = extracted_data.get("auth_state", "unknown")
+
+        # --- Resume ---
+        resume_last_url = resume.get("last_url", "")
+        resume_milestone = resume.get("milestone", "")
+        resume_at = resume.get("updated_at", "")
+
+        # --- Paid-match readiness ---
+        terminal_state = extracted_data.get("bookkeeper_terminal_state")
+        accounting_publish = extracted_data.get("accounting_publish")
+
+        published_paid_match_ready = (
+            "true"
+            if (
+                terminal_state == BookkeeperTerminalState.PUBLISHED_API_PENDING_BROWSER_RECONCILIATION
+                and isinstance(accounting_publish, dict)
+                and str(accounting_publish.get("status") or "").strip().lower() == "published"
+                and isinstance(accounting_publish.get("payment"), dict)
+                and str(accounting_publish["payment"].get("status") or "").strip().lower() == "paid"
+            )
+            else ""
+        )
+
+        # --- Bank reconciliation ---
+        publish = accounting_publish if isinstance(accounting_publish, dict) else {}
+        payment = publish.get("payment", {}) if isinstance(publish.get("payment"), dict) else {}
+        payment_raw = payment.get("raw", {}) if isinstance(payment.get("raw"), dict) else {}
+        account_info = payment_raw.get("Account", {}) if isinstance(payment_raw.get("Account"), dict) else {}
+        bank_account_id = account_info.get("AccountID") or ""
+        bank_rec_url = (
+            f"https://go.xero.com/BankRec/BankRec.aspx?accountId={bank_account_id}"
+            if bank_account_id
+            else ""
+        )
+        bank_account_name = account_info.get("Name") or ""
+
+        # --- Statement search hint ---
+        statement_search_hint = _derive_statement_search_hint(description)
+
+        return cls(
+            vendor_name=vendor_name,
+            amount=amount,
+            currency=currency,
+            description=description,
+            transaction_date=transaction_date,
+            category=category,
+            notes=notes,
+            matched_invoice=matched_invoice_flag,
+            invoice_reference=invoice_reference,
+            account_code=account_code,
+            research_confidence=research_confidence,
+            has_stored_cookies=has_stored_cookies,
+            auth_state=auth_state,
+            resume_last_url=resume_last_url,
+            resume_milestone=resume_milestone,
+            resume_at=resume_at,
+            published_paid_match_ready=published_paid_match_ready,
+            bank_account_id=bank_account_id,
+            bank_rec_url=bank_rec_url,
+            bank_account_name=bank_account_name,
+            statement_search_hint=statement_search_hint,
+        )
+
+    def to_template_vars(self) -> Dict[str, str]:
+        """Flat dict for template rendering."""
+        return {k: str(v) if v is not None else "" for k, v in self.model_dump().items()}
+
+
+# ---------------------------------------------------------------------------
+# Prompt loading
+# ---------------------------------------------------------------------------
 
 async def load_prompts_from_db(db) -> Dict[str, str]:
     """Load bookkeeper prompts from database via PromptManager."""
@@ -105,8 +259,6 @@ async def get_bookkeeper_prompt_async(step_name: str, task_data: Dict[str, Any])
     """
     from app.core.database import get_async_session
 
-    _ensure_xero_credentials()
-
     async with get_async_session() as db:
         if not _CACHE_LOADED:
             await load_prompts_from_db(db)
@@ -114,117 +266,46 @@ async def get_bookkeeper_prompt_async(step_name: str, task_data: Dict[str, Any])
         prompt_key = f"bookkeeper_{step_name}"
         prompt_content = _PROMPTS_CACHE.get(prompt_key)
 
-        extracted_data = task_data.get("extracted_data", {})
-        research = extracted_data.get("research_results", {})
-        matched_inv = extracted_data.get("matched_invoice", {})
-        line_items = extracted_data.get("line_items", [])
-        first_line = line_items[0] if line_items else {}
-        resume = extracted_data.get("bookkeeper_resume", {}) if isinstance(extracted_data, dict) else {}
-        if not isinstance(resume, dict):
-            resume = {}
-
-        variables = {
-            "vendor_name": (
-                extracted_data.get("vendor_name")
-                or extracted_data.get("contact_name")
-                or ""
-            ),
-            "amount": str(extracted_data.get("amount", "")),
-            "currency": extracted_data.get("currency", "GBP"),
-            "description": (
-                extracted_data.get("description")
-                or first_line.get("description")
-                or extracted_data.get("reference")
-                or ""
-            ),
-            "transaction_date": (
-                extracted_data.get("transaction_date")
-                or extracted_data.get("date", "")
-            ),
-            "category": extracted_data.get("category", ""),
-            "notes": extracted_data.get("notes", ""),
-            "matched_invoice": "true" if matched_inv else "",
-            "invoice_reference": matched_inv.get("invoice_number", ""),
-            "account_code": (
-                extracted_data.get("account_code")
-                or first_line.get("account_code")
-                or matched_inv.get("account_code")
-                or ""
-            ),
-            "research_confidence": str(research.get("overall_confidence", "")),
-            "xero_email": _XERO_LOGIN_EMAIL,
-            "xero_password": _XERO_LOGIN_PASSWORD,
-            "has_stored_cookies": extracted_data.get("has_stored_cookies", ""),
-            "auth_state": extracted_data.get("auth_state", "unknown"),
-            "allow_login": extracted_data.get("allow_login", "true"),
-            "resume_last_url": resume.get("last_url", ""),
-            "resume_milestone": resume.get("milestone", ""),
-            "resume_at": resume.get("updated_at", ""),
-            "published_paid_match_ready": (
-                "true"
-                if (
-                    extracted_data.get("bookkeeper_terminal_state") == "published_api_pending_browser_reconciliation"
-                    and isinstance(extracted_data.get("accounting_publish"), dict)
-                    and str(extracted_data["accounting_publish"].get("status") or "").strip().lower() == "published"
-                    and isinstance(extracted_data["accounting_publish"].get("payment"), dict)
-                    and str(extracted_data["accounting_publish"]["payment"].get("status") or "").strip().lower() == "paid"
-                )
-                else ""
-            ),
-        }
-        variables["statement_search_hint"] = _derive_statement_search_hint(variables.get("description") or "")
+        ctx = BookkeeperPromptContext.from_task_data(task_data)
+        variables = ctx.to_template_vars()
 
         if not prompt_content:
             raise RuntimeError(
                 f"Missing required prompt '{prompt_key}' in PromptManager for bookkeeper step '{step_name}'."
             )
 
-        logger.debug(f"Rendering prompt for {step_name} with xero_email={_XERO_LOGIN_EMAIL[:5]}... has_stored_cookies={variables.get('has_stored_cookies', 'NOT_SET')}")
+        logger.debug(f"Rendering prompt for {step_name} with auth_state={ctx.auth_state} has_stored_cookies={ctx.has_stored_cookies or 'NOT_SET'}")
         rendered = _render_template(prompt_content, variables)
         return _enforce_prompt_guardrails(step_name, rendered, variables)
 
 
 def _enforce_prompt_guardrails(step_name: str, rendered_prompt: str, variables: Dict[str, Any]) -> str:
-    """Add deterministic credential/login guardrails to bookkeeper prompts.
+    """Add deterministic auth/navigation guardrails to bookkeeper prompts.
 
-    This protects execution when DB prompt versions drift and omit critical
-    login constraints.
+    Auth is handled by the managed auth service (agent-auth-service) via
+    cookie-based sessions.  Credentials are never embedded in prompts.
     """
     if step_name not in {"xero_login", "bank_reconciliation", "bank_reconciliation_paid_match"}:
         return rendered_prompt
 
-    xero_email = (variables.get("xero_email") or "").strip()
-    xero_password = (variables.get("xero_password") or "").strip()
-    has_credentials = bool(xero_email and xero_password)
     has_stored_cookies = bool((variables.get("has_stored_cookies") or "").strip())
     auth_state = (variables.get("auth_state") or "unknown").strip().lower()
-    allow_login = str(variables.get("allow_login", "true")).strip().lower() in {"true", "1", "yes"}
 
-    credential_section = (
-        f"Email: {xero_email}\nPassword: {xero_password}"
-        if has_credentials
-        else "No valid credentials were provided."
-    )
     cookie_hint = (
-        "Stored cookies are available. Try cookie-authenticated navigation first, "
-        "then use credentials only if redirected to login."
+        "Stored cookies are available. The browser session should already be authenticated."
         if has_stored_cookies
-        else "Stored cookies are not available. Credentials are required for login."
+        else "No stored cookies. Auth is managed by the auth service — do not attempt manual login."
     )
 
     guardrails = f"""
 
 == AUTHENTICATION GUARDRAILS (MANDATORY) ==
 - {cookie_hint}
-- auth_state={auth_state}; allow_login={str(allow_login).lower()}
-- If auth_state=authenticated OR allow_login=false: NEVER navigate to login.xero.com and NEVER attempt credential entry.
-- Use ONLY the credentials listed below. Never invent, guess, or substitute credentials.
-- Never use placeholder credentials such as demo@xero.com, demo_password, test@example.com, or any synthetic value.
-- If login remains blocked after one credential attempt, stop and return failure with reauth_required=true.
-- Do not keep retrying login in a loop.
-
-== CREDENTIALS ==
-{credential_section}
+- auth_state={auth_state}
+- Auth is managed by the agent-auth-service via cookie-based sessions. NEVER enter credentials into login forms.
+- If auth_state=authenticated: NEVER navigate to login.xero.com.
+- If redirected to a login page, stop and return failure with reauth_required=true.
+- Do not attempt credential entry under any circumstances.
 """
 
     deterministic_hint = ""
@@ -244,19 +325,34 @@ def _enforce_prompt_guardrails(step_name: str, rendered_prompt: str, variables: 
 """
         if step_name == "bank_reconciliation_paid_match" or str(variables.get("published_paid_match_ready") or "").strip().lower() in {"true", "1", "yes"}:
             search_hint = str(variables.get("statement_search_hint") or "").strip()
-            deterministic_hint += """
+            bank_rec_url = str(variables.get("bank_rec_url") or "").strip()
+            bank_account_name = str(variables.get("bank_account_name") or "").strip()
+
+            nav_instruction = f"1. Navigate directly to: {bank_rec_url}" if bank_rec_url else "1. Navigate to https://go.xero.com/ → Banking → bank account → Reconcile tab"
+            if bank_account_name and not bank_rec_url:
+                nav_instruction += f" (bank account: {bank_account_name})"
+
+            deterministic_hint += f"""
 
 == API-PUBLISHED PAID BILL HANDOFF (MANDATORY) ==
 - This bill has already been created in Xero and marked paid by the API path.
-- Treat the green matched payment row as the target record, not as a discovery hint.
-- Start queue search with the shortest distinctive merchant token from the statement description, not the full sentence.
-- Stay on the Match tab for the target statement line.
-- If the exact matched payment row is visible and the OK button is visible, click OK immediately.
-- Once OK is clicked, stop the run after the first clear inline confirmation. Do not navigate elsewhere to keep browsing.
-- Do NOT type into account code, contact, description, tax, or create-form fields while the green matched payment row is visible.
-- Do NOT switch to Create unless no exact paid match row exists for the target statement line.
-- Do NOT open or rely on Find & Match for this path unless no exact matched payment row is present.
-- Use Find & Match only as fallback when the paid bill match is not already present.
+- Your ONLY job: navigate to bank reconciliation, search for the statement line, click OK, and stop.
+
+STEP-BY-STEP PROCEDURE (follow exactly):
+{nav_instruction}
+2. Use the search box ("Search for Payee, Amount, Reference, Cheque No., or Analysis Code") to search for the target transaction
+   - Use the search hint provided below as the search query
+3. The search should filter to show the matching bank statement line on the left and a green matched payment row on the right (under the "Match" tab)
+4. The green payment row shows the bill payment that was created by API — it is the correct match
+5. Click the blue "OK" button that appears between the bank statement line and the green matched payment row
+6. Once OK is clicked, STOP. Do not navigate anywhere else. Do not browse further.
+
+CONSTRAINTS:
+- Do NOT type into contact, account code, description, tax, or create-form fields
+- Do NOT switch to Create tab — stay on Match tab
+- Do NOT open Find & Match unless no matched payment row is visible
+- Do NOT click on any other transaction — only the one matching the search
+- If the OK button is not visible after searching, the match may not have loaded — wait briefly then check again
 """
             if search_hint:
                 deterministic_hint += f"- Preferred first search query for this line: `{search_hint}`.\n"
@@ -275,12 +371,6 @@ def _enforce_prompt_guardrails(step_name: str, rendered_prompt: str, variables: 
 """
 
     return f"{rendered_prompt.rstrip()}{guardrails}{deterministic_hint}{resume_hint}\n"
-
-
-def _get_default_prompt(step_name: str) -> str:
-    raise RuntimeError(
-        f"Default prompt fallback is disabled in strict mode (step: {step_name})."
-    )
 
 
 def _render_template(template: str, variables: Dict[str, Any]) -> str:
@@ -327,7 +417,7 @@ def get_verification_prompt(*, vendor: str, amount: str, currency: str = "GBP") 
         f"- Vendor / Contact: {vendor}\n"
         f"- Amount: {currency} {amount}\n\n"
         f"Confirm whether this transaction appears in the reconciled list.\n\n"
-        f'Return JSON only: {{"verified": true or false, '
+        f'"Return JSON only: {{"verified": true or false, '
         f'"found_transaction": {{...details if found, null if not found}}}}\n\n'
         f"Do NOT click any buttons that modify data. Read-only verification only."
     )

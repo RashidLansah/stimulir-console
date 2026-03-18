@@ -407,15 +407,27 @@ def _text_indicates_paid_match_terminal_click(text: str | None) -> bool:
     lowered = str(text or "").strip().lower()
     if not lowered:
         return False
-    return bool(
-        ("click" in lowered or "clicked" in lowered or "click_element" in lowered)
-        and (
-            re.search(r'\bok\b', lowered) is not None
-            or "role=button \"ok\"" in lowered
-            or "role=button 'ok'" in lowered
-            or re.search(r'\breconcile\b', lowered) is not None
-        )
-    )
+    if not ("click" in lowered or "clicked" in lowered or "click_element" in lowered):
+        return False
+    # Match the blue "OK" button — the primary paid-match completion action.
+    if (
+        re.search(r'\bok\b', lowered) is not None
+        or 'role=button "ok"' in lowered
+        or "role=button 'ok'" in lowered
+    ):
+        return True
+    # Match "reconcile" only when it refers to the actual reconciliation action,
+    # NOT a navigation button like "Reconcile 14 items" or the "Reconcile (14)"
+    # tab header on the BankRec page.
+    if re.search(r'\breconcile\b', lowered) is not None:
+        # Exclude navigation buttons: "Reconcile 14 items/transactions"
+        if re.search(r'\breconcile\s+\d+\s*(item|transaction|entr)', lowered):
+            return False
+        # Exclude BankRec tab header: "Reconcile (14)" or "Reconcile\xa0(\n14\n)"
+        if re.search(r'reconcile\s*\(?\s*\d+\s*\)?', lowered):
+            return False
+        return True
+    return False
 
 
 def _extract_paid_match_step_signal(agent_instance: Any) -> dict[str, Any]:
@@ -423,25 +435,60 @@ def _extract_paid_match_step_signal(agent_instance: Any) -> dict[str, Any]:
     if history_obj is None:
         return {"clicked_ok_confirmed": False}
 
-    latest_action_text = ""
+    # Safety: require at least 5 completed steps before the signal can fire.
+    # The agent physically cannot navigate to dashboard, click into BankRec,
+    # search, identify the match, and click OK in fewer steps.
+    step_count = 0
+    try:
+        steps = getattr(history_obj, "history", None) or []
+        step_count = len(steps)
+    except Exception:
+        step_count = 0
+    if step_count < 5:
+        return {"clicked_ok_confirmed": False}
+
+    # Extract only action RESULT text, not model thinking/planning/next_goal.
+    # The raw step str() includes AgentOutput(thinking=..., plan_update=[...]) which
+    # can contain future-tense plan text like "Click OK on green matched payment row"
+    # that falsely triggers the terminal-click detector.
+    result_texts: list[str] = []
+    try:
+        steps = getattr(history_obj, "history", None) or []
+        if steps:
+            latest_step = steps[-1]
+            # browser-use ActionResult objects live in step.result
+            results = getattr(latest_step, "result", None) or []
+            if not isinstance(results, (list, tuple)):
+                results = [results]
+            for r in results:
+                for attr in ("extracted_content", "long_term_memory"):
+                    val = getattr(r, attr, None)
+                    if val and isinstance(val, str):
+                        result_texts.append(val.lower())
+    except Exception:
+        pass
+
+    # Also check action_history for the latest action description (post-execution).
     try:
         action_history_fn = getattr(history_obj, "action_history", None)
         if callable(action_history_fn):
             action_steps = action_history_fn() or []
             if action_steps:
-                latest_action_text = json.dumps(action_steps[-1], ensure_ascii=False).lower()
+                latest = action_steps[-1]
+                # Only include action result fields, not the full model output.
+                if isinstance(latest, dict):
+                    for key in ("extracted_content", "long_term_memory", "description"):
+                        val = latest.get(key)
+                        if val and isinstance(val, str):
+                            result_texts.append(val.lower())
+                elif hasattr(latest, "extracted_content"):
+                    val = getattr(latest, "extracted_content", None)
+                    if val and isinstance(val, str):
+                        result_texts.append(val.lower())
     except Exception:
-        latest_action_text = ""
+        pass
 
-    latest_step_text = ""
-    try:
-        normalized = _normalize_history(history_obj)
-        if normalized:
-            latest_step_text = str(normalized[-1].get("description", "") or "").lower()
-    except Exception:
-        latest_step_text = ""
-
-    combined = " ".join(part for part in (latest_action_text, latest_step_text) if part).strip()
+    combined = " ".join(result_texts).strip()
     return {
         "clicked_ok_confirmed": _text_indicates_paid_match_terminal_click(combined),
     }
@@ -485,10 +532,18 @@ async def _inspect_paid_match_stop_state(
         baseline_count is not None and reconcile_count is not None and reconcile_count < baseline_count
     )
     clicked_ok_confirmed = bool((step_signal or {}).get("clicked_ok_confirmed"))
+
+    # "Statement disappeared" heuristic: only valid when the agent is actually on
+    # the BankRec page. If the agent is on the dashboard or elsewhere, the target
+    # statement line is naturally absent and this would be a false positive.
+    on_bankrec_page = bool(final_url and "bankrec" in final_url.lower())
+    statement_disappeared = bool(
+        on_bankrec_page and baseline_count is not None and statement_visible is False
+    )
     inline_success = bool(
         clicked_ok_confirmed
         or count_decreased
-        or (baseline_count is not None and statement_visible is False)
+        or statement_disappeared
     )
 
     return {

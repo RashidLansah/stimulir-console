@@ -135,6 +135,54 @@ class AccountingToolAdapter(ToolAdapter):
             result = await self._post(f"/internal/publish/{provider}", body=body)
             return {"operation": operation, "provider": provider, "result": result}
 
+        if operation == "get_invoice":
+            business_profile_id = str(args.get("business_profile_id") or "").strip()
+            provider = str(args.get("provider") or "").strip().lower()
+            invoice_id = str(args.get("invoice_id") or "").strip()
+            if not business_profile_id or not provider:
+                raise ToolRuntimeCapabilityError("get_invoice requires business_profile_id and provider.")
+            if not invoice_id:
+                raise ToolRuntimeCapabilityError("get_invoice requires invoice_id.")
+            params = {
+                "business_profile_id": business_profile_id,
+                "provider": provider,
+                "user_id": actor_user_id,
+            }
+            result = await self._get(f"/internal/data/invoice/{invoice_id}", params=params)
+            return {"operation": operation, "provider": provider, "result": result}
+
+        if operation == "get_payment":
+            business_profile_id = str(args.get("business_profile_id") or "").strip()
+            provider = str(args.get("provider") or "").strip().lower()
+            payment_id = str(args.get("payment_id") or "").strip()
+            if not business_profile_id or not provider:
+                raise ToolRuntimeCapabilityError("get_payment requires business_profile_id and provider.")
+            if not payment_id:
+                raise ToolRuntimeCapabilityError("get_payment requires payment_id.")
+            params = {
+                "business_profile_id": business_profile_id,
+                "provider": provider,
+                "user_id": actor_user_id,
+            }
+            result = await self._get(f"/internal/data/payments/{payment_id}", params=params)
+            return {"operation": operation, "provider": provider, "result": result}
+
+        if operation == "get_bank_transaction":
+            business_profile_id = str(args.get("business_profile_id") or "").strip()
+            provider = str(args.get("provider") or "").strip().lower()
+            bank_transaction_id = str(args.get("bank_transaction_id") or "").strip()
+            if not business_profile_id or not provider:
+                raise ToolRuntimeCapabilityError("get_bank_transaction requires business_profile_id and provider.")
+            if not bank_transaction_id:
+                raise ToolRuntimeCapabilityError("get_bank_transaction requires bank_transaction_id.")
+            params = {
+                "business_profile_id": business_profile_id,
+                "provider": provider,
+                "user_id": actor_user_id,
+            }
+            result = await self._get(f"/internal/data/bank-transaction/{bank_transaction_id}", params=params)
+            return {"operation": operation, "provider": provider, "result": result}
+
         if operation == "apply_payment":
             business_profile_id = str(args.get("business_profile_id") or "").strip()
             provider = str(args.get("provider") or "").strip().lower()

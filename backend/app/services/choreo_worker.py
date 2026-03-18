@@ -2211,7 +2211,7 @@ async def _probe_research_auth_state(
             "message": "research_browser_service_unconfigured",
         }
 
-    timeout_s = float(getattr(settings, "BOOKKEEPER_AUTH_PROBE_TIMEOUT_SECONDS", 8.0) or 8.0)
+    timeout_s = float(getattr(settings, "BOOKKEEPER_AUTH_PROBE_TIMEOUT_SECONDS", 20.0) or 20.0)
     provider_key = str(provider or "google").strip().lower()
     if provider_key not in {"xero", "google"}:
         provider_key = "google"

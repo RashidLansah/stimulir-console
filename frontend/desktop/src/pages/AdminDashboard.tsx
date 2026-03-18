@@ -92,6 +92,7 @@ interface BusinessIntegration {
   last_sync_at: string | null;
 }
 const ACCOUNTING_PROVIDER_SET = new Set(['xero', 'quickbooks', 'free_agent', 'truelayer']);
+const COMMUNICATION_PROVIDER_SET = new Set(['slack', 'teams', 'telegram', 'whatsapp', 'discord']);
 
 interface BusinessSummary {
   id: string;
@@ -219,7 +220,7 @@ function getAdminActiveIntegrations(business: BusinessSummary | null | undefined
   if (!business) return [];
   const rows = Array.isArray(business.integrations) ? business.integrations : [];
   const activeRows = rows
-    .filter((row) => row && row.status === 'active')
+    .filter((row) => row && row.status === 'active' && !COMMUNICATION_PROVIDER_SET.has(row.provider))
     .map((row) => ({
       provider: row.provider,
       status: row.status,
@@ -227,7 +228,9 @@ function getAdminActiveIntegrations(business: BusinessSummary | null | undefined
       last_sync_at: row.last_sync_at ?? undefined,
     }));
   if (activeRows.length > 0) return activeRows;
-  return business.integration && business.integration.status === 'active'
+  return business.integration &&
+    business.integration.status === 'active' &&
+    !COMMUNICATION_PROVIDER_SET.has(business.integration.provider)
     ? [
         {
           provider: business.integration.provider,

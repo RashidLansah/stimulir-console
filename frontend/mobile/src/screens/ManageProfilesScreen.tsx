@@ -193,7 +193,7 @@ const CREATE_TABS: Array<{ key: EditorTab; label: string; icon: 'building-2' | '
 
 type McpProvider = EngineeringIntegrationProvider;
 type MailProvider = 'gmail' | 'outlook';
-type CommunicationProvider = 'slack' | 'teams' | 'telegram' | 'whatsapp';
+type CommunicationProvider = string;
 
 interface MailOAuthStatus {
   status: string;
@@ -252,7 +252,7 @@ const MAIL_PROVIDER_META: Record<MailProvider, { label: string; blurb: string; p
 const COMMUNICATION_PROVIDER_ORDER: CommunicationProvider[] = ['slack', 'teams', 'telegram', 'whatsapp'];
 
 const COMMUNICATION_PROVIDER_META: Record<
-  CommunicationProvider,
+  string,
   { label: string; blurb: string; preview: boolean; sourceLabel: string }
 > = {
   slack: {
@@ -279,7 +279,33 @@ const COMMUNICATION_PROVIDER_META: Record<
     preview: true,
     sourceLabel: 'source: agent-ping',
   },
+  discord: {
+    label: 'Discord',
+    blurb: 'Discord community threads and DMs delivered through the execution-engine gateway',
+    preview: true,
+    sourceLabel: 'source: agent-ping',
+  },
 };
+
+function getCommunicationProviderMeta(provider: string) {
+  const meta = COMMUNICATION_PROVIDER_META[provider];
+  if (meta) return meta;
+  return {
+    label: titleCase(provider.replace(/_/g, ' ')),
+    blurb: 'Communication sessions delivered through the execution-engine gateway',
+    preview: true,
+    sourceLabel: 'source: agent-ping',
+  };
+}
+
+function getOrderedCommunicationProviders(providers: Iterable<string>): CommunicationProvider[] {
+  const unique = [...new Set(Array.from(providers).map((provider) => String(provider || '').trim().toLowerCase()).filter(Boolean))];
+  const known = COMMUNICATION_PROVIDER_ORDER.filter((provider) => unique.includes(provider));
+  const extras = unique
+    .filter((provider) => !COMMUNICATION_PROVIDER_ORDER.includes(provider))
+    .sort((a, b) => a.localeCompare(b));
+  return [...known, ...extras];
+}
 
 const BUSINESS_OPS_PROVIDER_META: Record<
   BusinessOpsProvider,
@@ -2092,8 +2118,9 @@ function BusinessProfileEditorModal({
         setPlatformProviderToggles({});
       }
       const nextRows = (integrations || []) as IntegrationConnection[];
-      setAccountingIntegrations(nextRows);
-      return nextRows;
+      const accountingRows = nextRows.filter((row) => (row.source || 'accountingcli') !== 'agent_ping');
+      setAccountingIntegrations(accountingRows);
+      return accountingRows;
     } catch (error: any) {
       const message = typeof error?.message === 'string' ? error.message : 'Unable to load integrations';
       Alert.alert('Unable to load integrations', message);
@@ -2301,18 +2328,11 @@ function BusinessProfileEditorModal({
       setCommunicationSessions([]);
       return [];
     }
-    if (visibleCommunicationProviders.length === 0) {
-      setCommunicationSessions([]);
-      setCommunicationInbox(null);
-      return [];
-    }
     try {
       const sessions = await fetchAgentPingSessions();
       const rows = sessions.filter((session) => {
         const businessProfileId = String(session.business_profile_id || '').trim();
-        const route = (session.last_route || {}) as Record<string, unknown>;
-        const channel = String(route.channel || '').trim().toLowerCase();
-        return businessProfileId === profile.id && COMMUNICATION_PROVIDER_ORDER.includes(channel as CommunicationProvider);
+        return businessProfileId === profile.id;
       });
       rows.sort((a, b) => new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime());
       setCommunicationSessions(rows);
@@ -2548,14 +2568,20 @@ function BusinessProfileEditorModal({
     return keys;
   }, [aiWorkspaceAccess]);
   const visibleCommunicationProviders = useMemo(() => {
-    return COMMUNICATION_PROVIDER_ORDER.filter((provider) => {
+    const configuredProviders = integrationProviders
+      .filter((provider) => (provider.source || 'accountingcli') === 'agent_ping')
+      .map((provider) => provider.key);
+    const sessionProviders = communicationSessions
+      .map((session) => String(((session.last_route || {}) as Record<string, unknown>).channel || '').trim().toLowerCase())
+      .filter(Boolean);
+    return getOrderedCommunicationProviders([...configuredProviders, ...sessionProviders]).filter((provider) => {
       const providerToggle = platformProviderToggles[provider];
       const providerInfo = providerInfoByKey.get(provider);
       const superadminOnly = Boolean(providerToggle?.superadmin_only ?? providerInfo?.superadmin_only);
       const providerEnabled = providerToggle?.enabled ?? providerInfo?.platform_enabled ?? true;
       return providerEnabled && (!superadminOnly || isOverlord);
     });
-  }, [isOverlord, platformProviderToggles, providerInfoByKey]);
+  }, [communicationSessions, integrationProviders, isOverlord, platformProviderToggles, providerInfoByKey]);
   const visibleMcpProviderItems = useMemo(() => {
     if (loadingAiWorkspaceAccess && !aiWorkspaceAccess) return [];
     const hasWorkspaceAccessData = Boolean(aiWorkspaceAccess?.workspaces?.length);
@@ -2563,39 +2589,23 @@ function BusinessProfileEditorModal({
     return MCP_ITEMS.filter((item) => item.domains.some((domain) => enabledWorkspaceKeys.has(domain)));
   }, [aiWorkspaceAccess, aiWorkspaceAccess?.workspaces, enabledWorkspaceKeys, loadingAiWorkspaceAccess]);
   const communicationSessionsByProvider = useMemo(() => {
-    const grouped: Record<CommunicationProvider, AgentPingSession[]> = {
-      slack: [],
-      teams: [],
-      telegram: [],
-      whatsapp: [],
-    };
+    const grouped: Record<string, AgentPingSession[]> = Object.fromEntries(
+      visibleCommunicationProviders.map((provider) => [provider, [] as AgentPingSession[]])
+    );
     for (const session of communicationSessions) {
       const route = (session.last_route || {}) as Record<string, unknown>;
       const channel = String(route.channel || '').trim().toLowerCase();
-      if (
-        channel === 'slack' ||
-        channel === 'teams' ||
-        channel === 'telegram' ||
-        channel === 'whatsapp'
-      ) {
-        grouped[channel].push(session);
-      }
+      if (!channel) continue;
+      (grouped[channel] ||= []).push(session);
     }
-    for (const provider of COMMUNICATION_PROVIDER_ORDER) {
+    for (const provider of Object.keys(grouped)) {
       grouped[provider].sort((a, b) => new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime());
     }
     return grouped;
-  }, [communicationSessions]);
+  }, [communicationSessions, visibleCommunicationProviders]);
 
   useEffect(() => {
     if (!visible || isCreating || activeTab !== 'integrations' || !profile?.id || loadingIntegrations) return;
-    if (visibleCommunicationProviders.length === 0) {
-      setCommunicationSessions([]);
-      setCommunicationInbox(null);
-      setCommunicationMessages([]);
-      setCommunicationDraft('');
-      return;
-    }
     void loadCommunicationSessionData({ silent: true });
   }, [
     activeTab,
@@ -2603,7 +2613,6 @@ function BusinessProfileEditorModal({
     loadingIntegrations,
     profile?.id,
     visible,
-    visibleCommunicationProviders,
   ]);
 
   const getProviderIntegrations = (providerKey: string): IntegrationConnection[] => {
@@ -2667,7 +2676,7 @@ function BusinessProfileEditorModal({
 
   const accountingProviders = integrationProviders.filter((provider) => {
     const source = provider.source || 'accountingcli';
-    return provider.key !== 'truelayer' && source !== 'truelayer' && source !== 'finance_oauth';
+    return provider.key !== 'truelayer' && source === 'accountingcli';
   });
 
   const activeExternalAccountingProvider =
@@ -2992,10 +3001,10 @@ function BusinessProfileEditorModal({
   };
 
   const openCommunicationInbox = async (provider: CommunicationProvider) => {
-    const sessions = communicationSessionsByProvider[provider];
+    const sessions = communicationSessionsByProvider[provider] || [];
     const firstSession = sessions[0];
     if (!firstSession) {
-      Alert.alert('No sessions yet', `${COMMUNICATION_PROVIDER_META[provider].label} has not delivered a session to this business yet.`);
+      Alert.alert('No sessions yet', `${getCommunicationProviderMeta(provider).label} has not delivered a session to this business yet.`);
       return;
     }
     setCommunicationInbox({ provider, sessionKey: firstSession.session_key });
@@ -4252,7 +4261,7 @@ function BusinessProfileEditorModal({
                 <View style={styles.inlineSection}>
                   <Text style={styles.inlineSectionTitle}>Accounting Integrations</Text>
                   <Text style={styles.tabPlaceholderBody}>
-                    Stimulir Ledger is business-scoped. When it is connected, external accounting providers stay visible for reference and new accounting connections are locked.
+                    Your accounting connection powers your workflows, and Stimulir Ledger augments your existing setup when enabled.
                   </Text>
 
                   <View style={styles.integrationCardsStack}>
@@ -4833,13 +4842,13 @@ function BusinessProfileEditorModal({
 
                     <View style={styles.integrationCardsStack}>
                       {visibleCommunicationProviders.map((providerKey) => {
-                      const meta = COMMUNICATION_PROVIDER_META[providerKey];
+                      const meta = getCommunicationProviderMeta(providerKey);
                       const providerToggle = platformProviderToggles[providerKey];
                       const providerInfo = providerInfoByKey.get(providerKey);
                       const isPreview = providerToggle?.is_preview ?? providerInfo?.is_preview ?? meta.preview;
                       const superadminOnly = Boolean(providerToggle?.superadmin_only ?? providerInfo?.superadmin_only);
                       const providerEnabled = providerToggle?.enabled ?? providerInfo?.platform_enabled ?? true;
-                      const sessions = communicationSessionsByProvider[providerKey];
+                      const sessions = communicationSessionsByProvider[providerKey] || [];
                       const latestSession = sessions[0] || null;
                       const isActiveInbox = communicationInbox?.provider === providerKey;
                       const latestUpdatedAt = latestSession?.updated_at ? new Date(latestSession.updated_at).toLocaleString() : null;
@@ -4940,7 +4949,7 @@ function BusinessProfileEditorModal({
                         <View style={styles.communicationLogHeader}>
                           <View style={styles.communicationLogHeaderTextWrap}>
                             <Text style={styles.integrationProviderName}>
-                              {COMMUNICATION_PROVIDER_META[communicationInbox.provider].label} activity log
+                              {getCommunicationProviderMeta(communicationInbox.provider).label} activity log
                             </Text>
                             <Text style={styles.tabPlaceholderBody}>
                               Recent sessions and replies for this business.
@@ -4955,7 +4964,7 @@ function BusinessProfileEditorModal({
                         </View>
 
                         <View style={styles.communicationSessionList}>
-                          {communicationSessionsByProvider[communicationInbox.provider].map((session) => {
+                          {(communicationSessionsByProvider[communicationInbox.provider] || []).map((session) => {
                             const active = communicationInbox.sessionKey === session.session_key;
                             const peerLabel = String(((session.last_route || {}) as Record<string, unknown>).peer_id || session.session_key || '').trim();
                             return (
@@ -5007,7 +5016,7 @@ function BusinessProfileEditorModal({
                           <TextInput
                             value={communicationDraft}
                             onChangeText={setCommunicationDraft}
-                            placeholder={`Reply on ${COMMUNICATION_PROVIDER_META[communicationInbox.provider].label}...`}
+                            placeholder={`Reply on ${getCommunicationProviderMeta(communicationInbox.provider).label}...`}
                             multiline
                             style={styles.communicationComposerInput}
                           />
@@ -5764,6 +5773,19 @@ function ProviderLogo({ provider }: { provider: string }) {
       <View style={styles.integrationLogoInner}>
         <Svg width="100%" height="100%" viewBox="0 0 24 24">
           <Path fill="#25D366" d="M17.472 14.382c-.297-.149-1.758-.867-2.03-.967-.273-.099-.471-.148-.67.15-.197.297-.767.966-.94 1.164-.173.199-.347.223-.644.075-.297-.15-1.255-.463-2.39-1.475-.883-.788-1.48-1.761-1.653-2.059-.173-.297-.018-.458.13-.606.134-.133.298-.347.446-.52.149-.174.198-.298.298-.497.099-.198.05-.371-.025-.52-.075-.149-.669-1.612-.916-2.207-.242-.579-.487-.5-.669-.51-.173-.008-.371-.01-.57-.01-.198 0-.52.074-.792.372-.272.297-1.04 1.016-1.04 2.479 0 1.462 1.065 2.875 1.213 3.074.149.198 2.096 3.2 5.077 4.487.709.306 1.262.489 1.694.625.712.227 1.36.195 1.871.118.571-.085 1.758-.719 2.006-1.413.248-.694.248-1.289.173-1.413-.074-.124-.272-.198-.57-.347m-5.421 7.403h-.004a9.87 9.87 0 01-5.031-1.378l-.361-.214-3.741.982.998-3.648-.235-.374a9.86 9.86 0 01-1.51-5.26c.001-5.45 4.436-9.884 9.888-9.884 2.64 0 5.122 1.03 6.988 2.898a9.825 9.825 0 012.893 6.994c-.003 5.45-4.437 9.884-9.885 9.884" />
+        </Svg>
+      </View>
+    );
+  }
+
+  if (provider === 'discord') {
+    return (
+      <View style={styles.integrationLogoInner}>
+        <Svg width="100%" height="100%" viewBox="0 0 24 24">
+          <Path
+            fill="#5865F2"
+            d="M20.317 4.37a19.79 19.79 0 0 0-4.885-1.515.074.074 0 0 0-.079.037c-.21.375-.444.864-.608 1.249a18.27 18.27 0 0 0-5.487 0 12.64 12.64 0 0 0-.617-1.249.077.077 0 0 0-.079-.037 19.74 19.74 0 0 0-4.885 1.515.07.07 0 0 0-.032.027C.533 9.046-.32 13.58.099 18.057a.082.082 0 0 0 .031.056 19.9 19.9 0 0 0 5.993 3.03.078.078 0 0 0 .084-.028 14.09 14.09 0 0 0 1.226-1.994.076.076 0 0 0-.041-.106 13.1 13.1 0 0 1-1.872-.892.077.077 0 0 1-.008-.128c.126-.095.252-.194.372-.295a.074.074 0 0 1 .077-.01c3.927 1.793 8.18 1.793 12.061 0a.074.074 0 0 1 .078.009c.12.102.246.201.373.296a.077.077 0 0 1-.006.127 12.3 12.3 0 0 1-1.873.892.077.077 0 0 0-.04.107c.36.698.772 1.363 1.225 1.993a.076.076 0 0 0 .084.028 19.87 19.87 0 0 0 6.002-3.03.077.077 0 0 0 .031-.055c.5-5.177-.838-9.674-3.549-13.66a.061.061 0 0 0-.031-.03ZM8.02 15.331c-1.183 0-2.157-1.085-2.157-2.418 0-1.333.955-2.418 2.157-2.418 1.21 0 2.176 1.095 2.157 2.418 0 1.333-.956 2.418-2.157 2.418Zm7.974 0c-1.183 0-2.157-1.085-2.157-2.418 0-1.333.955-2.418 2.157-2.418 1.21 0 2.176 1.095 2.157 2.418 0 1.333-.947 2.418-2.157 2.418Z"
+          />
         </Svg>
       </View>
     );
