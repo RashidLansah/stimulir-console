@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -12,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.finance_oauth import FinanceOAuthConnection
 from app.models.integration import ConnectionStatus
 from app.services.business_oauth_secrets import get_secret_payload
+from app.services.integration_crypto import decrypt_secret
 
 STRIPE_API_BASE = "https://api.stripe.com/v1"
 
@@ -221,10 +223,19 @@ async def get_business_stripe_client(
     connection = result.scalar_one_or_none()
     if connection is None:
         raise StripeDataClientError("Stripe is not connected for this business", status_code=400)
-    if not connection.secret_name:
-        raise StripeDataClientError("Stripe connection is missing a secret reference", status_code=400)
 
-    payload = get_secret_payload(secret_name=connection.secret_name)
+    # Try encrypted-in-DB first (new path)
+    if connection.token_data_encrypted:
+        try:
+            payload = json.loads(decrypt_secret(connection.token_data_encrypted))
+        except Exception:
+            raise StripeDataClientError("Failed to decrypt Stripe token data", status_code=500)
+    # Backward compatibility: fall back to AWS Secrets Manager
+    elif connection.secret_name:
+        payload = get_secret_payload(secret_name=connection.secret_name)
+    else:
+        raise StripeDataClientError("Stripe connection is missing token data", status_code=400)
+
     access_token = str(payload.get("access_token") or "").strip()
     if not access_token:
         raise StripeDataClientError("Stripe connection is missing an access token", status_code=400)

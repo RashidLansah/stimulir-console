@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -12,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.finance_oauth import FinanceOAuthConnection
 from app.models.integration import ConnectionStatus
 from app.services.business_oauth_secrets import get_secret_payload
+from app.services.integration_crypto import decrypt_secret
 
 ATTIO_API_BASE = "https://api.attio.com/v2"
 
@@ -218,10 +220,19 @@ async def get_business_attio_client(
     connection = result.scalar_one_or_none()
     if connection is None:
         raise AttioClientError("Attio is not connected for this business", status_code=400)
-    if not connection.secret_name:
-        raise AttioClientError("Attio connection is missing a secret reference", status_code=400)
 
-    payload = get_secret_payload(secret_name=connection.secret_name)
+    # Try encrypted-in-DB first (new path)
+    if connection.token_data_encrypted:
+        try:
+            payload = json.loads(decrypt_secret(connection.token_data_encrypted))
+        except Exception:
+            raise AttioClientError("Failed to decrypt Attio token data", status_code=500)
+    # Backward compatibility: fall back to AWS Secrets Manager
+    elif connection.secret_name:
+        payload = get_secret_payload(secret_name=connection.secret_name)
+    else:
+        raise AttioClientError("Attio connection is missing token data", status_code=400)
+
     access_token = str(payload.get("access_token") or "").strip()
     if not access_token:
         raise AttioClientError("Attio connection is missing an access token", status_code=400)

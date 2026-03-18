@@ -86,8 +86,9 @@ class FinanceOAuthConnection(Base):
     external_workspace_name = Column(String(255), nullable=True)
     is_livemode = Column(Boolean, nullable=True)
 
-    secret_name = Column(String(512), nullable=True, unique=True)
-    secret_arn = Column(String(512), nullable=True, unique=True)
+    secret_name = Column(String(512), nullable=True)
+    secret_arn = Column(String(512), nullable=True)
+    token_data_encrypted = Column(Text, nullable=True)
 
     access_token_expires_at = Column(DateTime, nullable=True)
     refresh_token_expires_at = Column(DateTime, nullable=True)

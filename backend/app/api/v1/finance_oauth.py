@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 import secrets
 from datetime import datetime, timezone
@@ -20,12 +21,7 @@ from app.core.config import settings
 from app.core.database import get_db
 from app.models.finance_oauth import FinanceOAuthConnection, FinanceOAuthState
 from app.models.integration import ConnectionStatus
-from app.services.business_oauth_secrets import (
-    delete_secret,
-    get_secret_payload,
-    put_secret,
-    update_secret,
-)
+from app.services.business_oauth_secrets import delete_secret
 from app.services.finance_integrations.attio_oauth import (
     AttioOAuthError,
     build_authorize_url as build_attio_authorize_url,
@@ -40,6 +36,8 @@ from app.services.finance_integrations.stripe_connect_oauth import (
     exchange_code_for_tokens as exchange_stripe_code_for_tokens,
     retrieve_connected_account,
 )
+from app.services.finance_integrations.token_reader import get_connection_token_payload
+from app.services.integration_crypto import encrypt_secret
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -651,27 +649,14 @@ async def finance_oauth_callback(
                 account_payload=account_payload,
             )
 
+        # Encrypt the token payload and store directly in the DB column.
+        encrypted_blob = encrypt_secret(json.dumps(secret_payload, default=str))
+
         connection = await _get_reusable_connection(
             db,
             business_profile_id=business_profile_id,
             provider=provider,
         )
-        if (
-            connection is not None
-            and connection.status != ConnectionStatus.DISCONNECTED.value
-            and connection.secret_name
-        ):
-            secret_ref = update_secret(
-                secret_name=connection.secret_name,
-                payload=secret_payload,
-                description=f"Business-scoped OAuth credentials for {provider} ({business_profile_id})",
-            )
-        else:
-            secret_ref = put_secret(
-                provider=provider,
-                business_profile_id=business_profile_id,
-                payload=secret_payload,
-            )
 
         now = datetime.utcnow()
         if connection is None:
@@ -694,8 +679,9 @@ async def finance_oauth_callback(
         connection.external_workspace_id = workspace_id
         connection.external_workspace_name = workspace_name
         connection.is_livemode = is_livemode
-        connection.secret_name = secret_ref.name
-        connection.secret_arn = secret_ref.arn
+        connection.token_data_encrypted = encrypted_blob.value
+        connection.secret_name = None
+        connection.secret_arn = None
         connection.access_token_expires_at = access_token_expires_at
         connection.refresh_token_expires_at = refresh_token_expires_at
         connection.last_validated_at = now
@@ -775,10 +761,12 @@ async def disconnect_finance_oauth_connection(
     if connection is None:
         raise HTTPException(status_code=404, detail="Connection not found")
 
-    if provider == "attio" and connection.secret_name:
+    # Read token payload from DB-encrypted column first, fall back to legacy secret.
+    token_data = get_connection_token_payload(connection)
+
+    if provider == "attio":
         try:
-            secret_payload = get_secret_payload(secret_name=connection.secret_name)
-            access_token = str(secret_payload.get("access_token") or "").strip()
+            access_token = str(token_data.get("access_token") or "").strip()
             if access_token:
                 await revoke_access_token(access_token=access_token)
         except AttioOAuthError as exc:
@@ -788,9 +776,8 @@ async def disconnect_finance_oauth_connection(
     elif provider == "stripe":
         try:
             connected_account_id = str(connection.external_account_id or "").strip()
-            if not connected_account_id and connection.secret_name:
-                secret_payload = get_secret_payload(secret_name=connection.secret_name)
-                connected_account_id = str(secret_payload.get("stripe_user_id") or "").strip()
+            if not connected_account_id:
+                connected_account_id = str(token_data.get("stripe_user_id") or "").strip()
             if connected_account_id:
                 await deauthorize_connected_account(connected_account_id=connected_account_id)
         except StripeConnectOAuthError as exc:
@@ -798,6 +785,7 @@ async def disconnect_finance_oauth_connection(
         except Exception:
             logger.exception("Unexpected error deauthorizing Stripe Connect during disconnect")
 
+    # Clean up legacy AWS secret if present (backward compat).
     if connection.secret_name:
         try:
             delete_secret(
@@ -810,6 +798,7 @@ async def disconnect_finance_oauth_connection(
     connection.status = ConnectionStatus.DISCONNECTED.value
     connection.enabled = False
     connection.last_error = None
+    connection.token_data_encrypted = None
     connection.disconnected_at = datetime.utcnow()
     await db.commit()
     await db.refresh(connection)

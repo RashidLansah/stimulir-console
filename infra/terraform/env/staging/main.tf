@@ -226,6 +226,7 @@ locals {
             AGENT_PING_BACKEND_WEBHOOK_URL      = "${local.api_internal_url}/api/v1/agent-ping/inbound"
             AGENT_PING_BACKEND_MEDIA_UPLOAD_URL = "${local.api_internal_url}/api/v1/agent-ping/media/upload"
             AGENT_PING_BACKEND_TOKEN            = var.agent_ping_token
+            AGENT_MODEL_BASE_URL                = "${local.hybrie_internal_url}/v1"
           }
           secrets = {
             HYBRIE_API_KEY = "${try(module.secrets_manager.secret_arns["backend/hybrie"], "")}:HYBRIE_API_KEY::"
