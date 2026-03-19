@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useRef } from "react";
 import { motion, useMotionValue, useTransform, PanInfo, AnimatePresence } from "framer-motion";
 import { TaskCard, Task } from "./TaskCard";
 import { Check, X, MessageSquare, SkipForward } from "lucide-react";
@@ -10,10 +10,54 @@ interface SwipeAreaProps {
   allowHorizontalSwipe?: boolean;
 }
 
+export function resolveSwipeDirection(
+  info: Pick<PanInfo, "offset" | "velocity">,
+  allowHorizontalSwipe: boolean,
+  lockedAxis: "x" | "y" | null
+): "left" | "right" | "up" | "down" | null {
+  const threshold = 100;
+  const { offset, velocity } = info;
+  const absX = Math.abs(offset.x);
+  const absY = Math.abs(offset.y);
+
+  const horizontalDirection =
+    offset.x > threshold || (offset.x > 50 && velocity.x > 500)
+      ? "right"
+      : offset.x < -threshold || (offset.x < -50 && velocity.x < -500)
+        ? "left"
+        : null;
+
+  const verticalDirection =
+    offset.y < -threshold || (offset.y < -50 && velocity.y < -500)
+      ? "up"
+      : offset.y > threshold || (offset.y > 50 && velocity.y > 500)
+        ? "down"
+        : null;
+
+  if (!allowHorizontalSwipe) {
+    return verticalDirection;
+  }
+
+  if (lockedAxis === "y") {
+    return verticalDirection;
+  }
+
+  if (lockedAxis === "x") {
+    return horizontalDirection;
+  }
+
+  if (absY > absX) {
+    return verticalDirection ?? horizontalDirection;
+  }
+
+  return horizontalDirection ?? verticalDirection;
+}
+
 export function SwipeArea({ task, onSwipe, onClick, allowHorizontalSwipe = true }: SwipeAreaProps) {
   const x = useMotionValue(0);
   const y = useMotionValue(0);
   const rotate = useTransform(x, [-200, 200], [-15, 15]);
+  const lockedAxisRef = useRef<"x" | "y" | null>(null);
 
   // Opacity for the card as it's being swiped
   const cardOpacity = useTransform(
@@ -29,27 +73,10 @@ export function SwipeArea({ task, onSwipe, onClick, allowHorizontalSwipe = true 
   const contextOpacity = useTransform(y, [0, 100], [0, 1]);
 
   const handleDragEnd = (event: MouseEvent | TouchEvent | PointerEvent, info: PanInfo) => {
-    const threshold = 100;
-    const { offset, velocity } = info;
-
-    // Check which direction has the largest offset
-    const absX = Math.abs(offset.x);
-    const absY = Math.abs(offset.y);
-
-    if (allowHorizontalSwipe && absX > absY) {
-      // Horizontal swipe
-      if (offset.x > threshold || (offset.x > 50 && velocity.x > 500)) {
-        onSwipe("right");
-      } else if (offset.x < -threshold || (offset.x < -50 && velocity.x < -500)) {
-        onSwipe("left");
-      }
-    } else {
-      // Vertical swipe
-      if (offset.y < -threshold || (offset.y < -50 && velocity.y < -500)) {
-        onSwipe("up");
-      } else if (offset.y > threshold || (offset.y > 50 && velocity.y > 500)) {
-        onSwipe("down");
-      }
+    const direction = resolveSwipeDirection(info, allowHorizontalSwipe, lockedAxisRef.current);
+    lockedAxisRef.current = null;
+    if (direction) {
+      onSwipe(direction);
     }
   };
 
@@ -102,8 +129,15 @@ export function SwipeArea({ task, onSwipe, onClick, allowHorizontalSwipe = true 
           key={task.id}
           style={{ x, y, rotate, opacity: cardOpacity }}
           drag={allowHorizontalSwipe ? true : "y"}
+          dragDirectionLock
           dragSnapToOrigin
           dragMomentum={false}
+          onDragStart={() => {
+            lockedAxisRef.current = null;
+          }}
+          onDirectionLock={(axis) => {
+            lockedAxisRef.current = axis;
+          }}
           onDragEnd={handleDragEnd}
           onTap={() => onClick?.()}
           initial={{ scale: 0.95, opacity: 0 }}

@@ -2021,6 +2021,24 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
 
     // For "up" (Skip), just move task to end of queue - no status change, no API call
     if (direction === "up") {
+      const remainingTasks = tasks.filter((t) => t.id !== taskId);
+      const nextTask = remainingTasks[0] ?? null;
+
+      // In swipe mode the active card may be pinned by focusedTaskId.
+      // Clear that pin before rotating the queue so the next task can surface.
+      setFocusedTaskId((currentFocusedId) => (currentFocusedId === taskId ? null : currentFocusedId));
+
+      if (selectedTask?.id === taskId || requestedTaskId === taskId) {
+        setSelectedTask(nextTask);
+        navigate(
+          getOpsGovernPath(opsDomain, viewMode, {
+            taskId: nextTask?.id || undefined,
+            monthKey,
+          }),
+          { replace: true }
+        );
+      }
+
       setTasks(prev => {
         const withoutCurrent = prev.filter(t => t.id !== taskId);
         return [...withoutCurrent, task]; // Move to end
@@ -2113,7 +2131,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
         t.id === taskId ? { ...t, status: originalStatus } : t
       ));
     }
-  }, [activeProfile?.id, addToast, filters, monthKey, openContextStudio, opsDomain, tasks, viewMode]);
+  }, [activeProfile?.id, addToast, filters, monthKey, navigate, openContextStudio, opsDomain, requestedTaskId, selectedTask?.id, tasks, viewMode]);
 
   const handleTaskSelect = (task: Task) => {
     setSelectedTask(task);
