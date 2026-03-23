@@ -63,9 +63,8 @@ from app.services.autumn_customer_provisioning import (
     ensure_business_customer,
     is_autumn_not_configured_error,
 )
-from app.services.posthog_client import get_posthog_client
+from app.services.posthog_client import get_posthog_client, identify_context, new_context
 from app.api.v1.business_profiles import _get_profile_integrations
-from posthog import new_context, identify_context
 from pydantic import BaseModel, Field
 import logging
 

@@ -30,8 +30,7 @@ from app.services.audit_mode import infer_task_audit_domain, resolve_audit_mode_
 from app.services.autumn import AutumnError, autumn_service
 from app.services.confidence_scale import normalize_confidence_to_percent
 from app.api.v1.business_profiles import _resolve_current_user_id
-from app.services.posthog_client import get_posthog_client
-from posthog import new_context, identify_context
+from app.services.posthog_client import get_posthog_client, identify_context, new_context
 
 router = APIRouter()
 logger = logging.getLogger(__name__)

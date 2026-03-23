@@ -57,8 +57,7 @@ from app.services.integration_crypto import decrypt_secret, encrypt_secret, has_
 from app.services.tool_endpoint_resolver import resolve_tool_base_url
 from app.services.tool_connection_state import ToolConnectionStatus, sync_accounting_projection_from_tool_truth
 from app.services.truelayer import truelayer_service, TrueLayerError
-from app.services.posthog_client import get_posthog_client
-from posthog import new_context, identify_context
+from app.services.posthog_client import get_posthog_client, identify_context, new_context
 
 logger = logging.getLogger(__name__)
 

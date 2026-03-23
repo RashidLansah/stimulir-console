@@ -26,8 +26,7 @@ from app.services.autumn_customer_provisioning import (
     ensure_business_customer,
     is_autumn_not_configured_error,
 )
-from app.services.posthog_client import get_posthog_client
-from posthog import new_context, identify_context
+from app.services.posthog_client import get_posthog_client, identify_context, new_context
 
 router = APIRouter()
 logger = logging.getLogger(__name__)

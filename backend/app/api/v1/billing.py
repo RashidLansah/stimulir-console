@@ -16,8 +16,7 @@ from app.models.task import BusinessProfile
 from app.models.user import ProfileMember, UserRole
 from app.models.user import User
 from app.services.autumn import AutumnError, autumn_service
-from app.services.posthog_client import get_posthog_client
-from posthog import new_context, identify_context
+from app.services.posthog_client import get_posthog_client, identify_context, new_context
 
 router = APIRouter()
 

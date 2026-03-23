@@ -18,8 +18,7 @@ from app.services.autumn import AutumnError
 from app.services.autumn_customer_provisioning import ensure_business_customer, is_autumn_not_configured_error
 from app.services.avatar_sync import avatar_sync_service
 from app.services.profile_invites import normalize_invite_email
-from app.services.posthog_client import get_posthog_client
-from posthog import new_context, identify_context
+from app.services.posthog_client import get_posthog_client, identify_context, new_context
 from pydantic import BaseModel
 from fastapi import BackgroundTasks
 

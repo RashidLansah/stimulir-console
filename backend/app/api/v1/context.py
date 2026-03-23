@@ -17,8 +17,7 @@ from app.services.browser_context_rules import get_required_domains, get_require
 from app.services.crypto import ContextCrypto
 from app.services.graduation import graduate_to_reconciliation
 from app.services.sandbox_agent_service import sandbox_agent_service
-from app.services.posthog_client import get_posthog_client
-from posthog import new_context, identify_context
+from app.services.posthog_client import get_posthog_client, identify_context, new_context
 from pydantic import BaseModel
 from typing import List, Optional
 from datetime import datetime, timedelta
