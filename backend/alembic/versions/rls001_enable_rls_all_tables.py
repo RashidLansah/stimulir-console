@@ -64,6 +64,26 @@ _TABLES_TO_ENABLE = [
 ]
 
 
+def _create_policy_if_missing(table: str, policy_name: str, role_name: str) -> None:
+    op.execute(
+        f"""
+        DO $$
+        BEGIN
+            IF NOT EXISTS (
+                SELECT 1
+                FROM pg_policies
+                WHERE schemaname = 'public'
+                  AND tablename = '{table}'
+                  AND policyname = '{policy_name}'
+            ) THEN
+                EXECUTE 'CREATE POLICY {policy_name} ON {table} FOR ALL TO {role_name} USING (true) WITH CHECK (true)';
+            END IF;
+        END
+        $$;
+        """
+    )
+
+
 def upgrade() -> None:
     for table in _TABLES_TO_ENABLE:
         # Enable RLS
@@ -74,16 +94,10 @@ def upgrade() -> None:
 
         # Add service_role bypass policy so the backend can still access everything.
         # Without this, even service_role would be blocked by forced RLS.
-        op.execute(
-            f"CREATE POLICY service_role_bypass ON {table} "
-            f"FOR ALL TO service_role USING (true) WITH CHECK (true)"
-        )
+        _create_policy_if_missing(table, "service_role_bypass", "service_role")
 
         # Add postgres role bypass (the superuser connection used by migrations)
-        op.execute(
-            f"CREATE POLICY postgres_bypass ON {table} "
-            f"FOR ALL TO postgres USING (true) WITH CHECK (true)"
-        )
+        _create_policy_if_missing(table, "postgres_bypass", "postgres")
 
 
 def downgrade() -> None:

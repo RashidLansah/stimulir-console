@@ -16,6 +16,26 @@ branch_labels = None
 depends_on = None
 
 
+def _create_policy_if_missing(table_name: str, policy_name: str, role_name: str) -> None:
+    op.execute(
+        f"""
+        DO $$
+        BEGIN
+            IF NOT EXISTS (
+                SELECT 1
+                FROM pg_policies
+                WHERE schemaname = 'public'
+                  AND tablename = '{table_name}'
+                  AND policyname = '{policy_name}'
+            ) THEN
+                EXECUTE 'CREATE POLICY {policy_name} ON {table_name} FOR ALL TO {role_name} USING (true) WITH CHECK (true)';
+            END IF;
+        END
+        $$;
+        """
+    )
+
+
 def upgrade() -> None:
     op.create_table(
         "communication_channel_states",
@@ -87,21 +107,13 @@ def upgrade() -> None:
 
     op.execute("ALTER TABLE communication_channel_states ENABLE ROW LEVEL SECURITY")
     op.execute("ALTER TABLE communication_channel_states FORCE ROW LEVEL SECURITY")
-    op.execute(
-        "CREATE POLICY service_role_bypass ON communication_channel_states FOR ALL TO service_role USING (true) WITH CHECK (true)"
-    )
-    op.execute(
-        "CREATE POLICY postgres_bypass ON communication_channel_states FOR ALL TO postgres USING (true) WITH CHECK (true)"
-    )
+    _create_policy_if_missing("communication_channel_states", "service_role_bypass", "service_role")
+    _create_policy_if_missing("communication_channel_states", "postgres_bypass", "postgres")
 
     op.execute("ALTER TABLE communication_route_links ENABLE ROW LEVEL SECURITY")
     op.execute("ALTER TABLE communication_route_links FORCE ROW LEVEL SECURITY")
-    op.execute(
-        "CREATE POLICY service_role_bypass ON communication_route_links FOR ALL TO service_role USING (true) WITH CHECK (true)"
-    )
-    op.execute(
-        "CREATE POLICY postgres_bypass ON communication_route_links FOR ALL TO postgres USING (true) WITH CHECK (true)"
-    )
+    _create_policy_if_missing("communication_route_links", "service_role_bypass", "service_role")
+    _create_policy_if_missing("communication_route_links", "postgres_bypass", "postgres")
 
     op.alter_column("communication_channel_states", "metadata", server_default=None)
     op.alter_column("communication_channel_states", "status", server_default=None)
