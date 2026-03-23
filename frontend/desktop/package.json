@@ -8,7 +8,7 @@
     "dev": "node ./scripts/node-preflight.js && vite",
     "build": "node ./scripts/node-preflight.js && tsc -b && vite build",
     "electron:dev": "node ./scripts/node-preflight.js && concurrently -k \"npm run dev\" \"sh -c 'until nc -z 127.0.0.1 5174; do sleep 1; done; cross-env VITE_DEV_SERVER_URL=http://127.0.0.1:5174 electron .'\"",
-    "electron:fetch-memory": "node ./scripts/fetch-memory-runtime.js",
+    "electron:fetch-memory": "node ./scripts/fetch-memory-runtime.cjs",
     "electron:dist:mac": "node ./scripts/node-preflight.js && npm run electron:fetch-memory && cross-env VITE_ASSET_BASE=./ npm run build && electron-builder --mac --universal --publish never",
     "lint": "node ./scripts/node-preflight.js && eslint .",
     "preview": "node ./scripts/node-preflight.js && vite preview",

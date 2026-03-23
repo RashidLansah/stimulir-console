@@ -4,7 +4,7 @@
  * Used during `electron:dist` to bundle the binary inside the app.
  *
  * Usage:
- *   node scripts/fetch-memory-runtime.js [--version v0.1.0]
+ *   node scripts/fetch-memory-runtime.cjs [--version v0.1.0]
  *
  * Downloads to: electron/memory-runtime/hybrie-memory
  */

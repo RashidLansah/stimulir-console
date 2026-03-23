@@ -153,12 +153,24 @@ jobs:
           REPO_PREFIX="stimulir-${TARGET_ENV}"
           CHOREO_SOURCE_IMAGE="ghcr.io/tosi-n/choreo:0.1.2"
 
+          image_tag_exists() {
+            local service_name="$1"
+            aws ecr describe-images \
+              --repository-name "$REPO_PREFIX/$service_name" \
+              --image-ids imageTag="$IMAGE_TAG" \
+              >/dev/null 2>&1
+          }
+
           build_and_push_one() {
             local service_name="$1"
             local context_path="$2"
             local dockerfile_path="$3"
 
             local primary_uri="$REGISTRY/$REPO_PREFIX/$service_name:$IMAGE_TAG"
+            if image_tag_exists "$service_name"; then
+              echo "Skipping $primary_uri because immutable tag already exists"
+              return 0
+            fi
             echo "Building and pushing $primary_uri from $dockerfile_path"
 
             local tag_args=("--tag" "$primary_uri")
@@ -180,8 +192,17 @@ jobs:
 
             local tag_args=()
             for service_name in "$@"; do
+              if image_tag_exists "$service_name"; then
+                echo "Skipping $REGISTRY/$REPO_PREFIX/$service_name:$IMAGE_TAG because immutable tag already exists"
+                continue
+              fi
               tag_args+=("--tag" "$REGISTRY/$REPO_PREFIX/$service_name:$IMAGE_TAG")
             done
+
+            if [ "${#tag_args[@]}" -eq 0 ]; then
+              echo "All image tags already exist; skipping build for: $*"
+              return 0
+            fi
 
             echo "Building once and pushing to: $*"
             docker buildx build \
@@ -206,9 +227,13 @@ jobs:
           # The upstream Choreo image is multi-arch. If we `docker push` the manifest list without all
           # referenced platform digests present locally, the push can fail. ECS in prod is linux/amd64,
           # so mirror only that architecture.
-          docker pull --platform linux/amd64 "$CHOREO_SOURCE_IMAGE"
-          docker tag "$CHOREO_SOURCE_IMAGE" "$REGISTRY/$REPO_PREFIX/stimulir-choreo:$IMAGE_TAG"
-          docker push "$REGISTRY/$REPO_PREFIX/stimulir-choreo:$IMAGE_TAG"
+          if image_tag_exists "stimulir-choreo"; then
+            echo "Skipping $REGISTRY/$REPO_PREFIX/stimulir-choreo:$IMAGE_TAG because immutable tag already exists"
+          else
+            docker pull --platform linux/amd64 "$CHOREO_SOURCE_IMAGE"
+            docker tag "$CHOREO_SOURCE_IMAGE" "$REGISTRY/$REPO_PREFIX/stimulir-choreo:$IMAGE_TAG"
+            docker push "$REGISTRY/$REPO_PREFIX/stimulir-choreo:$IMAGE_TAG"
+          fi
 
           # Browser service: execution engine now uses only the consolidated agent browser image.
           build_and_push_one "stimulir-agent-browser-service" docker/browser-service docker/browser-service/Dockerfile
