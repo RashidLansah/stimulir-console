@@ -3388,39 +3388,58 @@ def _build_structured_finance_chat_commentary(
     )
     next_action_line = str(signals.get("next_action", "")).strip() or "Review pending reconciliations before month close."
 
+    situation_bits: List[str] = [f"{total} tasks visible: {status_line}."]
+    if vendor_line:
+        situation_bits.append(vendor_line)
+    if amount_line:
+        situation_bits.append(amount_line)
+    if confidence_line:
+        situation_bits.append(confidence_line)
+    if pending > 0:
+        situation_bits.append(
+            f"Clearing {pending} pending items removes {pending / max(total, 1) * 100:.0f}% of remaining execution risk."
+        )
+
     lines: List[str] = []
     if first_sentence:
         lines.extend([first_sentence, ""])
 
     lines.extend(
         [
+            "### Situation",
+            " ".join(bit.strip() for bit in situation_bits if bit.strip()),
+            (
+                "This operating view is built from the currently pinned finance tasks, "
+                "so the counts, amounts, and vendor concentration reflect the live queue "
+                "rather than a generic close heuristic."
+            ),
             "",
-            "Context for your response (use this data, write in your own voice — do NOT copy these labels):",
-            f"- {total} tasks visible: {status_line}.",
+            f"Stance: {stance_line}",
+            "",
+            "### Business Stake",
+            f"Business stake: {business_stake_line}",
+            (
+                "That stake is the practical consequence of leaving the visible tasks unresolved "
+                "during close, because pending reconciliations keep cash movement and reporting "
+                "from landing cleanly."
+            ),
+            "",
+            "### Confidence",
+            f"Confidence reason: {confidence_reason_line}",
+            (
+                "Confidence is grounded in the explicit task metadata available in the queue, "
+                "including statuses, refs, amounts, and vendor labels that can be reviewed directly."
+            ),
+            "",
+            "### Next Move",
+            f"Next action: {next_action_line}",
         ]
     )
-    if vendor_line:
-        lines.append(f"- {vendor_line}")
-    if amount_line:
-        lines.append(f"- {amount_line}")
-    lines.extend(
-        [
-            f"- Operating call: {stance_line}",
-            f"- Business consequence: {business_stake_line}",
-            f"- Confidence basis: {confidence_reason_line}",
-        ]
-    )
-    if confidence_line:
-        lines.append(f"- {confidence_line}")
-    if pending > 0:
-        lines.append(
-            f"- Clearing {pending} pending items removes {pending / max(total, 1) * 100:.0f}% of remaining execution risk."
-        )
-    lines.append(f"- Recommended next move: {next_action_line}")
+
     if pending_preview_lines:
-        lines.extend(["", "Pending queue:"])
+        lines.extend(["", "Pending queue details:"])
         for pending_line in pending_preview_lines:
-            lines.append(f"  - {pending_line}")
+            lines.append(f"- {pending_line}")
 
     return "\n".join(line for line in lines if line is not None).strip()
 
@@ -3440,13 +3459,21 @@ def _normalize_finance_required_signals(
         chat_text=raw_text,
     )
 
-    # Previously injected labelled signal lines (Stance:, Business stake:, etc.)
-    # when they were missing from the model output. Disabled — the soul prompt now
-    # instructs the model to weave these naturally into prose without rigid labels.
-    # The quality gate checks are still performed for internal scoring but the labels
-    # are no longer appended to the visible response.
+    normalized_lines: List[str] = [raw_text] if raw_text else []
+    existing_signals = {
+        key
+        for key, pattern in _REQUIRED_SIGNAL_PATTERNS.items()
+        if pattern.search(raw_text)
+    }
+    for key in _REQUIRED_SIGNAL_ORDER:
+        if key in existing_signals:
+            continue
+        value = str(signals.get(key, "")).strip()
+        if not value:
+            continue
+        normalized_lines.append(f"{_REQUIRED_SIGNAL_LABELS[key]}: {value}")
 
-    return raw_text.strip(), signals
+    return "\n".join(line for line in normalized_lines if line).strip(), signals
 
 
 @router.post("/session-summary", response_model=SessionSummaryResponse)
