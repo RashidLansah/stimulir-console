@@ -123,6 +123,45 @@ describe('artifact parser', () => {
     expect(output).toContain('| Approved | 1 (£18.56) |');
   });
 
+  it('promotes report section labels and spaces repaired tables for rendering', () => {
+    const input = [
+      'Task Status Breakdown',
+      'I Status I Count I Total Value I ---|---|---|Pending | 5 | GBP 257.10 | Approved | 2 | GBP 108.56 | Total | 7 | GBP 365.66 |',
+      'Pending Tasks (Blocking Close)',
+      'I Priority I Vendor I Amount I Date I Type I ---|---|---|---|---|P1 | Apple (LinkedIn Premium) | GBP 49.99 | 18 Mar 2026 | Reconciliation |',
+      'Recommended Actions',
+      '1. Approve all 5 pending tasks',
+    ].join('\n');
+
+    const output = normalizeMarkdownForDisplay(input);
+
+    expect(output).toContain('### Task Status Breakdown\n\n| Status | Count | Total Value |');
+    expect(output).toContain('| Pending | 5 | GBP 257.10 |');
+    expect(output).toContain('### Pending Tasks (Blocking Close)\n\n| Priority | Vendor | Amount | Date | Type |');
+    expect(output).toContain('| P1 | Apple (LinkedIn Premium) | GBP 49.99 | 18 Mar 2026 | Reconciliation |');
+    expect(output).toContain('### Recommended Actions');
+  });
+
+  it('repairs fused summary metrics heading and first metric bullet', () => {
+    const input = [
+      '## Task Stack',
+      '| Rank | Vendor | Amount | Status | Type | Date |',
+      '| --- | --- | --- | --- | --- | --- |',
+      '| P3 | Apple (LinkedIn Premium) | GBP 49.99 | Pending | Reconciliation | 18 Mar 2026 |',
+      '## Summary Metricstal Tasks:** 7',
+      '- **Approved:** 2 (GBP 108.56)',
+      '- **Pending:** 5 (GBP 227.10)',
+      '## Confidence Signals',
+      '- All pending items are auto-matched',
+    ].join('\n');
+
+    const output = normalizeMarkdownForDisplay(input);
+
+    expect(output).toContain('## Summary Metrics\n\n- **Total Tasks:** 7');
+    expect(output).toContain('- **Approved:** 2 (GBP 108.56)');
+    expect(output).toContain('## Confidence Signals');
+  });
+
   it('repairs collapsed finance markdown section headings for display', () => {
     const input = [
       'SituationYour Stripe connection is live and showing March activity.',
@@ -138,5 +177,36 @@ describe('artifact parser', () => {
     expect(output).toContain('## Business Stake');
     expect(output).toContain('## Confidence\nHigh because the data comes directly from Stripe.');
     expect(output).toContain('## Next Action\nPush the three open invoices to payment before close.');
+  });
+
+  it('fixes mixed pipe/I separators and duplicate separator rows in tables', () => {
+    const input = [
+      'Task Details',
+      '| Status I Vendor I Amount I Date |',
+      '| --- | --- | --- | --- |',
+      '| --- | --- | --- | --- |',
+      '| **P3** Pending I Apple I GBP 49.99 I 18 Mar 2026 |',
+      '| **P3** Pending I Supabase I GBP 18.56 I 18 Mar 2026 |',
+    ].join('\n');
+
+    const output = normalizeMarkdownForDisplay(input);
+
+    // Tables must render: no duplicate separator, I replaced with |
+    expect(output).toContain('| Status |'); // I replaced with |
+    expect(output).toContain('| Apple |'); // I replaced in data rows
+    // Should have exactly one separator line (not two consecutive separator lines)
+    const separatorLines = output.split('\n').filter(l => /^\|\s*---/.test(l.trim()));
+    expect(separatorLines.length).toBe(1);
+  });
+
+  it('injects missing separator row when table has none', () => {
+    const input = [
+      '| # | Vendor | Amount |',
+      '| 1 | Apple | GBP 49.99 |',
+      '| 2 | Supabase | GBP 18.56 |',
+    ].join('\n');
+
+    const output = normalizeMarkdownForDisplay(input);
+    expect(output).toContain('| --- | --- | --- |');
   });
 });

@@ -44,6 +44,13 @@ MAIL_SCOPE_PROBE_USER_IDS = (
 )
 
 
+def _callback_url(request: Request) -> str:
+    origin = (getattr(settings, "BACKEND_PUBLIC_ORIGIN", "") or "http://localhost:8000").rstrip("/")
+    path = request.url.path
+    query = request.url.query
+    return f"{origin}{path}?{query}" if query else f"{origin}{path}"
+
+
 class ArtifactEmailSendIn(BaseModel):
     business_profile_id: UUID
     to_email: str = Field(..., min_length=3, max_length=320)
@@ -743,15 +750,24 @@ async def oauth_disconnect(
 
 @router.get("/oauth/callback/gmail")
 async def gmail_callback(request: Request):
-    callback_url = str(request.url)
+    callback_url = _callback_url(request)
     try:
-        await _mailcli_post("/internal/oauth/gmail/exchange", json_body={"callback_url": callback_url})
-        q = urllib.parse.urlencode({"provider": "gmail", "status": "success"})
+        out = await _mailcli_post("/internal/oauth/gmail/exchange", json_body={"callback_url": callback_url})
+        params = {"provider": "gmail", "status": "success", "source": "tool_mail"}
+        if isinstance(out, dict):
+            business_profile_id = str(out.get("business_profile_id") or "").strip()
+            connection_id = str(out.get("connection_id") or out.get("id") or "").strip()
+            if business_profile_id:
+                params["business_profile_id"] = business_profile_id
+            if connection_id:
+                params["connection_id"] = connection_id
+        q = urllib.parse.urlencode(params)
     except Exception as exc:
         q = urllib.parse.urlencode(
             {
                 "provider": "gmail",
                 "status": "error",
+                "source": "tool_mail",
                 "error": str(exc),
             }
         )
@@ -760,15 +776,24 @@ async def gmail_callback(request: Request):
 
 @router.get("/oauth/callback/outlook")
 async def outlook_callback(request: Request):
-    callback_url = str(request.url)
+    callback_url = _callback_url(request)
     try:
-        await _mailcli_post("/internal/oauth/outlook/exchange", json_body={"callback_url": callback_url})
-        q = urllib.parse.urlencode({"provider": "outlook", "status": "success"})
+        out = await _mailcli_post("/internal/oauth/outlook/exchange", json_body={"callback_url": callback_url})
+        params = {"provider": "outlook", "status": "success", "source": "tool_mail"}
+        if isinstance(out, dict):
+            business_profile_id = str(out.get("business_profile_id") or "").strip()
+            connection_id = str(out.get("connection_id") or out.get("id") or "").strip()
+            if business_profile_id:
+                params["business_profile_id"] = business_profile_id
+            if connection_id:
+                params["connection_id"] = connection_id
+        q = urllib.parse.urlencode(params)
     except Exception as exc:
         q = urllib.parse.urlencode(
             {
                 "provider": "outlook",
                 "status": "error",
+                "source": "tool_mail",
                 "error": str(exc),
             }
         )

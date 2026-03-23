@@ -3,7 +3,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Column, DateTime, ForeignKey, String, Text
+from sqlalchemy import Column, DateTime, ForeignKey, Integer, String, Text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 
 from app.core.database import Base
@@ -26,3 +26,13 @@ class CapabilityInvocation(Base):
     error = Column(Text, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+
+    # Chain tracking
+    parent_invocation_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("capability_invocations.id"),
+        nullable=True,
+        index=True,
+    )
+    chain_id = Column(UUID(as_uuid=True), nullable=True, index=True)
+    step_number = Column(Integer, nullable=False, default=0)

@@ -3,7 +3,7 @@
  * Clean, modern chat interface inspired by Claude/ChatGPT
  */
 
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { cn } from '@/lib/utils';
 import {
   X,
@@ -37,6 +37,7 @@ import {
 } from 'lucide-react';
 import { useAgentChat } from '@/lib/hooks/useAgentChat';
 import { ChatMessage } from './ChatMessage';
+import { SuggestedPrompts } from './SuggestedPrompts';
 import type { AgentMode, ChatSessionSummary, ChatAttachment } from '@/lib/types/agent-chat';
 import { useToast } from '@/components/ui/toaster';
 import { useAppDialog } from '@/components/ui/app-dialog';
@@ -48,6 +49,7 @@ import { AgentPingChatPanel } from './AgentPingChatPanel';
 import { ExtAppCardHost } from './ExtAppCardHost';
 import { useLocation } from 'react-router-dom';
 import { readOverlayState, writeOverlayState } from '@/lib/ui/popover-continuity';
+import { useBusiness } from '@/lib/business-context';
 
 interface AgentChatProps {
   isOpen?: boolean;
@@ -128,6 +130,24 @@ const MODEL_CONFIG = {
 
 type ModelKey = keyof typeof MODEL_CONFIG;
 
+/** Resolve current ops domain from the URL path or localStorage fallback. */
+function resolveOpsDomain(): 'finance' | 'growth' | 'engineering' {
+  try {
+    const pathname = String(window.location?.pathname || '');
+    const fromPath = pathname.match(/^\/(?:ops|mobile)\/(finance|engineering|growth)(?:\/|$)/)?.[1];
+    if (fromPath === 'finance' || fromPath === 'engineering' || fromPath === 'growth') {
+      return fromPath;
+    }
+    const fromStorage = String(localStorage.getItem('stimulir_last_ops_domain') || '').trim();
+    if (fromStorage === 'finance' || fromStorage === 'engineering' || fromStorage === 'growth') {
+      return fromStorage;
+    }
+  } catch {
+    // ignore
+  }
+  return 'finance';
+}
+
 export function AgentChat({
   isOpen = true,
   onClose,
@@ -158,6 +178,11 @@ export function AgentChat({
   const browserEyeButtonRef = useRef<HTMLButtonElement>(null);
   const { addToast } = useToast();
   const { confirm } = useAppDialog();
+
+  const { emptyStatePrompts = [] } = useBusiness();
+
+  // Resolve opsDomain from the current route
+  const opsDomain = useMemo(() => resolveOpsDomain(), [location.pathname]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     const persisted = readOverlayState<{ is_open?: boolean }>(browserPopoverContinuityKey);
@@ -248,7 +273,7 @@ export function AgentChat({
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages]);
+  }, [messages, extAppCards]);
 
   // Auto-resize textarea
   useEffect(() => {
@@ -272,6 +297,12 @@ export function AgentChat({
     // Refresh sessions list after sending (to update history with new title)
     setTimeout(() => loadSessionsList(), 1500);
   };
+
+  const handleWidgetPrompt = useCallback((prompt: string) => {
+    const next = String(prompt || '').trim();
+    if (!next) return;
+    void sendMessage(next, []);
+  }, [sendMessage]);
 
   const handleAddAttachment = (attachment: ChatAttachment) => {
     // Don't add duplicates
@@ -367,10 +398,19 @@ export function AgentChat({
     textareaRef.current?.focus();
   };
 
+  // SuggestedPrompts handlers
+  const handleSelectPrompt = useCallback((prompt: string) => {
+    setMessage(prompt);
+    textareaRef.current?.focus();
+  }, []);
+
   if (!isOpen && !embedded) return null;
 
   const currentMode = MODE_CONFIG[mode];
   const ModeIcon = currentMode.icon;
+
+  // Whether to show SuggestedPrompts (chat mode only, no messages)
+  const showSuggestedPrompts = mode === 'chat' && messages.length === 0;
 
   // Empty state - centered design like Claude/ChatGPT
   const emptyState = mode === 'channels' ? (
@@ -536,41 +576,43 @@ export function AgentChat({
 
         </div>
 
-        {/* Quick suggestions based on mode */}
-        <div className="grid grid-cols-2 gap-2 max-w-md mx-auto">
-          {mode === 'chat' && (
-            <>
-              <QuickSuggestion icon={TrendingUp} label="Analyze my signals" onClick={() => handleQuickAction('Help me analyze my recent demand signals')} />
-              <QuickSuggestion icon={Users} label="Lead insights" onClick={() => handleQuickAction('What insights can you give me about my leads?')} />
-              <QuickSuggestion icon={FileText} label="Draft outreach" onClick={() => handleQuickAction('Help me draft outreach content for a lead')} />
-              <QuickSuggestion icon={Zap} label="Pipeline tips" onClick={() => handleQuickAction('Give me tips to improve my pipeline')} />
-            </>
-          )}
-          {mode === 'browser' && (
-            <>
-              <QuickSuggestion icon={Search} label="Research competitors" onClick={() => handleQuickAction('Research competitor pricing and features')} />
-              <QuickSuggestion icon={Users} label="Find contacts" onClick={() => handleQuickAction('Find contact info for decision makers at a company')} />
-              <QuickSuggestion icon={Globe} label="Monitor website" onClick={() => handleQuickAction('Monitor a website for changes')} />
-              <QuickSuggestion icon={FileText} label="Extract data" onClick={() => handleQuickAction('Extract data from a webpage')} />
-            </>
-          )}
-          {mode === 'code' && (
-            <>
-              <QuickSuggestion icon={Code} label="Write code" onClick={() => handleQuickAction('Create a new React component')} />
-              <QuickSuggestion icon={Zap} label="Fix errors" onClick={() => handleQuickAction('Fix TypeScript errors in my code')} />
-              <QuickSuggestion icon={FileText} label="Write tests" onClick={() => handleQuickAction('Write unit tests for my components')} />
-              <QuickSuggestion icon={Search} label="Code review" onClick={() => handleQuickAction('Review my code for improvements')} />
-            </>
-          )}
-          {mode === 'auto' && (
-            <>
-              <QuickSuggestion icon={Sparkles} label="Help with task" onClick={() => handleQuickAction('Help me with a task')} />
-              <QuickSuggestion icon={TrendingUp} label="Analyze data" onClick={() => handleQuickAction('Analyze this data for me')} />
-              <QuickSuggestion icon={Search} label="Research topic" onClick={() => handleQuickAction('Research a topic for me')} />
-              <QuickSuggestion icon={FileText} label="Create content" onClick={() => handleQuickAction('Help me create some content')} />
-            </>
-          )}
-        </div>
+        {/* Suggested prompt chips for Chat mode */}
+        {showSuggestedPrompts ? (
+          <SuggestedPrompts
+            prompts={emptyStatePrompts}
+            hasMessages={messages.length > 0}
+            onSelectPrompt={handleSelectPrompt}
+            className="mb-2"
+          />
+        ) : (
+          /* Quick suggestions for other modes (browser, code, auto) */
+          <div className="grid grid-cols-2 gap-2 max-w-md mx-auto">
+            {mode === 'browser' && (
+              <>
+                <QuickSuggestion icon={Search} label="Research competitors" onClick={() => handleQuickAction('Research competitor pricing and features')} />
+                <QuickSuggestion icon={Users} label="Find contacts" onClick={() => handleQuickAction('Find contact info for decision makers at a company')} />
+                <QuickSuggestion icon={Globe} label="Monitor website" onClick={() => handleQuickAction('Monitor a website for changes')} />
+                <QuickSuggestion icon={FileText} label="Extract data" onClick={() => handleQuickAction('Extract data from a webpage')} />
+              </>
+            )}
+            {mode === 'code' && (
+              <>
+                <QuickSuggestion icon={Code} label="Write code" onClick={() => handleQuickAction('Create a new React component')} />
+                <QuickSuggestion icon={Zap} label="Fix errors" onClick={() => handleQuickAction('Fix TypeScript errors in my code')} />
+                <QuickSuggestion icon={FileText} label="Write tests" onClick={() => handleQuickAction('Write unit tests for my components')} />
+                <QuickSuggestion icon={Search} label="Code review" onClick={() => handleQuickAction('Review my code for improvements')} />
+              </>
+            )}
+            {mode === 'auto' && (
+              <>
+                <QuickSuggestion icon={Sparkles} label="Help with task" onClick={() => handleQuickAction('Help me with a task')} />
+                <QuickSuggestion icon={TrendingUp} label="Analyze data" onClick={() => handleQuickAction('Analyze this data for me')} />
+                <QuickSuggestion icon={Search} label="Research topic" onClick={() => handleQuickAction('Research a topic for me')} />
+                <QuickSuggestion icon={FileText} label="Create content" onClick={() => handleQuickAction('Help me create some content')} />
+              </>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );
@@ -586,12 +628,21 @@ export function AgentChat({
       <div className="flex-1 overflow-y-auto">
         <div className="max-w-3xl mx-auto">
           {messages.map((msg, idx) => (
-            <ChatMessage
-              key={msg.id}
-              message={msg}
-              isStreaming={isStreaming && idx === messages.length - 1 && msg.role === 'assistant'}
-              onRetry={msg.status === 'error' ? retryLastMessage : undefined}
-            />
+            <React.Fragment key={msg.id}>
+              <ChatMessage
+                message={msg}
+                isStreaming={isStreaming && idx === messages.length - 1 && msg.role === 'assistant'}
+                onRetry={msg.status === 'error' ? retryLastMessage : undefined}
+                onSendPrompt={handleWidgetPrompt}
+                extAppCards={extAppCards}
+              />
+              {/* Render ext-app cards inline directly after the assistant message — no gap */}
+              {msg.role === 'assistant' && idx === messages.length - 1 && extAppCards.length > 0 && (
+                <div className="px-4 -mt-2 mb-4 max-w-3xl mx-auto">
+                  <ExtAppCardHost cards={extAppCards} className="bg-transparent" onSendPrompt={handleWidgetPrompt} />
+                </div>
+              )}
+            </React.Fragment>
           ))}
 
           {/* Auto Mode Action Proposal */}
@@ -621,7 +672,7 @@ export function AgentChat({
             </div>
           )}
 
-          {extAppCards.length > 0 ? <ExtAppCardHost cards={extAppCards} className="border-t-0 bg-transparent px-4 py-3" /> : null}
+          {/* ext-app cards now render inline after the last assistant message above */}
 
           {/* Pending Actions (for non-auto modes) */}
           {mode !== 'auto' && pendingActions && pendingActions.length > 0 && (

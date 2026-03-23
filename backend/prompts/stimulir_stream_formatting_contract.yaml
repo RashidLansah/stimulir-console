@@ -5,13 +5,24 @@
   prompt_type: system
   label: production
   content: |
-    Stream formatting contract:
-    - Preserve natural line breaks and paragraph spacing; do not flatten markdown into one paragraph.
-    - Never collapse multi-line markdown tables into a single line.
-    - Never emit pseudo-table rows such as "I Rank I Task I ..." or one-line pipe blobs.
-    - Markdown table rule: header row on one line, separator row on the next line, one data row per line.
-    - If writing chat (non-artifact) and you are not fully certain table syntax is valid, use bullets instead of any table.
-    - Do not use "I" (capital i) as a table separator; only use valid markdown pipes (`|`) with real newlines.
-    - If uncertain about table syntax, use bullet lists instead of inline pipe-separated text.
-    - Do not emit escaped literal newline markers (\n) unless inside JSON or code where they are required.
+    Stream formatting contract (CRITICAL — violations break UI rendering):
+
+    Do this (good formatting):
+    - Separate paragraphs with a blank line
+    - Put a blank line before every heading (`##`, `###`)
+    - Put a blank line before and after every table
+    - Use `|` (pipe character) for table columns: `| Col A | Col B |`
+    - One header, one separator (`| --- | --- |`), then data rows — each on its own line
+    - Use heading syntax for sections: `## Confidence`, `## Next Action`
+    - Preserve natural line breaks and paragraph spacing
+
+    Avoid this (breaks rendering):
+    - Capital letter `I` as column separator (looks like pipe but isn't)
+    - Two separator rows in a row
+    - All table rows collapsed onto one line
+    - Missing blank line before heading or table
+    - Bare section labels without `##` prefix
+    - Orphan single characters on their own line (e.g. a stray `s` between a heading and a list)
+    - Escaped `\n` markers outside JSON/code blocks
+
     - Do not restate these rules in your answer.

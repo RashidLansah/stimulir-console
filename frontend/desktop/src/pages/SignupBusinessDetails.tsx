@@ -54,7 +54,7 @@ export function SignupBusinessDetails() {
 
   // If they are already approved, this screen is unnecessary.
   if (user.signup_status === 'approved') {
-    return <Navigate to="/ops/finance" replace />;
+    return <Navigate to="/" replace />;
   }
 
   const onSubmit = async (e: React.FormEvent) => {

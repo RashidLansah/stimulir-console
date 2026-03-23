@@ -666,6 +666,13 @@ export interface OpsBootstrapTaskPage {
   items: Task[];
 }
 
+export interface OpsEmptyStatePrompt {
+  key: string;
+  label: string;
+  prompt: string;
+  variant?: 'default' | 'accent';
+}
+
 export interface OpsBootstrapResponse {
   ops_domain: OpsWorkspace;
   month?: string | null;
@@ -673,5 +680,6 @@ export interface OpsBootstrapResponse {
   profiles: BusinessProfile[];
   active_profile_id?: string | null;
   ai_access?: BusinessAiAccess | null;
+  empty_state_prompts?: OpsEmptyStatePrompt[];
   task_page: OpsBootstrapTaskPage;
 }

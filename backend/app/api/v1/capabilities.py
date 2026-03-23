@@ -1,15 +1,18 @@
 from __future__ import annotations
 
+import logging
 from typing import Any, Dict, List, Literal, Optional
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, Query, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from pydantic import BaseModel, Field
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import deps
 from app.api.business_scope import resolve_authorized_business_scope
 from app.core.database import get_db
+from app.models.integration import ConnectionStatus, IntegrationConnection
 from app.services.capabilities_gateway import (
     confirm_capability,
     execute_capability,
@@ -18,7 +21,15 @@ from app.services.capabilities_gateway import (
     serialize_definition,
 )
 
+logger = logging.getLogger(__name__)
+
 router = APIRouter()
+
+# Provider classification for onboarding status logic.
+# Accounting providers are the primary onboarding gate; bank feed providers
+# are a secondary recommendation.
+_ACCOUNTING_PROVIDERS = {"xero", "quickbooks", "free_agent"}
+_BANK_FEED_PROVIDERS = {"truelayer"}
 
 
 class CapabilityFilters(BaseModel):
@@ -52,25 +63,96 @@ class CapabilityDefinitionOut(BaseModel):
     extAppSupported: bool
     inputSchema: Dict[str, Any]
     outputSchema: Dict[str, Any]
+    version: str = "1.0"
+    deprecated: bool = False
+    deprecatedMessage: str = ""
 
 
 class CapabilityListResponse(BaseModel):
     capabilities: List[CapabilityDefinitionOut]
 
 
+class ExtAppFieldOption(BaseModel):
+    label: str
+    value: str
+    description: Optional[str] = None
+
+
+class ExtAppFieldDefinition(BaseModel):
+    id: str
+    type: Literal["text", "textarea", "number", "select", "radio", "hidden"]
+    label: str
+    description: Optional[str] = None
+    placeholder: Optional[str] = None
+    value: Optional[Any] = None
+    required: Optional[bool] = None
+    disabled: Optional[bool] = None
+    options: List[ExtAppFieldOption] = Field(default_factory=list)
+
+
+class ExtAppSection(BaseModel):
+    id: str
+    title: Optional[str] = None
+    description: Optional[str] = None
+    kind: Optional[Literal["summary", "form", "status", "list", "table"]] = None
+    fields: List[ExtAppFieldDefinition] = Field(default_factory=list)
+    items: List[Dict[str, Any]] = Field(default_factory=list)
+
+
+class ExtAppAction(BaseModel):
+    id: str
+    label: str
+    kind: Literal["primary", "secondary", "destructive", "external"]
+    eventType: Literal[
+        "initialize",
+        "input",
+        "change",
+        "select",
+        "submit",
+        "step",
+        "resume",
+        "dismiss",
+        "retry",
+        "oauth_callback",
+    ]
+    payload: Dict[str, Any] = Field(default_factory=dict)
+    externalUrl: Optional[str] = None
+    confirmText: Optional[str] = None
+    disabled: Optional[bool] = None
+
+
 class ExtAppCard(BaseModel):
     cardId: str
     type: Literal[
         "business_profile_confirm",
+        "free_tier_active",
+        "onboarding_goal_select",
         "plan_selection",
         "integration_connect",
+        "integration_disconnect",
+        "first_task_launcher",
+        "subscription_nudge",
+        "usage_limit_notice",
         "domain_preferences",
         "enter_workspace",
         "pending_confirmation",
+        "task_detail_edit",
+        "batch_approval_summary",
+        "sync_status",
+        "worker_dispatch_progress",
     ]
-    status: Literal["pending", "in_progress", "complete", "failed", "dismissed"]
+    status: Literal["pending", "active", "in_progress", "awaiting_external", "complete", "failed", "dismissed"]
     title: str
+    subtitle: Optional[str] = None
+    description: Optional[str] = None
     payload: Dict[str, Any] = Field(default_factory=dict)
+    version: Optional[int] = None
+    instanceId: Optional[str] = None
+    sections: List[ExtAppSection] = Field(default_factory=list)
+    actions: List[ExtAppAction] = Field(default_factory=list)
+    viewModel: Dict[str, Any] = Field(default_factory=dict)
+    serverState: Dict[str, Any] = Field(default_factory=dict)
+    clientState: Dict[str, Any] = Field(default_factory=dict)
     resumeToken: Optional[str] = None
     requiresConfirmation: Optional[bool] = None
 
@@ -89,6 +171,41 @@ class CapabilityConfirmation(BaseModel):
     message: str
 
 
+class DiagnosticCompleteness(BaseModel):
+    """Assessment of whether enough data exists for a reliable capability result."""
+
+    confidence: float = Field(
+        default=1.0,
+        ge=0.0,
+        le=1.0,
+        description="Overall confidence in result quality, 0.0-1.0",
+    )
+    hasPrimaryData: bool = Field(
+        default=True,
+        description="Core data for this capability was available",
+    )
+    hasSupportingContext: bool = Field(
+        default=True,
+        description="Supporting context (filters, scope) resolved",
+    )
+    hasAuthorization: bool = Field(
+        default=True,
+        description="Full authorization chain resolved",
+    )
+    shouldAskUser: bool = Field(
+        default=False,
+        description="Enough ambiguity that user input would help",
+    )
+    missing: List[str] = Field(
+        default_factory=list,
+        description="List of missing data categories",
+    )
+    suggestions: List[str] = Field(
+        default_factory=list,
+        description="Suggested next steps to improve completeness",
+    )
+
+
 class CapabilityResult(BaseModel):
     success: bool
     data: Optional[Dict[str, Any]] = None
@@ -97,6 +214,7 @@ class CapabilityResult(BaseModel):
     requiresConfirmation: Optional[CapabilityConfirmation] = None
     auditId: Optional[str] = None
     error: Optional[str] = None
+    diagnostics: Optional[DiagnosticCompleteness] = None
 
 
 class CapabilityExecuteRequest(BaseModel):
@@ -108,6 +226,8 @@ class CapabilityExecuteRequest(BaseModel):
 
 class CapabilityExecuteResponse(BaseModel):
     invocationId: str
+    chainId: Optional[str] = None
+    parentInvocationId: Optional[str] = None
     result: CapabilityResult
 
 
@@ -119,13 +239,139 @@ class CapabilityConfirmRequest(BaseModel):
 class CapabilityUiEventRequest(BaseModel):
     invocationId: UUID
     scope: CapabilityScope
-    eventType: Literal["submit", "dismiss", "oauth_callback", "resume"]
+    eventType: Literal[
+        "initialize",
+        "input",
+        "change",
+        "select",
+        "submit",
+        "step",
+        "resume",
+        "dismiss",
+        "retry",
+        "oauth_callback",
+    ]
     cardId: Optional[str] = None
+    actionId: Optional[str] = None
+    instanceId: Optional[str] = None
     payload: Dict[str, Any] = Field(default_factory=dict)
+
+
+class OnboardingStatusResponse(BaseModel):
+    onboardingComplete: bool
+    hasConnectedIntegrations: bool
+    connectedProviders: List[str]
+    suggestedNextStep: Optional[str] = None
 
 
 def _scope_context(scope: CapabilityScope) -> dict[str, Any]:
     return scope.model_dump(exclude_none=True)
+
+
+def _build_diagnostics(result: dict[str, Any]) -> DiagnosticCompleteness | None:
+    """Extract and validate the diagnostics payload from a capability result dict.
+
+    Handlers may return a ``diagnostics`` key containing either a dict (with
+    camelCase keys matching ``DiagnosticCompleteness``) or ``None``.  This
+    helper converts that dict into a validated Pydantic model, returning
+    ``None`` when the handler did not provide diagnostics.
+    """
+    raw = result.get("diagnostics")
+    if raw is None:
+        return None
+    if isinstance(raw, dict):
+        return DiagnosticCompleteness(**raw)
+    return None
+
+
+def _build_capability_result(
+    result: dict[str, Any],
+    *,
+    audit_id: str,
+) -> CapabilityResult:
+    """Construct a ``CapabilityResult`` from the raw handler result dict.
+
+    Centralises the repeated construction logic used across the execute,
+    confirm, and ui-events routes.
+    """
+    return CapabilityResult(
+        success=bool(result.get("success")),
+        data=result.get("data"),
+        uiActions=[CapabilityUiAction(**item) for item in (result.get("uiActions") or [])],
+        cards=[ExtAppCard(**item) for item in (result.get("cards") or [])],
+        requiresConfirmation=(
+            CapabilityConfirmation(**result["requiresConfirmation"])
+            if result.get("requiresConfirmation")
+            else None
+        ),
+        auditId=audit_id,
+        error=result.get("error"),
+        diagnostics=_build_diagnostics(result),
+    )
+
+
+# ── Onboarding status endpoint ──────────────────────────────────────────
+
+
+@router.get("/onboarding-status", response_model=OnboardingStatusResponse)
+async def get_onboarding_status(
+    request: Request,
+    business_profile_id: Optional[str] = Query(default=None, alias="businessProfileId"),
+    x_business_profile_id: Optional[str] = Header(default=None, alias="X-Business-Profile-Id"),
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+) -> OnboardingStatusResponse:
+    """Return lightweight onboarding progress for a business profile.
+
+    Checks whether at least one accounting provider (Xero, QuickBooks,
+    FreeAgent) and/or bank feed provider (TrueLayer) is connected and
+    active, then derives a suggested next step when setup is incomplete.
+    """
+    scope = await resolve_authorized_business_scope(
+        db=db,
+        current_user=current_user,
+        request=request,
+        x_business_profile_id=x_business_profile_id,
+        required=True,
+        context="onboarding status",
+    )
+    if scope is None:
+        raise HTTPException(status_code=400, detail="business_profile_id is required")
+
+    # Single query: fetch provider names for all non-disconnected connections
+    # belonging to this business profile.
+    result = await db.execute(
+        select(IntegrationConnection.provider)
+        .where(
+            IntegrationConnection.business_profile_id == scope.business_profile_id,
+            IntegrationConnection.status != ConnectionStatus.DISCONNECTED.value,
+        )
+    )
+    active_providers: list[str] = [row[0] for row in result.all()]
+
+    connected_providers = sorted(set(active_providers))
+    has_connected = len(connected_providers) > 0
+    has_accounting = bool(set(active_providers) & _ACCOUNTING_PROVIDERS)
+    has_bank_feed = bool(set(active_providers) & _BANK_FEED_PROVIDERS)
+
+    # Derive suggested next step
+    suggested_next_step: str | None = None
+    if not has_accounting:
+        suggested_next_step = "connect_accounting"
+    elif not has_bank_feed:
+        suggested_next_step = "connect_bank"
+
+    onboarding_complete = has_accounting
+
+    return OnboardingStatusResponse(
+        onboardingComplete=onboarding_complete,
+        hasConnectedIntegrations=has_connected,
+        connectedProviders=connected_providers,
+        suggestedNextStep=suggested_next_step,
+    )
+
+
+# ── Capability discovery & execution endpoints ──────────────────────────
 
 
 @router.get("", response_model=CapabilityListResponse)
@@ -197,15 +443,9 @@ async def execute_capability_route(
     await db.commit()
     return CapabilityExecuteResponse(
         invocationId=str(invocation.id),
-        result=CapabilityResult(
-            success=bool(result.get("success")),
-            data=result.get("data"),
-            uiActions=[CapabilityUiAction(**item) for item in (result.get("uiActions") or [])],
-            cards=[ExtAppCard(**item) for item in (result.get("cards") or [])],
-            requiresConfirmation=CapabilityConfirmation(**result["requiresConfirmation"]) if result.get("requiresConfirmation") else None,
-            auditId=str(invocation.id),
-            error=result.get("error"),
-        ),
+        chainId=str(invocation.chain_id) if getattr(invocation, "chain_id", None) else None,
+        parentInvocationId=str(invocation.parent_invocation_id) if getattr(invocation, "parent_invocation_id", None) else None,
+        result=_build_capability_result(result, audit_id=str(invocation.id)),
     )
 
 
@@ -236,15 +476,9 @@ async def confirm_capability_route(
     await db.commit()
     return CapabilityExecuteResponse(
         invocationId=str(invocation.id),
-        result=CapabilityResult(
-            success=bool(result.get("success")),
-            data=result.get("data"),
-            uiActions=[CapabilityUiAction(**item) for item in (result.get("uiActions") or [])],
-            cards=[ExtAppCard(**item) for item in (result.get("cards") or [])],
-            requiresConfirmation=CapabilityConfirmation(**result["requiresConfirmation"]) if result.get("requiresConfirmation") else None,
-            auditId=str(invocation.id),
-            error=result.get("error"),
-        ),
+        chainId=str(invocation.chain_id) if getattr(invocation, "chain_id", None) else None,
+        parentInvocationId=str(invocation.parent_invocation_id) if getattr(invocation, "parent_invocation_id", None) else None,
+        result=_build_capability_result(result, audit_id=str(invocation.id)),
     )
 
 
@@ -271,18 +505,204 @@ async def capability_ui_events(
         invocation_id=payload.invocationId,
         event_type=payload.eventType,
         card_id=payload.cardId,
+        action_id=payload.actionId,
+        instance_id=payload.instanceId,
         payload=payload.payload,
     )
     await db.commit()
     return CapabilityExecuteResponse(
         invocationId=str(invocation.id),
-        result=CapabilityResult(
-            success=bool(result.get("success", True)),
-            data=result.get("data"),
-            uiActions=[CapabilityUiAction(**item) for item in (result.get("uiActions") or [])],
-            cards=[ExtAppCard(**item) for item in (result.get("cards") or [])],
-            requiresConfirmation=CapabilityConfirmation(**result["requiresConfirmation"]) if result.get("requiresConfirmation") else None,
-            auditId=str(invocation.id),
-            error=result.get("error"),
-        ),
+        chainId=str(invocation.chain_id) if getattr(invocation, "chain_id", None) else None,
+        parentInvocationId=str(invocation.parent_invocation_id) if getattr(invocation, "parent_invocation_id", None) else None,
+        result=_build_capability_result(result, audit_id=str(invocation.id)),
     )
+
+
+# ── Invocation status polling endpoints ──────────────────────────────────
+
+class InvocationStatusResponse(BaseModel):
+    invocationId: str
+    status: str
+    capabilityKey: str
+    updatedAt: str
+    cards: List[ExtAppCard] = Field(default_factory=list)
+    result: Optional[Dict[str, Any]] = None
+
+
+class BatchStatusRequest(BaseModel):
+    invocationIds: List[str]
+
+
+class BatchStatusResponse(BaseModel):
+    invocations: List[InvocationStatusResponse]
+
+
+@router.get("/invocations/{invocation_id}/status", response_model=InvocationStatusResponse)
+async def get_invocation_status(
+    invocation_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+) -> InvocationStatusResponse:
+    from sqlalchemy import select
+    from app.models.capability_invocation import CapabilityInvocation
+
+    row = await db.execute(
+        select(CapabilityInvocation).where(CapabilityInvocation.id == invocation_id)
+    )
+    invocation = row.scalar_one_or_none()
+    if invocation is None:
+        from fastapi import HTTPException
+        raise HTTPException(status_code=404, detail="Invocation not found")
+
+    inv_result = invocation.result if isinstance(invocation.result, dict) else {}
+    cards_raw = inv_result.get("cards") or []
+
+    return InvocationStatusResponse(
+        invocationId=str(invocation.id),
+        status=invocation.status or "unknown",
+        capabilityKey=invocation.capability_key or "",
+        updatedAt=invocation.updated_at.isoformat() if invocation.updated_at else "",
+        cards=[ExtAppCard(**c) for c in cards_raw if isinstance(c, dict)],
+        result=inv_result if invocation.status in ("completed", "failed") else None,
+    )
+
+
+@router.post("/invocations/batch-status", response_model=BatchStatusResponse)
+async def batch_invocation_status(
+    payload: BatchStatusRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+) -> BatchStatusResponse:
+    from sqlalchemy import select
+    from app.models.capability_invocation import CapabilityInvocation
+
+    if not payload.invocationIds:
+        return BatchStatusResponse(invocations=[])
+
+    uuids = []
+    for raw_id in payload.invocationIds[:50]:  # Cap at 50
+        try:
+            uuids.append(UUID(raw_id))
+        except (ValueError, TypeError):
+            continue
+
+    rows = await db.execute(
+        select(CapabilityInvocation).where(CapabilityInvocation.id.in_(uuids))
+    )
+    invocations = rows.scalars().all()
+
+    items = []
+    for inv in invocations:
+        inv_result = inv.result if isinstance(inv.result, dict) else {}
+        cards_raw = inv_result.get("cards") or []
+        items.append(InvocationStatusResponse(
+            invocationId=str(inv.id),
+            status=inv.status or "unknown",
+            capabilityKey=inv.capability_key or "",
+            updatedAt=inv.updated_at.isoformat() if inv.updated_at else "",
+            cards=[ExtAppCard(**c) for c in cards_raw if isinstance(c, dict)],
+            result=inv_result if inv.status in ("completed", "failed") else None,
+        ))
+
+    return BatchStatusResponse(invocations=items)
+
+
+# ── Session cards rehydration endpoint ───────────────────────────────────
+
+_SESSION_CARDS_LIMIT = 20
+
+
+class SessionCardRecord(BaseModel):
+    """A single invocation that produced ext-app cards, scoped to a session."""
+
+    invocationId: str
+    capabilityKey: str
+    status: str
+    cards: List[ExtAppCard] = Field(default_factory=list)
+    createdAt: str
+
+
+class SessionCardsResponse(BaseModel):
+    records: List[SessionCardRecord]
+
+
+@router.get("/session-cards", response_model=SessionCardsResponse)
+async def get_session_cards(
+    session_id: str = Query(alias="sessionId"),
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+) -> SessionCardsResponse:
+    """Return ext-app cards produced during a chat session.
+
+    Queries ``CapabilityInvocation`` rows whose ``scope`` JSONB contains
+    the given ``sessionId`` and whose ``result`` JSON includes a non-empty
+    ``cards`` array.  Results are ordered newest-first, capped at
+    ``_SESSION_CARDS_LIMIT`` rows.
+
+    The frontend calls this on mount/reconnect to rehydrate card state
+    that would otherwise be lost on page refresh.
+    """
+    from app.models.capability_invocation import CapabilityInvocation
+
+    session_id_stripped = session_id.strip()
+    if not session_id_stripped:
+        raise HTTPException(status_code=400, detail="sessionId is required")
+
+    # Use the JSONB ->> text extraction operator to match scope.sessionId.
+    # This generates:  scope->>'sessionId' = :val
+    # which is index-friendly on a GIN-indexed JSONB column.
+    session_filter = CapabilityInvocation.scope["sessionId"].astext == session_id_stripped
+
+    # Only return invocations created by the requesting user to prevent
+    # cross-user data leakage within a shared session id namespace.
+    raw_user_id = str(current_user.get("id") or "").strip()
+    try:
+        user_uuid = UUID(raw_user_id)
+    except (ValueError, TypeError):
+        raise HTTPException(status_code=401, detail="Invalid authenticated user")
+
+    rows = await db.execute(
+        select(CapabilityInvocation)
+        .where(
+            session_filter,
+            CapabilityInvocation.created_by == user_uuid,
+        )
+        .order_by(CapabilityInvocation.created_at.desc())
+        .limit(_SESSION_CARDS_LIMIT)
+    )
+    invocations = rows.scalars().all()
+
+    records: list[SessionCardRecord] = []
+    for inv in invocations:
+        inv_result = inv.result if isinstance(inv.result, dict) else {}
+        cards_raw = inv_result.get("cards") or []
+        if not cards_raw:
+            continue
+
+        # Safely parse each card, skipping malformed entries
+        parsed_cards: list[ExtAppCard] = []
+        for c in cards_raw:
+            if not isinstance(c, dict):
+                continue
+            try:
+                parsed_cards.append(ExtAppCard(**c))
+            except Exception:
+                logger.debug(
+                    "Skipping malformed card in invocation %s: %s",
+                    inv.id,
+                    c,
+                )
+                continue
+
+        if not parsed_cards:
+            continue
+
+        records.append(SessionCardRecord(
+            invocationId=str(inv.id),
+            capabilityKey=inv.capability_key or "",
+            status=inv.status or "unknown",
+            cards=parsed_cards,
+            createdAt=inv.created_at.isoformat() if inv.created_at else "",
+        ))
+
+    return SessionCardsResponse(records=records)

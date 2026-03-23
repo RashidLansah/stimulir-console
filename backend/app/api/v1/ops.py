@@ -49,6 +49,13 @@ class OpsBootstrapTaskPageOut(BaseModel):
     items: List[TaskOut]
 
 
+class OpsEmptyStatePromptOut(BaseModel):
+    key: str
+    label: str
+    prompt: str
+    variant: Literal["default", "accent"] = "default"
+
+
 class OpsBootstrapOut(BaseModel):
     ops_domain: Literal["finance", "engineering", "growth"]
     month: Optional[str] = None
@@ -56,6 +63,7 @@ class OpsBootstrapOut(BaseModel):
     profiles: List[BusinessProfileOut]
     active_profile_id: Optional[UUID] = None
     ai_access: Optional[BusinessAiAccessOut] = None
+    empty_state_prompts: List[OpsEmptyStatePromptOut] = []
     task_page: OpsBootstrapTaskPageOut
 
 
@@ -118,6 +126,153 @@ async def _resolve_bootstrap_profile(
             active_profile_id = None
 
     return profiles, active_profile_id
+
+
+DEFAULT_EMPTY_STATE_PROMPTS: dict[str, list[dict[str, str]]] = {
+    "finance": [
+        {
+            "key": "review-task-status",
+            "label": "Review task status",
+            "prompt": "What's the status of my tasks this month?",
+        },
+        {
+            "key": "revenue-dashboard",
+            "label": "Revenue dashboard",
+            "prompt": "Build a revenue dashboard for this month and highlight the main drivers.",
+        },
+        {
+            "key": "outstanding-items",
+            "label": "Outstanding items",
+            "prompt": "Show the outstanding items for this month and tell me what needs attention first.",
+        },
+    ],
+    "growth": [
+        {
+            "key": "weekly-signals",
+            "label": "Weekly signals",
+            "prompt": "Summarize the signals that came in this week and call out anything important.",
+        },
+        {
+            "key": "pipeline-board",
+            "label": "Pipeline board",
+            "prompt": "Show me the pipeline board and point out the items that need attention first.",
+        },
+        {
+            "key": "demand-radar",
+            "label": "Demand radar",
+            "prompt": "Run a demand radar scan and show the strongest themes you find.",
+        },
+    ],
+    "engineering": [
+        {
+            "key": "review-backlog",
+            "label": "Review backlog",
+            "prompt": "Review my backlog and identify the most important item to tackle next.",
+        },
+        {
+            "key": "deploy-status",
+            "label": "Deploy status",
+            "prompt": "Show me the current deployment status and any blockers or failed checks.",
+        },
+        {
+            "key": "dispatch-worker",
+            "label": "Dispatch worker",
+            "prompt": "Dispatch a worker for the next task and explain what it should do first.",
+        },
+    ],
+}
+
+
+ONBOARDING_EMPTY_STATE_PROMPTS: dict[str, dict[str, str]] = {
+    "finance": {
+        "key": "connect-first-integration",
+        "label": "Connect first integration",
+        "prompt": "Help me connect my first finance integration and recommend the best data source to start with.",
+    },
+    "growth": {
+        "key": "connect-first-integration",
+        "label": "Connect first integration",
+        "prompt": "Help me connect my first growth integration and recommend the best source to start with.",
+    },
+    "engineering": {
+        "key": "connect-first-integration",
+        "label": "Connect first integration",
+        "prompt": "Help me connect my first engineering integration and recommend the best source to start with.",
+    },
+}
+
+
+def _profile_has_active_integrations(profile: Optional[dict]) -> bool:
+    if not profile:
+        return False
+
+    rows = profile.get("integrations")
+    if isinstance(rows, list):
+        for row in rows:
+            if isinstance(row, dict) and str(row.get("status") or "").strip().lower() == "active":
+                return True
+
+    primary = profile.get("integration")
+    if isinstance(primary, dict) and str(primary.get("status") or "").strip().lower() == "active":
+        return True
+
+    return False
+
+
+def _profile_is_setup_draft(profile: Optional[dict]) -> bool:
+    if not profile:
+        return True
+    metadata = profile.get("metadata") or {}
+    if isinstance(metadata, dict):
+        return metadata.get("setup_draft") is True or metadata.get("onboarding_status") == "draft"
+    return False
+
+
+def _build_empty_state_prompts(
+    *,
+    ops_domain: Literal["finance", "engineering", "growth"],
+    profiles: List[dict],
+    active_profile_id: Optional[UUID],
+) -> List[OpsEmptyStatePromptOut]:
+    defaults = DEFAULT_EMPTY_STATE_PROMPTS.get(ops_domain, DEFAULT_EMPTY_STATE_PROMPTS["finance"])
+    active_profile = None
+    active_profile_id_str = str(active_profile_id) if active_profile_id else ""
+    if active_profile_id_str:
+        active_profile = next(
+            (row for row in profiles if str(row.get("id") or "").strip() == active_profile_id_str),
+            None,
+        )
+
+    prompt_defs = defaults[:3]
+    if active_profile and _profile_is_setup_draft(active_profile):
+        prompt_defs = [
+            {
+                "key": "confirm-business-profile",
+                "label": "Confirm business profile",
+                "prompt": "Help me complete onboarding by confirming my business profile and choosing what I want to do first.",
+            },
+            ONBOARDING_EMPTY_STATE_PROMPTS.get(ops_domain, ONBOARDING_EMPTY_STATE_PROMPTS["finance"]),
+            {
+                "key": "run-first-task",
+                "label": "Get first result",
+                "prompt": "Guide me to the fastest first result I can get in this workspace in under two minutes.",
+            },
+        ]
+    elif active_profile and not _profile_has_active_integrations(active_profile):
+        onboarding = ONBOARDING_EMPTY_STATE_PROMPTS.get(ops_domain, ONBOARDING_EMPTY_STATE_PROMPTS["finance"])
+        prompt_defs = [onboarding, *defaults[:2]]
+
+    prompts: List[OpsEmptyStatePromptOut] = []
+    for item in prompt_defs[:3]:
+        prompts.append(
+            OpsEmptyStatePromptOut(
+                key=str(item.get("key") or "").strip() or "suggested-prompt",
+                label=str(item.get("label") or "").strip(),
+                prompt=str(item.get("prompt") or "").strip(),
+                variant="accent" if str(item.get("key") or "").strip() == "connect-first-integration" else "default",
+            )
+        )
+    return prompts
 
 
 @router.get("/bootstrap", response_model=OpsBootstrapOut)
@@ -203,6 +358,11 @@ async def get_ops_bootstrap(
         profiles=profiles,
         active_profile_id=active_profile_id,
         ai_access=ai_access,
+        empty_state_prompts=_build_empty_state_prompts(
+            ops_domain=ops_domain,
+            profiles=profiles,
+            active_profile_id=active_profile_id,
+        ),
         task_page=OpsBootstrapTaskPageOut(
             skip=skip,
             limit=limit,

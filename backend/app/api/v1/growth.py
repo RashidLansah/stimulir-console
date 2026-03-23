@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 """
 Growth Engine API Endpoints
 
@@ -12,20 +10,22 @@ Provides endpoints for:
 - Experiment Lab (personas, experiments)
 - Notion Integration
 """
+from __future__ import annotations
+
 import json
 import logging
-import uuid
 import re
+import uuid
+from datetime import date, datetime, timedelta
+from typing import Any, Dict, List, Optional
+from uuid import UUID
+
 from fastapi import APIRouter, Depends, HTTPException, Query, BackgroundTasks, Body, Header, Request
+from pydantic import BaseModel, Field
+from sqlalchemy import and_, or_, func, desc
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
-from sqlalchemy import and_, or_, func, desc
-from typing import List, Optional, Dict, Any
-from uuid import UUID
-import uuid
-from datetime import datetime, date, timedelta
-from pydantic import BaseModel, Field
 
 from app.api import deps
 from app.api.business_scope import (
@@ -39,7 +39,12 @@ from app.core.database import get_db
 from app.services.persona_router import PersonaSelection, select_persona
 from app.services.business_provider_context import augment_business_provider_prompt_context
 from app.services.chat_capability_manifest import build_capability_scope
-from app.services.prompt_calibration import build_prompt_calibration_variables
+from app.services.prompt_assembly import assemble_prompt, render_xml_evidence_sections
+from app.services.prompt_evidence import append_evidence_to_prompt, build_provider_evidence_bundle
+from app.services.prompt_calibration import (
+    build_behavioral_prompt_variables,
+    build_prompt_calibration_variables,
+)
 from app.services.response_quality_gate import (
     QualityFailureCode,
     QualityGateError,
@@ -7869,17 +7874,19 @@ def _growth_response_augmentation(
             "Default to normal chat for this turn.\n"
             "- Artifact output is disallowed unless this turn explicitly requires it.\n"
             "- Do NOT emit <antArtifact> markup, HTML artifact wrappers, or artifact-only payloads.\n"
-            "- For growth chat answers, include markdown sections with:\n"
-            "  - Stance: ...\n"
-            "  - Business stake: ...\n"
-            "  - Confidence reason: ... because ...\n"
-            "  - Next action: ...\n"
+            "- For growth chat answers, cover these in natural prose (do NOT use them as literal labels):\n"
+            "  - Your verdict or call on the situation\n"
+            "  - The business consequence with concrete numbers\n"
+            "  - Why you're confident (or not), based on the data\n"
+            "  - A concrete next move\n"
+            "- Prefer bullets over markdown tables. If you include a table, each row must be on its own line using valid markdown pipe syntax. Never use uppercase I as a separator.\n"
             "</artifact_contract>"
         )
 
     if visualization_required:
         parts.append(
-            "This request needs visual output. Include funnel/distribution view plus at least one ranked table."
+            "This request needs visual output. Prefer a single inline visual artifact using type text/html or image/svg+xml when the request benefits from a funnel, system map, or interactive explainer. "
+            "Keep the answer in message order: intro text, one visual artifact, follow-through text."
         )
 
     parts.append(
@@ -7955,7 +7962,6 @@ async def get_context_studio_system_prompt(
     context: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Build Growth system prompt from modular blocks with mode-specific addendum."""
-    from app.services.prompt_assembly import assemble_prompt
 
     ctx = context or {}
     require_artifact = _growth_artifact_required(ctx, user_prompt)
@@ -7969,6 +7975,7 @@ async def get_context_studio_system_prompt(
     tool_tags_line = ", ".join([str(v).strip() for v in tool_tags if str(v).strip()][:12]) or "none"
 
     calibration_vars = build_prompt_calibration_variables("growth", ctx)
+    behavioral_vars = build_behavioral_prompt_variables(ctx)
 
     variables = {
         "tool_tags": tool_tags_line,
@@ -7981,6 +7988,7 @@ async def get_context_studio_system_prompt(
         "persona_focus": persona_selection.focus,
         "persona_goal": persona_selection.goal,
         "persona_selection_reason": persona_selection.selection_reason,
+        **behavioral_vars,
         "quality_requirements": (
             "Mandatory: stance + business stake + confidence reason + next action. "
             "Reject template language and chat/artifact duplication. "
@@ -7995,6 +8003,12 @@ async def get_context_studio_system_prompt(
     runtime_context = {
         "domain": "growth",
         "operation_type": str(ctx.get("operation_type") or ctx.get("operationType") or ""),
+        "surface_mode": behavioral_vars["surface_mode"],
+        "workflow_state": behavioral_vars["workflow_state"],
+        "active_workflow_summary": behavioral_vars["active_workflow_summary"],
+        "pending_workflow_count": behavioral_vars["pending_workflow_count"],
+        "pending_ext_app_types": behavioral_vars["pending_ext_app_types"],
+        "previous_persona_mode": behavioral_vars["previous_persona_mode"],
         "month_key": str(ctx.get("month_key") or ctx.get("monthKey") or ""),
         "thread_type": str(ctx.get("thread_type") or ctx.get("threadType") or ""),
         "tool_tags": tool_tags_line,
@@ -8005,12 +8019,28 @@ async def get_context_studio_system_prompt(
         if value and value.lower() != "unspecified":
             runtime_context[key] = value
     connected_business_providers = str(ctx.get("connected_business_providers") or "").strip()
+    integration_lifecycle_summary = str(ctx.get("integration_lifecycle_summary") or "").strip()
     live_business_provider_snapshot = str(ctx.get("live_business_provider_snapshot") or "").strip()
     live_business_provider_snapshot_status = str(ctx.get("live_business_provider_snapshot_status") or "").strip()
     if connected_business_providers:
         runtime_context["connected_business_providers"] = connected_business_providers.replace("\n", " | ")
+    if integration_lifecycle_summary:
+        runtime_context["integration_lifecycle_summary"] = integration_lifecycle_summary
     if live_business_provider_snapshot_status:
         runtime_context["live_business_provider_snapshot_status"] = live_business_provider_snapshot_status
+
+    # Inject capability manifest so the model knows available tools
+    if current_user:
+        from app.services.chat_capability_manifest import build_capability_scope, render_capability_manifest
+        cap_scope = build_capability_scope(
+            context=ctx,
+            business_profile_id=str(ctx.get("business_profile_id") or ""),
+            ops_domain="growth_ops",
+            mode=str(runtime_context.get("surface_mode") or "chat"),
+        )
+        runtime_context["capability_manifest"] = render_capability_manifest(
+            scope=cap_scope, current_user=current_user,
+        )
 
     base = (
         await assemble_prompt(
@@ -8032,32 +8062,60 @@ async def get_context_studio_system_prompt(
         preferred_artifact_type=preferred_artifact_type,
         visualization_required=visualization_required,
     )
-    extra_sections: List[str] = []
-    if connected_business_providers:
-        extra_sections.append(
-            "<connected_business_providers>\n"
-            f"{connected_business_providers}\n"
-            "</connected_business_providers>"
+    evidence_sections: Dict[str, Any] = {}
+
+    # Pre-fetch domain-scoped task data for growth
+    try:
+        from sqlalchemy import select as _sel
+        from app.models.task import Task as _Task
+        from app.services.audit_mode import infer_task_audit_domain as _infer_domain
+        _bp_id = ctx.get("business_profile_id")
+        if _bp_id:
+            from uuid import UUID as _UUID
+            _bp_uuid = _UUID(str(_bp_id))
+            _stmt = _sel(_Task).where(_Task.business_profile_id == _bp_uuid, _Task.deleted_at.is_(None))
+            _mk = str(ctx.get("month_key") or "").strip()
+            if _mk:
+                import re as _re
+                from datetime import datetime as _dt
+                if _re.fullmatch(r"\d{4}-\d{2}", _mk):
+                    _y, _m = int(_mk[:4]), int(_mk[5:7])
+                    _ms = _dt(_y, _m, 1)
+                    _me = _dt(_y + (_m // 12), (_m % 12) + 1, 1)
+                    _stmt = _stmt.where(_Task.created_at >= _ms, _Task.created_at < _me)
+            _result = await db.execute(_stmt.order_by(_Task.created_at.desc()))
+            _all = [t for t in _result.scalars().all() if _infer_domain(t.task_type, t.extracted_data if isinstance(t.extracted_data, dict) else {}) == "growth"]
+            if _all:
+                _counts: Dict[str, int] = {}
+                _lines: List[str] = []
+                for t in _all:
+                    _counts[t.status] = _counts.get(t.status, 0) + 1
+                for t in _all[:30]:
+                    _s = str(t.summary or t.task_type or "")[:120]
+                    _d = t.created_at.strftime("%Y-%m-%d") if t.created_at else ""
+                    _lines.append(f"  - [{t.status}] {t.task_type}: {_s}" + (f" | date: {_d}" if _d else ""))
+                _cl = ", ".join(f"{k}: {v}" for k, v in sorted(_counts.items()))
+                evidence_sections["workspace_tasks"] = (
+                    f"Growth tasks: {_cl} (total: {len(_all)})\n" + "\n".join(_lines) + "\nDo NOT invent tasks not listed here.",
+                    {"domain": "growth_ops"},
+                )
+    except Exception:
+        pass
+
+    evidence_sections.update(
+        build_provider_evidence_bundle(
+            connected_tag="connected_business_providers",
+            connected_value=connected_business_providers or None,
+            lifecycle_summary=integration_lifecycle_summary or None,
+            snapshot_tag="live_business_provider_snapshot",
+            snapshot_value=live_business_provider_snapshot or None,
+            snapshot_status_tag="live_business_provider_snapshot_status",
+            snapshot_status_value=live_business_provider_snapshot_status or None,
         )
-    if live_business_provider_snapshot:
-        extra_sections.append(
-            "<live_business_provider_snapshot>\n"
-            f"{live_business_provider_snapshot}\n"
-            "</live_business_provider_snapshot>"
-        )
-    elif live_business_provider_snapshot_status:
-        extra_sections.append(
-            "<live_business_provider_snapshot_status>\n"
-            f"{live_business_provider_snapshot_status}\n"
-            "</live_business_provider_snapshot_status>"
-        )
+    )
     if not addendum:
-        if extra_sections:
-            return f"{base}\n\n{augmentation}\n\n" + "\n\n".join(extra_sections)
-        return f"{base}\n\n{augmentation}"
-    if extra_sections:
-        return f"{base}\n\n{augmentation}\n\n" + "\n\n".join(extra_sections) + f"\n\n{addendum}"
-    return f"{base}\n\n{augmentation}\n\n{addendum}"
+        return append_evidence_to_prompt(base, evidence_sections, augmentation=augmentation)
+    return append_evidence_to_prompt(base, evidence_sections, augmentation=augmentation, trailing=addendum)
 
 
 def _build_prompt_from_messages(messages: List[ChatMessage]) -> str:
@@ -8460,12 +8518,21 @@ async def chat_completion_stream(
             media_type="text/event-stream",
             headers=sse_headers,
         )
-    async def _sandbox_required_stream():
-        yield f"data: {json.dumps({'type': 'error', 'error': 'Sandbox lane is required for growth chat. Enable sandbox and retry.', 'error_code': 'sandbox_required'})}\n\n"
-        yield f"data: {json.dumps({'type': 'done'})}\n\n"
-        yield "data: [DONE]\n\n"
-
-    return StreamingResponse(_sandbox_required_stream(), media_type="text/event-stream", headers=sse_headers)
+    # Direct LLM path: sandbox not available — stream via orchestrator's
+    # direct LLM lane with native tool loop.
+    return StreamingResponse(
+        workspace_tool_runtime_orchestrator.stream_chat_turn(
+            domain="growth",
+            context={**(billing_context or {}), "sandbox_enabled": False, "sandbox_mode": "off"},
+            messages=[message.model_dump() for message in request.messages],
+            system_prompt=chat_system_prompt,
+            db=db,
+            current_user=current_user,
+            http_request=http_request,
+        ),
+        media_type="text/event-stream",
+        headers=sse_headers,
+    )
 
 
 # =============================================================================
@@ -8504,6 +8571,13 @@ class ActionChatResponse(BaseModel):
     proposed_actions: Optional[List[ActionProposal]] = None  # Actions to confirm
     error: Optional[str] = None
     model: Optional[str] = None
+
+
+class PromptDebugResponse(BaseModel):
+    success: bool
+    system_prompt: str
+    runtime_context: Dict[str, Any]
+    evidence_xml: Optional[str] = None
 
 # Action intent keywords for detection
 ACTION_INTENTS = {
@@ -8788,7 +8862,38 @@ async def action_aware_chat(
         )
 
     llm = get_growth_llm()
-    system_prompt = get_action_system_prompt(request.mode, request.attachments)
+    action_context = dict(request.context or {})
+    action_context["business_profile_id"] = str(scope.business_profile_id)
+    action_context.setdefault("surface_mode", "govern" if request.mode != "chat" else "chat")
+    action_context.setdefault("mode_context", request.mode or "chat")
+    action_context.setdefault("thread_type", "action_thread")
+    augmented_action_context = await augment_business_provider_prompt_context(
+        db=db,
+        business_profile_id=scope.business_profile_id,
+        context=action_context,
+        user_prompt=last_user_message,
+    )
+    persona_selection = select_persona(
+        "growth",
+        user_prompt=last_user_message,
+        context=augmented_action_context,
+    )
+    assembled_action_prompt = await get_context_studio_system_prompt(
+        db=db,
+        mode=request.mode,
+        persona_selection=persona_selection,
+        current_user=current_user,
+        user_prompt=last_user_message,
+        context=augmented_action_context,
+    )
+    system_prompt = (
+        f"{assembled_action_prompt}\n\n"
+        "<action_output_contract>\n"
+        "If the user is asking to DO something, return the strongest applicable action proposal as a JSON code block following the action chat schema.\n"
+        "If the user is only asking a question, answer normally and do not emit an action JSON block.\n"
+        "Ground any action in the attached data and current business/provider context.\n"
+        "</action_output_contract>"
+    )
 
     try:
         result = await llm.generate(
@@ -8915,6 +9020,61 @@ async def execute_chat_action(
         message=(result.get("data") or {}).get("message"),
         result=(result.get("data") or {}).get("result"),
         error=result.get("error"),
+    )
+
+
+@router.post("/chat/prompt-debug", response_model=PromptDebugResponse)
+async def growth_chat_prompt_debug(
+    request: ChatRequest,
+    http_request: Request,
+    x_business_profile_id: Optional[str] = Header(default=None, alias="X-Business-Profile-Id"),
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+):
+    scope = await resolve_authorized_business_scope(
+        db=db,
+        current_user=current_user,
+        request=http_request,
+        x_business_profile_id=x_business_profile_id,
+        body_context=request.context,
+        required=True,
+        context="growth prompt debug",
+    )
+    user_messages = [m for m in request.messages if m.role == "user"]
+    if not user_messages:
+        raise HTTPException(status_code=400, detail="No user message provided")
+    last_user_message = user_messages[-1].content
+    ctx = dict(request.context or {})
+    ctx["business_profile_id"] = str(scope.business_profile_id)
+    augmented = await augment_business_provider_prompt_context(
+        db=db,
+        business_profile_id=scope.business_profile_id,
+        context=ctx,
+        user_prompt=last_user_message,
+    )
+    persona_selection = select_persona("growth", user_prompt=last_user_message, context=augmented)
+    system_prompt = await get_context_studio_system_prompt(
+        db=db,
+        mode=request.mode,
+        persona_selection=persona_selection,
+        current_user=current_user,
+        user_prompt=last_user_message,
+        context=augmented,
+    )
+    evidence = build_provider_evidence_bundle(
+        connected_tag="connected_business_providers",
+        connected_value=str(augmented.get("connected_business_providers") or "").strip() or None,
+        lifecycle_summary=str(augmented.get("integration_lifecycle_summary") or "").strip() or None,
+        snapshot_tag="live_business_provider_snapshot",
+        snapshot_value=str(augmented.get("live_business_provider_snapshot") or "").strip() or None,
+        snapshot_status_tag="live_business_provider_snapshot_status",
+        snapshot_status_value=str(augmented.get("live_business_provider_snapshot_status") or "").strip() or None,
+    )
+    return PromptDebugResponse(
+        success=True,
+        system_prompt=system_prompt,
+        runtime_context={k: v for k, v in augmented.items() if v is not None},
+        evidence_xml=render_xml_evidence_sections(evidence) or None,
     )
 
 

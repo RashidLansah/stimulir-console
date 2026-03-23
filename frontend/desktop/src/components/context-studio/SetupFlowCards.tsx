@@ -14,7 +14,9 @@ import { useBusiness } from '@/lib/business-context';
 import { hasCompletedPlanOnboarding, useAuth } from '@/lib/auth/auth-context';
 import {
   getDefaultOpsDomain,
+  getOnboardingGoal,
   hasCompletedSetupCheckpoint,
+  hasCompletedFreeTierBootstrap,
   hasExplicitDefaultOpsDomain,
   isDraftBusinessProfile,
   type OnboardingOpsDomain,
@@ -130,11 +132,13 @@ export function SetupFlowCards({
   onStateChange,
   onEnterWorkspace,
   onExtAppCards,
+  onSuggestedPrompt,
 }: {
   sessionId?: string;
   onStateChange?: (state: SetupFlowState) => void;
   onEnterWorkspace: (domain: OnboardingOpsDomain) => Promise<void> | void;
   onExtAppCards?: (cards: RuntimeExtAppCard[]) => void;
+  onSuggestedPrompt?: (prompt: string) => void;
 }) {
   const processedEventIdsRef = useRef<Set<string>>(new Set());
   const draftCreationAttemptedRef = useRef(false);
@@ -155,10 +159,16 @@ export function SetupFlowCards({
   const [savingDomain, setSavingDomain] = useState(false);
   const [enteringWorkspace, setEnteringWorkspace] = useState(false);
   const [connectingProvider, setConnectingProvider] = useState<'attio' | 'stripe' | null>(null);
+  const [savingGoal, setSavingGoal] = useState(false);
+  const [goal, setGoal] = useState<string>(() => getOnboardingGoal(user) || '');
+  const [firstTaskCardLoaded, setFirstTaskCardLoaded] = useState(false);
+  const [subscriptionCardLoaded, setSubscriptionCardLoaded] = useState(false);
 
   const profileIsDraft = profile ? isDraftBusinessProfile(profile) : true;
   const profileConfirmed = Boolean(profile && !profileIsDraft);
-  const planSelected = Boolean(user && (hasCompletedPlanOnboarding(user) || !user.signup_requested_at));
+  const planSelected = Boolean(user && (hasCompletedPlanOnboarding(user) || hasCompletedFreeTierBootstrap(user) || !user.signup_requested_at));
+  const onboardingGoal = goal || getOnboardingGoal(user) || '';
+  const goalSelected = Boolean(onboardingGoal);
   const explicitDefaultDomain = hasExplicitDefaultOpsDomain(user);
   const activeCorePlanId = useMemo(
     () => getActiveCorePlanId(customerSnapshot?.customer || null),
@@ -170,7 +180,7 @@ export function SetupFlowCards({
       (row) => row.provider === 'attio' || row.provider === 'stripe',
     );
   }, [profile]);
-  const setupReady = profileConfirmed && planSelected && explicitDefaultDomain;
+  const setupReady = profileConfirmed && planSelected && goalSelected && explicitDefaultDomain;
   const setupCapabilityScope = useMemo(
     () => ({
       businessProfileId: profile?.id || undefined,
@@ -200,6 +210,21 @@ export function SetupFlowCards({
   useEffect(() => {
     setDefaultDomain(getDefaultOpsDomain(user));
   }, [user]);
+
+  useEffect(() => {
+    setGoal(getOnboardingGoal(user) || '');
+  }, [user]);
+
+  useEffect(() => {
+    if (!user || hasCompletedFreeTierBootstrap(user)) return;
+    void updateUserMetadata({
+      signup_plan_selected_at: new Date().toISOString(),
+      signup_plan_selected_id: 'free',
+      stimulir_subscription_tier: 'free',
+    }).catch((error) => {
+      console.error('Failed to mark free tier bootstrap:', error);
+    });
+  }, [updateUserMetadata, user]);
 
   useEffect(() => {
     if (!user || user.signup_status !== 'approved') return;
@@ -364,12 +389,17 @@ export function SetupFlowCards({
         requiresConfirmation: true,
       },
       {
-        type: 'plan_selection',
+        type: 'free_tier_active',
         status: planSelected ? 'complete' : loadingBilling ? 'in_progress' : 'pending',
-        resumeToken: `${sessionId || 'setup'}:plan_selection`,
-        payload: {
-          activePlanId: activeCorePlanId,
-        },
+        resumeToken: `${sessionId || 'setup'}:free_tier_active`,
+        payload: { activePlanId: activeCorePlanId || 'free' },
+        requiresConfirmation: false,
+      },
+      {
+        type: 'onboarding_goal_select',
+        status: goalSelected ? 'complete' : savingGoal ? 'in_progress' : 'pending',
+        resumeToken: `${sessionId || 'setup'}:onboarding_goal_select`,
+        payload: { onboardingGoal },
         requiresConfirmation: true,
       },
       {
@@ -391,6 +421,13 @@ export function SetupFlowCards({
         requiresConfirmation: true,
       },
       {
+        type: 'first_task_launcher',
+        status: goalSelected && providerConnections.length > 0 ? 'in_progress' : 'pending',
+        resumeToken: `${sessionId || 'setup'}:first_task_launcher`,
+        payload: { onboardingGoal },
+        requiresConfirmation: false,
+      },
+      {
         type: 'enter_workspace',
         status: hasCompletedSetupCheckpoint(user) ? 'complete' : setupReady ? 'in_progress' : 'pending',
         resumeToken: `${sessionId || 'setup'}:enter_workspace`,
@@ -406,6 +443,7 @@ export function SetupFlowCards({
     connectingProvider,
     defaultDomain,
     explicitDefaultDomain,
+    goalSelected,
     industry,
     loadingBilling,
     planSelected,
@@ -413,6 +451,7 @@ export function SetupFlowCards({
     profileConfirmed,
     profileName,
     providerConnections,
+    savingGoal,
     savingDomain,
     sessionId,
     setupReady,
@@ -475,6 +514,7 @@ export function SetupFlowCards({
         }
       }
       await refreshProfiles();
+      await updateUserMetadata({ stimulir_onboarding_stage: 'business_profile_confirmed' });
       addToast('Business profile confirmed.', 'success');
     } catch (error: any) {
       console.error('Failed to save business profile during setup:', error);
@@ -497,6 +537,7 @@ export function SetupFlowCards({
       await updateUserMetadata({
         default_ops_domain: defaultDomain,
         stimulir_default_ops_domain: defaultDomain,
+        stimulir_onboarding_stage: 'default_workspace_selected',
       });
       try {
         localStorage.setItem('stimulir_last_ops_domain', defaultDomain);
@@ -510,6 +551,56 @@ export function SetupFlowCards({
       setSavingDomain(false);
     }
   }, [addToast, defaultDomain, emitExtAppCards, setupCapabilityScope, updateUserMetadata]);
+
+  const saveGoalPreference = useCallback(async (nextGoal: string) => {
+    setGoal(nextGoal);
+    setSavingGoal(true);
+    try {
+      const response = await capabilitiesApi.execute({
+        key: 'set_onboarding_goal',
+        scope: setupCapabilityScope,
+        args: { goal: nextGoal },
+        confirmed: true,
+      });
+      emitExtAppCards(response);
+      await updateUserMetadata({
+        onboarding_goal: nextGoal,
+        stimulir_onboarding_goal: nextGoal,
+        stimulir_onboarding_stage: 'goal_selected',
+      });
+      addToast('Onboarding goal saved.', 'success', 1200);
+    } catch (error: any) {
+      addToast(error?.message || 'Failed to save onboarding goal.', 'error');
+    } finally {
+      setSavingGoal(false);
+    }
+  }, [addToast, emitExtAppCards, setupCapabilityScope, updateUserMetadata]);
+
+  useEffect(() => {
+    if (!goalSelected || providerConnections.length === 0 || firstTaskCardLoaded) return;
+    void capabilitiesApi.execute({
+      key: 'get_first_task_launcher',
+      scope: setupCapabilityScope,
+      args: { goal: onboardingGoal },
+      confirmed: true,
+    }).then((response) => {
+      emitExtAppCards(response);
+      setFirstTaskCardLoaded(true);
+    }).catch(() => undefined);
+  }, [emitExtAppCards, firstTaskCardLoaded, goalSelected, onboardingGoal, providerConnections.length, setupCapabilityScope]);
+
+  useEffect(() => {
+    if (subscriptionCardLoaded || !user || !hasCompletedFreeTierBootstrap(user)) return;
+    void capabilitiesApi.execute({
+      key: 'get_subscription_nudge',
+      scope: setupCapabilityScope,
+      args: { tier: 'free', usageRemaining: 100, limitReached: false, trigger: 'onboarding' },
+      confirmed: true,
+    }).then((response) => {
+      emitExtAppCards(response);
+      setSubscriptionCardLoaded(true);
+    }).catch(() => undefined);
+  }, [emitExtAppCards, setupCapabilityScope, subscriptionCardLoaded, user]);
 
   const startFinanceOAuth = useCallback(
     async (providerKey: 'attio' | 'stripe') => {
@@ -639,6 +730,7 @@ export function SetupFlowCards({
         stimulir_setup_completed_at: new Date().toISOString(),
         setup_workspace_entered_at: new Date().toISOString(),
         stimulir_setup_version: 'chat-first-v1',
+        stimulir_onboarding_stage: 'ready',
       });
       await onEnterWorkspace(defaultDomain);
     } catch (error: any) {
@@ -705,56 +797,63 @@ export function SetupFlowCards({
           </StepShell>
 
           <StepShell
-            title="Choose your plan"
-            description="Select the plan for this business profile. This remains required before you can enter the workspace."
+            title="Start on the free tier"
+            description="Your workspace starts on Free so you can get to value immediately. Upgrade later when you need more automation or usage."
             icon={<CreditCard className="h-5 w-5" />}
             status={planSelected ? 'complete' : loadingBilling ? 'in_progress' : 'pending'}
           >
-            <div className="grid gap-3 md:grid-cols-3">
-              {[
-                freeProduct
-                  ? { id: freeProduct.id, label: freeProduct.name || 'Free', price: 'No monthly charge', onClick: selectFreePlan }
-                  : null,
-                proMonthlyProduct
-                  ? {
-                      id: proMonthlyProduct.id,
-                      label: proMonthlyProduct.name || 'Pro monthly',
-                      price: getRecurringPriceLabel(proMonthlyProduct) || 'Paid monthly',
-                      onClick: () => void selectPaidPlan(proMonthlyProduct),
-                    }
-                  : null,
-                proAnnualProduct
-                  ? {
-                      id: proAnnualProduct.id,
-                      label: proAnnualProduct.name || 'Pro annual',
-                      price: getRecurringPriceLabel(proAnnualProduct) || 'Paid annually',
-                      onClick: () => void selectPaidPlan(proAnnualProduct),
-                    }
-                  : null,
-              ]
-                .filter(Boolean)
-                .map((item) => (
-                  <button
-                    key={item!.id}
-                    type="button"
-                    onClick={item!.onClick}
-                    disabled={Boolean(actingPlanId) || !profile?.id}
-                    className="rounded-2xl border border-border bg-card p-4 text-left transition-colors hover:border-primary/35 hover:bg-secondary/30 disabled:cursor-not-allowed disabled:opacity-60"
-                  >
-                    <div className="flex items-center justify-between gap-3">
-                      <div>
-                        <p className="text-sm font-semibold text-foreground">{item!.label}</p>
-                        <p className="mt-1 text-xs text-muted-foreground">{item!.price}</p>
-                      </div>
-                      {actingPlanId === item!.id ? <Loader2 className="h-4 w-4 animate-spin text-primary" /> : null}
-                    </div>
-                    {activeCorePlanId === item!.id ? (
-                      <div className="mt-3 inline-flex rounded-full bg-emerald-100 px-2 py-1 text-[10px] font-semibold uppercase tracking-wide text-emerald-700">
-                        Active
-                      </div>
-                    ) : null}
+            <div className="rounded-2xl border border-emerald-200 bg-emerald-50/70 p-4">
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <p className="text-sm font-semibold text-foreground">Free tier active</p>
+                  <p className="mt-1 text-xs text-muted-foreground">Use the product now. Subscription nudges will appear only when you hit usage pressure or want more power.</p>
+                </div>
+                <div className="inline-flex rounded-full bg-emerald-100 px-2 py-1 text-[10px] font-semibold uppercase tracking-wide text-emerald-700">
+                  {planSelected ? 'Active' : 'Provisioning'}
+                </div>
+              </div>
+              <div className="mt-3 flex flex-wrap gap-2">
+                {proMonthlyProduct ? (
+                  <button type="button" onClick={() => void selectPaidPlan(proMonthlyProduct)} className="rounded-xl border border-border bg-card px-3 py-2 text-sm font-semibold text-foreground hover:bg-secondary/40">
+                    Upgrade to {proMonthlyProduct.name || 'Pro'}
                   </button>
-                ))}
+                ) : null}
+                {!planSelected && freeProduct ? (
+                  <button type="button" onClick={() => void selectFreePlan()} className="rounded-xl bg-primary px-3 py-2 text-sm font-semibold text-primary-foreground">
+                    Confirm free tier
+                  </button>
+                ) : null}
+              </div>
+            </div>
+          </StepShell>
+
+          <StepShell
+            title="What are you here to do?"
+            description="Pick the main job for this workspace so the agent can route you to the fastest first result."
+            icon={<Sparkles className="h-5 w-5" />}
+            status={goalSelected ? 'complete' : savingGoal ? 'in_progress' : 'pending'}
+          >
+            <div className="flex flex-wrap gap-2">
+              {[
+                { key: 'chase_invoices', label: 'Chase invoices / AP' },
+                { key: 'reconcile_books', label: 'Reconcile / bookkeeping' },
+                { key: 'reporting_insights', label: 'Reporting & insights' },
+              ].map((item) => (
+                <button
+                  key={item.key}
+                  type="button"
+                  onClick={() => void saveGoalPreference(item.key)}
+                  disabled={savingGoal}
+                  className={cn(
+                    'rounded-xl border px-4 py-2 text-sm font-medium transition-colors',
+                    onboardingGoal === item.key
+                      ? 'border-primary bg-primary/10 text-primary'
+                      : 'border-border bg-card text-muted-foreground hover:bg-secondary/40 hover:text-foreground'
+                  )}
+                >
+                  {item.label}
+                </button>
+              ))}
             </div>
           </StepShell>
 
@@ -862,6 +961,33 @@ export function SetupFlowCards({
                 {enteringWorkspace ? <Loader2 className="h-4 w-4 animate-spin" /> : <ArrowRight className="h-4 w-4" />}
                 <span>Enter workspace</span>
               </button>
+            </div>
+          </StepShell>
+
+          <StepShell
+            title="Try your first task"
+            description="Click one of these to get a result in under two minutes."
+            icon={<Sparkles className="h-5 w-5" />}
+            status={goalSelected && providerConnections.length > 0 ? 'in_progress' : 'pending'}
+            optional
+          >
+            <div className="grid gap-2 md:grid-cols-3">
+              {[
+                { label: 'Show unpaid invoices', prompt: 'Show me unpaid invoices for this workspace' },
+                { label: 'Draft a chase email', prompt: 'Draft a message to chase my latest unpaid invoice' },
+                { label: 'Summarize cash position', prompt: 'Summarize my current cash position' },
+              ].map((item) => (
+                <button
+                  key={item.label}
+                  type="button"
+                  onClick={() => onSuggestedPrompt?.(item.prompt)}
+                  disabled={!onSuggestedPrompt}
+                  className="rounded-2xl border border-border bg-card p-4 text-left transition-colors hover:border-primary/35 hover:bg-secondary/30 disabled:cursor-not-allowed disabled:opacity-60"
+                >
+                  <p className="text-sm font-semibold text-foreground">{item.label}</p>
+                  <p className="mt-1 text-xs text-muted-foreground">Run this with one click</p>
+                </button>
+              ))}
             </div>
           </StepShell>
         </div>

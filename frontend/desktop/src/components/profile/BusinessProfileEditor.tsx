@@ -10,9 +10,15 @@ import {
   agentPingChatApi,
   type AgentPingMessage,
   type AgentPingSession,
+  type ChannelIdentitiesResponse,
+  type SlackInstallStartResponse,
+  type SlackInstallation,
+  type WhatsAppChannelStatus,
 } from '@/lib/api/agent-ping-chat';
 import {
   CommunicationProviderLogo,
+  getCommunicationConnectLink,
+  getCommunicationProviderIdentity,
   getCommunicationProviderMeta,
   getOrderedCommunicationProviders,
   type CommunicationProvider,
@@ -24,16 +30,16 @@ import {
   Building2,
   Settings2,
   Users,
-  FileText,
   TrendingUp,
-  Plus,
   Trash2,
   ChevronRight,
+  ChevronDown,
   AlertCircle,
   Mail,
   UserPlus,
   Link2,
   Link2Off,
+  Copy,
   RefreshCw,
   Zap,
   Clock,
@@ -41,6 +47,7 @@ import {
   SendHorizontal,
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
+import QRCode from 'qrcode';
 import {
   FinanceOAuthConnection,
   LedgerAccountRecord,
@@ -100,6 +107,11 @@ interface MailOAuthStatus {
 interface CommunicationInboxState {
   provider: CommunicationProvider;
   sessionKey: string | null;
+}
+
+interface PreparedSlackInstallLink {
+  url: string;
+  createdAt: number;
 }
 
 interface McpConfig {
@@ -210,6 +222,75 @@ function buildProfileFormState(profile?: BusinessProfile | null): ProfileFormSta
       profile?.approval_workflows || { threshold: 1000, requires_approval: true }
     ),
   };
+}
+
+async function writeTextToClipboard(text: string): Promise<void> {
+  if (typeof window !== 'undefined' && window.electron?.writeClipboardText) {
+    await window.electron.writeClipboardText(text);
+    return;
+  }
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+  throw new Error('Clipboard is unavailable in this environment.');
+}
+
+function openExternalChatLink(url: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.target = '_blank';
+    anchor.rel = 'noopener noreferrer';
+    anchor.click();
+  } catch (error) {
+    console.warn('Failed to open communication connect link:', error);
+  }
+}
+
+function CommunicationLinkQr({
+  url,
+  alt,
+  caption,
+}: {
+  url: string;
+  alt: string;
+  caption: string;
+}) {
+  const [dataUrl, setDataUrl] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    QRCode.toDataURL(url, { margin: 1, width: 220 })
+      .then((nextUrl: string) => {
+        if (!cancelled) setDataUrl(nextUrl);
+      })
+      .catch((error: unknown) => {
+        console.error('Failed to generate communication link QR:', error);
+        if (!cancelled) setDataUrl(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [url]);
+
+  return (
+    <div className="flex flex-col items-center rounded-xl border border-border bg-background p-3">
+      {dataUrl ? (
+        <img
+          src={dataUrl}
+          alt={alt}
+          className="h-44 w-44 rounded-lg border border-border bg-white object-contain"
+        />
+      ) : (
+        <div className="flex h-44 w-44 items-center justify-center rounded-lg border border-dashed border-border bg-card text-xs text-muted-foreground">
+          Generating QR...
+        </div>
+      )}
+      <p className="mt-2 max-w-[14rem] text-center text-[11px] text-muted-foreground">{caption}</p>
+    </div>
+  );
 }
 
 const ACCOUNTING_PROVIDER_META: Record<string, { blurb: string }> = {
@@ -545,6 +626,14 @@ export function BusinessProfileEditor({
   const [communicationDraft, setCommunicationDraft] = useState('');
   const [loadingCommunicationMessages, setLoadingCommunicationMessages] = useState(false);
   const [sendingCommunication, setSendingCommunication] = useState(false);
+  const [communicationIdentities, setCommunicationIdentities] = useState<ChannelIdentitiesResponse>({});
+  const [slackInstallations, setSlackInstallations] = useState<SlackInstallation[]>([]);
+  const [slackInstallLink, setSlackInstallLink] = useState<PreparedSlackInstallLink | null>(null);
+  const [expandedCommunicationProviders, setExpandedCommunicationProviders] = useState<Record<string, boolean>>({});
+  const [whatsAppStatus, setWhatsAppStatus] = useState<WhatsAppChannelStatus | null>(null);
+  const [loadingWhatsAppStatus, setLoadingWhatsAppStatus] = useState(false);
+  const [linkingWhatsApp, setLinkingWhatsApp] = useState(false);
+  const [connectingSlackInstall, setConnectingSlackInstall] = useState(false);
 
   // MCP integrations (business-scoped, secure tokens stored server-side)
   const [mcpIntegrations, setMcpIntegrations] = useState<Record<McpProvider, McpConfig> | null>(null);
@@ -568,6 +657,7 @@ export function BusinessProfileEditor({
   const businessOpsPollIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const businessOpsPollTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mcpPopupRef = useRef<Window | null>(null);
+  const slackInstallPopupRef = useRef<Window | null>(null);
   const mcpStatusPollIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const mcpStatusPollTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const recentMailOAuthOutcomeRef = useRef<{ provider: MailProvider | null; connected: boolean; at: number }>({
@@ -613,6 +703,9 @@ export function BusinessProfileEditor({
   }, [communicationSessions, providers]);
   const visibleCommunicationProviders = useMemo(() => {
     return communicationProviderKeys.filter((provider) => {
+      if (provider === 'teams') {
+        return false;
+      }
       const providerToggle = platformProviderToggles[provider];
       const providerInfo = providerInfoByKey.get(provider);
       const superadminOnly = providerToggle?.superadmin_only ?? providerInfo?.superadmin_only ?? false;
@@ -688,6 +781,11 @@ export function BusinessProfileEditor({
     mcpPopupRef.current = null;
   }, []);
 
+  const closeSlackInstallPopup = useCallback(() => {
+    closePopupSafely(slackInstallPopupRef.current);
+    slackInstallPopupRef.current = null;
+  }, []);
+
   useEffect(() => {
     if (!initialTab) return;
     setActiveTab(initialTab);
@@ -743,11 +841,9 @@ export function BusinessProfileEditor({
   const [formData, setFormData] = useState<ProfileFormState>(initialFormData);
 
   // New vendor form
-  const [newVendor, setNewVendor] = useState({ name: '', category: '' });
 
   useEffect(() => {
     setFormData(initialFormData);
-    setNewVendor({ name: '', category: '' });
     setLedgerExpanded(false);
     setActiveLedgerSection(null);
     setLedgerSectionData({});
@@ -1237,6 +1333,219 @@ export function BusinessProfileEditor({
     [addToast]
   );
 
+  const loadCommunicationIdentities = useCallback(
+    async ({ silent = false }: { silent?: boolean } = {}) => {
+      try {
+        const identities = await agentPingChatApi.getChannelIdentities();
+        setCommunicationIdentities(identities || {});
+        return identities || {};
+      } catch (error) {
+        console.error('Failed to fetch communication runtime identities:', error);
+        if (!silent) {
+          addToast('Failed to load communication runtime status', 'error');
+        }
+        setCommunicationIdentities({});
+        return {};
+      }
+    },
+    [addToast]
+  );
+
+  const fetchSlackInstallations = useCallback(
+    async ({ silent = false }: { silent?: boolean } = {}) => {
+      if (!profile?.id) {
+        setSlackInstallations([]);
+        return [];
+      }
+      try {
+        const rows = await agentPingChatApi.listSlackInstallations(profile.id);
+        setSlackInstallations(rows || []);
+        return rows || [];
+      } catch (error) {
+        console.error('Failed to fetch Slack installations:', error);
+        if (!silent) {
+          addToast('Failed to load Slack installs', 'error');
+        }
+        setSlackInstallations([]);
+        return [];
+      }
+    },
+    [addToast, profile?.id]
+  );
+
+  const prepareSlackInstallLink = useCallback(
+    async ({
+      force = false,
+      silent = false,
+    }: {
+      force?: boolean;
+      silent?: boolean;
+    } = {}): Promise<PreparedSlackInstallLink | null> => {
+      if (!profile?.id) return null;
+      const existing = slackInstallLink;
+      if (!force && existing && Date.now() - existing.createdAt < 8 * 60 * 1000) {
+        return existing;
+      }
+      setConnectingSlackInstall(true);
+      try {
+        const returnTo = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+        storeReturnTo(returnTo);
+        const res: SlackInstallStartResponse = await agentPingChatApi.startSlackInstall(profile.id, returnTo);
+        const authUrl = String(res?.auth_url || '').trim();
+        if (!authUrl) {
+          throw new Error('No Slack authorization URL was returned');
+        }
+        const nextLink = { url: authUrl, createdAt: Date.now() };
+        setSlackInstallLink(nextLink);
+        return nextLink;
+      } catch (error: any) {
+        console.error('Failed to prepare Slack install link:', error);
+        if (!silent) {
+          const detail =
+            typeof error?.response?.data?.detail === 'string'
+              ? error.response.data.detail
+              : typeof error?.message === 'string'
+                ? error.message
+                : 'Failed to prepare Slack install link';
+          addToast(detail, 'error');
+        }
+        return null;
+      } finally {
+        setConnectingSlackInstall(false);
+      }
+    },
+    [addToast, profile?.id, slackInstallLink]
+  );
+
+  const loadWhatsAppStatus = useCallback(
+    async ({ silent = false }: { silent?: boolean } = {}) => {
+      setLoadingWhatsAppStatus(true);
+      try {
+        const status = await agentPingChatApi.getWhatsAppStatus();
+        setWhatsAppStatus(status);
+        return status;
+      } catch (error) {
+        console.error('Failed to fetch WhatsApp status:', error);
+        if (!silent) {
+          addToast('Failed to load WhatsApp link status', 'error');
+        }
+        setWhatsAppStatus(null);
+        return null;
+      } finally {
+        setLoadingWhatsAppStatus(false);
+      }
+    },
+    [addToast]
+  );
+
+  const handleStartWhatsAppLink = useCallback(
+    async (force = false) => {
+      setLinkingWhatsApp(true);
+      try {
+        const status = await agentPingChatApi.startWhatsAppLink(force);
+        setWhatsAppStatus(status);
+        if (status.connected) {
+          addToast('WhatsApp is already linked', 'success');
+        } else if (status.qr_data_url) {
+          addToast('Scan the WhatsApp QR with the Stimulir phone in Linked Devices', 'info');
+        } else if (status.last_error) {
+          addToast(String(status.last_error), 'error');
+        } else if (status.message) {
+          addToast(String(status.message), 'info');
+        }
+      } catch (error: any) {
+        console.error('Failed to start WhatsApp link:', error);
+        const detail =
+          typeof error?.response?.data?.detail === 'string'
+            ? error.response.data.detail
+            : typeof error?.response?.data?.error === 'string'
+              ? error.response.data.error
+              : typeof error?.message === 'string'
+                ? error.message
+                : 'Failed to start WhatsApp link';
+        addToast(detail, 'error');
+      } finally {
+        setLinkingWhatsApp(false);
+      }
+    },
+    [addToast]
+  );
+
+  const handleStartSlackInstall = useCallback(async () => {
+    if (!profile?.id) return;
+    try {
+      const prepared = await prepareSlackInstallLink({ force: true });
+      const authUrl = String(prepared?.url || '').trim();
+      if (!authUrl) {
+        throw new Error('No Slack authorization URL was returned');
+      }
+      const popup = window.open(authUrl, '_blank', 'popup=yes,width=720,height=900');
+      if (!popup) {
+        window.location.assign(authUrl);
+        return;
+      }
+      slackInstallPopupRef.current = popup;
+      addToast('Continue the Slack install in the popup. We will refresh once Slack redirects back.', 'info');
+    } catch (error: any) {
+      console.error('Failed to start Slack install:', error);
+      const detail =
+        typeof error?.response?.data?.detail === 'string'
+          ? error.response.data.detail
+          : typeof error?.message === 'string'
+            ? error.message
+            : 'Failed to start Slack install';
+      addToast(detail, 'error');
+    }
+  }, [addToast, prepareSlackInstallLink, profile?.id]);
+
+  const handleLogoutWhatsApp = useCallback(async () => {
+    setLinkingWhatsApp(true);
+    try {
+      const status = await agentPingChatApi.logoutWhatsApp();
+      setWhatsAppStatus(status);
+      addToast('WhatsApp link cleared', 'success');
+    } catch (error) {
+      console.error('Failed to clear WhatsApp link:', error);
+      addToast('Failed to clear WhatsApp link', 'error');
+    } finally {
+      setLinkingWhatsApp(false);
+    }
+  }, [addToast]);
+
+  const toggleCommunicationProviderExpanded = useCallback((provider: string) => {
+    setExpandedCommunicationProviders((current) => ({
+      ...current,
+      [provider]: !current[provider],
+    }));
+  }, []);
+
+  const handleCopyCommunicationConnectLink = useCallback(
+    async (provider: string, url: string) => {
+      try {
+        await writeTextToClipboard(url);
+        addToast(`${getCommunicationProviderMeta(provider).label} connect link copied`, 'success');
+      } catch (error) {
+        console.error('Failed to copy communication connect link:', error);
+        addToast('Failed to copy connect link', 'error');
+      }
+    },
+    [addToast]
+  );
+
+  const handleOpenCommunicationConnectLink = useCallback(
+    async (provider: string, url: string) => {
+      try {
+        await writeTextToClipboard(url);
+        openExternalChatLink(url);
+        addToast(`${getCommunicationProviderMeta(provider).label} chat link copied`, 'success');
+      } catch (error) {
+        console.error('Failed to open communication connect link:', error);
+        addToast('Failed to prepare chat app link', 'error');
+      }
+    },
+    [addToast]
+  );
+
   const fetchIntegrationData = useCallback(async () => {
     if (!profile) return;
     setLoadingIntegration(true);
@@ -1387,15 +1696,31 @@ export function BusinessProfileEditor({
   }, [communicationInbox?.sessionKey]);
 
   useEffect(() => {
+    setSlackInstallLink(null);
+  }, [profile?.id]);
+
+  useEffect(() => {
     if (activeTab !== 'integrations' || !profileId || isCreating || loadingIntegration) return;
     void fetchCommunicationSessions({ silent: true });
+    void loadCommunicationIdentities({ silent: true });
+    void fetchSlackInstallations({ silent: true });
+    void loadWhatsAppStatus({ silent: true });
   }, [
     activeTab,
+    fetchSlackInstallations,
     fetchCommunicationSessions,
     isCreating,
+    loadCommunicationIdentities,
+    loadWhatsAppStatus,
     loadingIntegration,
     profileId,
   ]);
+
+  useEffect(() => {
+    if (activeTab !== 'integrations' || !profileId || isCreating) return;
+    if (!expandedCommunicationProviders.slack) return;
+    void prepareSlackInstallLink({ silent: true });
+  }, [activeTab, expandedCommunicationProviders.slack, isCreating, prepareSlackInstallLink, profileId]);
 
   useEffect(() => {
     if (activeTab === 'team' && profileId && !isCreating) {
@@ -2250,6 +2575,18 @@ export function BusinessProfileEditor({
       const connId = String(payload.connection_id || flow?.connection_id || '').trim();
 
       if (payload.type === 'OAUTH_SUCCESS') {
+        if (source === 'agent_ping' && providerKey === 'slack') {
+          closeSlackInstallPopup();
+          setConnectingSlackInstall(false);
+          await Promise.all([
+            fetchSlackInstallations({ silent: true }),
+            loadCommunicationIdentities({ silent: true }),
+            fetchCommunicationSessions({ silent: true }),
+          ]);
+          setExpandedCommunicationProviders((current) => ({ ...current, slack: true }));
+          addToast('Slack installed. Status refreshed.', 'success');
+          return;
+        }
         if (source === 'finance_oauth') {
           clearBusinessOpsOAuthPolling();
           closeBusinessOpsPopup();
@@ -2348,6 +2685,12 @@ export function BusinessProfileEditor({
       }
 
       if (payload.type === 'OAUTH_ERROR') {
+        if (source === 'agent_ping' && providerKey === 'slack') {
+          closeSlackInstallPopup();
+          setConnectingSlackInstall(false);
+          addToast(String(payload.error || 'Slack install failed.'), 'error');
+          return;
+        }
         if (source === 'finance_oauth') {
           clearBusinessOpsOAuthPolling();
           closeBusinessOpsPopup();
@@ -2457,13 +2800,17 @@ export function BusinessProfileEditor({
     clearMailOAuthPolling,
     closeBusinessOpsPopup,
     closeMcpPopup,
+    closeSlackInstallPopup,
     closeMailPopup,
+    fetchCommunicationSessions,
     fetchBusinessOpsIntegrations,
     fetchIntegrationData,
+    fetchSlackInstallations,
     fetchMcpIntegrations,
     isMailStatusConnectedForCurrentUser,
     isCreating,
     isOverlord,
+    loadCommunicationIdentities,
     profile,
     rememberMailOAuthOutcome,
     wasMailOAuthRecentlyHandled,
@@ -2566,27 +2913,6 @@ export function BusinessProfileEditor({
     } finally {
       setSaving(false);
     }
-  };
-
-  const addVendorPattern = () => {
-    if (newVendor.name && newVendor.category) {
-      setFormData(prev => ({
-        ...prev,
-        vendor_patterns: {
-          ...prev.vendor_patterns,
-          [newVendor.name]: newVendor.category,
-        },
-      }));
-      setNewVendor({ name: '', category: '' });
-    }
-  };
-
-  const removeVendorPattern = (vendorName: string) => {
-    setFormData(prev => {
-      const newPatterns = { ...prev.vendor_patterns };
-      delete newPatterns[vendorName];
-      return { ...prev, vendor_patterns: newPatterns };
-    });
   };
 
   const mcpStatusLabel = (row: McpConfig | undefined | null) => {
@@ -3571,7 +3897,6 @@ export function BusinessProfileEditor({
     { id: 'general' as const, label: 'General', icon: Building2 },
     { id: 'team' as const, label: 'Team', icon: Users, disabled: isCreating },
     { id: 'integrations' as const, label: 'Integrations', icon: Link2, disabled: isCreating },
-    { id: 'vendors' as const, label: 'Vendors', icon: FileText },
     { id: 'workflows' as const, label: 'Workflows', icon: Settings2 },
     { id: 'patterns' as const, label: 'Patterns', icon: TrendingUp },
   ];
@@ -4122,7 +4447,6 @@ export function BusinessProfileEditor({
                           key={provider}
                           className={cn(
                             "rounded-xl border border-border bg-secondary/30 p-4",
-                            isPreview && "opacity-70 blur-[0.45px]",
                           )}
                           aria-disabled={isPreview ? "true" : "false"}
                         >
@@ -4239,7 +4563,7 @@ export function BusinessProfileEditor({
                       <div>
                         <h3 className="text-sm font-semibold text-foreground">Communication Integrations</h3>
                         <p className="text-xs text-muted-foreground">
-                          Active communication channels appear here once a session exists.
+                          Each provider gets a business-specific handoff path. The first inbound message binds the customer chat identity to this business, and later routing follows that identity.
                         </p>
                       </div>
                     </div>
@@ -4257,21 +4581,100 @@ export function BusinessProfileEditor({
                       const providerAccessible = providerEnabled && (!superadminOnly || isOverlord);
                       const isActiveInbox = communicationInbox?.provider === provider;
                       const latestUpdatedAt = latestSession?.updated_at ? new Date(latestSession.updated_at).toLocaleString() : null;
-                      const peerLabel = formatCommunicationPeerLabel(latestSession);
-                      const statusLabel = !providerEnabled
-                        ? 'Disabled'
-                        : superadminOnly && !isOverlord
-                          ? 'Superadmin only'
-                          : sessions.length > 0
-                            ? `${sessions.length} active ${sessions.length === 1 ? 'session' : 'sessions'}`
-                            : 'Awaiting first session';
+                      const isWhatsApp = provider === 'whatsapp';
+                      const isSlack = provider === 'slack';
+                      const runtimeIdentity = communicationIdentities[provider];
+                      const providerSlackInstallations = isSlack ? slackInstallations : [];
+                      const slackInstallationCount = providerSlackInstallations.length;
+                      const runtimeConfigured = isWhatsApp
+                        ? whatsAppStatus?.configured
+                        : runtimeIdentity?.configured;
+                      const whatsAppLinked = isWhatsApp && Boolean(whatsAppStatus?.connected);
+                      const whatsAppHasQr = isWhatsApp && Boolean(whatsAppStatus?.qr_data_url);
+                      const identity = getCommunicationProviderIdentity(provider, {
+                        runtimeIdentity,
+                        whatsAppBusinessNumber: whatsAppStatus?.business_number,
+                        whatsAppLinkedNumber: whatsAppStatus?.self_e164,
+                      });
+                      const connectLink = getCommunicationConnectLink(provider, {
+                        profileId: profile?.id,
+                        profileName: profile?.name,
+                        slackInstallUrl: provider === 'slack' ? slackInstallLink?.url : undefined,
+                        teamsInstallUrl: provider === 'teams' ? runtimeIdentity?.install_url : undefined,
+                        telegramUsername: provider === 'telegram' ? identity.value : undefined,
+                        whatsAppBusinessNumber: provider === 'whatsapp' ? whatsAppStatus?.business_number || identity.value : undefined,
+                      });
+                      const isExpanded =
+                        expandedCommunicationProviders[provider] ??
+                        (isWhatsApp && (whatsAppHasQr || Boolean(whatsAppStatus?.last_error)));
+                      const canExpand = providerEnabled;
+                      const showInlineHandoffActions = Boolean(connectLink) && !isExpanded;
+                      const inlineHandoffLink = showInlineHandoffActions ? connectLink : null;
+                      const suppressFooterConnectActions = Boolean(connectLink) && isExpanded;
+                      const installPanelTitle =
+                        connectLink?.label ||
+                        (provider === 'slack'
+                          ? 'Workspace install'
+                          : provider === 'teams'
+                            ? 'Tenant install'
+                            : 'Customer handoff');
+                      const installPanelDescription =
+                        connectLink?.description ||
+                        (provider === 'slack'
+                          ? 'Open the business-specific Slack install link to add the Stimulir app in the customer workspace.'
+                          : provider === 'teams'
+                            ? 'Open the business-specific Teams install link to add the Stimulir app in the customer tenant.'
+                            : 'Share this business-specific handoff link with the customer.');
+
+                      let statusChipLabel: string | null = null;
+                      let activityChipLabel: string | null = null;
+                      const hasBusinessReadyState =
+                        provider === 'whatsapp'
+                          ? Boolean(whatsAppLinked && connectLink)
+                          : provider === 'slack'
+                            ? slackInstallationCount > 0
+                            : provider === 'telegram'
+                              ? Boolean(runtimeConfigured !== false && connectLink)
+                              : false;
+
+                      if (!providerEnabled) {
+                        statusChipLabel = 'Disabled';
+                      } else if (superadminOnly && !isOverlord) {
+                        statusChipLabel = 'Superadmin only';
+                      } else if (provider === 'whatsapp') {
+                        if (runtimeConfigured === false) {
+                          statusChipLabel = 'Not configured';
+                        } else if (whatsAppStatus?.last_error) {
+                          statusChipLabel = 'Connect error';
+                        } else if (whatsAppHasQr || !whatsAppLinked) {
+                          statusChipLabel = 'Needs connect';
+                        } else if (connectLink && sessions.length === 0) {
+                          statusChipLabel = 'Link ready';
+                        }
+                      } else if (provider === 'telegram') {
+                        if (runtimeConfigured === false) {
+                          statusChipLabel = 'Bot not configured';
+                        } else if (connectLink && sessions.length === 0) {
+                          statusChipLabel = 'Link ready';
+                        }
+                      } else if (provider === 'slack') {
+                        statusChipLabel =
+                          runtimeConfigured === false
+                            ? 'Not configured'
+                            : slackInstallationCount > 0
+                              ? `${slackInstallationCount} workspace${slackInstallationCount === 1 ? '' : 's'}`
+                              : 'Needs install';
+                      }
+
+                      if (sessions.length > 0) {
+                        activityChipLabel = `${sessions.length} conversation${sessions.length === 1 ? '' : 's'}`;
+                      }
 
                       return (
                         <div
                           key={provider}
                           className={cn(
                             'rounded-xl border border-border bg-secondary/30 p-4',
-                            isPreview && 'opacity-70 blur-[0.45px]',
                             isActiveInbox && 'border-primary/40 bg-card'
                           )}
                         >
@@ -4288,7 +4691,9 @@ export function BusinessProfileEditor({
                                     <span
                                       className={cn(
                                         'inline-block h-2.5 w-2.5 rounded-full',
-                                        providerAccessible && sessions.length > 0 ? 'bg-emerald-500' : 'bg-muted-foreground/50'
+                                        providerAccessible && runtimeConfigured !== false && (sessions.length > 0 || hasBusinessReadyState)
+                                          ? 'bg-emerald-500'
+                                          : 'bg-muted-foreground/50'
                                       )}
                                     />
                                     {isPreview ? (
@@ -4303,33 +4708,128 @@ export function BusinessProfileEditor({
                                     ) : null}
                                   </div>
                                   <p className="text-xs text-muted-foreground">{meta.blurb}</p>
-                                  {latestSession ? (
-                                    <p className="mt-1 text-xs text-muted-foreground truncate">
-                                      Latest route: {peerLabel}
+                                  {identity.value ? (
+                                    <p className="mt-1 text-xs text-muted-foreground">
+                                      {identity.label}: <span className="font-medium text-foreground/80">{identity.value}</span>
+                                      {identity.linkedValue && identity.linkedValue !== identity.value ? (
+                                        <>
+                                          {' '}· {identity.linkedLabel}: <span className="font-medium text-foreground/80">{identity.linkedValue}</span>
+                                        </>
+                                      ) : null}
                                     </p>
                                   ) : null}
                                 </div>
+                                {canExpand ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => toggleCommunicationProviderExpanded(provider)}
+                                    className="inline-flex items-center gap-1 rounded-md border border-border bg-card px-2 py-1 text-[11px] font-medium text-muted-foreground hover:bg-secondary/70"
+                                  >
+                                    {isExpanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+                                    {isExpanded ? 'Collapse' : 'Expand'}
+                                  </button>
+                                ) : null}
                               </div>
 
                               <div className="mt-2 flex flex-wrap gap-1.5">
                                 <span className="rounded-md border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
-                                  communication
-                                </span>
-                                <span className="rounded-md border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
                                   {meta.sourceLabel}
                                 </span>
-                                <span className="rounded-md border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
-                                  {statusLabel}
-                                </span>
+                                {statusChipLabel ? (
+                                  <span className="rounded-md border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                                    {statusChipLabel}
+                                  </span>
+                                ) : null}
+                                {activityChipLabel ? (
+                                  <span className="rounded-md border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                                    {activityChipLabel}
+                                  </span>
+                                ) : null}
                                 {latestUpdatedAt ? (
                                   <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
                                     <Clock className="h-3 w-3" />
                                     {latestUpdatedAt}
                                   </span>
-                                ) : null}
+                                  ) : null}
                               </div>
                             </div>
                           </div>
+
+                          {isExpanded ? (
+                            <div className="mt-4 space-y-3">
+                              {connectLink || isSlack || provider === 'teams' ? (
+                                <div className="rounded-xl border border-border bg-card/70 p-4">
+                                  <div className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_220px] xl:items-start">
+                                    <div className="min-w-0">
+                                      <p className="text-sm font-semibold text-foreground">{installPanelTitle}</p>
+                                      <p className="mt-1 text-xs leading-5 text-muted-foreground">
+                                        {installPanelDescription}
+                                      </p>
+                                      <div className="mt-3 flex flex-wrap items-center gap-2">
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            isSlack && !connectLink
+                                              ? void handleStartSlackInstall()
+                                              : connectLink
+                                                ? void handleOpenCommunicationConnectLink(provider, connectLink.url)
+                                                : undefined
+                                          }
+                                          disabled={isSlack ? connectingSlackInstall || runtimeConfigured === false : !connectLink}
+                                          className="inline-flex items-center justify-center gap-2 rounded-lg border border-border bg-card px-3 py-2 text-sm font-medium text-foreground hover:bg-secondary/70 disabled:opacity-50"
+                                        >
+                                          <Link2 className="h-4 w-4" />
+                                          {connectLink?.actionLabel || (provider === 'slack' ? 'Install Slack' : 'Install Teams')}
+                                        </button>
+                                        {connectLink ? (
+                                          <button
+                                            type="button"
+                                            onClick={() => void handleCopyCommunicationConnectLink(provider, connectLink.url)}
+                                            className="inline-flex items-center justify-center gap-2 rounded-lg border border-border bg-card px-3 py-2 text-sm font-medium text-foreground hover:bg-secondary/70"
+                                          >
+                                            <Copy className="h-4 w-4" />
+                                            Copy link
+                                          </button>
+                                        ) : null}
+                                      </div>
+                                      {connectLink ? (
+                                        <p className="mt-3 break-all rounded-lg border border-border bg-background px-3 py-2 font-mono text-[11px] text-muted-foreground">
+                                          {connectLink.url}
+                                        </p>
+                                      ) : (
+                                        <p className="mt-3 rounded-lg border border-dashed border-border bg-background px-3 py-3 text-xs text-muted-foreground">
+                                          {isSlack && connectingSlackInstall
+                                            ? 'Preparing Slack install link...'
+                                            : provider === 'slack'
+                                              ? 'Open Install Slack to generate a fresh workspace install link and QR.'
+                                              : 'Teams install link is unavailable until the runtime is configured.'}
+                                        </p>
+                                      )}
+                                    </div>
+                                    {connectLink ? (
+                                      <CommunicationLinkQr
+                                        url={connectLink.url}
+                                        alt={`${meta.label} handoff QR`}
+                                        caption={connectLink.qrCaption}
+                                      />
+                                    ) : (
+                                      <div className="flex flex-col items-center rounded-xl border border-border bg-background p-3">
+                                        <div className="flex h-44 w-44 items-center justify-center rounded-lg border border-dashed border-border bg-card text-xs text-muted-foreground">
+                                          {isSlack && connectingSlackInstall ? 'Preparing QR...' : 'QR unavailable'}
+                                        </div>
+                                        <p className="mt-2 max-w-[14rem] text-center text-[11px] text-muted-foreground">
+                                          {provider === 'slack'
+                                            ? 'Generate a fresh Slack install link to show the workspace install QR.'
+                                            : 'Teams install QR appears once the runtime exposes the Teams app install link.'}
+                                        </p>
+                                      </div>
+                                    )}
+                                  </div>
+                                </div>
+                              ) : null}
+
+                            </div>
+                          ) : null}
 
                           <div className="mt-3 grid grid-cols-1 gap-2 sm:flex sm:justify-end">
                             {!providerEnabled ? (
@@ -4348,14 +4848,108 @@ export function BusinessProfileEditor({
                               >
                                 Superadmin only
                               </button>
+                            ) : isSlack ? (
+                              <>
+                                {!isExpanded ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleStartSlackInstall()}
+                                    disabled={connectingSlackInstall || runtimeConfigured === false}
+                                    className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-50"
+                                  >
+                                    <Link2 className="h-4 w-4" />
+                                    {connectingSlackInstall
+                                      ? 'Opening Slack...'
+                                      : runtimeConfigured === false
+                                        ? 'Slack not configured'
+                                        : slackInstallationCount > 0
+                                          ? 'Install another workspace'
+                                          : 'Install Slack'}
+                                  </button>
+                                ) : null}
+                                {sessions.length > 0 ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleOpenCommunicationInbox(provider)}
+                                    className="w-full sm:w-auto inline-flex items-center justify-center gap-2 rounded-lg border border-border bg-card px-4 py-2 text-sm font-medium text-foreground hover:bg-secondary/70"
+                                  >
+                                    <MessageSquare className="h-4 w-4" />
+                                    {isActiveInbox ? 'Inbox open' : 'Open inbox'}
+                                  </button>
+                                ) : null}
+                              </>
+                            ) : isWhatsApp && sessions.length === 0 ? (
+                              <>
+                                {!suppressFooterConnectActions && inlineHandoffLink ? (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleOpenCommunicationConnectLink(provider, inlineHandoffLink.url)}
+                                      className="w-full sm:w-auto inline-flex items-center justify-center gap-2 rounded-lg border border-border bg-card px-4 py-2 text-sm font-medium text-foreground hover:bg-secondary/70"
+                                    >
+                                      <Link2 className="h-4 w-4" />
+                                      {inlineHandoffLink.actionLabel}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleCopyCommunicationConnectLink(provider, inlineHandoffLink.url)}
+                                      className="w-full sm:w-auto inline-flex items-center justify-center gap-2 rounded-lg border border-border bg-card px-4 py-2 text-sm font-medium text-foreground hover:bg-secondary/70"
+                                    >
+                                      <Copy className="h-4 w-4" />
+                                      Copy link
+                                    </button>
+                                  </>
+                                ) : null}
+                                <button
+                                  type="button"
+                                  onClick={() => void handleStartWhatsAppLink(Boolean(whatsAppStatus?.connected))}
+                                  disabled={linkingWhatsApp || runtimeConfigured === false}
+                                  className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-50"
+                                >
+                                  <Link2 className="h-4 w-4" />
+                                  {linkingWhatsApp
+                                    ? 'Preparing QR...'
+                                    : runtimeConfigured === false
+                                      ? 'WhatsApp not configured'
+                                    : whatsAppLinked
+                                      ? 'Refresh connection'
+                                    : 'Connect WhatsApp'}
+                                </button>
+                                {(whatsAppLinked || whatsAppHasQr) ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleLogoutWhatsApp()}
+                                    disabled={linkingWhatsApp}
+                                    className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-4 py-2 bg-secondary text-muted-foreground rounded-lg text-sm font-medium hover:bg-red-100 hover:text-red-700 disabled:opacity-50"
+                                  >
+                                    <Link2Off className="h-4 w-4" />
+                                    Clear link
+                                  </button>
+                                ) : null}
+                              </>
                             ) : sessions.length === 0 ? (
-                              <button
-                                type="button"
-                                disabled
-                                className="w-full sm:w-auto px-4 py-2 bg-secondary text-muted-foreground rounded-lg text-sm font-medium cursor-not-allowed"
-                              >
-                                Awaiting first session
-                              </button>
+                              <>
+                                {!suppressFooterConnectActions && inlineHandoffLink ? (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleOpenCommunicationConnectLink(provider, inlineHandoffLink.url)}
+                                      className="w-full sm:w-auto inline-flex items-center justify-center gap-2 rounded-lg border border-border bg-card px-4 py-2 text-sm font-medium text-foreground hover:bg-secondary/70"
+                                    >
+                                      <Link2 className="h-4 w-4" />
+                                      {inlineHandoffLink.actionLabel}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleCopyCommunicationConnectLink(provider, inlineHandoffLink.url)}
+                                      className="w-full sm:w-auto inline-flex items-center justify-center gap-2 rounded-lg border border-border bg-card px-4 py-2 text-sm font-medium text-foreground hover:bg-secondary/70"
+                                    >
+                                      <Copy className="h-4 w-4" />
+                                      Copy link
+                                    </button>
+                                  </>
+                                ) : null}
+                              </>
                             ) : (
                               <button
                                 type="button"
@@ -4615,70 +5209,6 @@ export function BusinessProfileEditor({
                     </div>
                   </div>
                 ) : null}
-              </motion.div>
-            )}
-
-            {activeTab === 'vendors' && (
-              <motion.div
-                key="vendors"
-                initial={{ opacity: 0, x: -10 }}
-                animate={{ opacity: 1, x: 0 }}
-                exit={{ opacity: 0, x: 10 }}
-                className="space-y-4"
-              >
-                <p className="text-sm text-muted-foreground">
-                  Define vendor patterns to automatically categorize transactions.
-                </p>
-
-                {/* Add new vendor */}
-                <div className="flex gap-2">
-                  <input
-                    type="text"
-                    value={newVendor.name}
-                    onChange={(e) => setNewVendor(prev => ({ ...prev, name: e.target.value }))}
-                    className="flex-1 px-4 py-2 bg-secondary/50 border border-border rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/50 text-sm"
-                    placeholder="Vendor name (e.g., Booking.com)"
-                  />
-                  <input
-                    type="text"
-                    value={newVendor.category}
-                    onChange={(e) => setNewVendor(prev => ({ ...prev, category: e.target.value }))}
-                    className="flex-1 px-4 py-2 bg-secondary/50 border border-border rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/50 text-sm"
-                    placeholder="Category (e.g., Travel)"
-                  />
-                  <button
-                    onClick={addVendorPattern}
-                    disabled={!newVendor.name || !newVendor.category}
-                    className="px-4 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 disabled:opacity-50 disabled:cursor-not-allowed"
-                  >
-                    <Plus className="w-4 h-4" />
-                  </button>
-                </div>
-
-                {/* Vendor list */}
-                <div className="space-y-2">
-                  {Object.entries(formData.vendor_patterns).map(([vendor, category]) => (
-                    <div
-                      key={vendor}
-                      className="flex items-center justify-between px-4 py-3 bg-secondary/50 rounded-lg"
-                    >
-                      <div className="flex items-center gap-3">
-                        <Building2 className="w-4 h-4 text-muted-foreground" />
-                        <span className="font-medium">{vendor}</span>
-                        <span className="text-muted-foreground">→</span>
-                        <span className="px-2 py-0.5 bg-primary/10 text-primary text-sm rounded">
-                          {typeof category === 'string' ? category : (category as any).category}
-                        </span>
-                      </div>
-                      <button
-                        onClick={() => removeVendorPattern(vendor)}
-                        className="p-1.5 hover:bg-destructive/10 text-destructive rounded transition-colors"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    </div>
-                  ))}
-                </div>
               </motion.div>
             )}
 

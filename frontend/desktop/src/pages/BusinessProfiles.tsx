@@ -14,7 +14,8 @@ import { useToast } from '@/components/ui/toaster';
 import apiClient from '@/lib/api/client';
 import { cn } from '@/lib/utils';
 import { useIsMobile } from '@/lib/hooks/useIsMobile';
-import { resolveBackToAppPath } from '@/lib/navigation/continuity';
+import { resolvePathFromRouterState } from '@/lib/navigation/continuity';
+import { resolveLastOpsLaunchPath } from '@/lib/ops/routing';
 import { MobileBottomTabs } from '@/pages/mobile/components/MobileBottomTabs';
 import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
 import { BillingPlansPanel } from '@/pages/Billing';
@@ -114,6 +115,18 @@ export function BusinessProfiles() {
     const prefix = resolveBasePrefix();
     const domain = resolveOpsDomain();
     return `${prefix}/${domain}`;
+  };
+
+  const resolveWorkspaceBackPath = (): string => {
+    const fromState = resolvePathFromRouterState(location.state);
+    if (fromState && (fromState.includes('/chat') || fromState.includes('/context/'))) {
+      return fromState;
+    }
+
+    return resolveLastOpsLaunchPath(resolveOpsDomain(), {
+      businessProfileId: selectedProfile?.id ?? null,
+      forcePrimaryMode: 'chat',
+    });
   };
 
   useEffect(() => {
@@ -358,7 +371,7 @@ export function BusinessProfiles() {
             <div className="flex min-w-0 items-center gap-3">
               <button
                 type="button"
-                onClick={() => navigate(resolveBackToAppPath())}
+                onClick={() => navigate(resolveWorkspaceBackPath())}
                 className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-border bg-card text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
                 aria-label="Back"
                 title="Back"

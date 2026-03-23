@@ -59,6 +59,10 @@ def build_capability_scope(
                 if text:
                     filter_search = text
 
+    resolved_surface_mode = (_read_text("surface_mode", "surfaceMode", "mode") or mode or "chat").strip().lower()
+    if resolved_surface_mode not in {"chat", "govern"}:
+        resolved_surface_mode = "govern" if "govern" in resolved_surface_mode else "chat"
+
     return {
         "businessProfileId": str(business_profile_id or _read_text("business_profile_id", "businessProfileId") or "").strip() or None,
         "opsDomain": str(ops_domain or "").strip() or "finance_ops",
@@ -66,7 +70,7 @@ def build_capability_scope(
         "taskId": _read_text("task_id", "taskId"),
         "topicId": _read_text("topic_id", "topicId"),
         "sessionId": _read_text("chat_session_id", "session_id", "sessionId"),
-        "mode": _read_text("mode") or mode,
+        "mode": resolved_surface_mode,
         "modeContext": _read_text("mode_context", "modeContext", "thread_type", "threadType") or default_mode_context,
         "filters": {
             "statuses": filter_statuses,
@@ -118,3 +122,19 @@ def render_capability_manifest(
         )
     lines.append("</available_capabilities>")
     return "\n".join(lines)
+
+
+def render_tool_definitions(
+    *,
+    scope: dict[str, Any] | None,
+    current_user: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Return capabilities as Anthropic tool-use definitions for native tool loops.
+
+    Delegates to the gateway's export_tool_definitions which filters out
+    deprecated capabilities and formats each as:
+        {"name": ..., "description": ..., "input_schema": ...}
+    """
+    from app.services.capabilities_gateway import export_tool_definitions
+
+    return export_tool_definitions(scope=scope, current_user=current_user)

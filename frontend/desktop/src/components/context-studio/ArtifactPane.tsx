@@ -11,6 +11,19 @@ import { ReactArtifactSandbox } from './ReactArtifactSandbox';
 import { FinanceArtifactPanel } from './finance-artifacts/FinanceArtifactPanel';
 import { GridArtifactPanel } from './grid-artifacts/GridArtifactPanel';
 import { parseFinanceArtifactContent } from '@/lib/types/finance-artifacts';
+import { InlineArtifactWidget, isInlineWidgetArtifact } from '@/components/agent-chat/InlineArtifactWidget';
+
+async function writeTextToClipboard(text: string): Promise<void> {
+  if (typeof window !== 'undefined' && (window as any).electron?.writeClipboardText) {
+    await (window as any).electron.writeClipboardText(text);
+    return;
+  }
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+  throw new Error('Clipboard is unavailable');
+}
 
 type MermaidModule = typeof import('mermaid')['default'];
 
@@ -90,10 +103,10 @@ function normalizeArtifactActionControl(
 
   const visible = input?.visible ?? input?.enabled ?? fallback.visible ?? true;
   const preview = Boolean(input?.preview);
-  const enabled = Boolean(input?.enabled ?? fallback.enabled ?? visible) && visible && !preview;
+  const enabled = Boolean(input?.enabled ?? fallback.enabled ?? visible) && visible;
   const disabledReason = enabled
     ? null
-    : input?.disabledReason || (preview ? 'Preview' : null);
+    : input?.disabledReason || null;
 
   return {
     visible,
@@ -162,6 +175,8 @@ function artifactSupportsSourceEditing(type: string): boolean {
   return (
     type === 'text/markdown' ||
     type === 'text/html' ||
+    type === 'application/vnd.stimulir.widget+html' ||
+    type === 'application/vnd.stimulir.widget+svg' ||
     type === 'application/vnd.stimulir.finance+json' ||
     type === 'application/vnd.stimulir.growth+json' ||
     type === 'application/vnd.stimulir.engineering+json'
@@ -224,7 +239,7 @@ export function ArtifactContent({
   const rendersHtmlIframe =
     !showSource &&
     previewArtifact.status !== 'streaming' &&
-    previewArtifact.type === 'text/html' &&
+    (previewArtifact.type === 'text/html' || previewArtifact.type === 'application/vnd.stimulir.widget+html') &&
     !looksLikeMarkdownInHtml(previewArtifact.content);
   const rendersFinanceArtifact = !showSource && previewArtifact.type === 'application/vnd.stimulir.finance+json';
   const rendersStructuredJsonArtifact =
@@ -441,7 +456,19 @@ export function ArtifactContent({
             )
           )}
 
-          {previewArtifact.type === 'image/svg+xml' && (
+          {(previewArtifact.type === 'application/vnd.stimulir.widget+html' || previewArtifact.type === 'application/vnd.stimulir.widget+svg') && (
+            <InlineArtifactWidget
+              artifact={{
+                id: previewArtifact.id,
+                identifier: previewArtifact.id,
+                title: previewArtifact.title,
+                type: previewArtifact.type,
+                content: previewArtifact.content,
+              }}
+            />
+          )}
+
+          {previewArtifact.type === 'image/svg+xml' && !isInlineWidgetArtifact({ type: previewArtifact.type, content: previewArtifact.content }) && (
             <div
               className="min-w-0 overflow-x-auto rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-white p-4 [&_svg]:h-auto [&_svg]:max-w-full"
               dangerouslySetInnerHTML={{ __html: sanitizedSvg }}
@@ -517,6 +544,10 @@ function getHumanReadableType(type: string): string {
       return 'Rich content';
     case 'image/svg+xml':
       return 'SVG graphic';
+    case 'application/vnd.stimulir.widget+html':
+      return 'Interactive widget';
+    case 'application/vnd.stimulir.widget+svg':
+      return 'Interactive SVG';
     case 'application/vnd.ant.mermaid':
       return 'Diagram';
     case 'application/vnd.ant.react':
@@ -542,6 +573,10 @@ function artifactFileExtension(type: string): string {
       return 'html';
     case 'image/svg+xml':
       return 'svg';
+    case 'application/vnd.stimulir.widget+html':
+      return 'html';
+    case 'application/vnd.stimulir.widget+svg':
+      return 'svg';
     case 'application/vnd.ant.mermaid':
       return 'mmd';
     case 'application/vnd.ant.react':
@@ -563,6 +598,10 @@ function artifactMimeType(type: string): string {
       return 'text/plain;charset=utf-8';
     case 'application/vnd.ant.react':
       return 'text/plain;charset=utf-8';
+    case 'application/vnd.stimulir.widget+html':
+      return 'text/html;charset=utf-8';
+    case 'application/vnd.stimulir.widget+svg':
+      return 'image/svg+xml;charset=utf-8';
     case 'application/vnd.stimulir.finance+json':
     case 'application/vnd.stimulir.growth+json':
     case 'application/vnd.stimulir.engineering+json':
@@ -617,7 +656,7 @@ function renderArtifactTextForClipboard(artifact: ArtifactRecord): string {
     })();
   }
 
-  if (artifact.type !== 'text/html') {
+  if (artifact.type !== 'text/html' && artifact.type !== 'application/vnd.stimulir.widget+html') {
     return artifact.content || '';
   }
 
@@ -673,10 +712,12 @@ async function buildArtifactRenderSnapshot(artifact: ArtifactRecord): Promise<Ar
   let renderedHtml = '';
   if (normalizedType === 'text/markdown') {
     renderedHtml = await renderMarkdownToHtml(normalizedMarkdown);
-  } else if (normalizedType === 'text/html') {
+  } else if (normalizedType === 'text/html' || normalizedType === 'application/vnd.stimulir.widget+html') {
     renderedHtml = looksLikeMarkdownInHtml(rawContent)
       ? await renderMarkdownToHtml(normalizedMarkdown)
       : rawContent;
+  } else if (normalizedType === 'application/vnd.stimulir.widget+svg' || normalizedType === 'image/svg+xml') {
+    renderedHtml = rawContent;
   } else if (normalizedType === 'application/vnd.stimulir.finance+json') {
     const renderedText = renderArtifactTextForClipboard(artifact);
     renderedHtml = `<pre>${escapeHtml(renderedText)}</pre>`;
@@ -1146,13 +1187,13 @@ export function ArtifactPane({
         .map((action) => {
           const visible = action.visible ?? true;
           const preview = Boolean(action.preview);
-          const enabled = Boolean(action.enabled ?? true) && !preview;
+          const enabled = Boolean(action.enabled ?? true);
           return {
             ...action,
             visible,
             preview,
             enabled,
-            disabledReason: enabled ? null : action.disabledReason || (preview ? 'Preview' : null),
+            disabledReason: enabled ? null : action.disabledReason || null,
           };
         })
         .filter((action) => action.visible),
@@ -1186,7 +1227,7 @@ export function ArtifactPane({
 
   const handleCopySource = async () => {
     try {
-      await navigator.clipboard.writeText(displayedArtifact.content || '');
+      await writeTextToClipboard(displayedArtifact.content || '');
       setCopyStatus('done');
       setCopyMenuOpen(false);
     } catch {
@@ -1198,7 +1239,8 @@ export function ArtifactPane({
 
   const handleCopyRendered = async () => {
     try {
-      await navigator.clipboard.writeText(renderArtifactTextForClipboard(displayedArtifact));
+      const snapshot = await buildArtifactRenderSnapshot(displayedArtifact);
+      await writeTextToClipboard(snapshot.text);
       setCopyStatus('done');
       setCopyMenuOpen(false);
     } catch {
@@ -1217,6 +1259,67 @@ export function ArtifactPane({
     anchor.click();
     anchor.remove();
     URL.revokeObjectURL(objectUrl);
+  };
+
+  /**
+   * Capture the rendered artifact from the live DOM, then strip Tailwind/CSS
+   * variable classes and bake in portable inline styles so the HTML is
+   * self-contained for DOCX, PDF, Notion, and email export.
+   */
+  const captureDomSnapshot = (): ArtifactRenderSnapshot | null => {
+    const container = artifactRenderRef.current;
+    if (!container) return null;
+    const rawHtml = container.innerHTML?.trim();
+    if (!rawHtml) return null;
+
+    // Parse into a temporary DOM so we can inline computed styles for key elements.
+    const doc = new DOMParser().parseFromString(rawHtml, 'text/html');
+    // Remove class attributes (they reference Tailwind/CSS variables not available
+    // in the exported document). We add portable inline styles below.
+    doc.querySelectorAll('[class]').forEach((el) => el.removeAttribute('class'));
+    // Style tables.
+    doc.querySelectorAll('table').forEach((table) => {
+      (table as HTMLElement).setAttribute('style', 'border-collapse:collapse;width:100%;margin:12px 0;');
+    });
+    doc.querySelectorAll('th').forEach((th) => {
+      (th as HTMLElement).setAttribute(
+        'style',
+        'border:1px solid #d1d5db;padding:6px 8px;text-align:left;font-weight:600;background:#f9f5f0;',
+      );
+    });
+    doc.querySelectorAll('td').forEach((td) => {
+      (td as HTMLElement).setAttribute(
+        'style',
+        'border:1px solid #d1d5db;padding:6px 8px;text-align:left;vertical-align:top;',
+      );
+    });
+    doc.querySelectorAll('pre').forEach((pre) => {
+      (pre as HTMLElement).setAttribute(
+        'style',
+        'white-space:pre-wrap;border:1px solid #e5e7eb;padding:10px;border-radius:8px;margin:10px 0;font-family:monospace;font-size:12px;',
+      );
+    });
+    doc.querySelectorAll('code').forEach((code) => {
+      if (!(code as HTMLElement).closest('pre')) {
+        (code as HTMLElement).setAttribute(
+          'style',
+          'background:#f3f0eb;padding:1px 4px;border-radius:4px;font-family:monospace;font-size:0.9em;',
+        );
+      }
+    });
+
+    const html = doc.body.innerHTML.trim();
+    const text = (container.textContent || '').replace(/\u00A0/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
+    return { html, text };
+  };
+
+  const getExportSnapshot = async (): Promise<ArtifactRenderSnapshot> => {
+    // Prefer the live DOM rendering — it uses ReactMarkdown + remarkGfm
+    // which produces higher-quality HTML than re-parsing with marked.
+    const domSnap = captureDomSnapshot();
+    if (domSnap && domSnap.html.length > 20) return domSnap;
+    // Fallback to the standalone renderer (e.g. if the pane is not mounted).
+    return buildArtifactRenderSnapshot(displayedArtifact);
   };
 
   const handleDownloadSource = () => {
@@ -1238,10 +1341,9 @@ export function ArtifactPane({
     try {
       const renderSnapshot = await buildArtifactRenderSnapshot(displayedArtifact);
       const docHtml = buildWordDocumentHtml(displayedArtifact.title, renderSnapshot.html);
-      const { asBlob } = await import('html-docx-js-typescript');
-      const docxBlob = asBlob(docHtml);
-      const filename = `${slugifyArtifactTitle(displayedArtifact.title)}-v${displayedArtifact.version}.docx`;
-      triggerBlobDownload(docxBlob, filename);
+      const blob = new Blob(['\ufeff', docHtml], { type: 'application/msword' });
+      const filename = `${slugifyArtifactTitle(displayedArtifact.title)}-v${displayedArtifact.version}.doc`;
+      triggerBlobDownload(blob, filename);
       setDownloadStatus('done');
       setDownloadMenuOpen(false);
     } catch {
@@ -1253,7 +1355,7 @@ export function ArtifactPane({
 
   const handleDownloadPdf = async () => {
     try {
-      const renderSnapshot = await buildArtifactRenderSnapshot(displayedArtifact);
+      const renderSnapshot = await getExportSnapshot();
       const filename = `${slugifyArtifactTitle(displayedArtifact.title)}-v${displayedArtifact.version}.pdf`;
       let pdfBlob: Blob;
       try {
@@ -1293,7 +1395,7 @@ export function ArtifactPane({
     }
     try {
       setPublishStatus('working');
-      const renderSnapshot = await buildArtifactRenderSnapshot(displayedArtifact);
+      const renderSnapshot = await getExportSnapshot();
       const applied = await onPublishAction(displayedArtifact, actionId, renderSnapshot);
       if (applied === false) {
         setPublishStatus('idle');
@@ -1402,7 +1504,7 @@ export function ArtifactPane({
                         disabled={!docxAction.enabled}
                         className="flex w-full items-center rounded-lg px-2 py-1.5 text-left text-xs font-medium text-foreground hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] disabled:cursor-not-allowed disabled:opacity-50"
                       >
-                        Download as .docx
+                        Download as .doc
                         {docxAction.preview ? ' (Preview)' : ''}
                         {!docxAction.enabled && !docxAction.preview && docxAction.disabledReason
                           ? ` (${docxAction.disabledReason})`

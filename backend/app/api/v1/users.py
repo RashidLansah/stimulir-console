@@ -12,13 +12,12 @@ from sqlalchemy.future import select
 from app.api.deps import get_current_user
 from app.core.database import get_async_session, get_db
 from app.models.profile_invite import ProfileInvite, ProfileInviteStatus
-from app.models.user import ProfileMember, SignupStatus, User
+from app.models.task import BusinessProfile
+from app.models.user import ProfileMember, SignupStatus, User, UserRole
+from app.services.autumn import AutumnError
+from app.services.autumn_customer_provisioning import ensure_business_customer, is_autumn_not_configured_error
 from app.services.avatar_sync import avatar_sync_service
 from app.services.profile_invites import normalize_invite_email
-from app.services.signup_onboarding import (
-    has_required_signup_details,
-    queue_admin_signup_review_notifications,
-)
 from app.services.posthog_client import get_posthog_client
 from posthog import new_context, identify_context
 from pydantic import BaseModel
@@ -79,6 +78,68 @@ def _normalize_signup_field(value: str | None) -> str | None:
         return None
     cleaned = value.strip()
     return cleaned or None
+
+
+def _default_business_name(*, email: str, full_name: str | None, signup_business_name: str | None) -> str:
+    explicit = _normalize_signup_field(signup_business_name)
+    if explicit:
+        return explicit
+    if isinstance(full_name, str) and full_name.strip():
+        return full_name.strip()
+    local_part = str(email or '').split('@')[0].replace('.', ' ').replace('_', ' ').strip()
+    return local_part.title() or 'My Business'
+
+
+async def _ensure_default_profile_for_user(db: AsyncSession, user: User) -> None:
+    existing_membership = await db.execute(
+        select(ProfileMember).where(ProfileMember.user_id == user.id).limit(1)
+    )
+    if existing_membership.scalar_one_or_none() is not None:
+        return
+
+    business_name = _default_business_name(
+        email=str(user.email or ''),
+        full_name=user.full_name,
+        signup_business_name=user.signup_business_name,
+    )
+    profile = BusinessProfile(
+        id=uuid.uuid4(),
+        name=business_name,
+        industry=_normalize_signup_field(user.signup_industry),
+        metadata_={
+            'setup_draft': True,
+            'onboarding_status': 'draft',
+            'auto_provisioned': True,
+            'created_from_auth_sync': True,
+            'signup_role': _normalize_signup_field(user.signup_job_role),
+        },
+        vendor_patterns={},
+        approval_workflows={},
+        entity_mappings={},
+        context_patterns={},
+    )
+    db.add(profile)
+    await db.flush()
+
+    db.add(
+        ProfileMember(
+            profile_id=profile.id,
+            user_id=user.id,
+            role=UserRole.OWNER.value,
+        )
+    )
+
+    try:
+        await ensure_business_customer(
+            business_profile_id=profile.id,
+            business_name=profile.name,
+            owner_email=str(user.email or '').strip() or None,
+        )
+    except AutumnError as exc:
+        if is_autumn_not_configured_error(exc):
+            logger.warning('Skipping Autumn provisioning for auth-sync auto profile %s: %s', profile.id, exc.message)
+        else:
+            logger.warning('Failed to provision Autumn customer for auth-sync auto profile %s: %s', profile.id, exc.message)
 
 
 async def _claim_pending_profile_invites(db: AsyncSession, user: User) -> int:
@@ -210,21 +271,16 @@ async def sync_user(
         if signup_job_role is not None:
             db_user.signup_job_role = signup_job_role
 
-        if db_user.signup_status is None:
-            db_user.signup_status = (
-                SignupStatus.APPROVED.value
-                if db_user.is_superadmin
-                else SignupStatus.PENDING_APPROVAL.value
-            )
-
-        if db_user.signup_status == SignupStatus.PENDING_APPROVAL.value and db_user.signup_requested_at is None:
-            db_user.signup_requested_at = datetime.utcnow()
+        if db_user.signup_status != SignupStatus.APPROVED.value:
+            db_user.signup_status = SignupStatus.APPROVED.value
+            db_user.approved_at = db_user.approved_at or datetime.utcnow()
+            db_user.approval_notes = db_user.approval_notes or 'Auto-approved for self-serve onboarding'
+        db_user.signup_requested_at = None
+        db_user.approval_requested_at = None
     else:
         # Create new user
         is_first_user = (await db.execute(select(func.count(User.id)))).scalar() == 0
-        signup_status = (
-            SignupStatus.APPROVED.value if is_first_user else SignupStatus.PENDING_APPROVAL.value
-        )
+        signup_status = SignupStatus.APPROVED.value
 
         db_user = User(
             id=user_id,
@@ -237,27 +293,18 @@ async def sync_user(
             signup_business_name=_normalize_signup_field(signup_business_name),
             signup_industry=_normalize_signup_field(signup_industry),
             signup_job_role=_normalize_signup_field(signup_job_role),
-            signup_requested_at=datetime.utcnow() if signup_status == SignupStatus.PENDING_APPROVAL.value else None,
+            signup_requested_at=None,
         )
-        if is_first_user:
-            db_user.approved_at = datetime.utcnow()
+        db_user.approved_at = datetime.utcnow()
+        db_user.approval_notes = 'Auto-approved for self-serve onboarding'
         db.add(db_user)
         should_sync_avatar = bool(original_avatar_url)
         _is_new_user = True
 
-    accepted_invites = await _claim_pending_profile_invites(db, db_user)
+    await _claim_pending_profile_invites(db, db_user)
+    await _ensure_default_profile_for_user(db, db_user)
 
-    # Only notify superadmins once we have the minimum context needed to review.
-    # This prevents OAuth users (Google) from triggering an incomplete approval request
-    # before they fill in business details.
-    should_notify_admin_review = has_required_signup_details(db_user)
-    if (
-        should_notify_admin_review
-        and accepted_invites <= 0
-        and db_user.signup_status == SignupStatus.PENDING_APPROVAL.value
-        and db_user.approval_requested_at is None
-    ):
-        await queue_admin_signup_review_notifications(db, db_user, reminder=False)
+    # Self-serve onboarding is now immediate. Approval notifications remain disabled.
 
     db_user.details_reminder_count = int(db_user.details_reminder_count or 0)
     db_user.admin_nudge_count = int(db_user.admin_nudge_count or 0)

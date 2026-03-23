@@ -48,6 +48,7 @@ from app.models.finance_oauth import (
     FinanceOAuthProvider,
     FinanceOAuthState,
 )
+from app.models.communication import CommunicationChannelState, CommunicationOAuthState, CommunicationRouteLink
 from app.models.tool_connections import AccountingToolConnection, MailToolConnection
 from app.models.notification import Notification, NotificationPriority, NotificationType
 from app.models.notification_delivery import (
@@ -64,6 +65,30 @@ from app.models.profile_invite import ProfileInvite, ProfileInviteStatus
 from app.models.ops_outbox import OpsOutboxEvent, OpsOutboxStatus
 from app.models.platform_access import PlatformAIAccessSetting
 from app.models.capability_invocation import CapabilityInvocation
+from app.models.daily_memory import (
+    BusinessPattern,
+    DailyNote,
+    DailyNoteEntry,
+    DailyNoteFreshness,
+    DailyNoteSeverity,
+    KnowledgeSnapshot,
+    KnowledgeSnapshotItem,
+    KnowledgeSnapshotStatus,
+    MemoryProjectionOutbox,
+    MemoryProjectionStatus,
+    PatternObservation,
+)
+from app.models.autonomy import (
+    AutonomyAction,
+    AutonomyActionStatus,
+    AutonomyIntent,
+    AutonomyIntentStatus,
+    HeartbeatCheck,
+    HeartbeatCheckStatus,
+    HeartbeatRun,
+    HeartbeatRunStatus,
+    HeartbeatSeverity,
+)
 from app.models.ledger import (
     AuditChain,
     EconomicEvent,

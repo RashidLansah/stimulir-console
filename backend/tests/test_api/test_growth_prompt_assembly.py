@@ -10,7 +10,7 @@ from app.services.persona_router import PersonaSelection
 @pytest.mark.asyncio
 async def test_growth_context_prompt_uses_modular_assembly_for_chat(monkeypatch):
     assemble_mock = AsyncMock(return_value="<stimulir_prompt>\n...</stimulir_prompt>")
-    monkeypatch.setattr("app.services.prompt_assembly.assemble_prompt", assemble_mock)
+    monkeypatch.setattr("app.api.v1.growth.assemble_prompt", assemble_mock)
 
     prompt = await growth.get_context_studio_system_prompt(
         db=AsyncMock(),
@@ -43,7 +43,7 @@ async def test_growth_context_prompt_uses_modular_assembly_for_chat(monkeypatch)
 @pytest.mark.asyncio
 async def test_growth_context_prompt_includes_connected_provider_snapshot(monkeypatch):
     assemble_mock = AsyncMock(return_value="<assembled_growth_prompt>")
-    monkeypatch.setattr("app.services.prompt_assembly.assemble_prompt", assemble_mock)
+    monkeypatch.setattr("app.api.v1.growth.assemble_prompt", assemble_mock)
 
     prompt = await growth.get_context_studio_system_prompt(
         db=AsyncMock(),
@@ -71,9 +71,34 @@ async def test_growth_context_prompt_includes_connected_provider_snapshot(monkey
 
 
 @pytest.mark.asyncio
+async def test_growth_context_prompt_uses_govern_surface_mode_and_lifecycle_xml(monkeypatch):
+    assemble_mock = AsyncMock(return_value="<assembled_growth_prompt>")
+    monkeypatch.setattr("app.api.v1.growth.assemble_prompt", assemble_mock)
+
+    prompt = await growth.get_context_studio_system_prompt(
+        db=AsyncMock(),
+        mode="govern",
+        persona_selection=PersonaSelection(
+            mode="pipeline_strategist",
+            focus="focus",
+            goal="goal",
+            selection_reason="reason",
+        ),
+        context={
+            "surface_mode": "govern",
+            "integration_lifecycle_summary": "attio=connected | stripe=not_connected",
+        },
+    )
+
+    kwargs = assemble_mock.await_args.kwargs
+    assert kwargs["runtime_context"]["surface_mode"] == "govern"
+    assert "<integration_lifecycle_summary>" in prompt
+
+
+@pytest.mark.asyncio
 async def test_growth_context_prompt_appends_mode_addendum_for_browser(monkeypatch):
     assemble_mock = AsyncMock(return_value="<assembled_growth_prompt>")
-    monkeypatch.setattr("app.services.prompt_assembly.assemble_prompt", assemble_mock)
+    monkeypatch.setattr("app.api.v1.growth.assemble_prompt", assemble_mock)
 
     prompt = await growth.get_context_studio_system_prompt(
         db=AsyncMock(),
@@ -94,7 +119,7 @@ async def test_growth_context_prompt_appends_mode_addendum_for_browser(monkeypat
 @pytest.mark.asyncio
 async def test_growth_context_prompt_fails_fast_when_assembly_fails(monkeypatch):
     assemble_mock = AsyncMock(side_effect=RuntimeError("assembly failed"))
-    monkeypatch.setattr("app.services.prompt_assembly.assemble_prompt", assemble_mock)
+    monkeypatch.setattr("app.api.v1.growth.assemble_prompt", assemble_mock)
     with pytest.raises(RuntimeError, match="assembly failed"):
         await growth.get_context_studio_system_prompt(
             db=AsyncMock(),
@@ -112,7 +137,7 @@ async def test_growth_context_prompt_fails_fast_when_assembly_fails(monkeypatch)
 @pytest.mark.asyncio
 async def test_growth_context_prompt_fails_fast_when_assembly_is_empty(monkeypatch):
     assemble_mock = AsyncMock(return_value="   ")
-    monkeypatch.setattr("app.services.prompt_assembly.assemble_prompt", assemble_mock)
+    monkeypatch.setattr("app.api.v1.growth.assemble_prompt", assemble_mock)
     with pytest.raises(RuntimeError, match="empty growth base prompt"):
         await growth.get_context_studio_system_prompt(
             db=AsyncMock(),

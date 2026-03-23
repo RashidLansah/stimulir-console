@@ -30,7 +30,7 @@ export function SignupStatus() {
   }
 
   if (user.signup_status === 'approved') {
-    return <Navigate to={hasCompletedPlanOnboarding(user) ? "/ops/finance" : "/signup/plan"} replace />;
+    return <Navigate to={hasCompletedPlanOnboarding(user) ? "/" : "/signup/plan"} replace />;
   }
 
   const status = user.signup_status ?? 'pending_approval';

@@ -455,7 +455,7 @@ class HybrIEProvider(_OpenAICompatMixin, IInferenceProvider):
         self.base_url = (base_url or settings.HYBRIE_API_URL).rstrip("/")
         self.api_key = api_key or settings.HYBRIE_API_KEY
         # Keep parity with existing Stimulir defaults (do not silently switch to Qwen).
-        self.default_model = default_model or "MiniMaxAI/MiniMax-M2.1"
+        self.default_model = default_model or "MiniMaxAI/MiniMax-M2.5"
         self.timeout_seconds = timeout_seconds
 
     def has_credentials(self) -> bool:

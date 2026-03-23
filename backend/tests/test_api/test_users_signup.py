@@ -1,5 +1,6 @@
 import sys
 import types
+from contextlib import nullcontext
 from uuid import UUID, uuid4
 
 from unittest.mock import AsyncMock
@@ -14,6 +15,13 @@ if "supabase" not in sys.modules:
     supabase_stub.create_client = lambda *args, **kwargs: None
     supabase_stub.Client = object
     sys.modules["supabase"] = supabase_stub
+
+if "posthog" not in sys.modules:
+    posthog_stub = types.ModuleType("posthog")
+    posthog_stub.Posthog = object
+    posthog_stub.new_context = lambda *args, **kwargs: nullcontext()
+    posthog_stub.identify_context = lambda *args, **kwargs: None
+    sys.modules["posthog"] = posthog_stub
 
 from app.api import deps
 from app.api.v1 import users
@@ -100,7 +108,10 @@ def test_sync_new_user_persists_signup_metadata():
     )
 
     original_claim_invites = users._claim_pending_profile_invites
+    original_ensure_profile = users._ensure_default_profile_for_user
     users._claim_pending_profile_invites = AsyncMock(return_value=0)
+    ensure_profile_mock = AsyncMock(return_value=None)
+    users._ensure_default_profile_for_user = ensure_profile_mock
 
     try:
         app = _build_users_app(fake_db, created_user)
@@ -108,16 +119,17 @@ def test_sync_new_user_persists_signup_metadata():
             response = client.post("/api/v1/users/sync")
     finally:
         users._claim_pending_profile_invites = original_claim_invites
+        users._ensure_default_profile_for_user = original_ensure_profile
 
     assert response.status_code == 200
     data = response.json()
     assert data["email"] == created_user["email"]
-    assert data["signup_status"] == "pending_approval"
+    assert data["signup_status"] == "approved"
     assert data["signup_business_name"] == "Acme Holdings"
     assert data["signup_industry"] == "SaaS"
     assert data["signup_job_role"] == "Founder"
     assert UUID(data["id"]) == user_id
-    assert data["signup_requested_at"] is not None
+    assert data["signup_requested_at"] is None
 
 
 def test_sync_updates_existing_user_from_metadata():
@@ -163,7 +175,10 @@ def test_sync_updates_existing_user_from_metadata():
     )
 
     original_claim_invites = users._claim_pending_profile_invites
+    original_ensure_profile = users._ensure_default_profile_for_user
     users._claim_pending_profile_invites = AsyncMock(return_value=0)
+    ensure_profile_mock = AsyncMock(return_value=None)
+    users._ensure_default_profile_for_user = ensure_profile_mock
 
     try:
         app = _build_users_app(fake_db, current_user)
@@ -171,6 +186,7 @@ def test_sync_updates_existing_user_from_metadata():
             response = client.post("/api/v1/users/sync")
     finally:
         users._claim_pending_profile_invites = original_claim_invites
+        users._ensure_default_profile_for_user = original_ensure_profile
 
     assert response.status_code == 200
     data = response.json()
@@ -178,7 +194,7 @@ def test_sync_updates_existing_user_from_metadata():
     assert data["signup_business_name"] == "Builder Co."
     assert data["signup_industry"] == "Fintech"
     assert data["signup_job_role"] == "Founder"
-    assert data["signup_requested_at"] == existing_user.signup_requested_at.isoformat()
+    assert data["signup_requested_at"] is None
 
 
 def test_sync_auto_approves_user_when_invites_are_claimed():
@@ -217,7 +233,9 @@ def test_sync_auto_approves_user_when_invites_are_claimed():
         return 1
 
     original_claim_invites = users._claim_pending_profile_invites
+    original_ensure_profile = users._ensure_default_profile_for_user
     users._claim_pending_profile_invites = AsyncMock(side_effect=_mock_claim_invites)
+    users._ensure_default_profile_for_user = AsyncMock(return_value=None)
 
     try:
         app = _build_users_app(fake_db, current_user)
@@ -225,8 +243,46 @@ def test_sync_auto_approves_user_when_invites_are_claimed():
             response = client.post("/api/v1/users/sync")
     finally:
         users._claim_pending_profile_invites = original_claim_invites
+        users._ensure_default_profile_for_user = original_ensure_profile
 
     assert response.status_code == 200
     data = response.json()
     assert data["signup_status"] == "approved"
     assert data["approved_at"] is not None
+
+
+def test_sync_auto_provisions_default_profile_when_user_has_no_membership():
+    user_id = uuid4()
+    current_user = {
+        "id": str(user_id),
+        "email": "owner@example.com",
+        "is_superadmin": False,
+        "metadata": {"full_name": "Owner One"},
+    }
+
+    fake_db = types.SimpleNamespace()
+    fake_db.add = lambda *_args, **_kwargs: None
+    fake_db.commit = AsyncMock()
+    fake_db.refresh = AsyncMock(side_effect=lambda entity: setattr(entity, 'created_at', datetime.utcnow()) or setattr(entity, 'updated_at', datetime.utcnow()))
+    fake_db.execute = AsyncMock(side_effect=[
+        _QueryResult(scalar_one_or_none=None),
+        _QueryResult(scalar_one_or_none=None),
+        _QueryResult(scalar=2),
+    ])
+
+    original_claim_invites = users._claim_pending_profile_invites
+    original_ensure_profile = users._ensure_default_profile_for_user
+    users._claim_pending_profile_invites = AsyncMock(return_value=0)
+    ensure_profile_mock = AsyncMock(return_value=None)
+    users._ensure_default_profile_for_user = ensure_profile_mock
+
+    try:
+        app = _build_users_app(fake_db, current_user)
+        with TestClient(app) as client:
+            response = client.post('/api/v1/users/sync')
+    finally:
+        users._claim_pending_profile_invites = original_claim_invites
+        users._ensure_default_profile_for_user = original_ensure_profile
+
+    assert response.status_code == 200
+    ensure_profile_mock.assert_awaited()

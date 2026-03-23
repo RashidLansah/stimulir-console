@@ -116,6 +116,38 @@ async def test_finance_prompt_assembly_includes_connected_provider_snapshot(monk
 
 
 @pytest.mark.asyncio
+async def test_finance_prompt_assembly_uses_govern_surface_mode_for_capability_scope(monkeypatch):
+    assemble_mock = AsyncMock(return_value="<stimulir_prompt>\nfinance\n</stimulir_prompt>")
+    monkeypatch.setattr("app.api.v1.finance_chat.assemble_prompt", assemble_mock)
+    monkeypatch.setattr(
+        "app.services.chat_capability_manifest.render_capability_manifest",
+        lambda scope, current_user: "<available_capabilities />",
+    )
+
+    await _build_finance_assembled_prompt(
+        db=AsyncMock(),
+        context={
+            "domain": "finance_ops",
+            "surface_mode": "govern",
+            "mode_context": "govern",
+        },
+        require_artifact=False,
+        preferred_artifact_type="text/markdown",
+        visualization_required=False,
+        persona_selection=PersonaSelection(
+            mode="close_controller",
+            focus="focus",
+            goal="goal",
+            selection_reason="reason",
+        ),
+        current_user={"id": "user-1"},
+    )
+
+    kwargs = assemble_mock.await_args.kwargs
+    assert kwargs["runtime_context"]["surface_mode"] == "govern"
+
+
+@pytest.mark.asyncio
 async def test_engineering_prompt_assembly_uses_tool_tags(monkeypatch):
     assemble_mock = AsyncMock(return_value="<stimulir_prompt>\neng\n</stimulir_prompt>")
     monkeypatch.setattr("app.api.v1.engineering_chat.assemble_prompt", assemble_mock)
@@ -173,6 +205,29 @@ async def test_engineering_prompt_assembly_includes_connected_provider_snapshot(
     assert "Do not tell the operator to reconnect Stripe or Attio" in prompt
     kwargs = assemble_mock.await_args.kwargs
     assert "connected_business_providers" in kwargs["runtime_context"]
+
+
+@pytest.mark.asyncio
+async def test_engineering_prompt_assembly_includes_lifecycle_summary_xml(monkeypatch):
+    assemble_mock = AsyncMock(return_value="<stimulir_prompt>\neng\n</stimulir_prompt>")
+    monkeypatch.setattr("app.api.v1.engineering_chat.assemble_prompt", assemble_mock)
+
+    prompt = await _build_engineering_assembled_prompt(
+        db=AsyncMock(),
+        business_profile_id="bp-123",
+        context={
+            "connected_business_providers": "- provider=attio; status=connected",
+            "integration_lifecycle_summary": "attio=connected | stripe=not_connected",
+        },
+        persona_selection=PersonaSelection(
+            mode="delivery_architect",
+            focus="focus",
+            goal="goal",
+            selection_reason="reason",
+        ),
+    )
+
+    assert "<integration_lifecycle_summary>" in prompt
 
 
 @pytest.mark.asyncio

@@ -1,15 +1,16 @@
 from __future__ import annotations
 
 import secrets
+import urllib.parse
 from dataclasses import dataclass
 from datetime import datetime
 from types import SimpleNamespace
 from typing import Any, Awaitable, Callable, Iterable, Literal
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import HTTPException, Request
 from fastapi.encoders import jsonable_encoder
-from sqlalchemy import func, select
+from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1 import billing as billing_api
@@ -29,6 +30,7 @@ from app.models.agent_actions import AgentAction, ActionStatus
 from app.models.capability_invocation import CapabilityInvocation
 from app.models.context import ContextRequest, ContextRequestStatus
 from app.models.growth import DemandSignal, GrowthLead, PipelineStage
+from app.models.integration import ConnectionStatus, IntegrationConnection
 from app.models.task import Task, TaskStatus
 from app.services.audit_mode import infer_task_audit_domain
 
@@ -39,11 +41,33 @@ OpsDomain = Literal["finance_ops", "growth_ops", "engineering_ops"]
 UiTone = Literal["info", "success", "warning", "error"]
 CardType = Literal[
     "business_profile_confirm",
+    "free_tier_active",
+    "onboarding_goal_select",
     "plan_selection",
     "integration_connect",
+    "integration_disconnect",
+    "first_task_launcher",
+    "subscription_nudge",
+    "usage_limit_notice",
     "domain_preferences",
     "enter_workspace",
     "pending_confirmation",
+    "task_detail_edit",
+    "batch_approval_summary",
+    "sync_status",
+    "worker_dispatch_progress",
+]
+ExtAppEventType = Literal[
+    "initialize",
+    "input",
+    "change",
+    "select",
+    "submit",
+    "step",
+    "resume",
+    "dismiss",
+    "retry",
+    "oauth_callback",
 ]
 
 
@@ -72,6 +96,9 @@ class CapabilityDefinition:
     ext_app_supported: bool
     input_schema: dict[str, Any]
     output_schema: dict[str, Any]
+    version: str = "1.0"
+    deprecated: bool = False
+    deprecated_message: str = ""
 
 
 CapabilityHandler = Callable[..., Awaitable[dict[str, Any]]]
@@ -270,7 +297,7 @@ CAPABILITY_REGISTRY: dict[str, CapabilityDefinition] = {
         domains=("finance_ops", "growth_ops", "engineering_ops"),
         mutates=False,
         requires_confirmation=False,
-        audit_level="standard",
+        audit_level="none",  # Polled frequently — no invocation record
         ext_app_supported=False,
         input_schema=_object_schema({}),
         output_schema=_object_schema({"status": {"type": "object"}}, required=("status",)),
@@ -309,7 +336,7 @@ CAPABILITY_REGISTRY: dict[str, CapabilityDefinition] = {
         domains=("finance_ops", "growth_ops", "engineering_ops"),
         mutates=False,
         requires_confirmation=False,
-        audit_level="standard",
+        audit_level="none",  # High-frequency polling — no invocation record
         ext_app_supported=False,
         input_schema=_object_schema({}),
         output_schema=_object_schema({"count": {"type": "integer"}}, required=("count",)),
@@ -408,6 +435,24 @@ CAPABILITY_REGISTRY: dict[str, CapabilityDefinition] = {
             }
         ),
         output_schema=_object_schema({"connection": {"type": "object"}}),
+    ),
+    "cancel_connect_integration": CapabilityDefinition(
+        key="cancel_connect_integration",
+        kind="action",
+        title="Cancel pending integration connection",
+        description="Cancel an in-flight integration connect flow for a scoped provider.",
+        domains=("finance_ops", "engineering_ops"),
+        mutates=True,
+        requires_confirmation=True,
+        audit_level="high",
+        ext_app_supported=True,
+        input_schema=_object_schema(
+            {
+                "provider": {"type": "string"},
+            },
+            required=("provider",),
+        ),
+        output_schema=_object_schema({"cancelled": {"type": "object"}}),
     ),
     "resync_integration": CapabilityDefinition(
         key="resync_integration",
@@ -623,6 +668,49 @@ CAPABILITY_REGISTRY: dict[str, CapabilityDefinition] = {
         ext_app_supported=True,
         input_schema=_object_schema({"defaultOpsDomain": {"type": "string"}}, required=("defaultOpsDomain",)),
         output_schema=_object_schema({"defaultOpsDomain": {"type": "string"}}),
+    ),
+    "set_onboarding_goal": CapabilityDefinition(
+        key="set_onboarding_goal",
+        kind="action",
+        title="Set onboarding goal",
+        description="Persist the user's primary onboarding goal and return a goal-selection ext-app state.",
+        domains=("finance_ops", "growth_ops", "engineering_ops"),
+        mutates=True,
+        requires_confirmation=False,
+        audit_level="standard",
+        ext_app_supported=True,
+        input_schema=_object_schema({"goal": {"type": "string"}}, required=("goal",)),
+        output_schema=_object_schema({"goal": {"type": "string"}}, required=("goal",)),
+    ),
+    "get_first_task_launcher": CapabilityDefinition(
+        key="get_first_task_launcher",
+        kind="ui",
+        title="Get first task launcher",
+        description="Return an onboarding first-task launcher card tailored to the current goal.",
+        domains=("finance_ops",),
+        mutates=False,
+        requires_confirmation=False,
+        audit_level="none",
+        ext_app_supported=True,
+        input_schema=_object_schema({"goal": {"type": "string"}}),
+        output_schema=_object_schema({"suggestions": {"type": "array"}}),
+    ),
+    "get_subscription_nudge": CapabilityDefinition(
+        key="get_subscription_nudge",
+        kind="ui",
+        title="Get subscription nudge",
+        description="Return a subscription or usage-limit ext-app card for the active business profile.",
+        domains=("finance_ops", "growth_ops", "engineering_ops"),
+        mutates=False,
+        requires_confirmation=False,
+        audit_level="none",
+        ext_app_supported=True,
+        input_schema=_object_schema({
+            "trigger": {"type": "string"},
+            "usageRemaining": {"type": "integer"},
+            "limitReached": {"type": "boolean"},
+        }),
+        output_schema=_object_schema({"status": {"type": "string"}}),
     ),
     "update_growth_signal": CapabilityDefinition(
         key="update_growth_signal",
@@ -907,6 +995,111 @@ CAPABILITY_REGISTRY: dict[str, CapabilityDefinition] = {
         input_schema=_object_schema({}),
         output_schema=_object_schema({"result": {"type": "object"}}, required=("result",)),
     ),
+    # -- Read-path query capabilities ----------------------------------------
+    "list_growth_signals": CapabilityDefinition(
+        key="list_growth_signals",
+        kind="query",
+        title="List growth signals",
+        description="List demand signals for the scoped business profile.",
+        domains=("growth_ops",),
+        mutates=False,
+        requires_confirmation=False,
+        audit_level="standard",
+        ext_app_supported=False,
+        input_schema=_object_schema(
+            {
+                "limit": {"type": "integer"},
+                "offset": {"type": "integer"},
+                "source": {"type": "string"},
+                "stage": {"type": "string"},
+            }
+        ),
+        output_schema=_object_schema({"signals": {"type": "array"}, "count": {"type": "integer"}}),
+    ),
+    "get_growth_signal": CapabilityDefinition(
+        key="get_growth_signal",
+        kind="query",
+        title="Get growth signal",
+        description="Fetch a single demand signal by ID.",
+        domains=("growth_ops",),
+        mutates=False,
+        requires_confirmation=False,
+        audit_level="standard",
+        ext_app_supported=False,
+        input_schema=_object_schema({"signalId": {"type": "string"}}, required=("signalId",)),
+        output_schema=_object_schema({"signal": {"type": "object"}}),
+    ),
+    "list_growth_leads": CapabilityDefinition(
+        key="list_growth_leads",
+        kind="query",
+        title="List growth leads",
+        description="List leads for the scoped business profile.",
+        domains=("growth_ops",),
+        mutates=False,
+        requires_confirmation=False,
+        audit_level="standard",
+        ext_app_supported=False,
+        input_schema=_object_schema(
+            {
+                "limit": {"type": "integer"},
+                "offset": {"type": "integer"},
+                "stage": {"type": "string"},
+            }
+        ),
+        output_schema=_object_schema({"leads": {"type": "array"}, "count": {"type": "integer"}}),
+    ),
+    "get_growth_lead": CapabilityDefinition(
+        key="get_growth_lead",
+        kind="query",
+        title="Get growth lead",
+        description="Fetch a single growth lead by ID.",
+        domains=("growth_ops",),
+        mutates=False,
+        requires_confirmation=False,
+        audit_level="standard",
+        ext_app_supported=False,
+        input_schema=_object_schema({"leadId": {"type": "string"}}, required=("leadId",)),
+        output_schema=_object_schema({"lead": {"type": "object"}}),
+    ),
+    "list_business_profiles": CapabilityDefinition(
+        key="list_business_profiles",
+        kind="query",
+        title="List business profiles",
+        description="List business profiles the current user belongs to.",
+        domains=("finance_ops", "growth_ops", "engineering_ops"),
+        mutates=False,
+        requires_confirmation=False,
+        audit_level="standard",
+        ext_app_supported=False,
+        input_schema=_object_schema({}),
+        output_schema=_object_schema({"profiles": {"type": "array"}}),
+    ),
+    "get_billing_status": CapabilityDefinition(
+        key="get_billing_status",
+        kind="query",
+        title="Get billing status",
+        description="Get billing and subscription status for the scoped business profile.",
+        domains=("finance_ops", "growth_ops", "engineering_ops"),
+        mutates=False,
+        requires_confirmation=False,
+        audit_level="standard",
+        ext_app_supported=False,
+        input_schema=_object_schema({}),
+        output_schema=_object_schema({"billing": {"type": "object"}}),
+    ),
+    "get_dashboard_summary": CapabilityDefinition(
+        key="get_dashboard_summary",
+        kind="query",
+        title="Get dashboard summary",
+        description="Get task count and status aggregation for the scoped business profile and domain.",
+        domains=("finance_ops", "growth_ops", "engineering_ops"),
+        mutates=False,
+        requires_confirmation=False,
+        audit_level="standard",
+        ext_app_supported=False,
+        input_schema=_object_schema({"monthKey": {"type": "string"}}),
+        output_schema=_object_schema({"summary": {"type": "object"}}),
+    ),
 }
 
 
@@ -949,7 +1142,29 @@ def serialize_definition(definition: CapabilityDefinition) -> dict[str, Any]:
         "extAppSupported": definition.ext_app_supported,
         "inputSchema": definition.input_schema,
         "outputSchema": definition.output_schema,
+        "version": definition.version,
+        "deprecated": definition.deprecated,
+        "deprecatedMessage": definition.deprecated_message,
     }
+
+
+def export_tool_definitions(
+    *,
+    scope: dict[str, Any] | None,
+    current_user: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Export active (non-deprecated) capabilities as Anthropic tool-use definitions."""
+    definitions = list_capability_definitions(scope=scope or {}, current_user=current_user)
+    tools: list[dict[str, Any]] = []
+    for capability in definitions:
+        if capability.deprecated:
+            continue
+        tools.append({
+            "name": capability.key,
+            "description": f"{capability.title} \u2014 {capability.description}",
+            "input_schema": capability.input_schema,
+        })
+    return tools
 
 
 def _normalize_scope(scope: dict[str, Any] | None) -> dict[str, Any]:
@@ -990,6 +1205,9 @@ async def _create_invocation(
     result: dict[str, Any] | None = None,
     resume_token: str | None = None,
     error: str | None = None,
+    parent_invocation_id: UUID | None = None,
+    chain_id: UUID | None = None,
+    step_number: int = 0,
 ) -> CapabilityInvocation:
     raw_user_id = str(current_user.get("id") or "").strip()
     try:
@@ -1007,9 +1225,16 @@ async def _create_invocation(
         created_by=created_by,
         error=error,
         completed_at=datetime.utcnow() if status in {"completed", "failed", "dismissed"} else None,
+        parent_invocation_id=parent_invocation_id,
+        chain_id=chain_id,
+        step_number=step_number,
     )
     db.add(invocation)
     await db.flush()
+    # For new invocations (first in chain), self-reference as chain root
+    if chain_id is None:
+        invocation.chain_id = invocation.id
+        await db.flush()
     return invocation
 
 
@@ -1019,6 +1244,373 @@ def _toast(tone: UiTone, message: str) -> dict[str, Any]:
 
 def _refresh(*targets: str) -> dict[str, Any]:
     return {"type": "refresh", "targets": [target for target in targets if target]}
+
+
+def _confirmation_copy(definition: CapabilityDefinition, args: dict[str, Any]) -> tuple[str, str]:
+    provider = str(args.get("provider") or "").strip().replace("_", " ").title()
+    if definition.key == "disconnect_integration":
+        label = provider or "this integration"
+        return (
+            f"Disconnect {label}",
+            f"Disconnecting {label} will remove the live accounting connection from this workspace. You will need to reconnect it later if you want syncing to resume.",
+        )
+    if definition.key == "cancel_connect_integration":
+        label = provider or "this integration"
+        return (
+            f"Cancel {label} connection",
+            f"Cancel the pending {label} connection flow for this workspace. This stops the in-flight setup without disconnecting any active integration.",
+        )
+    return (
+        definition.title,
+        f"{definition.title} requires explicit confirmation before execution.",
+    )
+
+
+def _embedded_status(status: str | None, *, card_type: str | None = None) -> str:
+    normalized = str(status or "").strip().lower() or "pending"
+    if normalized == "in_progress" and card_type == "integration_connect":
+        return "awaiting_external"
+    if normalized in {"pending", "active", "in_progress", "awaiting_external", "complete", "failed", "dismissed"}:
+        return normalized
+    return "pending"
+
+
+def _result_has_pending_cards(result: dict[str, Any] | None) -> bool:
+    if not isinstance(result, dict):
+        return False
+    cards = result.get("cards")
+    if not isinstance(cards, list):
+        return False
+    for item in cards:
+        if not isinstance(item, dict):
+            continue
+        status = _embedded_status(item.get("status"), card_type=str(item.get("type") or "").strip() or None)
+        if status in {"pending", "active", "in_progress", "awaiting_external"}:
+            return True
+    return False
+
+
+def _hydrate_fields(fields: list[dict[str, Any]] | None, values: dict[str, Any]) -> list[dict[str, Any]]:
+    hydrated: list[dict[str, Any]] = []
+    for field in fields or []:
+        if not isinstance(field, dict):
+            continue
+        next_field = dict(field)
+        field_id = str(next_field.get("id") or "").strip()
+        if field_id and field_id in values:
+            next_field["value"] = values[field_id]
+        hydrated.append(next_field)
+    return hydrated
+
+
+def _hydrate_sections(sections: list[dict[str, Any]] | None, values: dict[str, Any]) -> list[dict[str, Any]]:
+    hydrated: list[dict[str, Any]] = []
+    for section in sections or []:
+        if not isinstance(section, dict):
+            continue
+        next_section = dict(section)
+        next_section["fields"] = _hydrate_fields(list(next_section.get("fields") or []), values)
+        hydrated.append(next_section)
+    return hydrated
+
+
+def _default_card_sections(card: dict[str, Any]) -> list[dict[str, Any]]:
+    payload = dict(card.get("payload") or {})
+    card_type = str(card.get("type") or "").strip()
+    if card_type == "integration_connect":
+        provider = str(payload.get("provider") or "").strip()
+        profile = str(payload.get("businessProfileId") or "").strip()
+        connection_id = str(payload.get("connectionId") or "").strip()
+        auth_url = str(payload.get("authUrl") or "").strip()
+        return [
+            {
+                "id": "connection-summary",
+                "title": "Connection state",
+                "kind": "summary",
+                "items": [
+                    {"label": "Provider", "value": provider.title() if provider else "Unknown"},
+                    {"label": "Workspace", "value": profile or "Current workspace"},
+                    {"label": "Connection", "value": connection_id or ("Awaiting callback" if auth_url else "Pending")},
+                ],
+            },
+            {
+                "id": "connection-form",
+                "title": "OAuth handoff",
+                "description": "Launch the provider flow in a popup, then return here. This embedded app will keep the state in sync.",
+                "kind": "form",
+                "fields": [
+                    {"id": "provider", "type": "hidden", "label": "Provider", "value": provider},
+                    {"id": "businessProfileId", "type": "hidden", "label": "Business profile", "value": profile},
+                    {"id": "authUrl", "type": "hidden", "label": "OAuth URL", "value": auth_url},
+                ],
+            },
+        ]
+    if card_type == "integration_disconnect":
+        provider = str(payload.get("provider") or "").strip()
+        profile = str(payload.get("businessProfileId") or "").strip()
+        operation = str(payload.get("operation") or "disconnect").strip()
+        provider_label = provider.replace("_", " ").title() if provider else "Integration"
+        return [
+            {
+                "id": "disconnect-summary",
+                "title": "Connection state",
+                "kind": "summary",
+                "items": [
+                    {"label": "Provider", "value": provider_label},
+                    {"label": "Workspace", "value": profile or "Current workspace"},
+                    {"label": "Operation", "value": "Disconnect" if operation == "disconnect" else "Cancel pending connect"},
+                ],
+            },
+            {
+                "id": "disconnect-impact",
+                "title": "What happens next",
+                "kind": "summary",
+                "items": [
+                    {
+                        "label": "Effect",
+                        "value": (
+                            f"Disconnect the active {provider_label} integration from this workspace."
+                            if operation == "disconnect"
+                            else f"Cancel the pending {provider_label} connection flow."
+                        ),
+                    },
+                    {
+                        "label": "Afterward",
+                        "value": (
+                            "Reconnect later via OAuth if you want syncing again."
+                            if operation == "disconnect"
+                            else "No active connection will be removed."
+                        ),
+                    },
+                ],
+            },
+        ]
+    if card_type == "pending_confirmation":
+        return [{
+            "id": "confirmation-copy",
+            "title": "Confirmation required",
+            "kind": "summary",
+            "items": [{"label": "Message", "value": str(payload.get("message") or "").strip() or "Review and confirm this action."}],
+        }]
+    if card_type == "plan_selection":
+        return [{
+            "id": "plan-summary",
+            "title": "Billing plan",
+            "kind": "summary",
+            "items": [
+                {"label": "Plan", "value": str(payload.get("productId") or "").strip() or "Selected plan"},
+                {"label": "Checkout", "value": "Ready" if str(payload.get("url") or "").strip() else "Attach directly"},
+            ],
+        }]
+    if card_type == "business_profile_confirm":
+        return [{
+            "id": "profile-summary",
+            "title": "Business profile",
+            "kind": "summary",
+            "items": [
+                {"label": "Name", "value": str(payload.get("name") or payload.get("business_name") or "").strip() or "Draft business"},
+                {"label": "Industry", "value": str(payload.get("industry") or "").strip() or "Not set"},
+            ],
+        }]
+    if card_type == "domain_preferences":
+        return [{
+            "id": "domain-summary",
+            "title": "Workspace preference",
+            "kind": "summary",
+            "items": [{"label": "Default domain", "value": str(payload.get("defaultOpsDomain") or "").strip() or "finance"}],
+        }]
+    return []
+
+
+def _default_card_actions(card: dict[str, Any]) -> list[dict[str, Any]]:
+    payload = dict(card.get("payload") or {})
+    card_type = str(card.get("type") or "").strip()
+    status = _embedded_status(card.get("status"), card_type=card_type)
+    if status in {"complete", "dismissed"}:
+        return []
+    if card_type == "pending_confirmation":
+        return [{"id": "confirm", "label": "Confirm", "kind": "primary", "eventType": "submit"}]
+    if card_type == "integration_disconnect":
+        return [
+            {"id": "confirm", "label": "Confirm", "kind": "primary", "eventType": "submit"},
+            {"id": "dismiss", "label": "Cancel", "kind": "secondary", "eventType": "dismiss"},
+        ]
+    if card_type == "integration_connect":
+        auth_url = str(payload.get("authUrl") or "").strip()
+        actions: list[dict[str, Any]] = []
+        if auth_url:
+            actions.append({
+                "id": "launch_oauth",
+                "label": "Continue OAuth" if status == "awaiting_external" else "Connect",
+                "kind": "external",
+                "eventType": "resume",
+                "externalUrl": auth_url,
+                "payload": {"authUrl": auth_url, "provider": payload.get("provider")},
+            })
+        actions.append({"id": "refresh_status", "label": "Refresh status", "kind": "secondary", "eventType": "retry"})
+        return actions
+    if card_type == "plan_selection" and str(payload.get("url") or "").strip():
+        return [{
+            "id": "open_checkout",
+            "label": "Open checkout",
+            "kind": "external",
+            "eventType": "resume",
+            "externalUrl": str(payload.get("url") or "").strip(),
+        }]
+    if card_type == "task_detail_edit":
+        return [{"id": "save_task", "label": "Save changes", "kind": "primary", "eventType": "submit"}]
+    if card_type == "sync_status":
+        return [{"id": "refresh_sync", "label": "Refresh", "kind": "secondary", "eventType": "retry"}]
+    return []
+
+
+def _enrich_ext_app_card(
+    card: dict[str, Any],
+    *,
+    invocation: CapabilityInvocation | None = None,
+    ui_state: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    next_card = dict(card)
+    payload = dict(next_card.get("payload") or {})
+    card_id = str(next_card.get("cardId") or "").strip()
+    card_type = str(next_card.get("type") or "").strip() or None
+    ext_app_state = {}
+    if isinstance(ui_state, dict):
+        ext_app_state = dict(((ui_state.get("ext_apps") or {}) if isinstance(ui_state.get("ext_apps"), dict) else {}).get(card_id) or {})
+    draft_values = dict(ext_app_state.get("values") or payload.get("draftValues") or {})
+    next_card["payload"] = {**payload, **({"draftValues": draft_values} if draft_values else {})}
+    next_card["status"] = _embedded_status(next_card.get("status"), card_type=card_type)
+    next_card["version"] = int(next_card.get("version") or 2)
+    next_card["instanceId"] = str(next_card.get("instanceId") or f"{getattr(invocation, 'id', 'runtime')}:{card_id}")
+    next_card["subtitle"] = next_card.get("subtitle") or (
+        "Connection mini-app" if card_type in {"integration_connect", "integration_disconnect"} else "Embedded workflow"
+    )
+    next_card["description"] = next_card.get("description") or str(payload.get("message") or "").strip() or None
+    base_sections = list(next_card.get("sections") or []) or _default_card_sections(next_card)
+    next_card["sections"] = _hydrate_sections(base_sections, draft_values)
+    next_card["actions"] = list(next_card.get("actions") or []) or _default_card_actions(next_card)
+    next_card["viewModel"] = {
+        "layout": "embedded",
+        "density": "comfortable",
+        "surface": "chat",
+        **dict(next_card.get("viewModel") or {}),
+    }
+    next_card["serverState"] = {
+        "draftValues": draft_values,
+        "lastEventType": ext_app_state.get("lastEventType"),
+        "lastActionId": ext_app_state.get("lastActionId"),
+        **dict(next_card.get("serverState") or {}),
+    }
+    next_card["clientState"] = dict(next_card.get("clientState") or {})
+    return next_card
+
+
+def _enrich_result_cards(
+    result: dict[str, Any] | None,
+    *,
+    invocation: CapabilityInvocation | None = None,
+    ui_state: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    if not isinstance(result, dict):
+        return {"success": False, "cards": []}
+    enriched = dict(result)
+    cards = enriched.get("cards")
+    if isinstance(cards, list):
+        enriched["cards"] = [
+            _enrich_ext_app_card(item, invocation=invocation, ui_state=ui_state)
+            for item in cards
+            if isinstance(item, dict)
+        ]
+    return enriched
+
+
+def _update_result_card_payload(
+    cards: Any,
+    *,
+    card_id: str | None,
+    updater: Callable[[dict[str, Any]], dict[str, Any]],
+) -> list[dict[str, Any]]:
+    target_card_id = str(card_id or "").strip()
+    updated_cards: list[dict[str, Any]] = []
+    matched = False
+    for item in cards or []:
+        if not isinstance(item, dict):
+            continue
+        next_card = dict(item)
+        current_card_id = str(next_card.get("cardId") or "").strip()
+        if target_card_id and current_card_id == target_card_id:
+            next_card = updater(next_card)
+            matched = True
+        updated_cards.append(next_card)
+    if not matched:
+        return [updater(dict(cards[0]))] + [dict(item) for item in list(cards or [])[1:] if isinstance(item, dict)] if len(list(cards or [])) == 1 else updated_cards
+    return updated_cards
+
+
+def _apply_ext_app_event_to_card(
+    card: dict[str, Any],
+    *,
+    event_type: str,
+    action_id: str | None,
+    instance_id: str | None,
+    payload: dict[str, Any] | None,
+) -> dict[str, Any]:
+    next_card = dict(card)
+    next_payload = dict(next_card.get("payload") or {})
+    values = dict(next_payload.get("draftValues") or {})
+    event_payload = dict(payload or {})
+    if isinstance(event_payload.get("values"), dict):
+        values.update(event_payload.get("values") or {})
+    field_id = str(event_payload.get("fieldId") or event_payload.get("field") or "").strip()
+    if field_id and "value" in event_payload:
+        values[field_id] = event_payload.get("value")
+    next_payload["draftValues"] = values
+    next_card["payload"] = next_payload
+    if values and isinstance(next_card.get("sections"), list):
+        next_card["sections"] = _hydrate_sections(list(next_card.get("sections") or []), values)
+    next_card["serverState"] = {
+        **dict(next_card.get("serverState") or {}),
+        "draftValues": values,
+        "lastEventType": event_type,
+        "lastActionId": action_id,
+        "instanceId": instance_id,
+    }
+    card_type = str(next_card.get("type") or "").strip()
+    if card_type == "integration_connect" and event_type in {"resume", "retry"}:
+        next_card["status"] = "awaiting_external"
+    elif event_type in {"initialize", "input", "change", "select", "step", "submit", "retry"} and str(next_card.get("status") or "") in {"pending", "failed"}:
+        next_card["status"] = "active"
+    return next_card
+
+
+def _update_result_card_status(
+    cards: Any,
+    *,
+    next_status: str,
+    card_id: str | None = None,
+) -> list[dict[str, Any]]:
+    target_card_id = str(card_id or "").strip()
+    updated_cards: list[dict[str, Any]] = []
+    matched = False
+
+    for item in cards or []:
+        if not isinstance(item, dict):
+            continue
+        next_card = dict(item)
+        current_card_id = str(next_card.get("cardId") or "").strip()
+        if target_card_id:
+            if current_card_id == target_card_id:
+                next_card["status"] = next_status
+                matched = True
+        elif next_card.get("type") == "integration_connect" and not matched:
+            next_card["status"] = next_status
+            matched = True
+        updated_cards.append(next_card)
+
+    if not matched and len(updated_cards) == 1:
+        updated_cards[0]["status"] = next_status
+
+    return updated_cards
 
 
 def _navigate(path: str) -> dict[str, Any]:
@@ -1040,6 +1632,73 @@ def _pending_confirmation_card(
             "invocationId": str(invocation_id),
             "message": message,
         },
+        "resumeToken": str(invocation_id),
+        "requiresConfirmation": True,
+    }
+
+
+def _integration_disconnect_card(
+    *,
+    invocation_id: UUID,
+    provider: str,
+    business_profile_id: str | None,
+    title: str,
+    message: str,
+    operation: Literal["disconnect", "cancel_pending_connect"] = "disconnect",
+) -> dict[str, Any]:
+    provider_label = provider.replace("_", " ").title() if provider else "Integration"
+    return {
+        "cardId": f"integration-disconnect:{provider}:{invocation_id}",
+        "type": "integration_disconnect",
+        "status": "active",
+        "title": title,
+        "subtitle": "Connection mini-app",
+        "description": message,
+        "payload": {
+            "provider": provider,
+            "businessProfileId": business_profile_id,
+            "operation": operation,
+            "message": message,
+        },
+        "sections": [
+            {
+                "id": "disconnect-summary",
+                "title": "Connection state",
+                "kind": "summary",
+                "items": [
+                    {"label": "Provider", "value": provider_label},
+                    {"label": "Workspace", "value": business_profile_id or "Current workspace"},
+                    {"label": "Operation", "value": "Disconnect" if operation == "disconnect" else "Cancel pending connect"},
+                ],
+            },
+            {
+                "id": "disconnect-impact",
+                "title": "What happens next",
+                "kind": "summary",
+                "items": [
+                    {
+                        "label": "Effect",
+                        "value": (
+                            f"Disconnect the active {provider_label} integration from this workspace."
+                            if operation == "disconnect"
+                            else f"Cancel the pending {provider_label} connection flow."
+                        ),
+                    },
+                    {
+                        "label": "Afterward",
+                        "value": (
+                            "Reconnect later via OAuth if you want syncing again."
+                            if operation == "disconnect"
+                            else "No active connection will be removed."
+                        ),
+                    },
+                ],
+            },
+        ],
+        "actions": [
+            {"id": "confirm", "label": "Confirm", "kind": "primary", "eventType": "submit"},
+            {"id": "dismiss", "label": "Cancel", "kind": "secondary", "eventType": "dismiss"},
+        ],
         "resumeToken": str(invocation_id),
         "requiresConfirmation": True,
     }
@@ -1086,6 +1745,73 @@ def _plan_card(
         },
         "resumeToken": str(invocation_id),
         "requiresConfirmation": requires_confirmation,
+    }
+
+
+def _onboarding_goal_card(*, goal: str, invocation_id: UUID) -> dict[str, Any]:
+    labels = {
+        "chase_invoices": "Chase invoices / AP",
+        "reconcile_books": "Reconcile / bookkeeping",
+        "reporting_insights": "Reporting & insights",
+    }
+    return {
+        "cardId": f"onboarding-goal:{goal}:{invocation_id}",
+        "type": "onboarding_goal_select",
+        "status": "complete",
+        "title": "Onboarding goal selected",
+        "subtitle": "Onboarding mini-app",
+        "description": "The agent will now steer your workspace toward the fastest first result.",
+        "payload": {"goal": goal, "label": labels.get(goal, goal.replace('_', ' '))},
+        "sections": [{
+            "id": "goal-summary",
+            "title": "Primary focus",
+            "kind": "summary",
+            "items": [{"label": "Goal", "value": labels.get(goal, goal.replace('_', ' ')), "tone": "success"}],
+        }],
+        "actions": [],
+        "resumeToken": str(invocation_id),
+        "requiresConfirmation": False,
+    }
+
+
+def _first_task_launcher_card(*, goal: str | None, suggestions: list[dict[str, str]], invocation_id: UUID) -> dict[str, Any]:
+    return {
+        "cardId": f"first-task:{goal or 'default'}:{invocation_id}",
+        "type": "first_task_launcher",
+        "status": "active",
+        "title": "Get your first result",
+        "subtitle": "Activation mini-app",
+        "description": "Pick one of these to get value in under two minutes.",
+        "payload": {"goal": goal, "suggestions": suggestions},
+        "sections": [],
+        "actions": [],
+        "resumeToken": str(invocation_id),
+        "requiresConfirmation": False,
+    }
+
+
+def _subscription_nudge_card(*, tier: str, title: str, description: str, invocation_id: UUID, limit_reached: bool = False) -> dict[str, Any]:
+    card_type = "usage_limit_notice" if limit_reached else "subscription_nudge"
+    return {
+        "cardId": f"subscription:{card_type}:{invocation_id}",
+        "type": card_type,
+        "status": "active",
+        "title": title,
+        "subtitle": "Billing mini-app",
+        "description": description,
+        "payload": {"tier": tier, "limitReached": limit_reached},
+        "sections": [{
+            "id": "subscription-summary",
+            "title": "Plan status",
+            "kind": "summary",
+            "items": [
+                {"label": "Tier", "value": tier.title()},
+                {"label": "Recommendation", "value": "Upgrade to continue momentum" if limit_reached else "Stay on Free or upgrade when you need more capacity"},
+            ],
+        }],
+        "actions": [],
+        "resumeToken": str(invocation_id),
+        "requiresConfirmation": False,
     }
 
 
@@ -1947,6 +2673,26 @@ async def _handle_connect_integration(
         }
     else:
         raise CapabilityExecutionError("Unsupported provider for connect_integration", status_code=422)
+    auth_url = str(response_payload.get("authUrl") or "").strip()
+    oauth_state = ""
+    if auth_url:
+        try:
+            parsed_auth_url = urllib.parse.urlparse(auth_url)
+            oauth_state = (
+                urllib.parse.parse_qs(parsed_auth_url.query).get("state", [""])[0] or ""
+            ).strip()
+        except Exception:
+            oauth_state = ""
+    invocation_ui_state = dict(invocation.ui_state or {})
+    invocation_ui_state.update(
+        {
+            "integrationProvider": provider,
+            "businessProfileId": str(tenant_scope.business_profile_id),
+        }
+    )
+    if oauth_state:
+        invocation_ui_state["oauthState"] = oauth_state
+    invocation.ui_state = _json_safe(invocation_ui_state)
     invocation.resume_token = invocation.resume_token or secrets.token_urlsafe(24)
     await db.flush()
     return {
@@ -2001,12 +2747,85 @@ async def _handle_disconnect_integration(
         )
         payload = connection.model_dump(by_alias=True) if hasattr(connection, "model_dump") else dict(connection)
         message = f"Disconnected {provider.title()}."
+    elif provider in {"xero", "quickbooks", "free_agent", "truelayer"}:
+        stmt = (
+            select(IntegrationConnection)
+            .where(
+                IntegrationConnection.business_profile_id == tenant_scope.business_profile_id,
+                IntegrationConnection.provider == provider,
+                IntegrationConnection.status != ConnectionStatus.DISCONNECTED.value,
+            )
+            .order_by(desc(IntegrationConnection.connected_at), desc(IntegrationConnection.created_at))
+            .limit(1)
+        )
+        result = await db.execute(stmt)
+        live_connection = result.scalar_one_or_none()
+        if live_connection is None:
+            raise CapabilityExecutionError(f"No active {provider} connection exists to disconnect.", status_code=404)
+        connection = await integrations_api.disconnect_integration(
+            connection_id=live_connection.id,
+            req=request,
+            db=db,
+            current_user=current_user,
+        )
+        payload = connection if isinstance(connection, dict) else {"status": "disconnected"}
+        message = f"Disconnected {provider.title()}."
     else:
         raise CapabilityExecutionError("Unsupported provider for disconnect_integration", status_code=422)
     return {
         "success": True,
         "data": {"connection": payload},
         "uiActions": [_refresh("integrations", "setup"), _toast("success", message)],
+    }
+
+
+async def _handle_cancel_connect_integration(
+    *,
+    db: AsyncSession,
+    args: dict[str, Any],
+    authorized_scope: BusinessScope | None,
+    current_user: dict[str, Any],
+    **_: Any,
+) -> dict[str, Any]:
+    tenant_scope = _require_authorized_scope(authorized_scope, "cancel_connect_integration")
+    provider = str(args.get("provider") or "").strip().lower()
+    if not provider:
+        raise CapabilityExecutionError("provider is required", status_code=422)
+
+    stmt = (
+        select(CapabilityInvocation)
+        .where(
+            CapabilityInvocation.capability_key == "connect_integration",
+            CapabilityInvocation.status.in_(("pending", "running", "pending_confirmation")),
+            CapabilityInvocation.scope["businessProfileId"].astext == str(tenant_scope.business_profile_id),
+            CapabilityInvocation.args["provider"].astext == provider,
+        )
+        .order_by(desc(CapabilityInvocation.created_at))
+    )
+    result = await db.execute(stmt)
+    active_invocations = result.scalars().all()
+    if not active_invocations:
+        raise CapabilityExecutionError(f"No pending {provider} connection flow exists to cancel.", status_code=404)
+
+    cancelled_count = 0
+    for pending_invocation in active_invocations:
+        pending_invocation.status = "dismissed"
+        pending_invocation.completed_at = datetime.utcnow()
+        pending_invocation.error = None
+        payload = dict(pending_invocation.result or {}) if isinstance(pending_invocation.result, dict) else {"success": True}
+        payload["cards"] = _update_result_card_status(payload.get("cards"), next_status="dismissed")
+        payload["success"] = True
+        payload.setdefault("data", {})
+        pending_invocation.result = _json_safe(payload)
+        cancelled_count += 1
+
+    return {
+        "success": True,
+        "data": {"cancelled": {"provider": provider, "count": cancelled_count}},
+        "uiActions": [
+            _refresh("integrations", "setup"),
+            _toast("success", f"Cancelled pending {provider.title()} connection flow."),
+        ],
     }
 
 
@@ -2451,6 +3270,94 @@ async def _handle_set_default_ops_domain(
     }
 
 
+async def _persist_user_metadata(current_user: dict[str, Any], metadata: dict[str, Any]) -> None:
+    auth_service = AuthService()
+    admin = getattr(getattr(auth_service.supabase, "auth", None), "admin", None)
+    update_fn = getattr(admin, "update_user_by_id", None)
+    if not callable(update_fn):
+        return
+    raw_user_id = str(current_user.get("id") or "").strip()
+    if not raw_user_id:
+        return
+    try:
+        update_fn(raw_user_id, {"user_metadata": metadata})
+    except TypeError:
+        update_fn(raw_user_id, {"data": metadata})
+
+
+async def _handle_set_onboarding_goal(
+    *,
+    args: dict[str, Any],
+    current_user: dict[str, Any],
+    invocation: CapabilityInvocation,
+    **_: Any,
+) -> dict[str, Any]:
+    goal = str(args.get("goal") or "").strip().lower()
+    if not goal:
+        raise CapabilityExecutionError("goal is required", status_code=422)
+    await _persist_user_metadata(current_user, {
+        "onboarding_goal": goal,
+        "stimulir_onboarding_goal": goal,
+        "stimulir_onboarding_stage": "goal_selected",
+    })
+    return {
+        "success": True,
+        "data": {"goal": goal},
+        "cards": [_onboarding_goal_card(goal=goal, invocation_id=invocation.id)],
+        "uiActions": [_toast("success", "Onboarding goal saved.")],
+    }
+
+
+async def _handle_get_first_task_launcher(
+    *,
+    args: dict[str, Any],
+    invocation: CapabilityInvocation,
+    **_: Any,
+) -> dict[str, Any]:
+    goal = str(args.get("goal") or "").strip().lower() or None
+    suggestions = [
+        {"label": "Show unpaid invoices", "prompt": "Show me unpaid invoices for this workspace", "description": "Find what needs chasing first."},
+        {"label": "Draft a chase email", "prompt": "Draft a message to chase my latest unpaid invoice", "description": "Create a ready-to-send follow-up."},
+        {"label": "Summarize cash position", "prompt": "Summarize my current cash position", "description": "Get a quick finance snapshot."},
+    ]
+    if goal == "reporting_insights":
+        suggestions = [
+            {"label": "Summarize cash position", "prompt": "Summarize my current cash position", "description": "Get a concise cash outlook."},
+            {"label": "Build a reporting summary", "prompt": "Build a reporting summary for this workspace", "description": "See the main drivers this month."},
+            {"label": "Show unpaid invoices", "prompt": "Show me unpaid invoices for this workspace", "description": "Check what is still outstanding."},
+        ]
+    return {
+        "success": True,
+        "data": {"suggestions": suggestions},
+        "cards": [_first_task_launcher_card(goal=goal, suggestions=suggestions, invocation_id=invocation.id)],
+    }
+
+
+async def _handle_get_subscription_nudge(
+    *,
+    args: dict[str, Any],
+    invocation: CapabilityInvocation,
+    **_: Any,
+) -> dict[str, Any]:
+    tier = str(args.get("tier") or "free").strip().lower() or "free"
+    usage_remaining = int(args.get("usageRemaining") or 0)
+    limit_reached = bool(args.get("limitReached"))
+    if limit_reached:
+        title = "Free limit reached"
+        description = "You’ve reached the current free usage limit. Upgrade to keep onboarding momentum and continue running workflows."
+    elif usage_remaining > 0 and usage_remaining <= 20:
+        title = "Free usage running low"
+        description = f"You have about {usage_remaining} credits left. Upgrade when you want more room for live workflows."
+    else:
+        title = "Free tier active"
+        description = "You’re on Free. Use this workspace to reach first value, then upgrade when you need more automation or capacity."
+    return {
+        "success": True,
+        "data": {"tier": tier, "usageRemaining": usage_remaining, "limitReached": limit_reached},
+        "cards": [_subscription_nudge_card(tier=tier, title=title, description=description, invocation_id=invocation.id, limit_reached=limit_reached)],
+    }
+
+
 async def _handle_navigate_to_task(
     *,
     scope: dict[str, Any],
@@ -2751,6 +3658,101 @@ async def _handle_clear_notifications(
     }
 
 
+# -- Read-path query handlers (stubs) ----------------------------------------
+
+
+async def _handle_list_growth_signals(
+    *,
+    db: AsyncSession,
+    scope: dict[str, Any],
+    args: dict[str, Any],
+    authorized_scope: BusinessScope | None,
+    **_: Any,
+) -> dict[str, Any]:
+    """List growth signals -- stub handler."""
+    # TODO: Wire to growth API query logic
+    return {"success": True, "data": {"signals": [], "count": 0}}
+
+
+async def _handle_get_growth_signal(
+    *,
+    db: AsyncSession,
+    args: dict[str, Any],
+    authorized_scope: BusinessScope | None,
+    **_: Any,
+) -> dict[str, Any]:
+    """Fetch a single growth signal -- stub handler."""
+    signal_id = str(args.get("signalId") or "").strip()
+    if not signal_id:
+        raise CapabilityExecutionError("signalId is required", status_code=422)
+    # TODO: Wire to growth API query logic
+    return {"success": True, "data": {"signal": {}}}
+
+
+async def _handle_list_growth_leads(
+    *,
+    db: AsyncSession,
+    scope: dict[str, Any],
+    args: dict[str, Any],
+    authorized_scope: BusinessScope | None,
+    **_: Any,
+) -> dict[str, Any]:
+    """List growth leads -- stub handler."""
+    # TODO: Wire to growth API query logic
+    return {"success": True, "data": {"leads": [], "count": 0}}
+
+
+async def _handle_get_growth_lead(
+    *,
+    db: AsyncSession,
+    args: dict[str, Any],
+    authorized_scope: BusinessScope | None,
+    **_: Any,
+) -> dict[str, Any]:
+    """Fetch a single growth lead -- stub handler."""
+    lead_id = str(args.get("leadId") or "").strip()
+    if not lead_id:
+        raise CapabilityExecutionError("leadId is required", status_code=422)
+    # TODO: Wire to growth API query logic
+    return {"success": True, "data": {"lead": {}}}
+
+
+async def _handle_list_business_profiles(
+    *,
+    db: AsyncSession,
+    current_user: dict[str, Any],
+    **_: Any,
+) -> dict[str, Any]:
+    """List business profiles the current user belongs to -- stub handler."""
+    # TODO: Wire to business_profiles API query logic
+    return {"success": True, "data": {"profiles": []}}
+
+
+async def _handle_get_billing_status(
+    *,
+    db: AsyncSession,
+    scope: dict[str, Any],
+    authorized_scope: BusinessScope | None,
+    **_: Any,
+) -> dict[str, Any]:
+    """Get billing status -- stub handler."""
+    # TODO: Wire to billing API query logic
+    return {"success": True, "data": {"billing": {}}}
+
+
+async def _handle_get_dashboard_summary(
+    *,
+    db: AsyncSession,
+    scope: dict[str, Any],
+    args: dict[str, Any],
+    authorized_scope: BusinessScope | None,
+    **_: Any,
+) -> dict[str, Any]:
+    """Get dashboard summary -- stub handler."""
+    # TODO: Wire to task aggregation query logic
+    return {"success": True, "data": {"summary": {}}}
+
+
 CAPABILITY_HANDLERS: dict[str, CapabilityHandler] = {
     "list_tasks": _handle_list_tasks,
     "get_task": _handle_get_task,
@@ -2770,6 +3772,7 @@ CAPABILITY_HANDLERS: dict[str, CapabilityHandler] = {
     "get_mail_oauth_status": _handle_get_mail_oauth_status,
     "connect_integration": _handle_connect_integration,
     "disconnect_integration": _handle_disconnect_integration,
+    "cancel_connect_integration": _handle_cancel_connect_integration,
     "resync_integration": _handle_resync_integration,
     "update_integration_settings": _handle_update_integration_settings,
     "renew_integration_consent": _handle_renew_integration_consent,
@@ -2781,6 +3784,9 @@ CAPABILITY_HANDLERS: dict[str, CapabilityHandler] = {
     "cancel_plan": _handle_cancel_plan,
     "open_billing_portal": _handle_open_billing_portal,
     "set_default_ops_domain": _handle_set_default_ops_domain,
+    "set_onboarding_goal": _handle_set_onboarding_goal,
+    "get_first_task_launcher": _handle_get_first_task_launcher,
+    "get_subscription_nudge": _handle_get_subscription_nudge,
     "update_growth_signal": _handle_update_growth_signal,
     "qualify_growth_signal": _handle_qualify_growth_signal,
     "dismiss_growth_signal": _handle_dismiss_growth_signal,
@@ -2800,6 +3806,13 @@ CAPABILITY_HANDLERS: dict[str, CapabilityHandler] = {
     "mark_all_notifications_read": _handle_mark_all_notifications_read,
     "delete_notification": _handle_delete_notification,
     "clear_notifications": _handle_clear_notifications,
+    "list_growth_signals": _handle_list_growth_signals,
+    "get_growth_signal": _handle_get_growth_signal,
+    "list_growth_leads": _handle_list_growth_leads,
+    "get_growth_lead": _handle_get_growth_lead,
+    "list_business_profiles": _handle_list_business_profiles,
+    "get_billing_status": _handle_get_billing_status,
+    "get_dashboard_summary": _handle_get_dashboard_summary,
 }
 
 
@@ -2819,17 +3832,22 @@ async def execute_capability(
     normalized_scope = _normalize_scope(scope)
     normalized_args = dict(args or {})
 
-    invocation = existing_invocation or await _create_invocation(
-        db=db,
-        current_user=current_user,
-        capability_key=definition.key,
-        scope=normalized_scope,
-        args=normalized_args,
-    )
+    # Skip invocation record for capabilities with audit_level="none" to avoid
+    # DB bloat from high-frequency polling (e.g., get_notification_unread_count).
+    skip_audit = definition.audit_level == "none" and existing_invocation is None
+    if skip_audit:
+        invocation = None
+    else:
+        invocation = existing_invocation or await _create_invocation(
+            db=db,
+            current_user=current_user,
+            capability_key=definition.key,
+            scope=normalized_scope,
+            args=normalized_args,
+        )
 
     if definition.requires_confirmation and not confirmed:
-        title = definition.title
-        message = f"{definition.title} requires explicit confirmation before execution."
+        title, message = _confirmation_copy(definition, normalized_args)
         agent_action = _build_agent_action(
             capability_key=definition.key,
             title=title,
@@ -2855,8 +3873,20 @@ async def execute_capability(
                 "title": title,
                 "message": message,
             },
-            "cards": [_pending_confirmation_card(invocation_id=invocation.id, title=title, message=message)],
+            "cards": [
+                _integration_disconnect_card(
+                    invocation_id=invocation.id,
+                    provider=str(normalized_args.get("provider") or "").strip().lower(),
+                    business_profile_id=str(normalized_scope.get("businessProfileId") or "").strip() or None,
+                    title=title,
+                    message=message,
+                    operation="cancel_pending_connect" if definition.key == "cancel_connect_integration" else "disconnect",
+                )
+                if definition.key in {"disconnect_integration", "cancel_connect_integration"}
+                else _pending_confirmation_card(invocation_id=invocation.id, title=title, message=message)
+            ],
         })
+        invocation.result = _json_safe(_enrich_result_cards(invocation.result, invocation=invocation, ui_state=dict(invocation.ui_state or {})))
         await db.flush()
         return invocation, invocation.result
 
@@ -2887,31 +3917,55 @@ async def execute_capability(
             invocation=invocation,
         )
     except CapabilityExecutionError as exc:
-        invocation.status = "failed"
-        invocation.error = exc.message
-        invocation.result = _json_safe({"success": False, "error": exc.message})
-        invocation.completed_at = datetime.utcnow()
-        await db.flush()
+        if invocation is not None:
+            invocation.status = "failed"
+            invocation.error = exc.message
+            invocation.result = _json_safe({"success": False, "error": exc.message})
+            invocation.completed_at = datetime.utcnow()
+            await db.flush()
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
     except HTTPException as exc:
-        invocation.status = "failed"
-        invocation.error = str(exc.detail)
-        invocation.result = _json_safe({"success": False, "error": str(exc.detail)})
-        invocation.completed_at = datetime.utcnow()
-        await db.flush()
+        if invocation is not None:
+            invocation.status = "failed"
+            invocation.error = str(exc.detail)
+            invocation.result = _json_safe({"success": False, "error": str(exc.detail)})
+            invocation.completed_at = datetime.utcnow()
+            await db.flush()
         raise
     except Exception as exc:
-        invocation.status = "failed"
-        invocation.error = str(exc)
-        invocation.result = _json_safe({"success": False, "error": str(exc)})
-        invocation.completed_at = datetime.utcnow()
-        await db.flush()
+        if invocation is not None:
+            invocation.status = "failed"
+            invocation.error = str(exc)
+            invocation.result = _json_safe({"success": False, "error": str(exc)})
+            invocation.completed_at = datetime.utcnow()
+            await db.flush()
         raise
 
-    invocation.status = "completed"
     result = _json_safe(result)
+
+    if invocation is None:
+        # No audit record — return a lightweight stub invocation for the API response
+        stub = CapabilityInvocation(
+            id=uuid4(),
+            capability_key=definition.key,
+            scope=normalized_scope,
+            args=normalized_args,
+            status="completed",
+            result=result,
+            completed_at=datetime.utcnow(),
+            created_at=datetime.utcnow(),
+            updated_at=datetime.utcnow(),
+        )
+        return stub, result
+
+    result = _enrich_result_cards(result, invocation=invocation, ui_state=dict(invocation.ui_state or {}))
+    if _result_has_pending_cards(result):
+        invocation.status = "running"
+        invocation.completed_at = None
+    else:
+        invocation.status = "completed"
+        invocation.completed_at = datetime.utcnow()
     invocation.result = result
-    invocation.completed_at = datetime.utcnow()
 
     agent_action_id = str((invocation.ui_state or {}).get("agent_action_id") or "").strip()
     if agent_action_id:
@@ -2944,6 +3998,8 @@ async def confirm_capability(
         raise HTTPException(status_code=404, detail="Capability invocation not found")
     if invocation.status != "pending_confirmation":
         raise HTTPException(status_code=409, detail="Capability invocation is not awaiting confirmation")
+    # Track chain step progression
+    invocation.step_number = (invocation.step_number or 0) + 1
     return await execute_capability(
         db=db,
         request=request,
@@ -2962,8 +4018,10 @@ async def handle_ui_event(
     db: AsyncSession,
     current_user: dict[str, Any],
     invocation_id: UUID,
-    event_type: str,
+    event_type: ExtAppEventType | str,
     card_id: str | None,
+    action_id: str | None,
+    instance_id: str | None,
     payload: dict[str, Any] | None,
 ) -> tuple[CapabilityInvocation, dict[str, Any]]:
     result = await db.execute(select(CapabilityInvocation).where(CapabilityInvocation.id == invocation_id))
@@ -2971,12 +4029,17 @@ async def handle_ui_event(
     if invocation is None:
         raise HTTPException(status_code=404, detail="Capability invocation not found")
 
+    # Track chain step progression
+    invocation.step_number = (invocation.step_number or 0) + 1
+
     ui_state = dict(invocation.ui_state or {})
     events = list(ui_state.get("events") or [])
     events.append(
         {
             "type": str(event_type or "").strip() or "unknown",
             "cardId": str(card_id or "").strip() or None,
+            "actionId": str(action_id or "").strip() or None,
+            "instanceId": str(instance_id or "").strip() or None,
             "payload": payload or {},
             "at": datetime.utcnow().isoformat(),
             "userId": str(current_user.get("id") or "").strip() or None,
@@ -2987,9 +4050,51 @@ async def handle_ui_event(
 
     normalized_event = str(event_type or "").strip().lower()
     result_payload = _json_safe(invocation.result) if isinstance(invocation.result, dict) else {"success": True}
+    tracked_card_id = str(card_id or "").strip() or None
+    ui_state_ext_apps = dict(ui_state.get("ext_apps") or {}) if isinstance(ui_state.get("ext_apps"), dict) else {}
+    if tracked_card_id and normalized_event in {"initialize", "input", "change", "select", "submit", "step", "resume", "retry"}:
+        ext_app_state = dict(ui_state_ext_apps.get(tracked_card_id) or {})
+        ext_app_values = dict(ext_app_state.get("values") or {})
+        event_payload = dict(payload or {})
+        if isinstance(event_payload.get("values"), dict):
+            ext_app_values.update(event_payload.get("values") or {})
+        field_id = str(event_payload.get("fieldId") or event_payload.get("field") or "").strip()
+        if field_id and "value" in event_payload:
+            ext_app_values[field_id] = event_payload.get("value")
+        ext_app_state.update(
+            {
+                "values": ext_app_values,
+                "lastEventType": normalized_event,
+                "lastActionId": str(action_id or "").strip() or None,
+                "instanceId": str(instance_id or "").strip() or None,
+                "updatedAt": datetime.utcnow().isoformat(),
+            }
+        )
+        ui_state_ext_apps[tracked_card_id] = ext_app_state
+        ui_state["ext_apps"] = ui_state_ext_apps
+        invocation.ui_state = ui_state
+        result_payload = {
+            **result_payload,
+            "cards": _update_result_card_payload(
+                result_payload.get("cards"),
+                card_id=tracked_card_id,
+                updater=lambda card: _apply_ext_app_event_to_card(
+                    card,
+                    event_type=normalized_event,
+                    action_id=action_id,
+                    instance_id=instance_id,
+                    payload=payload,
+                ),
+            ),
+        }
     if normalized_event == "dismiss":
         invocation.status = "dismissed"
         invocation.completed_at = datetime.utcnow()
+        result_payload = {
+            **result_payload,
+            "cards": _update_result_card_status(result_payload.get("cards"), next_status="dismissed", card_id=card_id),
+        }
+        invocation.result = _json_safe(result_payload)
         agent_action_id = str(ui_state.get("agent_action_id") or "").strip()
         if agent_action_id:
             try:
@@ -3007,12 +4112,31 @@ async def handle_ui_event(
     if normalized_event == "oauth_callback" and payload:
         status = str(payload.get("status") or "").strip().lower()
         if status == "success":
+            updated_cards = _update_result_card_status(
+                result_payload.get("cards"),
+                next_status="complete",
+                card_id=card_id,
+            )
             invocation.status = "completed"
+            invocation.error = None
             invocation.completed_at = datetime.utcnow()
             result_payload = {
+                **result_payload,
                 "success": True,
-                "data": dict(result_payload.get("data") or {}),
-                "cards": [],
+                "data": {
+                    **dict(result_payload.get("data") or {}),
+                    "oauth": {
+                        key: value
+                        for key, value in {
+                            "provider": payload.get("provider"),
+                            "source": payload.get("source"),
+                            "businessProfileId": payload.get("businessProfileId") or payload.get("business_profile_id"),
+                            "connectionId": payload.get("connectionId") or payload.get("connection_id"),
+                        }.items()
+                        if value not in (None, "")
+                    },
+                },
+                "cards": updated_cards,
                 "uiActions": [
                     _refresh("integrations", "setup"),
                     _toast("success", "OAuth flow completed."),
@@ -3020,17 +4144,36 @@ async def handle_ui_event(
             }
             invocation.result = _json_safe(result_payload)
         elif status == "error":
-            invocation.status = "failed"
-            invocation.completed_at = datetime.utcnow()
-            error_message = str(payload.get("error") or "OAuth failed").strip() or "OAuth failed"
-            result_payload = {
-                "success": False,
-                "error": error_message,
-                "cards": [],
-                "uiActions": [_toast("error", error_message)],
-            }
-            invocation.result = _json_safe(result_payload)
+            if str(invocation.status or "").strip().lower() == "completed":
+                invocation.error = None
+                result_payload = {
+                    **result_payload,
+                    "success": True,
+                    "error": None,
+                    "uiActions": [],
+                }
+                invocation.result = _json_safe(result_payload)
+            else:
+                updated_cards = _update_result_card_status(
+                    result_payload.get("cards"),
+                    next_status="failed",
+                    card_id=card_id,
+                )
+                invocation.status = "failed"
+                invocation.completed_at = datetime.utcnow()
+                error_message = str(payload.get("error") or "OAuth failed").strip() or "OAuth failed"
+                invocation.error = error_message
+                result_payload = {
+                    **result_payload,
+                    "success": False,
+                    "error": error_message,
+                    "cards": updated_cards,
+                    "uiActions": [_toast("error", error_message)],
+                }
+                invocation.result = _json_safe(result_payload)
 
+    result_payload = _enrich_result_cards(result_payload, invocation=invocation, ui_state=dict(invocation.ui_state or {}))
+    invocation.result = _json_safe(result_payload)
     await db.flush()
     if not isinstance(invocation.result, dict):
         invocation.result = _json_safe(result_payload)

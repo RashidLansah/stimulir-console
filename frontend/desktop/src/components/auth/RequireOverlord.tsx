@@ -19,9 +19,8 @@ export function RequireOverlord({ children }: { children: ReactNode }) {
   }
 
   if (!(user as any).is_superadmin) {
-    return <Navigate to="/ops/finance" replace />;
+    return <Navigate to="/" replace />;
   }
 
   return children;
 }
-

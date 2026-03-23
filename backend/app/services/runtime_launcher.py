@@ -64,6 +64,8 @@ class RuntimeTasks:
     bookkeeper_worker_task: Optional[asyncio.Task] = None
     bookkeeper_watchdog_task: Optional[asyncio.Task] = None
     notification_dispatcher_task: Optional[asyncio.Task] = None
+    memory_projection_dispatcher_task: Optional[asyncio.Task] = None
+    finance_memory_scheduler_task: Optional[asyncio.Task] = None
     signup_onboarding_task: Optional[asyncio.Task] = None
     linear_ingestion_task: Optional[asyncio.Task] = None
     ops_outbox_task: Optional[asyncio.Task] = None
@@ -80,6 +82,8 @@ class RuntimeTasks:
             self.bookkeeper_worker_task,
             self.bookkeeper_watchdog_task,
             self.notification_dispatcher_task,
+            self.memory_projection_dispatcher_task,
+            self.finance_memory_scheduler_task,
             self.signup_onboarding_task,
             self.linear_ingestion_task,
             self.ops_outbox_task,
@@ -224,6 +228,18 @@ async def start_runtime_tasks(app_role: str) -> RuntimeTasks:
 
         tasks.notification_dispatcher_task = asyncio.create_task(start_notification_dispatcher())
         logger.info("Started notification dispatcher")
+
+    if run_scheduler and getattr(settings, "MEMORY_PROJECTION_DISPATCHER_ENABLED", False):
+        from app.services.memory_projection_dispatcher import start_memory_projection_dispatcher
+
+        tasks.memory_projection_dispatcher_task = asyncio.create_task(start_memory_projection_dispatcher())
+        logger.info("Started memory projection dispatcher")
+
+    if run_scheduler and getattr(settings, "FINANCE_MEMORY_SCHEDULER_ENABLED", False):
+        from app.services.finance_memory_scheduler import start_finance_memory_scheduler
+
+        tasks.finance_memory_scheduler_task = asyncio.create_task(start_finance_memory_scheduler())
+        logger.info("Started finance memory scheduler")
 
     if run_scheduler and getattr(settings, "SIGNUP_ONBOARDING_SCHEDULER_ENABLED", False):
         from app.services.signup_onboarding_scheduler import start_signup_onboarding_scheduler

@@ -119,7 +119,7 @@ import type { PendingBrowserContextRequest } from '../lib/api';
 type Navigation = NativeStackNavigationProp<MoreStackParamList, 'ManageProfiles'>;
 type ScreenRoute = RouteProp<MoreStackParamList, 'ManageProfiles'>;
 type EditorMode = 'create' | 'edit';
-type EditorTab = 'general' | 'team' | 'integrations' | 'vendors' | 'workflows' | 'patterns';
+type EditorTab = 'general' | 'team' | 'integrations' | 'workflows' | 'patterns';
 type ProfileViewTab = 'overview' | 'billing';
 type BusinessOpsProvider = 'attio' | 'stripe';
 type LedgerDrilldownKey =
@@ -175,18 +175,16 @@ const INDUSTRY_OPTIONS = [
 
 const COMPANY_SIZE_OPTIONS = ['1-10', '11-50', '51-200', '201-500', '500+'];
 
-const EDIT_TABS: Array<{ key: EditorTab; label: string; icon: 'building-2' | 'file-text' | 'settings' | 'trending-up' | 'link' | 'layers' }> = [
+const EDIT_TABS: Array<{ key: EditorTab; label: string; icon: 'building-2' | 'settings' | 'trending-up' | 'link' | 'layers' }> = [
   { key: 'general', label: 'General', icon: 'building-2' },
   { key: 'team', label: 'Team', icon: 'layers' },
   { key: 'integrations', label: 'Integrations', icon: 'link' },
-  { key: 'vendors', label: 'Vendors', icon: 'file-text' },
   { key: 'workflows', label: 'Workflows', icon: 'settings' },
   { key: 'patterns', label: 'Patterns', icon: 'trending-up' },
 ];
 
-const CREATE_TABS: Array<{ key: EditorTab; label: string; icon: 'building-2' | 'file-text' | 'settings' | 'trending-up' }> = [
+const CREATE_TABS: Array<{ key: EditorTab; label: string; icon: 'building-2' | 'settings' | 'trending-up' }> = [
   { key: 'general', label: 'General', icon: 'building-2' },
-  { key: 'vendors', label: 'Vendors', icon: 'file-text' },
   { key: 'workflows', label: 'Workflows', icon: 'settings' },
   { key: 'patterns', label: 'Patterns', icon: 'trending-up' },
 ];
@@ -253,37 +251,60 @@ const COMMUNICATION_PROVIDER_ORDER: CommunicationProvider[] = ['slack', 'teams',
 
 const COMMUNICATION_PROVIDER_META: Record<
   string,
-  { label: string; blurb: string; preview: boolean; sourceLabel: string }
+  {
+    label: string;
+    blurb: string;
+    preview: boolean;
+    sourceLabel: string;
+    setupHint?: string;
+    identityLabel?: string;
+    defaultIdentity?: string;
+  }
 > = {
   slack: {
     label: 'Slack',
     blurb: 'Workspace channels and DMs routed through the execution-engine gateway',
     preview: true,
     sourceLabel: 'source: agent-ping',
+    setupHint: 'Install the Slack app in the target workspace, then send the first DM or channel message to create a session.',
+    identityLabel: 'Stimulir bot',
+    defaultIdentity: 'Stimulir Slack bot',
   },
   teams: {
     label: 'Teams',
     blurb: 'Teams threads and DMs available for context requests and replies',
     preview: true,
     sourceLabel: 'source: agent-ping',
+    setupHint: 'Register the bot messaging endpoint, then send the first Teams message to create a session.',
+    identityLabel: 'Stimulir bot',
+    defaultIdentity: 'Stimulir Teams bot',
   },
   telegram: {
     label: 'Telegram',
-    blurb: 'Telegram conversations delivered into Stimulir through the communication gateway',
+    blurb: 'Bot-based Telegram conversations via @stimulirbot delivered into the execution-engine gateway',
     preview: true,
     sourceLabel: 'source: agent-ping',
+    setupHint: 'Set the bot token, keep the username at @stimulirbot, then have the customer send the first message to the bot.',
+    identityLabel: 'Stimulir username',
+    defaultIdentity: '@stimulirbot',
   },
   whatsapp: {
     label: 'WhatsApp',
-    blurb: 'WhatsApp business conversations handled by the execution-engine transport',
+    blurb: 'Linked-device WhatsApp number routed through the execution-engine transport',
     preview: true,
     sourceLabel: 'source: agent-ping',
+    setupHint: 'Link the Stimulir WhatsApp number via QR in the execution-engine before expecting inbound sessions.',
+    identityLabel: 'Stimulir number',
+    defaultIdentity: '+44 7704 809176',
   },
   discord: {
     label: 'Discord',
     blurb: 'Discord community threads and DMs delivered through the execution-engine gateway',
     preview: true,
     sourceLabel: 'source: agent-ping',
+    setupHint: 'Enable the Discord bot, then send the first DM or thread message to create a session.',
+    identityLabel: 'Stimulir bot',
+    defaultIdentity: 'Stimulir Discord bot',
   },
 };
 
@@ -295,6 +316,16 @@ function getCommunicationProviderMeta(provider: string) {
     blurb: 'Communication sessions delivered through the execution-engine gateway',
     preview: true,
     sourceLabel: 'source: agent-ping',
+    setupHint: 'Enable the provider and deliver the first inbound message to create a session.',
+    identityLabel: 'Stimulir identity',
+  };
+}
+
+function getCommunicationProviderIdentity(provider: string) {
+  const meta = getCommunicationProviderMeta(provider);
+  return {
+    label: meta.identityLabel || 'Stimulir identity',
+    value: meta.defaultIdentity || null,
   };
 }
 
@@ -927,8 +958,8 @@ export function ManageProfilesScreen() {
                   </View>
                   <View style={styles.statCell}>
                     <Icon name="tag" size={14} color={colors.mutedForeground} />
-                    <Text style={styles.statValue}>{Object.keys(profile.vendor_patterns || {}).length}</Text>
-                    <Text style={styles.statLabel}>Vendors</Text>
+                    <Text style={styles.statValue}>{activeIntegrations.length}</Text>
+                    <Text style={styles.statLabel}>Connected</Text>
                   </View>
                   <View style={styles.statCell}>
                     <Icon name="trending-up" size={14} color={colors.mutedForeground} />
@@ -1844,8 +1875,6 @@ function BusinessProfileEditorModal({
   const [loadingMembers, setLoadingMembers] = useState(false);
   const [inviteEmail, setInviteEmail] = useState('');
   const [inviteRole, setInviteRole] = useState<'owner' | 'accountant' | 'staff' | 'viewer'>('staff');
-  const [vendorDraft, setVendorDraft] = useState({ name: '', category: '' });
-  const [vendorPatterns, setVendorPatterns] = useState<Record<string, unknown>>({});
   const [approvalThreshold, setApprovalThreshold] = useState('1000');
   const [requiresApproval, setRequiresApproval] = useState(true);
   const [workflowApprovers, setWorkflowApprovers] = useState('');
@@ -1928,10 +1957,8 @@ function BusinessProfileEditorModal({
     setIndustry(profile?.industry || '');
     setCompanySize(String(profile?.metadata?.size || ''));
     setLocation(String(profile?.metadata?.location || ''));
-    setVendorPatterns((profile?.vendor_patterns as Record<string, unknown>) || {});
     setInviteEmail('');
     setInviteRole('staff');
-    setVendorDraft({ name: '', category: '' });
 
     const workflow = (profile?.approval_workflows as Record<string, unknown>) || {};
     const threshold = Number(workflow.threshold ?? 1000);
@@ -3795,7 +3822,7 @@ function BusinessProfileEditorModal({
           size: companySize || null,
           location: location || null,
         },
-        vendor_patterns: vendorPatterns,
+        vendor_patterns: ((profile?.vendor_patterns as Record<string, unknown>) || {}),
         approval_workflows: {
           ...((profile?.approval_workflows as Record<string, unknown>) || {}),
           threshold: Number(approvalThreshold || '0') || 0,
@@ -3850,22 +3877,6 @@ function BusinessProfileEditorModal({
     } finally {
       setSaving(false);
     }
-  };
-
-  const addVendorPatternEntry = () => {
-    const key = vendorDraft.name.trim();
-    const value = vendorDraft.category.trim();
-    if (!key || !value) return;
-    setVendorPatterns((prev) => ({ ...prev, [key]: value }));
-    setVendorDraft({ name: '', category: '' });
-  };
-
-  const removeVendorPatternEntry = (key: string) => {
-    setVendorPatterns((prev) => {
-      const next = { ...prev };
-      delete next[key];
-      return next;
-    });
   };
 
   const inviteMember = async () => {
@@ -4853,6 +4864,7 @@ function BusinessProfileEditorModal({
                       const isActiveInbox = communicationInbox?.provider === providerKey;
                       const latestUpdatedAt = latestSession?.updated_at ? new Date(latestSession.updated_at).toLocaleString() : null;
                       const latestRoute = String(((latestSession?.last_route || {}) as Record<string, unknown>).peer_id || latestSession?.session_key || '').trim();
+                      const identity = getCommunicationProviderIdentity(providerKey);
                       const statusLabel = !providerEnabled
                         ? 'Disabled'
                         : superadminOnly && !isOverlord
@@ -4896,8 +4908,15 @@ function BusinessProfileEditorModal({
                                 ) : null}
                               </View>
                               <Text style={styles.integrationProviderBlurb}>{meta.blurb}</Text>
+                              {identity.value ? (
+                                <Text style={styles.integrationProviderMetaLine}>
+                                  {identity.label}: {identity.value}
+                                </Text>
+                              ) : null}
                               {latestRoute ? (
                                 <Text style={styles.integrationProviderMetaLine}>Latest route: {latestRoute}</Text>
+                              ) : !providerEnabled ? null : meta.setupHint ? (
+                                <Text style={styles.integrationProviderMetaLine}>Next step: {meta.setupHint}</Text>
                               ) : null}
                             </View>
                           </View>
@@ -5146,66 +5165,6 @@ function BusinessProfileEditorModal({
                     )}
                   </View>
                 ) : null}
-              </>
-            ) : null}
-
-            {activeTab === 'vendors' ? (
-              <>
-                <View style={styles.inlineSection}>
-                  <Text style={styles.inlineSectionTitle}>Add Vendor Pattern</Text>
-                  <View style={styles.doubleFieldRow}>
-                    <View style={[styles.fieldGroup, styles.halfField]}>
-                      <Text style={styles.fieldLabel}>Vendor</Text>
-                      <TextInput
-                        value={vendorDraft.name}
-                        onChangeText={(value) => setVendorDraft((prev) => ({ ...prev, name: value }))}
-                        placeholder="Vendor name"
-                        placeholderTextColor={colors.mutedForeground}
-                        style={styles.input}
-                      />
-                    </View>
-                    <View style={[styles.fieldGroup, styles.halfField]}>
-                      <Text style={styles.fieldLabel}>Category</Text>
-                      <TextInput
-                        value={vendorDraft.category}
-                        onChangeText={(value) => setVendorDraft((prev) => ({ ...prev, category: value }))}
-                        placeholder="Category"
-                        placeholderTextColor={colors.mutedForeground}
-                        style={styles.input}
-                      />
-                    </View>
-                  </View>
-                  <TouchableOpacity
-                    style={[styles.saveBtn, (!vendorDraft.name.trim() || !vendorDraft.category.trim()) && styles.saveBtnDisabled]}
-                    onPress={addVendorPatternEntry}
-                    disabled={!vendorDraft.name.trim() || !vendorDraft.category.trim()}
-                  >
-                    <Icon name="plus" size={13} color={colors.primaryForeground} />
-                    <Text style={styles.saveText}>Add Pattern</Text>
-                  </TouchableOpacity>
-                </View>
-
-                <View style={styles.inlineSection}>
-                  <Text style={styles.inlineSectionTitle}>Vendor Patterns</Text>
-                  {Object.keys(vendorPatterns).length === 0 ? (
-                    <Text style={styles.tabPlaceholderBody}>No vendor patterns yet.</Text>
-                  ) : (
-                    Object.entries(vendorPatterns).map(([vendor, category]) => (
-                      <View key={vendor} style={styles.rowWithAction}>
-                        <View style={styles.rowWithActionText}>
-                          <Text style={styles.rowPrimaryText}>{vendor}</Text>
-                          <Text style={styles.rowSecondaryText}>{String(category)}</Text>
-                        </View>
-                        <TouchableOpacity
-                          style={styles.memberRemoveBtn}
-                          onPress={() => removeVendorPatternEntry(vendor)}
-                        >
-                          <Icon name="x" size={14} color={colors.mutedForeground} />
-                        </TouchableOpacity>
-                      </View>
-                    ))
-                  )}
-                </View>
               </>
             ) : null}
 

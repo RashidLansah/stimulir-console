@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import logging
 import urllib.parse
+from datetime import datetime
 from typing import Any
 from uuid import UUID
 
@@ -11,9 +13,11 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import deps
+from app.api.v1 import integrations as integrations_api
 from app.api.business_scope import resolve_authorized_business_scope
 from app.core.config import settings
 from app.core.database import get_db
+from app.models.capability_invocation import CapabilityInvocation
 from app.models.business_settings import BusinessSettings
 from app.models.integration import PlatformIntegrationSetting
 from app.models.user import User
@@ -21,6 +25,7 @@ from app.services.tool_endpoint_resolver import resolve_tool_base_url
 from app.services.tool_connection_state import sync_accounting_projection_from_tool_truth
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 PROVIDER_DEFAULTS: dict[str, dict[str, bool]] = {
     "xero": {"enabled": True, "superadmin_only": False},
@@ -28,6 +33,146 @@ PROVIDER_DEFAULTS: dict[str, dict[str, bool]] = {
     "free_agent": {"enabled": True, "superadmin_only": False},
 }
 
+
+def _callback_url(request: Request) -> str:
+    origin = (getattr(settings, "BACKEND_PUBLIC_ORIGIN", "") or "http://localhost:8000").rstrip("/")
+    path = request.url.path
+    query = request.url.query
+    return f"{origin}{path}?{query}" if query else f"{origin}{path}"
+
+
+def _query_param_value(value: str | None, key: str) -> str:
+    raw_value = str(value or "").strip()
+    if not raw_value:
+        return ""
+    try:
+        parsed = urllib.parse.urlparse(raw_value)
+        return str(urllib.parse.parse_qs(parsed.query).get(key, [""])[0] or "").strip()
+    except Exception:
+        return ""
+
+
+def _business_profile_id_from_invocation(invocation: CapabilityInvocation) -> str:
+    scope = invocation.scope if isinstance(invocation.scope, dict) else {}
+    args = invocation.args if isinstance(invocation.args, dict) else {}
+    return str(
+        scope.get("businessProfileId")
+        or scope.get("business_profile_id")
+        or args.get("business_profile_id")
+        or args.get("businessProfileId")
+        or ""
+    ).strip()
+
+
+def _update_invocation_cards(cards: Any, *, provider: str, next_status: str) -> list[dict[str, Any]]:
+    updated_cards: list[dict[str, Any]] = []
+    matched = False
+    normalized_provider = str(provider or "").strip().lower()
+    for item in cards or []:
+        if not isinstance(item, dict):
+            continue
+        next_card = dict(item)
+        if not matched and next_card.get("type") == "integration_connect":
+            payload_obj = next_card.get("payload")
+            payload: dict[str, Any] = dict(payload_obj) if isinstance(payload_obj, dict) else {}
+            card_provider = str(payload.get("provider") or "").strip().lower()
+            if not normalized_provider or not card_provider or card_provider == normalized_provider:
+                next_card["status"] = next_status
+                matched = True
+        updated_cards.append(next_card)
+    if not matched and len(updated_cards) == 1:
+        updated_cards[0]["status"] = next_status
+    return updated_cards
+
+
+async def _find_pending_invocation_by_oauth_state(
+    db: AsyncSession,
+    *,
+    provider: str,
+    oauth_state: str,
+) -> CapabilityInvocation | None:
+    normalized_state = str(oauth_state or "").strip()
+    normalized_provider = str(provider or "").strip().lower()
+    if not normalized_state or not normalized_provider:
+        return None
+
+    result = await db.execute(
+        select(CapabilityInvocation)
+        .where(
+            CapabilityInvocation.capability_key == "connect_integration",
+            CapabilityInvocation.status.in_(("pending", "running", "pending_confirmation")),
+            CapabilityInvocation.ui_state["oauthState"].astext == normalized_state,
+            CapabilityInvocation.args["provider"].astext == normalized_provider,
+        )
+        .order_by(CapabilityInvocation.created_at.desc())
+    )
+    return result.scalars().first()
+
+
+async def _finalize_invocation_from_oauth_callback(
+    db: AsyncSession,
+    *,
+    invocation: CapabilityInvocation,
+    provider: str,
+    success: bool,
+    source: str,
+    connection_id: str | None = None,
+    business_profile_id: str | None = None,
+    error: str | None = None,
+) -> None:
+    result_payload = invocation.result if isinstance(invocation.result, dict) else {}
+    next_status = "complete" if success else "failed"
+    updated_cards = _update_invocation_cards(result_payload.get("cards"), provider=provider, next_status=next_status)
+    effective_business_profile_id = str(business_profile_id or _business_profile_id_from_invocation(invocation) or "").strip()
+    oauth_payload = {
+        key: value
+        for key, value in {
+            "provider": provider,
+            "source": source,
+            "businessProfileId": effective_business_profile_id or None,
+            "connectionId": str(connection_id or "").strip() or None,
+        }.items()
+        if value not in (None, "")
+    }
+    invocation.status = "completed" if success else "failed"
+    invocation.completed_at = datetime.utcnow()
+    invocation.error = None if success else (str(error or "OAuth failed").strip() or "OAuth failed")
+    invocation.result = {
+        **result_payload,
+        "success": success,
+        "data": {
+            **dict(result_payload.get("data") or {}),
+            "oauth": oauth_payload,
+        },
+        "error": None if success else invocation.error,
+        "cards": updated_cards,
+        "uiActions": [
+            {"type": "refresh", "targets": ["integrations", "setup"]},
+            {
+                "type": "toast",
+                "tone": "success" if success else "error",
+                "message": "OAuth flow completed." if success else invocation.error,
+            },
+        ],
+    }
+
+    if success and effective_business_profile_id and invocation.created_by:
+        try:
+            await sync_accounting_projection_from_tool_truth(
+                db,
+                business_profile_id=UUID(effective_business_profile_id),
+                provider=provider,
+                owner_user_id=str(invocation.created_by),
+            )
+        except Exception:
+            logger.warning(
+                "Failed to sync accounting projection after OAuth callback provider=%s business_profile_id=%s invocation_id=%s",
+                provider,
+                effective_business_profile_id,
+                invocation.id,
+                exc_info=True,
+            )
+    await db.flush()
 
 def _internal_headers() -> dict[str, str]:
     if not settings.ACCOUNTINGCLI_INTERNAL_API_KEY:
@@ -52,7 +197,21 @@ async def _accountingcli_post(path: str, *, json_body: dict[str, Any], params: d
             params=params,
             json=json_body,
         )
-        resp.raise_for_status()
+        try:
+            resp.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            detail = ""
+            try:
+                payload = resp.json()
+                if isinstance(payload, dict):
+                    detail = str(payload.get("detail") or payload.get("error") or "").strip()
+            except Exception:
+                detail = ""
+            if not detail:
+                detail = str(resp.text or "").strip()
+            if detail:
+                raise HTTPException(status_code=resp.status_code, detail=detail) from exc
+            raise
         return resp.json()
 
 
@@ -187,23 +346,86 @@ async def authorize_url(
 
 
 @router.get("/oauth/callback/{provider}")
-async def callback(provider: str, request: Request):
-    callback_url = str(request.url)
+async def callback(
+    provider: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    callback_url = _callback_url(request)
+    oauth_state = _query_param_value(callback_url, "state")
+    invocation = await _find_pending_invocation_by_oauth_state(
+        db,
+        provider=provider,
+        oauth_state=oauth_state,
+    )
     try:
-        await _accountingcli_post(
+        out = await _accountingcli_post(
             f"/internal/oauth/{provider}/exchange",
             json_body={"callback_url": callback_url},
         )
+        business_profile_id = str(
+            out.get("business_profile_id")
+            or out.get("businessProfileId")
+            or (invocation and _business_profile_id_from_invocation(invocation))
+            or ""
+        ).strip()
+        connection_id = str(out.get("connection_id") or out.get("id") or "").strip()
+        if invocation is not None and business_profile_id and invocation.created_by:
+            owner_result = await db.execute(select(User).where(User.id == invocation.created_by))
+            owner = owner_result.scalar_one_or_none()
+            if owner is not None:
+                await integrations_api.handle_oauth_callback(
+                    provider=provider,
+                    connection_id=connection_id or f"tool_accounting:{provider}:{invocation.created_by}",
+                    business_profile_id=UUID(business_profile_id),
+                    req=request,
+                    db=db,
+                    current_user={
+                        "id": str(owner.id),
+                        "email": str(owner.email or "").strip(),
+                    },
+                )
+        if invocation is not None:
+            await _finalize_invocation_from_oauth_callback(
+                db,
+                invocation=invocation,
+                provider=provider,
+                success=True,
+                source="tool_accounting",
+                connection_id=connection_id or None,
+                business_profile_id=business_profile_id or None,
+            )
+            await db.commit()
         params = {
             "provider": provider,
             "status": "success",
+            "source": "tool_accounting",
         }
+        if isinstance(out, dict):
+            if business_profile_id:
+                params["business_profile_id"] = business_profile_id
+            if connection_id:
+                params["connection_id"] = connection_id
         q = urllib.parse.urlencode(params)
     except Exception as e:
+        if invocation is not None:
+            try:
+                await _finalize_invocation_from_oauth_callback(
+                    db,
+                    invocation=invocation,
+                    provider=provider,
+                    success=False,
+                    source="tool_accounting",
+                    error=str(e),
+                )
+                await db.commit()
+            except Exception:
+                await db.rollback()
         q = urllib.parse.urlencode(
             {
                 "provider": provider,
                 "status": "error",
+                "source": "tool_accounting",
                 "error": str(e),
             }
         )

@@ -11,8 +11,10 @@ export type AppAccessPhase =
 
 export type SetupStepType =
   | 'business_profile_confirm'
-  | 'plan_selection'
+  | 'onboarding_goal_select'
+  | 'free_tier_active'
   | 'integration_connect'
+  | 'first_task_launcher'
   | 'domain_preferences'
   | 'enter_workspace';
 
@@ -77,6 +79,20 @@ export function hasCompletedSetupCheckpoint(user: SyncedUser | null | undefined)
   );
 }
 
+export function getOnboardingGoal(user: SyncedUser | null | undefined): string | null {
+  const metadata = readUserMetadata(user);
+  return readNullableString(metadata.onboarding_goal) || readNullableString(metadata.stimulir_onboarding_goal);
+}
+
+export function hasCompletedFreeTierBootstrap(user: SyncedUser | null | undefined): boolean {
+  const metadata = readUserMetadata(user);
+  return Boolean(
+    readNullableString(metadata.signup_plan_selected_id) ||
+    readNullableString(metadata.stimulir_subscription_tier) ||
+    readNullableString(metadata.signup_plan_selected_at)
+  );
+}
+
 export function resolveAppAccessPhase(input: {
   user: SyncedUser | null | undefined;
   profiles: BusinessProfile[];
@@ -103,12 +119,13 @@ export function resolveAppAccessPhase(input: {
   }
 
   const hasAnyProfile = profiles.length > 0;
-  const hasPlan = hasCompletedPlanOnboarding(user) || !user.signup_requested_at;
+  const hasPlan = hasCompletedPlanOnboarding(user) || hasCompletedFreeTierBootstrap(user) || !user.signup_requested_at;
   const hasSetupDomain = hasExplicitDefaultOpsDomain(user);
   const completedSetup = hasCompletedSetupCheckpoint(user);
-  const legacyReady = hasNonDraftBusinessProfile(profiles) && hasPlan;
+  const hasGoal = Boolean(getOnboardingGoal(user));
+  const legacyReady = hasNonDraftBusinessProfile(profiles) && hasPlan && hasGoal;
 
-  if (legacyReady || (hasAnyProfile && hasPlan && hasSetupDomain && completedSetup)) {
+  if (legacyReady || (hasAnyProfile && hasPlan && hasGoal && hasSetupDomain && completedSetup)) {
     return 'ready';
   }
 

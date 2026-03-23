@@ -71,3 +71,41 @@ class AgentPingClient:
             )
             resp.raise_for_status()
             return resp.json()
+
+    async def get_channel_identities(self) -> Dict[str, Any]:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.get(
+                f"{self.base_url}/v1/channels/identities",
+                headers=self._headers(),
+            )
+            resp.raise_for_status()
+            return resp.json()
+
+    async def get_whatsapp_status(self) -> Dict[str, Any]:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.get(
+                f"{self.base_url}/v1/channels/whatsapp/status",
+                headers=self._headers(),
+            )
+            resp.raise_for_status()
+            return resp.json()
+
+    async def start_whatsapp_link(self, force: bool = False) -> Dict[str, Any]:
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            resp = await client.post(
+                f"{self.base_url}/v1/channels/whatsapp/link",
+                json={"force": force},
+                headers=self._headers(),
+            )
+            resp.raise_for_status()
+            return resp.json()
+
+    async def logout_whatsapp(self) -> Dict[str, Any]:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.post(
+                f"{self.base_url}/v1/channels/whatsapp/logout",
+                json={},
+                headers=self._headers(),
+            )
+            resp.raise_for_status()
+            return resp.json()

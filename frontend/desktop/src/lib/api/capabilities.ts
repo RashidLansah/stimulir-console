@@ -3,6 +3,80 @@ import apiClient from './client';
 export type CapabilityOpsDomain = 'finance_ops' | 'growth_ops' | 'engineering_ops';
 export type CapabilityMode = 'chat' | 'govern';
 export type CapabilityModeContext = 'workspace' | 'task' | 'swipe' | 'list' | 'board' | 'setup';
+export type ExtAppCardType =
+  | 'business_profile_confirm'
+  | 'free_tier_active'
+  | 'onboarding_goal_select'
+  | 'plan_selection'
+  | 'integration_connect'
+  | 'integration_disconnect'
+  | 'first_task_launcher'
+  | 'subscription_nudge'
+  | 'usage_limit_notice'
+  | 'domain_preferences'
+  | 'enter_workspace'
+  | 'pending_confirmation'
+  | 'task_detail_edit'
+  | 'batch_approval_summary'
+  | 'sync_status'
+  | 'worker_dispatch_progress';
+export type ExtAppCardStatus =
+  | 'pending'
+  | 'active'
+  | 'in_progress'
+  | 'awaiting_external'
+  | 'complete'
+  | 'failed'
+  | 'dismissed';
+export type ExtAppActionEventType =
+  | 'initialize'
+  | 'input'
+  | 'change'
+  | 'select'
+  | 'submit'
+  | 'step'
+  | 'resume'
+  | 'dismiss'
+  | 'retry'
+  | 'oauth_callback';
+
+export interface ExtAppFieldOption {
+  label: string;
+  value: string;
+  description?: string;
+}
+
+export interface ExtAppFieldDefinition {
+  id: string;
+  type: 'text' | 'textarea' | 'number' | 'select' | 'radio' | 'hidden';
+  label: string;
+  description?: string;
+  placeholder?: string;
+  value?: string | number | null;
+  required?: boolean;
+  disabled?: boolean;
+  options?: ExtAppFieldOption[];
+}
+
+export interface ExtAppSection {
+  id: string;
+  title?: string;
+  description?: string;
+  kind?: 'summary' | 'form' | 'status' | 'list' | 'table';
+  fields?: ExtAppFieldDefinition[];
+  items?: Array<{ label: string; value: string; tone?: 'default' | 'success' | 'warning' | 'error' }>;
+}
+
+export interface ExtAppAction {
+  id: string;
+  label: string;
+  kind: 'primary' | 'secondary' | 'destructive' | 'external';
+  eventType: ExtAppActionEventType;
+  payload?: Record<string, unknown>;
+  externalUrl?: string | null;
+  confirmText?: string | null;
+  disabled?: boolean;
+}
 
 export interface CapabilityFilters {
   statuses?: string[];
@@ -35,20 +109,26 @@ export interface CapabilityDefinition {
   extAppSupported: boolean;
   inputSchema: Record<string, unknown>;
   outputSchema: Record<string, unknown>;
+  version?: string;
+  deprecated?: boolean;
+  deprecatedMessage?: string;
 }
 
 export interface ExtAppCard {
   cardId: string;
-  type:
-    | 'business_profile_confirm'
-    | 'plan_selection'
-    | 'integration_connect'
-    | 'domain_preferences'
-    | 'enter_workspace'
-    | 'pending_confirmation';
-  status: 'pending' | 'in_progress' | 'complete' | 'failed' | 'dismissed';
+  type: ExtAppCardType;
+  status: ExtAppCardStatus;
   title: string;
+  subtitle?: string | null;
+  description?: string | null;
   payload: Record<string, unknown>;
+  version?: number | null;
+  instanceId?: string | null;
+  sections?: ExtAppSection[];
+  actions?: ExtAppAction[];
+  viewModel?: Record<string, unknown>;
+  serverState?: Record<string, unknown>;
+  clientState?: Record<string, unknown>;
   resumeToken?: string | null;
   requiresConfirmation?: boolean | null;
 }
@@ -75,22 +155,96 @@ export interface CapabilityResult {
   error?: string | null;
 }
 
+export interface DiagnosticCompleteness {
+  confidence: number;
+  hasPrimaryData: boolean;
+  hasSupportingContext: boolean;
+  hasAuthorization: boolean;
+  shouldAskUser: boolean;
+  missing: string[];
+  suggestions: string[];
+}
+
 export interface CapabilityExecuteResponse {
   invocationId: string;
+  chainId?: string | null;
+  parentInvocationId?: string | null;
   result: CapabilityResult;
+}
+
+export interface InvocationStatusResponse {
+  invocationId: string;
+  status: string;
+  capabilityKey: string;
+  updatedAt: string;
+  cards: ExtAppCard[];
+  result?: Record<string, any> | null;
 }
 
 export interface RuntimeExtAppCard extends ExtAppCard {
   invocationId: string;
   scope: CapabilityScope;
+  /** Chain identifier — cards sharing the same chainId form a multi-step sequence. */
+  chainId?: string | null;
 }
 
 export interface CapabilityUiEventRequest {
   invocationId: string;
   scope: CapabilityScope;
-  eventType: 'submit' | 'dismiss' | 'oauth_callback' | 'resume';
+  eventType: ExtAppActionEventType;
   cardId?: string | null;
+  actionId?: string | null;
+  instanceId?: string | null;
   payload?: Record<string, unknown>;
+}
+
+/**
+ * Full invocation record returned by the admin list endpoint.
+ * Mirrors the CapabilityInvocation model columns.
+ */
+export interface CapabilityInvocationRecord {
+  id: string;
+  capability_key: string;
+  scope: Record<string, any>;
+  args: Record<string, any>;
+  status: string;
+  result: Record<string, any>;
+  resume_token: string | null;
+  ui_state: Record<string, any>;
+  created_by: string | null;
+  confirmed_at: string | null;
+  completed_at: string | null;
+  error: string | null;
+  created_at: string;
+  updated_at: string;
+  parent_invocation_id: string | null;
+  chain_id: string | null;
+  step_number: number;
+}
+
+export interface ListInvocationsParams {
+  limit?: number;
+  offset?: number;
+  status?: string;
+  capability_key?: string;
+  chain_id?: string;
+}
+
+export interface ListInvocationsResponse {
+  invocations: CapabilityInvocationRecord[];
+  total: number;
+}
+
+/**
+ * A persisted session-card record returned by the session-cards endpoint.
+ * Each record corresponds to one capability invocation that produced ext-app cards.
+ */
+export interface SessionCardRecord {
+  invocationId: string;
+  capabilityKey: string;
+  status: string;
+  cards: ExtAppCard[];
+  createdAt: string;
 }
 
 export function toRuntimeExtAppCards(
@@ -102,6 +256,7 @@ export function toRuntimeExtAppCards(
     ...card,
     invocationId: response.invocationId,
     scope,
+    chainId: response.chainId ?? null,
   }));
 }
 
@@ -110,12 +265,31 @@ export function mergeRuntimeExtAppCards(
   incoming: RuntimeExtAppCard[],
 ): RuntimeExtAppCard[] {
   if (incoming.length === 0) return current;
+  const isTerminal = (status: RuntimeExtAppCard['status'] | undefined): boolean =>
+    status === 'complete' || status === 'failed' || status === 'dismissed';
   const merged = new Map<string, RuntimeExtAppCard>();
   for (const card of current) {
     merged.set(`${card.invocationId}:${card.cardId}`, card);
   }
   for (const card of incoming) {
-    merged.set(`${card.invocationId}:${card.cardId}`, card);
+    const key = `${card.invocationId}:${card.cardId}`;
+    const existing = merged.get(key);
+    if (!existing) {
+      merged.set(key, card);
+      continue;
+    }
+    if (isTerminal(existing.status) && !isTerminal(card.status)) {
+      merged.set(key, {
+        ...card,
+        ...existing,
+        payload: { ...(card.payload || {}), ...(existing.payload || {}) },
+        viewModel: { ...(card.viewModel || {}), ...(existing.viewModel || {}) },
+        serverState: { ...(card.serverState || {}), ...(existing.serverState || {}) },
+        clientState: { ...(card.clientState || {}), ...(existing.clientState || {}) },
+      });
+      continue;
+    }
+    merged.set(key, card);
   }
   return Array.from(merged.values());
 }
@@ -173,8 +347,43 @@ export const capabilitiesApi = {
       scope: cleanScope(payload.scope),
       eventType: payload.eventType,
       cardId: payload.cardId || undefined,
+      actionId: payload.actionId || undefined,
+      instanceId: payload.instanceId || undefined,
       payload: payload.payload || {},
     });
+    return response.data;
+  },
+
+  getInvocationStatus: async (invocationId: string): Promise<InvocationStatusResponse> => {
+    const response = await apiClient.get(`/api/v1/capabilities/invocations/${invocationId}/status`);
+    return response.data;
+  },
+
+  batchInvocationStatus: async (invocationIds: string[]): Promise<{ invocations: InvocationStatusResponse[] }> => {
+    const response = await apiClient.post('/api/v1/capabilities/invocations/batch-status', {
+      invocationIds,
+    });
+    return response.data;
+  },
+
+  /**
+   * Fetch persisted ext-app cards for a given chat session.
+   * Used to rehydrate cards after page refresh so they survive beyond in-memory state.
+   */
+  getSessionCards: async (sessionId: string): Promise<{ records: SessionCardRecord[] }> => {
+    const response = await apiClient.get('/api/v1/capabilities/session-cards', {
+      params: { sessionId },
+    });
+    return response.data;
+  },
+
+  /**
+   * Admin: list capability invocations with filtering.
+   * NOTE: Requires a backend `GET /api/v1/admin/capability-invocations` endpoint
+   * that returns `{ invocations: [...], total: N }`.
+   */
+  listInvocations: async (params: ListInvocationsParams): Promise<ListInvocationsResponse> => {
+    const response = await apiClient.get('/api/v1/admin/capability-invocations', { params });
     return response.data;
   },
 };

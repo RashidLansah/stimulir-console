@@ -253,6 +253,17 @@ describe('ChatMessage', () => {
       expect(screen.getByText('Apple')).toBeTruthy();
       expect(screen.getByText('Supabase')).toBeTruthy();
     });
+
+    it('repairs collapsed pseudo-pipe tables that use standalone I separators', () => {
+      const content =
+        'Pending (5)\nI Vendor I Amount I Date I ---I---I---I Apple (LinkedIn Premium) I GBP 49.99 I 18 Mar 2026 I Supabase I GBP 18.56 I 18 Mar 2026 I';
+      const { container } = render(<ChatMessage message={makeMessage({ content })} />);
+      const table = container.querySelector('table');
+      expect(table).toBeTruthy();
+      expect(screen.getByText('Vendor')).toBeTruthy();
+      expect(screen.getByText('Apple (LinkedIn Premium)')).toBeTruthy();
+      expect(screen.getByText('Supabase')).toBeTruthy();
+    });
   });
 
   describe('artifact cards', () => {

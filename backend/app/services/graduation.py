@@ -596,10 +596,12 @@ async def graduate_to_reconciliation(
         existing_reconciliation.session_recording_url = bank_transaction_task.session_recording_url
         existing_reconciliation.session_recording_duration = bank_transaction_task.session_recording_duration
 
-        # Mark original as completed if not already
+        # Mark original as completed and soft-delete — the reconciliation task
+        # is the operator-facing record; the bank_transaction is a workflow artifact.
         if bank_transaction_task.status != TaskStatus.COMPLETED.value:
             bank_transaction_task.status = TaskStatus.COMPLETED.value
             bank_transaction_task.verified_at = datetime.utcnow()
+        bank_transaction_task.deleted_at = datetime.utcnow()
         _clear_stale_reauth_state(bank_transaction_task)
 
         # IMPORTANT: Always commit the reconciliation updates, even if the source task
@@ -730,9 +732,11 @@ async def graduate_to_reconciliation(
 
     db.add(reconciliation_task)
 
-    # Mark original bank_transaction as completed
+    # Mark original bank_transaction as completed and soft-delete — the
+    # reconciliation task is the operator-facing record.
     bank_transaction_task.status = TaskStatus.COMPLETED.value
     bank_transaction_task.verified_at = datetime.utcnow()
+    bank_transaction_task.deleted_at = datetime.utcnow()
     _clear_stale_reauth_state(bank_transaction_task)
 
     await db.commit()

@@ -5,14 +5,11 @@ import { Loader2, Mail } from 'lucide-react';
 import { publicAssetPath } from '@/lib/public-assets';
 import { cn } from '@/lib/utils';
 import { clearReturnTo, resolvePostAuthPath } from '@/lib/navigation/continuity';
-import { isChatFirstOnboardingEnabled } from '@/lib/flags';
 
 export function Login() {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [isSignUp, setIsSignUp] = useState(false);
-  const [isMagicLink, setIsMagicLink] = useState(false);
-  const [magicLinkSent, setMagicLinkSent] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [signupEmailSentTo, setSignupEmailSentTo] = useState<string | null>(null);
@@ -52,17 +49,16 @@ export function Login() {
     signInWithPassword,
     signUpWithPassword,
     signInWithGoogle,
-    signInWithMagicLink,
     user,
     loading,
   } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
-  const preferRootPostAuth = isChatFirstOnboardingEnabled();
-
+  // Chat mode is home — always prefer routing through IndexRouteRedirect (/)
+  // so post-auth landing is consistent across all domains.
   const from = useMemo(
-    () => resolvePostAuthPath(location.state, { preferRoot: preferRootPostAuth }),
-    [location.state, preferRootPostAuth]
+    () => resolvePostAuthPath(location.state, { preferRoot: true }),
+    [location.state]
   );
 
   useEffect(() => {
@@ -72,10 +68,8 @@ export function Login() {
     const shouldOpenSignup = signupParam === '1' || signupParam === 'true' || modeParam === 'signup';
     if (shouldOpenSignup) {
       setIsSignUp(true);
-      setIsMagicLink(false);
-      setMagicLinkSent(false);
-    }
-  }, [location.search]);
+      }
+    }, [location.search]);
 
   useEffect(() => {
     if (!loading && user) {
@@ -115,22 +109,6 @@ export function Login() {
     }
   };
 
-  const handleMagicLinkLogin = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setIsLoading(true);
-    setError(null);
-
-    try {
-      await signInWithMagicLink(email.trim());
-      setMagicLinkSent(true);
-    } catch (err: any) {
-      console.error('Magic link failed:', err);
-      setError(err.message || 'Failed to send magic link');
-    } finally {
-      setIsLoading(false);
-    }
-  };
-
   const handleGoogleLogin = async () => {
     setIsLoading(true);
     setError(null);
@@ -155,7 +133,7 @@ export function Login() {
             />
           <h1 className="text-2xl font-bold text-foreground">Stimulir Console</h1>
           <p className="text-muted-foreground text-sm mt-2">
-            {isSignUp ? 'Create your account' : 'Sign in to your workspace'}
+            {isSignUp ? 'Create your account and start on Free' : 'Sign in and jump straight into your workspace'}
           </p>
         </div>
 
@@ -183,7 +161,6 @@ export function Login() {
                 onClick={() => {
                   setSignupEmailSentTo(null);
                   setIsSignUp(false);
-                  setIsMagicLink(false);
                   setError(null);
                   setFullName('');
                 }}
@@ -201,26 +178,6 @@ export function Login() {
                 Use a different email
               </button>
             </div>
-          </div>
-        ) : magicLinkSent ? (
-          <div className="text-center space-y-4">
-            <div className="w-12 h-12 bg-green-100 rounded-full flex items-center justify-center mx-auto">
-              <Mail className="w-6 h-6 text-green-600" />
-            </div>
-            <h3 className="text-lg font-medium">Check your email</h3>
-            <p className="text-muted-foreground">
-              We've sent a magic link to <span className="font-medium text-foreground">{email}</span>.
-              Click the link to sign in.
-            </p>
-            <button
-              onClick={() => {
-                setMagicLinkSent(false);
-                setError(null);
-              }}
-              className="text-primary text-sm hover:underline mt-4"
-            >
-              Back to login
-            </button>
           </div>
         ) : (
           <>
@@ -253,6 +210,9 @@ export function Login() {
               )}
               Continue with Google
             </button>
+            <p className="mb-6 text-center text-xs text-muted-foreground">
+              Your workspace is created automatically. Start on the free tier and let the agent guide setup.
+            </p>
 
             <div className="relative mb-6">
               <div className="absolute inset-0 flex items-center">
@@ -263,7 +223,7 @@ export function Login() {
               </div>
             </div>
 
-            <form onSubmit={isMagicLink ? handleMagicLinkLogin : handlePasswordAuth} className="space-y-4">
+            <form onSubmit={handlePasswordAuth} className="space-y-4">
               {isSignUp && (
                 <div>
                   <label className="block text-sm font-medium text-foreground mb-1.5">
@@ -294,27 +254,25 @@ export function Login() {
                 />
               </div>
 
-	                {!isMagicLink && (
-                  <div>
-                    <label className="block text-sm font-medium text-foreground mb-1.5">
-                      Password
-                  </label>
-                  <input
-                    type="password"
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    className="w-full px-4 py-2.5 bg-background border border-border rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/50 transition-all"
-                    placeholder="••••••••"
-                    required
-                    minLength={6}
-                  />
-                  {isSignUp && (
-                    <p className="text-xs text-muted-foreground mt-1.5">
-                      Password must be at least 6 characters
-                    </p>
-                  )}
-                </div>
-              )}
+              <div>
+                <label className="block text-sm font-medium text-foreground mb-1.5">
+                  Password
+                </label>
+                <input
+                  type="password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  className="w-full px-4 py-2.5 bg-background border border-border rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/50 transition-all"
+                  placeholder="••••••••"
+                  required
+                  minLength={6}
+                />
+                {isSignUp && (
+                  <p className="text-xs text-muted-foreground mt-1.5">
+                    Password must be at least 6 characters
+                  </p>
+                )}
+              </div>
 
               {isSignUp && (
                 <>
@@ -385,10 +343,10 @@ export function Login() {
                 {isLoading ? (
                   <>
                     <Loader2 className="w-4 h-4 mr-2 animate-spin" />
-                    {isMagicLink ? 'Sending Link...' : (isSignUp ? 'Creating Account...' : 'Signing in...')}
+                    {isSignUp ? 'Creating Account...' : 'Signing in...'}
                   </>
                 ) : (
-                  isMagicLink ? 'Send Magic Link' : (isSignUp ? 'Create Account' : 'Sign In')
+                  isSignUp ? 'Create Account' : 'Sign In'
                 )}
               </button>
             </form>
@@ -397,7 +355,7 @@ export function Login() {
               <button
                 type="button"
                 onClick={() => {
-                  setIsMagicLink(!isMagicLink);
+                  setIsSignUp(!isSignUp);
                   setError(null);
                   setSignupEmailSentTo(null);
                   setFullName('');
@@ -405,28 +363,10 @@ export function Login() {
                   setSignupIndustry('');
                   setSignupJobRole('');
                 }}
-                className="text-sm text-primary hover:underline block"
+                className="text-sm text-muted-foreground hover:text-foreground block"
               >
-                {isMagicLink ? 'Sign in with password instead' : 'Sign in with magic link instead'}
+                {isSignUp ? 'Already have an account? Sign in' : "Don't have an account? Sign up"}
               </button>
-
-              {!isMagicLink && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setIsSignUp(!isSignUp);
-                    setError(null);
-                    setSignupEmailSentTo(null);
-                    setFullName('');
-                    setSignupBusinessName('');
-                    setSignupIndustry('');
-                    setSignupJobRole('');
-                  }}
-                  className="text-sm text-muted-foreground hover:text-foreground block"
-                >
-                  {isSignUp ? 'Already have an account? Sign in' : "Don't have an account? Sign up"}
-                </button>
-              )}
             </div>
           </>
         )}

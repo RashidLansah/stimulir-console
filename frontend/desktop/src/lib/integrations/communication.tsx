@@ -6,6 +6,17 @@ export interface CommunicationProviderMeta {
   blurb: string;
   preview: boolean;
   sourceLabel: string;
+  setupHint?: string;
+  identityLabel?: string;
+  defaultIdentity?: string;
+}
+
+export interface CommunicationConnectLink {
+  label: string;
+  url: string;
+  actionLabel: string;
+  description: string;
+  qrCaption: string;
 }
 
 export const COMMUNICATION_PROVIDER_ORDER: readonly CommunicationProvider[] = [
@@ -18,33 +29,48 @@ export const COMMUNICATION_PROVIDER_ORDER: readonly CommunicationProvider[] = [
 export const COMMUNICATION_PROVIDER_META: Record<string, CommunicationProviderMeta> = {
   slack: {
     label: 'Slack',
-    blurb: 'Workspace channel and DM conversations routed through the execution-engine gateway',
+    blurb: 'Slack channels and DMs routed through the execution-engine gateway',
     preview: true,
     sourceLabel: 'source: agent-ping',
+    setupHint: 'Install the Slack app in the target workspace, then bind the target channel or DM to this business.',
+    identityLabel: 'Slack username',
+    defaultIdentity: 'stimulir',
   },
   teams: {
     label: 'Teams',
-    blurb: 'Microsoft Teams threads and DMs captured for context requests and follow-up delivery',
+    blurb: 'Teams chats and threads routed through the execution-engine gateway',
     preview: true,
     sourceLabel: 'source: agent-ping',
+    setupHint: 'Register the Teams bot in the target tenant, then bind the target conversation to this business.',
+    identityLabel: 'Teams app',
+    defaultIdentity: 'stimulir',
   },
   telegram: {
     label: 'Telegram',
-    blurb: 'Telegram chat sessions available for inbound context prompts and outbound responses',
+    blurb: 'Telegram messages via @stimulirbot routed through the execution-engine gateway',
     preview: true,
     sourceLabel: 'source: agent-ping',
+    setupHint: 'Share the business-specific Telegram handoff link so the first customer message binds the chat to this business.',
+    identityLabel: 'Stimulir username',
+    defaultIdentity: '@stimulirbot',
   },
   whatsapp: {
     label: 'WhatsApp',
-    blurb: 'WhatsApp business conversations handled through the execution-engine communication gateway',
+    blurb: 'WhatsApp messages routed through the execution-engine gateway',
     preview: true,
     sourceLabel: 'source: agent-ping',
+    setupHint: 'Link the Stimulir WhatsApp number, then share the business-specific handoff link with the customer.',
+    identityLabel: 'Stimulir number',
+    defaultIdentity: '+44 7704 809176',
   },
   discord: {
     label: 'Discord',
     blurb: 'Discord community threads and direct conversations delivered through the execution-engine gateway',
     preview: true,
     sourceLabel: 'source: agent-ping',
+    setupHint: 'Enable the Discord bot, then send the first DM or thread message to create a session.',
+    identityLabel: 'Stimulir bot',
+    defaultIdentity: 'Stimulir Discord bot',
   },
 };
 
@@ -60,7 +86,130 @@ export function getCommunicationProviderMeta(provider: string): CommunicationPro
     blurb: 'Communication sessions delivered through the execution-engine gateway',
     preview: true,
     sourceLabel: 'source: agent-ping',
+    setupHint: 'Enable the provider and deliver the first inbound message to create a session.',
+    identityLabel: 'Stimulir identity',
   };
+}
+
+export function getCommunicationProviderIdentity(
+  provider: string,
+  options: {
+    runtimeIdentity?: {
+      label?: string | null;
+      value?: string | null;
+      linked_label?: string | null;
+      linked_value?: string | null;
+    } | null;
+    whatsAppBusinessNumber?: string | null;
+    whatsAppLinkedNumber?: string | null;
+  } = {}
+): {
+  label: string;
+  value: string | null;
+  linkedLabel: string | null;
+  linkedValue: string | null;
+} {
+  const meta = getCommunicationProviderMeta(provider);
+  const runtimeLabel = String(options.runtimeIdentity?.label || '').trim();
+  const runtimeValue = String(options.runtimeIdentity?.value || '').trim();
+  const runtimeLinkedLabel = String(options.runtimeIdentity?.linked_label || '').trim();
+  const runtimeLinkedValue = String(options.runtimeIdentity?.linked_value || '').trim();
+  const businessNumber = String(options.whatsAppBusinessNumber || '').trim();
+  const linkedNumber = String(options.whatsAppLinkedNumber || '').trim();
+  if (provider === 'whatsapp') {
+    return {
+      label: runtimeLabel || meta.identityLabel || 'Stimulir number',
+      value: businessNumber || runtimeValue || meta.defaultIdentity || null,
+      linkedLabel: linkedNumber ? 'Linked device' : runtimeLinkedLabel || null,
+      linkedValue: linkedNumber || runtimeLinkedValue || null,
+    };
+  }
+  return {
+    label: runtimeLabel || meta.identityLabel || 'Stimulir identity',
+    value: runtimeValue || meta.defaultIdentity || null,
+    linkedLabel: runtimeLinkedLabel || null,
+    linkedValue: runtimeLinkedValue || null,
+  };
+}
+
+export function buildCommunicationOnboardingToken(profileId?: string | null): string | null {
+  const raw = String(profileId || '').trim().toLowerCase();
+  if (!raw) return null;
+  const compact = raw.replace(/-/g, '');
+  if (!/^[0-9a-f]{32}$/.test(compact)) {
+    return null;
+  }
+  return `bp_${compact}`;
+}
+
+export function getCommunicationConnectLink(
+  provider: string,
+  options: {
+    profileId?: string | null;
+    profileName?: string | null;
+    telegramUsername?: string | null;
+    whatsAppBusinessNumber?: string | null;
+    slackInstallUrl?: string | null;
+    teamsInstallUrl?: string | null;
+  } = {}
+): CommunicationConnectLink | null {
+  const token = buildCommunicationOnboardingToken(options.profileId);
+  const profileName = String(options.profileName || '').trim();
+  if (provider === 'slack') {
+    const url = String(options.slackInstallUrl || '').trim();
+    if (!url) return null;
+    return {
+      label: 'Workspace install',
+      url,
+      actionLabel: 'Install Slack',
+      description:
+        'Open or scan this business-specific install link in the customer Slack workspace to add the Stimulir app.',
+      qrCaption: 'Slack install QR. Open this in the customer workspace browser to start the install flow.',
+    };
+  }
+  if (provider === 'teams') {
+    const url = String(options.teamsInstallUrl || '').trim();
+    if (!url) return null;
+    return {
+      label: 'Tenant install',
+      url,
+      actionLabel: 'Install Teams',
+      description:
+        'Open or scan this business-specific install link in the customer Teams tenant to add the Stimulir app.',
+      qrCaption: 'Teams install QR. Open this in the customer tenant to start the app install flow.',
+    };
+  }
+  if (provider === 'telegram') {
+    const username = String(options.telegramUsername || '').trim().replace(/^@/, '');
+    if (!username) return null;
+    const url = token
+      ? `https://t.me/${username}?start=${encodeURIComponent(token)}`
+      : `https://t.me/${username}`;
+    return {
+      label: 'Customer handoff',
+      url,
+      actionLabel: 'Open chat app',
+      description:
+        'Share this business-specific handoff link with the customer. Their first message binds the Telegram chat to this business.',
+      qrCaption: 'Customer-facing QR. Scanning this opens the business-specific Telegram chat entrypoint.',
+    };
+  }
+  if (provider === 'whatsapp') {
+    const digits = String(options.whatsAppBusinessNumber || '').replace(/[^\d]/g, '');
+    if (!digits) return null;
+    const seed = token
+      ? `Start ${profileName || 'workspace'} ${token}`
+      : `Start ${profileName || 'workspace'}`;
+    return {
+      label: 'Customer handoff',
+      url: `https://wa.me/${digits}?text=${encodeURIComponent(seed)}`,
+      actionLabel: 'Open chat app',
+      description:
+        'Share this business-specific handoff link with the customer. Their first message binds the WhatsApp chat to this business.',
+      qrCaption: 'Customer-facing QR. Scanning this opens the business-specific WhatsApp chat entrypoint.',
+    };
+  }
+  return null;
 }
 
 export function getOrderedCommunicationProviders(providers: Iterable<string>): CommunicationProvider[] {

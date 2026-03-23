@@ -48,6 +48,25 @@ async def test_prompt_assembly_includes_all_blocks_and_overlay(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_prompt_assembly_includes_surface_mode_contract_and_temporal_anchor(monkeypatch):
+    assembly = PromptAssembly(db=AsyncMock())
+
+    async def fake_load(key: str, variables, *, required: bool):
+        return f"content-for-{key}"
+
+    monkeypatch.setattr(assembly, "_load_block", fake_load)
+
+    prompt = await assembly.assemble(
+        domain="finance_ops",
+        variables={"persona_mode": "close_controller"},
+        runtime_context={"surface_mode": "govern", "month_key": "2026-03", "operation_type": "month_end_close"},
+    )
+
+    assert '<surface_mode_contract mode="govern">' in prompt
+    assert "temporal_anchor" in prompt
+
+
+@pytest.mark.asyncio
 async def test_prompt_assembly_raises_when_stream_formatting_contract_missing(monkeypatch):
     assembly = PromptAssembly(db=AsyncMock())
 

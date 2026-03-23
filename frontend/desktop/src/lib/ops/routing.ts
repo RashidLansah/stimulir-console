@@ -1,8 +1,10 @@
 import type { OnboardingOpsDomain } from '@/lib/onboarding';
 
 export type GovernViewMode = 'swipe' | 'list' | 'kanban';
+export type OpsPrimaryMode = 'chat' | 'govern';
 const LAST_GOVERN_VIEW_KEY_PREFIX = 'stimulir_last_govern_view:v1:';
 const LAST_CHAT_ROUTE_KEY_PREFIX = 'stimulir_last_chat_route:v1:';
+const LAST_PRIMARY_MODE_KEY_PREFIX = 'stimulir_last_primary_mode:v1:';
 
 function getLastGovernViewStorageKey(domain: OnboardingOpsDomain, businessProfileId?: string | null): string {
   return `${LAST_GOVERN_VIEW_KEY_PREFIX}${domain}:${String(businessProfileId || 'none').trim() || 'none'}`;
@@ -14,6 +16,14 @@ function getLastChatRouteStorageKey(
   monthKey?: string | null,
 ): string {
   return `${LAST_CHAT_ROUTE_KEY_PREFIX}${domain}:${String(businessProfileId || 'none').trim() || 'none'}:${String(monthKey || 'none').trim() || 'none'}`;
+}
+
+function getLastPrimaryModeStorageKey(
+  domain: OnboardingOpsDomain,
+  businessProfileId?: string | null,
+  monthKey?: string | null,
+): string {
+  return `${LAST_PRIMARY_MODE_KEY_PREFIX}${domain}:${String(businessProfileId || 'none').trim() || 'none'}:${String(monthKey || 'none').trim() || 'none'}`;
 }
 
 function sanitizeOpsChatPath(domain: OnboardingOpsDomain, path: unknown): string | null {
@@ -161,4 +171,78 @@ export function readLastOpsChatPath(
   }
 
   return null;
+}
+
+export function writeLastOpsPrimaryMode(
+  domain: OnboardingOpsDomain,
+  mode: OpsPrimaryMode,
+  businessProfileId?: string | null,
+  monthKey?: string | null,
+): void {
+  if (typeof window === 'undefined') return;
+  window.localStorage.setItem(
+    getLastPrimaryModeStorageKey(domain, businessProfileId, monthKey),
+    mode,
+  );
+}
+
+export function readLastOpsPrimaryMode(
+  domain: OnboardingOpsDomain,
+  businessProfileId?: string | null,
+  monthKey?: string | null,
+): OpsPrimaryMode | null {
+  if (typeof window === 'undefined') return null;
+
+  const normalizedProfileId = businessProfileId?.trim() || null;
+  const normalizedMonthKey = monthKey?.trim() || null;
+  const keysToTry = [
+    getLastPrimaryModeStorageKey(domain, normalizedProfileId, normalizedMonthKey),
+  ];
+
+  if (normalizedProfileId) {
+    keysToTry.push(getLastPrimaryModeStorageKey(domain, null, normalizedMonthKey));
+  }
+  if (normalizedMonthKey) {
+    keysToTry.push(getLastPrimaryModeStorageKey(domain, normalizedProfileId, null));
+  }
+  if (normalizedProfileId || normalizedMonthKey) {
+    keysToTry.push(getLastPrimaryModeStorageKey(domain, null, null));
+  }
+
+  for (const key of keysToTry) {
+    const value = window.localStorage.getItem(key);
+    if (value === 'chat' || value === 'govern') return value;
+  }
+
+  return null;
+}
+
+export function resolveLastOpsLaunchPath(
+  domain: OnboardingOpsDomain,
+  options?: {
+    businessProfileId?: string | null;
+    monthKey?: string | null;
+    chatSessionId?: string | null;
+    forcePrimaryMode?: OpsPrimaryMode;
+  },
+): string {
+  const businessProfileId = options?.businessProfileId ?? null;
+  const monthKey = options?.monthKey ?? null;
+  const lastPrimaryMode = options?.forcePrimaryMode ?? readLastOpsPrimaryMode(domain, businessProfileId, monthKey);
+
+  if (lastPrimaryMode === 'govern') {
+    const governMode =
+      readLastGovernViewMode(domain, businessProfileId) || getDefaultGovernViewMode(domain);
+    return getOpsGovernPath(domain, governMode, { monthKey: monthKey || undefined });
+  }
+
+  if (lastPrimaryMode === 'chat') {
+    const lastChatPath = readLastOpsChatPath(domain, businessProfileId, monthKey);
+    if (lastChatPath) return lastChatPath;
+  }
+
+  return getOpsChatPath(domain, {
+    sessionId: options?.chatSessionId || undefined,
+    monthKey: monthKey || undefined,
+  });
 }

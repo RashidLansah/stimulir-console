@@ -134,7 +134,13 @@ def select_persona(
     user_prompt: str,
     context: Optional[dict] = None,
 ) -> PersonaSelection:
-    """Return deterministic persona selection for the current turn."""
+    """Return deterministic persona selection for the current turn.
+
+    Supports persona continuity: if a previous persona mode is provided in
+    context, we prefer to stay in that mode unless the user's message shows
+    strong intent for a different persona. This prevents voice whiplash
+    within a conversation.
+    """
 
     ctx = context or {}
     operation_type = str(
@@ -144,16 +150,38 @@ def select_persona(
     ).strip().lower()
     text = f"{user_prompt or ''}\n{ctx}".strip().lower()
 
+    # Persona continuity: check if a previous mode was active
+    previous_mode = str(
+        ctx.get("previous_persona_mode")
+        or ctx.get("previousPersonaMode")
+        or ""
+    ).strip().lower()
+
     domain_key = (domain or "").strip().lower()
     if domain_key in {"finance", "finance_ops", "finance_accounting"}:
         mode = _finance_mode(operation_type, text)
         selected = _FINANCE_PERSONAS[mode]
+        # Continuity: stay in previous mode unless new mode was triggered by
+        # explicit keywords (not just the default fallback)
+        if previous_mode and previous_mode in _FINANCE_PERSONAS and mode != previous_mode:
+            default = _finance_mode("", "")  # what would we pick with no signal?
+            if mode == default:
+                # New mode is just the fallback — keep previous persona
+                selected = _FINANCE_PERSONAS[previous_mode]
     elif domain_key in {"engineering", "engineering_ops"}:
         mode = _engineering_mode(operation_type, text)
         selected = _ENGINEERING_PERSONAS[mode]
+        if previous_mode and previous_mode in _ENGINEERING_PERSONAS and mode != previous_mode:
+            default = _engineering_mode("", "")
+            if mode == default:
+                selected = _ENGINEERING_PERSONAS[previous_mode]
     elif domain_key in {"growth", "growth_ops"}:
         mode = _growth_mode(operation_type, text)
         selected = _GROWTH_PERSONAS[mode]
+        if previous_mode and previous_mode in _GROWTH_PERSONAS and mode != previous_mode:
+            default = _growth_mode("", "")
+            if mode == default:
+                selected = _GROWTH_PERSONAS[previous_mode]
     else:
         raise ValueError(f"Unsupported persona routing domain: {domain}")
 

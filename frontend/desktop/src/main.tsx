@@ -20,7 +20,7 @@ import { ResponsiveOpsRoute } from './pages/mobile/ResponsiveOpsRoute'
 import { useBusiness } from './lib/business-context'
 import { isChatFirstOnboardingEnabled } from './lib/flags'
 import { getDefaultOpsDomain, resolveAppAccessPhase } from './lib/onboarding'
-import { getOpsChatPath } from './lib/ops/routing'
+import { resolveLastOpsLaunchPath } from './lib/ops/routing'
 
 const TaskFeedPage = lazy(async () => {
   const module = await import('./pages/TaskFeed');
@@ -112,10 +112,6 @@ function IndexRouteRedirect() {
   const { profiles, loading: businessLoading } = useBusiness();
   const chatFirstOnboarding = isChatFirstOnboardingEnabled();
 
-  if (!chatFirstOnboarding) {
-    return <Navigate to={resolveLaunchPath()} replace />;
-  }
-
   if (loading || (user?.signup_status === 'approved' && businessLoading)) {
     return <RouteFallback />;
   }
@@ -129,12 +125,24 @@ function IndexRouteRedirect() {
     profiles,
     featureEnabled: chatFirstOnboarding,
   });
-  if (accessPhase === 'needs_setup') {
+
+  if (chatFirstOnboarding && accessPhase === 'needs_setup') {
     return <Navigate to="/setup/chat" replace />;
   }
+
   if (accessPhase === 'ready') {
-    return <Navigate to={getOpsChatPath(getDefaultOpsDomain(user))} replace />;
+    return (
+      <Navigate
+        to={resolveLastOpsLaunchPath(getDefaultOpsDomain(user), {
+          businessProfileId: profiles?.[0]?.id ?? null,
+          forcePrimaryMode: 'chat',
+        })}
+        replace
+      />
+    );
   }
+
+  // Chat is always home — resolveLaunchPath prefers chat over govern
   return <Navigate to={resolveLaunchPath()} replace />;
 }
 

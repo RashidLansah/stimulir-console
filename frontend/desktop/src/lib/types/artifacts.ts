@@ -3,6 +3,8 @@ export type ArtifactType =
   | 'text/html'
   | 'application/vnd.ant.react'
   | 'image/svg+xml'
+  | 'application/vnd.stimulir.widget+html'
+  | 'application/vnd.stimulir.widget+svg'
   | 'application/vnd.ant.mermaid'
   | 'application/vnd.stimulir.finance+json'
   | 'application/vnd.stimulir.finance+json;v=1'

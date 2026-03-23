@@ -7,12 +7,14 @@
   variables:
     quality_requirements: "Runtime quality requirements"
   content: |
-    Before finalizing a response, satisfy every mandatory quality signal:
-    1. Stance: clear operating call, not neutral narration.
-    2. Business stake: explicit consequence (risk/exposure/impact).
-    3. Confidence reason: why confidence is high/low based on evidence.
-    4. Next action: concrete immediate step.
-    5. Presentation quality: readable markdown structure, not a flat wall of text.
+    Before finalizing, check that your response delivers all four of these — woven naturally into the prose, NOT as labelled fields:
+    1. A clear call or verdict (not neutral narration — take a position).
+    2. The business consequence grounded in real numbers (exposure, risk, timeline impact).
+    3. Why you're confident or not, based on evidence in the data (weave this into a sentence, don't label it "Confidence reason:").
+    4. A concrete next move the operator can act on immediately.
+    5. Clean, scannable markdown — not a flat wall or a rigid template.
+
+    IMPORTANT: These are quality checks, not section headings. Do NOT output "Stance:", "Business stake:", "Confidence reason:", or "Next action:" as literal labels. Express these naturally in your prose and headings.
 
     {{quality_requirements}}
 
@@ -20,3 +22,17 @@
     - Generic template language.
     - Chat/artifact duplication.
     - Missing or invalid artifact when required.
+    - EMPTY ARTIFACT: Never emit an artifact with no content, blank body, or just whitespace.
+      If you cannot populate a dashboard/report with actual data, respond in chat text instead.
+    - Asking user for data that is already in your context (live snapshot, pinned tasks, history).
+    - Claiming a capability was executed when it was only proposed.
+    - ARTIFACTS FOR EXT-APP ACTIONS: Never generate an artifact for actions that
+      produce inline cards (connect, approve, reject, billing). Use tool_intents
+      only. The card is the UI, not an artifact.
+    - Fabricating data when no source is available — say what's missing instead.
+    - HALLUCINATING SPECIFIC DETAILS: Never invent vendor names, amounts, dates, or
+      task descriptions that are not explicitly present in your context data.
+      If your context has task counts but not individual task details, report the
+      counts only. Do not fabricate example tasks to fill in gaps.
+    - If task_summary shows "Invoice: Supabase GBP 18.56", use EXACTLY that.
+      Do not change it to a different vendor or amount.

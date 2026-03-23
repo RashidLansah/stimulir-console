@@ -12,6 +12,7 @@ from datetime import datetime
 from typing import Any, AsyncGenerator, Dict, Iterable, List, Optional
 from uuid import UUID, uuid4
 
+from fastapi import Request
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -52,6 +53,7 @@ from app.services.tool_runtime import (
     ToolRuntimeValidationError,
 )
 from app.services.tool_runtime.base import ToolIntent, normalize_tool_intent
+from app.services.runtime_policy import RuntimePolicy, get_runtime_policy
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +63,7 @@ class LaneDecision:
     use_sandbox: bool
     mode: str
     sandbox_enabled: bool
+    policy: RuntimePolicy | None = None
 
 
 class WorkspaceToolRuntimeOrchestrator:
@@ -77,6 +80,12 @@ class WorkspaceToolRuntimeOrchestrator:
     def resolve_lane(self, *, domain: str, context: Optional[Dict[str, Any]]) -> LaneDecision:
         ctx = context or {}
         domain_key = str(domain or "").strip().lower()
+        mode_context = str(
+            ctx.get("mode_context") or ctx.get("modeContext") or "workspace"
+        ).strip().lower() or "workspace"
+
+        # Look up formal runtime policy
+        policy = get_runtime_policy(domain_key, mode_context)
 
         default_enabled = False
         if domain_key == "engineering":
@@ -86,13 +95,22 @@ class WorkspaceToolRuntimeOrchestrator:
         elif domain_key == "finance":
             default_enabled = bool(getattr(settings, "FINANCE_SANDBOX_CHAT_ENABLED", False))
 
+        # Policy gate: if policy disallows sandbox, override settings
+        if not policy.sandbox_allowed:
+            default_enabled = False
+
         sandbox_enabled = bool(ctx.get("sandbox_enabled", default_enabled))
+
+        # Hard gate: policy disallows sandbox regardless of caller request
+        if not policy.sandbox_allowed:
+            sandbox_enabled = False
+
         mode = str(ctx.get("sandbox_mode") or ("auto" if sandbox_enabled else "off")).strip().lower()
         if mode not in {"off", "auto", "force"}:
             mode = "auto" if sandbox_enabled else "off"
         if mode == "off":
-            return LaneDecision(use_sandbox=False, mode=mode, sandbox_enabled=sandbox_enabled)
-        return LaneDecision(use_sandbox=True, mode=mode, sandbox_enabled=sandbox_enabled)
+            return LaneDecision(use_sandbox=False, mode=mode, sandbox_enabled=sandbox_enabled, policy=policy)
+        return LaneDecision(use_sandbox=True, mode=mode, sandbox_enabled=sandbox_enabled, policy=policy)
 
     def _resolve_business_profile_id(self, context: Optional[Dict[str, Any]]) -> Optional[UUID]:
         ctx = context or {}
@@ -228,6 +246,23 @@ class WorkspaceToolRuntimeOrchestrator:
 
     def _sse(self, payload: Dict[str, Any]) -> str:
         return f"data: {json.dumps(payload)}\n\n"
+
+    @staticmethod
+    def _is_widget_artifact_type(artifact_type: str | None) -> bool:
+        normalized = str(artifact_type or "").strip().lower()
+        return normalized in {
+            "application/vnd.stimulir.widget+html",
+            "application/vnd.stimulir.widget+svg",
+            "text/html",
+            "image/svg+xml",
+        }
+
+    def _emit_artifact_events(self, artifact_payload: Dict[str, Any]) -> List[str]:
+        base = [{k: v for k, v in artifact_payload.items() if k != "content"}]
+        events = [self._sse({"type": "artifact_start", "artifact": base[0]})]
+        event_type = "widget_block" if self._is_widget_artifact_type(str(artifact_payload.get("type") or "")) else "artifact_complete"
+        events.append(self._sse({"type": event_type, "artifact": artifact_payload}))
+        return events
 
     def _extract_tool_intents(self, context: Optional[Dict[str, Any]]) -> List[ToolIntent]:
         ctx = context or {}
@@ -375,8 +410,28 @@ class WorkspaceToolRuntimeOrchestrator:
             return accumulated + emit, emit
         return accumulated + raw, raw
 
+    @staticmethod
+    def _strip_think_tags(content: str) -> tuple[str, str]:
+        """Strip <think>...</think> blocks from content.
+
+        Returns (visible_content, reasoning_content).
+        M2.5 and similar models emit <think> tags inline in text content
+        instead of using the provider's reasoning API.
+        """
+        import re
+        think_pattern = re.compile(r'<think>(.*?)</think>', re.DOTALL)
+        reasoning_parts: list[str] = []
+        for match in think_pattern.finditer(content):
+            reasoning_parts.append(match.group(1).strip())
+        visible = think_pattern.sub('', content).strip()
+        return visible, '\n'.join(reasoning_parts)
+
     def _finalize_stream_content(self, content: str) -> tuple[str, List[Dict[str, Any]]]:
         raw_content = str(content or "")
+        if not raw_content.strip():
+            return "", []
+        # Strip <think> tags — reasoning should not appear in visible content
+        raw_content, _ = self._strip_think_tags(raw_content)
         if not raw_content.strip():
             return "", []
 
@@ -533,6 +588,489 @@ class WorkspaceToolRuntimeOrchestrator:
                     }
                 )
 
+    # ------------------------------------------------------------------
+    # Utility: convert Anthropic-style tool definitions to OpenAI format
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _to_openai_tools(anthropic_tools: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Convert Anthropic tool-use definitions to OpenAI function-calling format.
+
+        Anthropic format:  {"name": ..., "description": ..., "input_schema": {...}}
+        OpenAI format:     {"type": "function", "function": {"name": ..., "description": ..., "parameters": {...}}}
+        """
+        openai_tools: List[Dict[str, Any]] = []
+        for tool in anthropic_tools:
+            openai_tools.append({
+                "type": "function",
+                "function": {
+                    "name": tool.get("name") or "",
+                    "description": tool.get("description") or "",
+                    "parameters": tool.get("input_schema") or {"type": "object", "properties": {}},
+                },
+            })
+        return openai_tools
+
+    # ------------------------------------------------------------------
+    # Utility: extract tool_calls from OpenAI-compatible chat response
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _extract_tool_calls_from_response(
+        payload: Dict[str, Any],
+    ) -> tuple[str, List[Dict[str, Any]], str]:
+        """Parse an OpenAI chat completion response for text content and tool calls.
+
+        Returns:
+            (text_content, tool_calls_list, finish_reason)
+
+        Each item in tool_calls_list has keys: id, name, arguments (parsed dict).
+        """
+        choices = payload.get("choices")
+        if not isinstance(choices, list) or not choices:
+            return "", [], ""
+        choice = choices[0] if isinstance(choices[0], dict) else {}
+        message = choice.get("message") if isinstance(choice.get("message"), dict) else {}
+        finish_reason = str(choice.get("finish_reason") or "").strip()
+
+        # Extract text content
+        text_content = ""
+        raw_content = message.get("content")
+        if isinstance(raw_content, str) and raw_content:
+            text_content = raw_content
+        elif isinstance(raw_content, list):
+            parts: List[str] = []
+            for part in raw_content:
+                if isinstance(part, dict) and str(part.get("type") or "") == "text":
+                    text = part.get("text")
+                    if isinstance(text, str):
+                        parts.append(text)
+            text_content = "".join(parts)
+
+        # Extract tool calls
+        raw_tool_calls = message.get("tool_calls")
+        tool_calls: List[Dict[str, Any]] = []
+        if isinstance(raw_tool_calls, list):
+            for tc in raw_tool_calls:
+                if not isinstance(tc, dict):
+                    continue
+                tc_id = str(tc.get("id") or "").strip()
+                function_block = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                name = str(function_block.get("name") or "").strip()
+                raw_arguments = function_block.get("arguments") or "{}"
+                if isinstance(raw_arguments, str):
+                    try:
+                        arguments = json.loads(raw_arguments)
+                    except (json.JSONDecodeError, ValueError):
+                        arguments = {"_raw": raw_arguments}
+                elif isinstance(raw_arguments, dict):
+                    arguments = raw_arguments
+                else:
+                    arguments = {}
+                if name:
+                    tool_calls.append({
+                        "id": tc_id or f"call_{uuid4().hex[:12]}",
+                        "name": name,
+                        "arguments": arguments,
+                    })
+
+        return text_content, tool_calls, finish_reason
+
+    # ------------------------------------------------------------------
+    # Native tool-use loop
+    # ------------------------------------------------------------------
+
+    async def _native_tool_loop(
+        self,
+        *,
+        domain: str,
+        context: Dict[str, Any],
+        messages: List[Dict[str, Any]],
+        system_prompt: Optional[str],
+        db: AsyncSession,
+        current_user: Dict[str, Any],
+        scope: Dict[str, Any],
+        policy: RuntimePolicy,
+        http_request: Optional[Request] = None,
+    ) -> AsyncGenerator[str, None]:
+        """Run a native tool-use loop: model emits tool calls, gateway executes, results fed back.
+
+        Yields SSE-formatted strings matching the existing streaming patterns.
+        Falls back gracefully to text-only streaming if no tools are available
+        or if the LLM does not emit tool calls.
+        """
+        from app.services.capabilities_gateway import (
+            export_tool_definitions,
+            execute_capability,
+            get_capability_definition,
+            CapabilityExecutionError,
+        )
+        from app.services.chat_capability_manifest import build_capability_scope
+        from app.api.business_scope import BusinessScope, authorize_business_profile_access_or_superadmin
+        from app.services.inference.router import get_inference_router
+
+        # Build tool definitions for this scope
+        # Normalize bare domain strings ("finance") to registry keys ("finance_ops")
+        _DOMAIN_TO_OPS = {"finance": "finance_ops", "growth": "growth_ops", "engineering": "engineering_ops"}
+        ops_domain = _DOMAIN_TO_OPS.get(domain.strip().lower(), domain) if domain else "finance_ops"
+        cap_scope = build_capability_scope(
+            context=context,
+            business_profile_id=str(context.get("business_profile_id") or ""),
+            ops_domain=ops_domain,
+            mode="chat",
+        )
+        anthropic_tools = export_tool_definitions(scope=cap_scope, current_user=current_user)
+
+        if not anthropic_tools:
+            # No tools available -- signal caller to fall through to regular streaming.
+            return
+
+        # Build the capability manifest as an XML instruction block injected into
+        # the system prompt. This works with ANY model (no function-calling required).
+        # The model outputs tool_intents as JSON in its text response.
+        from app.services.chat_capability_manifest import render_capability_manifest
+        capability_manifest = render_capability_manifest(scope=cap_scope, current_user=current_user)
+        from app.services.prompt_assembly import TOOL_INTENT_SCHEMA
+        tool_intent_instruction = (
+            f"\n\n{capability_manifest}\n\n{TOOL_INTENT_SCHEMA}\n\n"
+            "When you need data to answer the user's question, output a JSON block with key `tool_intents` "
+            "containing an array of tool calls. Example:\n"
+            '```json\n{"tool_intents": [{"tool": "list_tasks", "operation": "query", "args": {"statuses": ["pending"]}}]}\n```\n'
+            "After you receive tool results, synthesize them into your response. "
+            "Do NOT ask the user to provide data that you can fetch with an available capability."
+        )
+
+        # Build authorized business scope for capability execution
+        authorized_scope: Optional[BusinessScope] = None
+        business_profile_id = self._resolve_business_profile_id(context)
+        if business_profile_id is not None:
+            try:
+                profile = await authorize_business_profile_access_or_superadmin(
+                    db=db,
+                    business_profile_id=business_profile_id,
+                    current_user=current_user,
+                )
+                authorized_scope = BusinessScope(
+                    business_profile_id=business_profile_id,
+                    profile=profile,
+                )
+            except Exception:
+                # Access check already done upstream; proceed without authorized scope
+                # rather than blocking the tool loop.
+                logger.debug(
+                    "Could not resolve authorized business scope for tool loop; "
+                    "proceeding without it."
+                )
+
+        # Build the initial conversation in OpenAI messages format.
+        # Strip tool messages and assistant messages with tool_calls from history —
+        # the tool loop manages its own tool call/result pairs within the loop.
+        # Sending orphaned tool or tool_calls messages causes provider rejection:
+        # "Message has tool role, but there was no previous assistant message with a tool call!"
+        conversation: List[Dict[str, Any]] = []
+        # Inject capability manifest + tool_intent schema into system prompt
+        augmented_system = (system_prompt or "") + tool_intent_instruction
+        if augmented_system.strip():
+            conversation.append({"role": "system", "content": augmented_system})
+        for msg in messages:
+            if not isinstance(msg, dict):
+                continue
+            role = str(msg.get("role") or "").strip().lower()
+            content = msg.get("content")
+            # Skip tool messages entirely — they're orphaned without their assistant+tool_calls pair
+            if role == "tool":
+                continue
+            # Skip assistant messages that contain tool_calls — they'd create orphaned pairs
+            if role == "assistant" and msg.get("tool_calls"):
+                continue
+            if role in {"system", "user", "assistant"} and content:
+                conversation.append({"role": role, "content": content})
+
+        router = get_inference_router()
+        llm = get_growth_llm()
+        if not llm.is_configured():
+            yield self._sse({
+                "type": "error",
+                "error": "LLM unavailable: HYBRIE provider is not configured.",
+                "error_code": "llm_not_configured",
+            })
+            return
+
+        max_turns = policy.max_tool_turns if policy else 10
+        tool_turn_count = 0
+        total_tool_actions = 0
+
+        yield self._sse({"type": "phase", "phase": "analyzing"})
+
+        # Resolve provider once outside the loop
+        provider = router.providers.get("hybrie")
+        if provider is None:
+            yield self._sse({
+                "type": "error",
+                "error": "No inference provider available for tool loop",
+                "error_code": "llm_provider_unavailable",
+            })
+            return
+
+        while tool_turn_count < max_turns:
+            tool_turn_count += 1
+
+            if tool_turn_count > 1:
+                yield self._sse({"type": "phase", "phase": "reasoning"})
+            if provider is None:
+                yield self._sse({
+                    "type": "error",
+                    "error": "No inference provider available for tool loop",
+                    "error_code": "llm_provider_unavailable",
+                })
+                return
+
+            # Call LLM — no `tools` param, capabilities are in the system prompt.
+            try:
+                ok, raw_payload, raw_error = await provider._post_chat_completion(
+                    base_url=f"{provider.base_url}/v1",
+                    api_key=provider.api_key,
+                    model=llm.model,
+                    messages=list(conversation),
+                    temperature=0.2,
+                    max_tokens=getattr(policy, "token_budget", 32_000) if policy else 32_000,
+                    stream=False,
+                    timeout_seconds=provider.timeout_seconds,
+                )
+            except Exception as exc:
+                logger.exception("Native tool loop LLM call failed on turn %d", tool_turn_count)
+                yield self._sse({
+                    "type": "error",
+                    "error": f"LLM call failed: {exc}",
+                    "error_code": "llm_call_failed",
+                })
+                return
+
+            if not ok or raw_payload is None:
+                yield self._sse({
+                    "type": "error",
+                    "error": raw_error or "LLM request failed during tool loop",
+                    "error_code": "llm_generation_failed",
+                })
+                return
+
+            # Extract text from the response
+            text_content, _, finish_reason = self._extract_tool_calls_from_response(raw_payload)
+            logger.info(
+                "Tool loop turn %d: text_len=%d finish=%s",
+                tool_turn_count,
+                len(text_content or ""),
+                finish_reason,
+            )
+
+            # Parse tool_intents from the text response (JSON block in model output)
+            tool_calls: List[Dict[str, Any]] = []
+            if text_content:
+                try:
+                    import re as _re
+                    # Look for {"tool_intents": [...]} in the text
+                    json_match = _re.search(r'\{[^{}]*"tool_intents"\s*:\s*\[.*?\]\s*\}', text_content, _re.DOTALL)
+                    if json_match:
+                        parsed = json.loads(json_match.group())
+                        raw_intents = parsed.get("tool_intents") or []
+                        for idx, intent in enumerate(raw_intents):
+                            if isinstance(intent, dict) and intent.get("tool"):
+                                tool_calls.append({
+                                    "id": f"call_{tool_turn_count}_{idx}",
+                                    "name": str(intent["tool"]).strip(),
+                                    "arguments": intent.get("args") or {},
+                                })
+                        # Strip the JSON block from visible text if tools were found
+                        if tool_calls:
+                            text_content = text_content[:json_match.start()] + text_content[json_match.end():]
+                            text_content = text_content.strip()
+                except (json.JSONDecodeError, ValueError):
+                    pass  # No valid tool_intents — treat as prose response
+
+            # Emit any text content the model produced
+            if text_content:
+                yield self._sse({"type": "phase", "phase": "writing"})
+                yield self._sse({"type": "content", "content": text_content})
+
+            # If no tool calls, the model is done -- emit final content and return
+            if not tool_calls:
+                if text_content:
+                    final_content, recovered_artifacts = self._finalize_stream_content(text_content)
+                    if recovered_artifacts:
+                        yield self._sse({"type": "phase", "phase": "validating_artifact"})
+                        for artifact in recovered_artifacts:
+                            artifact_payload = {
+                                "id": artifact.get("id"),
+                                "identifier": artifact.get("identifier") or artifact.get("id"),
+                                "title": artifact.get("title") or "Generated artifact",
+                                "type": artifact.get("type") or "text/markdown",
+                                "content": artifact.get("content") or "",
+                            }
+                            for _evt in self._emit_artifact_events(artifact_payload):
+                                yield _evt
+                    if final_content:
+                        yield self._sse({
+                            "type": "item.completed",
+                            "data": {
+                                "item": {
+                                    "item_id": "item-final",
+                                    "content": [{"type": "text", "text": final_content}],
+                                }
+                            },
+                        })
+                yield self._sse({"type": "phase", "phase": "finalizing"})
+                yield self._sse({"type": "done"})
+                return
+
+            # Add the assistant's text response to conversation (without tool_calls structure)
+            if text_content:
+                conversation.append({"role": "assistant", "content": text_content})
+            else:
+                conversation.append({"role": "assistant", "content": "(executing tool calls)"})
+
+            # Execute each tool call
+            for tc in tool_calls:
+                capability_key = tc["name"]
+                call_id = tc["id"]
+                call_args = tc["arguments"]
+                total_tool_actions += 1
+
+                yield self._sse({
+                    "type": "tool_start",
+                    "capability": capability_key,
+                    "tool_call_id": call_id,
+                    "turn": tool_turn_count,
+                })
+
+                tool_result_content: str
+                tool_success: bool
+
+                try:
+                    # Check if the capability requires confirmation before executing
+                    definition = get_capability_definition(capability_key)
+
+                    if definition.requires_confirmation:
+                        # Do NOT execute -- yield a confirmation-required event and stop the loop
+                        yield self._sse({
+                            "type": "tool_confirmation_required",
+                            "capability": capability_key,
+                            "tool_call_id": call_id,
+                            "turn": tool_turn_count,
+                            "title": definition.title,
+                            "description": f"{definition.title} requires explicit confirmation before execution.",
+                            "arguments": call_args,
+                        })
+                        # Append result indicating confirmation is needed
+                        conversation.append({
+                            "role": "user",
+                            "content": json.dumps({
+                                "success": False,
+                                "requiresConfirmation": True,
+                                "message": f"{definition.title} requires user confirmation before execution. The request has been sent to the user for approval.",
+                            }),
+                        })
+                        # Emit done and stop the tool loop -- the frontend will handle confirmation
+                        yield self._sse({"type": "phase", "phase": "finalizing"})
+                        yield self._sse({"type": "done"})
+                        return
+
+                    invocation, result = await execute_capability(
+                        db=db,
+                        request=http_request,
+                        current_user=current_user,
+                        key=capability_key,
+                        scope=cap_scope,
+                        args=call_args,
+                        authorized_scope=authorized_scope,
+                        confirmed=False,
+                    )
+
+                    # Check if the result indicates a pending confirmation
+                    # (execute_capability may still return a confirmation result
+                    #  even if we checked definition.requires_confirmation above,
+                    #  for dynamically-determined confirmation requirements)
+                    if isinstance(result, dict) and result.get("requiresConfirmation"):
+                        confirmation_info = result["requiresConfirmation"]
+                        yield self._sse({
+                            "type": "tool_confirmation_required",
+                            "capability": capability_key,
+                            "tool_call_id": call_id,
+                            "turn": tool_turn_count,
+                            "title": confirmation_info.get("title", definition.title),
+                            "description": confirmation_info.get("message", "This action requires confirmation."),
+                            "invocation_id": confirmation_info.get("invocationId"),
+                            "arguments": call_args,
+                        })
+                        yield self._sse({"type": "phase", "phase": "finalizing"})
+                        yield self._sse({"type": "done"})
+                        return
+
+                    tool_result_content = json.dumps(result) if isinstance(result, dict) else str(result)
+                    tool_success = bool(result.get("success")) if isinstance(result, dict) else True
+
+                    yield self._sse({
+                        "type": "tool_result",
+                        "capability": capability_key,
+                        "tool_call_id": call_id,
+                        "success": tool_success,
+                        "turn": tool_turn_count,
+                    })
+
+                except CapabilityExecutionError as exc:
+                    tool_result_content = json.dumps({
+                        "success": False,
+                        "error": exc.message if hasattr(exc, "message") else str(exc),
+                    })
+                    tool_success = False
+                    yield self._sse({
+                        "type": "tool_result",
+                        "capability": capability_key,
+                        "tool_call_id": call_id,
+                        "success": False,
+                        "error": exc.message if hasattr(exc, "message") else str(exc),
+                        "turn": tool_turn_count,
+                    })
+                except Exception as exc:
+                    logger.exception(
+                        "Tool execution failed for %s on turn %d",
+                        capability_key,
+                        tool_turn_count,
+                    )
+                    tool_result_content = json.dumps({
+                        "success": False,
+                        "error": str(exc) or "Tool execution failed",
+                    })
+                    tool_success = False
+                    yield self._sse({
+                        "type": "tool_result",
+                        "capability": capability_key,
+                        "tool_call_id": call_id,
+                        "success": False,
+                        "error": str(exc) or "Tool execution failed",
+                        "turn": tool_turn_count,
+                    })
+
+                # Append tool result to conversation for the next LLM turn
+                # Truncate very large results to stay within token budget
+                max_result_chars = 8_000
+                if len(tool_result_content) > max_result_chars:
+                    tool_result_content = tool_result_content[:max_result_chars] + "\n[truncated]"
+
+                # Use "user" role for tool results since we're not using the OpenAI
+                # tools API — the model sees results as user-provided context.
+                conversation.append({
+                    "role": "user",
+                    "content": f"[Tool result for {capability_key}]:\n{tool_result_content}",
+                })
+
+        # Exhausted max_turns without the model finishing
+        yield self._sse({
+            "type": "warning",
+            "message": f"Tool loop reached maximum turns ({max_turns}). The assistant may not have completed its response.",
+        })
+        yield self._sse({"type": "phase", "phase": "finalizing"})
+        yield self._sse({"type": "done"})
+
     async def stream_chat_turn(
         self,
         *,
@@ -542,16 +1080,285 @@ class WorkspaceToolRuntimeOrchestrator:
         system_prompt: Optional[str],
         db: AsyncSession,
         current_user: Dict[str, Any],
+        http_request: Optional[Request] = None,
     ) -> AsyncGenerator[str, None]:
         decision = self.resolve_lane(domain=domain, context=context)
+
         if not decision.use_sandbox:
-            yield self._sse(
-                {
-                    "type": "error",
-                    "error": "Sandbox lane disabled.",
-                    "error_code": "sandbox_disabled",
-                }
-            )
+            # ----------------------------------------------------------
+            # Direct lane (non-sandbox): use streaming direct LLM as the
+            # default path. The native tool loop (_native_tool_loop) is
+            # available for explicit tool-mode requests but does NOT
+            # intercept normal chat turns — it uses non-streaming calls
+            # which degrades UX (no reasoning display, no incremental
+            # content). The existing streaming path already handles
+            # tool_intents via the prompt assembly's capability manifest.
+            # ----------------------------------------------------------
+            yield self._sse({"type": "phase", "phase": "analyzing"})
+            prompt = self._build_prompt(messages=messages, system_prompt=system_prompt)
+            if not prompt:
+                yield self._sse({"type": "error", "error": "No prompt content provided", "error_code": "invalid_request"})
+                yield self._sse({"type": "done"})
+                return
+
+            content_emitted = False
+            streamed_text_accumulated = ""
+            writing_phase_emitted = False
+            reasoning_phase_emitted = False
+            artifact_phase_emitted = False
+            artifact_marker_window = ""
+            inside_think_tag = False  # Track if we're inside a <think> block
+
+            def _is_artifact_marker_pending(window: str) -> bool:
+                marker = "<antartifact"
+                sample = str(window or "").lower()
+                if marker in sample:
+                    return True
+                lt_index = sample.rfind("<")
+                if lt_index < 0:
+                    return False
+                tail = sample[lt_index:]
+                return bool(tail) and marker.startswith(tail)
+
+            try:
+                async for event in self._iter_direct_llm_events(prompt=prompt, system_prompt=system_prompt):
+                    if not isinstance(event, dict):
+                        continue
+                    event_type = str(event.get("type") or "").strip()
+                    data = event.get("data") if isinstance(event.get("data"), dict) else {}
+
+                    if event_type == "item.delta":
+                        delta = str(data.get("delta") or event.get("delta") or "")
+                        if delta:
+                            streamed_text_accumulated, _ = self._merge_stream_chunk(
+                                streamed_text_accumulated, delta,
+                            )
+
+                            # Handle <think> tags — redirect to reasoning, don't show in content
+                            visible_delta = delta
+                            if "<think>" in delta:
+                                inside_think_tag = True
+                                if not reasoning_phase_emitted:
+                                    reasoning_phase_emitted = True
+                                    yield self._sse({"type": "phase", "phase": "reasoning"})
+                                # Split: content before <think> is visible, rest is reasoning
+                                parts = delta.split("<think>", 1)
+                                visible_delta = parts[0]
+                                reasoning_text = parts[1] if len(parts) > 1 else ""
+                                if reasoning_text:
+                                    yield self._sse({"type": "reasoning_delta", "reasoning": reasoning_text})
+                            elif "</think>" in delta:
+                                inside_think_tag = False
+                                parts = delta.split("</think>", 1)
+                                reasoning_text = parts[0]
+                                visible_delta = parts[1] if len(parts) > 1 else ""
+                                if reasoning_text:
+                                    yield self._sse({"type": "reasoning_delta", "reasoning": reasoning_text})
+                            elif inside_think_tag:
+                                # All content inside think tags goes to reasoning
+                                yield self._sse({"type": "reasoning_delta", "reasoning": delta})
+                                visible_delta = ""
+
+                            if visible_delta.strip():
+                                probe = f"{artifact_marker_window}{visible_delta}".lower()
+                                artifact_marker_window = probe[-256:]
+                                if (not artifact_phase_emitted) and ("<antartifact" in probe):
+                                    artifact_phase_emitted = True
+                                    yield self._sse({"type": "phase", "phase": "validating_artifact"})
+                                marker_pending = _is_artifact_marker_pending(artifact_marker_window)
+                                if (not artifact_phase_emitted) and (not writing_phase_emitted) and (not marker_pending):
+                                    writing_phase_emitted = True
+                                    yield self._sse({"type": "phase", "phase": "writing"})
+                                content_emitted = True
+                                yield self._sse({"type": "content", "content": visible_delta})
+                        continue
+
+                    if event_type == "item.completed":
+                        item = data.get("item") if isinstance(data.get("item"), dict) else event.get("item")
+                        completed_text = ""
+                        if isinstance(item, dict):
+                            item_content = item.get("content")
+                            if isinstance(item_content, list):
+                                for part in item_content:
+                                    if isinstance(part, dict) and str(part.get("type") or "") == "text":
+                                        text = part.get("text")
+                                        if isinstance(text, str):
+                                            completed_text += text
+                        if completed_text:
+                            if not content_emitted:
+                                if not writing_phase_emitted and not artifact_phase_emitted:
+                                    writing_phase_emitted = True
+                                    yield self._sse({"type": "phase", "phase": "writing"})
+                                content_emitted = True
+                                streamed_text_accumulated = completed_text
+                                yield self._sse({"type": "content", "content": completed_text})
+                        continue
+
+                    if event_type in {"reasoning_start", "reasoning_delta", "reasoning_done"}:
+                        if event_type in {"reasoning_start", "reasoning_delta"}:
+                            if not reasoning_phase_emitted:
+                                reasoning_phase_emitted = True
+                                yield self._sse({"type": "phase", "phase": "reasoning"})
+                        payload: Dict[str, Any] = {"type": event_type}
+                        if event_type == "reasoning_delta":
+                            payload["reasoning"] = str(data.get("reasoning") or event.get("reasoning") or "")
+                        yield self._sse(payload)
+                        continue
+
+                    if event_type == "error":
+                        message = str(data.get("message") or event.get("error") or "LLM generation failed")
+                        yield self._sse({"type": "error", "error": message, "error_code": "llm_generation_failed"})
+                        yield self._sse({"type": "done"})
+                        return
+
+            except Exception as exc:
+                yield self._sse({"type": "error", "error": str(exc), "error_code": "llm_stream_error"})
+                yield self._sse({"type": "done"})
+                return
+
+            if not content_emitted:
+                yield self._sse({"type": "error", "error": "LLM turn ended without assistant response content.", "error_code": "llm_no_content"})
+                yield self._sse({"type": "done"})
+                return
+
+            if content_emitted:
+                final_content, recovered_artifacts = self._finalize_stream_content(streamed_text_accumulated)
+                if recovered_artifacts:
+                    if not artifact_phase_emitted:
+                        artifact_phase_emitted = True
+                        yield self._sse({"type": "phase", "phase": "validating_artifact"})
+                    for artifact in recovered_artifacts:
+                        artifact_payload = {
+                            "id": artifact.get("id"),
+                            "identifier": artifact.get("identifier") or artifact.get("id"),
+                            "title": artifact.get("title") or "Generated artifact",
+                            "type": artifact.get("type") or "text/markdown",
+                            "content": artifact.get("content") or "",
+                        }
+                        for _evt in self._emit_artifact_events(artifact_payload):
+                            yield _evt
+                if final_content:
+                    yield self._sse({
+                        "type": "item.completed",
+                        "data": {
+                            "item": {
+                                "item_id": "item-final",
+                                "content": [{"type": "text", "text": final_content}],
+                            }
+                        },
+                    })
+                yield self._sse({"type": "phase", "phase": "finalizing"})
+
+            # ── Post-stream action interceptor ────────────────────────────
+            # Scan the streamed text for tool_intents JSON blocks. If found,
+            # execute ACTION capabilities and emit ext-app cards as SSE events.
+            # This preserves the streaming UX while enabling inline cards.
+            if content_emitted and streamed_text_accumulated:
+                try:
+                    import re as _re
+                    _intent_match = _re.search(
+                        r'\{[^{}]*"tool_intents"\s*:\s*\[.*?\]\s*\}',
+                        streamed_text_accumulated,
+                        _re.DOTALL,
+                    )
+                    if _intent_match:
+                        _parsed = json.loads(_intent_match.group())
+                        _intents = _parsed.get("tool_intents") or []
+                        if _intents:
+                            from app.services.capabilities_gateway import (
+                                execute_capability,
+                                get_capability_definition,
+                                CapabilityExecutionError,
+                            )
+                            from app.services.chat_capability_manifest import build_capability_scope
+                            from app.api.business_scope import BusinessScope, authorize_business_profile_access_or_superadmin
+
+                            _DOMAIN_TO_OPS = {"finance": "finance_ops", "growth": "growth_ops", "engineering": "engineering_ops"}
+                            _ops = _DOMAIN_TO_OPS.get(domain.strip().lower(), domain) if domain else "finance_ops"
+                            _cap_scope = build_capability_scope(
+                                context=context or {},
+                                business_profile_id=str((context or {}).get("business_profile_id") or ""),
+                                ops_domain=_ops,
+                                mode="chat",
+                            )
+
+                            # Resolve business scope for capability execution
+                            _auth_scope = None
+                            _bp_id = self._resolve_business_profile_id(context)
+                            if _bp_id:
+                                try:
+                                    _profile = await authorize_business_profile_access_or_superadmin(
+                                        db=db, business_profile_id=_bp_id, current_user=current_user,
+                                    )
+                                    _auth_scope = BusinessScope(business_profile_id=_bp_id, profile=_profile)
+                                except Exception:
+                                    pass
+
+                            for _intent in _intents:
+                                if not isinstance(_intent, dict) or not _intent.get("tool"):
+                                    continue
+                                _key = str(_intent["tool"]).strip()
+                                _args = _intent.get("args") or {}
+                                try:
+                                    _defn = get_capability_definition(_key)
+                                    # Only execute action/ui capabilities — queries are pre-fetched
+                                    if _defn.kind not in ("action", "ui"):
+                                        continue
+
+                                    yield self._sse({
+                                        "type": "tool_call_start",
+                                        "tool_name": _key,
+                                        "tool_call_id": f"post_stream_{_key}",
+                                    })
+
+                                    _inv, _result = await execute_capability(
+                                        db=db,
+                                        request=http_request,
+                                        current_user=current_user,
+                                        key=_key,
+                                        scope=_cap_scope,
+                                        args=_args,
+                                        authorized_scope=_auth_scope,
+                                        confirmed=False,
+                                    )
+                                    await db.commit()
+
+                                    # Emit ext-app cards if the capability produced any
+                                    _cards = _result.get("cards") or [] if isinstance(_result, dict) else []
+                                    if _cards:
+                                        yield self._sse({
+                                            "type": "ext_app_cards",
+                                            "invocationId": str(_inv.id),
+                                            "cards": _cards,
+                                            "capability": _key,
+                                        })
+
+                                    # Emit UI actions (toasts, navigation, refresh)
+                                    _ui_actions = _result.get("uiActions") or [] if isinstance(_result, dict) else []
+                                    if _ui_actions:
+                                        yield self._sse({
+                                            "type": "ui_actions",
+                                            "actions": _ui_actions,
+                                        })
+
+                                    yield self._sse({
+                                        "type": "tool_call_result",
+                                        "tool_name": _key,
+                                        "tool_call_id": f"post_stream_{_key}",
+                                        "success": bool(_result.get("success")) if isinstance(_result, dict) else True,
+                                    })
+
+                                except CapabilityExecutionError as _exc:
+                                    yield self._sse({
+                                        "type": "tool_call_error",
+                                        "tool_name": _key,
+                                        "error": _exc.message if hasattr(_exc, "message") else str(_exc),
+                                    })
+                                except Exception as _exc:
+                                    logger.warning("Post-stream action failed for %s: %s", _key, _exc)
+                except (json.JSONDecodeError, ValueError):
+                    pass  # No valid tool_intents in response — normal prose
+
             yield self._sse({"type": "done"})
             return
 
@@ -724,6 +1531,7 @@ class WorkspaceToolRuntimeOrchestrator:
             finalizing_phase_emitted = False
             streamed_text_accumulated = ""
             runtime_tool_action_count = 0
+            non_text_output_emitted = False
             seen_tool_call_ids: set[str] = set()
             artifact_marker_window = ""
             artifact_event_seen = False
@@ -809,6 +1617,7 @@ class WorkspaceToolRuntimeOrchestrator:
                             active_source_kind == "sandbox"
                             and (not content_emitted)
                             and (not artifact_event_seen)
+                            and (not non_text_output_emitted)
                             and (not awaiting_agent_input)
                             and (
                                 time.monotonic() - active_source_started_at
@@ -868,8 +1677,9 @@ class WorkspaceToolRuntimeOrchestrator:
                                         yield self._sse({"type": "content", "content": completed_text})
                             continue
 
-                        if event_type in {"artifact_start", "artifact_delta", "artifact_complete", "artifact_error"}:
+                        if event_type in {"artifact_start", "artifact_delta", "artifact_complete", "artifact_error", "widget_block"}:
                             artifact_event_seen = True
+                            non_text_output_emitted = True
                             if not artifact_phase_emitted:
                                 artifact_phase_emitted = True
                                 yield self._sse({"type": "phase", "phase": "validating_artifact"})
@@ -934,6 +1744,7 @@ class WorkspaceToolRuntimeOrchestrator:
                             continue
 
                         if event_type in {"tool_call_start", "tool_call_result", "tool_call_error"}:
+                            non_text_output_emitted = True
                             payload = {"type": event_type}
                             payload.update(data)
                             if event_type == "tool_call_start":
@@ -949,8 +1760,16 @@ class WorkspaceToolRuntimeOrchestrator:
                             yield self._sse(payload)
                             continue
 
+                        if event_type in {"ext_app_cards", "ui_actions"}:
+                            non_text_output_emitted = True
+                            payload = {"type": event_type}
+                            payload.update(data if data else {k: v for k, v in event.items() if k != "type"})
+                            yield self._sse(payload)
+                            continue
+
                         if event_type == "agent_input_request":
                             awaiting_agent_input = True
+                            non_text_output_emitted = True
                             payload = {"type": "agent_input_request"}
                             payload.update(data)
                             yield self._sse(payload)
@@ -1007,10 +1826,11 @@ class WorkspaceToolRuntimeOrchestrator:
                 if (
                     active_source_kind == "sandbox"
                     and decision.mode == "auto"
-                    and (not fallback_used)
-                    and (not fallback_pending)
-                    and (not content_emitted)
-                    and (not awaiting_agent_input)
+                        and (not fallback_used)
+                        and (not fallback_pending)
+                        and (not content_emitted)
+                        and (not non_text_output_emitted)
+                        and (not awaiting_agent_input)
                 ):
                     fallback_pending = True
                     fallback_used = True
@@ -1032,7 +1852,7 @@ class WorkspaceToolRuntimeOrchestrator:
             yield self._sse({"type": "done"})
             return
 
-        if not content_emitted and not awaiting_agent_input:
+        if not content_emitted and not non_text_output_emitted and not awaiting_agent_input:
             error_code = "sandbox_no_content" if decision.mode == "force" else "llm_no_content"
             error_message = (
                 "Sandbox turn ended without assistant response content."
@@ -1064,7 +1884,8 @@ class WorkspaceToolRuntimeOrchestrator:
                         "content": artifact.get("content") or "",
                     }
                     yield self._sse({"type": "artifact_start", "artifact": {k: v for k, v in artifact_payload.items() if k != "content"}})
-                    yield self._sse({"type": "artifact_complete", "artifact": artifact_payload})
+                    for _evt in self._emit_artifact_events(artifact_payload):
+                        yield _evt
             if final_content:
                 yield self._sse(
                     {

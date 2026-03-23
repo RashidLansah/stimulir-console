@@ -6,9 +6,8 @@ HybrIE inference router.
 """
 import json
 import logging
-from typing import Dict, Any, Optional, List
+from typing import Any, Dict, Optional
 
-from app.core.config import settings
 from app.services.inference.router import (
     InferenceRequest,
     get_inference_router,
@@ -27,7 +26,7 @@ logger = logging.getLogger(__name__)
 # =============================================================================
 
 # Context Studio chat default model.
-HYBRIE_MODEL = "MiniMaxAI/MiniMax-M2.1"
+HYBRIE_MODEL = "MiniMaxAI/MiniMax-M2.5"
 HYBRIE_VISION_MODEL = "Qwen/Qwen2.5-VL-72B-Instruct"
 DEFAULT_MAX_OUTPUT_TOKENS = 32_000
 

@@ -152,9 +152,12 @@ interface ChatMessageProps {
   onRetry?: () => void;
   onCopy?: () => void;
   showBrowserView?: boolean;
+  /** Ext-app cards to render inline within tool call blocks */
+  extAppCards?: import('@/lib/api/capabilities').RuntimeExtAppCard[];
   onToggleBrowserView?: () => void;
   isBrowserMode?: boolean;
   onOpenArtifact?: (artifact: ParsedArtifactPayload) => void;
+  onSendPrompt?: (prompt: string) => void;
 }
 
 export function ChatMessage({
@@ -169,6 +172,8 @@ export function ChatMessage({
   onToggleBrowserView,
   isBrowserMode = false,
   onOpenArtifact,
+  onSendPrompt,
+  extAppCards = [],
 }: ChatMessageProps) {
   const [copied, setCopied] = useState(false);
   const [expandedTools, setExpandedTools] = useState<Set<string>>(new Set());

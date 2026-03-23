@@ -1,6 +1,6 @@
-from __future__ import annotations
-
 """Finance/Accounting chat endpoints isolated from growth engine routes."""
+
+from __future__ import annotations
 
 import json
 import inspect
@@ -21,6 +21,7 @@ from app.api import deps
 from app.api.business_scope import resolve_authorized_business_scope
 from app.core.database import get_db
 from app.models.agent_actions import AgentAction, ActionStatus
+from app.models.capability_invocation import CapabilityInvocation
 from app.models.finance_oauth import FinanceOAuthConnection
 from app.models.integration import ConnectionStatus
 from app.models.task import Task
@@ -35,9 +36,17 @@ from app.services.finance_integrations.stripe_client import (
     get_business_stripe_client,
 )
 from app.services.persona_router import PersonaSelection, select_persona
+from app.services.tool_connection_state import (
+    load_accounting_tool_connection_status,
+    load_mail_tool_connection_status,
+)
 from app.services.trace_logger import ChatTraceLogger
-from app.services.prompt_assembly import assemble_prompt
-from app.services.prompt_calibration import build_prompt_calibration_variables
+from app.services.prompt_assembly import assemble_prompt, render_xml_evidence_sections
+from app.services.prompt_evidence import append_evidence_to_prompt, build_provider_evidence_bundle
+from app.services.prompt_calibration import (
+    build_behavioral_prompt_variables,
+    build_prompt_calibration_variables,
+)
 from app.services.chat_capability_manifest import build_capability_scope
 from app.services.response_quality_gate import (
     QualityFailureCode,
@@ -46,7 +55,6 @@ from app.services.response_quality_gate import (
 )
 from app.services.context_studio_artifacts import (
     GRID_ARTIFACT_TYPE,
-    redact_uuids,
     extract_artifacts_from_text as shared_extract_artifacts_from_text,
     extract_pinned_tasks_from_messages,
     looks_like_html_style_fragment,
@@ -1119,6 +1127,114 @@ def _format_connected_finance_providers(connections: List[FinanceOAuthConnection
     return "\n".join(lines)
 
 
+def _build_integration_lifecycle_summary(
+    *,
+    oauth_connections: List[FinanceOAuthConnection],
+    integration_rows: List[Any] | None = None,
+    mail_rows: List[Any] | None = None,
+) -> str:
+    lifecycle: Dict[str, str] = {}
+
+    for connection in oauth_connections or []:
+        provider = str(connection.provider or "").strip().lower()
+        if not provider:
+            continue
+        lifecycle[provider] = "connected"
+
+    for row in integration_rows or []:
+        provider = str(getattr(row, "provider", "") or "").strip().lower()
+        status = str(getattr(row, "status", "") or "").strip().lower()
+        if not provider:
+            continue
+        if status == ConnectionStatus.DISCONNECTED.value:
+            lifecycle.setdefault(provider, "previously_disconnected")
+        else:
+            lifecycle[provider] = "connected"
+
+    for row in mail_rows or []:
+        provider = str(row[0] or "").strip().lower() if isinstance(row, tuple) else ""
+        if provider:
+            lifecycle[provider] = "connected"
+
+    if not lifecycle:
+        return "none"
+
+    supported_order = ["xero", "quickbooks", "free_agent", "truelayer", "stripe", "attio", "gmail", "outlook"]
+    seen: set[str] = set()
+    ordered = [provider for provider in supported_order if provider in lifecycle and not (provider in seen or seen.add(provider))]
+    ordered.extend(sorted(provider for provider in lifecycle.keys() if provider not in seen))
+    return " | ".join(f"{provider}={lifecycle[provider]}" for provider in ordered)
+
+
+def _extract_direct_integration_action(user_prompt: str) -> tuple[str, str] | None:
+    prompt = str(user_prompt or "").strip().lower()
+    if not prompt:
+        return None
+    providers = ["xero", "quickbooks", "free agent", "free_agent", "truelayer", "gmail", "outlook", "stripe", "attio"]
+    provider_match = next((provider for provider in providers if provider in prompt), None)
+    if not provider_match:
+        return None
+    provider = provider_match.replace(" ", "_")
+    if re.search(r"\b(disconnect|remove|unlink|cancel)\b", prompt):
+        return ("disconnect", provider)
+    if re.search(r"\b(connect|link|reconnect)\b", prompt):
+        return ("connect", provider)
+    return None
+
+
+def _parse_integration_lifecycle_summary(summary: str) -> dict[str, str]:
+    states: dict[str, str] = {}
+    for segment in str(summary or "").split("|"):
+        left, sep, right = segment.strip().partition("=")
+        if not sep:
+            continue
+        provider = left.strip().lower()
+        state = right.strip().lower()
+        if provider and state:
+            states[provider] = state
+    return states
+
+
+def _finance_direct_capability_stream(
+    *,
+    invocation_id: str,
+    capability_key: str,
+    args: dict[str, Any],
+    result: dict[str, Any],
+    assistant_text: str,
+) -> StreamingResponse:
+    async def event_stream():
+        yield f"data: {json.dumps({'type': 'phase', 'phase': 'reasoning'})}\n\n"
+        yield f"data: {json.dumps({'type': 'tool_call_start', 'tool_call_id': f'{capability_key}:{invocation_id}', 'tool_name': capability_key, 'arguments': args})}\n\n"
+        cards = result.get("cards") if isinstance(result, dict) else None
+        if isinstance(cards, list) and cards:
+            yield f"data: {json.dumps({'type': 'ext_app_cards', 'capability': capability_key, 'invocationId': invocation_id, 'cards': cards})}\n\n"
+        tool_result_payload = dict(result) if isinstance(result, dict) else {"success": True}
+        if isinstance(cards, list) and cards:
+            tool_result_payload = {
+                **tool_result_payload,
+                "_extAppCards": cards,
+                "_invocationId": invocation_id,
+            }
+        yield f"data: {json.dumps({'type': 'tool_call_result', 'tool_call_id': f'{capability_key}:{invocation_id}', 'tool_name': capability_key, 'result': tool_result_payload, 'success': bool(tool_result_payload.get('success', True))})}\n\n"
+        ui_actions = result.get("uiActions") if isinstance(result, dict) else None
+        if isinstance(ui_actions, list) and ui_actions:
+            for action in ui_actions:
+                if isinstance(action, dict) and action.get("type") == "toast" and action.get("message"):
+                    yield f"data: {json.dumps({'type': 'message_delta', 'delta': ''})}\n\n"
+                    break
+        if assistant_text:
+            yield f"data: {json.dumps({'type': 'message_delta', 'delta': assistant_text})}\n\n"
+        yield f"data: {json.dumps({'type': 'message_complete'})}\n\n"
+        yield f"data: {json.dumps({'type': 'done'})}\n\n"
+
+    return StreamingResponse(event_stream(), media_type="text/event-stream", headers={
+        "Cache-Control": "no-cache",
+        "Connection": "keep-alive",
+        "X-Accel-Buffering": "no",
+    })
+
+
 def _serialize_live_finance_snapshot(intent: str, artifacts: List[Dict[str, Any]]) -> str:
     payload = {
         "intent": intent,
@@ -1134,6 +1250,7 @@ async def _augment_finance_prompt_context(
     context: Optional[Dict[str, Any]],
     user_prompt: str,
     pinned_tasks: List[Dict[str, Any]],
+    current_user: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     ctx: Dict[str, Any] = dict(context or {})
     connections = await _load_connected_finance_connections(
@@ -1141,6 +1258,240 @@ async def _augment_finance_prompt_context(
         business_profile_id=business_profile_id,
     )
     ctx["connected_finance_providers"] = _format_connected_finance_providers(connections)
+    integration_rows: List[Any] = []
+    mail_rows: List[Any] = []
+    pending_oauth_providers: List[str] = []
+    attempted_integration_providers: List[str] = []
+
+    # Include integration connections (IntegrationConnection table) for full awareness
+    try:
+        from app.models.integration import IntegrationConnection
+        int_result = await db.execute(
+            select(IntegrationConnection.provider, IntegrationConnection.status)
+            .where(IntegrationConnection.business_profile_id == business_profile_id)
+        )
+        all_integrations = int_result.all()
+        integration_rows = list(all_integrations)
+        if all_integrations:
+            active = [c for c in all_integrations if c.status != ConnectionStatus.DISCONNECTED.value]
+            disconnected = [c for c in all_integrations if c.status == ConnectionStatus.DISCONNECTED.value]
+            lines = []
+            for c in active:
+                lines.append(f"- {c.provider}: connected ({c.status})")
+            seen_disconnected = set()
+            for c in disconnected:
+                if c.provider not in seen_disconnected and c.provider not in {a.provider for a in active}:
+                    lines.append(f"- {c.provider}: previously attempted, now disconnected")
+                    seen_disconnected.add(c.provider)
+            existing = ctx.get("connected_finance_providers") or ""
+            if existing and existing != "none":
+                ctx["connected_finance_providers"] = existing + "\n" + "\n".join(lines)
+            else:
+                ctx["connected_finance_providers"] = "\n".join(lines) if lines else "none"
+    except Exception:
+        pass
+
+    # Include mail connections for full integration awareness
+    try:
+        from sqlalchemy import text as _text
+        mail_result = await db.execute(
+            _text("SELECT provider, connected_email FROM mail_connections WHERE business_profile_id = :bp"),
+            {"bp": str(business_profile_id)},
+        )
+        mail_rows = mail_result.all()
+        if mail_rows:
+            mail_lines = [f"- {r[0]} (mail): CONNECTED ({r[1]})" for r in mail_rows]
+            existing = ctx.get("connected_finance_providers") or ""
+            ctx["connected_finance_providers"] = (existing + "\n" + "\n".join(mail_lines)).strip()
+    except Exception:
+        pass
+
+    try:
+        invocation_stmt = select(CapabilityInvocation.args, CapabilityInvocation.status).where(
+            CapabilityInvocation.capability_key == "connect_integration",
+            CapabilityInvocation.scope["businessProfileId"].astext == str(business_profile_id),
+        )
+        invocation_result = await db.execute(invocation_stmt.order_by(desc(CapabilityInvocation.created_at)))
+        active_connection_providers = {
+            str(c.provider or "").strip().lower() for c in connections
+        }
+        active_integration_providers = {
+            str(getattr(c, "provider", "") or "").strip().lower()
+            for c in integration_rows
+            if str(getattr(c, "status", "") or "").strip().lower() != ConnectionStatus.DISCONNECTED.value
+        }
+        seen_attempted: set[str] = set()
+        seen_pending: set[str] = set()
+        for args_obj, status in invocation_result.all():
+            args_dict = dict(args_obj or {}) if isinstance(args_obj, dict) else {}
+            provider = str(args_dict.get("provider") or "").strip().lower()
+            if not provider:
+                continue
+            if provider not in active_connection_providers and provider not in active_integration_providers and provider not in seen_attempted:
+                attempted_integration_providers.append(provider)
+                seen_attempted.add(provider)
+            normalized_status = str(status or "").strip().lower()
+            if normalized_status not in {"pending", "running", "pending_confirmation"}:
+                continue
+            if provider in seen_pending or provider in active_connection_providers or provider in active_integration_providers:
+                continue
+            pending_oauth_providers.append(provider)
+            seen_pending.add(provider)
+        integration_state_lines: List[str] = []
+        if pending_oauth_providers:
+            existing = ctx.get("connected_finance_providers") or ""
+            pending_lines = [f"- {provider}: pending OAuth" for provider in pending_oauth_providers]
+            integration_state_lines.extend(pending_lines)
+            remaining_attempted = [provider for provider in attempted_integration_providers if provider not in set(pending_oauth_providers)]
+            integration_state_lines.extend(
+                [f"- {provider}: previously attempted but not connected" for provider in remaining_attempted]
+            )
+            if existing and existing != "none":
+                ctx["connected_finance_providers"] = (existing + "\n" + "\n".join(integration_state_lines)).strip()
+            else:
+                ctx["connected_finance_providers"] = "\n".join(integration_state_lines)
+        elif attempted_integration_providers:
+            existing = ctx.get("connected_finance_providers") or ""
+            attempted_lines = [f"- {provider}: previously attempted but not connected" for provider in attempted_integration_providers]
+            if existing and existing != "none":
+                ctx["connected_finance_providers"] = (existing + "\n" + "\n".join(attempted_lines)).strip()
+            else:
+                ctx["connected_finance_providers"] = "\n".join(attempted_lines)
+    except Exception:
+        pass
+
+    ctx["integration_lifecycle_summary"] = _build_integration_lifecycle_summary(
+        oauth_connections=connections,
+        integration_rows=integration_rows,
+        mail_rows=mail_rows,
+    )
+    if pending_oauth_providers:
+        existing_summary = str(ctx.get("integration_lifecycle_summary") or "").strip()
+        pending_summary = " | ".join(f"{provider}=pending_oauth" for provider in pending_oauth_providers)
+        attempted_summary = " | ".join(
+            f"{provider}=previously_attempted" for provider in attempted_integration_providers if provider not in set(pending_oauth_providers)
+        )
+        lifecycle_segments = [segment for segment in (existing_summary if existing_summary != "none" else "", pending_summary, attempted_summary) if segment]
+        ctx["integration_lifecycle_summary"] = " | ".join(lifecycle_segments) if lifecycle_segments else existing_summary
+    elif attempted_integration_providers:
+        existing_summary = str(ctx.get("integration_lifecycle_summary") or "").strip()
+        attempted_summary = " | ".join(f"{provider}=previously_attempted" for provider in attempted_integration_providers)
+        if existing_summary and existing_summary != "none":
+            ctx["integration_lifecycle_summary"] = f"{existing_summary} | {attempted_summary}"
+        else:
+            ctx["integration_lifecycle_summary"] = attempted_summary
+
+    if pending_oauth_providers:
+        ctx["pending_integration_providers"] = ", ".join(pending_oauth_providers)
+    if attempted_integration_providers:
+        ctx["attempted_integration_providers"] = ", ".join(attempted_integration_providers)
+
+    try:
+        authoritative_status: dict[str, dict[str, Any]] = {}
+        owner_user_id = str(current_user.get("id") or "").strip() if current_user else None
+
+        for provider in ("xero", "quickbooks", "free_agent"):
+            tool_status = await load_accounting_tool_connection_status(
+                db,
+                business_profile_id=business_profile_id,
+                provider=provider,
+                owner_user_id=owner_user_id,
+            )
+            lifecycle = "connected" if tool_status.status == "connected" else "not_connected"
+            if provider in pending_oauth_providers:
+                lifecycle = "pending_oauth"
+            elif provider in attempted_integration_providers:
+                lifecycle = "previously_attempted"
+            authoritative_status[provider] = {
+                "tool_status": tool_status.status,
+                "lifecycle": lifecycle,
+                "tenant_name": tool_status.tenant_name,
+                "last_error": tool_status.last_error,
+            }
+
+        for provider in ("gmail", "outlook"):
+            tool_status = await load_mail_tool_connection_status(
+                db,
+                business_profile_id=business_profile_id,
+                provider=provider,
+                owner_user_id=owner_user_id,
+            )
+            authoritative_status[provider] = {
+                "tool_status": tool_status.status,
+                "lifecycle": "connected" if tool_status.status == "connected" else "not_connected",
+                "connected_email": tool_status.connected_email,
+                "last_error": tool_status.last_error,
+            }
+
+        for provider in ("stripe", "attio"):
+            is_connected = provider in {str(c.provider or "").strip().lower() for c in connections}
+            authoritative_status[provider] = {
+                "tool_status": "connected" if is_connected else "not_connected",
+                "lifecycle": "connected" if is_connected else "not_connected",
+            }
+
+        ctx["authoritative_connection_status"] = json.dumps(authoritative_status, indent=2)
+    except Exception:
+        pass
+
+    # Pre-fetch task summary scoped to the selected month
+    try:
+        stmt = select(Task).where(
+            Task.business_profile_id == business_profile_id,
+            Task.deleted_at.is_(None),
+        )
+        # Fetch tasks filtered by domain + selected month (matches Govern view)
+        from app.services.audit_mode import infer_task_audit_domain
+        month_key = str(ctx.get("month_key") or "").strip()
+        if month_key:
+            month_start, month_end = _month_window(month_key)
+            stmt = stmt.where(Task.created_at >= month_start, Task.created_at < month_end)
+        result = await db.execute(stmt.order_by(Task.created_at.desc()))
+        all_tasks = [
+            t for t in result.scalars().all()
+            if infer_task_audit_domain(t.task_type, t.extracted_data if isinstance(t.extracted_data, dict) else {}) == "finance"
+        ]
+        if all_tasks:
+            status_counts: Dict[str, int] = {}
+            by_status: Dict[str, List[str]] = {}
+            for t in all_tasks:
+                status_counts[t.status] = status_counts.get(t.status, 0) + 1
+                summary = str(t.summary or "").strip()[:120] or t.task_type
+                vendor = ""
+                amount = ""
+                if isinstance(t.extracted_data, dict):
+                    vendor = str(t.extracted_data.get("vendor_name") or t.extracted_data.get("vendor") or "").strip()
+                    amt = t.extracted_data.get("total_amount") or t.extracted_data.get("amount")
+                    currency = str(t.extracted_data.get("currency") or "").strip()
+                    if amt is not None:
+                        amount = f"{currency} {amt}" if currency else str(amt)
+                created = t.created_at.strftime("%Y-%m-%d") if t.created_at else ""
+                line = f"{t.task_type}: {summary}"
+                if vendor:
+                    line += f" | vendor: {vendor}"
+                if amount:
+                    line += f" | amount: {amount}"
+                if created:
+                    line += f" | date: {created}"
+                by_status.setdefault(t.status, []).append(line)
+
+            counts_line = ", ".join(f"{k}: {v}" for k, v in sorted(status_counts.items()))
+            sections = [f"Total: {len(all_tasks)} tasks — {counts_line}"]
+            # Show pending tasks in full (most actionable), others capped
+            for status in ["pending", "approved", "leased", "completed"]:
+                items = by_status.get(status, [])
+                if not items:
+                    continue
+                cap = 50 if status == "pending" else 10
+                sections.append(f"\n{status.upper()} ({len(items)}):")
+                for item in items[:cap]:
+                    sections.append(f"  - {item}")
+                if len(items) > cap:
+                    sections.append(f"  ... and {len(items) - cap} more")
+
+            ctx["task_data"] = "\n".join(sections)
+    except Exception:
+        logger.debug("Failed to pre-fetch task summary for context augmentation", exc_info=True)
 
     intent = _detect_finance_fixture_intent(user_prompt)
     if not intent:
@@ -1514,6 +1865,13 @@ class ChatResponse(BaseModel):
     trace_id: Optional[str] = None
     provider: Optional[str] = None
     quality_failures: Optional[List[str]] = None
+
+
+class PromptDebugResponse(BaseModel):
+    success: bool
+    system_prompt: str
+    runtime_context: Dict[str, Any]
+    evidence_xml: Optional[str] = None
 
 
 class ActionChatAttachment(BaseModel):
@@ -2091,6 +2449,12 @@ def _artifact_required(context: Optional[Dict[str, Any]], user_prompt: str, mode
         return False
     if re.search(r"\bartifact\b", text, flags=re.IGNORECASE):
         return True
+
+    # Default: let the model decide via its output_router prompt.
+    # Only force require_artifact=true for explicit visualization/dashboard requests
+    # or when the fixture intent system detects a known report-type query.
+    # For everything else (conversational, actions, integrations), return False
+    # and let the model's output router choose the right mode.
     if _detect_finance_fixture_intent(text):
         return True
     if any(pattern.search(text) for pattern in GRID_ARTIFACT_TRIGGER_PATTERNS):
@@ -2438,6 +2802,7 @@ def _finance_artifact_augmentation(
             "  ### Next Action\n"
             "  ...\n"
             "- Include concrete data points (counts, exposure amounts, status mix) from attached tasks.\n"
+            "- Prefer bullets over markdown tables in chat commentary. If you include a table, each row must be on its own line using valid markdown pipe syntax. Never use uppercase I as a separator.\n"
             f"{artifact_wrapper}"
             "- The artifact IS the deliverable. Do not duplicate full artifact content in chat.\n"
             "- Never output text after </antArtifact>.\n"
@@ -2449,20 +2814,20 @@ def _finance_artifact_augmentation(
             "Default to normal chat for this turn.\n"
             "- Artifact output is disallowed unless this turn explicitly requires it.\n"
             "- Do NOT emit <antArtifact> markup, HTML artifact wrappers, or artifact-only payloads.\n"
-            "- For finance task answers, use these signal lines in order:\n"
-            "  - Stance: ...\n"
-            "  - Business stake: ...\n"
-            "  - Confidence reason: ... because ...\n"
-            "  - Next action: ...\n"
-            "- Include at least one concrete amount or percentage in the business stake line.\n"
+            "- For finance task answers, cover these in natural prose (do NOT use them as literal labels):\n"
+            "  - Your verdict or call on the situation\n"
+            "  - The business consequence with a concrete amount or percentage\n"
+            "  - Why you're confident (or not), based on the data\n"
+            "  - A concrete next move\n"
+            "- Prefer bullets over markdown tables. If you include a table, each row must be on its own line using valid markdown pipe syntax. Never use uppercase I as a separator.\n"
             "</artifact_contract>"
         )
 
     if visualization_required:
         parts.append(
-            "This request needs visual output. Include a status distribution bar and at least "
-            "one ranked table or chart. Use status colors: failed #ef4444, needs-context #f59e0b, "
-            "pending #3b82f6, completed #22c55e."
+            "This request needs visual output. Prefer a single inline visual artifact using type text/html or image/svg+xml when a chart, architecture view, or interactive explainer would help. "
+            "Keep the answer in message order: short intro text, one visual artifact, then short follow-through text. "
+            "If you emit SVG, use width=\"100%\" with a stable viewBox."
         )
 
     return "\n\n".join(parts)
@@ -2490,6 +2855,7 @@ async def _build_finance_assembled_prompt(
     tool_tags = tool_tags[:12]
 
     calibration_vars = build_prompt_calibration_variables("finance_ops", ctx)
+    behavioral_vars = build_behavioral_prompt_variables(ctx)
 
     variables = {
         "tool_tags": ", ".join(tool_tags) if tool_tags else "none",
@@ -2501,6 +2867,7 @@ async def _build_finance_assembled_prompt(
         "persona_focus": persona_selection.focus,
         "persona_goal": persona_selection.goal,
         "persona_selection_reason": persona_selection.selection_reason,
+        **behavioral_vars,
         "quality_requirements": (
             "Chat commentary must include stance + business stake + confidence reason + next action. "
             "Reject generic template phrasing and chat/artifact duplication. "
@@ -2513,10 +2880,20 @@ async def _build_finance_assembled_prompt(
         **calibration_vars,
     }
 
+    # Temporal anchor is now injected at the platform level by prompt_assembly.
+    # We just pass month_key through and the assembly handles the rest.
+    _month_key = str(ctx.get("month_key") or "").strip()
+
     runtime_context = {
         "domain": str(ctx.get("domain") or "finance_ops"),
         "operation_type": str(ctx.get("operation_type") or ""),
-        "month_key": str(ctx.get("month_key") or ""),
+        "surface_mode": behavioral_vars["surface_mode"],
+        "workflow_state": behavioral_vars["workflow_state"],
+        "active_workflow_summary": behavioral_vars["active_workflow_summary"],
+        "pending_workflow_count": behavioral_vars["pending_workflow_count"],
+        "pending_ext_app_types": behavioral_vars["pending_ext_app_types"],
+        "previous_persona_mode": behavioral_vars["previous_persona_mode"],
+        "month_key": _month_key or "",
         "thread_type": str(ctx.get("thread_type") or ""),
         "tool_tags": ", ".join(tool_tags) if tool_tags else "none",
         "persona_mode": persona_selection.mode,
@@ -2526,13 +2903,32 @@ async def _build_finance_assembled_prompt(
         if value and value.lower() != "unspecified":
             runtime_context[key] = value
     connected_finance_providers = str(ctx.get("connected_finance_providers") or "").strip()
+    integration_lifecycle_summary = str(ctx.get("integration_lifecycle_summary") or "").strip()
+    authoritative_connection_status = str(ctx.get("authoritative_connection_status") or "").strip()
     live_finance_snapshot = str(ctx.get("live_finance_snapshot") or "").strip()
     live_finance_snapshot_intent = str(ctx.get("live_finance_snapshot_intent") or "").strip()
     live_finance_snapshot_status = str(ctx.get("live_finance_snapshot_status") or "").strip()
     if connected_finance_providers:
         runtime_context["connected_finance_providers"] = connected_finance_providers.replace("\n", " | ")
+    if integration_lifecycle_summary:
+        runtime_context["integration_lifecycle_summary"] = integration_lifecycle_summary
+    if authoritative_connection_status:
+        runtime_context["authoritative_connection_status"] = authoritative_connection_status.replace("\n", " ")
     if live_finance_snapshot_status:
         runtime_context["live_finance_snapshot_status"] = live_finance_snapshot_status
+
+    # Inject capability manifest so the model knows what tools it can use
+    if current_user:
+        from app.services.chat_capability_manifest import build_capability_scope, render_capability_manifest
+        cap_scope = build_capability_scope(
+            context=ctx,
+            business_profile_id=str(ctx.get("business_profile_id") or ""),
+            ops_domain="finance_ops",
+            mode=str(runtime_context.get("surface_mode") or "chat"),
+        )
+        runtime_context["capability_manifest"] = render_capability_manifest(
+            scope=cap_scope, current_user=current_user,
+        )
 
     assembled = await assemble_prompt(
         db,
@@ -2548,31 +2944,30 @@ async def _build_finance_assembled_prompt(
         preferred_artifact_type=preferred_artifact_type,
         visualization_required=visualization_required,
     )
-    extra_sections: List[str] = []
-    if connected_finance_providers:
-        extra_sections.append(
-            "<connected_finance_providers>\n"
-            f"{connected_finance_providers}\n"
-            "</connected_finance_providers>"
+    evidence_sections: Dict[str, Any] = {}
+    task_data = str(ctx.get("task_data") or "").strip()
+    if task_data:
+        evidence_sections["workspace_tasks"] = (
+            "All workspace tasks. Each task includes a date field.\n"
+            "Use ONLY these tasks. Do NOT invent tasks, vendors, or amounts.\n"
+            "Use the temporal_anchor in runtime_context to interpret 'this month'.\n"
+            f"{task_data}",
+            {"month_key": _month_key},
         )
-    if live_finance_snapshot:
-        intent_attr = f' intent="{live_finance_snapshot_intent}"' if live_finance_snapshot_intent else ""
-        extra_sections.append(
-            f"<live_finance_snapshot{intent_attr}>\n"
-            f"{live_finance_snapshot}\n"
-            "</live_finance_snapshot>"
+    evidence_sections.update(
+        build_provider_evidence_bundle(
+            connected_tag="connected_finance_providers",
+            connected_value=connected_finance_providers or None,
+            lifecycle_summary=integration_lifecycle_summary or None,
+            authoritative_connection_status=authoritative_connection_status or None,
+            snapshot_tag="live_finance_snapshot",
+            snapshot_value=live_finance_snapshot or None,
+            snapshot_attrs={"intent": live_finance_snapshot_intent} if live_finance_snapshot_intent else None,
+            snapshot_status_tag="live_finance_snapshot_status",
+            snapshot_status_value=live_finance_snapshot_status or None,
         )
-    elif live_finance_snapshot_status:
-        extra_sections.append(
-            "<live_finance_snapshot_status>\n"
-            f"{live_finance_snapshot_status}\n"
-            "</live_finance_snapshot_status>"
-        )
-    parts = [assembled]
-    if extra_sections:
-        parts.append("\n\n".join(extra_sections))
-    parts.append(augmentation)
-    return "\n\n".join(parts)
+    )
+    return append_evidence_to_prompt(assembled, evidence_sections, augmentation=augmentation)
 
 
 async def execute_finance_action_proposal(
@@ -3008,10 +3403,9 @@ def _build_structured_finance_chat_commentary(
 
     lines.extend(
         [
-            "### Situation",
-            f"Stance: {stance_line}",
-            f"- Workspace scope: {total} visible tasks in this finance close context.",
-            f"- Status distribution: {status_line}.",
+            "",
+            "Context for your response (use this data, but write in your own voice — do NOT copy these headings or labels verbatim):",
+            f"- {total} tasks visible: {status_line}.",
         ]
     )
     if vendor_line:
@@ -3019,37 +3413,27 @@ def _build_structured_finance_chat_commentary(
     if amount_line:
         lines.append(f"- {amount_line}")
     if pending_preview_lines:
-        lines.append("- Pending queue details:")
+        lines.append("- Pending queue:")
         for pending_line in pending_preview_lines:
-            lines.append(f"- {pending_line}")
+            lines.append(f"  - {pending_line}")
 
     lines.extend(
         [
-            "",
-            "### Business Stake",
-            f"Business stake: {business_stake_line}",
-            "- This is an operational close bottleneck rather than a high-value loss event, but it still blocks clean sign-off.",
-            "",
-            "### Confidence",
-            f"Confidence reason: {confidence_reason_line}",
-            "- All figures above come from attached task records; no inferred task counts or synthetic amounts were introduced.",
+            f"- Operating call: {stance_line}",
+            f"- Business consequence: {business_stake_line}",
+            f"- Confidence basis: {confidence_reason_line}",
         ]
     )
     if confidence_line:
         lines.append(f"- {confidence_line}")
     if pending > 0:
         lines.append(
-            f"- Clearing {pending} pending items removes {pending / max(total, 1) * 100:.0f}% of remaining execution risk in this workspace slice."
+            f"- Clearing {pending} pending items removes {pending / max(total, 1) * 100:.0f}% of remaining execution risk."
         )
 
     lines.extend(
         [
-            "",
-            "### Next Move",
-            f"Next action: {next_action_line}",
-            "1. Resolve the pending reconciliation queue in priority order.",
-            "2. Confirm duplicate vendor lines are true duplicates before approval.",
-            "3. Close the batch and move this month to archive once pending count is zero.",
+            f"- Recommended next move: {next_action_line}",
         ]
     )
 
@@ -3588,7 +3972,53 @@ async def finance_chat_stream(
         context=ctx_for_policy,
         user_prompt=last_user_message,
         pinned_tasks=pinned_tasks,
+        current_user=current_user,
     )
+    direct_integration_action = _extract_direct_integration_action(last_user_message)
+    if direct_integration_action is not None:
+        action_kind, provider = direct_integration_action
+        lifecycle = _parse_integration_lifecycle_summary(str(ctx_for_prompt.get("integration_lifecycle_summary") or ""))
+        provider_state = lifecycle.get(provider, "never_connected")
+        capability_key: str | None = None
+        assistant_text = ""
+        if action_kind == "connect":
+            capability_key = "connect_integration"
+            assistant_text = f"Starting the {provider.replace('_', ' ').title()} connection flow now."
+        elif action_kind == "disconnect":
+            if provider_state == "connected":
+                capability_key = "disconnect_integration"
+                assistant_text = f"I can disconnect {provider.replace('_', ' ').title()} below. Confirm when ready."
+            elif provider_state in {"pending_oauth", "previously_attempted"}:
+                capability_key = "cancel_connect_integration"
+                assistant_text = f"I can cancel the pending {provider.replace('_', ' ').title()} connection flow below."
+        if capability_key is not None:
+            from app.services.capabilities_gateway import execute_capability
+
+            cap_scope = build_capability_scope(
+                context=ctx_for_prompt,
+                business_profile_id=str(scope.business_profile_id),
+                ops_domain="finance_ops",
+                mode="chat",
+                default_mode_context="workspace",
+            )
+            invocation, result = await execute_capability(
+                db=db,
+                request=http_request,
+                current_user=current_user,
+                key=capability_key,
+                scope=cap_scope,
+                args={"provider": provider},
+                authorized_scope=scope,
+                confirmed=False,
+            )
+            await db.commit()
+            return _finance_direct_capability_stream(
+                invocation_id=str(invocation.id),
+                capability_key=capability_key,
+                args={"provider": provider},
+                result=result,
+                assistant_text=assistant_text,
+            )
     persona_selection = select_persona(
         "finance_ops",
         user_prompt=last_user_message,
@@ -3658,12 +4088,21 @@ async def finance_chat_stream(
             media_type="text/event-stream",
             headers=sse_headers,
         )
-    async def _sandbox_required_stream():
-        yield f"data: {json.dumps({'type': 'error', 'error': 'Sandbox lane is required for finance chat. Enable sandbox and retry.', 'error_code': 'sandbox_required'})}\n\n"
-        yield f"data: {json.dumps({'type': 'done'})}\n\n"
-        yield "data: [DONE]\n\n"
-
-    return StreamingResponse(_sandbox_required_stream(), media_type="text/event-stream", headers=sse_headers)
+    # Direct LLM path: sandbox not available — stream via orchestrator's
+    # direct LLM lane (and eventually the native tool loop when B2+R1 lands).
+    return StreamingResponse(
+        workspace_tool_runtime_orchestrator.stream_chat_turn(
+            domain="finance",
+            context={**(request.context or {}), "sandbox_enabled": False, "sandbox_mode": "off"},
+            messages=[message.model_dump() for message in request.messages],
+            system_prompt=chat_system_prompt,
+            db=db,
+            current_user=current_user,
+            http_request=http_request,
+        ),
+        media_type="text/event-stream",
+        headers=sse_headers,
+    )
 
 
 @router.post("/chat/stream/vercel-debug")
@@ -3758,4 +4197,62 @@ async def finance_chat_stream_vercel_debug(
         generate(),
         media_type="text/event-stream",
         headers=sse_headers,
+    )
+
+
+@router.post("/chat/prompt-debug", response_model=PromptDebugResponse)
+async def finance_chat_prompt_debug(
+    request: ChatRequest,
+    http_request: Request,
+    x_business_profile_id: Optional[str] = Header(default=None, alias="X-Business-Profile-Id"),
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+):
+    scope = await resolve_authorized_business_scope(
+        db=db,
+        current_user=current_user,
+        request=http_request,
+        x_business_profile_id=x_business_profile_id,
+        body_context=request.context,
+        required=True,
+        context="finance prompt debug",
+    )
+    user_messages = [message for message in request.messages if message.role == "user"]
+    if not user_messages:
+        raise HTTPException(status_code=400, detail="No user message provided")
+    last_user_message = user_messages[-1].content
+    pinned_tasks = extract_pinned_tasks_from_messages(request.messages)
+    ctx_for_policy = _context_with_task_ids_from_pins(request.context, pinned_tasks)
+    require_artifact = _artifact_required(ctx_for_policy, last_user_message)
+    preferred_artifact_type = _preferred_artifact_type(ctx_for_policy, last_user_message)
+    visualization_required = bool(ctx_for_policy.get("visualization_required"))
+    ctx_for_prompt = await _augment_finance_prompt_context(
+        db=db,
+        business_profile_id=scope.business_profile_id,
+        context=ctx_for_policy,
+        user_prompt=last_user_message,
+        pinned_tasks=pinned_tasks,
+        current_user=current_user,
+    )
+    persona_selection = select_persona("finance_ops", user_prompt=last_user_message, context=ctx_for_prompt)
+    system_prompt = await _build_finance_assembled_prompt(
+        db,
+        ctx_for_prompt,
+        require_artifact=require_artifact,
+        preferred_artifact_type=preferred_artifact_type,
+        visualization_required=visualization_required,
+        persona_selection=persona_selection,
+        current_user=current_user,
+    )
+    evidence_xml = render_xml_evidence_sections({
+        "connected_finance_providers": ctx_for_prompt.get("connected_finance_providers"),
+        "integration_lifecycle_summary": ctx_for_prompt.get("integration_lifecycle_summary"),
+        "authoritative_connection_status": ctx_for_prompt.get("authoritative_connection_status"),
+        "live_finance_snapshot": ctx_for_prompt.get("live_finance_snapshot"),
+    })
+    return PromptDebugResponse(
+        success=True,
+        system_prompt=system_prompt,
+        runtime_context={k: v for k, v in ctx_for_prompt.items() if v is not None},
+        evidence_xml=evidence_xml or None,
     )

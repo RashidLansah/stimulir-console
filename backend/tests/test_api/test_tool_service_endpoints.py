@@ -461,11 +461,18 @@ def test_tool_mail_gmail_callback_redirects_to_integrations_callback(monkeypatch
     from app.api.v1 import tool_mail
 
     monkeypatch.setattr(tool_mail.settings, "CONSOLE_PUBLIC_ORIGIN", "https://console.stimulir.com")
-    monkeypatch.setattr(
-        tool_mail,
-        "_mailcli_post",
-        AsyncMock(return_value={"connected": True}),
-    )
+    monkeypatch.setattr(tool_mail.settings, "BACKEND_PUBLIC_ORIGIN", "https://api.stimulir.com")
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    async def _fake_mailcli_post(path: str, *, json_body: dict[str, Any], params: dict[str, Any] | None = None) -> dict[str, Any]:
+        calls.append((path, json_body))
+        return {
+            "connected": True,
+            "business_profile_id": TEST_BP_ID,
+            "connection_id": "mail-conn-123",
+        }
+
+    monkeypatch.setattr(tool_mail, "_mailcli_post", _fake_mailcli_post)
 
     app = FastAPI()
     app.include_router(tool_mail.router, prefix="/api/v1/tool-mail")
@@ -477,8 +484,89 @@ def test_tool_mail_gmail_callback_redirects_to_integrations_callback(monkeypatch
         )
         assert resp.status_code == 302
         assert resp.headers["location"] == (
-            "https://console.stimulir.com/integrations/callback?provider=gmail&status=success"
+            "https://console.stimulir.com/integrations/callback"
+            "?provider=gmail&status=success&source=tool_mail"
+            f"&business_profile_id={TEST_BP_ID}&connection_id=mail-conn-123"
         )
+        assert calls == [
+            (
+                "/internal/oauth/gmail/exchange",
+                {
+                    "callback_url": "https://api.stimulir.com/api/v1/tool-mail/oauth/callback/gmail?code=abc&state=xyz",
+                },
+            )
+        ]
+
+
+def test_tool_accounting_callback_uses_backend_public_origin_for_exchange(monkeypatch):
+    from app.api.v1 import tool_accounting
+
+    monkeypatch.setattr(tool_accounting.settings, "CONSOLE_PUBLIC_ORIGIN", "https://console.stimulir.com")
+    monkeypatch.setattr(tool_accounting.settings, "BACKEND_PUBLIC_ORIGIN", "https://api.stimulir.com")
+    fake_invocation = SimpleNamespace(id="inv-123")
+    find_invocation = AsyncMock(return_value=fake_invocation)
+    finalize_invocation = AsyncMock(return_value=None)
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    async def _fake_accountingcli_post(
+        path: str,
+        *,
+        json_body: dict[str, Any],
+        params: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        calls.append((path, json_body))
+        return {
+            "connected": True,
+            "business_profile_id": TEST_BP_ID,
+            "connection_id": "acc-conn-123",
+        }
+
+    monkeypatch.setattr(tool_accounting, "_accountingcli_post", _fake_accountingcli_post)
+    monkeypatch.setattr(tool_accounting, "_find_pending_invocation_by_oauth_state", find_invocation)
+    monkeypatch.setattr(tool_accounting, "_finalize_invocation_from_oauth_callback", finalize_invocation)
+
+    class _FakeDb:
+        async def commit(self) -> None:
+            return None
+
+        async def rollback(self) -> None:
+            return None
+
+    async def _fake_db():
+        yield _FakeDb()
+
+    app = FastAPI()
+    app.dependency_overrides[tool_accounting.get_db] = _fake_db
+    app.include_router(tool_accounting.router, prefix="/api/v1/tool-accounting")
+
+    with TestClient(app) as client:
+        resp = client.get(
+            "/api/v1/tool-accounting/oauth/callback/xero?code=abc&state=xyz",
+            follow_redirects=False,
+        )
+        assert resp.status_code == 302
+        assert resp.headers["location"] == (
+            "https://console.stimulir.com/integrations/callback"
+            "?provider=xero&status=success&source=tool_accounting"
+            f"&business_profile_id={TEST_BP_ID}&connection_id=acc-conn-123"
+        )
+        assert calls == [
+            (
+                "/internal/oauth/xero/exchange",
+                {
+                    "callback_url": "https://api.stimulir.com/api/v1/tool-accounting/oauth/callback/xero?code=abc&state=xyz",
+                },
+            )
+        ]
+        find_invocation.assert_awaited_once()
+        assert find_invocation.await_args.kwargs["provider"] == "xero"
+        assert find_invocation.await_args.kwargs["oauth_state"] == "xyz"
+        finalize_invocation.assert_awaited_once()
+        assert finalize_invocation.await_args.kwargs["invocation"] is fake_invocation
+        assert finalize_invocation.await_args.kwargs["provider"] == "xero"
+        assert finalize_invocation.await_args.kwargs["success"] is True
+        assert finalize_invocation.await_args.kwargs["business_profile_id"] == TEST_BP_ID
+        assert finalize_invocation.await_args.kwargs["connection_id"] == "acc-conn-123"
 
 
 def test_tool_mail_gmail_callback_redirects_error_to_integrations_callback(monkeypatch):

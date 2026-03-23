@@ -15,6 +15,7 @@ class CanonicalEventType(str, Enum):
     TOOL_RESULT = "tool_result"
     TOOL_ERROR = "tool_error"
     ARTIFACT = "artifact"
+    WIDGET = "widget"
     PHASE = "phase"
     AGENT_INPUT_REQUEST = "agent_input_request"
     AGENT_INPUT_RESOLVED = "agent_input_resolved"
@@ -47,6 +48,16 @@ _SECRET_PATTERNS = [
 ]
 
 _MAX_REASONING_CHARS = 8000
+
+
+def _is_widget_artifact(artifact: Optional[Dict[str, Any]]) -> bool:
+    artifact_type = str((artifact or {}).get("type") or "").strip().lower()
+    return artifact_type in {
+        "application/vnd.stimulir.widget+html",
+        "application/vnd.stimulir.widget+svg",
+        "text/html",
+        "image/svg+xml",
+    }
 
 
 def redact_reasoning_text(text: str) -> str:
@@ -160,8 +171,21 @@ def to_legacy_stream_chunk(event: CanonicalStreamEvent) -> Dict[str, Any]:
         }
 
     if event.type == CanonicalEventType.ARTIFACT:
+        if _is_widget_artifact(event.artifact):
+            return {
+                "type": "widget_block",
+                "artifact": event.artifact,
+                **(event.meta or {}),
+            }
         return {
             "type": "artifact_complete",
+            "artifact": event.artifact,
+            **(event.meta or {}),
+        }
+
+    if event.type == CanonicalEventType.WIDGET:
+        return {
+            "type": "widget_block",
             "artifact": event.artifact,
             **(event.meta or {}),
         }

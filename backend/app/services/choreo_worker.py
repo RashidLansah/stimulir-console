@@ -123,6 +123,8 @@ def _ensure_shared_choreo_functions_loaded() -> None:
     if not getattr(settings, "BOOKKEEPER_ENABLED", False):
         return
     try:
+        from app.services import finance_memory_scheduler  # noqa: F401
+        from app.services import memory_projection_dispatcher  # noqa: F401
         from app.services import accounting_publish_worker  # noqa: F401
         from app.services import bookkeeper_worker  # noqa: F401
     except Exception as e:

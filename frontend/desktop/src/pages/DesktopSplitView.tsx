@@ -68,6 +68,7 @@ import {
   getOpsTaskChatPath,
   readLastOpsChatPath,
   readLastGovernViewMode,
+  writeLastOpsPrimaryMode,
   writeLastGovernViewMode,
   type GovernViewMode,
 } from '@/lib/ops/routing';
@@ -917,7 +918,8 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
 
   useEffect(() => {
     writeLastGovernViewMode(opsDomain, viewMode, activeProfile?.id);
-  }, [activeProfile?.id, opsDomain, viewMode]);
+    writeLastOpsPrimaryMode(opsDomain, 'govern', activeProfile?.id, monthKey);
+  }, [activeProfile?.id, monthKey, opsDomain, viewMode]);
 
   useEffect(() => {
     if (location.pathname !== basePath && location.pathname !== `${basePath}/`) return;

@@ -1,6 +1,6 @@
 import os
 from pydantic import field_validator, model_validator
-from pydantic_settings import BaseSettings
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.core.secrets_loader import preload_secrets_into_env
 
@@ -8,6 +8,8 @@ from app.core.secrets_loader import preload_secrets_into_env
 preload_secrets_into_env()
 
 class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", case_sensitive=True, extra="ignore")
+
     PROJECT_NAME: str = "Stimulir Console"
     API_V1_STR: str = "/api/v1"
     # Runtime role controls which process responsibilities are enabled.
@@ -24,9 +26,9 @@ class Settings(BaseSettings):
     # Formula: max_connections = pool_size + abs(max_overflow) * workers
     # For Supabase free tier: max 20 connections total
     # Using ultra-conservative settings to prevent "Max client connections reached"
-    DB_POOL_SIZE: int = 1
-    DB_MAX_OVERFLOW: int = 2  # Was 5, reduced to prevent exhaustion
-    DB_POOL_TIMEOUT: int = 3  # Was 5, faster failure on contention
+    DB_POOL_SIZE: int = 3
+    DB_MAX_OVERFLOW: int = 5
+    DB_POOL_TIMEOUT: int = 10
     DB_POOL_RECYCLE_SECONDS: int = 300  # Recycle every 5 minutes
     DB_POOL_PRE_PING: bool = True  # Verify connections before use
     DB_MAX_POOL_CONN_LIFETIME: int = 60  # Max lifetime in seconds (aggressive for Supabase)
@@ -231,6 +233,18 @@ class Settings(BaseSettings):
     # ============================================
     ENGINEERING_OAUTH_STATE_TTL_SECONDS: int = 900
 
+    # ============================================
+    # Communication OAuth (business-scoped)
+    # ============================================
+    COMMUNICATION_OAUTH_STATE_TTL_SECONDS: int = 900
+    SLACK_CLIENT_ID: str = ""
+    SLACK_CLIENT_SECRET: str = ""
+    SLACK_OAUTH_SCOPES: str = (
+        "app_mentions:read,channels:history,channels:read,groups:history,"
+        "groups:read,im:history,im:read,mpim:history,mpim:read,chat:write,"
+        "files:write,users:read"
+    )
+
     # GitHub OAuth App (for github_mcp token acquisition)
     GITHUB_OAUTH_CLIENT_ID: str = ""
     GITHUB_OAUTH_CLIENT_SECRET: str = ""
@@ -412,6 +426,24 @@ class Settings(BaseSettings):
     AGENT_PING_TOKEN: str = ""
 
     # ============================================
+    # Memory Projection Dispatcher
+    # ============================================
+    MEMORY_PROJECTION_DISPATCHER_ENABLED: bool = False
+    MEMORY_PROJECTION_POLL_INTERVAL_SECONDS: int = 30
+    MEMORY_PROJECTION_BATCH_SIZE: int = 25
+    MEMORY_PROJECTION_MAX_ATTEMPTS: int = 6
+    MEMORY_PROJECTION_RETRY_BASE_SECONDS: int = 15
+    MEMORY_PROJECTION_TIMEOUT_SECONDS: int = 20
+
+    # ============================================
+    # Finance Memory Scheduler
+    # ============================================
+    FINANCE_MEMORY_SCHEDULER_ENABLED: bool = False
+    FINANCE_MEMORY_SCHEDULER_POLL_INTERVAL_SECONDS: int = 300
+    FINANCE_DAILY_BRIEF_INTERVAL_SECONDS: int = 900
+    FINANCE_PULSE_INTERVAL_SECONDS: int = 1800
+
+    # ============================================
     # Notification Delivery (APNs + Email fallback)
     # ============================================
     AWS_REGION: str = "eu-west-2"
@@ -569,9 +601,5 @@ class Settings(BaseSettings):
     # Environment
     ENVIRONMENT: str = "development"
     SECRET_KEY: str
-
-    class Config:
-        case_sensitive = True
-        env_file = ".env"
 
 settings = Settings()

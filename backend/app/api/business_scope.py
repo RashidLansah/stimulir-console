@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional
 from uuid import UUID
@@ -8,8 +9,15 @@ from fastapi import HTTPException, Request
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.v1.business_settings import check_business_access
+from app.core.cache import (
+    TTL_SHORT,
+    cache_delete,
+    cache_get_json,
+    cache_set_json,
+)
 from app.models.task import BusinessProfile
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -147,6 +155,42 @@ def ensure_business_profile_matches_scope(
     return resolved_business_profile_id
 
 
+# ---------------------------------------------------------------------------
+# Cached membership lookup
+# ---------------------------------------------------------------------------
+
+async def _cached_membership_exists(
+    db: AsyncSession,
+    user_id: UUID,
+    business_profile_id: UUID,
+) -> bool:
+    """Check membership with TTL cache. Returns True if member exists.
+
+    This is the primary egress saver for the profile_members table
+    (2.5M calls/month). On cache hit, the database is not queried at all.
+    """
+    from app.models.user import ProfileMember
+
+    cache_key = f"profile_member:{user_id}:{business_profile_id}"
+    cached = await cache_get_json(cache_key)
+    if cached is not None:
+        return bool(cached.get("exists", False))
+
+    member_result = await db.execute(
+        select(ProfileMember.id).where(
+            ProfileMember.profile_id == business_profile_id,
+            ProfileMember.user_id == user_id,
+        )
+    )
+    exists = member_result.scalar_one_or_none() is not None
+    await cache_set_json(
+        cache_key,
+        {"exists": exists},
+        ttl=TTL_SHORT,
+    )
+    return exists
+
+
 async def authorize_business_profile_access_or_superadmin(
     *,
     db: AsyncSession,
@@ -162,11 +206,32 @@ async def authorize_business_profile_access_or_superadmin(
             raise HTTPException(status_code=404, detail="Business profile not found")
         return profile
 
-    return await check_business_access(
-        db,
-        business_profile_id,
-        str(current_user.get("id") or ""),
+    # For non-superadmin users, use the cached membership check to avoid
+    # repeated profile_members queries (2.5M/month).  The profile SELECT
+    # still runs because callers need the full ORM object.
+    user_id_str = str(current_user.get("id") or "").strip()
+    try:
+        user_uuid = UUID(user_id_str)
+    except Exception:
+        raise HTTPException(
+            status_code=403,
+            detail="You don't have access to this business profile",
+        )
+
+    result = await db.execute(
+        select(BusinessProfile).where(BusinessProfile.id == business_profile_id)
     )
+    profile = result.scalar_one_or_none()
+    if not profile:
+        raise HTTPException(status_code=404, detail="Business profile not found")
+
+    is_member = await _cached_membership_exists(db, user_uuid, business_profile_id)
+    if not is_member:
+        raise HTTPException(
+            status_code=403,
+            detail="You don't have access to this business profile",
+        )
+    return profile
 
 
 async def resolve_authorized_business_scope(
@@ -200,3 +265,15 @@ async def resolve_authorized_business_scope(
         business_profile_id=business_profile_id,
         profile=profile,
     )
+
+
+# ---------------------------------------------------------------------------
+# Cache invalidation helpers
+# ---------------------------------------------------------------------------
+
+async def invalidate_membership_cache(
+    user_id: UUID | str,
+    business_profile_id: UUID | str,
+) -> None:
+    """Invalidate cached membership lookup. Call on member add/remove/update."""
+    await cache_delete(f"profile_member:{user_id}:{business_profile_id}")

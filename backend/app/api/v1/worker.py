@@ -20,6 +20,8 @@ from app.models.growth import GrowthWorkerTask
 from app.models.durable_session import DurableSessionEvent, DurableSessionFork
 from app.models.browser_context import BrowserContextRequest, BrowserContextRequestStatus
 from app.models.finance_documents import IngestionRun
+from app.models.daily_memory import DailyNote, MemoryProjectionOutbox, MemoryProjectionStatus
+from app.models.autonomy import HeartbeatRun, HeartbeatRunStatus
 from pydantic import BaseModel
 from typing import Optional, Literal, AsyncGenerator
 from datetime import datetime, timedelta
@@ -74,6 +76,112 @@ def _task_not_marked_skip_research_clause():
     raw_text = cast(Task.extracted_data["ingestion_skip_research"], String)
     normalized = func.lower(func.replace(func.coalesce(raw_text, "false"), '"', ""))
     return normalized != "true"
+
+
+async def _load_finance_memory_diagnostics(db: AsyncSession, business_profile_id: UUID) -> dict:
+    latest_note = (
+        await db.execute(
+            select(DailyNote)
+            .where(
+                DailyNote.business_profile_id == business_profile_id,
+                DailyNote.ops_domain == "finance",
+            )
+            .order_by(DailyNote.note_date.desc(), DailyNote.updated_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+
+    latest_pulse = (
+        await db.execute(
+            select(HeartbeatRun)
+            .where(
+                HeartbeatRun.business_profile_id == business_profile_id,
+                HeartbeatRun.ops_domain == "finance",
+            )
+            .order_by(HeartbeatRun.started_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+
+    pending_result = await db.execute(
+        select(func.count(MemoryProjectionOutbox.id)).where(
+            MemoryProjectionOutbox.business_profile_id == business_profile_id,
+            MemoryProjectionOutbox.status.in_([
+                MemoryProjectionStatus.PENDING.value,
+                MemoryProjectionStatus.FAILED.value,
+            ]),
+        )
+    )
+    sent_result = await db.execute(
+        select(func.count(MemoryProjectionOutbox.id)).where(
+            MemoryProjectionOutbox.business_profile_id == business_profile_id,
+            MemoryProjectionOutbox.status == MemoryProjectionStatus.SENT.value,
+        )
+    )
+    dead_result = await db.execute(
+        select(func.count(MemoryProjectionOutbox.id)).where(
+            MemoryProjectionOutbox.business_profile_id == business_profile_id,
+            MemoryProjectionOutbox.status == MemoryProjectionStatus.DEAD.value,
+        )
+    )
+    pending_count = int(pending_result.scalar() or 0)
+    sent_count = int(sent_result.scalar() or 0)
+    dead_count = int(dead_result.scalar() or 0)
+
+    from app.services import choreo_worker
+
+    daily_brief_worker = {
+        "name": "Daily Brief",
+        "worker_running": bool(getattr(settings, "FINANCE_MEMORY_SCHEDULER_ENABLED", False)),
+        "last_heartbeat": latest_note.updated_at.isoformat() if latest_note and latest_note.updated_at else None,
+        "status": str(latest_note.freshness_status) if latest_note else "missing",
+        "summary": str(latest_note.summary) if latest_note else None,
+    }
+    finance_pulse_worker = {
+        "name": "Finance Pulse",
+        "worker_running": bool(getattr(settings, "FINANCE_MEMORY_SCHEDULER_ENABLED", False)),
+        "last_heartbeat": latest_pulse.completed_at.isoformat() if latest_pulse and latest_pulse.completed_at else None,
+        "status": str(latest_pulse.status) if latest_pulse else HeartbeatRunStatus.SKIPPED.value,
+        "summary": str(latest_pulse.summary) if latest_pulse and latest_pulse.summary else None,
+    }
+    memory_projection_worker = {
+        "name": "Memory Projection",
+        "worker_running": bool(getattr(settings, "MEMORY_PROJECTION_DISPATCHER_ENABLED", False)) or bool(settings.CHOREO_ENABLED),
+        "last_heartbeat": choreo_worker.CHOREO_WORKER_HEARTBEAT.isoformat() if settings.CHOREO_ENABLED and choreo_worker.CHOREO_WORKER_HEARTBEAT else None,
+        "status": "backlog" if pending_count > 0 else "clear",
+        "summary": f"{pending_count} pending, {sent_count} sent, {dead_count} dead",
+    }
+
+    return {
+        "daily_brief": {
+            "id": str(latest_note.id) if latest_note else None,
+            "title": str(latest_note.title) if latest_note else "Finance Daily Brief",
+            "summary": str(latest_note.summary) if latest_note else None,
+            "freshness_status": str(latest_note.freshness_status) if latest_note else "missing",
+            "updated_at": latest_note.updated_at.isoformat() if latest_note and latest_note.updated_at else None,
+        },
+        "finance_pulse": {
+            "id": str(latest_pulse.id) if latest_pulse else None,
+            "status": str(latest_pulse.status) if latest_pulse else HeartbeatRunStatus.SKIPPED.value,
+            "summary": str(latest_pulse.summary) if latest_pulse and latest_pulse.summary else None,
+            "started_at": latest_pulse.started_at.isoformat() if latest_pulse and latest_pulse.started_at else None,
+            "completed_at": latest_pulse.completed_at.isoformat() if latest_pulse and latest_pulse.completed_at else None,
+        },
+        "projection_queue": {
+            "pending": pending_count,
+            "sent": sent_count,
+            "dead": dead_count,
+        },
+        "choreo": {
+            "enabled": bool(settings.CHOREO_ENABLED),
+            "worker_running": bool(choreo_worker.CHOREO_WORKER_RUNNING) if settings.CHOREO_ENABLED else False,
+            "last_heartbeat": choreo_worker.CHOREO_WORKER_HEARTBEAT.isoformat() if settings.CHOREO_ENABLED and choreo_worker.CHOREO_WORKER_HEARTBEAT else None,
+            "last_error": choreo_worker.CHOREO_WORKER_LAST_ERROR if settings.CHOREO_ENABLED else None,
+        },
+        "daily_brief_worker": daily_brief_worker,
+        "finance_pulse_worker": finance_pulse_worker,
+        "memory_projection_worker": memory_projection_worker,
+    }
 
 
 async def _probe_http_health(base_url: str, *, timeout_seconds: float = 2.0) -> tuple[bool, Optional[str]]:
@@ -3289,6 +3397,22 @@ class IngestionStatusResponse(BaseModel):
     worker_running: bool
     worker_last_heartbeat: Optional[str]
     worker_last_error: Optional[str]
+    finance_memory: Optional[dict] = None
+
+
+class FinanceWorkerDiagnosticsResponse(BaseModel):
+    daily_brief: dict
+    finance_pulse: dict
+    projection_queue: dict
+    choreo: dict
+    daily_brief_worker: dict
+    finance_pulse_worker: dict
+    memory_projection_worker: dict
+
+
+class NamedWorkerStatusResponse(BaseModel):
+    success: bool
+    worker: dict
 
 
 @router.get("/ingestion/status", response_model=IngestionStatusResponse)
@@ -3410,7 +3534,96 @@ async def get_ingestion_status(
         worker_running=worker_running,
         worker_last_heartbeat=worker_last_heartbeat,
         worker_last_error=worker_last_error,
+        finance_memory=await _load_finance_memory_diagnostics(db, resolved_business_profile_id),
     )
+
+
+@router.get("/finance/diagnostics", response_model=FinanceWorkerDiagnosticsResponse)
+async def get_finance_worker_diagnostics(
+    request: Request,
+    business_profile_id: UUID = Query(...),
+    x_business_profile_id: Optional[str] = Header(default=None, alias="X-Business-Profile-Id"),
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+):
+    scope = await resolve_authorized_business_scope(
+        db=db,
+        current_user=current_user,
+        request=request,
+        x_business_profile_id=x_business_profile_id,
+        required=True,
+        context="worker finance diagnostics",
+    )
+    if scope is None:
+        raise HTTPException(status_code=500, detail="Missing business scope")
+    diagnostics = await _load_finance_memory_diagnostics(db, scope.business_profile_id)
+    return FinanceWorkerDiagnosticsResponse(**diagnostics)
+
+
+@router.get("/finance/daily-brief/status", response_model=NamedWorkerStatusResponse)
+async def get_daily_brief_worker_status(
+    request: Request,
+    business_profile_id: UUID = Query(...),
+    x_business_profile_id: Optional[str] = Header(default=None, alias="X-Business-Profile-Id"),
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+):
+    scope = await resolve_authorized_business_scope(
+        db=db,
+        current_user=current_user,
+        request=request,
+        x_business_profile_id=x_business_profile_id,
+        required=True,
+        context="worker daily brief status",
+    )
+    if scope is None:
+        raise HTTPException(status_code=500, detail="Missing business scope")
+    diagnostics = await _load_finance_memory_diagnostics(db, scope.business_profile_id)
+    return NamedWorkerStatusResponse(success=True, worker=diagnostics["daily_brief_worker"])
+
+
+@router.get("/finance/pulse/status", response_model=NamedWorkerStatusResponse)
+async def get_finance_pulse_worker_status(
+    request: Request,
+    business_profile_id: UUID = Query(...),
+    x_business_profile_id: Optional[str] = Header(default=None, alias="X-Business-Profile-Id"),
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+):
+    scope = await resolve_authorized_business_scope(
+        db=db,
+        current_user=current_user,
+        request=request,
+        x_business_profile_id=x_business_profile_id,
+        required=True,
+        context="worker finance pulse status",
+    )
+    if scope is None:
+        raise HTTPException(status_code=500, detail="Missing business scope")
+    diagnostics = await _load_finance_memory_diagnostics(db, scope.business_profile_id)
+    return NamedWorkerStatusResponse(success=True, worker=diagnostics["finance_pulse_worker"])
+
+
+@router.get("/finance/memory-projection/status", response_model=NamedWorkerStatusResponse)
+async def get_memory_projection_worker_status(
+    request: Request,
+    business_profile_id: UUID = Query(...),
+    x_business_profile_id: Optional[str] = Header(default=None, alias="X-Business-Profile-Id"),
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+):
+    scope = await resolve_authorized_business_scope(
+        db=db,
+        current_user=current_user,
+        request=request,
+        x_business_profile_id=x_business_profile_id,
+        required=True,
+        context="worker memory projection status",
+    )
+    if scope is None:
+        raise HTTPException(status_code=500, detail="Missing business scope")
+    diagnostics = await _load_finance_memory_diagnostics(db, scope.business_profile_id)
+    return NamedWorkerStatusResponse(success=True, worker=diagnostics["memory_projection_worker"])
 
 
 @router.get("/bookkeeper/status", response_model=BookkeeperStatusResponse)

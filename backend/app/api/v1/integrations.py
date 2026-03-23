@@ -291,7 +291,21 @@ async def _accountingcli_post(path: str, *, json_body: dict[str, Any], params: d
     base = _accountingcli_base_url()
     async with httpx.AsyncClient(timeout=120.0) as client:
         resp = await client.post(f"{base}{path}", headers=_accountingcli_headers(), params=params, json=json_body)
-        resp.raise_for_status()
+        try:
+            resp.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            detail = ""
+            try:
+                payload = resp.json()
+                if isinstance(payload, dict):
+                    detail = str(payload.get("detail") or payload.get("error") or "").strip()
+            except Exception:
+                detail = ""
+            if not detail:
+                detail = str(resp.text or "").strip()
+            if detail:
+                raise HTTPException(status_code=resp.status_code, detail=detail) from exc
+            raise
         return resp.json()
 
 

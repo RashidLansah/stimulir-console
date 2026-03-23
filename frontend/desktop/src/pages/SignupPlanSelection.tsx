@@ -182,7 +182,7 @@ export function SignupPlanSelection() {
     void (async () => {
       try {
         await completePlanOnboarding(activeCorePlanId);
-        navigate('/ops/finance', { replace: true });
+        navigate('/', { replace: true });
       } catch (error) {
         console.error('Failed to complete plan onboarding after checkout return:', error);
         setAutoFinishing(false);
@@ -192,7 +192,7 @@ export function SignupPlanSelection() {
 
   const finalizeSelection = async (planId: string) => {
     await completePlanOnboarding(planId);
-    navigate('/ops/finance', { replace: true });
+    navigate('/', { replace: true });
   };
 
   const handleSelectFree = async () => {
@@ -274,7 +274,7 @@ export function SignupPlanSelection() {
 
   if (!user) return <Navigate to="/login" replace />;
   if (user.signup_status !== 'approved') return <Navigate to="/signup/status" replace />;
-  if (hasCompletedPlanOnboarding(user)) return <Navigate to="/ops/finance" replace />;
+  if (hasCompletedPlanOnboarding(user)) return <Navigate to="/" replace />;
 
   return (
     <div className="min-h-screen bg-gradient-to-b from-[#fffaf0] via-background to-[#fff5da] px-4 py-8">

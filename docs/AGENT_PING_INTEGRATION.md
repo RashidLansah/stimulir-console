@@ -7,6 +7,8 @@
 Implementation follow-up:
 - Embedded execution-engine adapter plan: `docs/AGENT_PING_EMBEDDED_CHAT_SDK_PLAN.md`
 - Execution-engine chat adapter secrets: `docs/EXECUTION_ENGINE_CHAT_ADAPTER_SECRETS.md`
+- Sandbox-agent ext-app orchestration plan: `docs/SANDBOX_AGENT_EXT_APP_ARCHITECTURE.md`
+- Finance memory and autonomy plan: `docs/FINANCE_MEMORY_ARCHITECTURE.md`
 
 It is responsible for:
 - Channel ingress/egress from the embedded execution-engine adapter runtime
@@ -57,6 +59,53 @@ The Stimulir backend remains responsible for:
   - `POST /api/v1/agent-ping/inbound`
 - Media upload from `agent-ping` to backend:
   - `POST /api/v1/agent-ping/media/upload`
+
+## Business Routing
+
+Provider secrets are only the first half of the setup. `agent-ping` also needs a routing map so
+an inbound Slack, Teams, Telegram, or WhatsApp conversation resolves onto the correct Stimulir
+business profile.
+
+Use these execution-engine env vars:
+
+- `AGENT_PING_SESSION_AGENT_ID`
+- `AGENT_PING_SESSION_DM_SCOPE`
+- `AGENT_PING_SESSION_MAIN_KEY`
+- `AGENT_PING_IDENTITY_LINKS_JSON`
+- `AGENT_PING_BINDINGS_JSON`
+
+Example:
+
+```dotenv
+AGENT_PING_SESSION_AGENT_ID=ops_router
+AGENT_PING_SESSION_DM_SCOPE=per-channel-peer
+AGENT_PING_SESSION_MAIN_KEY=main
+AGENT_PING_IDENTITY_LINKS_JSON={"acme-owner":["slack:U02ACME","telegram:123456789","whatsapp:447700900123"]}
+AGENT_PING_BINDINGS_JSON=[{"channel":"slack","account_id":"T03ACME","business_profile_id":"bp_acme","agent_id":"ops_router"},{"channel":"slack","account_id":"T03ACME","peer_id":"C091FINANCE","business_profile_id":"bp_acme","agent_id":"finance_main"},{"channel":"telegram","peer_id":"123456789","business_profile_id":"bp_acme"},{"channel":"whatsapp","peer_id":"447700900123","business_profile_id":"bp_acme"}]
+```
+
+Binding match priority is:
+
+1. `channel + account_id + peer_id`
+2. `channel + account_id`
+3. `channel + peer_id`
+4. `channel`
+
+Without a matching binding, `agent-ping` can still record traffic, but the conversation will not
+attach to the correct Stimulir business profile.
+
+## First Session Checklist
+
+To move a provider card from `Awaiting first session` to an active inbox:
+
+1. Enable the provider in Admin platform toggles.
+2. Populate the provider credentials in AWS Secrets Manager.
+3. Set `AGENT_PING_BINDINGS_JSON` for the target business profile.
+4. Register the provider webhook against `execution-engine`.
+5. Send a real inbound message on that channel.
+6. Refresh the Integrations tab.
+
+If step 5 succeeds but the card still does not move, the failure is usually the binding map.
 
 ## Notes
 

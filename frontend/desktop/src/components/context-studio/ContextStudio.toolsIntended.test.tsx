@@ -1,10 +1,12 @@
-import { describe, expect, it, vi } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { fireEvent, render, screen } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { MemoryRouter } from 'react-router-dom';
 import { ContextStudio } from './ContextStudio';
 import { ToastProvider } from '@/components/ui/toaster';
 import { AppDialogProvider } from '@/components/ui/app-dialog';
+
+const sendMessageSpy = vi.hoisted(() => vi.fn());
 
 vi.mock('@/lib/hooks/useAgentChat', () => ({
   useAgentChat: vi.fn(() => ({
@@ -16,7 +18,7 @@ vi.mock('@/lib/hooks/useAgentChat', () => ({
     pendingActions: [],
     executeAction: vi.fn(async () => ({ ok: true })),
     dismissAction: vi.fn(async () => ({ ok: true })),
-    sendMessage: vi.fn(),
+    sendMessage: sendMessageSpy,
     createSession: vi.fn(async () => ({ id: 'sess-1' })),
     loadSession: vi.fn(async () => ({})),
   })),
@@ -49,6 +51,24 @@ vi.mock('@/lib/auth/auth-context', () => ({
 vi.mock('@/lib/business-context', () => ({
   useBusiness: vi.fn(() => ({
     activeProfile: { id: '24c7a1f8-485e-4053-ad69-5adacc95e6d1', name: 'Acme Corporation' },
+    emptyStatePrompts: [
+      {
+        key: 'connect-first-integration',
+        label: 'Connect first integration',
+        prompt: 'Help me connect my first finance integration and recommend the best data source to start with.',
+        variant: 'accent',
+      },
+      {
+        key: 'review-task-status',
+        label: 'Review task status',
+        prompt: "What's the status of my tasks this month?",
+      },
+      {
+        key: 'revenue-dashboard',
+        label: 'Revenue dashboard',
+        prompt: 'Build a revenue dashboard for this month and highlight the main drivers.',
+      },
+    ],
     profiles: [{ id: '24c7a1f8-485e-4053-ad69-5adacc95e6d1', name: 'Acme Corporation' }],
     loading: false,
     setActiveProfile: vi.fn(),
@@ -75,6 +95,10 @@ vi.mock('@/lib/api/client', () => ({
 }));
 
 describe('ContextStudio tool pin visibility', () => {
+  beforeEach(() => {
+    sendMessageSpy.mockReset();
+  });
+
   const renderStudio = (node: ReactNode) => render(
     <MemoryRouter>
       <ToastProvider>
@@ -140,5 +164,42 @@ describe('ContextStudio tool pin visibility', () => {
     expect(screen.getByText('Notion')).toBeTruthy();
     expect(screen.getByText('Developer Worker')).toBeTruthy();
     expect(screen.queryByTitle('Attached tool')).toBeNull();
+  });
+
+  it('renders suggested prompts in the empty floating composer state', () => {
+    renderStudio(
+      <ContextStudio
+        workspace={{ scopeKey: 'scope-1', title: 'Workspace' }}
+        chat={{
+          transport: 'finance',
+          sessionTopicId: 'topic-1',
+          sessionMetadata: {},
+        }}
+      />
+    );
+
+    expect(screen.getByText('Connect first integration')).toBeTruthy();
+    expect(screen.getByText('Review task status')).toBeTruthy();
+    expect(screen.getByText('Revenue dashboard')).toBeTruthy();
+  });
+
+  it('fills the composer when a floating prompt chip is clicked without sending a message', () => {
+    renderStudio(
+      <ContextStudio
+        workspace={{ scopeKey: 'scope-1', title: 'Workspace' }}
+        chat={{
+          transport: 'finance',
+          sessionTopicId: 'topic-1',
+          sessionMetadata: {},
+        }}
+      />
+    );
+
+    fireEvent.click(screen.getByText('Revenue dashboard'));
+
+    expect((screen.getByPlaceholderText('Message Stimulir...') as HTMLTextAreaElement).value).toBe(
+      'Build a revenue dashboard for this month and highlight the main drivers.'
+    );
+    expect(sendMessageSpy).not.toHaveBeenCalled();
   });
 });

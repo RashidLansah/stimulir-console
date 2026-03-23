@@ -39,6 +39,7 @@ import { TaskCardMini } from '@/components/tasks/TaskCardMini';
 import { useAgentChat } from '@/lib/hooks/useAgentChat';
 import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
 import { useBusiness } from '@/lib/business-context';
+import { SuggestedPrompts } from '@/components/agent-chat/SuggestedPrompts';
 import { useContextStudioStore } from '@/lib/stores/context-studio-store';
 import { normalizeArtifactContentForType, parseArtifactsFromText, toArtifactType } from '@/lib/artifacts/parser';
 import type { ParsedArtifactPayload, ArtifactRecord, StudioMode } from '@/lib/types/artifacts';
@@ -1586,7 +1587,7 @@ export function ContextStudio({
   layout = { variant: 'fullpage', defaultMode: 'chat_only' },
 }: ContextStudioProps) {
   const { user } = useAuth();
-  const { activeProfile } = useBusiness();
+  const { activeProfile, emptyStatePrompts = [] } = useBusiness();
   const location = useLocation();
   const { addToast } = useToast();
   const { prompt, alert, confirm, select: selectDialog } = useAppDialog();
@@ -1712,7 +1713,7 @@ export function ContextStudio({
       const row = getFeature(featureKey);
       if (!row) return { visible: false, enabled: false, preview: false };
       if (row.is_preview) {
-        return { visible: true, enabled: false, preview: true, disabledReason: 'Preview' };
+        return { visible: true, enabled: true, preview: true };
       }
       if (row.accessible) {
         return { visible: true, enabled: true, preview: false };
@@ -3539,8 +3540,17 @@ export function ContextStudio({
     !inlineCards &&
     !resolvedVoiceSessionId &&
     !chatError &&
-    !chatInputLoading &&
     chatInputRequests.length === 0;
+  const floatingSuggestedPromptsBlock = (
+    <SuggestedPrompts
+      prompts={emptyStatePrompts}
+      hasMessages={messages.length > 0}
+      onSelectPrompt={(promptValue) => {
+        setInput(promptValue);
+      }}
+      className="mt-3 px-4 pb-2"
+    />
+  );
 
   useEffect(() => {
     const node = endRef.current as unknown as { scrollIntoView?: (opts?: any) => void } | null;
@@ -3596,6 +3606,7 @@ export function ContextStudio({
             userInitials={userInitials}
             assistantAvatar="logo"
             onOpenArtifact={(payload) => handleInlineOpenArtifact(payload, msg.id)}
+            extAppCards={msg.role === 'assistant' && index === renderMessages.length - 1 ? extAppCards : undefined}
           />
           {voiceAgentState.pendingConfirmation && index === latestAssistantDisplayIndex ? (
             <div className="mx-auto w-full max-w-3xl px-6 pb-2">
@@ -3947,38 +3958,40 @@ export function ContextStudio({
                 <div className="flex h-full min-h-0 flex-col">
                   {chatMessages}
                   {inlineCards}
-                  {extAppCardBlock}
+                  {/* ext-app cards now render inline within tool call blocks */}
                   {pendingActionCards}
-                  <ChatInputArea
-                    pinnedItems={mergedPinnedItems}
-                    onRemovePinnedItem={handleRemovePinnedItem}
-                    onClearPinnedItems={handleClearPinnedItems}
-                    pinnedTrayCollapsed={pinnedTrayCollapsed}
-                    onTogglePinnedTray={() => setPinnedTrayCollapsed(!pinnedTrayCollapsed)}
-                    input={input}
-                    setInput={setInput}
-                    handleSend={handleSend}
-                    isLoading={isLoading}
-                    developerWorkerEnabled
-                    developerWorkerAttached={developerWorkerAttached}
-                    onEnsureDeveloperWorker={ensureDeveloperWorkerPinned}
-                    onEnsureTool={ensureToolPinned}
-                    availableTools={chat.availableTools}
-                    toolTags={toolTags}
-                    onInvokeTool={handleInvokeTool}
-                    activeTool={activeTool}
-                    isMobilePlatform={isMobilePlatform}
-                    voiceControl={voiceControl}
-                    onAttachBankStatement={chat.transport === 'finance' ? handleAttachBankStatement : undefined}
-                    bankStatementUploadBusy={bankStatementUploadBusy}
-                    executionTarget={executionTarget}
-                    permissionProfile={permissionProfile}
-                    localModeAllowed={localModeAllowed}
-                    workspacePath={workspacePath}
-                    onChangeExecutionTarget={handleChangeExecutionTarget}
-                    onChangePermissionProfile={handleChangePermissionProfile}
-                    continuityKey={chatInputContinuityKey}
-                  />
+                  <div>
+                    <ChatInputArea
+                      pinnedItems={mergedPinnedItems}
+                      onRemovePinnedItem={handleRemovePinnedItem}
+                      onClearPinnedItems={handleClearPinnedItems}
+                      pinnedTrayCollapsed={pinnedTrayCollapsed}
+                      onTogglePinnedTray={() => setPinnedTrayCollapsed(!pinnedTrayCollapsed)}
+                      input={input}
+                      setInput={setInput}
+                      handleSend={handleSend}
+                      isLoading={isLoading}
+                      developerWorkerEnabled
+                      developerWorkerAttached={developerWorkerAttached}
+                      onEnsureDeveloperWorker={ensureDeveloperWorkerPinned}
+                      onEnsureTool={ensureToolPinned}
+                      availableTools={chat.availableTools}
+                      toolTags={toolTags}
+                      onInvokeTool={handleInvokeTool}
+                      activeTool={activeTool}
+                      isMobilePlatform={isMobilePlatform}
+                      voiceControl={voiceControl}
+                      onAttachBankStatement={chat.transport === 'finance' ? handleAttachBankStatement : undefined}
+                      bankStatementUploadBusy={bankStatementUploadBusy}
+                      executionTarget={executionTarget}
+                      permissionProfile={permissionProfile}
+                      localModeAllowed={localModeAllowed}
+                      workspacePath={workspacePath}
+                      onChangeExecutionTarget={handleChangeExecutionTarget}
+                      onChangePermissionProfile={handleChangePermissionProfile}
+                      continuityKey={chatInputContinuityKey}
+                    />
+                  </div>
                 </div>
               </Panel>
               <Separator className="group relative h-full w-5 cursor-col-resize touch-none bg-transparent">
@@ -4037,44 +4050,47 @@ export function ContextStudio({
                       continuityKey={chatInputContinuityKey}
                       layoutStyle="floating"
                     />
+                    {floatingSuggestedPromptsBlock}
                   </div>
                 </div>
               ) : (
                 <>
                   {chatMessages}
                   {inlineCards}
-                  {extAppCardBlock}
+                  {/* ext-app cards now render inline within tool call blocks */}
                   {pendingActionCards}
-                  <ChatInputArea
-                    pinnedItems={mergedPinnedItems}
-                    onRemovePinnedItem={handleRemovePinnedItem}
-                    onClearPinnedItems={handleClearPinnedItems}
-                    pinnedTrayCollapsed={pinnedTrayCollapsed}
-                    onTogglePinnedTray={() => setPinnedTrayCollapsed(!pinnedTrayCollapsed)}
-                    input={input}
-                    setInput={setInput}
-                    handleSend={handleSend}
-                    isLoading={isLoading}
-                    developerWorkerEnabled
-                    developerWorkerAttached={developerWorkerAttached}
-                    onEnsureDeveloperWorker={ensureDeveloperWorkerPinned}
-                    onEnsureTool={ensureToolPinned}
-                    availableTools={chat.availableTools}
-                    toolTags={toolTags}
-                    onInvokeTool={handleInvokeTool}
-                    activeTool={activeTool}
-                    isMobilePlatform={isMobilePlatform}
-                    voiceControl={voiceControl}
-                    onAttachBankStatement={chat.transport === 'finance' ? handleAttachBankStatement : undefined}
-                    bankStatementUploadBusy={bankStatementUploadBusy}
-                    executionTarget={executionTarget}
-                    permissionProfile={permissionProfile}
-                    localModeAllowed={localModeAllowed}
-                    workspacePath={workspacePath}
-                    onChangeExecutionTarget={handleChangeExecutionTarget}
-                    onChangePermissionProfile={handleChangePermissionProfile}
-                    continuityKey={chatInputContinuityKey}
-                  />
+                  <div>
+                    <ChatInputArea
+                      pinnedItems={mergedPinnedItems}
+                      onRemovePinnedItem={handleRemovePinnedItem}
+                      onClearPinnedItems={handleClearPinnedItems}
+                      pinnedTrayCollapsed={pinnedTrayCollapsed}
+                      onTogglePinnedTray={() => setPinnedTrayCollapsed(!pinnedTrayCollapsed)}
+                      input={input}
+                      setInput={setInput}
+                      handleSend={handleSend}
+                      isLoading={isLoading}
+                      developerWorkerEnabled
+                      developerWorkerAttached={developerWorkerAttached}
+                      onEnsureDeveloperWorker={ensureDeveloperWorkerPinned}
+                      onEnsureTool={ensureToolPinned}
+                      availableTools={chat.availableTools}
+                      toolTags={toolTags}
+                      onInvokeTool={handleInvokeTool}
+                      activeTool={activeTool}
+                      isMobilePlatform={isMobilePlatform}
+                      voiceControl={voiceControl}
+                      onAttachBankStatement={chat.transport === 'finance' ? handleAttachBankStatement : undefined}
+                      bankStatementUploadBusy={bankStatementUploadBusy}
+                      executionTarget={executionTarget}
+                      permissionProfile={permissionProfile}
+                      localModeAllowed={localModeAllowed}
+                      workspacePath={workspacePath}
+                      onChangeExecutionTarget={handleChangeExecutionTarget}
+                      onChangePermissionProfile={handleChangePermissionProfile}
+                      continuityKey={chatInputContinuityKey}
+                    />
+                  </div>
                 </>
               )}
             </div>

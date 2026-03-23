@@ -1,11 +1,29 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { CheckCircle2, ExternalLink, Link2, Loader2, ShieldCheck, Sparkles, X, Workflow } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
+import {
+  Check,
+  CheckCircle2,
+  CheckSquare,
+  Cpu,
+  ExternalLink,
+  FileEdit,
+  Link2,
+  Loader2,
+  RefreshCw,
+  ShieldCheck,
+  Sparkles,
+  Workflow,
+  X,
+} from 'lucide-react';
+import { AnimatePresence, motion } from 'framer-motion';
 import { useNavigate } from 'react-router-dom';
 import {
   capabilitiesApi,
   mergeRuntimeExtAppCards,
   toRuntimeExtAppCards,
   type CapabilityExecuteResponse,
+  type ExtAppAction,
+  type ExtAppFieldDefinition,
+  type ExtAppSection,
   type RuntimeExtAppCard,
 } from '@/lib/api/capabilities';
 import { storeReturnTo } from '@/lib/navigation/continuity';
@@ -14,7 +32,9 @@ import { cn } from '@/lib/utils';
 import {
   OAUTH_EVENT_KEY,
   isFreshOAuthEvent,
+  markOAuthEventHandled,
   readLatestOAuthEvent,
+  readLastHandledOAuthEventId,
   readOAuthEvent,
   type OAuthEventPayload,
 } from '@/lib/integrations/oauth-events';
@@ -23,49 +43,652 @@ function runtimeCardKey(card: RuntimeExtAppCard): string {
   return `${card.invocationId}:${card.cardId}`;
 }
 
+function mergeLocalCardsWithIncoming(current: RuntimeExtAppCard[], incoming: RuntimeExtAppCard[]): RuntimeExtAppCard[] {
+  const merged = new Map<string, RuntimeExtAppCard>();
+  for (const card of current) merged.set(runtimeCardKey(card), card);
+  for (const card of incoming) {
+    const key = runtimeCardKey(card);
+    const existing = merged.get(key);
+    if (existing && isTerminalStatus(existing.status) && !isTerminalStatus(card.status)) continue;
+    merged.set(key, card);
+  }
+  return Array.from(merged.values());
+}
+
 function statusBadgeClass(status: RuntimeExtAppCard['status']): string {
   if (status === 'complete') return 'bg-emerald-100 text-emerald-700';
   if (status === 'failed') return 'bg-rose-100 text-rose-700';
   if (status === 'dismissed') return 'bg-slate-100 text-slate-600';
-  if (status === 'in_progress') return 'bg-amber-100 text-amber-700';
+  if (status === 'awaiting_external') return 'bg-sky-100 text-sky-700';
+  if (status === 'in_progress' || status === 'active') return 'bg-amber-100 text-amber-700';
   return 'bg-secondary text-muted-foreground';
 }
 
 function cardIcon(card: RuntimeExtAppCard) {
   if (card.type === 'pending_confirmation') return ShieldCheck;
   if (card.type === 'integration_connect') return Link2;
+  if (card.type === 'integration_disconnect') return ShieldCheck;
+  if (card.type === 'onboarding_goal_select') return Sparkles;
+  if (card.type === 'first_task_launcher') return CheckSquare;
+  if (card.type === 'subscription_nudge' || card.type === 'usage_limit_notice' || card.type === 'free_tier_active') return Sparkles;
   if (card.type === 'plan_selection') return Sparkles;
   if (card.type === 'domain_preferences') return Workflow;
+  if (card.type === 'task_detail_edit') return FileEdit;
+  if (card.type === 'batch_approval_summary') return CheckSquare;
+  if (card.type === 'sync_status') return RefreshCw;
+  if (card.type === 'worker_dispatch_progress') return Cpu;
   return CheckCircle2;
 }
 
-function primaryActionLabel(card: RuntimeExtAppCard): string | null {
-  if (card.type === 'pending_confirmation') return 'Confirm';
-  if (card.type === 'integration_connect') return 'Continue';
-  if (card.type === 'plan_selection' && String(card.payload?.url || '').trim()) return 'Open checkout';
-  return null;
+function isTerminalStatus(status: RuntimeExtAppCard['status']): boolean {
+  return status === 'complete' || status === 'failed' || status === 'dismissed';
 }
 
-export function ExtAppCardHost({
-  cards,
-  className,
+function stepNumber(card: RuntimeExtAppCard): number {
+  const raw = card.payload?.step_number;
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+  return 0;
+}
+
+function cardDescription(card: RuntimeExtAppCard): string {
+  return String(card.description || card.subtitle || card.payload?.message || '').trim();
+}
+
+function fallbackActions(card: RuntimeExtAppCard): ExtAppAction[] {
+  if (Array.isArray(card.actions) && card.actions.length > 0) return card.actions;
+  if (card.type === 'pending_confirmation') {
+    return [{ id: 'confirm', label: 'Confirm', kind: 'primary', eventType: 'submit' }];
+  }
+  if (card.type === 'integration_disconnect') {
+    return [
+      { id: 'confirm', label: 'Confirm', kind: 'primary', eventType: 'submit' },
+      { id: 'dismiss', label: 'Cancel', kind: 'secondary', eventType: 'dismiss' },
+    ];
+  }
+  if (card.type === 'first_task_launcher' || card.type === 'subscription_nudge' || card.type === 'usage_limit_notice' || card.type === 'onboarding_goal_select' || card.type === 'free_tier_active') {
+    return [];
+  }
+  if (card.type === 'integration_connect') {
+    const authUrl = String(card.payload?.authUrl || '').trim();
+    return [
+      ...(authUrl
+        ? [{ id: 'launch_oauth', label: 'Continue OAuth', kind: 'external', eventType: 'resume', externalUrl: authUrl } satisfies ExtAppAction]
+        : []),
+      { id: 'refresh_status', label: 'Refresh status', kind: 'secondary', eventType: 'retry' },
+    ];
+  }
+  if (card.type === 'plan_selection') {
+    const url = String(card.payload?.url || '').trim();
+    return url ? [{ id: 'open_checkout', label: 'Open checkout', kind: 'external', eventType: 'resume', externalUrl: url }] : [];
+  }
+  if (card.type === 'task_detail_edit') {
+    return [{ id: 'save_task', label: 'Save changes', kind: 'primary', eventType: 'submit' }];
+  }
+  if (card.type === 'sync_status') {
+    return [{ id: 'refresh_sync', label: 'Refresh', kind: 'secondary', eventType: 'retry' }];
+  }
+  return [];
+}
+
+function actionButtonClass(kind: ExtAppAction['kind']): string {
+  if (kind === 'primary') return 'bg-primary text-primary-foreground hover:opacity-90';
+  if (kind === 'destructive') return 'bg-red-600 text-white hover:bg-red-700';
+  return 'border border-border bg-background text-foreground hover:bg-secondary';
+}
+
+function readDraftValues(card: RuntimeExtAppCard): Record<string, unknown> {
+  const payloadDraft = card.payload?.draftValues;
+  const serverDraft = card.serverState?.draftValues;
+  if (payloadDraft && typeof payloadDraft === 'object') return payloadDraft as Record<string, unknown>;
+  if (serverDraft && typeof serverDraft === 'object') return serverDraft as Record<string, unknown>;
+  return {};
+}
+
+function withDraftValue(card: RuntimeExtAppCard, fieldId: string, value: string): RuntimeExtAppCard {
+  const draftValues = { ...readDraftValues(card), [fieldId]: value };
+  const nextSections = Array.isArray(card.sections)
+    ? card.sections.map((section) => ({
+        ...section,
+        fields: Array.isArray(section.fields)
+          ? section.fields.map((field) => (field.id === fieldId ? { ...field, value } : field))
+          : section.fields,
+      }))
+    : card.sections;
+  return {
+    ...card,
+    payload: {
+      ...card.payload,
+      draftValues,
+    },
+    serverState: {
+      ...card.serverState,
+      draftValues,
+    },
+    sections: nextSections,
+  };
+}
+
+function SummarySection({ section }: { section: ExtAppSection }) {
+  const items = Array.isArray(section.items) ? section.items : [];
+  if (items.length === 0) return null;
+  return (
+    <div className="rounded-xl border border-border bg-background p-3">
+      {section.title ? <div className="mb-2 text-sm font-semibold text-foreground">{section.title}</div> : null}
+      {section.description ? <p className="mb-3 text-xs text-muted-foreground">{section.description}</p> : null}
+      <div className="grid gap-2 sm:grid-cols-2">
+        {items.map((item, index) => (
+          <div key={`${section.id}:${index}`} className="rounded-lg bg-secondary/50 px-3 py-2">
+            <div className="text-[11px] uppercase tracking-wide text-muted-foreground">{item.label}</div>
+            <div className="text-sm font-medium text-foreground">{item.value}</div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function renderFieldControl(
+  field: ExtAppFieldDefinition,
+  value: string,
+  onChange: (value: string) => void,
+  onBlur: () => void,
+) {
+  const common = {
+    value,
+    onChange: (event: ChangeEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>) => onChange(event.target.value),
+    onBlur,
+    disabled: field.disabled,
+    placeholder: field.placeholder,
+    className: 'w-full rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground outline-none transition-colors focus:border-primary',
+  };
+  if (field.type === 'hidden') return null;
+  if (field.type === 'textarea') return <textarea rows={3} {...common} />;
+  if (field.type === 'select' || field.type === 'radio') {
+    return (
+      <select {...common}>
+        <option value="">Select...</option>
+        {(field.options || []).map((option) => (
+          <option key={option.value} value={option.value}>{option.label}</option>
+        ))}
+      </select>
+    );
+  }
+  return <input {...common} type={field.type === 'number' ? 'number' : 'text'} />;
+}
+
+function FormSection({
+  card,
+  section,
+  onDraftChange,
+  onPersistField,
 }: {
-  cards: RuntimeExtAppCard[];
-  className?: string;
+  card: RuntimeExtAppCard;
+  section: ExtAppSection;
+  onDraftChange: (card: RuntimeExtAppCard, fieldId: string, value: string) => void;
+  onPersistField: (card: RuntimeExtAppCard, fieldId: string, value: string) => void;
 }) {
+  const draftValues = readDraftValues(card);
+  const fields = Array.isArray(section.fields) ? section.fields : [];
+  if (fields.length === 0) return null;
+  return (
+    <div className="rounded-xl border border-border bg-background p-3">
+      {section.title ? <div className="mb-1 text-sm font-semibold text-foreground">{section.title}</div> : null}
+      {section.description ? <p className="mb-3 text-xs text-muted-foreground">{section.description}</p> : null}
+      <div className="space-y-3">
+        {fields.map((field) => {
+          const rawValue = draftValues[field.id] ?? field.value ?? '';
+          const value = rawValue == null ? '' : String(rawValue);
+          return (
+            <label key={`${section.id}:${field.id}`} className={cn('block', field.type === 'hidden' && 'hidden')}>
+              {field.type !== 'hidden' ? (
+                <div className="mb-1 flex items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-foreground">{field.label}</span>
+                  {field.required ? <span className="text-[11px] uppercase tracking-wide text-muted-foreground">Required</span> : null}
+                </div>
+              ) : null}
+              {field.description && field.type !== 'hidden' ? <p className="mb-2 text-xs text-muted-foreground">{field.description}</p> : null}
+              {renderFieldControl(field, value, (nextValue) => onDraftChange(card, field.id, nextValue), () => onPersistField(card, field.id, value))}
+            </label>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function TaskDetailEditBody({ card }: { card: RuntimeExtAppCard }) {
+  const fields = Array.isArray(card.payload?.fields) ? (card.payload.fields as { key: string; label: string; value: unknown }[]) : [];
+  const taskType = String(card.payload?.taskType || '').trim();
+  const taskId = String(card.payload?.taskId || '').trim();
+  return (
+    <div className="space-y-3">
+      {(taskType || taskId) ? (
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
+          {taskType ? <span>Type: <span className="font-medium text-foreground">{taskType}</span></span> : null}
+          {taskId ? <span>ID: <span className="font-mono text-foreground">{taskId}</span></span> : null}
+        </div>
+      ) : null}
+      {fields.length > 0 ? (
+        <div className="rounded-xl border border-border bg-background p-3">
+          <table className="w-full text-sm">
+            <tbody>
+              {fields.map((field) => (
+                <tr key={field.key} className="border-b border-border last:border-0">
+                  <td className="py-1.5 pr-3 text-muted-foreground">{field.label}</td>
+                  <td className="py-1.5 font-medium text-foreground">{String(field.value ?? '--')}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function BatchApprovalSummaryBody({ card }: { card: RuntimeExtAppCard }) {
+  const approved = Array.isArray(card.payload?.approved) ? (card.payload.approved as string[]) : [];
+  const rejected = Array.isArray(card.payload?.rejected) ? (card.payload.rejected as string[]) : [];
+  const total = approved.length + rejected.length;
+  return (
+    <div className="flex flex-wrap items-center gap-3 text-sm">
+      <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-100 px-2.5 py-0.5 text-emerald-700">
+        <CheckCircle2 className="h-3.5 w-3.5" />
+        {approved.length} approved
+      </span>
+      <span className="inline-flex items-center gap-1.5 rounded-full bg-rose-100 px-2.5 py-0.5 text-rose-700">
+        <X className="h-3.5 w-3.5" />
+        {rejected.length} rejected
+      </span>
+      <span className="text-xs text-muted-foreground">{total} total</span>
+    </div>
+  );
+}
+
+function SyncStatusBody({ card }: { card: RuntimeExtAppCard }) {
+  const provider = String(card.payload?.provider || '').trim();
+  const syncType = String(card.payload?.syncType || '').trim();
+  const progress = typeof card.payload?.progress === 'number' ? Math.min(100, Math.max(0, card.payload.progress as number)) : 0;
+  const statusText = String(card.payload?.statusText || '').trim();
+  return (
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
+        {provider ? <span>Provider: <span className="font-medium text-foreground">{provider}</span></span> : null}
+        {syncType ? <span>Sync: <span className="font-medium text-foreground">{syncType}</span></span> : null}
+      </div>
+      <div className="space-y-1">
+        <div className="h-2 w-full overflow-hidden rounded-full bg-secondary">
+          <div className="h-full rounded-full bg-primary transition-all duration-300" style={{ width: `${progress}%` }} />
+        </div>
+        <div className="flex items-center justify-between text-xs text-muted-foreground">
+          {statusText ? <span>{statusText}</span> : <span />}
+          <span>{progress}%</span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function WorkerDispatchProgressBody({ card }: { card: RuntimeExtAppCard }) {
+  const workerType = String(card.payload?.workerType || '').trim();
+  const taskId = String(card.payload?.taskId || '').trim();
+  const output = String(card.payload?.output || '').trim();
+  const phaseLabel = card.status === 'complete' ? 'Completed' : card.status === 'failed' ? 'Failed' : card.status === 'in_progress' ? 'Running' : 'Dispatched';
+  const phaseColor = card.status === 'complete' ? 'text-emerald-600' : card.status === 'failed' ? 'text-rose-600' : card.status === 'in_progress' ? 'text-amber-600' : 'text-slate-500';
+  return (
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
+        {workerType ? <span>Worker: <span className="font-medium text-foreground">{workerType}</span></span> : null}
+        {taskId ? <span>Task: <span className="font-mono text-foreground">{taskId}</span></span> : null}
+      </div>
+      <div className="flex items-center gap-2 text-sm">
+        <span className={cn('font-semibold', phaseColor)}>{phaseLabel}</span>
+        {card.status === 'in_progress' ? <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-600" /> : null}
+      </div>
+      {output && (card.status === 'complete' || card.status === 'failed') ? (
+        <div className="rounded-xl border border-border bg-background p-3">
+          <pre className="whitespace-pre-wrap text-xs text-muted-foreground">{output}</pre>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function FirstTaskLauncherBody({ card, onSendPrompt }: { card: RuntimeExtAppCard; onSendPrompt?: (prompt: string) => void }) {
+  const suggestions = Array.isArray(card.payload?.suggestions) ? (card.payload.suggestions as Array<{ label: string; prompt: string; description?: string }>) : [];
+  if (suggestions.length === 0) return null;
+  return (
+    <div className="space-y-3">
+      <div className="rounded-xl border border-border bg-background p-3">
+        <div className="mb-1 text-sm font-semibold text-foreground">Do something now</div>
+        <p className="mb-3 text-xs text-muted-foreground">Pick the fastest path to first value.</p>
+        <div className="grid gap-2 md:grid-cols-3">
+          {suggestions.map((item) => (
+            <button
+              key={item.label}
+              type="button"
+              onClick={() => onSendPrompt?.(item.prompt)}
+              disabled={!onSendPrompt}
+              className="rounded-2xl border border-border bg-card p-4 text-left transition-colors hover:border-primary/35 hover:bg-secondary/30 disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              <p className="text-sm font-semibold text-foreground">{item.label}</p>
+              {item.description ? <p className="mt-1 text-xs text-muted-foreground">{item.description}</p> : null}
+            </button>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function EmbeddedCardBody({
+  card,
+  onDraftChange,
+  onPersistField,
+  onSendPrompt,
+}: {
+  card: RuntimeExtAppCard;
+  onDraftChange: (card: RuntimeExtAppCard, fieldId: string, value: string) => void;
+  onPersistField: (card: RuntimeExtAppCard, fieldId: string, value: string) => void;
+  onSendPrompt?: (prompt: string) => void;
+}) {
+  const sections = Array.isArray(card.sections) ? card.sections : [];
+  return (
+    <div className="space-y-3">
+      {card.type === 'task_detail_edit' ? <TaskDetailEditBody card={card} /> : null}
+      {card.type === 'batch_approval_summary' ? <BatchApprovalSummaryBody card={card} /> : null}
+      {card.type === 'sync_status' ? <SyncStatusBody card={card} /> : null}
+      {card.type === 'worker_dispatch_progress' ? <WorkerDispatchProgressBody card={card} /> : null}
+      {card.type === 'first_task_launcher' ? <FirstTaskLauncherBody card={card} onSendPrompt={onSendPrompt} /> : null}
+      {sections.map((section) => {
+        if (section.kind === 'form') {
+          return <FormSection key={section.id} card={card} section={section} onDraftChange={onDraftChange} onPersistField={onPersistField} />;
+        }
+        return <SummarySection key={section.id} section={section} />;
+      })}
+    </div>
+  );
+}
+
+interface SingleCardProps {
+  card: RuntimeExtAppCard;
+  busy: boolean;
+  suppressActions?: boolean;
+  onDismiss: (card: RuntimeExtAppCard) => void;
+  onDraftChange: (card: RuntimeExtAppCard, fieldId: string, value: string) => void;
+  onPersistField: (card: RuntimeExtAppCard, fieldId: string, value: string) => void;
+  onAction: (card: RuntimeExtAppCard, action: ExtAppAction) => void;
+  onSendPrompt?: (prompt: string) => void;
+}
+
+function SingleCard({ card, busy, suppressActions = false, onDismiss, onDraftChange, onPersistField, onAction, onSendPrompt }: SingleCardProps) {
+  const Icon = cardIcon(card);
+  const actions = fallbackActions(card);
+  const description = cardDescription(card);
+  const canDismiss = !suppressActions;
+  const showActions = !suppressActions && !isTerminalStatus(card.status) && actions.length > 0;
+  const provider = String(card.payload?.provider || '').trim();
+  const providerLabel = provider ? provider.replace(/_/g, ' ').replace(/\w/g, (m) => m.toUpperCase()) : '';
+  const operation = String(card.payload?.operation || '').trim();
+  const toneClass = card.type === 'integration_disconnect'
+    ? 'bg-[hsl(var(--chat-warn-soft,30_70%_95%))] border-[hsl(var(--chat-warn,28_70%_55%))]/25'
+    : 'bg-[hsl(var(--chat-bg,30_25%_98%))]';
+  return (
+    <div className={cn('rounded-2xl border border-[hsl(var(--chat-border,30_15%_90%))] p-4 shadow-[var(--chat-shadow-sm)]', toneClass)}>
+      <div className="flex items-start justify-between gap-3">
+        <div className="flex min-w-0 items-start gap-3">
+          <div className="mt-0.5 flex h-10 w-10 items-center justify-center overflow-hidden rounded-xl bg-primary/10 text-primary">
+            {card.type === 'integration_connect' && provider ? (
+              <img
+                src={`/assets/integrations/${provider.replace('_', '-')}.svg`}
+                alt={provider}
+                className="h-6 w-6 object-contain"
+                onError={(event) => {
+                  const target = event.target as HTMLImageElement;
+                  target.style.display = 'none';
+                }}
+              />
+            ) : null}
+            {!(card.type === 'integration_connect' && provider) ? <Icon className="h-5 w-5" /> : null}
+          </div>
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <h3 className="text-sm font-semibold text-foreground">{card.title}</h3>
+              <span className={cn('rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide', statusBadgeClass(card.status))}>
+                {card.status.replace('_', ' ')}
+              </span>
+              {card.version ? <span className="text-[10px] uppercase tracking-wide text-muted-foreground">v{card.version}</span> : null}
+            </div>
+            {description ? <p className="mt-1 text-sm text-muted-foreground">{description}</p> : null}
+            {card.type === 'integration_disconnect' && providerLabel ? (
+              <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                <span className="rounded-full bg-background/70 px-2 py-1">Provider: {providerLabel}</span>
+                <span className="rounded-full bg-background/70 px-2 py-1">{operation === 'cancel_pending_connect' ? 'Cancel pending connect' : 'Disconnect active integration'}</span>
+              </div>
+            ) : null}
+          </div>
+        </div>
+        {canDismiss ? (
+          <button
+            type="button"
+            onClick={() => onDismiss(card)}
+            disabled={busy}
+            className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-border bg-background text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground disabled:cursor-not-allowed disabled:opacity-60"
+            aria-label={`Dismiss ${card.title}`}
+          >
+            <X className="h-4 w-4" />
+          </button>
+        ) : null}
+      </div>
+
+      <div className="mt-4">
+        <EmbeddedCardBody card={card} onDraftChange={onDraftChange} onPersistField={onPersistField} onSendPrompt={onSendPrompt} />
+      </div>
+
+      {showActions ? (
+        <div className="mt-4 flex flex-wrap items-center gap-2">
+          {actions.map((action) => (
+            <button
+              key={action.id}
+              type="button"
+              onClick={() => onAction(card, action)}
+              disabled={busy || action.disabled}
+              className={cn(
+                'inline-flex items-center gap-2 rounded-xl px-3 py-2 text-sm font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-60',
+                actionButtonClass(action.kind),
+              )}
+            >
+              {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : action.kind === 'external' ? <ExternalLink className="h-4 w-4" /> : action.kind === 'primary' ? <Check className="h-4 w-4" /> : <RefreshCw className="h-4 w-4" />}
+              {action.label}
+            </button>
+          ))}
+          {card.resumeToken ? <span className="text-xs text-muted-foreground">Resume token: {card.resumeToken}</span> : null}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+interface CardChainGroupProps {
+  cards: RuntimeExtAppCard[];
+  chainId: string;
+  busyKeys: Record<string, boolean>;
+  onDismiss: (card: RuntimeExtAppCard) => void;
+  onDraftChange: (card: RuntimeExtAppCard, fieldId: string, value: string) => void;
+  onPersistField: (card: RuntimeExtAppCard, fieldId: string, value: string) => void;
+  onAction: (card: RuntimeExtAppCard, action: ExtAppAction) => void;
+  onSendPrompt?: (prompt: string) => void;
+}
+
+function CardChainGroup({ cards, chainId, busyKeys, onDismiss, onDraftChange, onPersistField, onAction, onSendPrompt }: CardChainGroupProps) {
+  const sortedCards = useMemo(() => [...cards].sort((a, b) => stepNumber(a) - stepNumber(b) || a.cardId.localeCompare(b.cardId)), [cards]);
+  const activeIndex = useMemo(() => {
+    const idx = sortedCards.findIndex((card) => !isTerminalStatus(card.status));
+    return idx >= 0 ? idx : sortedCards.length - 1;
+  }, [sortedCards]);
+
+  return (
+    <div className="rounded-2xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-bg,30_25%_98%))] p-4 shadow-[var(--chat-shadow-sm)]">
+      <div className="mb-3 flex items-center gap-2">
+        <div className="flex h-5 w-5 items-center justify-center rounded-md bg-primary/10 text-primary">
+          <Workflow className="h-3.5 w-3.5" />
+        </div>
+        <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Multi-step flow</span>
+        <span className="text-xs text-muted-foreground/60">{sortedCards.filter((card) => isTerminalStatus(card.status)).length}/{sortedCards.length} complete</span>
+      </div>
+      <div className="flex flex-col">
+        <AnimatePresence initial={false}>
+          {sortedCards.map((card, index) => {
+            const key = runtimeCardKey(card);
+            const busy = Boolean(busyKeys[key]);
+            const isCompleted = isTerminalStatus(card.status);
+            const isActive = index === activeIndex;
+            const isLast = index === sortedCards.length - 1;
+            return (
+              <motion.div key={key} initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }} transition={{ duration: 0.2, ease: 'easeOut' }} className="flex gap-3">
+                <div className="flex flex-col items-center">
+                  <div
+                    className={cn(
+                      'flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-xs font-semibold transition-colors',
+                      isCompleted && card.status === 'complete'
+                        ? 'bg-emerald-500 text-white'
+                        : isCompleted && card.status === 'failed'
+                          ? 'bg-rose-500 text-white'
+                          : isCompleted
+                            ? 'bg-slate-400 text-white'
+                            : isActive
+                              ? 'bg-primary text-primary-foreground ring-2 ring-primary'
+                              : 'bg-secondary text-muted-foreground',
+                    )}
+                  >
+                    {isCompleted && card.status === 'complete' ? <Check className="h-3.5 w-3.5" /> : isCompleted && card.status === 'failed' ? <X className="h-3.5 w-3.5" /> : index + 1}
+                  </div>
+                  {!isLast ? <div className={cn('mt-1 w-0 grow border-l-2', isCompleted ? 'border-primary/30' : 'border-border')} style={{ minHeight: 16 }} /> : null}
+                </div>
+                <div className={cn('mb-3 min-w-0 flex-1 transition-opacity', isCompleted && !isActive ? 'opacity-60' : 'opacity-100')}>
+                  <SingleCard
+                    card={card}
+                    busy={busy}
+                    suppressActions={!isActive}
+                    onDismiss={onDismiss}
+                    onDraftChange={onDraftChange}
+                    onPersistField={onPersistField}
+                    onAction={onAction}
+                    onSendPrompt={onSendPrompt}
+                  />
+                </div>
+              </motion.div>
+            );
+          })}
+        </AnimatePresence>
+      </div>
+    </div>
+  );
+}
+
+interface CardGroup {
+  type: 'single' | 'chain';
+  chainId: string | null;
+  cards: RuntimeExtAppCard[];
+  sortKey: string;
+}
+
+function groupCardsByChain(cards: RuntimeExtAppCard[]): CardGroup[] {
+  const chainMap = new Map<string, RuntimeExtAppCard[]>();
+  const singles: RuntimeExtAppCard[] = [];
+  for (const card of cards) {
+    if (card.chainId) {
+      const group = chainMap.get(card.chainId) || [];
+      group.push(card);
+      chainMap.set(card.chainId, group);
+    } else {
+      singles.push(card);
+    }
+  }
+  const groups: CardGroup[] = [];
+  for (const [chainId, chainCards] of chainMap.entries()) {
+    groups.push({ type: 'chain', chainId, cards: chainCards, sortKey: chainCards[0]?.title || chainId });
+  }
+  for (const card of singles) {
+    groups.push({ type: 'single', chainId: null, cards: [card], sortKey: card.title });
+  }
+  groups.sort((a, b) => a.sortKey.localeCompare(b.sortKey));
+  return groups;
+}
+
+export function ExtAppCardHost({ cards, className, onSendPrompt }: { cards: RuntimeExtAppCard[]; className?: string; onSendPrompt?: (prompt: string) => void }) {
   const navigate = useNavigate();
   const { addToast } = useToast();
   const [localCards, setLocalCards] = useState<RuntimeExtAppCard[]>(cards);
   const [busyKeys, setBusyKeys] = useState<Record<string, boolean>>({});
+  const [cardLocks, setCardLocks] = useState<Record<string, RuntimeExtAppCard | null>>({});
   const processedOauthEventIdsRef = useRef<Set<string>>(new Set());
+
+  const applyCardLocks = (nextCards: RuntimeExtAppCard[], locks: Record<string, RuntimeExtAppCard | null>): RuntimeExtAppCard[] => {
+    const mapped = new Map(nextCards.map((card) => [runtimeCardKey(card), card]));
+    for (const [key, value] of Object.entries(locks)) {
+      if (value === null) {
+        mapped.delete(key);
+      } else {
+        mapped.set(key, value);
+      }
+    }
+    return Array.from(mapped.values());
+  };
 
   useEffect(() => {
     if (cards.length === 0) {
-      setLocalCards([]);
+      setLocalCards(applyCardLocks([], cardLocks));
       return;
     }
-    setLocalCards((prev) => mergeRuntimeExtAppCards(prev, cards));
-  }, [cards]);
+    setLocalCards((prev) => applyCardLocks(mergeLocalCardsWithIncoming(prev, cards), cardLocks));
+  }, [cards, cardLocks]);
+
+  const applyUiActions = (response: CapabilityExecuteResponse) => {
+    for (const action of response.result.uiActions || []) {
+      if (action.type === 'toast' && action.message) addToast(action.message, action.tone || 'info');
+      if (action.type === 'navigate' && action.path) navigate(action.path);
+      if (action.type === 'refresh' && Array.isArray(action.targets) && action.targets.length > 0) {
+        window.dispatchEvent(new CustomEvent('stimulir:capability-refresh', { detail: { targets: action.targets } }));
+      }
+    }
+  };
+
+  const updateBusy = (card: RuntimeExtAppCard, busy: boolean) => {
+    const key = runtimeCardKey(card);
+    setBusyKeys((prev) => ({ ...prev, [key]: busy }));
+  };
+
+  const replaceFromResponse = (card: RuntimeExtAppCard, response: CapabilityExecuteResponse) => {
+    const nextCards = toRuntimeExtAppCards(response, card.scope);
+    const key = runtimeCardKey(card);
+    setLocalCards((prev) => {
+      const remaining = prev.filter((item) => runtimeCardKey(item) !== runtimeCardKey(card));
+      const merged = nextCards.length > 0 ? mergeRuntimeExtAppCards(remaining, nextCards) : remaining;
+      return applyCardLocks(merged, cardLocks);
+    });
+    if (nextCards.length === 0) {
+      setCardLocks((prev) => ({ ...prev, [key]: null }));
+    } else if (nextCards.some((item) => runtimeCardKey(item) === key && isTerminalStatus(item.status))) {
+      const locked = nextCards.find((item) => runtimeCardKey(item) === key) || null;
+      setCardLocks((prev) => ({ ...prev, [key]: locked }));
+    }
+  };
+
+  const emitUiEvent = async (card: RuntimeExtAppCard, action: ExtAppAction, payload?: Record<string, unknown>) => {
+    const response = await capabilitiesApi.uiEvent({
+      invocationId: card.invocationId,
+      scope: card.scope,
+      eventType: action.eventType,
+      cardId: card.cardId,
+      actionId: action.id,
+      instanceId: card.instanceId || undefined,
+      payload: payload || action.payload || {},
+    });
+    applyUiActions(response);
+    replaceFromResponse(card, response);
+    return response;
+  };
 
   useEffect(() => {
     const matchesIntegrationCard = (card: RuntimeExtAppCard, payload: OAuthEventPayload) => {
@@ -75,22 +698,17 @@ export function ExtAppCardHost({
       if (provider && eventProvider && provider !== eventProvider) return false;
       const cardBusinessProfileId = String(card.payload?.businessProfileId || '').trim();
       const eventBusinessProfileId = String(payload.business_profile_id || '').trim();
-      if (cardBusinessProfileId && eventBusinessProfileId && cardBusinessProfileId !== eventBusinessProfileId) {
-        return false;
-      }
+      if (cardBusinessProfileId && eventBusinessProfileId && cardBusinessProfileId !== eventBusinessProfileId) return false;
       return true;
     };
 
     const processOAuthEvent = async (payload: OAuthEventPayload | null) => {
       if (!payload || !isFreshOAuthEvent(payload)) return;
+      if (payload.event_id && readLastHandledOAuthEventId() === payload.event_id) return;
       if (payload.event_id && processedOauthEventIdsRef.current.has(payload.event_id)) return;
       const matchingCards = localCards.filter((card) => matchesIntegrationCard(card, payload));
       if (matchingCards.length === 0) return;
-
-      if (payload.event_id) {
-        processedOauthEventIdsRef.current.add(payload.event_id);
-      }
-
+      if (payload.event_id) processedOauthEventIdsRef.current.add(payload.event_id);
       for (const card of matchingCards) {
         updateBusy(card, true);
         try {
@@ -99,6 +717,7 @@ export function ExtAppCardHost({
             scope: card.scope,
             eventType: 'oauth_callback',
             cardId: card.cardId,
+            instanceId: card.instanceId || undefined,
             payload: {
               status: payload.type === 'OAUTH_SUCCESS' || payload.type === 'MCP_OAUTH_SUCCESS' ? 'success' : 'error',
               provider: payload.provider,
@@ -117,22 +736,19 @@ export function ExtAppCardHost({
           updateBusy(card, false);
         }
       }
+      if (payload.event_id) markOAuthEventHandled(payload.event_id);
     };
 
     void processOAuthEvent(readLatestOAuthEvent());
-
     const onStorage = (event: StorageEvent) => {
       if (event.key !== OAUTH_EVENT_KEY) return;
       void processOAuthEvent(readOAuthEvent(event.newValue));
     };
-
     const onMessage = (event: MessageEvent) => {
       if (event.origin !== window.location.origin) return;
       const data = event.data || {};
       const type = String(data.type || '').trim();
-      if (type !== 'OAUTH_SUCCESS' && type !== 'OAUTH_ERROR' && type !== 'MCP_OAUTH_SUCCESS' && type !== 'MCP_OAUTH_ERROR') {
-        return;
-      }
+      if (type !== 'OAUTH_SUCCESS' && type !== 'OAUTH_ERROR' && type !== 'MCP_OAUTH_SUCCESS' && type !== 'MCP_OAUTH_ERROR') return;
       void processOAuthEvent({
         type: type as OAuthEventPayload['type'],
         event_id: String(data.event_id || `ext-app-${Date.now()}`),
@@ -144,7 +760,6 @@ export function ExtAppCardHost({
         error: data.error,
       });
     };
-
     window.addEventListener('storage', onStorage);
     window.addEventListener('message', onMessage);
     return () => {
@@ -152,40 +767,6 @@ export function ExtAppCardHost({
       window.removeEventListener('message', onMessage);
     };
   }, [addToast, localCards, navigate]);
-
-  const orderedCards = useMemo(
-    () => [...localCards].sort((left, right) => left.title.localeCompare(right.title)),
-    [localCards],
-  );
-
-  const applyUiActions = (response: CapabilityExecuteResponse) => {
-    for (const action of response.result.uiActions || []) {
-      if (action.type === 'toast' && action.message) {
-        addToast(action.message, action.tone || 'info');
-      }
-      if (action.type === 'navigate' && action.path) {
-        navigate(action.path);
-      }
-      if (action.type === 'refresh' && Array.isArray(action.targets) && action.targets.length > 0) {
-        window.dispatchEvent(
-          new CustomEvent('stimulir:capability-refresh', { detail: { targets: action.targets } }),
-        );
-      }
-    }
-  };
-
-  const updateBusy = (card: RuntimeExtAppCard, busy: boolean) => {
-    const key = runtimeCardKey(card);
-    setBusyKeys((prev) => ({ ...prev, [key]: busy }));
-  };
-
-  const replaceFromResponse = (card: RuntimeExtAppCard, response: CapabilityExecuteResponse) => {
-    const nextCards = toRuntimeExtAppCards(response, card.scope);
-    setLocalCards((prev) => {
-      const remaining = prev.filter((item) => runtimeCardKey(item) !== runtimeCardKey(card));
-      return nextCards.length > 0 ? mergeRuntimeExtAppCards(remaining, nextCards) : remaining;
-    });
-  };
 
   const handleDismiss = async (card: RuntimeExtAppCard) => {
     updateBusy(card, true);
@@ -195,9 +776,12 @@ export function ExtAppCardHost({
         scope: card.scope,
         eventType: 'dismiss',
         cardId: card.cardId,
+        instanceId: card.instanceId || undefined,
       });
       applyUiActions(response);
-      setLocalCards((prev) => prev.filter((item) => runtimeCardKey(item) !== runtimeCardKey(card)));
+      const key = runtimeCardKey(card);
+      setCardLocks((prev) => ({ ...prev, [key]: null }));
+      setLocalCards((prev) => prev.filter((item) => runtimeCardKey(item) !== key));
     } catch (error: any) {
       addToast(error?.response?.data?.detail || error?.message || 'Failed to dismiss card.', 'error');
     } finally {
@@ -205,137 +789,138 @@ export function ExtAppCardHost({
     }
   };
 
-  const handleConfirm = async (card: RuntimeExtAppCard) => {
+  const handlePersistField = async (card: RuntimeExtAppCard, fieldId: string, value: string) => {
+    try {
+      await emitUiEvent(card, { id: `field:${fieldId}`, label: 'Persist field', kind: 'secondary', eventType: 'change' }, { fieldId, value });
+    } catch (error: any) {
+      addToast(error?.response?.data?.detail || error?.message || 'Failed to save draft state.', 'error');
+    }
+  };
+
+  const handleAction = async (card: RuntimeExtAppCard, action: ExtAppAction) => {
+    const nextPayload = {
+      ...(action.payload || {}),
+      values: readDraftValues(card),
+    };
     updateBusy(card, true);
     try {
-      const response = await capabilitiesApi.confirm({
-        invocationId: card.invocationId,
-        scope: card.scope,
-      });
-      applyUiActions(response);
-      replaceFromResponse(card, response);
+      if (action.confirmText && !window.confirm(action.confirmText)) return;
+      if ((card.type === 'pending_confirmation' || card.type === 'integration_disconnect' || card.requiresConfirmation) && action.eventType === 'submit') {
+        const response = await capabilitiesApi.confirm({
+          invocationId: card.invocationId,
+          scope: card.scope,
+        });
+        applyUiActions(response);
+        if (response.result.success && (!response.result.cards || response.result.cards.length === 0)) {
+          const providerLabel = String(card.payload?.provider || '').trim().replace(/_/g, ' ').replace(/\b\w/g, (m) => m.toUpperCase());
+          const completedCard: RuntimeExtAppCard = {
+            ...card,
+            status: 'complete',
+            description: String(response.result.data?.message || `${card.title} completed.`),
+            payload: {
+              ...card.payload,
+              message: String(response.result.data?.message || `${card.title} completed.`),
+            },
+            actions: [],
+            sections: [
+              ...(card.type === 'integration_disconnect'
+                ? [
+                    {
+                      id: 'disconnect-summary',
+                      title: 'Connection state',
+                      kind: 'summary' as const,
+                      items: [
+                        { label: 'Provider', value: providerLabel || 'Integration' },
+                        {
+                          label: 'Operation',
+                          value: String(card.payload?.operation || '') === 'cancel_pending_connect' ? 'Pending connection cancelled' : 'Disconnected',
+                          tone: 'success' as const,
+                        },
+                      ],
+                    },
+                  ]
+                : []),
+              {
+                id: 'confirmation-result',
+                title: 'Completed',
+                kind: 'summary',
+                items: [
+                  {
+                    label: 'Result',
+                    value: String(response.result.data?.message || `${card.title} completed.`),
+                    tone: 'success',
+                  },
+                ],
+              },
+            ],
+          };
+          const key = runtimeCardKey(card);
+          setCardLocks((prev) => ({ ...prev, [key]: completedCard }));
+          setLocalCards((prev) => applyCardLocks(prev.map((item) => (runtimeCardKey(item) === key ? completedCard : item)), { ...cardLocks, [key]: completedCard }));
+          addToast(response.result.data?.message || `${card.title} confirmed.`, 'success');
+          return;
+        }
+        replaceFromResponse(card, response);
+        return;
+      }
+      if (action.kind === 'external' && action.externalUrl) {
+        await emitUiEvent(card, action, nextPayload);
+        const currentPath = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+        storeReturnTo(currentPath);
+        const popup = window.open(action.externalUrl, '_blank', 'popup=yes,width=640,height=840');
+        if (!popup) window.location.assign(action.externalUrl);
+        return;
+      }
+      const response = await emitUiEvent(card, action, nextPayload);
       if (response.result.success && (!response.result.cards || response.result.cards.length === 0)) {
-        addToast(response.result.data?.message || `${card.title} completed.`, 'success');
+        addToast(response.result.data?.message || `${card.title} updated.`, 'success');
       }
     } catch (error: any) {
-      addToast(error?.response?.data?.detail || error?.message || 'Failed to confirm action.', 'error');
+      addToast(error?.response?.data?.detail || error?.message || `Failed to process ${card.title}.`, 'error');
     } finally {
       updateBusy(card, false);
     }
   };
 
-  const handleOpenExternal = async (card: RuntimeExtAppCard, urlValue: string) => {
-    const target = String(urlValue || '').trim();
-    if (!target) return;
-    updateBusy(card, true);
-    try {
-      await capabilitiesApi.uiEvent({
-        invocationId: card.invocationId,
-        scope: card.scope,
-        eventType: 'resume',
-        cardId: card.cardId,
-        payload: { action: 'open_external' },
-      });
-    } catch {
-      // Non-blocking logging path only.
-    } finally {
-      updateBusy(card, false);
-    }
-
-    const currentPath = `${window.location.pathname}${window.location.search}${window.location.hash}`;
-    storeReturnTo(currentPath);
-    const popup = window.open(target, '_blank', 'popup=yes,width=640,height=840');
-    if (!popup) {
-      window.location.assign(target);
-      return;
-    }
+  const handleDraftChange = (card: RuntimeExtAppCard, fieldId: string, value: string) => {
+    setLocalCards((prev) => prev.map((item) => (runtimeCardKey(item) === runtimeCardKey(card) ? withDraftValue(item, fieldId, value) : item)));
   };
 
-  if (orderedCards.length === 0) return null;
+  const cardGroups = useMemo(() => groupCardsByChain(localCards), [localCards]);
+  if (cardGroups.length === 0) return null;
 
   return (
     <div className={cn('border-t border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] px-4 pt-4', className)}>
       <div className="mx-auto flex w-full max-w-3xl flex-col gap-3">
-        {orderedCards.map((card) => {
+        {cardGroups.map((group) => {
+          if (group.type === 'chain' && group.chainId) {
+            return (
+              <CardChainGroup
+                key={`chain:${group.chainId}`}
+                cards={group.cards}
+                chainId={group.chainId}
+                busyKeys={busyKeys}
+                onDismiss={handleDismiss}
+                onDraftChange={handleDraftChange}
+                onPersistField={handlePersistField}
+                onAction={handleAction}
+                onSendPrompt={onSendPrompt}
+              />
+            );
+          }
+          const card = group.cards[0];
           const key = runtimeCardKey(card);
-          const busy = Boolean(busyKeys[key]);
-          const Icon = cardIcon(card);
-          const primaryLabel = primaryActionLabel(card);
-          const detail =
-            card.type === 'pending_confirmation'
-              ? String(card.payload?.message || '').trim()
-              : card.type === 'integration_connect'
-                ? `Continue the ${String(card.payload?.provider || 'integration')} connection flow.`
-                : card.type === 'domain_preferences'
-                  ? `Default workspace: ${String(card.payload?.defaultOpsDomain || '').trim() || 'finance'}`
-                  : card.type === 'business_profile_confirm'
-                    ? String(card.payload?.name || card.payload?.businessProfileName || '').trim() || 'Business profile ready.'
-                    : card.type === 'plan_selection'
-                      ? String(card.payload?.productId || '').trim() || 'Billing flow ready.'
-                      : '';
-
           return (
-            <div
+            <SingleCard
               key={key}
-              className="rounded-2xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-bg,30_25%_98%))] p-4 shadow-[var(--chat-shadow-sm)]"
-            >
-              <div className="flex items-start justify-between gap-3">
-                <div className="flex min-w-0 items-start gap-3">
-                  <div className="mt-0.5 flex h-10 w-10 items-center justify-center rounded-xl bg-primary/10 text-primary">
-                    <Icon className="h-5 w-5" />
-                  </div>
-                  <div className="min-w-0">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <h3 className="text-sm font-semibold text-foreground">{card.title}</h3>
-                      <span className={cn('rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide', statusBadgeClass(card.status))}>
-                        {card.status.replace('_', ' ')}
-                      </span>
-                    </div>
-                    {detail ? (
-                      <p className="mt-1 text-sm text-muted-foreground">{detail}</p>
-                    ) : null}
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => void handleDismiss(card)}
-                  disabled={busy}
-                  className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-border bg-background text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground disabled:cursor-not-allowed disabled:opacity-60"
-                  aria-label={`Dismiss ${card.title}`}
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              </div>
-
-              {primaryLabel ? (
-                <div className="mt-4 flex flex-wrap items-center gap-2">
-                  {card.type === 'pending_confirmation' ? (
-                    <button
-                      type="button"
-                      onClick={() => void handleConfirm(card)}
-                      disabled={busy}
-                      className="inline-flex items-center gap-2 rounded-xl bg-primary px-3 py-2 text-sm font-semibold text-primary-foreground transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-60"
-                    >
-                      {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <ShieldCheck className="h-4 w-4" />}
-                      {primaryLabel}
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => void handleOpenExternal(card, String(card.payload?.authUrl || card.payload?.url || ''))}
-                      disabled={busy}
-                      className="inline-flex items-center gap-2 rounded-xl bg-primary px-3 py-2 text-sm font-semibold text-primary-foreground transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-60"
-                    >
-                      {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <ExternalLink className="h-4 w-4" />}
-                      {primaryLabel}
-                    </button>
-                  )}
-                  {card.resumeToken ? (
-                    <span className="text-xs text-muted-foreground">Resume token: {card.resumeToken}</span>
-                  ) : null}
-                </div>
-              ) : null}
-            </div>
+              card={card}
+              busy={Boolean(busyKeys[key])}
+              onDismiss={handleDismiss}
+              onDraftChange={handleDraftChange}
+              onPersistField={handlePersistField}
+              onAction={handleAction}
+              onSendPrompt={onSendPrompt}
+            />
           );
         })}
       </div>

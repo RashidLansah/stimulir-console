@@ -232,3 +232,58 @@ def build_prompt_calibration_variables(
         "urgency_window": _value_or_unspecified(urgency_window),
         "response_rhythm": _value_or_unspecified(response_rhythm),
     }
+
+
+def build_behavioral_prompt_variables(
+    context: Optional[Dict[str, Any]] = None,
+) -> Dict[str, str]:
+    ctx = context or {}
+
+    def _pick(*keys: str) -> str:
+        for key in keys:
+            value = _clean_text(ctx.get(key))
+            if value:
+                return value
+        return ""
+
+    surface_mode = (_pick("surface_mode", "surfaceMode", "mode_context", "modeContext") or "chat").lower()
+    if surface_mode not in {"chat", "govern", "ext_app", "setup"}:
+        if "govern" in surface_mode:
+            surface_mode = "govern"
+        elif "setup" in surface_mode:
+            surface_mode = "setup"
+        elif "ext" in surface_mode:
+            surface_mode = "ext_app"
+        else:
+            surface_mode = "chat"
+
+    pending_workflow_count_raw = _pick("pending_workflow_count", "pendingWorkflowCount", "active_workflow_count", "activeWorkflowCount")
+    try:
+        pending_workflow_count = max(0, int(pending_workflow_count_raw or "0"))
+    except Exception:
+        pending_workflow_count = 0
+
+    workflow_state = _pick("workflow_state", "workflowState")
+    if not workflow_state:
+        operation_type = _pick("operation_type", "operationType").lower()
+        if pending_workflow_count > 0:
+            workflow_state = "workflow_active"
+        elif any(token in operation_type for token in ("incident", "outage", "close", "month_end")):
+            workflow_state = "urgent"
+        else:
+            workflow_state = "steady"
+
+    operator_sophistication = _pick("operator_sophistication", "operatorSophistication") or "experienced operator"
+    previous_persona_mode = _pick("previous_persona_mode", "previousPersonaMode", "last_persona_mode", "lastPersonaMode") or "none"
+    active_workflow_summary = _pick("active_workflow_summary", "activeWorkflowSummary") or "none"
+    pending_ext_app_types = _pick("pending_ext_app_types", "pendingExtAppTypes") or "none"
+
+    return {
+        "surface_mode": surface_mode,
+        "workflow_state": workflow_state,
+        "operator_sophistication": operator_sophistication,
+        "previous_persona_mode": previous_persona_mode,
+        "active_workflow_summary": active_workflow_summary,
+        "pending_workflow_count": str(pending_workflow_count),
+        "pending_ext_app_types": pending_ext_app_types,
+    }

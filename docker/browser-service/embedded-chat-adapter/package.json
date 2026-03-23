@@ -8,6 +8,9 @@
     "@chat-adapter/teams": "4.20.1",
     "@chat-adapter/telegram": "4.20.1",
     "@chat-adapter/whatsapp": "4.20.1",
-    "chat": "4.20.1"
+    "@whiskeysockets/baileys": "7.0.0-rc.9",
+    "chat": "4.20.1",
+    "pino": "^9.6.0",
+    "qrcode": "^1.5.4"
   }
 }

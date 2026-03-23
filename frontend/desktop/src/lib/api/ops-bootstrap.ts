@@ -37,6 +37,13 @@ export interface OpsBootstrapTaskPage {
   items: any[];
 }
 
+export interface OpsEmptyStatePrompt {
+  key: string;
+  label: string;
+  prompt: string;
+  variant?: 'default' | 'accent';
+}
+
 export interface OpsBootstrapResponse {
   ops_domain: OpsDomain;
   month?: string | null;
@@ -44,6 +51,7 @@ export interface OpsBootstrapResponse {
   profiles: BusinessProfile[];
   active_profile_id?: string | null;
   ai_access?: OpsBootstrapAiAccess | null;
+  empty_state_prompts?: OpsEmptyStatePrompt[];
   task_page: OpsBootstrapTaskPage;
 }
 

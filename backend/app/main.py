@@ -45,6 +45,14 @@ async def lifespan(app: FastAPI):
 
     runtime_tasks = await start_runtime_tasks(APP_ROLE)
 
+    # Register SQLAlchemy cache invalidation hooks (auto-invalidate on flush)
+    from app.core.cache_hooks import register_cache_hooks
+    register_cache_hooks()
+
+    # Warm the Redis connection (non-blocking -- falls back to local if unavailable)
+    from app.core.cache import get_redis
+    await get_redis()
+
     # Initialize PostHog client on startup (warms the LRU cache)
     try:
         from app.services.posthog_client import get_posthog_client
@@ -63,6 +71,11 @@ async def lifespan(app: FastAPI):
         get_posthog_client().flush()
     except Exception as _ph_err:
         logger.warning("PostHog flush failed: %s", _ph_err)
+
+    # Shutdown: close Redis cache connection
+    logger.info("Closing Redis cache connection...")
+    from app.core.cache import close_redis
+    await close_redis()
 
     # Shutdown: close database connections
     logger.info("Closing database connections...")

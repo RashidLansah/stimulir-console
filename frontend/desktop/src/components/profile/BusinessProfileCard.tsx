@@ -162,7 +162,6 @@ export function ConnectedIntegrationStack({
 }
 
 export function BusinessProfileCard({ profile, isSelected, onClick, onSettings }: BusinessProfileCardProps) {
-  const vendorCount = Object.keys(profile.vendor_patterns || {}).length;
   const patternCount = Object.keys(profile.context_patterns || {}).length;
   const activeIntegrations = getActiveProfileIntegrations(profile);
   const connectedSummary = activeIntegrations.map(getProfileIntegrationDisplayName).join(' · ');
@@ -270,8 +269,8 @@ export function BusinessProfileCard({ profile, isSelected, onClick, onSettings }
         </div>
         <div className="bg-secondary/50 rounded-lg p-3 text-center">
           <Users className="w-4 h-4 mx-auto mb-1 text-purple-500" />
-          <p className="text-lg font-semibold text-foreground">{vendorCount}</p>
-          <p className="text-xs text-muted-foreground">Vendors</p>
+          <p className="text-lg font-semibold text-foreground">{activeIntegrations.length}</p>
+          <p className="text-xs text-muted-foreground">Connected</p>
         </div>
         <div className="bg-secondary/50 rounded-lg p-3 text-center">
           <Activity className="w-4 h-4 mx-auto mb-1 text-green-500" />

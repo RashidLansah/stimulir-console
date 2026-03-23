@@ -26,7 +26,7 @@ import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
 import { useDesktopHeaderLayout } from '@/lib/hooks/useDesktopHeaderLayout';
 import { DesktopNavbarActionStrip, DesktopNavbarIdentity } from '@/components/layout/DesktopNavbar';
 import { emitLocalChatHistoryChanged } from '@/lib/agent-chat/history';
-import { getDefaultOpsDomain, type OnboardingOpsDomain } from '@/lib/onboarding';
+import { getDefaultOpsDomain, getOnboardingGoal, hasCompletedFreeTierBootstrap, type OnboardingOpsDomain } from '@/lib/onboarding';
 import { readDesktopWorkspaceTasks } from '@/lib/ops/bootstrap-cache';
 import type { Task } from '@/components/tasks/TaskCard';
 import {
@@ -36,6 +36,7 @@ import {
   getOpsTaskChatPath,
   readLastGovernViewMode,
   writeLastOpsChatPath,
+  writeLastOpsPrimaryMode,
 } from '@/lib/ops/routing';
 import { buildGrowthBoardCards, mapGrowthBoardCardToTask } from '@/lib/growth/board-mapper';
 import { applyMonthScopeToTasks } from '@/lib/tasks/month-filter';
@@ -310,6 +311,7 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
   const [frozenContext, setFrozenContext] = useState<ContextPack | null>(() => {
     if (threadType === 'setup') return null;
     if (sessionRef) return null;
+    if (freshToken) return null;
     if (!ctxRef) {
       try {
         const raw = contextPersistKey ? localStorage.getItem(contextPersistKey) : null;
@@ -330,6 +332,7 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
 
   useEffect(() => {
     if (threadType === 'setup') return;
+    if (freshToken) return;
     if (!ctxRef || sessionRef || !contextPersistKey) return;
     const pack = readContextPack(ctxRef);
     if (pack) {
@@ -342,10 +345,11 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
     } catch {
       setFrozenContext(null);
     }
-  }, [contextPersistKey, ctxRef, sessionRef, threadType]);
+  }, [contextPersistKey, ctxRef, freshToken, sessionRef, threadType]);
 
   useEffect(() => {
     if (threadType === 'setup') return;
+    if (freshToken) return;
     if (ctxRef || sessionRef || !contextPersistKey) return;
     try {
       const raw = localStorage.getItem(contextPersistKey);
@@ -353,10 +357,11 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
     } catch {
       setFrozenContext(null);
     }
-  }, [contextPersistKey, ctxRef, sessionRef, threadType]);
+  }, [contextPersistKey, ctxRef, freshToken, sessionRef, threadType]);
 
   useEffect(() => {
     if (threadType === 'setup' || !contextPersistKey) return;
+    if (freshToken) return;
     if (!frozenContext) {
       try {
         localStorage.removeItem(contextPersistKey);
@@ -370,7 +375,7 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
     } catch {
       // noop
     }
-  }, [contextPersistKey, frozenContext, threadType]);
+  }, [contextPersistKey, freshToken, frozenContext, threadType]);
 
   const pinnedTasks = threadType === 'setup' ? [] : frozenContext?.tasks || [];
   const [devWorkerOpen, setDevWorkerOpen] = useState(false);
@@ -758,6 +763,7 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
       activeProfile?.id,
       monthKey,
     );
+    writeLastOpsPrimaryMode(opsDomain, 'chat', activeProfile?.id, monthKey);
   }, [activeProfile?.id, location.hash, location.pathname, location.search, monthKey, opsDomain, threadType]);
 
   const handleEnterWorkspace = useCallback(
@@ -779,6 +785,8 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
           businessProfileName: activeProfile?.name,
           businessIndustry: activeProfile?.industry,
           defaultOpsDomain: domain,
+          onboardingGoal: getOnboardingGoal(user) || undefined,
+          subscriptionTier: hasCompletedFreeTierBootstrap(user) ? 'free' : undefined,
           setupStatus: 'ready',
           setupChecklist: setupFlowState?.checklist,
         }));
@@ -806,6 +814,8 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
       businessProfileName: activeProfile?.name,
       businessIndustry: activeProfile?.industry,
       defaultOpsDomain: setupFlowState?.defaultOpsDomain || getDefaultOpsDomain(user),
+      onboardingGoal: getOnboardingGoal(user) || undefined,
+      subscriptionTier: hasCompletedFreeTierBootstrap(user) ? 'free' : undefined,
       setupStatus: setupFlowState?.status || 'draft',
       setupChecklist: setupFlowState?.checklist,
     }));
@@ -977,6 +987,8 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
             businessProfileName: activeProfile?.name,
             businessIndustry: activeProfile?.industry,
             defaultOpsDomain: setupFlowState?.defaultOpsDomain || activeOpsDomain,
+            onboardingGoal: getOnboardingGoal(user) || undefined,
+            subscriptionTier: hasCompletedFreeTierBootstrap(user) ? 'free' : undefined,
             setupStatus: threadType === 'setup' ? setupFlowState?.status || 'draft' : undefined,
             setupChecklist: threadType === 'setup' ? setupFlowState?.checklist : undefined,
             filters:

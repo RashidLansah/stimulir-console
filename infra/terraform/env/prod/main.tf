@@ -176,17 +176,41 @@ locals {
       desired_count                     = var.api_desired_count
       health_check_grace_period_seconds = 180
       target_group_arn                  = module.alb.api_target_group_arn
-      environment = merge(local.runtime_env_base, {
-        # Match local startup topology (single process hosts API + worker loops).
-        APP_ROLE        = "all"
-        DB_POOL_SIZE    = "30"
-        DB_MAX_OVERFLOW = "30"
-        DB_POOL_TIMEOUT = "30"
-      })
-      secrets = {
-        EXA_API_KEY       = "${try(module.secrets_manager.secret_arns["backend/growth"], "")}:EXA_API_KEY::"
-        AUTUMN_SECRET_KEY = "${try(module.secrets_manager.secret_arns["backend/billing"], "")}:AUTUMN_SECRET_KEY::"
-      }
+      # Redis sidecar shares localhost network with the API container.
+      # REDIS_URL=redis://localhost:6379 in the backend connects to this sidecar.
+      containers = [
+        {
+          name  = "stimulir-api"
+          image = "${try(module.ecr.repository_urls["stimulir-api"], "")}:${var.image_tag}"
+          environment = merge(local.runtime_env_base, {
+            APP_ROLE        = "all"
+            DB_POOL_SIZE    = "30"
+            DB_MAX_OVERFLOW = "30"
+            DB_POOL_TIMEOUT = "30"
+            REDIS_URL       = "redis://localhost:6379"
+          })
+          secrets = {
+            EXA_API_KEY       = "${try(module.secrets_manager.secret_arns["backend/growth"], "")}:EXA_API_KEY::"
+            AUTUMN_SECRET_KEY = "${try(module.secrets_manager.secret_arns["backend/billing"], "")}:AUTUMN_SECRET_KEY::"
+          }
+          port_mappings = [{ containerPort = 8000, protocol = "tcp" }]
+        },
+        {
+          name      = "redis"
+          image     = "redis:7-alpine"
+          essential = false
+          port_mappings = [{ containerPort = 6379, protocol = "tcp" }]
+          environment = {}
+          secrets     = {}
+          health_check = {
+            command     = ["CMD", "redis-cli", "ping"]
+            interval    = 15
+            timeout     = 5
+            retries     = 3
+            startPeriod = 10
+          }
+        }
+      ]
       autoscaling = {
         min_capacity = 1
         # Keep one API task when APP_ROLE=all to avoid duplicate background loops.

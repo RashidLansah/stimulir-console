@@ -5,7 +5,7 @@ import { storeReturnToLocation } from '@/lib/navigation/continuity';
 import { useBusiness } from '@/lib/business-context';
 import { isChatFirstOnboardingEnabled } from '@/lib/flags';
 import { getDefaultOpsDomain, resolveAppAccessPhase } from '@/lib/onboarding';
-import { getOpsChatPath } from '@/lib/ops/routing';
+import { resolveLastOpsLaunchPath } from '@/lib/ops/routing';
 
 function AuthGateFallback() {
   return (
@@ -37,8 +37,7 @@ export function RequireAuth({ children }: { children: ReactNode }) {
     user.signup_status === 'pending_approval' &&
     (!user.signup_business_name || !user.signup_industry || !user.signup_job_role);
 
-  const pendingOrRejected =
-    user.signup_status === 'pending_approval' || user.signup_status === 'rejected';
+  const pendingOrRejected = user.signup_status === 'rejected';
   const needsPlanSelection =
     user.signup_status === 'approved' &&
     Boolean(user.signup_requested_at) &&
@@ -70,14 +69,18 @@ export function RequireAuth({ children }: { children: ReactNode }) {
       return <Navigate to="/setup/chat" state={{ from: location }} replace />;
     }
 
-    if (accessPhase === 'ready' && location.pathname === '/setup/chat') {
-      return (
-        <Navigate
-          to={getOpsChatPath(getDefaultOpsDomain(user), { sessionId: setupSessionId })}
-          replace
-        />
-      );
-    }
+  if (accessPhase === 'ready' && location.pathname === '/setup/chat') {
+    return (
+      <Navigate
+        to={resolveLastOpsLaunchPath(getDefaultOpsDomain(user), {
+          businessProfileId: profiles?.[0]?.id ?? null,
+          chatSessionId: setupSessionId ?? undefined,
+          forcePrimaryMode: 'chat',
+        })}
+        replace
+      />
+    );
+  }
   }
 
   if (!chatFirstOnboarding && needsPlanSelection && location.pathname !== '/signup/plan') {

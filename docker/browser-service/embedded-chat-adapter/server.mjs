@@ -4,23 +4,30 @@ import { createServer } from "node:http";
 import { randomUUID } from "node:crypto";
 
 import { createSlackAdapter } from "@chat-adapter/slack";
-import { createMemoryState } from "@chat-adapter/state-memory";
 import { createTeamsAdapter } from "@chat-adapter/teams";
 import { createTelegramAdapter } from "@chat-adapter/telegram";
 import { createWhatsAppAdapter } from "@chat-adapter/whatsapp";
 import { Chat } from "chat";
+import { createWhatsAppBaileysRuntime } from "./whatsapp-baileys.mjs";
+import { createHybridState } from "./hybrid-state.mjs";
 
 const HOST = process.env.CHAT_ADAPTER_HOST || "127.0.0.1";
 const PORT = Number(process.env.CHAT_ADAPTER_PORT || "8092");
 const PUBLIC_BASE_URL = `http://${HOST}:${PORT}`;
 const BOT_NAME = process.env.CHAT_ADAPTER_BOT_NAME || "agent-ping";
 const MEDIA_TTL_MS = Number(process.env.CHAT_ADAPTER_MEDIA_TTL_MS || "900000");
+const WHATSAPP_PROVIDER_MODE = (process.env.WHATSAPP_PROVIDER_MODE || "").trim().toLowerCase();
 
 const requestContext = new AsyncLocalStorage();
 const mediaCache = new Map();
 
 function hasSlackConfig() {
-  return Boolean(process.env.SLACK_SIGNING_SECRET);
+  const hasSigningSecret = Boolean(process.env.SLACK_SIGNING_SECRET);
+  const hasSingleWorkspaceToken = Boolean(process.env.SLACK_BOT_TOKEN);
+  const hasOAuthClient =
+    Boolean(process.env.SLACK_CLIENT_ID) &&
+    Boolean(process.env.SLACK_CLIENT_SECRET);
+  return hasSigningSecret && (hasSingleWorkspaceToken || hasOAuthClient);
 }
 
 function hasTelegramConfig() {
@@ -28,12 +35,34 @@ function hasTelegramConfig() {
 }
 
 function hasWhatsAppConfig() {
+  if (WHATSAPP_PROVIDER_MODE === "baileys") {
+    return true;
+  }
   return Boolean(
     process.env.WHATSAPP_ACCESS_TOKEN &&
       process.env.WHATSAPP_APP_SECRET &&
       process.env.WHATSAPP_PHONE_NUMBER_ID &&
       process.env.WHATSAPP_VERIFY_TOKEN
   );
+}
+
+function storeEphemeralMedia({ data, mimeType, name, size }) {
+  const mediaId = randomUUID();
+  mediaCache.set(mediaId, {
+    data: data ?? null,
+    expiresAt: Date.now() + MEDIA_TTL_MS,
+    fetchData: null,
+    mimeType: mimeType || "application/octet-stream",
+    name: name || "file",
+    size: size ?? null,
+  });
+  return {
+    id: mediaId,
+    url: `${PUBLIC_BASE_URL}/internal/media/${mediaId}`,
+    mime_type: mimeType || null,
+    filename: name || null,
+    size: size ?? null,
+  };
 }
 
 function hasTeamsConfig() {
@@ -45,11 +74,79 @@ function hasTeamsConfig() {
   return hasIdentity && hasAuth;
 }
 
+function normalizeTelegramUsername(value) {
+  const trimmed = String(value || "").trim();
+  if (!trimmed) {
+    return null;
+  }
+  return trimmed.startsWith("@") ? trimmed : `@${trimmed}`;
+}
+
+function buildChannelIdentities() {
+  const teamsConfigured = hasTeamsConfig();
+  const whatsappStatus = whatsappBaileys?.isConfigured() ? whatsappBaileys.getStatus() : null;
+  const whatsappNumber =
+    String(whatsappStatus?.business_number || "").trim() ||
+    String(process.env.WHATSAPP_BUSINESS_NUMBER || "").trim() ||
+    null;
+  const whatsappLinkedValue =
+    String(whatsappStatus?.self_e164 || whatsappStatus?.self_jid || "").trim() || null;
+  const teamsAppId = String(process.env.TEAMS_APP_ID || "").trim() || null;
+  const teamsTenantId = String(process.env.TEAMS_APP_TENANT_ID || "").trim() || null;
+  const teamsInstallUrl = teamsAppId
+    ? `https://teams.microsoft.com/l/app/${encodeURIComponent(teamsAppId)}${
+        teamsTenantId ? `?tenantId=${encodeURIComponent(teamsTenantId)}` : ""
+      }`
+    : null;
+
+  return {
+    slack: {
+      provider: "slack",
+      label: "Slack username",
+      value: String(process.env.SLACK_BOT_DISPLAY_NAME || "stimulir").trim() || null,
+      configured: hasSlackConfig(),
+    },
+    teams: {
+      provider: "teams",
+      label: "Teams app",
+      value: String(process.env.TEAMS_BOT_DISPLAY_NAME || "stimulir").trim() || null,
+      configured: teamsConfigured,
+      app_id: teamsAppId,
+      tenant_id: teamsTenantId,
+      install_url: teamsConfigured ? teamsInstallUrl : null,
+    },
+    telegram: {
+      provider: "telegram",
+      label: "Stimulir username",
+      value: normalizeTelegramUsername(process.env.TELEGRAM_BOT_USERNAME || "stimulirbot"),
+      configured: hasTelegramConfig(),
+    },
+    whatsapp: {
+      provider: "whatsapp",
+      label: "Stimulir number",
+      value: whatsappNumber,
+      linked_label: "Linked device",
+      linked_value: whatsappLinkedValue,
+      configured: hasWhatsAppConfig(),
+    },
+  };
+}
+
 const configuredAdapters = {};
 
 let slackAdapter;
 if (hasSlackConfig()) {
-  slackAdapter = createSlackAdapter();
+  const slackOAuthEnabled =
+    Boolean(process.env.SLACK_CLIENT_ID) &&
+    Boolean(process.env.SLACK_CLIENT_SECRET);
+  slackAdapter = slackOAuthEnabled
+    ? createSlackAdapter({
+        signingSecret: process.env.SLACK_SIGNING_SECRET,
+        clientId: process.env.SLACK_CLIENT_ID,
+        clientSecret: process.env.SLACK_CLIENT_SECRET,
+        userName: BOT_NAME,
+      })
+    : createSlackAdapter();
   configuredAdapters.slack = slackAdapter;
 }
 
@@ -62,7 +159,12 @@ if (hasTelegramConfig()) {
 }
 
 let whatsappAdapter;
-if (hasWhatsAppConfig()) {
+let whatsappBaileys;
+if (WHATSAPP_PROVIDER_MODE === "baileys") {
+  whatsappBaileys = createWhatsAppBaileysRuntime({
+    storeMedia: storeEphemeralMedia,
+  });
+} else if (hasWhatsAppConfig()) {
   whatsappAdapter = createWhatsAppAdapter();
   configuredAdapters.whatsapp = whatsappAdapter;
 }
@@ -79,7 +181,11 @@ if (hasTeamsConfig()) {
 const bot = new Chat({
   userName: BOT_NAME,
   adapters: configuredAdapters,
-  state: createMemoryState(),
+  state: createHybridState({
+    backendBaseUrl: process.env.STIMULIR_BACKEND_INTERNAL_BASE_URL,
+    token: process.env.AGENT_PING_TOKEN,
+    logger: console,
+  }),
 });
 
 function currentCaptureStore() {
@@ -109,6 +215,23 @@ function inferAttachmentType(mimeType) {
     return "audio";
   }
   return "file";
+}
+
+function extractSlackTeamId(rawPayload) {
+  try {
+    const parsed =
+      typeof rawPayload?.body === "string" && rawPayload.body.trim()
+        ? JSON.parse(rawPayload.body)
+        : null;
+    return (
+      parsed?.team_id ||
+      parsed?.authorizations?.[0]?.team_id ||
+      parsed?.event?.team ||
+      null
+    );
+  } catch {
+    return null;
+  }
 }
 
 function buildMessagePayload(text, attachments) {
@@ -226,6 +349,9 @@ async function captureInboundMessage(thread, message) {
   store.ids.add(dedupeKey);
 
   const route = normalizeThreadRoute(channel, thread);
+  if (channel === "slack" && !route.accountId) {
+    route.accountId = extractSlackTeamId(store.rawPayload);
+  }
   const attachments = [];
   for (const attachment of message.attachments || []) {
     const normalized = await serializeAttachment(attachment);
@@ -271,6 +397,9 @@ bot.onSubscribedMessage(async (thread, message) => {
 });
 
 await bot.initialize();
+if (whatsappBaileys?.isConfigured()) {
+  void whatsappBaileys.initialize();
+}
 
 function jsonResponse(response, status = 200) {
   const body = JSON.stringify(response);
@@ -298,6 +427,15 @@ function buildRequestUrl(pathname, rawQuery) {
 }
 
 async function handleAdapterIngest(channel, payload) {
+  if (channel === "whatsapp" && whatsappBaileys?.isConfigured()) {
+    return jsonResponse({
+      body: JSON.stringify({ provider: "baileys", status: "ignored" }),
+      content_type: "application/json",
+      messages: [],
+      status: 202,
+    });
+  }
+
   const adapter = configuredAdapters[channel];
   if (!adapter) {
     return jsonResponse({ error: `adapter not configured for ${channel}` }, 404);
@@ -317,7 +455,7 @@ async function handleAdapterIngest(channel, payload) {
         : payload.body || "",
   });
 
-  const store = { ids: new Set(), messages: [] };
+  const store = { ids: new Set(), messages: [], rawPayload: payload };
   const response = await requestContext.run(store, async () => {
     if (channel === "whatsapp") {
       return whatsappAdapter.handleWebhook(request);
@@ -360,6 +498,9 @@ async function deriveThreadId(channel, payload) {
         chatId: payload.peer_id,
       });
     case "whatsapp": {
+      if (!whatsappAdapter) {
+        return payload.thread_id || null;
+      }
       const phoneNumberId =
         payload.account_id || process.env.WHATSAPP_PHONE_NUMBER_ID || null;
       if (!(phoneNumberId && payload.peer_id)) {
@@ -387,6 +528,10 @@ async function deriveThreadId(channel, payload) {
 }
 
 async function handleAdapterSend(channel, payload) {
+  if (channel === "whatsapp" && whatsappBaileys?.isConfigured()) {
+    return jsonResponse(await whatsappBaileys.send(payload));
+  }
+
   const adapter = configuredAdapters[channel];
   if (!adapter) {
     return jsonResponse({ error: `adapter not configured for ${channel}` }, 404);
@@ -398,7 +543,24 @@ async function handleAdapterSend(channel, payload) {
   }
 
   const message = buildMessagePayload(payload.text ?? null, payload.attachments || []);
-  const sent = await adapter.postMessage(threadId, message);
+  let sent;
+  if (channel === "slack" && payload.account_id) {
+    const installation = await slackAdapter.getInstallation(payload.account_id);
+    if (installation?.botToken) {
+      sent = await slackAdapter.withBotToken(installation.botToken, () =>
+        adapter.postMessage(threadId, message)
+      );
+    } else if (!process.env.SLACK_BOT_TOKEN) {
+      return jsonResponse(
+        { error: `no slack installation token found for team ${payload.account_id}` },
+        400
+      );
+    } else {
+      sent = await adapter.postMessage(threadId, message);
+    }
+  } else {
+    sent = await adapter.postMessage(threadId, message);
+  }
   return jsonResponse({ message_id: sent.id || null });
 }
 
@@ -447,10 +609,31 @@ const server = createServer(async (req, res) => {
     if (req.method === "GET" && url.pathname === "/health") {
       const body = JSON.stringify({
         adapters: Object.keys(configuredAdapters),
+        whatsapp_baileys: whatsappBaileys?.isConfigured()
+          ? whatsappBaileys.getStatus()
+          : null,
+        whatsapp_provider_mode: WHATSAPP_PROVIDER_MODE || "cloud",
         status: "ok",
       });
       res.writeHead(200, { "content-type": "application/json" });
       res.end(body);
+      return;
+    }
+
+    if (req.method === "GET" && url.pathname === "/internal/whatsapp/status") {
+      if (!whatsappBaileys?.isConfigured()) {
+        res.writeHead(404, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "whatsapp baileys runtime not configured" }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(whatsappBaileys.getStatus()));
+      return;
+    }
+
+    if (req.method === "GET" && url.pathname === "/internal/identities") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(buildChannelIdentities()));
       return;
     }
 
@@ -476,6 +659,20 @@ const server = createServer(async (req, res) => {
     const ingestMatch = url.pathname.match(/^\/internal\/adapters\/([^/]+)\/ingest$/);
     if (ingestMatch) {
       response = await handleAdapterIngest(ingestMatch[1], payload);
+    } else if (url.pathname === "/internal/whatsapp/link") {
+      if (!whatsappBaileys?.isConfigured()) {
+        response = jsonResponse({ error: "whatsapp baileys runtime not configured" }, 404);
+      } else {
+        response = jsonResponse(
+          await whatsappBaileys.startLink({ force: Boolean(payload.force) })
+        );
+      }
+    } else if (url.pathname === "/internal/whatsapp/logout") {
+      if (!whatsappBaileys?.isConfigured()) {
+        response = jsonResponse({ error: "whatsapp baileys runtime not configured" }, 404);
+      } else {
+        response = jsonResponse(await whatsappBaileys.logout());
+      }
     } else {
       const sendMatch = url.pathname.match(/^\/internal\/adapters\/([^/]+)\/send$/);
       if (sendMatch) {

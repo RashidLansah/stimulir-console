@@ -1,3 +1,4 @@
+import json
 from collections import OrderedDict
 from dataclasses import dataclass
 from time import monotonic
@@ -8,6 +9,7 @@ from sqlalchemy import func
 from sqlalchemy.future import select
 
 from app.core.auth import AuthService
+from app.core.cache import TTL_SHORT, cache_delete, cache_get, cache_set
 from app.core.database import get_async_session
 from app.models.user import SignupStatus, User
 
@@ -70,15 +72,59 @@ def _write_cached_local_user(key: str | None, value: _LocalUserSnapshot | None) 
 
 _CACHE_MISS = object()
 
+# Sentinel stored in Redis to distinguish "DB returned no user" from
+# "key not in cache".  Stored as a plain string, not JSON.
+_REDIS_NULL_SENTINEL = "__null__"
+
+
+def _snapshot_to_json(snap: _LocalUserSnapshot) -> str:
+    """Serialize snapshot for Redis string storage."""
+    return json.dumps({
+        "id": str(snap.id),
+        "signup_status": snap.signup_status,
+        "is_superadmin": snap.is_superadmin,
+    })
+
+
+def _json_to_snapshot(raw: str) -> _LocalUserSnapshot | None:
+    """Deserialize a Redis-cached JSON string back to a snapshot."""
+    try:
+        d = json.loads(raw)
+        if not isinstance(d, dict):
+            return None
+        return _LocalUserSnapshot(
+            id=UUID(d["id"]),
+            signup_status=d.get("signup_status"),
+            is_superadmin=bool(d.get("is_superadmin", False)),
+        )
+    except Exception:
+        return None
+
 
 async def _resolve_local_user(user: dict) -> _LocalUserSnapshot | None:
     cache_key = _local_user_cache_key(user)
+
+    # --- L1: in-process cache (fast path, no I/O) ---
     cached = _read_cached_local_user(cache_key)
     if cached is _CACHE_MISS:
         return None
     if cached is not None:
         return cached
 
+    # --- L2: Redis cache (shared across workers) ---
+    if cache_key:
+        redis_key = f"user:{cache_key}"
+        redis_raw = await cache_get(redis_key)
+        if redis_raw is not None:
+            if redis_raw == _REDIS_NULL_SENTINEL:
+                _write_cached_local_user(cache_key, None)
+                return None
+            snap = _json_to_snapshot(redis_raw)
+            if snap is not None:
+                _write_cached_local_user(cache_key, snap)
+                return snap
+
+    # --- L3: Database ---
     raw_id = user.get("id")
     email = str(user.get("email") or "").strip().lower()
 
@@ -98,6 +144,8 @@ async def _resolve_local_user(user: dict) -> _LocalUserSnapshot | None:
 
         if local_user is None:
             _write_cached_local_user(cache_key, None)
+            if cache_key:
+                await cache_set(f"user:{cache_key}", _REDIS_NULL_SENTINEL, ttl=TTL_SHORT)
             return None
 
         snapshot = _LocalUserSnapshot(
@@ -106,7 +154,25 @@ async def _resolve_local_user(user: dict) -> _LocalUserSnapshot | None:
             is_superadmin=bool(getattr(local_user, "is_superadmin", False)),
         )
         _write_cached_local_user(cache_key, snapshot)
+        if cache_key:
+            await cache_set(f"user:{cache_key}", _snapshot_to_json(snapshot), ttl=TTL_SHORT)
         return snapshot
+
+
+async def invalidate_user_cache(user_id: str | UUID, email: str | None = None) -> None:
+    """Invalidate both in-process and Redis caches for a user.
+
+    Call this when user data changes (signup approval, superadmin toggle, etc.).
+    """
+    uid = str(user_id).strip().lower()
+    if uid:
+        id_key = f"id:{uid}"
+        _local_user_cache.pop(id_key, None)
+        await cache_delete(f"user:{id_key}")
+    if email:
+        email_key = f"email:{email.strip().lower()}"
+        _local_user_cache.pop(email_key, None)
+        await cache_delete(f"user:{email_key}")
 
 
 def _path_allows_unapproved(path: str) -> bool:

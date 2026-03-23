@@ -137,6 +137,17 @@ def _format_connected_business_providers(connections: List[FinanceOAuthConnectio
     return "\n".join(lines)
 
 
+def _build_business_integration_lifecycle_summary(connections: List[FinanceOAuthConnection]) -> str:
+    if not connections:
+        return "none"
+    states: Dict[str, str] = {}
+    for connection in connections:
+        provider = str(connection.provider or "").strip().lower()
+        if provider:
+            states[provider] = "connected"
+    return " | ".join(f"{provider}={state}" for provider, state in sorted(states.items()))
+
+
 def _month_start(month_key: str | None) -> datetime:
     raw = str(month_key or "").strip()
     if re.match(r"^\d{4}-\d{2}$", raw):
@@ -265,6 +276,7 @@ async def augment_business_provider_prompt_context(
         business_profile_id=business_profile_id,
     )
     ctx["connected_business_providers"] = _format_connected_business_providers(connections)
+    ctx["integration_lifecycle_summary"] = _build_business_integration_lifecycle_summary(connections)
     if not connections:
         return ctx
 

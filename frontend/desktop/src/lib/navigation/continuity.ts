@@ -108,17 +108,31 @@ export function resolvePathFromRouterState(state: unknown): string | null {
 }
 
 function resolveDomainFallbackPath(): string {
-  if (!hasBrowserStorage()) return '/ops/finance';
+  if (!hasBrowserStorage()) return '/ops/finance/chat';
   try {
     const lastBase = String(localStorage.getItem('stimulir_last_ops_base') || '').trim();
     if (lastBase.startsWith('/mobile/')) return lastBase;
 
     const domain = String(localStorage.getItem('stimulir_last_ops_domain') || '').trim();
-    if (domain === 'engineering' || domain === 'growth') return `/ops/${domain}`;
+    if (domain === 'engineering' || domain === 'growth') return `/ops/${domain}/chat`;
   } catch {
     // ignore
   }
-  return '/ops/finance';
+  return '/ops/finance/chat';
+}
+
+/** If the path is a govern route or bare ops base, return the chat route for that domain instead. */
+function preferChatOverGovern(path: string): string {
+  // Bare /ops/{domain} would render DesktopSplitView → govern redirect
+  const bareMatch = path.match(/^\/ops\/(finance|engineering|growth)\/?$/);
+  if (bareMatch) {
+    return `/ops/${bareMatch[1]}/chat`;
+  }
+  const governMatch = path.match(/^\/ops\/(finance|engineering|growth)\/govern(?:\/|$)/);
+  if (governMatch) {
+    return `/ops/${governMatch[1]}/chat`;
+  }
+  return path;
 }
 
 function readLastAppRoute(): string | null {
@@ -130,18 +144,24 @@ function readLastAppRoute(): string | null {
 }
 
 export function resolveLaunchPath(): string {
-  return readLastAppRoute() || resolveDomainFallbackPath();
+  const lastRoute = readLastAppRoute();
+  if (lastRoute) return preferChatOverGovern(lastRoute);
+  return resolveDomainFallbackPath();
 }
 
 export function resolvePostAuthPath(state: unknown, options?: { preferRoot?: boolean }): string {
   const fromState = resolvePathFromRouterState(state);
-  if (fromState) return fromState;
+  if (fromState) return preferChatOverGovern(fromState);
   const returnTo = readReturnTo();
-  if (returnTo) return returnTo;
+  if (returnTo) return preferChatOverGovern(returnTo);
   if (options?.preferRoot) return '/';
-  return readLastRoute() || resolveDomainFallbackPath();
+  const lastRoute = readLastRoute();
+  if (lastRoute) return preferChatOverGovern(lastRoute);
+  return resolveDomainFallbackPath();
 }
 
 export function resolveBackToAppPath(): string {
-  return readLastAppRoute() || resolveDomainFallbackPath();
+  const lastRoute = readLastAppRoute();
+  if (lastRoute) return preferChatOverGovern(lastRoute);
+  return resolveDomainFallbackPath();
 }

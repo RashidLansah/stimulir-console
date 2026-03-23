@@ -1,5 +1,9 @@
 import type { ArtifactType, ParsedArtifactPayload } from '@/lib/types/artifacts';
 
+export type MessageRenderBlock =
+  | { type: 'text'; content: string }
+  | { type: 'artifact'; artifact: ParsedArtifactPayload };
+
 const DEFAULT_TYPE: ArtifactType = 'text/markdown';
 
 function normalizeType(type?: string): ArtifactType {
@@ -10,6 +14,8 @@ function normalizeType(type?: string): ArtifactType {
     normalized === 'text/html' ||
     normalized === 'application/vnd.ant.react' ||
     normalized === 'image/svg+xml' ||
+    normalized === 'application/vnd.stimulir.widget+html' ||
+    normalized === 'application/vnd.stimulir.widget+svg' ||
     normalized === 'application/vnd.ant.mermaid' ||
     normalized === 'application/vnd.stimulir.finance+json' ||
     normalized === 'application/vnd.stimulir.finance+json;v=1' ||
@@ -76,17 +82,23 @@ function coercePseudoPipeSeparators(line: string): string {
   let raw = String(line || '');
   if (!raw.trim()) return raw;
 
-  const pseudoSeparatorCount = (raw.match(/\sI\s/g) || []).length;
+  const pseudoSeparatorCount = (raw.match(/(?<![A-Za-z])I(?![A-Za-z])/g) || []).length;
   const hasPipe = raw.includes('|');
-  if (pseudoSeparatorCount < 3) return raw;
+  const looksLikeStandalonePseudoTable =
+    pseudoSeparatorCount >= 3 &&
+    (
+      raw.trimStart().startsWith('I ') ||
+      raw.includes('---') ||
+      hasPipe
+    );
+  if (!looksLikeStandalonePseudoTable) return raw;
 
   // Some providers emit uppercase "I" as a visual table separator.
   // Normalize that pattern into markdown pipes so ReactMarkdown can parse tables.
-  if (!hasPipe) {
-    raw = raw.replace(/^\s*I\s+/, '| ');
-  }
-  raw = raw.replace(/\s+I\s+/g, ' | ');
-  raw = raw.replace(/\s+I\s*$/g, ' |');
+  raw = raw.replace(/(?<![A-Za-z])I(?![A-Za-z])/g, '|');
+  raw = raw.replace(/\s*\|\s*/g, ' | ');
+  raw = raw.replace(/^\s*\|\s*/, '| ');
+  raw = raw.replace(/\s+\|\s*$/g, ' |');
   if (!/\|\s*$/.test(raw.trim()) && raw.includes('|')) {
     raw = `${raw.trim()} |`;
   }
@@ -192,7 +204,9 @@ function repairMultilineMarkdownTables(lines: string[]): string[] {
         index += 1;
         break;
       }
-      if (!rowTrimmed.includes('|') || isMarkdownSeparatorLine(rowTrimmed)) break;
+      if (!rowTrimmed.includes('|')) break;
+      // Skip duplicate separator rows (model sometimes emits two).
+      if (isMarkdownSeparatorLine(rowTrimmed)) { index += 1; continue; }
 
       const rowCells = splitPipeCells(rowTrimmed);
       if (rowCells.length < 2) break;
@@ -211,6 +225,199 @@ function repairMultilineMarkdownTables(lines: string[]): string[] {
   return repaired;
 }
 
+function isMarkdownTableLine(value: string): boolean {
+  const trimmed = String(value || '').trim();
+  return trimmed.includes('|') && splitPipeCells(trimmed).length >= 2;
+}
+
+/**
+ * Detect runs of pipe-delimited lines that are missing a separator row
+ * (e.g. `| A | B |\n| 1 | 2 |`) and inject `| --- | --- |` after the
+ * first line so markdown parsers recognise them as GFM tables.
+ */
+function injectMissingSeparatorRows(lines: string[]): string[] {
+  const out: string[] = [];
+  let i = 0;
+  while (i < lines.length) {
+    const trimmed = String(lines[i] || '').trim();
+    if (!isMarkdownTableLine(trimmed) || isMarkdownSeparatorLine(trimmed)) {
+      out.push(lines[i]);
+      i += 1;
+      continue;
+    }
+    // Already has a separator on the next line — skip injection.
+    const nextTrimmed = String(lines[i + 1] || '').trim();
+    if (isMarkdownSeparatorLine(nextTrimmed)) {
+      out.push(lines[i]);
+      i += 1;
+      continue;
+    }
+    // Check if the next line is also a pipe-delimited row with a similar column count.
+    if (!isMarkdownTableLine(nextTrimmed)) {
+      out.push(lines[i]);
+      i += 1;
+      continue;
+    }
+    const headerCells = splitPipeCells(trimmed);
+    const nextCells = splitPipeCells(nextTrimmed);
+    if (headerCells.length < 2 || Math.abs(headerCells.length - nextCells.length) > 1) {
+      out.push(lines[i]);
+      i += 1;
+      continue;
+    }
+    // Inject separator after header.
+    const colCount = headerCells.length;
+    out.push(formatMarkdownRow(headerCells, colCount));
+    out.push(`| ${new Array(colCount).fill('---').join(' | ')} |`);
+    i += 1;
+    // Push remaining body rows.
+    while (i < lines.length) {
+      const rowTrimmed = String(lines[i] || '').trim();
+      if (!isMarkdownTableLine(rowTrimmed)) break;
+      if (isMarkdownSeparatorLine(rowTrimmed)) break;
+      const rowCells = splitPipeCells(rowTrimmed);
+      out.push(formatMarkdownRow(rowCells, colCount));
+      i += 1;
+    }
+  }
+  return out;
+}
+
+function isLikelySectionHeading(line: string, nextLine: string): boolean {
+  const trimmed = String(line || '').trim();
+  const nextTrimmed = String(nextLine || '').trim();
+  if (!trimmed || !nextTrimmed) return false;
+  if (/^#{1,6}\s/.test(trimmed)) return false;
+  if (/^[-*+]\s/.test(trimmed)) return false;
+  if (/^\d+[.)]\s/.test(trimmed)) return false;
+  if (/^>/.test(trimmed)) return false;
+  if (/^```/.test(trimmed)) return false;
+  if (/^\|/.test(trimmed)) return false;
+  if (/[:.!?]$/.test(trimmed)) return false;
+  if (/:[^\s]/.test(trimmed)) return false;
+  if (/^[A-Za-z][A-Za-z0-9 /&()'-]{1,64}$/.test(trimmed) === false) return false;
+
+  if (
+    /^(task status breakdown|pending tasks(?:\s*\([^)]*\))?|approved tasks|risk assessment|recommended actions|summary|breakdown|findings)$/i.test(
+      trimmed,
+    )
+  ) {
+    return true;
+  }
+
+  return isMarkdownTableLine(nextTrimmed) || /^[-*+]\s/.test(nextTrimmed) || /^\d+[.)]\s/.test(nextTrimmed);
+}
+
+function promoteBareSectionHeadings(lines: string[]): string[] {
+  return lines.map((line, index) => {
+    const nextNonEmpty = lines.slice(index + 1).find((candidate) => String(candidate || '').trim()) || '';
+    if (!isLikelySectionHeading(line, nextNonEmpty)) return line;
+    return `### ${String(line || '').trim()}`;
+  });
+}
+
+function ensureMarkdownBlockSpacing(lines: string[]): string[] {
+  const spaced: string[] = [];
+
+  for (let index = 0; index < lines.length; index += 1) {
+    const current = String(lines[index] || '');
+    const trimmed = current.trim();
+    const previous = spaced.length > 0 ? spaced[spaced.length - 1] : undefined;
+    const previousTrimmed = (previous ?? '').trim();
+    const nextTrimmed = String(lines[index + 1] || '').trim();
+    const isHeading = /^#{1,6}\s/.test(trimmed);
+    const isTable = isMarkdownTableLine(trimmed);
+    const previousIsTable = previousTrimmed ? isMarkdownTableLine(previousTrimmed) : false;
+
+    // Add blank line before headings and before the FIRST table row
+    // (but never between consecutive table rows — that breaks GFM tables).
+    if (isHeading && previous !== undefined && previousTrimmed !== '') {
+      spaced.push('');
+    } else if (isTable && !previousIsTable && previous !== undefined && previousTrimmed !== '') {
+      spaced.push('');
+    }
+
+    spaced.push(current);
+
+    // Add blank line after the last table row before non-table content.
+    if (isTable && nextTrimmed && !isMarkdownTableLine(nextTrimmed)) {
+      spaced.push('');
+    }
+  }
+
+  return spaced;
+}
+
+function normalizeInlineMetricLine(value: string): string {
+  const trimmed = String(value || '').trim();
+  if (!trimmed) return '';
+
+  const repairedTotalTasks = /^tal\s+tasks:\*\*\s*(.+)$/i.exec(trimmed);
+  if (repairedTotalTasks) {
+    return `- **Total Tasks:** ${repairedTotalTasks[1].trim()}`;
+  }
+
+  if (/^-\s+/.test(trimmed)) return trimmed;
+  if (/^\*\*[^*]+:\*\*\s*.+$/.test(trimmed)) return `- ${trimmed}`;
+
+  const bareStrongMetric = /^([A-Za-z][A-Za-z0-9 /&()'-]{1,40}):\*\*\s*(.+)$/.exec(trimmed);
+  if (bareStrongMetric) {
+    return `- **${bareStrongMetric[1]}:** ${bareStrongMetric[2].trim()}`;
+  }
+
+  return trimmed;
+}
+
+function splitFusedMarkdownSections(lines: string[]): string[] {
+  const knownHeadings = [
+    'Executive Summary',
+    'Task Stack',
+    'Summary Metrics',
+    'Confidence Signals',
+    'Next Actions',
+    'Situation',
+    'Business Stake',
+    'Confidence',
+    'Next Action',
+    'Next Move',
+  ];
+  const sortedHeadings = [...knownHeadings].sort((left, right) => right.length - left.length);
+  const output: string[] = [];
+
+  for (const line of lines) {
+    const trimmed = String(line || '').trim();
+    const hashesMatch = /^(#{1,6})\s+(.+)$/.exec(trimmed);
+    if (!hashesMatch) {
+      output.push(line);
+      continue;
+    }
+
+    const [, hashes, remainder] = hashesMatch;
+    const heading = sortedHeadings.find((candidate) =>
+      remainder.toLowerCase().startsWith(candidate.toLowerCase()) &&
+      Boolean(remainder[candidate.length]) &&
+      !/\s/.test(remainder[candidate.length]),
+    );
+
+    if (!heading) {
+      output.push(line);
+      continue;
+    }
+
+    const trailing = remainder.slice(heading.length).trim();
+    if (!trailing) {
+      output.push(`${hashes} ${heading}`);
+      continue;
+    }
+
+    output.push(`${hashes} ${heading}`);
+    output.push('');
+    output.push(heading.toLowerCase() === 'summary metrics' ? normalizeInlineMetricLine(trailing) : trailing);
+  }
+
+  return output;
+}
+
 // Render-only markdown normalization.
 // Keeps content mostly intact while repairing a known provider failure mode where
 // an entire markdown table is collapsed onto one line.
@@ -221,6 +428,10 @@ export function normalizeMarkdownForDisplay(content: string): string {
     '(?:Situation|Stance|Business Stake|Confidence(?: Reason)?|Next (?:Action|Move)|Decision|Bottom Line)';
   const repairedHeadings = normalized
     .replace(/(^|\n)(#{1,6})(?=[A-Za-z£$€(])/g, '$1$2 ')
+    .replace(/(Report)\s*(Generated:)/g, '$1\n\n$2')
+    .replace(/(Generated:[^\n]*?)\s*(Status:)/g, '$1\n\n$2')
+    .replace(/(Status:[^\n]*?)\s*(Executive Summary|Task Stack|Reconciliation Summary|Confidence Signals|Next Action|Next Move)/g, '$1\n\n$2')
+    .replace(/([a-z)])(\d+\.\s)/g, '$1\n\n$2')
     .replace(new RegExp(`([.!?])\\s*(#{2,6}\\s+${financeHeading})(?=[A-Z£$€(]|\\b)`, 'g'), '$1\n\n$2')
     .replace(new RegExp(`(^|\\n)(#{1,6}\\s+${financeHeading})\\s*:\\s*(?=[A-Z£$€(])`, 'g'), '$1$2\n')
     .replace(new RegExp(`(#{1,6}\\s+${financeHeading})(?=[A-Z£$€(])`, 'g'), '$1\n')
@@ -232,7 +443,14 @@ export function normalizeMarkdownForDisplay(content: string): string {
     const expanded = expandCollapsedMarkdownTableLine(line);
     repaired.push(...expanded);
   }
-  return repairMultilineMarkdownTables(repaired).join('\n').trim();
+  return ensureMarkdownBlockSpacing(
+    promoteBareSectionHeadings(splitFusedMarkdownSections(repairMultilineMarkdownTables(injectMissingSeparatorRows(repaired))))
+  )
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    // Remove orphan single-letter lines (e.g. stray "s" between heading and list)
+    .replace(/\n([a-z])\n\n(\d+\.\s)/g, '\n\n$2')
+    .trim();
 }
 
 function normalizeArtifactContent(type: ArtifactType, content: string): string {
@@ -323,6 +541,50 @@ export function parseArtifactsFromText(text: string): ParsedArtifactPayload[] {
   return results;
 }
 
+export function parseMessageRenderBlocks(text: string): MessageRenderBlock[] {
+  const source = String(text || '');
+  if (!source.trim()) return [];
+  const blocks: MessageRenderBlock[] = [];
+  const pattern = /<antArtifact([^>]*)>([\s\S]*?)<\/antArtifact>/gi;
+  let cursor = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = pattern.exec(source)) !== null) {
+    const before = source.slice(cursor, match.index);
+    if (before.trim()) {
+      blocks.push({ type: 'text', content: before.trim() });
+    }
+    const attrs = match[1] || '';
+    const rawContent = match[2] || '';
+    const id = /\bidentifier="([^"]+)"/i.exec(attrs)?.[1] || /\bid="([^"]+)"/i.exec(attrs)?.[1];
+    const title = /\btitle="([^"]+)"/i.exec(attrs)?.[1] || 'Generated artifact';
+    const rawType = /\btype="([^"]+)"/i.exec(attrs)?.[1];
+    const artifactType = normalizeType(rawType);
+    blocks.push({
+      type: 'artifact',
+      artifact: {
+        id,
+        identifier: id,
+        title,
+        type: artifactType,
+        content: normalizeArtifactContentForType(artifactType, rawContent),
+      },
+    });
+    cursor = pattern.lastIndex;
+  }
+
+  const trailing = source.slice(cursor);
+  if (trailing.trim()) {
+    blocks.push({ type: 'text', content: trailing.trim() });
+  }
+
+  if (blocks.length === 0) {
+    return [{ type: 'text', content: stripArtifactMarkupFromText(source) }];
+  }
+
+  return blocks;
+}
+
 export function stripArtifactMarkupFromText(text: string): string {
   if (!text) return '';
 
@@ -354,6 +616,11 @@ export function stripArtifactMarkupFromText(text: string): string {
   const looseArtifactIndex = findLastLooseArtifactIndex(cleaned);
   if (looseArtifactIndex !== -1) {
     cleaned = cleaned.slice(0, looseArtifactIndex).trimEnd();
+  }
+
+  const residualArtifactMarker = cleaned.search(/<?antArtifact\b/i);
+  if (residualArtifactMarker !== -1) {
+    cleaned = cleaned.slice(0, residualArtifactMarker).trimEnd();
   }
 
   cleaned = cleaned
