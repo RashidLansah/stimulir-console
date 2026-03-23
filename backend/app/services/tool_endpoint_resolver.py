@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import os
 import socket
+from functools import lru_cache
 from urllib.parse import urlparse, urlunparse
 
 
+@lru_cache(maxsize=None)
 def _host_resolves(hostname: str) -> bool:
-    """Check if a hostname resolves. No caching — Docker networking can change."""
+    """Check if a hostname resolves."""
     try:
         socket.getaddrinfo(hostname, None)
         return True

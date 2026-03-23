@@ -3398,44 +3398,56 @@ def _build_structured_finance_chat_commentary(
 
     lines: List[str] = []
     if first_sentence:
-        lines.append(first_sentence)
-        lines.append("")
+        lines.extend([first_sentence, ""])
 
     lines.extend(
         [
-            "",
-            "Context for your response (use this data, but write in your own voice — do NOT copy these headings or labels verbatim):",
-            f"- {total} tasks visible: {status_line}.",
+            "### Situation",
+            f"Stance: {stance_line}",
+            f"Visible landscape: {total} tasks visible: {status_line}.",
+            "Operational read: use the visible task mix and task metadata as the source of truth for any close recommendation.",
         ]
     )
     if vendor_line:
-        lines.append(f"- {vendor_line}")
-    if amount_line:
-        lines.append(f"- {amount_line}")
-    if pending_preview_lines:
-        lines.append("- Pending queue:")
-        for pending_line in pending_preview_lines:
-            lines.append(f"  - {pending_line}")
+        lines.append(vendor_line)
+    lines.append("")
 
     lines.extend(
         [
-            f"- Operating call: {stance_line}",
-            f"- Business consequence: {business_stake_line}",
-            f"- Confidence basis: {confidence_reason_line}",
+            "### Business Stake",
+            f"Business stake: {business_stake_line}",
+            "Commercial implication: unresolved pending work can block close confidence, cash visibility, and downstream filing readiness.",
+        ]
+    )
+    if amount_line:
+        lines.append(amount_line)
+    lines.append("")
+
+    lines.extend(
+        [
+            "### Confidence",
+            f"Confidence reason: {confidence_reason_line}",
+            "Validation basis: confidence should stay tied to explicit task status, amount, vendor, and reference evidence visible in the workspace.",
         ]
     )
     if confidence_line:
-        lines.append(f"- {confidence_line}")
+        lines.append(confidence_line)
     if pending > 0:
         lines.append(
-            f"- Clearing {pending} pending items removes {pending / max(total, 1) * 100:.0f}% of remaining execution risk."
+            f"Clearing {pending} pending items removes {pending / max(total, 1) * 100:.0f}% of remaining execution risk."
         )
+    lines.append("")
 
     lines.extend(
         [
-            f"- Recommended next move: {next_action_line}",
+            "### Next Move",
+            f"Next action: {next_action_line}",
         ]
     )
+    if pending_preview_lines:
+        lines.extend(["", "Pending queue details:"])
+        for pending_line in pending_preview_lines:
+            lines.append(f"- {pending_line}")
 
     return "\n".join(line for line in lines if line is not None).strip()
 

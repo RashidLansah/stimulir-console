@@ -156,13 +156,14 @@ async def _finalize_invocation_from_oauth_callback(
         ],
     }
 
-    if success and effective_business_profile_id and invocation.created_by:
+    created_by = getattr(invocation, "created_by", None)
+    if success and effective_business_profile_id and created_by:
         try:
             await sync_accounting_projection_from_tool_truth(
                 db,
                 business_profile_id=UUID(effective_business_profile_id),
                 provider=provider,
-                owner_user_id=str(invocation.created_by),
+                owner_user_id=str(created_by),
             )
         except Exception:
             logger.warning(
@@ -370,13 +371,14 @@ async def callback(
             or ""
         ).strip()
         connection_id = str(out.get("connection_id") or out.get("id") or "").strip()
-        if invocation is not None and business_profile_id and invocation.created_by:
-            owner_result = await db.execute(select(User).where(User.id == invocation.created_by))
+        created_by = getattr(invocation, "created_by", None) if invocation is not None else None
+        if invocation is not None and business_profile_id and created_by:
+            owner_result = await db.execute(select(User).where(User.id == created_by))
             owner = owner_result.scalar_one_or_none()
             if owner is not None:
                 await integrations_api.handle_oauth_callback(
                     provider=provider,
-                    connection_id=connection_id or f"tool_accounting:{provider}:{invocation.created_by}",
+                    connection_id=connection_id or f"tool_accounting:{provider}:{created_by}",
                     business_profile_id=UUID(business_profile_id),
                     req=request,
                     db=db,
