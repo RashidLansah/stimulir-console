@@ -2140,13 +2140,27 @@ export function WorkerStatusPopover({
 
         {activeTab === 'finance_pulse' && (
           <div className="max-h-[70vh] overflow-y-auto">
-            <div className="p-4 grid grid-cols-2 gap-2">
+            <div className="p-4 grid grid-cols-3 gap-2">
               <div className="text-center p-3 rounded-lg border border-primary/25 bg-[hsl(var(--accent,28_30%_95%))]">
                 <div className="text-lg font-bold text-primary capitalize">
                   {effectiveIngestionStatus.finance_memory?.finance_pulse_worker?.status || 'idle'}
                 </div>
                 <div className="text-[10px] text-primary/70 uppercase font-medium">Status</div>
               </div>
+              <div className="text-center p-3 rounded-lg border border-yellow-200 bg-yellow-100/40">
+                <div className="text-lg font-bold text-yellow-700">
+                  {effectiveIngestionStatus.finance_memory?.projection_queue?.pending || 0}
+                </div>
+                <div className="text-[10px] text-yellow-800/70 uppercase font-medium">Pending</div>
+              </div>
+              {(effectiveIngestionStatus.finance_memory?.projection_queue?.dead || 0) > 0 ? (
+                <div className="text-center p-3 rounded-lg border border-red-200 bg-red-100/40">
+                  <div className="text-lg font-bold text-red-700">
+                    {effectiveIngestionStatus.finance_memory?.projection_queue?.dead || 0}
+                  </div>
+                  <div className="text-[10px] text-red-800/70 uppercase font-medium">Dead</div>
+                </div>
+              ) : (
               <div className="text-center p-3 rounded-lg border border-emerald-200 bg-emerald-100/35">
                 <div className="text-lg font-bold text-emerald-700">
                   {effectiveIngestionStatus.finance_memory?.finance_pulse_worker?.last_heartbeat
@@ -2155,6 +2169,7 @@ export function WorkerStatusPopover({
                 </div>
                 <div className="text-[10px] text-emerald-800/70 uppercase font-medium">Last run</div>
               </div>
+              )}
             </div>
             <div className="px-4 pb-4 space-y-3">
               {activeProfile?.id && (

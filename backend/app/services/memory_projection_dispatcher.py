@@ -162,9 +162,34 @@ async def emit_memory_projection_dispatch_event(*, batch_size: int | None = None
     )
 
 
+async def _repair_stale_sending_items() -> int:
+    """Reset items stuck in SENDING status (crashed mid-delivery) back to PENDING."""
+    stale_threshold = datetime.utcnow() - timedelta(minutes=5)
+    async with get_async_session() as db:
+        from sqlalchemy import update
+
+        result = await db.execute(
+            update(MemoryProjectionOutbox)
+            .where(
+                MemoryProjectionOutbox.status == MemoryProjectionStatus.SENDING.value,
+                MemoryProjectionOutbox.last_attempt_at < stale_threshold,
+            )
+            .values(status=MemoryProjectionStatus.PENDING.value)
+        )
+        await db.commit()
+        repaired = result.rowcount or 0
+        if repaired:
+            logger.info("Repaired %s stale SENDING projection items on startup", repaired)
+        return repaired
+
+
 async def start_memory_projection_dispatcher() -> None:
     poll_interval = max(5, int(getattr(settings, "MEMORY_PROJECTION_POLL_INTERVAL_SECONDS", 30) or 30))
     logger.info("Memory projection dispatcher starting (poll=%ss)", poll_interval)
+    try:
+        await _repair_stale_sending_items()
+    except Exception as exc:
+        logger.warning("Startup repair failed: %s", exc)
     while True:
         try:
             await dispatch_pending_memory_projections()
