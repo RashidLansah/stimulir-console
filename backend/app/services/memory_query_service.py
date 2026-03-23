@@ -7,6 +7,7 @@ from typing import Any
 import httpx
 
 from app.core.config import settings
+from app.services.memory_link import link_registry
 
 logger = logging.getLogger(__name__)
 
@@ -16,9 +17,38 @@ class MemoryQueryService:
         self.base_url = str(getattr(settings, "HYBRIE_MEMORY_URL", "") or "").strip().rstrip("/")
         self.timeout = 10.0
 
+    async def _query(self, *, business_profile_id: str, method: str, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Route query through linked desktop tunnel or fall back to direct HTTP."""
+        # Try linked desktop first
+        if link_registry.is_linked("memory", business_profile_id):
+            result = await link_registry.proxy_request(
+                endpoint_type="memory",
+                business_profile_id=business_profile_id,
+                method=method,
+                path=path,
+                body=body,
+                timeout=self.timeout,
+            )
+            if result is not None:
+                return result
+            logger.debug("Link proxy returned None for %s, falling back to direct HTTP", path)
+
+        # Fall back to direct HTTP
+        if not self.base_url:
+            return {}
+        url = f"{self.base_url}{path}"
+        async with httpx.AsyncClient(timeout=self.timeout) as client:
+            if method.upper() == "GET":
+                res = await client.get(url, params=body)
+            else:
+                res = await client.post(url, json=body)
+            return res.json() if res.is_success else {}
+
     async def get_finance_prompt_context(self, *, business_profile_id: str) -> dict[str, Any]:
         business_profile_id = str(business_profile_id or "").strip()
-        if not self.base_url or not business_profile_id:
+        if not business_profile_id:
+            return {}
+        if not self.base_url and not link_registry.is_linked("memory", business_profile_id):
             return {}
 
         async with httpx.AsyncClient(timeout=self.timeout) as client:
@@ -75,20 +105,23 @@ class MemoryQueryService:
         pattern_id: str | None = None,
         source_id: str | None = None,
     ) -> dict[str, Any]:
-        if not self.base_url or not business_profile_id:
+        if not business_profile_id:
             return {}
         body: dict[str, Any] = {"business_profile_id": business_profile_id}
         if pattern_id:
             body["pattern_id"] = pattern_id
         if source_id:
             body["source_id"] = source_id
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
-            try:
-                res = await client.post(f"{self.base_url}/v1/query/evidence-path", json=body)
-                return res.json() if res.is_success else {}
-            except Exception as exc:
-                logger.debug("Evidence path query failed: %s", exc)
-                return {}
+        try:
+            return await self._query(
+                business_profile_id=business_profile_id,
+                method="POST",
+                path="/v1/query/evidence-path",
+                body=body,
+            )
+        except Exception as exc:
+            logger.debug("Evidence path query failed: %s", exc)
+            return {}
 
     async def get_similar_transactions(
         self,
@@ -97,40 +130,40 @@ class MemoryQueryService:
         entity_id: str,
         limit: int = 10,
     ) -> dict[str, Any]:
-        if not self.base_url or not business_profile_id or not entity_id:
+        if not business_profile_id or not entity_id:
             return {}
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
-            try:
-                res = await client.post(
-                    f"{self.base_url}/v1/query/similar-transactions",
-                    json={
-                        "business_profile_id": business_profile_id,
-                        "entity_id": entity_id,
-                        "limit": limit,
-                    },
-                )
-                return res.json() if res.is_success else {}
-            except Exception as exc:
-                logger.debug("Similar transactions query failed: %s", exc)
-                return {}
+        try:
+            return await self._query(
+                business_profile_id=business_profile_id,
+                method="POST",
+                path="/v1/query/similar-transactions",
+                body={
+                    "business_profile_id": business_profile_id,
+                    "entity_id": entity_id,
+                    "limit": limit,
+                },
+            )
+        except Exception as exc:
+            logger.debug("Similar transactions query failed: %s", exc)
+            return {}
 
     async def get_knowledge_summary(
         self,
         *,
         business_profile_id: str,
     ) -> dict[str, Any]:
-        if not self.base_url or not business_profile_id:
+        if not business_profile_id:
             return {}
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
-            try:
-                res = await client.post(
-                    f"{self.base_url}/v1/query/knowledge-summary",
-                    json={"business_profile_id": business_profile_id},
-                )
-                return res.json() if res.is_success else {}
-            except Exception as exc:
-                logger.debug("Knowledge summary query failed: %s", exc)
-                return {}
+        try:
+            return await self._query(
+                business_profile_id=business_profile_id,
+                method="POST",
+                path="/v1/query/knowledge-summary",
+                body={"business_profile_id": business_profile_id},
+            )
+        except Exception as exc:
+            logger.debug("Knowledge summary query failed: %s", exc)
+            return {}
 
 
 async def _gather_finance_context(client: httpx.AsyncClient, base_url: str, business_profile_id: str):

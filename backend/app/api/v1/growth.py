@@ -7990,7 +7990,7 @@ async def get_context_studio_system_prompt(
         "persona_selection_reason": persona_selection.selection_reason,
         **behavioral_vars,
         "quality_requirements": (
-            "Mandatory: stance + business stake + confidence reason + next action. "
+            "Convey your verdict, consequence, confidence basis, and next move naturally in prose. "
             "Reject template language and chat/artifact duplication. "
             "Use readable markdown structure for substantive responses."
         ),

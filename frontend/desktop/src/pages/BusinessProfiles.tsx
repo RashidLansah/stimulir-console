@@ -12,6 +12,7 @@ import { BusinessSwitcher } from '@/components/profile/BusinessSwitcher';
 import { StimulirLogo } from '@/components/brand/StimulirLogo';
 import { useToast } from '@/components/ui/toaster';
 import apiClient from '@/lib/api/client';
+import { financeMemoryApi, type KnowledgeSummaryResponse, type ProfilePattern } from '@/lib/api/finance-memory';
 import { cn } from '@/lib/utils';
 import { useIsMobile } from '@/lib/hooks/useIsMobile';
 import { resolvePathFromRouterState } from '@/lib/navigation/continuity';
@@ -28,7 +29,11 @@ import {
   Activity,
   PieChart,
   Link2Off,
-  CheckCircle2
+  CheckCircle2,
+  RefreshCw,
+  Brain,
+  Database,
+  GitBranch
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
@@ -56,7 +61,177 @@ interface BrowserContextRequestItem {
 }
 
 type EditorTab = 'general' | 'vendors' | 'workflows' | 'patterns' | 'team' | 'integrations';
-type ProfileViewTab = 'overview' | 'billing';
+type ProfileViewTab = 'overview' | 'memory' | 'billing';
+
+function MemoryVisualization({
+  businessProfileId,
+  memorySummary,
+  memoryPatterns,
+  loading,
+  onRefresh,
+}: {
+  businessProfileId?: string;
+  memorySummary: KnowledgeSummaryResponse | null;
+  memoryPatterns: ProfilePattern[];
+  loading: boolean;
+  onRefresh: () => void;
+}) {
+  useEffect(() => {
+    if (businessProfileId) onRefresh();
+  }, [businessProfileId]);
+
+  if (!businessProfileId) {
+    return (
+      <div className="p-8 text-center text-muted-foreground">
+        <p className="text-sm">Select a business profile to view its memory graph.</p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="p-6 space-y-6">
+      {/* Header */}
+      <div className="flex items-center justify-between">
+        <div>
+          <h3 className="text-lg font-semibold text-foreground">Knowledge Memory</h3>
+          <p className="text-sm text-muted-foreground mt-0.5">
+            Finance entities, patterns, and relationships learned by Stimulir
+          </p>
+        </div>
+        <button
+          onClick={onRefresh}
+          disabled={loading}
+          className="px-3 py-1.5 rounded-lg border border-border text-sm font-medium hover:bg-secondary/50 transition-colors disabled:opacity-50 flex items-center gap-1.5"
+        >
+          <RefreshCw className={cn("w-3.5 h-3.5", loading && "animate-spin")} />
+          Refresh
+        </button>
+      </div>
+
+      {loading && !memorySummary ? (
+        <div className="p-8 text-center text-muted-foreground">
+          <RefreshCw className="w-6 h-6 animate-spin mx-auto mb-2" />
+          <p className="text-sm">Loading memory graph...</p>
+        </div>
+      ) : memorySummary ? (
+        <>
+          {/* Graph Overview Cards */}
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+            <div className="p-4 rounded-xl border border-border bg-card text-center">
+              <div className="text-2xl font-bold text-foreground">{memorySummary.total_nodes}</div>
+              <div className="text-xs text-muted-foreground mt-1 uppercase">Total Nodes</div>
+            </div>
+            <div className="p-4 rounded-xl border border-border bg-card text-center">
+              <div className="text-2xl font-bold text-foreground">{memorySummary.total_edges}</div>
+              <div className="text-xs text-muted-foreground mt-1 uppercase">Total Edges</div>
+            </div>
+            <div className="p-4 rounded-xl border border-border bg-card text-center">
+              <div className="text-2xl font-bold text-foreground">
+                {Object.keys(memorySummary.node_types || {}).length}
+              </div>
+              <div className="text-xs text-muted-foreground mt-1 uppercase">Node Types</div>
+            </div>
+            <div className="p-4 rounded-xl border border-border bg-card text-center">
+              <div className="text-2xl font-bold text-foreground">
+                {Object.keys(memorySummary.edge_types || {}).length}
+              </div>
+              <div className="text-xs text-muted-foreground mt-1 uppercase">Edge Types</div>
+            </div>
+          </div>
+
+          {/* Node Type Breakdown */}
+          <div className="rounded-xl border border-border bg-card p-4">
+            <div className="flex items-center gap-2 mb-3">
+              <Database className="w-4 h-4 text-primary" />
+              <h4 className="text-sm font-semibold text-foreground">Entity Types</h4>
+            </div>
+            <div className="space-y-2">
+              {Object.entries(memorySummary.node_types || {})
+                .filter(([k]) => k !== 'BusinessProfile')
+                .sort(([, a], [, b]) => b - a)
+                .map(([type, count]) => {
+                  const maxCount = Math.max(...Object.values(memorySummary.node_types || {}).filter((_, i) => i > 0));
+                  const pct = maxCount > 0 ? (count / maxCount) * 100 : 0;
+                  return (
+                    <div key={type} className="flex items-center gap-3">
+                      <div className="w-28 text-xs text-foreground font-medium truncate">{type}</div>
+                      <div className="flex-1 h-5 bg-secondary/30 rounded-full overflow-hidden">
+                        <div
+                          className="h-full bg-primary/40 rounded-full transition-all"
+                          style={{ width: `${Math.max(pct, 2)}%` }}
+                        />
+                      </div>
+                      <div className="w-10 text-right text-xs text-muted-foreground font-mono">{count}</div>
+                    </div>
+                  );
+                })}
+            </div>
+          </div>
+
+          {/* Edge Type Breakdown */}
+          <div className="rounded-xl border border-border bg-card p-4">
+            <div className="flex items-center gap-2 mb-3">
+              <GitBranch className="w-4 h-4 text-emerald-600" />
+              <h4 className="text-sm font-semibold text-foreground">Relationships</h4>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {Object.entries(memorySummary.edge_types || {})
+                .sort(([, a], [, b]) => b - a)
+                .map(([type, count]) => (
+                  <span
+                    key={type}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs bg-emerald-50 text-emerald-700 border border-emerald-200/50 font-medium"
+                  >
+                    {type}
+                    <span className="text-emerald-500/70">{count}</span>
+                  </span>
+                ))}
+            </div>
+          </div>
+
+          {/* Learned Patterns */}
+          {memoryPatterns.length > 0 && (
+            <div className="rounded-xl border border-border bg-card p-4">
+              <div className="flex items-center gap-2 mb-3">
+                <Brain className="w-4 h-4 text-primary" />
+                <h4 className="text-sm font-semibold text-foreground">Learned Patterns</h4>
+                <span className="text-xs text-muted-foreground">({memoryPatterns.length})</span>
+              </div>
+              <div className="space-y-2">
+                {memoryPatterns.map((pattern) => (
+                  <div key={pattern.id} className="flex items-start gap-3 p-3 rounded-lg bg-secondary/20 hover:bg-secondary/30 transition-colors">
+                    <div className="w-10 h-10 rounded-full bg-primary/10 flex items-center justify-center shrink-0 mt-0.5">
+                      <span className="text-sm font-bold text-primary">
+                        {Math.round((pattern.confidence || 0) * 100)}%
+                      </span>
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="text-sm font-medium text-foreground">{pattern.summary}</div>
+                      <div className="flex items-center gap-3 mt-1">
+                        <span className="text-xs text-muted-foreground">
+                          {pattern.pattern_type}/{pattern.pattern_key}
+                        </span>
+                        <span className="text-xs text-muted-foreground">
+                          {pattern.evidence_count} observations
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </>
+      ) : (
+        <div className="p-8 text-center text-muted-foreground">
+          <Database className="w-8 h-8 mx-auto mb-2 opacity-40" />
+          <p className="text-sm font-medium">No memory data yet</p>
+          <p className="text-xs mt-1">Memory graph will populate as Stimulir processes finance tasks</p>
+        </div>
+      )}
+    </div>
+  );
+}
 
 export function BusinessProfiles() {
   const [profiles, setProfiles] = useState<BusinessProfile[]>([]);
@@ -70,6 +245,9 @@ export function BusinessProfiles() {
   const [editorTab, setEditorTab] = useState<EditorTab>('general');
   const [searchQuery, setSearchQuery] = useState('');
   const [profileViewTab, setProfileViewTab] = useState<ProfileViewTab>('overview');
+  const [memorySummary, setMemorySummary] = useState<KnowledgeSummaryResponse | null>(null);
+  const [memoryPatterns, setMemoryPatterns] = useState<ProfilePattern[]>([]);
+  const [memoryLoading, setMemoryLoading] = useState(false);
 
   const { addToast } = useToast();
   const isMobile = useIsMobile();
@@ -144,7 +322,9 @@ export function BusinessProfiles() {
   }, []);
 
   useEffect(() => {
-    const requestedTab = searchParams.get('tab') === 'billing' ? 'billing' : 'overview';
+    const tabParam = searchParams.get('tab');
+    const requestedTab: ProfileViewTab =
+      tabParam === 'billing' ? 'billing' : tabParam === 'memory' ? 'memory' : 'overview';
     setProfileViewTab(requestedTab);
   }, [searchParams]);
 
@@ -326,6 +506,8 @@ export function BusinessProfiles() {
     const nextParams = new URLSearchParams(searchParams);
     if (nextTab === 'billing') {
       nextParams.set('tab', 'billing');
+    } else if (nextTab === 'memory') {
+      nextParams.set('tab', 'memory');
     } else {
       nextParams.delete('tab');
     }
@@ -495,6 +677,17 @@ export function BusinessProfiles() {
                       Overview
                     </button>
                     <button
+                      onClick={() => setBusinessViewTab('memory')}
+                      className={cn(
+                        'min-w-[108px] rounded-lg px-4 py-2 text-sm font-semibold transition-colors',
+                        profileViewTab === 'memory'
+                          ? 'bg-card text-foreground shadow-sm ring-1 ring-primary/20'
+                          : 'text-muted-foreground hover:bg-card/70 hover:text-foreground',
+                      )}
+                    >
+                      Memory
+                    </button>
+                    <button
                       onClick={() => setBusinessViewTab('billing')}
                       className={cn(
                         'min-w-[108px] rounded-lg px-4 py-2 text-sm font-semibold transition-colors',
@@ -508,7 +701,27 @@ export function BusinessProfiles() {
                   </div>
                 </div>
 
-                {profileViewTab === 'billing' ? (
+                {profileViewTab === 'memory' ? (
+                  <MemoryVisualization
+                    businessProfileId={selectedProfile?.id}
+                    memorySummary={memorySummary}
+                    memoryPatterns={memoryPatterns}
+                    loading={memoryLoading}
+                    onRefresh={async () => {
+                      if (!selectedProfile?.id) return;
+                      setMemoryLoading(true);
+                      try {
+                        const [summary, patterns] = await Promise.all([
+                          financeMemoryApi.getKnowledgeSummary(selectedProfile.id),
+                          financeMemoryApi.getProfilePatterns(selectedProfile.id, { limit: 20 }),
+                        ]);
+                        setMemorySummary(summary);
+                        setMemoryPatterns(patterns.patterns || []);
+                      } catch { /* ignore */ }
+                      setMemoryLoading(false);
+                    }}
+                  />
+                ) : profileViewTab === 'billing' ? (
                   <BillingPlansPanel
                     embedded
                     businessProfileId={selectedProfile.id}

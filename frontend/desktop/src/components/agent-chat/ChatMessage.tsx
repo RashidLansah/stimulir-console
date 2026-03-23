@@ -27,10 +27,12 @@ import {
 } from 'lucide-react';
 import type { ChatMessage as ChatMessageType, ToolCall, ChatAttachment } from '@/lib/types/agent-chat';
 import { ThinkingBlock } from './ThinkingBlock';
+import { ExtAppCardHost } from './ExtAppCardHost';
 import { normalizeMarkdownForDisplay, parseArtifactsFromText, stripArtifactMarkupFromText } from '@/lib/artifacts/parser';
 import type { ParsedArtifactPayload } from '@/lib/types/artifacts';
 import { StimulirLogo } from '@/components/brand/StimulirLogo';
 import { coalesceFinanceParsedArtifacts } from '@/lib/types/finance-artifacts';
+import type { RuntimeExtAppCard } from '@/lib/api/capabilities';
 
 type SyntaxHighlighterModule = {
   SyntaxHighlighter: typeof import('react-syntax-highlighter/dist/esm/prism-light')['default'];
@@ -176,7 +178,27 @@ export function ChatMessage({
   extAppCards = [],
 }: ChatMessageProps) {
   const [copied, setCopied] = useState(false);
-  const [expandedTools, setExpandedTools] = useState<Set<string>>(new Set());
+  const toolHasCards = (tool: ToolCall): boolean => {
+    if (!tool.output || typeof tool.output !== 'object') return false;
+    const out = tool.output as Record<string, any>;
+    return Array.isArray(out._extAppCards) || Array.isArray(out.cards);
+  };
+  const getToolCards = (tool: ToolCall): RuntimeExtAppCard[] => {
+    if (!tool.output || typeof tool.output !== 'object') return [];
+    const out = tool.output as Record<string, any>;
+    const cards = out._extAppCards || out.cards || [];
+    if (!Array.isArray(cards)) return [];
+    const invocationId = String(out._invocationId || '').trim();
+    return cards.map((c: any) => ({ ...c, invocationId }));
+  };
+  // Auto-expand tool calls that have ext-app cards
+  const [expandedTools, setExpandedTools] = useState<Set<string>>(() => {
+    const initial = new Set<string>();
+    for (const tool of message.toolCalls || []) {
+      if (toolHasCards(tool) || (extAppCards.length > 0)) initial.add(tool.id);
+    }
+    return initial;
+  });
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   const isUser = message.role === 'user';
@@ -428,14 +450,18 @@ export function ChatMessage({
           {/* Tool Calls */}
           {message.toolCalls && message.toolCalls.length > 0 && (
             <div className="space-y-2 mt-3">
-              {message.toolCalls.map((tool) => (
-                <ToolCallDisplay
-                  key={tool.id}
-                  tool={tool}
-                  expanded={expandedTools.has(tool.id)}
-                  onToggle={() => toggleToolExpanded(tool.id)}
-                />
-              ))}
+              {message.toolCalls.map((tool) => {
+                const cards = toolHasCards(tool) ? getToolCards(tool) : extAppCards.filter(c => c.invocationId && tool.id.includes(c.invocationId));
+                return (
+                  <ToolCallDisplay
+                    key={tool.id}
+                    tool={tool}
+                    expanded={expandedTools.has(tool.id) || cards.length > 0}
+                    onToggle={() => toggleToolExpanded(tool.id)}
+                    inlineCards={cards.length > 0 ? cards : undefined}
+                  />
+                );
+              })}
             </div>
           )}
 
@@ -779,11 +805,14 @@ function ToolCallDisplay({
   tool,
   expanded,
   onToggle,
+  inlineCards,
 }: {
   tool: ToolCall;
   expanded: boolean;
   onToggle: () => void;
+  inlineCards?: RuntimeExtAppCard[];
 }) {
+  const hasInlineCards = Array.isArray(inlineCards) && inlineCards.length > 0;
   const isRunning = tool.status === 'running';
   const isError = tool.status === 'error';
   const isComplete = tool.status === 'completed';
@@ -819,7 +848,11 @@ function ToolCallDisplay({
         )}
       </button>
 
-      {expanded && (
+      {expanded && hasInlineCards ? (
+        <div className="p-2">
+          <ExtAppCardHost cards={inlineCards!} />
+        </div>
+      ) : expanded ? (
         <div className="p-3.5 space-y-2 text-xs">
           {tool.arguments && Object.keys(tool.arguments).length > 0 && (
             <div>
@@ -830,14 +863,14 @@ function ToolCallDisplay({
             </div>
           )}
 
-          {tool.output && (
+          {tool.output ? (
             <div>
               <div className="font-medium text-[hsl(var(--chat-muted,30_10%_55%))] mb-1">Output</div>
               <pre className="p-3 bg-[hsl(var(--chat-bg,30_25%_98%))] rounded-xl overflow-x-auto max-h-48">
                 {typeof tool.output === 'string' ? tool.output : JSON.stringify(tool.output, null, 2)}
               </pre>
             </div>
-          )}
+          ) : null}
 
           {tool.error && (
             <div className="p-3 bg-red-50 dark:bg-red-900/30 rounded-xl text-red-600 dark:text-red-400">
@@ -845,7 +878,7 @@ function ToolCallDisplay({
             </div>
           )}
         </div>
-      )}
+      ) : null}
     </div>
   );
 }

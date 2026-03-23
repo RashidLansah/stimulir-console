@@ -192,7 +192,7 @@ AI_WORKSPACE_DEFAULTS: Dict[str, Dict[str, Any]] = {
         "enabled": True,
         "is_preview": False,
         "superadmin_only": False,
-        "business_admin_toggleable": False,
+        "business_admin_toggleable": True,
     },
     "growth": {
         "label": "Growth Ops",
@@ -948,6 +948,14 @@ def _compute_business_ai_scope_rows(
                 _default_ai_business_admin_toggleable(scope, key),
             )
         )
+        # For business_admin_toggleable workspaces the per-business override
+        # is the authoritative gate — superadmin can enable a workspace for a
+        # specific business even when the platform default is off.
+        if business_admin_toggleable and scope == "workspace":
+            effective_enabled = business_enabled
+        else:
+            effective_enabled = business_enabled and platform_enabled
+
         rows.append(
             {
                 "key": key,
@@ -955,7 +963,7 @@ def _compute_business_ai_scope_rows(
                 "workspace": cfg.get("workspace"),
                 "business_enabled": business_enabled,
                 "platform_enabled": platform_enabled,
-                "effective_enabled": business_enabled and platform_enabled,
+                "effective_enabled": effective_enabled,
                 "is_preview": is_preview,
                 "superadmin_only": superadmin_only,
                 "business_admin_toggleable": business_admin_toggleable,

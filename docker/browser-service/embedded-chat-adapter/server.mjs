@@ -83,7 +83,6 @@ function normalizeTelegramUsername(value) {
 }
 
 function buildChannelIdentities() {
-  const teamsConfigured = hasTeamsConfig();
   const whatsappStatus = whatsappBaileys?.isConfigured() ? whatsappBaileys.getStatus() : null;
   const whatsappNumber =
     String(whatsappStatus?.business_number || "").trim() ||
@@ -110,10 +109,10 @@ function buildChannelIdentities() {
       provider: "teams",
       label: "Teams app",
       value: String(process.env.TEAMS_BOT_DISPLAY_NAME || "stimulir").trim() || null,
-      configured: teamsConfigured,
+      configured: teamsAppId ? true : undefined,
       app_id: teamsAppId,
       tenant_id: teamsTenantId,
-      install_url: teamsConfigured ? teamsInstallUrl : null,
+      install_url: teamsInstallUrl,
     },
     telegram: {
       provider: "telegram",

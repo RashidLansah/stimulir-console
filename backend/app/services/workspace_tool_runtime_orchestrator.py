@@ -991,16 +991,27 @@ class WorkspaceToolRuntimeOrchestrator:
                     #  for dynamically-determined confirmation requirements)
                     if isinstance(result, dict) and result.get("requiresConfirmation"):
                         confirmation_info = result["requiresConfirmation"]
+                        cards = result.get("cards", [])
+                        invocation_id = confirmation_info.get("invocationId", str(invocation.id) if invocation else "")
+                        # Emit as tool_call_result so frontend can extract cards
                         yield self._sse({
-                            "type": "tool_confirmation_required",
-                            "capability": capability_key,
+                            "type": "tool_call_result",
                             "tool_call_id": call_id,
-                            "turn": tool_turn_count,
-                            "title": confirmation_info.get("title", definition.title),
-                            "description": confirmation_info.get("message", "This action requires confirmation."),
-                            "invocation_id": confirmation_info.get("invocationId"),
-                            "arguments": call_args,
+                            "tool_name": capability_key,
+                            "result": {
+                                **result,
+                                "_extAppCards": cards,
+                                "_invocationId": invocation_id,
+                            },
+                            "success": False,
                         })
+                        if cards:
+                            yield self._sse({
+                                "type": "ext_app_cards",
+                                "capability": capability_key,
+                                "invocationId": invocation_id,
+                                "cards": cards,
+                            })
                         yield self._sse({"type": "phase", "phase": "finalizing"})
                         yield self._sse({"type": "done"})
                         return

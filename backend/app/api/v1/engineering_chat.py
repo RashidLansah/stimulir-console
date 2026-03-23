@@ -431,7 +431,7 @@ async def _build_engineering_assembled_prompt(
         "persona_selection_reason": persona_selection.selection_reason,
         **behavioral_vars,
         "quality_requirements": (
-            "Mandatory: stance + business stake + confidence reason + next action. "
+            "Convey your verdict, consequence, confidence basis, and next move naturally in prose. "
             "Reject generic phrasing and duplicated artifact/chat bodies. "
             "Use readable markdown structure for substantive responses."
         ),

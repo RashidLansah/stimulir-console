@@ -1473,6 +1473,8 @@ async def _augment_finance_prompt_context(
                     line += f" | amount: {amount}"
                 if created:
                     line += f" | date: {created}"
+                # Include task ID so the model can approve/reject without a round-trip query
+                line += f" | taskId: {t.id}"
                 by_status.setdefault(t.status, []).append(line)
 
             counts_line = ", ".join(f"{k}: {v}" for k, v in sorted(status_counts.items()))
@@ -1490,8 +1492,9 @@ async def _augment_finance_prompt_context(
                     sections.append(f"  ... and {len(items) - cap} more")
 
             ctx["task_data"] = "\n".join(sections)
-    except Exception:
-        logger.debug("Failed to pre-fetch task summary for context augmentation", exc_info=True)
+            logger.info("[task_data] Injected %d tasks with IDs into context for business_profile_id=%s", len(all_tasks), business_profile_id)
+    except Exception as _task_exc:
+        logger.error("[task_data] FAILED to pre-fetch tasks: %s", _task_exc, exc_info=True)
 
     intent = _detect_finance_fixture_intent(user_prompt)
     if not intent:
@@ -2791,16 +2794,8 @@ def _finance_artifact_augmentation(
             "This request requires an artifact in your response.\n"
             "- Primary deliverable: one canonical artifact block.\n"
             "- Chat commentary is mandatory and must be streamed before artifact output.\n"
-            "- Provide detailed chat commentary with enough depth to stand alone.\n"
-            "- Use this exact visible markdown structure before the artifact:\n"
-            "  ### Situation\n"
-            "  ...\n"
-            "  ### Business Stake\n"
-            "  ...\n"
-            "  ### Confidence\n"
-            "  ...\n"
-            "  ### Next Action\n"
-            "  ...\n"
+            "- Write genuine analysis — what's happening, why it matters, how confident you are, what to do next.\n"
+            "- Use natural headings that describe what you found. Do NOT use rigid template labels like 'Situation', 'Business Stake', 'Confidence', 'Next Action'.\n"
             "- Include concrete data points (counts, exposure amounts, status mix) from attached tasks.\n"
             "- Prefer bullets over markdown tables in chat commentary. If you include a table, each row must be on its own line using valid markdown pipe syntax. Never use uppercase I as a separator.\n"
             f"{artifact_wrapper}"
@@ -2869,9 +2864,9 @@ async def _build_finance_assembled_prompt(
         "persona_selection_reason": persona_selection.selection_reason,
         **behavioral_vars,
         "quality_requirements": (
-            "Chat commentary must include stance + business stake + confidence reason + next action. "
-            "Reject generic template phrasing and chat/artifact duplication. "
-            "Use readable markdown structure for substantive responses."
+            "Chat must convey your verdict, the business consequence, your confidence basis, and the next move — "
+            "woven naturally into prose, not as labelled fields. "
+            "Reject generic template phrasing and chat/artifact duplication."
         ),
         "artifact_policy": (
             "Artifact only when explicitly requested or required by current finance operation context. "
@@ -2948,8 +2943,9 @@ async def _build_finance_assembled_prompt(
     task_data = str(ctx.get("task_data") or "").strip()
     if task_data:
         evidence_sections["workspace_tasks"] = (
-            "All workspace tasks. Each task includes a date field.\n"
+            "All workspace tasks with their IDs. Each task includes: type, summary, vendor, amount, date, and taskId.\n"
             "Use ONLY these tasks. Do NOT invent tasks, vendors, or amounts.\n"
+            "When approving/rejecting a task, use the taskId from this list directly — do NOT say you need to fetch it.\n"
             "Use the temporal_anchor in runtime_context to interpret 'this month'.\n"
             f"{task_data}",
             {"month_key": _month_key},
@@ -3083,17 +3079,13 @@ def _format_finance_chat_sections(
 ) -> str:
     return "\n".join(
         [
-            "### Situation",
             situation.strip(),
             "",
-            "### Business Stake",
             business_stake.strip(),
             "",
-            "### Confidence",
             confidence_reason.strip(),
             "",
-            "### Next Action",
-            next_action.strip(),
+            f"**Next move:** {next_action.strip()}",
         ]
     ).strip()
 
@@ -3402,52 +3394,33 @@ def _build_structured_finance_chat_commentary(
 
     lines.extend(
         [
-            "### Situation",
-            f"Stance: {stance_line}",
-            f"Visible landscape: {total} tasks visible: {status_line}.",
-            "Operational read: use the visible task mix and task metadata as the source of truth for any close recommendation.",
+            "",
+            "Context for your response (use this data, write in your own voice — do NOT copy these labels):",
+            f"- {total} tasks visible: {status_line}.",
         ]
     )
     if vendor_line:
-        lines.append(vendor_line)
-    lines.append("")
-
-    lines.extend(
-        [
-            "### Business Stake",
-            f"Business stake: {business_stake_line}",
-            "Commercial implication: unresolved pending work can block close confidence, cash visibility, and downstream filing readiness.",
-        ]
-    )
+        lines.append(f"- {vendor_line}")
     if amount_line:
-        lines.append(amount_line)
-    lines.append("")
-
+        lines.append(f"- {amount_line}")
     lines.extend(
         [
-            "### Confidence",
-            f"Confidence reason: {confidence_reason_line}",
-            "Validation basis: confidence should stay tied to explicit task status, amount, vendor, and reference evidence visible in the workspace.",
+            f"- Operating call: {stance_line}",
+            f"- Business consequence: {business_stake_line}",
+            f"- Confidence basis: {confidence_reason_line}",
         ]
     )
     if confidence_line:
-        lines.append(confidence_line)
+        lines.append(f"- {confidence_line}")
     if pending > 0:
         lines.append(
-            f"Clearing {pending} pending items removes {pending / max(total, 1) * 100:.0f}% of remaining execution risk."
+            f"- Clearing {pending} pending items removes {pending / max(total, 1) * 100:.0f}% of remaining execution risk."
         )
-    lines.append("")
-
-    lines.extend(
-        [
-            "### Next Move",
-            f"Next action: {next_action_line}",
-        ]
-    )
+    lines.append(f"- Recommended next move: {next_action_line}")
     if pending_preview_lines:
-        lines.extend(["", "Pending queue details:"])
+        lines.extend(["", "Pending queue:"])
         for pending_line in pending_preview_lines:
-            lines.append(f"- {pending_line}")
+            lines.append(f"  - {pending_line}")
 
     return "\n".join(line for line in lines if line is not None).strip()
 
@@ -3467,20 +3440,13 @@ def _normalize_finance_required_signals(
         chat_text=raw_text,
     )
 
-    missing_lines: List[str] = []
-    for key in _REQUIRED_SIGNAL_ORDER:
-        if not _extract_signal_value(raw_text, key):
-            label = _REQUIRED_SIGNAL_LABELS[key]
-            value = signals.get(key, "").strip()
-            if value:
-                missing_lines.append(f"{label}: {value}")
+    # Previously injected labelled signal lines (Stance:, Business stake:, etc.)
+    # when they were missing from the model output. Disabled — the soul prompt now
+    # instructs the model to weave these naturally into prose without rigid labels.
+    # The quality gate checks are still performed for internal scoring but the labels
+    # are no longer appended to the visible response.
 
-    normalized = raw_text
-    if missing_lines:
-        normalized = f"{raw_text}\n\n" if raw_text else ""
-        normalized += "\n".join(missing_lines)
-
-    return normalized.strip(), signals
+    return raw_text.strip(), signals
 
 
 @router.post("/session-summary", response_model=SessionSummaryResponse)

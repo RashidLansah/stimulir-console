@@ -1273,6 +1273,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
       let artifactStreamStarted = false;
       let trailingContentAfterArtifact = '';
       let awaitingAgentInput = false;
+      let nonTextOutputSeen = false;
 
       // Check mode and route accordingly
       const isAutoMode = initialMode === 'auto';
@@ -1942,7 +1943,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                 trailingContentAfterArtifact
               );
               const hasAssistantContent = Boolean(String(finalRenderedContent || '').trim());
-              if (!hasAssistantContent && !awaitingAgentInput) {
+              if (!hasAssistantContent && !awaitingAgentInput && !nonTextOutputSeen) {
                 const noContentMsg = 'Sandbox turn ended without assistant response content.';
                 setError(noContentMsg);
                 onError?.(noContentMsg);
@@ -2218,6 +2219,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
               }
 
               if (eventType === 'tool_call_start') {
+                nonTextOutputSeen = true;
                 const nextActivity = `Using Tool: ${toolCallName}`;
                 const changed = currentActivityLabel !== nextActivity;
                 if (changed) currentActivityLabel = nextActivity;
@@ -2235,16 +2237,72 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                   arguments: (event.arguments && typeof event.arguments === 'object') ? event.arguments : {},
                 });
               } else if (eventType === 'tool_call_result') {
+                nonTextOutputSeen = true;
+                const toolResultPayload = (event.result ?? event.output ?? null) as Record<string, any> | null;
                 upsertToolCall('completed', {
-                  output: event.result ?? event.output ?? null,
+                  output: toolResultPayload,
                 });
+                // Extract ext-app cards embedded in the tool result.
+                // Backend sends cards in either `_extAppCards` or `cards` field.
+                const embeddedCards = Array.isArray(toolResultPayload?._extAppCards)
+                  ? toolResultPayload._extAppCards
+                  : Array.isArray(toolResultPayload?.cards)
+                    ? toolResultPayload.cards
+                    : [];
+                if (embeddedCards.length > 0) {
+                  const embeddedInvocationId = String(
+                    toolResultPayload?._invocationId || toolResultPayload?.invocationId || toolCallId || ''
+                  ).trim();
+                  const sessionMeta = (sessionRef.current?.context?.metadata || session?.context?.metadata || {}) as Record<string, any>;
+                  const minimalScope: import('../api/capabilities').CapabilityScope = {
+                    businessProfileId: (sessionMeta.businessProfileId as string | null) || null,
+                    opsDomain: ((sessionMeta.opsDomain || sessionMeta.domain || 'finance_ops') as import('../api/capabilities').CapabilityScope['opsDomain']),
+                    mode: 'chat',
+                    monthKey: (sessionMeta.monthKey as string | null) || null,
+                  };
+                  const runtimeCards: RuntimeExtAppCard[] = embeddedCards.map((card: any) => ({
+                    ...card,
+                    invocationId: embeddedInvocationId,
+                    scope: minimalScope,
+                  }));
+                  setExtAppCards((prev) => mergeRuntimeExtAppCards(prev, runtimeCards));
+                  // Also embed into tool output for persistence across refreshes
+                  upsertToolCall('completed', {
+                    output: {
+                      ...(typeof toolResultPayload === 'object' ? toolResultPayload : {}),
+                      _extAppCards: embeddedCards,
+                      _invocationId: embeddedInvocationId,
+                    },
+                  });
+                }
               } else if (eventType === 'tool_call_error') {
                 upsertToolCall('error', {
                   error: String(event.error || 'Tool call failed'),
                 });
               }
 
+              // Handle ext-app cards delivered as a separate SSE event
+              if (eventType === 'ext_app_cards' && Array.isArray(event.cards) && event.invocationId) {
+                nonTextOutputSeen = true;
+                const sessionMeta = (sessionRef.current?.context?.metadata || session?.context?.metadata || {}) as Record<string, any>;
+                const minimalScope: import('../api/capabilities').CapabilityScope = {
+                  businessProfileId: (sessionMeta.businessProfileId as string | null) || null,
+                  opsDomain: ((sessionMeta.opsDomain || sessionMeta.domain || 'finance_ops') as import('../api/capabilities').CapabilityScope['opsDomain']),
+                  mode: 'chat',
+                  monthKey: (sessionMeta.monthKey as string | null) || null,
+                };
+                const incomingCards: RuntimeExtAppCard[] = event.cards.map((card: any) => ({
+                  ...card,
+                  invocationId: String(event.invocationId),
+                  scope: minimalScope,
+                }));
+                if (incomingCards.length > 0) {
+                  setExtAppCards((prev) => mergeRuntimeExtAppCards(prev, incomingCards));
+                }
+              }
+
               if (eventType === 'artifact_complete' && event.artifact?.content) {
+                nonTextOutputSeen = true;
                 const artifact = {
                   ...(event.artifact || {}),
                   content: String(event.artifact?.content || streamingArtifact?.content || ''),
@@ -2272,6 +2330,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                 ));
                 streamingArtifact = null;
               } else if (eventType === 'artifact_start') {
+                nonTextOutputSeen = true;
                 artifactStreamStarted = true;
                 const nextActivity = 'Generating Artifact';
                 const changed = currentActivityLabel !== nextActivity;

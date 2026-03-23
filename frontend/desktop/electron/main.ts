@@ -1,5 +1,7 @@
 import { app, BrowserWindow, Notification, ipcMain } from 'electron'
 import path from 'path'
+import { startMemoryProcess, stopMemoryProcess, openTunnel, closeTunnel, getState as getMemoryLinkState } from './memory-link'
+import { ensureLatestBinary, checkForUpdate, isBinaryInstalled, getInstalledVersion } from './memory-updater'
 
 const STIMULIR_APP_NAME = 'Stimulir'
 
@@ -87,7 +89,14 @@ ipcMain.on('stimulir:os-notify', (_evt, payload: any) => {
 
 // This method will be called when Electron has finished
 // initialization and is ready to create browser windows.
-app.on('ready', createWindow)
+app.on('ready', () => {
+  createWindow()
+  // Auto-start hybrie-memory in the background
+  startMemoryProcess().then((ok) => {
+    if (ok) console.log('[stimulir] hybrie-memory started on port 3100')
+    else console.log('[stimulir] hybrie-memory not available — will use cloud fallback')
+  }).catch(() => {})
+})
 
 // Quit when all windows are closed, except on macOS.
 app.on('window-all-closed', () => {
@@ -100,4 +109,56 @@ app.on('activate', () => {
   if (BrowserWindow.getAllWindows().length === 0) {
     createWindow()
   }
+})
+
+// ── Stimulir Link: local hybrie-memory lifecycle ────────────────────────
+
+ipcMain.handle('desktop:memory-link-start', async () => {
+  // Ensure binary is installed/updated before starting
+  const ready = await ensureLatestBinary()
+  if (!ready) return { success: false, error: 'binary_not_available', state: getMemoryLinkState() }
+  const started = await startMemoryProcess()
+  return { success: started, state: getMemoryLinkState() }
+})
+
+ipcMain.handle('desktop:memory-link-connect', async (_evt, payload: any) => {
+  const apiBaseUrl = String(payload?.apiBaseUrl || '').trim()
+  const token = String(payload?.token || '').trim()
+  const businessProfileId = String(payload?.businessProfileId || '').trim()
+  if (!apiBaseUrl || !token || !businessProfileId) {
+    return { success: false, error: 'missing_params' }
+  }
+  openTunnel({ apiBaseUrl, token, businessProfileId })
+  return { success: true, state: getMemoryLinkState() }
+})
+
+ipcMain.handle('desktop:memory-link-disconnect', async () => {
+  closeTunnel()
+  return { success: true, state: getMemoryLinkState() }
+})
+
+ipcMain.handle('desktop:memory-link-stop', async () => {
+  stopMemoryProcess()
+  return { success: true, state: getMemoryLinkState() }
+})
+
+ipcMain.handle('desktop:memory-link-status', async () => {
+  return {
+    ...getMemoryLinkState(),
+    binaryInstalled: isBinaryInstalled(),
+    installedVersion: getInstalledVersion(),
+  }
+})
+
+ipcMain.handle('desktop:memory-link-check-update', async () => {
+  return await checkForUpdate()
+})
+
+ipcMain.handle('desktop:memory-link-ensure-binary', async () => {
+  const ready = await ensureLatestBinary()
+  return { success: ready, version: getInstalledVersion() }
+})
+
+app.on('before-quit', () => {
+  stopMemoryProcess()
 })

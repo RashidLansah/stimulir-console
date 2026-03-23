@@ -636,12 +636,7 @@ export function AgentChat({
                 onSendPrompt={handleWidgetPrompt}
                 extAppCards={extAppCards}
               />
-              {/* Render ext-app cards inline directly after the assistant message — no gap */}
-              {msg.role === 'assistant' && idx === messages.length - 1 && extAppCards.length > 0 && (
-                <div className="px-4 -mt-2 mb-4 max-w-3xl mx-auto">
-                  <ExtAppCardHost cards={extAppCards} className="bg-transparent" onSendPrompt={handleWidgetPrompt} />
-                </div>
-              )}
+              {/* Ext-app cards now render inside ToolCallDisplay */}
             </React.Fragment>
           ))}
 

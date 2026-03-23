@@ -45,7 +45,11 @@ import {
   Clock,
   MessageSquare,
   SendHorizontal,
+  Brain,
+  Database,
+  GitBranch,
 } from 'lucide-react';
+import { financeMemoryApi, type KnowledgeSummaryResponse, type ProfilePattern } from '@/lib/api/finance-memory';
 import { motion, AnimatePresence } from 'framer-motion';
 import QRCode from 'qrcode';
 import {
@@ -579,6 +583,21 @@ export function BusinessProfileEditor({
 }: BusinessProfileEditorProps) {
   const [activeTab, setActiveTab] = useState<'general' | 'vendors' | 'workflows' | 'patterns' | 'team' | 'integrations'>(initialTab || 'general');
   const [saving, setSaving] = useState(false);
+  const [memorySummary, setMemorySummary] = useState<KnowledgeSummaryResponse | null>(null);
+  const [memoryPatterns, setMemoryPatterns] = useState<ProfilePattern[]>([]);
+  const [memoryLoading, setMemoryLoading] = useState(false);
+
+  useEffect(() => {
+    if (activeTab !== 'patterns' || !profile?.id) return;
+    setMemoryLoading(true);
+    Promise.all([
+      financeMemoryApi.getKnowledgeSummary(profile.id).catch(() => null),
+      financeMemoryApi.getProfilePatterns(profile.id, { limit: 20 }).catch(() => ({ patterns: [] })),
+    ]).then(([summary, patternsRes]) => {
+      if (summary) setMemorySummary(summary);
+      setMemoryPatterns(patternsRes?.patterns || []);
+    }).finally(() => setMemoryLoading(false));
+  }, [activeTab, profile?.id]);
   const [loadingMembers, setLoadingMembers] = useState(false);
   const [members, setMembers] = useState<Member[]>([]);
   const [currentMemberRole, setCurrentMemberRole] = useState<string | null>(null);
@@ -703,9 +722,6 @@ export function BusinessProfileEditor({
   }, [communicationSessions, providers]);
   const visibleCommunicationProviders = useMemo(() => {
     return communicationProviderKeys.filter((provider) => {
-      if (provider === 'teams') {
-        return false;
-      }
       const providerToggle = platformProviderToggles[provider];
       const providerInfo = providerInfoByKey.get(provider);
       const superadminOnly = providerToggle?.superadmin_only ?? providerInfo?.superadmin_only ?? false;
@@ -5514,15 +5530,126 @@ export function BusinessProfileEditor({
               >
                 <div className="bg-blue-50 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-900 rounded-lg p-4">
                   <div className="flex items-start gap-3">
-                    <AlertCircle className="w-5 h-5 text-blue-500 mt-0.5" />
+                    <Brain className="w-5 h-5 text-blue-500 mt-0.5" />
                     <div>
-                      <p className="font-medium text-blue-700 dark:text-blue-300">Auto-Learning Patterns</p>
+                      <p className="font-medium text-blue-700 dark:text-blue-300">Knowledge Memory</p>
                       <p className="text-sm text-blue-600 dark:text-blue-400">
-                        Context patterns are automatically learned from your verification decisions.
+                        Patterns and entities are learned from your finance operations and stored in the knowledge graph.
                       </p>
                     </div>
                   </div>
                 </div>
+
+                {memoryLoading ? (
+                  <div className="py-8 text-center text-muted-foreground">
+                    <RefreshCw className="w-5 h-5 animate-spin mx-auto mb-2" />
+                    <p className="text-sm">Loading memory graph...</p>
+                  </div>
+                ) : (
+                  <>
+                    {/* Graph Stats */}
+                    {memorySummary && memorySummary.total_nodes > 0 && (
+                      <div className="grid grid-cols-4 gap-2">
+                        <div className="text-center p-3 rounded-lg border border-border bg-card">
+                          <div className="text-xl font-bold text-foreground">{memorySummary.total_nodes}</div>
+                          <div className="text-[10px] text-muted-foreground uppercase">Nodes</div>
+                        </div>
+                        <div className="text-center p-3 rounded-lg border border-border bg-card">
+                          <div className="text-xl font-bold text-foreground">{memorySummary.total_edges}</div>
+                          <div className="text-[10px] text-muted-foreground uppercase">Edges</div>
+                        </div>
+                        <div className="text-center p-3 rounded-lg border border-border bg-card">
+                          <div className="text-xl font-bold text-foreground">{Object.keys(memorySummary.node_types || {}).length}</div>
+                          <div className="text-[10px] text-muted-foreground uppercase">Types</div>
+                        </div>
+                        <div className="text-center p-3 rounded-lg border border-border bg-card">
+                          <div className="text-xl font-bold text-foreground">{Object.keys(memorySummary.edge_types || {}).length}</div>
+                          <div className="text-[10px] text-muted-foreground uppercase">Relations</div>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Entity Breakdown */}
+                    {memorySummary && Object.keys(memorySummary.node_types || {}).filter(k => k !== 'BusinessProfile').length > 0 && (
+                      <div className="rounded-lg border border-border bg-card p-4">
+                        <div className="flex items-center gap-2 mb-3">
+                          <Database className="w-4 h-4 text-primary" />
+                          <span className="text-sm font-semibold text-foreground">Entity Types</span>
+                        </div>
+                        <div className="space-y-1.5">
+                          {Object.entries(memorySummary.node_types || {})
+                            .filter(([k]) => k !== 'BusinessProfile')
+                            .sort(([, a], [, b]) => b - a)
+                            .map(([type, count]) => {
+                              const max = Math.max(...Object.values(memorySummary.node_types || {}).filter(v => v > 0));
+                              return (
+                                <div key={type} className="flex items-center gap-2">
+                                  <div className="w-24 text-xs text-foreground truncate">{type}</div>
+                                  <div className="flex-1 h-4 bg-secondary/30 rounded-full overflow-hidden">
+                                    <div className="h-full bg-primary/30 rounded-full" style={{ width: `${Math.max((count / max) * 100, 3)}%` }} />
+                                  </div>
+                                  <div className="w-8 text-right text-xs text-muted-foreground font-mono">{count}</div>
+                                </div>
+                              );
+                            })}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Relationships */}
+                    {memorySummary && Object.keys(memorySummary.edge_types || {}).length > 0 && (
+                      <div className="rounded-lg border border-border bg-card p-4">
+                        <div className="flex items-center gap-2 mb-3">
+                          <GitBranch className="w-4 h-4 text-emerald-600" />
+                          <span className="text-sm font-semibold text-foreground">Relationships</span>
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {Object.entries(memorySummary.edge_types || {}).sort(([, a], [, b]) => b - a).map(([type, count]) => (
+                            <span key={type} className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs bg-emerald-50 text-emerald-700 border border-emerald-200/50 font-medium">
+                              {type} <span className="text-emerald-400">{count}</span>
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Learned Patterns */}
+                    {memoryPatterns.length > 0 && (
+                      <div className="rounded-lg border border-border bg-card p-4">
+                        <div className="flex items-center gap-2 mb-3">
+                          <Brain className="w-4 h-4 text-primary" />
+                          <span className="text-sm font-semibold text-foreground">Learned Patterns</span>
+                          <span className="text-xs text-muted-foreground">({memoryPatterns.length})</span>
+                        </div>
+                        <div className="space-y-2">
+                          {memoryPatterns.map((pattern) => (
+                            <div key={pattern.id} className="flex items-start gap-3 p-3 rounded-lg bg-secondary/15">
+                              <div className="w-9 h-9 rounded-full bg-primary/10 flex items-center justify-center shrink-0">
+                                <span className="text-xs font-bold text-primary">{Math.round((pattern.confidence || 0) * 100)}%</span>
+                              </div>
+                              <div className="min-w-0 flex-1">
+                                <div className="text-sm font-medium text-foreground">{pattern.summary}</div>
+                                <div className="flex items-center gap-2 mt-1">
+                                  <span className="text-xs text-muted-foreground">{pattern.pattern_type}/{pattern.pattern_key}</span>
+                                  <span className="text-xs text-muted-foreground">{pattern.evidence_count} observations</span>
+                                </div>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Empty state */}
+                    {(!memorySummary || memorySummary.total_nodes === 0) && memoryPatterns.length === 0 && (
+                      <div className="py-8 text-center text-muted-foreground">
+                        <Database className="w-8 h-8 mx-auto mb-2 opacity-30" />
+                        <p className="text-sm font-medium">No memory data yet</p>
+                        <p className="text-xs mt-1">The knowledge graph populates as Stimulir processes finance tasks</p>
+                      </div>
+                    )}
+                  </>
+                )}
               </motion.div>
             )}
           </AnimatePresence>

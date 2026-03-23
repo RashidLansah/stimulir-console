@@ -130,18 +130,18 @@ SURFACE_MODE_BLOCK_KEYS = {
 
 _FALLBACK_BLOCKS: dict[str, str] = {
     "artifact_contract": (
-        "You may generate artifacts (code, documents, visualizations) when explicitly requested or clearly beneficial.\n\n"
-        "Rules:\n"
-        "- Artifacts MUST be wrapped in <artifact> tags with a type attribute such as text/markdown, text/html, image/svg+xml, application/vnd.stimulir.widget+html, application/vnd.stimulir.widget+svg, application/vnd.ant.mermaid, or application/vnd.ant.react\n"
+        "Artifact rules:\n"
+        "- Wrap artifacts in <antArtifact identifier=\"...\" type=\"...\" title=\"...\">...</antArtifact> tags\n"
+        "- Supported types: text/markdown, text/html, image/svg+xml, application/vnd.stimulir.widget+html, application/vnd.stimulir.widget+svg, application/vnd.ant.mermaid, application/vnd.ant.react, application/vnd.stimulir.finance+json, application/vnd.stimulir.grid+json\n"
         "- Artifact content MUST NOT leak into the conversational response\n"
-        "- The conversational response should reference the artifact briefly then emit the artifact tag\n"
+        "- Write a brief chat narrative before the artifact — add your interpretation, not just a summary\n"
         "- Never mix prose paragraphs with artifact content in the same block\n"
-        "- For inline visuals, prefer type=html or type=svg so the chat UI can render the artifact directly inside the message stream\n"
-        "- Prefer type=application/vnd.stimulir.widget+html or type=application/vnd.stimulir.widget+svg when you are intentionally creating an inline interactive visual/widget\n"
-        "- For SVG visuals, always use width=\"100%\" with a stable viewBox and avoid hardcoded page backgrounds\n"
-        "- Interactive HTML/SVG artifacts may call sendPrompt('...') from click handlers to continue the conversation\n"
-        "- If the user did not ask for an artifact, do not generate one\n"
-        "- Quality gate: before emitting, verify the artifact is syntactically valid for its declared type"
+        "- For inline widgets, prefer type=application/vnd.stimulir.widget+html or type=application/vnd.stimulir.widget+svg\n"
+        "- For SVG, use width=\"100%\" with a stable viewBox\n"
+        "- Interactive HTML/SVG may call sendPrompt('...') from click handlers\n"
+        "- If the user did not ask for an artifact or deliverable, do not generate one\n"
+        "- Always include the closing </antArtifact> tag\n"
+        "- No text after </antArtifact>"
     ),
     "capability_guide": (
         "You have access to a structured capability gateway. Available capabilities are listed in "

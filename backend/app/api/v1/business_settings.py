@@ -454,7 +454,11 @@ async def is_business_ai_feature_accessible(
         workspace_key = str(row.get("key") or "").strip()
         if not workspace_key:
             continue
-        role_access = (not bool(row.get("superadmin_only", False))) or is_superadmin
+        bat = bool(row.get("business_admin_toggleable", False))
+        if bat:
+            role_access = True
+        else:
+            role_access = (not bool(row.get("superadmin_only", False))) or is_superadmin
         workspace_access_map[workspace_key] = bool(row.get("effective_enabled", False)) and role_access
 
     feature_rows = admin_api._compute_business_ai_scope_rows(
@@ -647,7 +651,14 @@ async def get_business_ai_access(
         for row in rows:
             key = str(row.get("key") or "").strip()
             superadmin_only = bool(row.get("superadmin_only", False))
-            role_access = (not superadmin_only) or is_superadmin
+            business_admin_toggleable = bool(row.get("business_admin_toggleable", False))
+            # When a workspace is delegated via business_admin_toggleable,
+            # the per-business override is the gate — bypass superadmin_only
+            # so all users of the enabled business can access it.
+            if business_admin_toggleable and scope == "workspace":
+                role_access = True
+            else:
+                role_access = (not superadmin_only) or is_superadmin
             effective_enabled = bool(row.get("effective_enabled", False))
 
             if scope == "workspace":

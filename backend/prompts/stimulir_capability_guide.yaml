@@ -27,9 +27,16 @@
     use it. Only output tool_intents if data is missing.
 
     ACTION CAPABILITIES — changing state:
-    - approve_task [confirmation required]: Approve a task. Propose clearly, let the
-      user confirm via the inline confirmation card.
-    - reject_task [confirmation required]: Reject a task. Same confirmation flow.
+    - approve_task [confirmation required]: Approve a task by taskId. Propose clearly,
+      let the user confirm via the inline confirmation card.
+      IMPORTANT: The taskId comes from your context — pinned tasks, live snapshot,
+      or conversation history. Look for the task by vendor name, amount, or type.
+      If the user says "approve the Anthropic task" and you see a pinned task with
+      vendor "Anthropic, PBC" and an id field, use that id directly. Do NOT say
+      "Let me fetch that" — the data is already in your context.
+      If you genuinely cannot find the task ID, use list_tasks to query it, then
+      immediately approve in the same turn when the result comes back.
+    - reject_task [confirmation required]: Reject a task. Same rules as approve.
     - delete_task_record [confirmation required]: Delete a task. High-risk, explain impact.
     - request_context: Ask for more context on a task (moves it to needs_context).
     - requeue_task: Move a task back to pending.

@@ -460,7 +460,7 @@ const PLATFORM_AI_SCOPE_DEFAULTS: Record<
 > = {
   workspace: [
     { key: 'finance', label: 'Finance Ops', enabled: true, is_preview: false, superadmin_only: false, business_admin_toggleable: false },
-    { key: 'engineering', label: 'Engineering Ops', enabled: true, is_preview: false, superadmin_only: false, business_admin_toggleable: false },
+    { key: 'engineering', label: 'Engineering Ops', enabled: true, is_preview: false, superadmin_only: false, business_admin_toggleable: true },
     { key: 'growth', label: 'Growth Ops', enabled: true, is_preview: false, superadmin_only: false, business_admin_toggleable: false },
   ],
   worker: [
@@ -3633,16 +3633,20 @@ export function AdminDashboard() {
                                         row.effective_enabled ? "text-green-700" : "text-amber-700"
                                       )}
                                     >
-                                      {row.platform_enabled
-                                        ? row.business_enabled
-                                          ? 'enabled'
-                                          : 'disabled by business'
-                                        : 'disabled by platform'}
+                                      {row.effective_enabled
+                                        ? 'enabled'
+                                        : row.business_admin_toggleable
+                                          ? row.business_enabled
+                                            ? 'enabled'
+                                            : 'not enabled for business'
+                                          : row.platform_enabled
+                                            ? 'disabled by business'
+                                            : 'disabled by platform'}
                                     </p>
                                   </div>
                                   <ToggleSwitch
                                     checked={row.effective_enabled}
-                                    disabled={togglingBusinessAi === toggleId || !row.platform_enabled}
+                                    disabled={togglingBusinessAi === toggleId}
                                     onChange={(checked) =>
                                       handleToggleBusinessAi(selectedBusiness.id, group.scope, row.key, checked)
                                     }

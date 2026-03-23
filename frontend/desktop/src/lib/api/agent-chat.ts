@@ -245,12 +245,14 @@ export const simpleChatApi = {
               ? { ...(parsed as Record<string, any>), type: eventName }
               : parsed;
 
-          if (data.type === 'content' && data.content) {
+          if ((data.type === 'content' || data.type === 'message_delta') && (data.content || data.delta)) {
+            const text = data.content || data.delta || '';
             if (data.content_kind === 'reasoning') {
-              onEvent?.({ type: 'reasoning_delta', reasoning: data.content });
+              onEvent?.({ type: 'reasoning_delta', reasoning: text });
               return 'continue';
             }
-            onChunk(data.content);
+            if (text) onChunk(text);
+            onEvent?.(data);
             return 'continue';
           }
           if (data.type === 'done') {
@@ -392,12 +394,14 @@ export const growthSimpleChatApi = {
             eventName && (!parsed || typeof parsed !== 'object' || !String((parsed as Record<string, any>).type || '').trim())
               ? { ...(parsed as Record<string, any>), type: eventName }
               : parsed;
-          if (data.type === 'content' && data.content) {
+          if ((data.type === 'content' || data.type === 'message_delta') && (data.content || data.delta)) {
+            const text = data.content || data.delta || '';
             if (data.content_kind === 'reasoning') {
-              onEvent?.({ type: 'reasoning_delta', reasoning: data.content });
+              onEvent?.({ type: 'reasoning_delta', reasoning: text });
               return 'continue';
             }
-            onChunk(data.content);
+            if (text) onChunk(text);
+            onEvent?.(data);
             return 'continue';
           }
           if (data.type === 'done') {
