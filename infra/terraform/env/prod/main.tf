@@ -216,12 +216,12 @@ locals {
           port_mappings = [{ containerPort = 8000, protocol = "tcp" }]
         },
         {
-          name      = "redis"
-          image     = "redis:7-alpine"
-          essential = false
+          name          = "redis"
+          image         = "redis:7-alpine"
+          essential     = false
           port_mappings = [{ containerPort = 6379, protocol = "tcp" }]
-          environment = {}
-          secrets     = {}
+          environment   = {}
+          secrets       = {}
           health_check = {
             command     = ["CMD", "redis-cli", "ping"]
             interval    = 15
@@ -983,14 +983,14 @@ module "secrets_manager" {
   secret_values = {
     "backend/supabase" = local.supabase_secret_bootstrap_value
     "backend/engineering" = {
-      GITHUB_OAUTH_CLIENT_ID      = "REPLACE_ME"
-      GITHUB_OAUTH_CLIENT_SECRET  = "REPLACE_ME"
-      GITHUB_OAUTH_SCOPES         = "repo,read:org"
-      LINEAR_OAUTH_CLIENT_ID      = "REPLACE_ME"
-      LINEAR_OAUTH_CLIENT_SECRET  = "REPLACE_ME"
-      LINEAR_OAUTH_SCOPES         = "read,write"
-      NOTION_OAUTH_CLIENT_ID      = "REPLACE_ME"
-      NOTION_OAUTH_CLIENT_SECRET  = "REPLACE_ME"
+      GITHUB_OAUTH_CLIENT_ID        = "REPLACE_ME"
+      GITHUB_OAUTH_CLIENT_SECRET    = "REPLACE_ME"
+      GITHUB_OAUTH_SCOPES           = "repo,read:org"
+      LINEAR_OAUTH_CLIENT_ID        = "REPLACE_ME"
+      LINEAR_OAUTH_CLIENT_SECRET    = "REPLACE_ME"
+      LINEAR_OAUTH_SCOPES           = "read,write"
+      NOTION_OAUTH_CLIENT_ID        = "REPLACE_ME"
+      NOTION_OAUTH_CLIENT_SECRET    = "REPLACE_ME"
       GITHUB_APP_ID                 = "REPLACE_ME"
       GITHUB_APP_PRIVATE_KEY_BASE64 = "REPLACE_ME"
     }
@@ -1070,6 +1070,14 @@ module "secrets_manager" {
     }
   }
   tags = local.tags
+}
+
+# This secret existed in AWS before prod Terraform started managing it.
+# Import it declaratively so applies adopt the existing secret instead of
+# failing with ResourceExistsException during backend rollouts.
+import {
+  to = module.secrets_manager.aws_secretsmanager_secret.secret["execution-engine/chat-adapters"]
+  id = "stimulir-prod/execution-engine/chat-adapters"
 }
 
 module "sns" {
