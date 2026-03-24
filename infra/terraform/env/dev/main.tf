@@ -68,6 +68,7 @@ locals {
     try(module.secrets_manager.secret_arns["backend/accounting"], null),
     try(module.secrets_manager.secret_arns["backend/billing"], null),
     try(module.secrets_manager.secret_arns["backend/engineering"], null),
+    try(module.secrets_manager.secret_arns["execution-engine/chat-adapters"], null),
   ])
   choreo_image_effective = trimspace(var.choreo_image) != "" ? trimspace(var.choreo_image) : "${try(module.ecr.repository_urls["stimulir-choreo"], "")}:${var.image_tag}"
   agent_auth_public_url  = var.enable_custom_domains ? "https://${local.api_domain}:8893" : "http://${module.alb.alb_dns_name}:8893"
@@ -161,6 +162,10 @@ locals {
         NOTION_OAUTH_CLIENT_SECRET    = "${try(module.secrets_manager.secret_arns["backend/engineering"], "")}:NOTION_OAUTH_CLIENT_SECRET::"
         GITHUB_APP_ID                 = "${try(module.secrets_manager.secret_arns["backend/engineering"], "")}:GITHUB_APP_ID::"
         GITHUB_APP_PRIVATE_KEY_BASE64 = "${try(module.secrets_manager.secret_arns["backend/engineering"], "")}:GITHUB_APP_PRIVATE_KEY_BASE64::"
+        # Slack (customer OAuth from chat-adapters + internal notifications)
+        SLACK_CLIENT_ID            = "${try(module.secrets_manager.secret_arns["execution-engine/chat-adapters"], "")}:SLACK_CLIENT_ID::"
+        SLACK_CLIENT_SECRET        = "${try(module.secrets_manager.secret_arns["execution-engine/chat-adapters"], "")}:SLACK_CLIENT_SECRET::"
+        SLACK_INTERNAL_WEBHOOK_URL = "${try(module.secrets_manager.secret_arns["backend/notification"], "")}:SLACK_INTERNAL_WEBHOOK_URL::"
       }
     }
     "stimulir-worker-research" = {
@@ -885,6 +890,7 @@ module "secrets_manager" {
     "backend/billing",
     "backend/engineering",
     "backend/doccli",
+    "execution-engine/chat-adapters",
     "frontend/public",
     "apple/signing",
   ]

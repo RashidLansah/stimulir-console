@@ -4870,7 +4870,26 @@ export function BusinessProfileEditor({
                               </button>
                             ) : isSlack ? (
                               <>
-                                {!isExpanded ? (
+                                {slackInstallationCount > 0 ? (
+                                  <button
+                                    type="button"
+                                    onClick={async () => {
+                                      try {
+                                        await apiClient.post('/api/v1/agent-ping/channels/slack/disconnect', null, {
+                                          headers: profile?.id ? { 'X-Business-Profile-Id': profile.id } : {},
+                                        });
+                                        await fetchSlackInstallations({ silent: true });
+                                        addToast('Slack disconnected', 'success');
+                                      } catch (err: any) {
+                                        addToast(err?.response?.data?.detail || 'Failed to disconnect Slack', 'error');
+                                      }
+                                    }}
+                                    className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-4 py-2 bg-secondary text-muted-foreground rounded-lg text-sm font-medium hover:bg-red-100 hover:text-red-700 transition-all disabled:opacity-50"
+                                  >
+                                    <Link2Off className="h-4 w-4" />
+                                    Disconnect
+                                  </button>
+                                ) : !isExpanded ? (
                                   <button
                                     type="button"
                                     onClick={() => void handleStartSlackInstall()}
@@ -4878,13 +4897,7 @@ export function BusinessProfileEditor({
                                     className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-50"
                                   >
                                     <Link2 className="h-4 w-4" />
-                                    {connectingSlackInstall
-                                      ? 'Opening Slack...'
-                                      : runtimeConfigured === false
-                                        ? 'Slack not configured'
-                                        : slackInstallationCount > 0
-                                          ? 'Connect another'
-                                          : 'Connect'}
+                                    {connectingSlackInstall ? 'Connecting...' : 'Connect'}
                                   </button>
                                 ) : null}
                                 {sessions.length > 0 ? (

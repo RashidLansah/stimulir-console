@@ -611,6 +611,9 @@ class Settings(BaseSettings):
     # Fallback to Chrome headless if Lightpanda fails
     CHROME_URL: str = "ws://browser-service:9222"
 
+    # Internal Slack notifications (customer-success channel)
+    SLACK_INTERNAL_WEBHOOK_URL: str = ""
+
     # PostHog Analytics
     POSTHOG_API_KEY: str = ""
     POSTHOG_HOST: str = "https://eu.i.posthog.com"

@@ -974,6 +974,22 @@ function ChatInputArea({
 
   const suggestionsOpen = !mentionDismissed && mentionSuggestions.length > 0;
   const overlayOpen = !isMobilePlatform && (suggestionsOpen || toolsDrawerOpen);
+  const toolsDrawerPlacement = useMemo(() => {
+    if (!composerRect) return null;
+
+    if (layoutStyle === 'floating') {
+      const top = Math.min(window.innerHeight - 220, composerRect.bottom + 8);
+      return {
+        top: Math.max(12, top),
+        maxHeight: Math.max(220, Math.min(420, window.innerHeight - composerRect.bottom - 24)),
+      };
+    }
+
+    return {
+      bottom: Math.max(12, window.innerHeight - composerRect.top + 8),
+      maxHeight: Math.max(220, Math.min(420, composerRect.top - 24)),
+    };
+  }, [composerRect, layoutStyle]);
 
   useEffect(() => {
     if (!overlayOpen) return;
@@ -1104,7 +1120,7 @@ function ChatInputArea({
             </div>
           ) : null}
 	        <div className="relative">
-	          {!isMobilePlatform && toolsDrawerOpen && composerRect
+	          {!isMobilePlatform && toolsDrawerOpen && composerRect && toolsDrawerPlacement
 	            ? createPortal(
 	                <>
 	                  <div
@@ -1117,8 +1133,10 @@ function ChatInputArea({
 	                      position: 'fixed',
 	                      left: Math.max(12, composerRect.left),
 	                      width: Math.min(composerRect.width, window.innerWidth - 24),
-	                      bottom: Math.max(12, window.innerHeight - composerRect.top + 8),
-	                      maxHeight: Math.max(220, Math.min(420, composerRect.top - 24)),
+	                      ...(layoutStyle === 'floating'
+	                        ? { top: toolsDrawerPlacement.top }
+	                        : { bottom: toolsDrawerPlacement.bottom }),
+	                      maxHeight: toolsDrawerPlacement.maxHeight,
 	                    }}
 	                    onMouseDown={(e) => e.stopPropagation()}
 	                  >

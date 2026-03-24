@@ -37,7 +37,7 @@ from app.api import deps
 from app.api.business_scope import resolve_authorized_business_scope
 from app.api.v1.business_settings import check_business_owner_access
 from app.services.agent_ping_client import AgentPingClient
-from app.models.communication import CommunicationOAuthState
+from app.models.communication import CommunicationOAuthState, CommunicationRouteLink
 from app.services.supabase_storage import supabase_storage_service
 from app.services.agent_ping_bridge import handle_inbound
 from app.services.communication_channels import (
@@ -667,6 +667,68 @@ async def send_message(request: Request, current_user: dict = Depends(deps.get_c
 async def get_whatsapp_status(current_user: dict = Depends(deps.get_current_user)):
     client = AgentPingClient()
     return await client.get_whatsapp_status()
+
+
+@router.post("/channels/slack/disconnect")
+async def disconnect_slack(
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+):
+    """Disconnect the current user's Slack route from this business profile.
+
+    This is user-level: removes the route link for this user only.
+    The workspace connection (bot token, channel state) stays intact.
+    Workspace-level revoke is superadmin-only via the overlord.
+    """
+    scope = await resolve_authorized_business_scope(
+        db=db,
+        current_user=current_user,
+        request=request,
+        x_business_profile_id=request.headers.get("X-Business-Profile-Id"),
+        required=True,
+        context="slack disconnect",
+    )
+    if scope is None:
+        raise HTTPException(status_code=400, detail="business_profile_id required")
+
+    user_id = _current_user_uuid(current_user)
+
+    # Disable route links owned by this user for this business
+    from sqlalchemy import and_
+    result = await db.execute(
+        select(CommunicationRouteLink).where(
+            and_(
+                CommunicationRouteLink.provider == "slack",
+                CommunicationRouteLink.business_profile_id == scope.business_profile_id,
+                CommunicationRouteLink.enabled.is_(True),
+                CommunicationRouteLink.user_id == user_id,
+            )
+        )
+    )
+    links = result.scalars().all()
+
+    # If no user-scoped links, disable the business-level route link instead
+    # (the one created during OAuth install with user_id=NULL)
+    if not links:
+        result = await db.execute(
+            select(CommunicationRouteLink).where(
+                and_(
+                    CommunicationRouteLink.provider == "slack",
+                    CommunicationRouteLink.business_profile_id == scope.business_profile_id,
+                    CommunicationRouteLink.enabled.is_(True),
+                )
+            )
+        )
+        links = result.scalars().all()
+
+    disabled_count = 0
+    for link in links:
+        link.enabled = False
+        disabled_count += 1
+
+    await db.commit()
+    return {"status": "disconnected", "routes_disabled": disabled_count}
 
 
 @router.post("/channels/whatsapp/link")

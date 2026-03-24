@@ -24,6 +24,7 @@ from app.models.notification_delivery import (
     NotificationOutbox,
     NotificationOutboxStatus,
 )
+from app.models.communication import CommunicationRouteLink
 from app.core.config import settings
 from app.api.v1.worker import LOW_CONFIDENCE_THRESHOLD, _probe_http_health, _role_includes
 import httpx
@@ -56,6 +57,7 @@ from app.services.signup_onboarding import (
     queue_signup_details_reminder,
     signup_action_error_message,
 )
+from app.services.communication_channels import upsert_channel_state_payload
 from app.services.notification_dispatcher import process_outbox_item
 from app.services.tool_endpoint_resolver import resolve_tool_base_url
 from app.services.autumn import AutumnError
@@ -1574,6 +1576,21 @@ async def _apply_signup_approval(
     except Exception:
         logger.debug("PostHog capture failed in _apply_signup_approval", exc_info=True)
 
+    # Notify #customer-success in Stimulir Slack
+    try:
+        from app.services.internal_slack_notify import notify_new_business_onboarded
+        await notify_new_business_onboarded(
+            user_email=getattr(user, "email", None),
+            user_name=getattr(user, "full_name", None),
+            business_name=profile_name,
+            business_id=str(profile.id),
+            industry=getattr(user, "signup_industry", None),
+            job_role=getattr(user, "signup_job_role", None),
+            source=source,
+        )
+    except Exception:
+        logger.debug("Internal Slack notification failed in _apply_signup_approval", exc_info=True)
+
     return {
         "status": "approved",
         "user_id": str(user.id),
@@ -3058,6 +3075,56 @@ async def admin_set_business_ai_toggle_enabled(
         superadmin_only=bool(row.get("superadmin_only", False)),
         business_admin_toggleable=bool(row.get("business_admin_toggleable", False)),
     )
+
+
+@router.post("/businesses/{business_id}/channels/slack/revoke")
+async def admin_revoke_slack_workspace(
+    business_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(superadmin_only),
+):
+    """Superadmin-only: fully revoke a Slack workspace for a business.
+
+    Disables all route links AND marks the channel state as disconnected.
+    This is the nuclear option — the business loses all Slack routing.
+    """
+    _ = admin
+    from sqlalchemy import and_
+
+    # Disable all Slack route links for this business
+    result = await db.execute(
+        select(CommunicationRouteLink).where(
+            and_(
+                CommunicationRouteLink.provider == "slack",
+                CommunicationRouteLink.business_profile_id == business_id,
+            )
+        )
+    )
+    links = result.scalars().all()
+    team_ids = set()
+    for link in links:
+        link.enabled = False
+        if link.account_id:
+            team_ids.add(link.account_id)
+
+    # Mark channel states as disconnected
+    for team_id in team_ids:
+        await upsert_channel_state_payload(
+            db,
+            provider="slack",
+            account_key=team_id,
+            status="disconnected",
+            disconnected_at=datetime.utcnow(),
+            last_error=None,
+        )
+
+    await db.commit()
+    return {
+        "status": "revoked",
+        "business_id": str(business_id),
+        "workspaces_revoked": len(team_ids),
+        "routes_disabled": len(links),
+    }
 
 
 @router.get("/integrations", response_model=List[AdminConnectionOut])

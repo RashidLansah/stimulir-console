@@ -720,13 +720,13 @@ export function BusinessProfiles() {
                       if (!selectedProfile?.id) return;
                       setMemoryLoading(true);
                       try {
-                        const [summary, patterns] = await Promise.all([
-                          financeMemoryApi.getKnowledgeSummary(selectedProfile.id),
-                          financeMemoryApi.getProfilePatterns(selectedProfile.id, { limit: 20 }),
-                        ]);
+                        const summary = await financeMemoryApi.getKnowledgeSummary(selectedProfile.id);
                         setMemorySummary(summary);
+                      } catch (err) { console.error('[Memory] Summary failed:', err); }
+                      try {
+                        const patterns = await financeMemoryApi.getProfilePatterns(selectedProfile.id, { limit: 20 });
                         setMemoryPatterns(patterns.patterns || []);
-                      } catch { /* ignore */ }
+                      } catch (err) { console.error('[Memory] Patterns failed:', err); }
                       setMemoryLoading(false);
                     }}
                   />

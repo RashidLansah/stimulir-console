@@ -285,6 +285,42 @@ async def query_similar_transactions(
     return {"success": True, **result}
 
 
+@router.post("/{business_profile_id}/query/profile-patterns")
+async def query_profile_patterns(
+    business_profile_id: UUID,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+):
+    await authorize_business_profile_access_or_superadmin(
+        db=db, business_profile_id=business_profile_id, current_user=current_user,
+    )
+    body = await request.json()
+    await MemoryQueryService().get_finance_prompt_context(
+        business_profile_id=str(business_profile_id),
+    )
+    # Also query patterns directly from hybrie-memory
+    import httpx
+    base_url = str(settings.HYBRIE_MEMORY_URL or "").strip().rstrip("/")
+    patterns = []
+    if base_url:
+        try:
+            async with httpx.AsyncClient(timeout=10) as client:
+                res = await client.post(
+                    f"{base_url}/v1/query/profile-patterns",
+                    json={
+                        "business_profile_id": str(business_profile_id),
+                        "pattern_type": body.get("pattern_type"),
+                        "limit": body.get("limit", 10),
+                    },
+                )
+                if res.is_success:
+                    patterns = res.json().get("patterns", [])
+        except Exception:
+            pass
+    return {"success": True, "patterns": patterns}
+
+
 @router.get("/{business_profile_id}/query/knowledge-summary")
 async def query_knowledge_summary(
     business_profile_id: UUID,

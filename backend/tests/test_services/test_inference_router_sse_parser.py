@@ -86,3 +86,77 @@ async def test_openai_compat_sse_coerces_structured_reasoning_delta():
         {"type": "content", "content": "step 2", "content_kind": "reasoning"},
         {"type": "done"},
     ]
+
+
+def test_sanitize_provider_error_hides_upstream_vendor_url():
+    from app.services.inference.router import HybrIEProvider
+
+    provider = HybrIEProvider(base_url="http://hybrie.test", api_key="test")
+    raw = (
+        '{"error":{"message":"error sending request for url '
+        '(https://api.studio.nebius.ai/v1/chat/completions): '
+        'error trying to connect: unexpected EOF","provider":"nebius","type":"upstream_error"}}'
+    )
+
+    sanitized = provider._to_user_safe_error_text(raw, provider_name="hybrie")
+
+    assert sanitized == "HybrIE is temporarily unavailable. Please retry."
+    assert "nebius" not in sanitized.lower()
+    assert "https://" not in sanitized
+
+
+@pytest.mark.asyncio
+async def test_post_chat_completion_retries_transient_unexpected_eof(monkeypatch):
+    from app.services.inference.router import HybrIEProvider
+
+    attempts = {"count": 0}
+
+    class FakeResponse:
+        def __init__(self, status_code: int, *, text: str = "", payload: dict | None = None):
+            self.status_code = status_code
+            self.text = text
+            self._payload = payload or {}
+
+        def json(self):
+            return self._payload
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, *args, **kwargs):
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                return FakeResponse(
+                    502,
+                    text='{"error":{"message":"error sending request for url (https://api.studio.nebius.ai/v1/chat/completions): unexpected EOF","provider":"nebius"}}',
+                )
+            return FakeResponse(
+                200,
+                payload={
+                    "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+                    "model": "MiniMaxAI/MiniMax-M2.5",
+                    "usage": {"total_tokens": 3},
+                },
+            )
+
+    monkeypatch.setattr("app.services.inference.router.httpx.AsyncClient", FakeAsyncClient)
+
+    provider = HybrIEProvider(base_url="http://hybrie.test", api_key="test")
+    ok, payload, error = await provider._post_chat_completion(
+        base_url="http://hybrie.test/v1",
+        api_key="test",
+        model="MiniMaxAI/MiniMax-M2.5",
+        messages=[{"role": "user", "content": "Reply with ok"}],
+    )
+
+    assert attempts["count"] == 2
+    assert ok is True
+    assert payload is not None
+    assert error is None
