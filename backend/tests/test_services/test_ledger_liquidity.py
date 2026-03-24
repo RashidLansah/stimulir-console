@@ -132,6 +132,10 @@ async def test_bank_transaction_receipt_uses_mapped_liquidity_account_for_settle
         ledger_core,
         "_create_task_for_journal_proposal",
         new=AsyncMock(return_value=None),
+    ), patch.object(
+        ledger_core,
+        "project_journal_proposal",
+        new=AsyncMock(return_value=None),
     ):
         proposal = await ledger_core._build_journal_proposal_from_source_object(
             db,
