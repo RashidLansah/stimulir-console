@@ -21,6 +21,10 @@ data "aws_secretsmanager_secret_version" "backend_supabase_current" {
   secret_id = data.aws_secretsmanager_secret.backend_supabase.id
 }
 
+data "aws_secretsmanager_secret" "execution_engine_chat_adapters" {
+  name = "stimulir-${var.environment}/execution-engine/chat-adapters"
+}
+
 locals {
   name_prefix = "stimulir-${var.environment}"
   tags = {
@@ -1077,7 +1081,7 @@ module "secrets_manager" {
 # failing with ResourceExistsException during backend rollouts.
 import {
   to = module.secrets_manager.aws_secretsmanager_secret.secret["execution-engine/chat-adapters"]
-  id = "stimulir-prod/execution-engine/chat-adapters"
+  id = data.aws_secretsmanager_secret.execution_engine_chat_adapters.arn
 }
 
 module "sns" {
