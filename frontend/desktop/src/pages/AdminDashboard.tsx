@@ -344,6 +344,8 @@ const PROVIDER_LABELS: Record<string, string> = {
   github_mcp: 'GitHub',
   linear_mcp: 'Linear',
   notion_mcp: 'Notion',
+  anthropic: 'Anthropic',
+  openai: 'OpenAI',
 };
 const PROVIDER_ORDER = [
   'xero',
@@ -428,6 +430,24 @@ function ProviderLogo({ provider, className = 'h-5 w-5 object-contain' }: { prov
   if (isCommunicationProvider(provider)) {
     return <CommunicationProviderLogo provider={provider} className={className.replace('object-contain', '').trim() || 'h-5 w-5'} />;
   }
+  if (provider === 'anthropic') {
+    return (
+      <div className="flex h-5 w-5 items-center justify-center rounded bg-[#181818] text-white" aria-hidden="true">
+        <svg viewBox="0 0 24 24" className="h-3.5 w-3.5">
+          <path fill="currentColor" d="M13.827 3.52h3.603L24 20.48h-3.603l-6.57-16.96zm-7.258 0h3.767L16.906 20.48h-3.674l-1.47-4.004H5.686l-1.46 4.004H.623L6.569 3.52zM9.856 13.56l-2.441-6.64-2.466 6.64h4.907z"/>
+        </svg>
+      </div>
+    );
+  }
+  if (provider === 'openai') {
+    return (
+      <div className="flex h-5 w-5 items-center justify-center rounded bg-[#000000] text-white" aria-hidden="true">
+        <svg viewBox="0 0 24 24" className="h-3.5 w-3.5">
+          <path fill="currentColor" d="M22.282 9.821a5.985 5.985 0 0 0-.516-4.91 6.046 6.046 0 0 0-6.51-2.9A6.065 6.065 0 0 0 4.981 4.18a5.985 5.985 0 0 0-3.998 2.9 6.046 6.046 0 0 0 .743 7.097 5.98 5.98 0 0 0 .51 4.911 6.051 6.051 0 0 0 6.515 2.9A5.985 5.985 0 0 0 13.26 24a6.056 6.056 0 0 0 5.772-4.206 5.99 5.99 0 0 0 3.997-2.9 6.056 6.056 0 0 0-.747-7.073zM13.26 22.43a4.476 4.476 0 0 1-2.876-1.04l.141-.081 4.779-2.758a.795.795 0 0 0 .392-.681v-6.737l2.02 1.168a.071.071 0 0 1 .038.052v5.583a4.504 4.504 0 0 1-4.494 4.494zM3.6 18.304a4.47 4.47 0 0 1-.535-3.014l.142.085 4.783 2.759a.771.771 0 0 0 .78 0l5.843-3.369v2.332a.08.08 0 0 1-.033.062L9.74 19.95a4.5 4.5 0 0 1-6.14-1.646zM2.34 7.896a4.485 4.485 0 0 1 2.366-1.973V11.6a.766.766 0 0 0 .388.676l5.815 3.355-2.02 1.168a.076.076 0 0 1-.071 0l-4.83-2.786A4.504 4.504 0 0 1 2.34 7.872zm16.597 3.855l-5.833-3.387L15.119 7.2a.076.076 0 0 1 .071 0l4.83 2.791a4.494 4.494 0 0 1-.676 8.105v-5.678a.79.79 0 0 0-.407-.667zm2.01-3.023l-.141-.085-4.774-2.782a.776.776 0 0 0-.785 0L9.409 9.23V6.897a.066.066 0 0 1 .028-.061l4.83-2.787a4.5 4.5 0 0 1 6.68 4.66zm-12.64 4.135l-2.02-1.164a.08.08 0 0 1-.038-.057V6.075a4.5 4.5 0 0 1 7.375-3.453l-.142.08L8.704 5.46a.795.795 0 0 0-.393.681zm1.097-2.365l2.602-1.5 2.607 1.5v2.999l-2.597 1.5-2.607-1.5z"/>
+        </svg>
+      </div>
+    );
+  }
   if (PROVIDER_ICONS[provider]) {
     return <img src={PROVIDER_ICONS[provider]} alt={provider} className={className} />;
   }
@@ -467,6 +487,8 @@ const PLATFORM_AI_SCOPE_DEFAULTS: Record<
     { key: 'research_worker', label: 'Research Worker', workspace: 'finance', enabled: true, is_preview: false, superadmin_only: false },
     { key: 'bookkeeper_worker', label: 'Bookkeeper Worker', workspace: 'finance', enabled: true, is_preview: false, superadmin_only: false },
     { key: 'developer_worker', label: 'Developer Worker', workspace: 'engineering', enabled: true, is_preview: false, superadmin_only: false },
+    { key: 'anthropic_claude', label: 'Anthropic (Claude Code)', workspace: 'engineering', enabled: true, is_preview: false, superadmin_only: false, business_admin_toggleable: true },
+    { key: 'openai_codex', label: 'OpenAI (Codex)', workspace: 'engineering', enabled: true, is_preview: false, superadmin_only: false, business_admin_toggleable: true },
     { key: 'growth_worker', label: 'Growth Worker', workspace: 'growth', enabled: true, is_preview: false, superadmin_only: false },
     { key: 'growth_radar', label: 'Growth Radar', workspace: 'growth', enabled: true, is_preview: false, superadmin_only: false },
     { key: 'market_simulation', label: 'Market Simulation', workspace: 'growth', enabled: false, is_preview: true, superadmin_only: false },
@@ -574,6 +596,9 @@ export function AdminDashboard() {
   const [businessAiSummary, setBusinessAiSummary] = useState<BusinessAiSummary | null>(null);
   const [loadingBusinessAiSummary, setLoadingBusinessAiSummary] = useState(false);
   const [togglingBusinessAi, setTogglingBusinessAi] = useState<string | null>(null);
+  const [aiProviderTokenInputs, setAiProviderTokenInputs] = useState<Record<string, string>>({});
+  const [savingAiProviderToken, setSavingAiProviderToken] = useState<string | null>(null);
+  const [aiProviderTokenStatus, setAiProviderTokenStatus] = useState<Record<string, { has_token: boolean; enabled: boolean }>>({});
 
   // Worker oversight state
   const [workerOverview, setWorkerOverview] = useState<WorkerOverview | null>(null);
@@ -1169,6 +1194,55 @@ export function AdminDashboard() {
     }
   };
 
+  const fetchAiProviderTokenStatus = async (businessId: string) => {
+    try {
+      const res = await apiClient.get(`/api/v1/engineering-integrations/${businessId}`);
+      const rows = Array.isArray(res.data) ? res.data : [];
+      const status: Record<string, { has_token: boolean; enabled: boolean }> = {};
+      for (const row of rows) {
+        if (row?.provider === 'anthropic' || row?.provider === 'openai_codex') {
+          status[row.provider] = { has_token: Boolean(row.has_token), enabled: Boolean(row.enabled) };
+        }
+      }
+      setAiProviderTokenStatus(status);
+    } catch { /* best-effort */ }
+  };
+
+  const handleSaveAiProviderToken = async (businessId: string, provider: 'anthropic' | 'openai_codex') => {
+    const token = (aiProviderTokenInputs[provider] || '').trim();
+    if (!token) return;
+    setSavingAiProviderToken(provider);
+    try {
+      await apiClient.put(`/api/v1/engineering-integrations/${businessId}/${provider}`, {
+        token,
+        enabled: true,
+      });
+      setAiProviderTokenInputs((prev) => ({ ...prev, [provider]: '' }));
+      await fetchAiProviderTokenStatus(businessId);
+      addToast(`${provider === 'anthropic' ? 'Anthropic' : 'OpenAI'} token saved and encrypted`, 'success');
+    } catch (error: any) {
+      addToast(error.response?.data?.detail || 'Failed to save token', 'error');
+    } finally {
+      setSavingAiProviderToken(null);
+    }
+  };
+
+  const handleDisconnectAiProvider = async (businessId: string, provider: 'anthropic' | 'openai_codex') => {
+    setSavingAiProviderToken(provider);
+    try {
+      await apiClient.put(`/api/v1/engineering-integrations/${businessId}/${provider}`, {
+        token: null,
+        enabled: false,
+      });
+      await fetchAiProviderTokenStatus(businessId);
+      addToast(`${provider === 'anthropic' ? 'Anthropic' : 'OpenAI'} disconnected`, 'success');
+    } catch (error: any) {
+      addToast(error.response?.data?.detail || 'Failed to disconnect', 'error');
+    } finally {
+      setSavingAiProviderToken(null);
+    }
+  };
+
   const handleToggleBusinessIntegrationsEnabled = async (businessId: string, enabled: boolean) => {
     setTogglingBusinessId(businessId);
     try {
@@ -1578,6 +1652,7 @@ export function AdminDashboard() {
       fetchTaskStats(selectedBusiness.id);
       fetchBusinessProviderToggles(selectedBusiness.id);
       fetchBusinessAiSummary(selectedBusiness.id);
+      fetchAiProviderTokenStatus(selectedBusiness.id);
       setShowTasksList(false);
       setTasksList([]);
       setTaskStatusFilter('');
@@ -3523,11 +3598,18 @@ export function AdminDashboard() {
                       </div>
                     ) : (
                       <div className="space-y-2">
-                        {displayedBusinessProviderToggles.map((providerToggle) => (
+                        {displayedBusinessProviderToggles.map((providerToggle) => {
+                          const isAiProvider = providerToggle.provider === 'anthropic' || providerToggle.provider === 'openai';
+                          const aiKey = providerToggle.provider === 'anthropic' ? 'anthropic' : providerToggle.provider === 'openai' ? 'openai_codex' : null;
+                          const aiStatus = aiKey ? aiProviderTokenStatus[aiKey] : null;
+                          const aiConnected = Boolean(aiStatus?.has_token && aiStatus?.enabled);
+                          const aiSaving = aiKey ? savingAiProviderToken === aiKey : false;
+                          return (
                           <div
                             key={providerToggle.provider}
-                            className="flex items-center justify-between rounded-lg border border-border/60 bg-card/50 px-3 py-2"
+                            className="rounded-lg border border-border/60 bg-card/50 px-3 py-2"
                           >
+                            <div className="flex items-center justify-between">
                             <div className="flex items-center gap-2">
                               <ProviderLogo provider={providerToggle.provider} className="h-5 w-5 object-contain" />
                               <div>
@@ -3541,6 +3623,11 @@ export function AdminDashboard() {
                                   {providerToggle.superadmin_only ? (
                                     <span className="rounded-md border border-border bg-secondary/50 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
                                       Superadmin only
+                                    </span>
+                                  ) : null}
+                                  {isAiProvider && aiConnected ? (
+                                    <span className="rounded-md border border-emerald-200 bg-emerald-100/60 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700">
+                                      Token
                                     </span>
                                   ) : null}
                                 </p>
@@ -3568,8 +3655,47 @@ export function AdminDashboard() {
                               }
                               ariaLabel={`Toggle ${formatProviderLabel(providerToggle.provider)} for ${selectedBusiness.name}`}
                             />
+                            </div>
+                            {isAiProvider && aiKey && (
+                              <div className="mt-2 border-t border-border/40 pt-2">
+                                {aiConnected ? (
+                                  <div className="flex items-center justify-between">
+                                    <p className="text-[11px] text-emerald-700">
+                                      Encrypted token stored for cloud execution
+                                    </p>
+                                    <button
+                                      type="button"
+                                      onClick={() => selectedBusiness && handleDisconnectAiProvider(selectedBusiness.id, aiKey as 'anthropic' | 'openai_codex')}
+                                      disabled={aiSaving}
+                                      className="text-[10px] text-red-600 hover:underline disabled:opacity-50"
+                                    >
+                                      Remove token
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <div className="flex items-center gap-2">
+                                    <input
+                                      type="password"
+                                      value={aiProviderTokenInputs[aiKey] || ''}
+                                      onChange={(e) => setAiProviderTokenInputs((prev) => ({ ...prev, [aiKey]: e.target.value }))}
+                                      placeholder={aiKey === 'anthropic' ? 'sk-ant-... or OAuth token' : 'sk-... or OAuth token'}
+                                      className="flex-1 rounded-md border border-border bg-background px-2 py-1 text-[11px] font-mono placeholder:text-muted-foreground/50 focus:outline-none focus:ring-1 focus:ring-primary/40"
+                                    />
+                                    <button
+                                      type="button"
+                                      onClick={() => selectedBusiness && handleSaveAiProviderToken(selectedBusiness.id, aiKey as 'anthropic' | 'openai_codex')}
+                                      disabled={aiSaving || !(aiProviderTokenInputs[aiKey] || '').trim()}
+                                      className="shrink-0 rounded-md bg-primary px-2.5 py-1 text-[11px] font-medium text-primary-foreground hover:opacity-90 disabled:opacity-50"
+                                    >
+                                      {aiSaving ? '...' : 'Save'}
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            )}
                           </div>
-                        ))}
+                          );
+                        })}
                       </div>
                     )}
                   </div>

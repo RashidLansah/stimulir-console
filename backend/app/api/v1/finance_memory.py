@@ -297,4 +297,32 @@ async def query_knowledge_summary(
     result = await MemoryQueryService().get_knowledge_summary(
         business_profile_id=str(business_profile_id),
     )
+
+    # Auto-seed: if graph is empty, trigger a rebuild in the background
+    if result.get("total_nodes", 0) == 0:
+        import asyncio
+        asyncio.create_task(_auto_seed_if_empty(business_profile_id))
     return {"success": True, **result}
+
+
+async def _auto_seed_if_empty(business_profile_id: UUID) -> None:
+    """Background: rebuild and dispatch memory projections for a profile with an empty graph."""
+    import logging
+    logger = logging.getLogger(__name__)
+    try:
+        from app.core.database import get_async_session
+        from app.services.finance_semantic_projection import sync_finance_semantic_memory
+        from app.services.pattern_learning_service import sync_business_patterns_to_memory
+        from app.services.memory_projection_dispatcher import dispatch_pending_memory_projections
+
+        async with get_async_session() as session:
+            semantic = await sync_finance_semantic_memory(session, business_profile_id=business_profile_id)
+            patterns = await sync_business_patterns_to_memory(session, business_profile_id=business_profile_id)
+            await session.commit()
+
+        total = sum(semantic.values()) + sum(patterns.values())
+        if total:
+            await dispatch_pending_memory_projections(batch_size=50)
+            logger.info("Auto-seed completed for profile=%s: %s items", business_profile_id, total)
+    except Exception as exc:
+        logger.warning("Auto-seed failed for profile=%s: %s", business_profile_id, exc)

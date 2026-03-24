@@ -112,6 +112,61 @@ async def get_capabilities(
     return await sandbox_agent_service.get_capabilities()
 
 
+@router.get("/agents")
+async def list_agents(
+    _: str = Depends(_require_engineering_ops_user_id),
+):
+    """List available agents with credential/installation status from sandbox-agent."""
+    try:
+        return await sandbox_agent_service.list_agents()
+    except Exception as exc:
+        raise _service_error(exc)
+
+
+@router.post("/agents/refresh-credentials")
+async def refresh_agent_credentials(
+    _: Any = Depends(rbac.superadmin_only),
+    current_user: dict = Depends(deps.get_current_user),
+):
+    """
+    Trigger credential refresh on sandbox-agent.
+
+    This calls sandbox-agent's credential re-scan so it picks up tokens
+    from CLI logins (claude auth login / codex auth login) without a
+    server restart.
+
+    Superadmin only — run after authenticating via CLI on the sandbox host.
+    """
+    try:
+        # POST /v1/credentials/refresh triggers sandbox-agent to re-scan
+        # config files (~/.claude.json, ~/.codex/auth.json, etc.)
+        await sandbox_agent_service._request_json(
+            method="POST",
+            path="/v1/credentials/refresh",
+            payload={},
+            expected_statuses={200, 204},
+            allow_empty=True,
+        )
+        # Re-fetch agent list to confirm updated credential status
+        agents = await sandbox_agent_service.list_agents()
+        return {
+            "success": True,
+            "agents": agents,
+            "message": "Credential scan completed. Check agent credentialsAvailable status.",
+        }
+    except Exception:
+        # Fallback: if /v1/credentials/refresh doesn't exist, just re-fetch agents
+        try:
+            agents = await sandbox_agent_service.list_agents()
+            return {
+                "success": True,
+                "agents": agents,
+                "message": "Agent status refreshed (credential re-scan not supported on this sandbox-agent version).",
+            }
+        except Exception as exc:
+            raise _service_error(exc)
+
+
 @router.get("/sessions")
 async def list_sessions(
     chat_session_id: Optional[str] = Query(default=None, alias="chatSessionId"),

@@ -23,7 +23,7 @@ class EngineeringOAuthState(Base):
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     state = Column(String(128), nullable=False, unique=True, index=True)
 
-    provider = Column(String(32), nullable=False)  # github_mcp | linear_mcp | notion_mcp
+    provider = Column(String(32), nullable=False)  # github_mcp | linear_mcp | notion_mcp | anthropic | openai_codex
     business_profile_id = Column(UUID(as_uuid=True), ForeignKey("business_profiles.id", ondelete="CASCADE"), nullable=False, index=True)
     created_by = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
 
@@ -37,4 +37,3 @@ class EngineeringOAuthState(Base):
     __table_args__ = (
         Index("ix_engineering_oauth_states_provider_business_expires", "provider", "business_profile_id", "expires_at"),
     )
-

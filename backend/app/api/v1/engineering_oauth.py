@@ -26,7 +26,7 @@ from app.services.integration_crypto import encrypt_secret, has_configured_key
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
-Provider = Literal["github_mcp", "linear_mcp", "notion_mcp"]
+Provider = Literal["github_mcp", "linear_mcp", "notion_mcp", "anthropic", "openai_codex"]
 
 
 class OAuthStartResponse(BaseModel):
@@ -189,6 +189,32 @@ async def start_oauth(
             "owner": "user",
         }
         auth_url = f"https://api.notion.com/v1/oauth/authorize?{urlencode(q)}"
+    elif provider == "anthropic":
+        if not settings.ANTHROPIC_OAUTH_CLIENT_ID or not settings.ANTHROPIC_OAUTH_CLIENT_SECRET:
+            raise HTTPException(status_code=400, detail="Anthropic OAuth client not configured")
+        scopes = (settings.ANTHROPIC_OAUTH_SCOPES or "").strip()
+        q = {
+            "client_id": settings.ANTHROPIC_OAUTH_CLIENT_ID,
+            "redirect_uri": redirect_uri,
+            "response_type": "code",
+            "state": state_token,
+        }
+        if scopes:
+            q["scope"] = scopes
+        auth_url = f"https://console.anthropic.com/oauth/authorize?{urlencode(q)}"
+    elif provider == "openai_codex":
+        if not settings.OPENAI_OAUTH_CLIENT_ID or not settings.OPENAI_OAUTH_CLIENT_SECRET:
+            raise HTTPException(status_code=400, detail="OpenAI OAuth client not configured")
+        scopes = (settings.OPENAI_OAUTH_SCOPES or "").strip()
+        q = {
+            "client_id": settings.OPENAI_OAUTH_CLIENT_ID,
+            "redirect_uri": redirect_uri,
+            "response_type": "code",
+            "state": state_token,
+        }
+        if scopes:
+            q["scope"] = scopes
+        auth_url = f"https://auth.openai.com/authorize?{urlencode(q)}"
     else:
         raise HTTPException(status_code=400, detail="Unsupported provider")
 
@@ -287,6 +313,36 @@ async def oauth_callback(
             }
             async with httpx.AsyncClient(timeout=20.0) as client:
                 resp = await client.post(token_url, json=data, headers=headers)
+            resp.raise_for_status()
+            token_payload = resp.json()
+            access_token = str(token_payload.get("access_token") or "").strip()
+        elif provider == "anthropic":
+            token_url = "https://console.anthropic.com/v1/oauth/token"
+            data = {
+                "client_id": settings.ANTHROPIC_OAUTH_CLIENT_ID,
+                "client_secret": settings.ANTHROPIC_OAUTH_CLIENT_SECRET,
+                "code": code,
+                "redirect_uri": redirect_uri,
+                "grant_type": "authorization_code",
+            }
+            headers = {"Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded"}
+            async with httpx.AsyncClient(timeout=20.0) as client:
+                resp = await client.post(token_url, data=data, headers=headers)
+            resp.raise_for_status()
+            token_payload = resp.json()
+            access_token = str(token_payload.get("access_token") or "").strip()
+        elif provider == "openai_codex":
+            token_url = "https://auth.openai.com/oauth/token"
+            data = {
+                "client_id": settings.OPENAI_OAUTH_CLIENT_ID,
+                "client_secret": settings.OPENAI_OAUTH_CLIENT_SECRET,
+                "code": code,
+                "redirect_uri": redirect_uri,
+                "grant_type": "authorization_code",
+            }
+            headers = {"Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded"}
+            async with httpx.AsyncClient(timeout=20.0) as client:
+                resp = await client.post(token_url, data=data, headers=headers)
             resp.raise_for_status()
             token_payload = resp.json()
             access_token = str(token_payload.get("access_token") or "").strip()

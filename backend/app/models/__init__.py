@@ -49,6 +49,7 @@ from app.models.finance_oauth import (
     FinanceOAuthState,
 )
 from app.models.communication import CommunicationChannelState, CommunicationOAuthState, CommunicationRouteLink
+from app.models.business_contact import BusinessContact, BusinessContactIdentity
 from app.models.tool_connections import AccountingToolConnection, MailToolConnection
 from app.models.notification import Notification, NotificationPriority, NotificationType
 from app.models.notification_delivery import (

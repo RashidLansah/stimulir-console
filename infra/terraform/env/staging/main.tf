@@ -89,6 +89,9 @@ locals {
     TRUELAYER_SYNC_SCHEDULER_ENABLED              = var.enable_truelayer_sync_scheduler ? "true" : "false"
     TRUELAYER_CONSENT_REMINDER_ENABLED            = var.enable_truelayer_consent_reminder ? "true" : "false"
     ENGINEERING_OPS_ENABLED                       = "true"
+    MEMORY_PROJECTION_DISPATCHER_ENABLED          = "true"
+    FINANCE_MEMORY_SCHEDULER_ENABLED              = "true"
+    HYBRIE_MEMORY_URL                             = ""
     SANDBOX_AGENT_BASE_URL                        = local.sandbox_agent_internal_url
     HYBRIE_API_URL                                = local.hybrie_internal_url
     HYBRIE_ENDPOINT                               = local.hybrie_internal_url

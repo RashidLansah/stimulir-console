@@ -66,6 +66,7 @@ class RuntimeTasks:
     notification_dispatcher_task: Optional[asyncio.Task] = None
     memory_projection_dispatcher_task: Optional[asyncio.Task] = None
     finance_memory_scheduler_task: Optional[asyncio.Task] = None
+    engineering_memory_scheduler_task: Optional[asyncio.Task] = None
     signup_onboarding_task: Optional[asyncio.Task] = None
     linear_ingestion_task: Optional[asyncio.Task] = None
     ops_outbox_task: Optional[asyncio.Task] = None
@@ -84,6 +85,7 @@ class RuntimeTasks:
             self.notification_dispatcher_task,
             self.memory_projection_dispatcher_task,
             self.finance_memory_scheduler_task,
+            self.engineering_memory_scheduler_task,
             self.signup_onboarding_task,
             self.linear_ingestion_task,
             self.ops_outbox_task,
@@ -240,6 +242,12 @@ async def start_runtime_tasks(app_role: str) -> RuntimeTasks:
 
         tasks.finance_memory_scheduler_task = asyncio.create_task(start_finance_memory_scheduler())
         logger.info("Started finance memory scheduler")
+
+    if run_scheduler and getattr(settings, "ENGINEERING_OPS_ENABLED", False):
+        from app.services.engineering_memory_scheduler import start_engineering_memory_scheduler
+
+        tasks.engineering_memory_scheduler_task = asyncio.create_task(start_engineering_memory_scheduler())
+        logger.info("Started engineering memory scheduler (brief + pulse)")
 
     if run_scheduler and getattr(settings, "SIGNUP_ONBOARDING_SCHEDULER_ENABLED", False):
         from app.services.signup_onboarding_scheduler import start_signup_onboarding_scheduler

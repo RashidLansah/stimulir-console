@@ -38,6 +38,15 @@ contextBridge.exposeInMainWorld('electron', {
       return () => ipcRenderer.removeListener('desktop:managed-auth-event', subscription);
     },
   },
+  memoryLink: {
+    start: () => ipcRenderer.invoke('desktop:memory-link-start'),
+    connect: (payload) => ipcRenderer.invoke('desktop:memory-link-connect', payload),
+    disconnect: () => ipcRenderer.invoke('desktop:memory-link-disconnect'),
+    stop: () => ipcRenderer.invoke('desktop:memory-link-stop'),
+    getStatus: () => ipcRenderer.invoke('desktop:memory-link-status'),
+    checkUpdate: () => ipcRenderer.invoke('desktop:memory-link-check-update'),
+    ensureBinary: () => ipcRenderer.invoke('desktop:memory-link-ensure-binary'),
+  },
   localDevWorker: {
     getCapabilities: () => ipcRenderer.invoke('desktop:local-dev-worker-capabilities'),
     listSessions: (params) => ipcRenderer.invoke('desktop:local-dev-worker-list-sessions', params),

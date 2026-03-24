@@ -485,8 +485,8 @@ export function DeveloperWorker({
 
   const content = (
     <div className={cn(
-      "relative flex h-full bg-background",
-      embedded ? "rounded-xl border border-border overflow-hidden" : ""
+      "relative flex bg-background",
+      embedded ? "h-full rounded-xl border border-border overflow-y-auto overflow-x-hidden" : "h-full"
     )}>
       {useOverlaySidebar && showSidebar ? (
         <button
@@ -749,7 +749,7 @@ export function DeveloperWorker({
         </div>
 
         {/* Content */}
-        <div className="flex-1 overflow-hidden">
+        <div className="flex-1 overflow-y-auto">
           {(capabilityUnavailable || (error && !session)) && (
             <div className="mx-4 mt-4 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700">
               <div className="flex items-start gap-2">

@@ -11,6 +11,8 @@ from __future__ import annotations
 import asyncio
 import logging
 
+import uuid
+
 from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect
 
 from app.api import deps
@@ -96,6 +98,9 @@ async def memory_link_ws(websocket: WebSocket):
     try:
         await websocket.send_json({"type": "linked", "status": "ok", "business_profile_id": business_profile_id})
 
+        # Auto-seed: trigger rebuild + dispatch for this profile on first connection
+        asyncio.create_task(_seed_memory_for_profile(business_profile_id, websocket))
+
         while True:
             data = await websocket.receive_json()
             msg_type = data.get("type")
@@ -160,6 +165,43 @@ async def inference_link_ws(websocket: WebSocket):
         logger.warning("Inference link error: %s", exc)
     finally:
         link_registry.unregister("inference", business_profile_id)
+
+
+async def _seed_memory_for_profile(business_profile_id: str, websocket: WebSocket) -> None:
+    """Background task: rebuild finance memory projections when a link first connects."""
+    try:
+        await asyncio.sleep(2)  # give the tunnel a moment to stabilize
+        if not link_registry.is_linked("memory", business_profile_id):
+            return
+
+        from app.core.database import get_async_session
+        from app.services.finance_semantic_projection import sync_finance_semantic_memory
+        from app.services.pattern_learning_service import sync_business_patterns_to_memory
+        from app.services.memory_projection_dispatcher import dispatch_pending_memory_projections
+
+        bp_uuid = uuid.UUID(business_profile_id)
+        async with get_async_session() as db:
+            semantic = await sync_finance_semantic_memory(db, business_profile_id=bp_uuid)
+            patterns = await sync_business_patterns_to_memory(db, business_profile_id=bp_uuid)
+            await db.commit()
+
+        total_enqueued = sum(semantic.values()) + sum(patterns.values())
+        if total_enqueued:
+            await dispatch_pending_memory_projections(batch_size=50)
+            logger.info("Memory seed completed for profile=%s: %s items projected", business_profile_id, total_enqueued)
+            try:
+                await websocket.send_json({
+                    "type": "seed_complete",
+                    "items_projected": total_enqueued,
+                    "semantic": semantic,
+                    "patterns": patterns,
+                })
+            except Exception:
+                pass
+        else:
+            logger.info("Memory seed: no items to project for profile=%s", business_profile_id)
+    except Exception as exc:
+        logger.warning("Memory seed failed for profile=%s: %s", business_profile_id, exc)
 
 
 @router.get("/status")

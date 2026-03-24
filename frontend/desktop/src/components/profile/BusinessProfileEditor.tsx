@@ -50,6 +50,7 @@ import {
   GitBranch,
 } from 'lucide-react';
 import { financeMemoryApi, type KnowledgeSummaryResponse, type ProfilePattern } from '@/lib/api/finance-memory';
+import { MemoryGraphVisualization } from './MemoryGraphVisualization';
 import { motion, AnimatePresence } from 'framer-motion';
 import QRCode from 'qrcode';
 import {
@@ -90,6 +91,7 @@ import {
 } from '@/lib/api/integrations';
 
 type McpProvider = 'github_mcp' | 'linear_mcp' | 'notion_mcp';
+type AiProvider = 'anthropic' | 'openai_codex';
 type MailProvider = 'gmail' | 'outlook';
 type BusinessOpsProvider = 'attio' | 'stripe';
 type AuditMode = 'timeline' | 'retro_video';
@@ -119,7 +121,7 @@ interface PreparedSlackInstallLink {
 }
 
 interface McpConfig {
-  provider: McpProvider;
+  provider: string;
   enabled: boolean;
   has_token: boolean;
   auth_type: string;
@@ -562,6 +564,7 @@ function McpProviderLogo({ provider }: { provider: McpProvider }) {
     );
   }
 
+  // Notion (default)
   return (
     <svg viewBox="0 0 24 24" className="h-[18px] w-[18px] text-black" aria-hidden="true">
       <path
@@ -657,7 +660,9 @@ export function BusinessProfileEditor({
   // MCP integrations (business-scoped, secure tokens stored server-side)
   const [mcpIntegrations, setMcpIntegrations] = useState<Record<McpProvider, McpConfig> | null>(null);
   const [loadingMcpIntegrations, setLoadingMcpIntegrations] = useState(false);
-  const [connectingMcpProvider, setConnectingMcpProvider] = useState<McpProvider | null>(null);
+  const [connectingMcpProvider, setConnectingMcpProvider] = useState<McpProvider | AiProvider | null>(null);
+  // AI Provider integrations (OAuth-based, same backend model as MCP)
+  const [aiProviderIntegrations, setAiProviderIntegrations] = useState<Record<AiProvider, McpConfig> | null>(null);
   const [loadingAuditSettings, setLoadingAuditSettings] = useState(false);
   const [auditSettings, setAuditSettings] = useState<AuditSettingsPayload>({
     finance_mode: 'timeline',
@@ -876,30 +881,31 @@ export function BusinessProfileEditor({
     try {
       const res = await apiClient.get(`/api/v1/engineering-integrations/${profileId}`);
       const rows = (res.data || []) as McpConfig[];
+      const defaultConfig = (provider: string): McpConfig => ({
+        provider,
+        enabled: false,
+        has_token: false,
+        auth_type: 'token',
+        config: {},
+      });
       const next: Record<McpProvider, McpConfig> = {
-        github_mcp: rows.find((r) => r.provider === 'github_mcp') || {
-          provider: 'github_mcp',
-          enabled: false,
-          has_token: false,
-          auth_type: 'token',
-          config: {},
-        },
-        linear_mcp: rows.find((r) => r.provider === 'linear_mcp') || {
-          provider: 'linear_mcp',
-          enabled: false,
-          has_token: false,
-          auth_type: 'token',
-          config: {},
-        },
-        notion_mcp: rows.find((r) => r.provider === 'notion_mcp') || {
-          provider: 'notion_mcp',
-          enabled: false,
-          has_token: false,
-          auth_type: 'token',
-          config: {},
-        },
+        github_mcp: rows.find((r) => r.provider === 'github_mcp') || defaultConfig('github_mcp'),
+        linear_mcp: rows.find((r) => r.provider === 'linear_mcp') || defaultConfig('linear_mcp'),
+        notion_mcp: rows.find((r) => r.provider === 'notion_mcp') || defaultConfig('notion_mcp'),
       };
       setMcpIntegrations(next);
+      // Also populate AI provider integrations from the same response
+      const aiDefaultConfig = (provider: AiProvider): McpConfig => ({
+        provider,
+        enabled: false,
+        has_token: false,
+        auth_type: 'oauth',
+        config: {},
+      });
+      setAiProviderIntegrations({
+        anthropic: rows.find((r) => r.provider === 'anthropic') || aiDefaultConfig('anthropic'),
+        openai_codex: rows.find((r) => r.provider === 'openai_codex') || aiDefaultConfig('openai_codex'),
+      });
       return next;
     } catch (error) {
       console.error('Failed to fetch MCP configs:', error);
@@ -1227,7 +1233,7 @@ export function BusinessProfileEditor({
     }
   };
 
-  const connectMcpOAuth = async (provider: McpProvider) => {
+  const connectMcpOAuth = async (provider: McpProvider | AiProvider) => {
     if (!profile) return;
     setConnectingMcpProvider(provider);
     try {
@@ -1269,7 +1275,9 @@ export function BusinessProfileEditor({
       const pollMcpStatus = async () => {
         if (settled) return;
         const current = await fetchMcpIntegrations();
-        if (isConnectedRow(current?.[provider])) {
+        // Check MCP map or AI provider map depending on provider type
+        const row = (current as any)?.[provider] ?? aiProviderIntegrations?.[provider as AiProvider];
+        if (isConnectedRow(row)) {
           await settleMcpFlow({ connected: true });
         }
       };
@@ -1501,7 +1509,7 @@ export function BusinessProfileEditor({
         return;
       }
       slackInstallPopupRef.current = popup;
-      addToast('Continue the Slack install in the popup. We will refresh once Slack redirects back.', 'info');
+      addToast('Continue connecting Slack in the popup. We will refresh once Slack redirects back.', 'info');
     } catch (error: any) {
       console.error('Failed to start Slack install:', error);
       const detail =
@@ -1522,7 +1530,7 @@ export function BusinessProfileEditor({
       addToast('WhatsApp link cleared', 'success');
     } catch (error) {
       console.error('Failed to clear WhatsApp link:', error);
-      addToast('Failed to clear WhatsApp link', 'error');
+      addToast('Failed to disconnect WhatsApp', 'error');
     } finally {
       setLinkingWhatsApp(false);
     }
@@ -4620,9 +4628,7 @@ export function BusinessProfileEditor({
                         telegramUsername: provider === 'telegram' ? identity.value : undefined,
                         whatsAppBusinessNumber: provider === 'whatsapp' ? whatsAppStatus?.business_number || identity.value : undefined,
                       });
-                      const isExpanded =
-                        expandedCommunicationProviders[provider] ??
-                        (isWhatsApp && (whatsAppHasQr || Boolean(whatsAppStatus?.last_error)));
+                      const isExpanded = expandedCommunicationProviders[provider] ?? false;
                       const canExpand = providerEnabled;
                       const showInlineHandoffActions = Boolean(connectLink) && !isExpanded;
                       const inlineHandoffLink = showInlineHandoffActions ? connectLink : null;
@@ -4649,9 +4655,7 @@ export function BusinessProfileEditor({
                           ? Boolean(whatsAppLinked && connectLink)
                           : provider === 'slack'
                             ? slackInstallationCount > 0
-                            : provider === 'telegram'
-                              ? Boolean(runtimeConfigured !== false && connectLink)
-                              : false;
+                            : false;
 
                       if (!providerEnabled) {
                         statusChipLabel = 'Disabled';
@@ -4795,7 +4799,7 @@ export function BusinessProfileEditor({
                                           className="inline-flex items-center justify-center gap-2 rounded-lg border border-border bg-card px-3 py-2 text-sm font-medium text-foreground hover:bg-secondary/70 disabled:opacity-50"
                                         >
                                           <Link2 className="h-4 w-4" />
-                                          {connectLink?.actionLabel || (provider === 'slack' ? 'Install Slack' : 'Install Teams')}
+                                          {connectLink?.actionLabel || 'Connect'}
                                         </button>
                                         {connectLink ? (
                                           <button
@@ -4817,7 +4821,7 @@ export function BusinessProfileEditor({
                                           {isSlack && connectingSlackInstall
                                             ? 'Preparing Slack install link...'
                                             : provider === 'slack'
-                                              ? 'Open Install Slack to generate a fresh workspace install link and QR.'
+                                              ? 'Open Connect Slack to generate a fresh workspace connect link and QR.'
                                               : 'Teams install link is unavailable until the runtime is configured.'}
                                         </p>
                                       )}
@@ -4879,8 +4883,8 @@ export function BusinessProfileEditor({
                                       : runtimeConfigured === false
                                         ? 'Slack not configured'
                                         : slackInstallationCount > 0
-                                          ? 'Install another workspace'
-                                          : 'Install Slack'}
+                                          ? 'Connect another'
+                                          : 'Connect'}
                                   </button>
                                 ) : null}
                                 {sessions.length > 0 ? (
@@ -4916,22 +4920,7 @@ export function BusinessProfileEditor({
                                     </button>
                                   </>
                                 ) : null}
-                                <button
-                                  type="button"
-                                  onClick={() => void handleStartWhatsAppLink(Boolean(whatsAppStatus?.connected))}
-                                  disabled={linkingWhatsApp || runtimeConfigured === false}
-                                  className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-50"
-                                >
-                                  <Link2 className="h-4 w-4" />
-                                  {linkingWhatsApp
-                                    ? 'Preparing QR...'
-                                    : runtimeConfigured === false
-                                      ? 'WhatsApp not configured'
-                                    : whatsAppLinked
-                                      ? 'Refresh connection'
-                                    : 'Connect WhatsApp'}
-                                </button>
-                                {(whatsAppLinked || whatsAppHasQr) ? (
+                                {whatsAppLinked ? (
                                   <button
                                     type="button"
                                     onClick={() => void handleLogoutWhatsApp()}
@@ -4939,9 +4928,19 @@ export function BusinessProfileEditor({
                                     className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-4 py-2 bg-secondary text-muted-foreground rounded-lg text-sm font-medium hover:bg-red-100 hover:text-red-700 disabled:opacity-50"
                                   >
                                     <Link2Off className="h-4 w-4" />
-                                    Clear link
+                                    Disconnect
                                   </button>
-                                ) : null}
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleStartWhatsAppLink(false)}
+                                    disabled={linkingWhatsApp || runtimeConfigured === false}
+                                    className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-50"
+                                  >
+                                    <Link2 className="h-4 w-4" />
+                                    {linkingWhatsApp ? 'Connecting...' : 'Connect'}
+                                  </button>
+                                )}
                               </>
                             ) : sessions.length === 0 ? (
                               <>
@@ -4950,10 +4949,10 @@ export function BusinessProfileEditor({
                                     <button
                                       type="button"
                                       onClick={() => void handleOpenCommunicationConnectLink(provider, inlineHandoffLink.url)}
-                                      className="w-full sm:w-auto inline-flex items-center justify-center gap-2 rounded-lg border border-border bg-card px-4 py-2 text-sm font-medium text-foreground hover:bg-secondary/70"
+                                      className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:opacity-90"
                                     >
                                       <Link2 className="h-4 w-4" />
-                                      {inlineHandoffLink.actionLabel}
+                                      Connect
                                     </button>
                                     <button
                                       type="button"
@@ -5216,6 +5215,94 @@ export function BusinessProfileEditor({
                                   title="Connect via OAuth"
                                 >
                                   {isConnectingMcp ? 'Connecting...' : 'Connect'}
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ) : null}
+
+                {/* AI Provider Integrations */}
+                {enabledWorkspaceKeys.has('engineering') ? (
+                  <div className="rounded-xl border border-border bg-secondary/20 p-4">
+                    <div className="mb-3">
+                      <h3 className="text-sm font-semibold text-foreground">AI Providers</h3>
+                      <p className="text-xs text-muted-foreground">
+                        Connect your Anthropic or OpenAI account via OAuth. Credentials are passed to sandbox-agent for Claude Code and Codex agents.
+                      </p>
+                    </div>
+
+                    <div className="space-y-2">
+                      {([
+                        { key: 'anthropic' as AiProvider, label: 'Anthropic', blurb: 'Claude Code agent — uses your Claude subscription', agent: 'claude' },
+                        { key: 'openai_codex' as AiProvider, label: 'OpenAI', blurb: 'Codex agent — uses your ChatGPT/OpenAI subscription', agent: 'codex' },
+                      ]).map((item) => {
+                        const row = aiProviderIntegrations?.[item.key];
+                        const connected = Boolean(row?.has_token && row?.enabled && !row?.last_error);
+                        const isConnecting = connectingMcpProvider === item.key;
+
+                        return (
+                          <div
+                            key={item.key}
+                            className={cn(
+                              "rounded-xl border transition-all p-4",
+                              connected
+                                ? "bg-emerald-50/50 border-emerald-200 dark:bg-emerald-950/20"
+                                : "bg-secondary/30 border-border hover:border-primary/30",
+                            )}
+                          >
+                            <div className="flex items-start gap-3">
+                              <div className={cn("h-9 w-9 rounded-lg flex items-center justify-center flex-shrink-0 text-white", item.key === 'anthropic' ? "bg-[#181818]" : "bg-[#000000]")} aria-hidden="true">
+                                {item.key === 'anthropic' ? (
+                                  <svg viewBox="0 0 24 24" className="h-5 w-5">
+                                    <path fill="currentColor" d="M13.827 3.52h3.603L24 20.48h-3.603l-6.57-16.96zm-7.258 0h3.767L16.906 20.48h-3.674l-1.47-4.004H5.686l-1.46 4.004H.623L6.569 3.52zM9.856 13.56l-2.441-6.64-2.466 6.64h4.907z"/>
+                                  </svg>
+                                ) : (
+                                  <svg viewBox="0 0 24 24" className="h-5 w-5">
+                                    <path fill="currentColor" d="M22.282 9.821a5.985 5.985 0 0 0-.516-4.91 6.046 6.046 0 0 0-6.51-2.9A6.065 6.065 0 0 0 4.981 4.18a5.985 5.985 0 0 0-3.998 2.9 6.046 6.046 0 0 0 .743 7.097 5.98 5.98 0 0 0 .51 4.911 6.051 6.051 0 0 0 6.515 2.9A5.985 5.985 0 0 0 13.26 24a6.056 6.056 0 0 0 5.772-4.206 5.99 5.99 0 0 0 3.997-2.9 6.056 6.056 0 0 0-.747-7.073zM13.26 22.43a4.476 4.476 0 0 1-2.876-1.04l.141-.081 4.779-2.758a.795.795 0 0 0 .392-.681v-6.737l2.02 1.168a.071.071 0 0 1 .038.052v5.583a4.504 4.504 0 0 1-4.494 4.494zM3.6 18.304a4.47 4.47 0 0 1-.535-3.014l.142.085 4.783 2.759a.771.771 0 0 0 .78 0l5.843-3.369v2.332a.08.08 0 0 1-.033.062L9.74 19.95a4.5 4.5 0 0 1-6.14-1.646zM2.34 7.896a4.485 4.485 0 0 1 2.366-1.973V11.6a.766.766 0 0 0 .388.676l5.815 3.355-2.02 1.168a.076.076 0 0 1-.071 0l-4.83-2.786A4.504 4.504 0 0 1 2.34 7.872zm16.597 3.855l-5.833-3.387L15.119 7.2a.076.076 0 0 1 .071 0l4.83 2.791a4.494 4.494 0 0 1-.676 8.105v-5.678a.79.79 0 0 0-.407-.667zm2.01-3.023l-.141-.085-4.774-2.782a.776.776 0 0 0-.785 0L9.409 9.23V6.897a.066.066 0 0 1 .028-.061l4.83-2.787a4.5 4.5 0 0 1 6.68 4.66zm-12.64 4.135l-2.02-1.164a.08.08 0 0 1-.038-.057V6.075a4.5 4.5 0 0 1 7.375-3.453l-.142.08L8.704 5.46a.795.795 0 0 0-.393.681zm1.097-2.365l2.602-1.5 2.607 1.5v2.999l-2.597 1.5-2.607-1.5z"/>
+                                  </svg>
+                                )}
+                              </div>
+
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-2">
+                                  <p className="font-medium text-foreground">{item.label}</p>
+                                  <span
+                                    className={cn("inline-block h-2.5 w-2.5 rounded-full", connected ? "bg-emerald-500" : "bg-red-500")}
+                                    title={connected ? 'Connected' : 'Not connected'}
+                                  />
+                                  {connected && (
+                                    <span className="rounded-md border border-emerald-200 bg-emerald-100/60 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700">
+                                      OAuth
+                                    </span>
+                                  )}
+                                </div>
+                                <p className="text-xs text-muted-foreground">{item.blurb}</p>
+                                <p className="mt-1 text-[10px] text-muted-foreground/70">
+                                  Agent: <span className="font-medium">{item.agent}</span> — sandbox-agent receives the OAuth token at session creation
+                                </p>
+                                {row?.last_error ? (
+                                  <p className="mt-1 text-[10px] text-red-600">{row.last_error}</p>
+                                ) : null}
+                              </div>
+                            </div>
+
+                            <div className="mt-3 flex justify-end">
+                              {connected ? (
+                                <p className="text-[11px] text-emerald-700 w-full">
+                                  Connected — token managed by your workspace admin
+                                </p>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => connectMcpOAuth(item.key)}
+                                  disabled={loadingMcpIntegrations || Boolean(connectingMcpProvider) || !profile || isCreating}
+                                  className="px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-50"
+                                >
+                                  {isConnecting ? 'Connecting...' : 'Connect'}
                                 </button>
                               )}
                             </div>
@@ -5528,12 +5615,12 @@ export function BusinessProfileEditor({
                 exit={{ opacity: 0, x: 10 }}
                 className="space-y-4"
               >
-                <div className="bg-blue-50 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-900 rounded-lg p-4">
+                <div className="bg-secondary/30 border border-border rounded-lg p-4">
                   <div className="flex items-start gap-3">
-                    <Brain className="w-5 h-5 text-blue-500 mt-0.5" />
+                    <Brain className="w-5 h-5 text-primary mt-0.5" />
                     <div>
-                      <p className="font-medium text-blue-700 dark:text-blue-300">Knowledge Memory</p>
-                      <p className="text-sm text-blue-600 dark:text-blue-400">
+                      <p className="font-medium text-foreground">Knowledge Memory</p>
+                      <p className="text-sm text-muted-foreground">
                         Patterns and entities are learned from your finance operations and stored in the knowledge graph.
                       </p>
                     </div>
@@ -5567,6 +5654,14 @@ export function BusinessProfileEditor({
                           <div className="text-[10px] text-muted-foreground uppercase">Relations</div>
                         </div>
                       </div>
+                    )}
+
+                    {/* Interactive Graph */}
+                    {memorySummary && Object.keys(memorySummary.node_types || {}).length > 0 && (
+                      <MemoryGraphVisualization
+                        nodeTypes={memorySummary.node_types || {}}
+                        edgeTypes={memorySummary.edge_types || {}}
+                      />
                     )}
 
                     {/* Entity Breakdown */}

@@ -1260,6 +1260,16 @@ def _confirmation_copy(definition: CapabilityDefinition, args: dict[str, Any]) -
             f"Cancel {label} connection",
             f"Cancel the pending {label} connection flow for this workspace. This stops the in-flight setup without disconnecting any active integration.",
         )
+    # Enrich task action confirmations with task details
+    if definition.key in {"approve_task", "reject_task", "delete_task_record"}:
+        action_verb = {"approve_task": "Approve", "reject_task": "Reject", "delete_task_record": "Delete"}.get(definition.key, "Confirm")
+        task_id = str(args.get("taskId") or "").strip()
+        task_label = str(args.get("taskLabel") or args.get("summary") or "").strip()
+        if task_label:
+            return (f"{action_verb}: {task_label}", f"{action_verb} this task. This action cannot be undone.")
+        if task_id:
+            return (f"{action_verb} task", f"{action_verb} task {task_id[:8]}… — confirm to proceed.")
+        return (f"{action_verb} task", f"{action_verb} requires confirmation.")
     return (
         definition.title,
         f"{definition.title} requires explicit confirmation before execution.",
@@ -1622,8 +1632,10 @@ def _pending_confirmation_card(
     invocation_id: UUID,
     title: str,
     message: str,
+    capability_key: str = "",
+    args: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    return {
+    card: dict[str, Any] = {
         "cardId": f"confirm:{invocation_id}",
         "type": "pending_confirmation",
         "status": "pending",
@@ -1635,6 +1647,26 @@ def _pending_confirmation_card(
         "resumeToken": str(invocation_id),
         "requiresConfirmation": True,
     }
+    # Add task detail sections for task action cards
+    if capability_key in {"approve_task", "reject_task", "delete_task_record"} and args:
+        action_label = {"approve_task": "Approve", "reject_task": "Reject", "delete_task_record": "Delete"}.get(capability_key, "Action")
+        sections = []
+        summary_items = []
+        task_label = str(args.get("taskLabel") or "").strip()
+        task_type = str(args.get("taskType") or "").strip()
+        task_status = str(args.get("taskStatus") or "").strip()
+        if task_label:
+            summary_items.append({"label": "Task", "value": task_label})
+        if task_type:
+            summary_items.append({"label": "Type", "value": task_type.replace("_", " ").title()})
+        if task_status:
+            summary_items.append({"label": "Current status", "value": task_status.replace("_", " ").title()})
+        summary_items.append({"label": "Action", "value": action_label})
+        if summary_items:
+            sections.append({"id": "task-detail", "title": "Task detail", "kind": "summary", "items": summary_items})
+        card["sections"] = sections
+        card["subtitle"] = task_label or f"{action_label} this task"
+    return card
 
 
 def _integration_disconnect_card(
@@ -3847,6 +3879,37 @@ async def execute_capability(
         )
 
     if definition.requires_confirmation and not confirmed:
+        # Enrich args with task details for confirmation card display
+        if definition.key in {"approve_task", "reject_task", "delete_task_record"}:
+            _task_id = str(normalized_args.get("taskId") or "").strip()
+            if _task_id:
+                try:
+                    from uuid import UUID as _UUID
+                    _task_result = await db.execute(
+                        select(Task).where(Task.id == _UUID(_task_id), Task.deleted_at.is_(None))
+                    )
+                    _task_obj = _task_result.scalar_one_or_none()
+                    if _task_obj:
+                        _vendor = ""
+                        _amount = ""
+                        if isinstance(_task_obj.extracted_data, dict):
+                            _vendor = str(_task_obj.extracted_data.get("vendor_name") or _task_obj.extracted_data.get("vendor") or "").strip()
+                            _amt = _task_obj.extracted_data.get("total_amount") or _task_obj.extracted_data.get("amount")
+                            _currency = str(_task_obj.extracted_data.get("currency") or "").strip()
+                            if _amt is not None:
+                                _amount = f"{_currency} {_amt}" if _currency else str(_amt)
+                        _label_parts = []
+                        if _vendor:
+                            _label_parts.append(_vendor)
+                        if _amount:
+                            _label_parts.append(_amount)
+                        if not _label_parts:
+                            _label_parts.append(str(_task_obj.summary or _task_obj.task_type or "")[:60])
+                        normalized_args["taskLabel"] = " — ".join(_label_parts)
+                        normalized_args["taskType"] = _task_obj.task_type
+                        normalized_args["taskStatus"] = _task_obj.status
+                except Exception:
+                    pass  # Fall back to generic card if lookup fails
         title, message = _confirmation_copy(definition, normalized_args)
         agent_action = _build_agent_action(
             capability_key=definition.key,
@@ -3883,7 +3946,7 @@ async def execute_capability(
                     operation="cancel_pending_connect" if definition.key == "cancel_connect_integration" else "disconnect",
                 )
                 if definition.key in {"disconnect_integration", "cancel_connect_integration"}
-                else _pending_confirmation_card(invocation_id=invocation.id, title=title, message=message)
+                else _pending_confirmation_card(invocation_id=invocation.id, title=title, message=message, capability_key=definition.key, args=normalized_args)
             ],
         })
         invocation.result = _json_safe(_enrich_result_cards(invocation.result, invocation=invocation, ui_state=dict(invocation.ui_state or {})))

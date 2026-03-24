@@ -94,6 +94,8 @@ PLATFORM_PROVIDER_DEFAULTS: Dict[str, Dict[str, bool]] = {
     "github_mcp": {"enabled": True, "is_preview": False, "superadmin_only": True},
     "linear_mcp": {"enabled": True, "is_preview": False, "superadmin_only": True},
     "notion_mcp": {"enabled": True, "is_preview": False, "superadmin_only": True},
+    "anthropic": {"enabled": True, "is_preview": False, "superadmin_only": False},
+    "openai": {"enabled": True, "is_preview": False, "superadmin_only": False},
 }
 ALL_PROVIDER_KEYS = tuple(PLATFORM_PROVIDER_DEFAULTS.keys())
 LEGACY_CONNECTION_SOURCE = "legacy"
@@ -207,6 +209,8 @@ AI_WORKER_DEFAULTS: Dict[str, Dict[str, Any]] = {
     "research_worker": {"label": "Research Worker", "workspace": "finance", "enabled": True, "is_preview": False, "superadmin_only": False},
     "bookkeeper_worker": {"label": "Bookkeeper Worker", "workspace": "finance", "enabled": True, "is_preview": False, "superadmin_only": False},
     "developer_worker": {"label": "Developer Worker", "workspace": "engineering", "enabled": True, "is_preview": False, "superadmin_only": False},
+    "anthropic_claude": {"label": "Anthropic (Claude Code)", "workspace": "engineering", "enabled": True, "is_preview": False, "superadmin_only": False, "business_admin_toggleable": True},
+    "openai_codex": {"label": "OpenAI (Codex)", "workspace": "engineering", "enabled": True, "is_preview": False, "superadmin_only": False, "business_admin_toggleable": True},
     "growth_worker": {"label": "Growth Worker", "workspace": "growth", "enabled": True, "is_preview": False, "superadmin_only": False},
     "growth_radar": {"label": "Growth Radar", "workspace": "growth", "enabled": True, "is_preview": False, "superadmin_only": False},
     "market_simulation": {"label": "Market Simulation", "workspace": "growth", "enabled": False, "is_preview": True, "superadmin_only": False},
@@ -948,10 +952,11 @@ def _compute_business_ai_scope_rows(
                 _default_ai_business_admin_toggleable(scope, key),
             )
         )
-        # For business_admin_toggleable workspaces the per-business override
-        # is the authoritative gate — superadmin can enable a workspace for a
-        # specific business even when the platform default is off.
-        if business_admin_toggleable and scope == "workspace":
+        # When a superadmin has set an explicit per-business override, honour
+        # it directly — this lets superadmin selectively enable a workspace
+        # for specific businesses even when the platform default is off.
+        has_explicit_override = key in overrides
+        if has_explicit_override and scope == "workspace":
             effective_enabled = business_enabled
         else:
             effective_enabled = business_enabled and platform_enabled
@@ -967,6 +972,7 @@ def _compute_business_ai_scope_rows(
                 "is_preview": is_preview,
                 "superadmin_only": superadmin_only,
                 "business_admin_toggleable": business_admin_toggleable,
+                "has_explicit_override": has_explicit_override,
             }
         )
     return rows

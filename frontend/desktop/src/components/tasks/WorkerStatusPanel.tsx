@@ -1,6 +1,7 @@
-import { useState, useEffect, useMemo, useRef } from 'react';
+import { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { Clock, Globe, Cpu, RefreshCw, X, ChevronRight, Zap, Search, ArrowLeft, FileText, Brain, CheckCircle, XCircle, AlertTriangle, Eye, Play, Terminal, Bot, Activity } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import apiClient from '@/lib/api/client';
 import { useAuth } from '@/lib/auth/auth-context';
 import { useBusiness } from '@/lib/business-context';
 import { financeMemoryApi, type KnowledgeSummaryResponse, type ProfilePattern } from '@/lib/api/finance-memory';
@@ -262,6 +263,8 @@ export function WorkerStatusPopover({
   const [knowledgeSummary, setKnowledgeSummary] = useState<KnowledgeSummaryResponse | null>(null);
   const [profilePatterns, setProfilePatterns] = useState<ProfilePattern[]>([]);
   const [handoffNonce, setHandoffNonce] = useState(0);
+  const [selectedAgent, setSelectedAgent] = useState<'opencode' | 'claude' | 'codex'>('opencode');
+  const [agentSaving, setAgentSaving] = useState(false);
   const [growthStatus, setGrowthStatus] = useState<GrowthOpsStatusResponse | null>(null);
   const [growthActivity, setGrowthActivity] = useState<GrowthWorkerActivityResponse | null>(null);
   const growthStatusInFlightRef = useRef(false);
@@ -273,6 +276,57 @@ export function WorkerStatusPopover({
   const continuityStateKey = useMemo(
     () => `stimulir_overlay:worker-status:${variant}:${opsDomain}:${activeProfile?.id || 'no-profile'}:${location.pathname}`,
     [activeProfile?.id, location.pathname, opsDomain, variant]
+  );
+
+  const [agentCredentials, setAgentCredentials] = useState<Record<string, boolean>>({});
+
+  // Load saved agent preference and credential status
+  useEffect(() => {
+    if (!isEngineeringOps || !activeProfile?.id) return;
+    apiClient
+      .get(`/api/v1/business-settings/${activeProfile.id}`)
+      .then((res) => {
+        const overrides = res.data?.ai_workspace_overrides;
+        const saved = typeof overrides === 'object' ? overrides?.engineering_agent : null;
+        if (saved === 'opencode' || saved === 'claude' || saved === 'codex') {
+          setSelectedAgent(saved);
+        }
+      })
+      .catch(() => {});
+    // Fetch credential status from sandbox-agent
+    apiClient
+      .get('/api/v1/developer-worker/agents')
+      .then((res) => {
+        const agents = Array.isArray(res.data) ? res.data : [];
+        const creds: Record<string, boolean> = {};
+        for (const agent of agents) {
+          if (agent?.id) creds[agent.id] = Boolean(agent.credentialsAvailable);
+        }
+        setAgentCredentials(creds);
+      })
+      .catch(() => {});
+  }, [activeProfile?.id, isEngineeringOps]);
+
+  const handleAgentChange = useCallback(
+    async (agent: 'opencode' | 'claude' | 'codex') => {
+      setSelectedAgent(agent);
+      if (!activeProfile?.id) return;
+      setAgentSaving(true);
+      try {
+        // Read current overrides, merge in new agent, save back
+        const res = await apiClient.get(`/api/v1/business-settings/${activeProfile.id}`);
+        const currentOverrides =
+          typeof res.data?.ai_workspace_overrides === 'object' ? res.data.ai_workspace_overrides : {};
+        await apiClient.put(`/api/v1/business-settings/${activeProfile.id}`, {
+          ai_workspace_overrides: { ...currentOverrides, engineering_agent: agent },
+        });
+      } catch {
+        // Best-effort — selection is still applied locally
+      } finally {
+        setAgentSaving(false);
+      }
+    },
+    [activeProfile?.id]
   );
 
   const growthWorkerRow = getWorker('growth_worker');
@@ -855,8 +909,8 @@ export function WorkerStatusPopover({
     ? 'relative z-10 h-full w-full overflow-hidden bg-card'
     : 'fixed top-16 left-4 right-4 md:left-auto md:right-4 md:w-[420px] z-50 h-[min(82vh,720px)] overflow-hidden rounded-xl border border-border bg-card shadow-2xl';
   const developerPanelClassName = isScreen
-    ? 'relative z-10 h-full w-full overflow-hidden bg-card'
-    : 'fixed inset-2 z-50 overflow-hidden rounded-xl border border-border bg-card shadow-2xl md:inset-auto md:top-16 md:right-4 md:left-auto md:w-[min(96vw,1100px)] md:h-[min(86vh,820px)]';
+    ? 'relative z-10 flex h-full w-full flex-col overflow-hidden bg-card'
+    : 'fixed inset-2 z-50 flex flex-col overflow-hidden rounded-xl border border-border bg-card shadow-2xl md:inset-auto md:top-16 md:right-4 md:left-auto md:w-[min(96vw,1100px)] md:h-[min(86vh,820px)]';
   const growthPanelClassName = isScreen
     ? 'relative z-10 h-full w-full overflow-hidden bg-white dark:bg-card'
     : 'fixed top-16 left-4 right-4 md:left-auto md:right-4 md:w-[420px] z-50 h-[min(82vh,720px)] overflow-hidden rounded-xl border border-border bg-card shadow-2xl';
@@ -879,7 +933,7 @@ export function WorkerStatusPopover({
     return (
       <>
         <div ref={panelRef} className={developerPanelClassName}>
-          <div className="flex items-center justify-between border-b border-border bg-white px-4 py-3 dark:bg-card">
+          <div className="flex shrink-0 items-center justify-between border-b border-border bg-white px-4 py-3 dark:bg-card">
             <div className="flex items-center gap-2">
               <div className="h-2 w-2 rounded-full bg-indigo-500" />
               <span className="text-sm font-semibold text-foreground">Developer Worker</span>
@@ -899,12 +953,7 @@ export function WorkerStatusPopover({
               <div className="w-8" />
             )}
           </div>
-          <div
-            className={cn(
-              'flex min-h-0 flex-1 flex-col p-3',
-              !isScreen && 'h-[calc(100%-49px)]'
-            )}
-          >
+          <div className="min-h-0 flex-1 overflow-y-auto p-3 scrollbar-hide">
             <div className="mb-3 grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-5">
               <div className="rounded-lg border border-yellow-200 bg-yellow-100/40 p-2 text-center">
                 <div className="text-lg font-semibold text-yellow-700">{engineeringSnapshot?.backlog ?? 0}</div>
@@ -928,35 +977,157 @@ export function WorkerStatusPopover({
               </div>
             </div>
 
-            <div className="mb-3 flex flex-col gap-2 rounded-lg border border-border bg-secondary/20 px-3 py-2 sm:flex-row sm:items-center sm:justify-between">
-              <div className="min-w-0">
-                <p className="text-xs font-medium text-foreground">
-                  {handoffTask
-                    ? `Active task: ${handoffTask.summary}`
-                    : 'No task is currently in executing lane'}
-                </p>
-                {handoffTask ? (
-                  <p className="text-[11px] text-muted-foreground">Task ID: {handoffTask.task_id}</p>
-                ) : null}
-                <p className="mt-1 text-[11px] text-muted-foreground">
-                  Choreo updates lane state. Developer Worker auto-connects when a task moves to Executing.
-                </p>
-              </div>
-              <button
-                onClick={() => setHandoffNonce((value) => value + 1)}
-                disabled={!handoffTask}
-                className={cn(
-                  "rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors sm:w-auto w-full",
-                  handoffTask
-                    ? "border-border bg-card text-foreground hover:bg-secondary/60"
-                    : "border-border/60 bg-secondary/40 text-muted-foreground cursor-not-allowed",
-                )}
+            {/* Agent selector */}
+            <div className="mb-3 flex items-center gap-2 rounded-lg border border-border bg-secondary/20 px-3 py-2">
+              <span className="text-[11px] font-medium text-muted-foreground uppercase tracking-wide">Agent</span>
+              <select
+                value={selectedAgent}
+                onChange={(e) => handleAgentChange(e.target.value as typeof selectedAgent)}
+                disabled={agentSaving}
+                className="flex-1 rounded-md border border-border bg-card px-2 py-1 text-xs font-medium text-foreground focus:outline-none focus:ring-1 focus:ring-primary/40 disabled:opacity-50"
               >
-                Send to Worker
-              </button>
+                <option value="opencode">
+                  OpenCode{agentCredentials.opencode === false ? ' (no creds)' : ''}
+                </option>
+                <option value="claude">
+                  Claude Code{agentCredentials.claude === false ? ' (no creds)' : ''}
+                </option>
+                <option value="codex">
+                  Codex{agentCredentials.codex === false ? ' (no creds)' : ''}
+                </option>
+              </select>
+              <div className="flex items-center gap-1.5">
+                {agentSaving ? (
+                  <span className="text-[9px] text-muted-foreground">saving...</span>
+                ) : agentCredentials[selectedAgent] === true ? (
+                  <span className="h-2 w-2 rounded-full bg-green-500" title="Credentials available on sandbox-agent" />
+                ) : agentCredentials[selectedAgent] === false ? (
+                  <span className="h-2 w-2 rounded-full bg-amber-500" title="No credentials — run CLI auth on sandbox host" />
+                ) : (
+                  <span className="h-2 w-2 rounded-full bg-gray-300" title="Credential status unknown — click refresh" />
+                )}
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      const res = await apiClient.post('/api/v1/developer-worker/agents/refresh-credentials');
+                      const agents = Array.isArray(res.data?.agents) ? res.data.agents : [];
+                      const creds: Record<string, boolean> = {};
+                      for (const a of agents) {
+                        if (a?.id) creds[a.id] = Boolean(a.credentialsAvailable);
+                      }
+                      setAgentCredentials(creds);
+                    } catch { /* best-effort */ }
+                  }}
+                  className="rounded-md border border-border bg-card px-1.5 py-0.5 text-[9px] font-medium text-muted-foreground hover:bg-secondary/60 transition-colors"
+                  title="Re-scan credentials on sandbox-agent (after CLI login)"
+                >
+                  <RefreshCw className="inline h-2.5 w-2.5" />
+                </button>
+              </div>
             </div>
 
-            <div className="min-h-0 flex-1">
+            {/* Agent credential auth prompt */}
+            {agentCredentials[selectedAgent] === false && (
+              <div className="mb-3 rounded-lg border border-amber-200 bg-amber-50/60 px-3 py-2.5">
+                <p className="text-xs font-medium text-amber-900 mb-1.5">
+                  {selectedAgent === 'claude' ? 'Claude Code' : selectedAgent === 'codex' ? 'Codex' : 'OpenCode'} needs authentication
+                </p>
+                <p className="text-[11px] text-amber-800/80 mb-2">
+                  Run this on the sandbox-agent host, then click refresh:
+                </p>
+                <div className="flex items-center gap-1.5">
+                  <code className="flex-1 rounded-md bg-amber-100/80 px-2 py-1 text-[11px] font-mono text-amber-900 select-all">
+                    {selectedAgent === 'claude'
+                      ? 'claude auth login'
+                      : selectedAgent === 'codex'
+                        ? 'codex auth login'
+                        : 'opencode auth login'}
+                  </code>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const cmd = selectedAgent === 'claude'
+                        ? 'claude auth login'
+                        : selectedAgent === 'codex'
+                          ? 'codex auth login'
+                          : 'opencode auth login';
+                      navigator.clipboard?.writeText(cmd).catch(() => {});
+                    }}
+                    className="shrink-0 rounded-md border border-amber-300 bg-amber-100 px-2 py-1 text-[10px] font-medium text-amber-800 hover:bg-amber-200 transition-colors"
+                    title="Copy command"
+                  >
+                    Copy
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        const res = await apiClient.post('/api/v1/developer-worker/agents/refresh-credentials');
+                        const agents = Array.isArray(res.data?.agents) ? res.data.agents : [];
+                        const creds: Record<string, boolean> = {};
+                        for (const a of agents) {
+                          if (a?.id) creds[a.id] = Boolean(a.credentialsAvailable);
+                        }
+                        setAgentCredentials(creds);
+                      } catch { /* best-effort */ }
+                    }}
+                    className="shrink-0 rounded-md border border-amber-300 bg-amber-100 px-2 py-1 text-[10px] font-medium text-amber-800 hover:bg-amber-200 transition-colors"
+                    title="Check if credentials are now available"
+                  >
+                    <RefreshCw className="inline h-2.5 w-2.5 mr-0.5" />
+                    Refresh
+                  </button>
+                </div>
+                <p className="mt-1.5 text-[10px] text-amber-700/70">
+                  Or extract existing tokens: <code className="bg-amber-100/80 px-1 rounded text-[10px]">sandbox-agent credentials extract-env --export</code>
+                </p>
+              </div>
+            )}
+
+            {/* Choreo pipeline step indicator */}
+            {handoffTask ? (
+              <div className="mb-3 rounded-lg border border-indigo-200 bg-indigo-50/50 px-3 py-2">
+                <div className="mb-1.5 flex items-center justify-between">
+                  <p className="text-xs font-medium text-foreground truncate max-w-[70%]">
+                    {handoffTask.summary}
+                  </p>
+                  <span className="rounded-full bg-indigo-100 px-1.5 py-0.5 text-[9px] font-semibold text-indigo-700 uppercase">executing</span>
+                </div>
+                <p className="text-[10px] text-muted-foreground mb-2">Task {handoffTask.task_id?.slice(0, 8)}...</p>
+                {/* Pipeline steps */}
+                <div className="flex items-center gap-1">
+                  {['load', 'agent', 'session', 'bootstrap', 'execute', 'finalize'].map((step, i) => (
+                    <div key={step} className="flex items-center gap-1">
+                      {i > 0 && <div className="h-px w-2 bg-indigo-200" />}
+                      <div className={cn(
+                        "rounded-full px-1.5 py-0.5 text-[8px] font-medium uppercase",
+                        i < 4 ? "bg-indigo-200 text-indigo-800" : "bg-indigo-100 text-indigo-400"
+                      )}>
+                        {step}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+                <button
+                  onClick={() => setHandoffNonce((value) => value + 1)}
+                  className="mt-2 w-full rounded-lg border border-border bg-card px-2.5 py-1 text-xs font-medium text-foreground hover:bg-secondary/60 transition-colors"
+                >
+                  Send to Worker
+                </button>
+              </div>
+            ) : (
+              <div className="mb-3 flex flex-col gap-1 rounded-lg border border-border bg-secondary/20 px-3 py-2">
+                <p className="text-xs text-muted-foreground">
+                  No task in executing lane. Choreo auto-dispatches pending tasks.
+                </p>
+                <p className="text-[10px] text-muted-foreground/70">
+                  Agent: <span className="font-medium text-foreground">{selectedAgent}</span> — tasks from Linear and communication channels are auto-executed.
+                </p>
+              </div>
+            )}
+
+            <div className="h-[min(50vh,480px)]">
               <DeveloperWorker
                 chatSessionId={developerChatSessionId}
                 embedded

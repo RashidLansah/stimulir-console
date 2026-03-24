@@ -120,6 +120,14 @@ def _ensure_shared_choreo_functions_loaded() -> None:
     the trigger from the registry, which looks like a queued task that never
     gets claimed.
     """
+    # Engineering choreo worker is always loaded when EngineeringOps is enabled.
+    if getattr(settings, "ENGINEERING_OPS_ENABLED", False):
+        try:
+            from app.services import engineering_choreo_worker  # noqa: F401
+            from app.services import engineering_memory_scheduler  # noqa: F401
+        except Exception as e:
+            logger.warning("Failed to import engineering choreo function modules: %s", e)
+
     if not getattr(settings, "BOOKKEEPER_ENABLED", False):
         return
     try:

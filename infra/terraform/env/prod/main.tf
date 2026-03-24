@@ -92,6 +92,7 @@ locals {
     try(module.secrets_manager.secret_arns["backend/mail"], null),
     try(module.secrets_manager.secret_arns["backend/accounting"], null),
     try(module.secrets_manager.secret_arns["backend/billing"], null),
+    try(module.secrets_manager.secret_arns["backend/engineering"], null),
   ])
   choreo_image_effective = trimspace(var.choreo_image) != "" ? trimspace(var.choreo_image) : "${try(module.ecr.repository_urls["stimulir-choreo"], "")}:${var.image_tag}"
   agent_auth_public_url  = var.enable_custom_domains ? "https://${local.api_domain}:8893" : "http://${module.alb.alb_dns_name}:8893"
@@ -119,6 +120,9 @@ locals {
     TRUELAYER_SYNC_SCHEDULER_ENABLED              = var.enable_truelayer_sync_scheduler ? "true" : "false"
     TRUELAYER_CONSENT_REMINDER_ENABLED            = var.enable_truelayer_consent_reminder ? "true" : "false"
     ENGINEERING_OPS_ENABLED                       = "true"
+    MEMORY_PROJECTION_DISPATCHER_ENABLED          = "true"
+    FINANCE_MEMORY_SCHEDULER_ENABLED              = "true"
+    HYBRIE_MEMORY_URL                             = ""
     SANDBOX_AGENT_BASE_URL                        = local.sandbox_agent_internal_url
     HYBRIE_API_URL                                = local.hybrie_internal_url
     HYBRIE_ENDPOINT                               = local.hybrie_internal_url
@@ -192,6 +196,17 @@ locals {
           secrets = {
             EXA_API_KEY       = "${try(module.secrets_manager.secret_arns["backend/growth"], "")}:EXA_API_KEY::"
             AUTUMN_SECRET_KEY = "${try(module.secrets_manager.secret_arns["backend/billing"], "")}:AUTUMN_SECRET_KEY::"
+            # Engineering OAuth
+            GITHUB_OAUTH_CLIENT_ID        = "${try(module.secrets_manager.secret_arns["backend/engineering"], "")}:GITHUB_OAUTH_CLIENT_ID::"
+            GITHUB_OAUTH_CLIENT_SECRET    = "${try(module.secrets_manager.secret_arns["backend/engineering"], "")}:GITHUB_OAUTH_CLIENT_SECRET::"
+            GITHUB_OAUTH_SCOPES           = "${try(module.secrets_manager.secret_arns["backend/engineering"], "")}:GITHUB_OAUTH_SCOPES::"
+            LINEAR_OAUTH_CLIENT_ID        = "${try(module.secrets_manager.secret_arns["backend/engineering"], "")}:LINEAR_OAUTH_CLIENT_ID::"
+            LINEAR_OAUTH_CLIENT_SECRET    = "${try(module.secrets_manager.secret_arns["backend/engineering"], "")}:LINEAR_OAUTH_CLIENT_SECRET::"
+            LINEAR_OAUTH_SCOPES           = "${try(module.secrets_manager.secret_arns["backend/engineering"], "")}:LINEAR_OAUTH_SCOPES::"
+            NOTION_OAUTH_CLIENT_ID        = "${try(module.secrets_manager.secret_arns["backend/engineering"], "")}:NOTION_OAUTH_CLIENT_ID::"
+            NOTION_OAUTH_CLIENT_SECRET    = "${try(module.secrets_manager.secret_arns["backend/engineering"], "")}:NOTION_OAUTH_CLIENT_SECRET::"
+            GITHUB_APP_ID                 = "${try(module.secrets_manager.secret_arns["backend/engineering"], "")}:GITHUB_APP_ID::"
+            GITHUB_APP_PRIVATE_KEY_BASE64 = "${try(module.secrets_manager.secret_arns["backend/engineering"], "")}:GITHUB_APP_PRIVATE_KEY_BASE64::"
           }
           port_mappings = [{ containerPort = 8000, protocol = "tcp" }]
         },
@@ -954,12 +969,25 @@ module "secrets_manager" {
     "backend/mail",
     "backend/accounting",
     "backend/billing",
+    "backend/engineering",
     "backend/doccli",
     "frontend/public",
     "apple/signing",
   ]
   secret_values = {
     "backend/supabase" = local.supabase_secret_bootstrap_value
+    "backend/engineering" = {
+      GITHUB_OAUTH_CLIENT_ID      = "REPLACE_ME"
+      GITHUB_OAUTH_CLIENT_SECRET  = "REPLACE_ME"
+      GITHUB_OAUTH_SCOPES         = "repo,read:org"
+      LINEAR_OAUTH_CLIENT_ID      = "REPLACE_ME"
+      LINEAR_OAUTH_CLIENT_SECRET  = "REPLACE_ME"
+      LINEAR_OAUTH_SCOPES         = "read,write"
+      NOTION_OAUTH_CLIENT_ID      = "REPLACE_ME"
+      NOTION_OAUTH_CLIENT_SECRET  = "REPLACE_ME"
+      GITHUB_APP_ID                 = "REPLACE_ME"
+      GITHUB_APP_PRIVATE_KEY_BASE64 = "REPLACE_ME"
+    }
     "backend/finance" = {
       ATTIO_OAUTH_CLIENT_ID        = "REPLACE_ME"
       ATTIO_OAUTH_CLIENT_SECRET    = "REPLACE_ME"

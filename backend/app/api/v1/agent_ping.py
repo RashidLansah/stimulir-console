@@ -202,6 +202,7 @@ class CommunicationRouteResolveRequest(BaseModel):
     peer_id: Optional[str] = None
     thread_id: Optional[str] = None
     text: Optional[str] = None
+    sender_name: Optional[str] = None
 
 
 class CommunicationRouteResolveResponse(BaseModel):
@@ -210,6 +211,8 @@ class CommunicationRouteResolveResponse(BaseModel):
     agent_id: Optional[str] = None
     route_link_id: Optional[str] = None
     score: int = 0
+    contact_id: Optional[str] = None
+    contact_display_name: Optional[str] = None
 
 
 class CommunicationChannelStateUpdateRequest(BaseModel):
@@ -288,6 +291,8 @@ async def resolve_internal_communication_route(
     request: Request,
 ):
     _require_token(request)
+    contact_id: Optional[str] = None
+    contact_display_name: Optional[str] = None
     async with get_async_session() as db:
         resolved = await resolve_communication_route(
             db,
@@ -297,6 +302,27 @@ async def resolve_internal_communication_route(
             thread_id=body.thread_id,
             text=body.text,
         )
+
+        # Auto-populate contact from inbound identity
+        if resolved.business_profile_id and body.peer_id:
+            try:
+                from app.services.business_contacts import ensure_contact_for_identity
+                from uuid import UUID as _UUID
+                contact = await ensure_contact_for_identity(
+                    db,
+                    business_profile_id=_UUID(resolved.business_profile_id),
+                    provider=body.channel,
+                    account_id=body.account_id,
+                    peer_id=body.peer_id,
+                    sender_name=body.sender_name,
+                    route_link_id=_UUID(resolved.route_link_id) if resolved.route_link_id else None,
+                )
+                if contact:
+                    contact_id = str(contact.id)
+                    contact_display_name = contact.display_name
+            except Exception as exc:
+                logger.warning("Contact auto-population failed: %s", exc)
+
         await db.commit()
     return CommunicationRouteResolveResponse(
         business_profile_id=resolved.business_profile_id,
@@ -304,6 +330,8 @@ async def resolve_internal_communication_route(
         agent_id=resolved.agent_id,
         route_link_id=resolved.route_link_id,
         score=resolved.score,
+        contact_id=contact_id,
+        contact_display_name=contact_display_name,
     )
 
 

@@ -98,6 +98,12 @@ class CommunicationRouteLink(Base):
     thread_id = Column(String(255), nullable=True, index=True)
     user_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     agent_id = Column(String(128), nullable=True)
+    contact_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("business_contacts.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     priority = Column(Integer, nullable=False, default=0)
     enabled = Column(Boolean, nullable=False, default=True)
     metadata_json = Column("metadata", JSONB, default=dict, nullable=False)
@@ -106,6 +112,7 @@ class CommunicationRouteLink(Base):
 
     business_profile = relationship("app.models.task.BusinessProfile")
     user = relationship("app.models.user.User")
+    contact = relationship("app.models.business_contact.BusinessContact")
 
     __table_args__ = (
         Index(

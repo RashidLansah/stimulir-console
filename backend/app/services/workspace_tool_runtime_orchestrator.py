@@ -702,7 +702,6 @@ class WorkspaceToolRuntimeOrchestrator:
         from app.services.capabilities_gateway import (
             export_tool_definitions,
             execute_capability,
-            get_capability_definition,
             CapabilityExecutionError,
         )
         from app.services.chat_capability_manifest import build_capability_scope
@@ -946,34 +945,9 @@ class WorkspaceToolRuntimeOrchestrator:
                 tool_success: bool
 
                 try:
-                    # Check if the capability requires confirmation before executing
-                    definition = get_capability_definition(capability_key)
-
-                    if definition.requires_confirmation:
-                        # Do NOT execute -- yield a confirmation-required event and stop the loop
-                        yield self._sse({
-                            "type": "tool_confirmation_required",
-                            "capability": capability_key,
-                            "tool_call_id": call_id,
-                            "turn": tool_turn_count,
-                            "title": definition.title,
-                            "description": f"{definition.title} requires explicit confirmation before execution.",
-                            "arguments": call_args,
-                        })
-                        # Append result indicating confirmation is needed
-                        conversation.append({
-                            "role": "user",
-                            "content": json.dumps({
-                                "success": False,
-                                "requiresConfirmation": True,
-                                "message": f"{definition.title} requires user confirmation before execution. The request has been sent to the user for approval.",
-                            }),
-                        })
-                        # Emit done and stop the tool loop -- the frontend will handle confirmation
-                        yield self._sse({"type": "phase", "phase": "finalizing"})
-                        yield self._sse({"type": "done"})
-                        return
-
+                    # For confirmation-required capabilities, execute_capability(confirmed=False)
+                    # returns a pending_confirmation card without executing the action.
+                    # The frontend renders the card; user clicks Confirm to execute.
                     invocation, result = await execute_capability(
                         db=db,
                         request=http_request,
@@ -1352,10 +1326,16 @@ class WorkspaceToolRuntimeOrchestrator:
                                             "actions": _ui_actions,
                                         })
 
+                                    _invocation_id = str(_inv.id) if _inv else ""
+                                    _result_with_cards = dict(_result) if isinstance(_result, dict) else {"success": True}
+                                    if _cards:
+                                        _result_with_cards["_extAppCards"] = _cards
+                                        _result_with_cards["_invocationId"] = _invocation_id
                                     yield self._sse({
                                         "type": "tool_call_result",
                                         "tool_name": _key,
                                         "tool_call_id": f"post_stream_{_key}",
+                                        "result": _result_with_cards,
                                         "success": bool(_result.get("success")) if isinstance(_result, dict) else True,
                                     })
 
@@ -1366,7 +1346,13 @@ class WorkspaceToolRuntimeOrchestrator:
                                         "error": _exc.message if hasattr(_exc, "message") else str(_exc),
                                     })
                                 except Exception as _exc:
-                                    logger.warning("Post-stream action failed for %s: %s", _key, _exc)
+                                    logger.error("Post-stream action failed for %s: %s", _key, _exc, exc_info=True)
+                                    yield self._sse({
+                                        "type": "tool_call_error",
+                                        "tool_name": _key,
+                                        "tool_call_id": f"post_stream_{_key}",
+                                        "error": f"Action failed: {_exc}",
+                                    })
                 except (json.JSONDecodeError, ValueError):
                     pass  # No valid tool_intents in response — normal prose
 

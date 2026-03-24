@@ -20,13 +20,12 @@ from app.services.linear_api import validate_linear_token
 from app.services.linear_ingestion_worker import sync_linear_for_business
 from app.services.notion_mcp import NotionMCPClient
 from app.services.github_app import get_installation_token
-from app.core.config import settings
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
-Provider = Literal["github_mcp", "linear_mcp", "notion_mcp"]
-ALLOWED_PROVIDERS: set[str] = {"github_mcp", "linear_mcp", "notion_mcp"}
+Provider = Literal["github_mcp", "linear_mcp", "notion_mcp", "anthropic", "openai_codex"]
+ALLOWED_PROVIDERS: set[str] = {"github_mcp", "linear_mcp", "notion_mcp", "anthropic", "openai_codex"}
 
 
 class EngineeringIntegrationOut(BaseModel):

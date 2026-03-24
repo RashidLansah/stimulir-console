@@ -259,6 +259,14 @@ class Settings(BaseSettings):
     NOTION_OAUTH_CLIENT_ID: str = ""
     NOTION_OAUTH_CLIENT_SECRET: str = ""
 
+    # AI Provider OAuth — reserved for when Anthropic/OpenAI offer third-party
+    # OAuth app registration. Until then, credentials are managed on the
+    # sandbox-agent side via CLI login (claude auth login / codex auth login).
+    ANTHROPIC_OAUTH_CLIENT_ID: str = ""
+    ANTHROPIC_OAUTH_CLIENT_SECRET: str = ""
+    OPENAI_OAUTH_CLIENT_ID: str = ""
+    OPENAI_OAUTH_CLIENT_SECRET: str = ""
+
     # ============================================
     # Finance OAuth (business-scoped)
     # ============================================
@@ -552,6 +560,15 @@ class Settings(BaseSettings):
     # Abort or fall back when the sandbox keeps emitting internal events
     # without ever producing visible assistant output.
     SANDBOX_CHAT_NO_VISIBLE_OUTPUT_TIMEOUT_SECONDS: int = 45
+
+    # Engineering Choreo Worker
+    ENGINEERING_CHOREO_CONCURRENCY: int = 3
+    ENGINEERING_DAILY_BRIEF_INTERVAL_SECONDS: int = 900
+    ENGINEERING_PULSE_INTERVAL_SECONDS: int = 1800
+
+    # Agent SDK keys (for claude-code and codex agent runtimes)
+    ANTHROPIC_API_KEY: str = ""
+    OPENAI_API_KEY: str = ""
 
     # GitHub App (EngineeringOps write access)
     GITHUB_APP_ID: str = ""

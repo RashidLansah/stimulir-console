@@ -7,7 +7,7 @@ const path = require('path');
 const { spawn } = require('child_process');
 
 const STIMULIR_HOME_DIR_NAME = '.stimulir';
-const STIMULIR_HOME_SUBDIRS = ['config', 'runtime', 'voice', 'skills', 'plugins', 'logs'];
+const STIMULIR_HOME_SUBDIRS = ['config', 'runtime', 'voice', 'skills', 'plugins', 'logs', 'memory', 'bin'];
 const VOICE_RUNTIME_DIR_NAME = 'runtime';
 const VOICE_RUNTIME_STATE_FILE = 'state.json';
 const VOICE_RUNTIME_STATE_VERSION = 1;
@@ -16,6 +16,14 @@ const VOICE_TRANSCRIBE_MODEL = process.env.STIMULIR_VOICE_MODEL || 'tiny.en';
 const LOCAL_RUNTIME_PREFS_FILE = 'local-runtime.json';
 const LOCAL_PERMISSIONS_FILE = 'permissions.json';
 const LOCAL_DEV_EVENT_CHANNEL = 'desktop:local-dev-worker-event';
+const MEMORY_PORT = 3100;
+const MEMORY_DATA_DIR = path.join(os.homedir(), STIMULIR_HOME_DIR_NAME, 'memory');
+const MEMORY_BIN_DIR = path.join(os.homedir(), STIMULIR_HOME_DIR_NAME, 'bin');
+const MEMORY_HEALTH_URL = `http://127.0.0.1:${MEMORY_PORT}/health`;
+const MEMORY_GITHUB_REPO = 'stimulir/hybrie-memory';
+const MEMORY_GITHUB_API = `https://api.github.com/repos/${MEMORY_GITHUB_REPO}/releases/latest`;
+const MEMORY_WS_HEARTBEAT_MS = 30000;
+const MEMORY_WS_RECONNECT_MS = 5000;
 const LOCAL_DEV_SESSION_EXPIRY_MS = 30 * 60 * 1000;
 const MANAGED_AUTH_PROVIDER_CONFIG = {
   xero: {
@@ -58,6 +66,18 @@ let stimulirHomeReadyPromise = null;
 let voiceRuntimeMigrationPromise = null;
 let voiceAgentProcess = null;
 const localDevSessions = new Map();
+let memoryProcess = null;
+let memoryTunnelWs = null;
+let memoryHeartbeatTimer = null;
+let memoryReconnectTimer = null;
+const memoryLinkState = {
+  processRunning: false,
+  tunnelConnected: false,
+  businessProfileId: null,
+  port: MEMORY_PORT,
+  binaryInstalled: false,
+  installedVersion: null,
+};
 const localDevActions = new Map();
 const managedAuthWindows = new Map();
 const managedAuthLastEventByProvider = new Map();
@@ -2182,6 +2202,179 @@ async function focusMainConsoleWindow() {
   return { focused: true };
 }
 
+// ── Stimulir Link: hybrie-memory management ─────────────────────────────
+
+function resolveMemoryBinary() {
+  const candidates = [
+    path.join(process.resourcesPath || '', 'memory-runtime', 'hybrie-memory'),
+    path.join(MEMORY_BIN_DIR, 'hybrie-memory'),
+    // Dev mode: cargo-built binary
+    path.join(os.homedir(), 'Documents', 'Dev', 'ai-engineer', 'workspace', 'hybrie-memory', 'target', 'release', 'hybrie-memory'),
+    path.join(os.homedir(), 'Documents', 'Dev', 'ai-engineer', 'workspace', 'hybrie-memory', 'target', 'debug', 'hybrie-memory'),
+  ];
+  for (const p of candidates) {
+    if (fs.existsSync(p)) return p;
+  }
+  return null;
+}
+
+function getMemoryInstalledVersion() {
+  try {
+    return fs.readFileSync(path.join(MEMORY_BIN_DIR, '.hybrie-memory-version'), 'utf-8').trim() || null;
+  } catch { return null; }
+}
+
+async function ensureMemoryBinary() {
+  if (resolveMemoryBinary()) {
+    memoryLinkState.binaryInstalled = true;
+    memoryLinkState.installedVersion = getMemoryInstalledVersion();
+    return true;
+  }
+  // Try downloading from GitHub releases
+  try {
+    const res = await fetch(MEMORY_GITHUB_API, {
+      headers: { Accept: 'application/vnd.github.v3+json' },
+    });
+    if (!res.ok) return false;
+    const release = await res.json();
+    const arch = process.arch === 'arm64' ? 'aarch64' : 'x86_64';
+    const platform = process.platform === 'darwin' ? 'darwin' : 'linux';
+    const assetName = `hybrie-memory-${platform}-${arch}`;
+    const asset = release.assets?.find((a) => a.name === assetName);
+    if (!asset) return false;
+
+    fs.mkdirSync(MEMORY_BIN_DIR, { recursive: true });
+    const tempPath = path.join(MEMORY_BIN_DIR, 'hybrie-memory.downloading');
+    const dlRes = await fetch(asset.browser_download_url);
+    if (!dlRes.ok || !dlRes.body) return false;
+
+    const { pipeline } = require('stream/promises');
+    const { createWriteStream } = require('fs');
+    await pipeline(dlRes.body, createWriteStream(tempPath));
+    fs.chmodSync(tempPath, 0o755);
+    fs.renameSync(tempPath, path.join(MEMORY_BIN_DIR, 'hybrie-memory'));
+
+    const version = (release.tag_name || '').replace(/^v/, '');
+    fs.writeFileSync(path.join(MEMORY_BIN_DIR, '.hybrie-memory-version'), version, 'utf-8');
+    memoryLinkState.binaryInstalled = true;
+    memoryLinkState.installedVersion = version;
+    console.log(`[memory-link] Downloaded hybrie-memory v${version}`);
+    return true;
+  } catch (err) {
+    console.warn('[memory-link] Binary download failed:', err.message || err);
+    return false;
+  }
+}
+
+async function startMemoryProcess() {
+  if (memoryProcess) return true;
+  fs.mkdirSync(MEMORY_DATA_DIR, { recursive: true });
+  const binary = resolveMemoryBinary();
+  if (!binary) {
+    console.warn('[memory-link] No hybrie-memory binary found');
+    return false;
+  }
+  try {
+    memoryProcess = spawn(binary, ['serve', '--port', String(MEMORY_PORT)], {
+      env: { ...process.env, HYBRIE_MEMORY_DATA_DIR: MEMORY_DATA_DIR, RUST_LOG: 'info' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    memoryProcess.stdout?.on('data', (d) => console.log(`[hybrie-memory] ${d.toString().trim()}`));
+    memoryProcess.stderr?.on('data', (d) => console.error(`[hybrie-memory] ${d.toString().trim()}`));
+    memoryProcess.on('exit', (code) => {
+      console.log(`[memory-link] hybrie-memory exited (code=${code})`);
+      memoryProcess = null;
+      memoryLinkState.processRunning = false;
+    });
+    // Wait for health
+    const start = Date.now();
+    while (Date.now() - start < 10000) {
+      try { const r = await fetch(MEMORY_HEALTH_URL); if (r.ok) { memoryLinkState.processRunning = true; return true; } } catch {}
+      await new Promise((r) => setTimeout(r, 500));
+    }
+    return false;
+  } catch (err) {
+    console.error('[memory-link] Start failed:', err);
+    return false;
+  }
+}
+
+function stopMemoryProcess() {
+  closeMemoryTunnel();
+  if (memoryProcess) {
+    try { memoryProcess.kill('SIGTERM'); } catch {}
+    memoryProcess = null;
+    memoryLinkState.processRunning = false;
+  }
+}
+
+function openMemoryTunnel(opts) {
+  closeMemoryTunnel();
+  const wsUrl = opts.apiBaseUrl.replace(/^http/, 'ws').replace(/\/$/, '');
+  const url = `${wsUrl}/api/v1/link/memory?token=${encodeURIComponent(opts.token)}`;
+  memoryTunnelWs = new WebSocket(url);
+  memoryLinkState.businessProfileId = opts.businessProfileId;
+
+  memoryTunnelWs.onopen = () => {
+    memoryTunnelWs?.send(JSON.stringify({ type: 'init', business_profile_id: opts.businessProfileId }));
+    memoryHeartbeatTimer = setInterval(() => {
+      if (memoryTunnelWs?.readyState === WebSocket.OPEN) {
+        memoryTunnelWs.send(JSON.stringify({ type: 'heartbeat' }));
+      }
+    }, MEMORY_WS_HEARTBEAT_MS);
+  };
+
+  memoryTunnelWs.onmessage = async (event) => {
+    try {
+      const msg = JSON.parse(String(event.data));
+      if (msg.type === 'linked') {
+        memoryLinkState.tunnelConnected = true;
+        console.log('[memory-link] Tunnel linked for', opts.businessProfileId);
+        return;
+      }
+      if (msg.type === 'proxy_request') {
+        const { request_id, method, path: reqPath, body } = msg;
+        try {
+          const localUrl = `http://127.0.0.1:${MEMORY_PORT}${reqPath}`;
+          const fetchOpts = { method: method || 'POST', headers: { 'Content-Type': 'application/json' } };
+          if (body && method !== 'GET') fetchOpts.body = JSON.stringify(body);
+          const res = await fetch(localUrl, fetchOpts);
+          const responseBody = await res.json();
+          memoryTunnelWs?.send(JSON.stringify({ type: 'proxy_response', request_id, response: responseBody }));
+        } catch (err) {
+          memoryTunnelWs?.send(JSON.stringify({ type: 'proxy_response', request_id, response: { success: false, error: String(err) } }));
+        }
+      }
+    } catch {}
+  };
+
+  memoryTunnelWs.onclose = () => {
+    memoryLinkState.tunnelConnected = false;
+    clearMemoryHeartbeat();
+    memoryReconnectTimer = setTimeout(() => {
+      if (!memoryTunnelWs || memoryTunnelWs.readyState !== WebSocket.OPEN) openMemoryTunnel(opts);
+    }, MEMORY_WS_RECONNECT_MS);
+  };
+
+  memoryTunnelWs.onerror = () => {};
+}
+
+function closeMemoryTunnel() {
+  clearMemoryHeartbeat();
+  if (memoryReconnectTimer) { clearTimeout(memoryReconnectTimer); memoryReconnectTimer = null; }
+  if (memoryTunnelWs) {
+    memoryTunnelWs.onopen = null; memoryTunnelWs.onmessage = null;
+    memoryTunnelWs.onclose = null; memoryTunnelWs.onerror = null;
+    if (memoryTunnelWs.readyState === WebSocket.OPEN) memoryTunnelWs.close();
+    memoryTunnelWs = null;
+  }
+  memoryLinkState.tunnelConnected = false;
+}
+
+function clearMemoryHeartbeat() {
+  if (memoryHeartbeatTimer) { clearInterval(memoryHeartbeatTimer); memoryHeartbeatTimer = null; }
+}
+
 app.on('ready', () => {
   void ensureStimulirHomeLayout();
   void migrateLegacyVoiceRuntimeIfNeeded();
@@ -2190,6 +2383,14 @@ app.on('ready', () => {
   if (app.isPackaged) {
     setupAutoUpdate();
   }
+  // Start hybrie-memory in background
+  ensureMemoryBinary().then((ok) => {
+    if (ok) return startMemoryProcess();
+    return false;
+  }).then((running) => {
+    if (running) console.log('[stimulir] hybrie-memory running on port', MEMORY_PORT);
+    else console.log('[stimulir] hybrie-memory not available — cloud fallback');
+  }).catch(() => {});
 });
 
 app.on('window-all-closed', () => {
@@ -2213,6 +2414,7 @@ app.on('activate', () => {
 });
 
 app.on('before-quit', () => {
+  stopMemoryProcess();
   stopActiveVoiceSpeech();
   if (voiceAgentProcess && !voiceAgentProcess.killed) {
     try {
@@ -2743,4 +2945,52 @@ ipcMain.handle('desktop:focus-main-window', async () => {
       error: error instanceof Error ? error.message : 'Unable to focus main window.',
     };
   }
+});
+
+// ── Stimulir Link IPC handlers ──────────────────────────────────────────
+
+ipcMain.handle('desktop:memory-link-start', async () => {
+  const ready = await ensureMemoryBinary();
+  if (!ready) return { success: false, error: 'binary_not_available', state: { ...memoryLinkState } };
+  const started = await startMemoryProcess();
+  return { success: started, state: { ...memoryLinkState } };
+});
+
+ipcMain.handle('desktop:memory-link-connect', async (_evt, payload) => {
+  const apiBaseUrl = String(payload?.apiBaseUrl || '').trim();
+  const token = String(payload?.token || '').trim();
+  const businessProfileId = String(payload?.businessProfileId || '').trim();
+  if (!apiBaseUrl || !token || !businessProfileId) return { success: false, error: 'missing_params' };
+  openMemoryTunnel({ apiBaseUrl, token, businessProfileId });
+  return { success: true, state: { ...memoryLinkState } };
+});
+
+ipcMain.handle('desktop:memory-link-disconnect', async () => {
+  closeMemoryTunnel();
+  return { success: true, state: { ...memoryLinkState } };
+});
+
+ipcMain.handle('desktop:memory-link-stop', async () => {
+  stopMemoryProcess();
+  return { success: true, state: { ...memoryLinkState } };
+});
+
+ipcMain.handle('desktop:memory-link-status', async () => {
+  return { ...memoryLinkState, binaryInstalled: !!resolveMemoryBinary(), installedVersion: getMemoryInstalledVersion() };
+});
+
+ipcMain.handle('desktop:memory-link-check-update', async () => {
+  try {
+    const res = await fetch(MEMORY_GITHUB_API, { headers: { Accept: 'application/vnd.github.v3+json' } });
+    if (!res.ok) return { updateAvailable: false };
+    const release = await res.json();
+    const latestVersion = (release.tag_name || '').replace(/^v/, '');
+    const currentVersion = getMemoryInstalledVersion();
+    return { updateAvailable: currentVersion !== latestVersion, currentVersion, latestVersion };
+  } catch { return { updateAvailable: false }; }
+});
+
+ipcMain.handle('desktop:memory-link-ensure-binary', async () => {
+  const ready = await ensureMemoryBinary();
+  return { success: ready, version: getMemoryInstalledVersion() };
 });

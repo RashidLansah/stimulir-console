@@ -614,6 +614,53 @@ start_hybrie() {
     return 1
 }
 
+start_hybrie_memory() {
+    log_section "HybrIE Memory"
+    cd "$PROJECT_ROOT"
+
+    local HYBRIE_MEMORY_PORT=3100
+    local binary=""
+
+    # Check for local cargo-built binary first (dev mode)
+    local dev_release="$HOME/Documents/Dev/ai-engineer/workspace/hybrie-memory/target/release/hybrie-memory"
+    local dev_debug="$HOME/Documents/Dev/ai-engineer/workspace/hybrie-memory/target/debug/hybrie-memory"
+    local installed="$HOME/.stimulir/bin/hybrie-memory"
+
+    if [ -x "$dev_release" ]; then
+        binary="$dev_release"
+    elif [ -x "$dev_debug" ]; then
+        binary="$dev_debug"
+    elif [ -x "$installed" ]; then
+        binary="$installed"
+    fi
+
+    if [ -n "$binary" ]; then
+        log_info "Starting HybrIE Memory from local binary: $binary"
+        mkdir -p "$HOME/.stimulir/memory"
+        HYBRIE_MEMORY_DATA_DIR="$HOME/.stimulir/memory" RUST_LOG=info \
+            "$binary" serve --port "$HYBRIE_MEMORY_PORT" &
+        local pid=$!
+        log_info "Waiting for HybrIE Memory to be ready (pid=$pid)..."
+        local attempt=0
+        while [ $attempt -lt 20 ]; do
+            if curl -fsS "http://localhost:${HYBRIE_MEMORY_PORT}/health" > /dev/null 2>&1; then
+                log_success "HybrIE Memory is ready (http://localhost:${HYBRIE_MEMORY_PORT})"
+                export HYBRIE_MEMORY_URL="http://localhost:${HYBRIE_MEMORY_PORT}"
+                return 0
+            fi
+            attempt=$((attempt + 1))
+            sleep 1
+        done
+        log_warn "HybrIE Memory didn't start in time"
+    else
+        log_warn "No hybrie-memory binary found. Build it with: cd ~/Documents/Dev/ai-engineer/workspace/hybrie-memory && cargo build"
+    fi
+
+    log_warn "Memory features will be unavailable until hybrie-memory is running"
+    export HYBRIE_MEMORY_URL=""
+    return 0
+}
+
 start_choreo() {
     log_section "Choreo Orchestration Server"
     log_info "Starting Choreo server..."
@@ -1115,6 +1162,7 @@ main() {
             load_env
             require_backend_secrets
             start_hybrie
+            start_hybrie_memory
             start_choreo
             start_execution_engine
             maybe_start_default_sandbox
@@ -1134,6 +1182,7 @@ main() {
             load_env
             require_backend_secrets
             start_hybrie
+            start_hybrie_memory
             start_choreo
             start_execution_engine
             maybe_start_default_sandbox

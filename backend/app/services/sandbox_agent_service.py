@@ -303,6 +303,46 @@ class SandboxAgentService:
         )
         return res if isinstance(res, dict) else {}
 
+    async def create_acp_session(
+        self,
+        *,
+        server_id: str,
+        cwd: str,
+        agent: Optional[str] = None,
+        mcp_servers: Optional[List[Dict[str, Any]]] = None,
+        env_vars: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
+        """Create an ACP session with the specified agent.
+
+        Supported agents depend on the sandbox-agent upstream; common values
+        are ``"opencode"``, ``"claude"``, and ``"codex"``.
+
+        ``env_vars`` are passed as session-level environment overrides
+        (e.g. per-business OAuth tokens for cloud execution).
+        """
+        await self._ensure_upstream_available()
+        sid = (server_id or "").strip()
+        if not sid:
+            raise ValueError("server_id is required")
+        effective_agent = (agent or "").strip() or getattr(settings, "SANDBOX_AGENT_DEFAULT_AGENT", "opencode")
+        await self._acp_initialize(sid, agent=effective_agent)
+        params: Dict[str, Any] = {"cwd": cwd, "mcpServers": mcp_servers or []}
+        if env_vars:
+            params["env"] = env_vars
+        payload = {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/new",
+            "params": params,
+        }
+        res = await self._acp_call(sid, payload)
+        result = res.get("result") if isinstance(res.get("result"), dict) else {}
+        session_id = str((result or {}).get("sessionId") or "").strip()
+        if not session_id:
+            raise RuntimeError("ACP session/new did not return sessionId")
+        return {"serverId": sid, "sessionId": session_id, "agent": effective_agent, "result": result}
+
+    # Backward-compat alias — existing callers don't need to change yet.
     async def create_acp_opencode_session(
         self,
         *,
@@ -310,23 +350,7 @@ class SandboxAgentService:
         cwd: str,
         mcp_servers: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
-        await self._ensure_upstream_available()
-        sid = (server_id or "").strip()
-        if not sid:
-            raise ValueError("server_id is required")
-        await self._acp_initialize(sid, agent="opencode")
-        payload = {
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "session/new",
-            "params": {"cwd": cwd, "mcpServers": mcp_servers or []},
-        }
-        res = await self._acp_call(sid, payload)
-        result = res.get("result") if isinstance(res.get("result"), dict) else {}
-        session_id = str((result or {}).get("sessionId") or "").strip()
-        if not session_id:
-            raise RuntimeError("ACP session/new did not return sessionId")
-        return {"serverId": sid, "sessionId": session_id, "result": result}
+        return await self.create_acp_session(server_id=server_id, cwd=cwd, agent="opencode", mcp_servers=mcp_servers)
 
     async def reply_opencode_question(self, *, question_id: str, response: str) -> None:
         """Best-effort reply to an /opencode question request."""
@@ -1229,6 +1253,36 @@ class SandboxAgentService:
         if isinstance(payload, list):
             return [str(agent.get("id")) for agent in payload if isinstance(agent, dict) and agent.get("id")]
         return []
+
+    def _extract_agent_details(self, payload: Any) -> List[Dict[str, Any]]:
+        """Extract full agent info including credentialsAvailable from GET /v1/agents."""
+        raw_agents = []
+        if isinstance(payload, dict):
+            raw_agents = payload.get("agents") or []
+        elif isinstance(payload, list):
+            raw_agents = payload
+        return [
+            {
+                "id": str(agent.get("id") or ""),
+                "installed": bool(agent.get("installed", False)),
+                "credentialsAvailable": bool(agent.get("credentialsAvailable", False)),
+            }
+            for agent in raw_agents
+            if isinstance(agent, dict) and agent.get("id")
+        ]
+
+    async def list_agents(self) -> List[Dict[str, Any]]:
+        """List available agents with credential status from sandbox-agent."""
+        await self._ensure_upstream_available()
+        payload = await self._request_json(
+            method="GET",
+            path="/v1/agents",
+            payload=None,
+            expected_statuses={200},
+            timeout_seconds=min(10.0, self._timeout_seconds),
+            allow_empty=False,
+        )
+        return self._extract_agent_details(payload)
 
     async def _request_json(
         self,

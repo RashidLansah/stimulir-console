@@ -21,6 +21,7 @@ from app.models.engineering_ops import (
 from app.models.task import Task, TaskStatus
 from app.services.audit_mode import resolve_audit_mode_for_new_task
 from app.services.integration_crypto import decrypt_secret, has_configured_key
+from app.services.choreo_runtime import choreo
 from app.services.linear_api import linear_graphql
 
 logger = logging.getLogger(__name__)
@@ -237,7 +238,7 @@ async def _ensure_task_for_issue(
     business_profile_id: UUID,
     issue: LinearIssue,
     owner_user_id: Optional[UUID] = None,
-) -> None:
+) -> Optional[Dict[str, Any]]:
     # Default filter: ignore terminal/skip states.
     st = _norm_state_type(issue.state_type)
     if st in {"completed", "done", "canceled", "cancelled", "duplicate"}:
@@ -329,7 +330,10 @@ async def _ensure_task_for_issue(
         )
         db.add(link)
         await db.flush()
-        return
+        # Signal that a new pending task was created for choreo dispatch
+        if status == TaskStatus.PENDING.value:
+            return {"task_id": str(task.id), "business_profile_id": str(business_profile_id), "is_new": True}
+        return None
 
     task_result = await db.execute(select(Task).where(Task.id == link.task_id))
     task = task_result.scalar_one_or_none()
@@ -366,6 +370,7 @@ async def _ensure_task_for_issue(
     link.external_url = issue.url
     link.external_updated_at = issue.updated_at_remote
     await db.flush()
+    return None
 
 
 async def _mark_existing_issue_task_human_blocked(
@@ -455,6 +460,7 @@ async def sync_linear_for_business(
     after: Optional[str] = None
     total = 0
     max_seen: Optional[datetime] = None
+    pending_dispatches: List[Dict[str, Any]] = []
 
     while True:
         data = await linear_graphql(
@@ -491,12 +497,14 @@ async def sync_linear_for_business(
                 continue
 
             row = await _upsert_issue(db, business_profile_id=business_profile_id, issue=item)
-            await _ensure_task_for_issue(
+            dispatch_info = await _ensure_task_for_issue(
                 db,
                 business_profile_id=business_profile_id,
                 issue=row,
                 owner_user_id=owner_user_id,
             )
+            if dispatch_info and dispatch_info.get("is_new"):
+                pending_dispatches.append(dispatch_info)
             total += 1
             if row.updated_at_remote:
                 if not max_seen or row.updated_at_remote > max_seen:
@@ -512,6 +520,22 @@ async def sync_linear_for_business(
     if max_seen:
         state.watermark_updated_at = max_seen
     await db.commit()
+
+    # Emit Choreo triggers for newly created pending tasks (after commit)
+    for dispatch in pending_dispatches:
+        try:
+            await choreo.send_event(
+                "engineering_task.dispatch_needed",
+                {
+                    "task_id": dispatch["task_id"],
+                    "business_profile_id": dispatch["business_profile_id"],
+                    "source": "linear",
+                },
+            )
+            logger.info("engineering_choreo: dispatched task %s from Linear sync", dispatch["task_id"])
+        except Exception as exc:
+            logger.warning("engineering_choreo: failed to emit dispatch event for task %s: %s", dispatch["task_id"], exc)
+
     return total
 
 

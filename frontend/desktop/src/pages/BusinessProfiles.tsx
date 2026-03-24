@@ -13,6 +13,7 @@ import { StimulirLogo } from '@/components/brand/StimulirLogo';
 import { useToast } from '@/components/ui/toaster';
 import apiClient from '@/lib/api/client';
 import { financeMemoryApi, type KnowledgeSummaryResponse, type ProfilePattern } from '@/lib/api/finance-memory';
+import { MemoryGraphVisualization } from '@/components/profile/MemoryGraphVisualization';
 import { cn } from '@/lib/utils';
 import { useIsMobile } from '@/lib/hooks/useIsMobile';
 import { resolvePathFromRouterState } from '@/lib/navigation/continuity';
@@ -138,6 +139,14 @@ function MemoryVisualization({
               <div className="text-xs text-muted-foreground mt-1 uppercase">Edge Types</div>
             </div>
           </div>
+
+          {/* Interactive Graph Visualization */}
+          {Object.keys(memorySummary.node_types || {}).length > 0 && (
+            <MemoryGraphVisualization
+              nodeTypes={memorySummary.node_types || {}}
+              edgeTypes={memorySummary.edge_types || {}}
+            />
+          )}
 
           {/* Node Type Breakdown */}
           <div className="rounded-xl border border-border bg-card p-4">
