@@ -18,3 +18,4 @@ export { BottleneckAlert } from './BottleneckAlert';
 export { WorkerStatusBar } from './WorkerStatusBar';
 export { InsightsPanel } from './InsightsPanel';
 export { AnalysisConfigPanel } from './AnalysisConfigPanel';
+export { BulkUploadDialog } from './BulkUploadDialog';

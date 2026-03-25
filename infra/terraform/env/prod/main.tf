@@ -212,10 +212,11 @@ locals {
             NOTION_OAUTH_CLIENT_SECRET    = "${try(module.secrets_manager.secret_arns["backend/engineering"], "")}:NOTION_OAUTH_CLIENT_SECRET::"
             GITHUB_APP_ID                 = "${try(module.secrets_manager.secret_arns["backend/engineering"], "")}:GITHUB_APP_ID::"
             GITHUB_APP_PRIVATE_KEY_BASE64 = "${try(module.secrets_manager.secret_arns["backend/engineering"], "")}:GITHUB_APP_PRIVATE_KEY_BASE64::"
-            # Slack (customer OAuth from chat-adapters + internal notifications)
-            SLACK_CLIENT_ID            = "${try(module.secrets_manager.secret_arns["execution-engine/chat-adapters"], "")}:SLACK_CLIENT_ID::"
-            SLACK_CLIENT_SECRET        = "${try(module.secrets_manager.secret_arns["execution-engine/chat-adapters"], "")}:SLACK_CLIENT_SECRET::"
-            SLACK_INTERNAL_WEBHOOK_URL = "${try(module.secrets_manager.secret_arns["backend/notification"], "")}:SLACK_INTERNAL_WEBHOOK_URL::"
+            # Slack runtime lives in chat-adapters; webhook fallback is optional and not injected in prod.
+            SLACK_CLIENT_ID      = "${try(module.secrets_manager.secret_arns["execution-engine/chat-adapters"], "")}:SLACK_CLIENT_ID::"
+            SLACK_CLIENT_SECRET  = "${try(module.secrets_manager.secret_arns["execution-engine/chat-adapters"], "")}:SLACK_CLIENT_SECRET::"
+            SLACK_SIGNING_SECRET = "${try(module.secrets_manager.secret_arns["execution-engine/chat-adapters"], "")}:SLACK_SIGNING_SECRET::"
+            SLACK_BOT_TOKEN      = "${try(module.secrets_manager.secret_arns["execution-engine/chat-adapters"], "")}:SLACK_BOT_TOKEN::"
           }
           port_mappings = [{ containerPort = 8000, protocol = "tcp" }]
         },
@@ -423,7 +424,7 @@ locals {
       }
     }
     "stimulir-hybrie" = {
-      image         = trimspace(var.hybrie_image) != "" ? trimspace(var.hybrie_image) : "ghcr.io/tosi-n/hybrie-server:0.1.8-ci"
+      image         = trimspace(var.hybrie_image) != "" ? trimspace(var.hybrie_image) : "ghcr.io/tosi-n/hybrie-server:0.1.6"
       cpu           = 256
       memory        = 512
       port          = 8080

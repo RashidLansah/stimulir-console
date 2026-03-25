@@ -21,7 +21,7 @@ function hslToken(name: string, fallback: string): string {
   return `hsl(${value || fallback})`;
 }
 
-function buildWidgetSrcDoc(content: string, title: string, widgetId: string): string {
+export function buildWidgetSrcDoc(content: string, title: string, widgetId: string): string {
   const surface = hslToken('--chat-surface', '0 0% 100%');
   const muted = hslToken('--chat-muted', '30 10% 55%');
   const border = hslToken('--chat-border', '30 15% 90%');

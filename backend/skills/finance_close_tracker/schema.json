@@ -1,0 +1,19 @@
+{
+  "id": "finance_close_tracker",
+  "name": "Finance Close Tracker",
+  "domain": "finance_ops",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "close status", "status close", "month-end", "what's pending", "task status",
+    "status of my tasks", "status of my close", "status this month",
+    "what needs my attention", "close progress", "how's the close",
+    "overview", "show me the close", "what's blocking",
+    "pending tasks", "pending reconciliation", "what's left",
+    "how far along", "completion", "progress"
+  ],
+  "output_format": "inline_widget",
+  "requires_data": ["workspace_tasks", "month_key"],
+  "widget_type": "application/vnd.stimulir.widget+html",
+  "inline": true,
+  "max_widget_chars": 2000
+}

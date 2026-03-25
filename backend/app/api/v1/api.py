@@ -2,6 +2,7 @@ from fastapi import APIRouter
 from app.api.v1 import (
     admin,
     agent_ping,
+    skills,
     bank_statements,
     billing,
     browser_context,
@@ -21,6 +22,7 @@ from app.api.v1 import (
     finance_oauth,
     link,
     growth,
+    growth_bulk_upload,
     integrations,
     ops,
     notion_tools,
@@ -49,6 +51,7 @@ api_router.include_router(business_profiles.router, prefix="/business-profiles",
 api_router.include_router(business_settings.router, prefix="/business-settings", tags=["business-settings"])
 api_router.include_router(users.router, prefix="/users", tags=["users"])
 api_router.include_router(admin.router, prefix="/admin", tags=["admin"])
+api_router.include_router(skills.router, prefix="/admin/skills-manager", tags=["skills"])
 api_router.include_router(context.router, prefix="/context", tags=["context"])
 api_router.include_router(integrations.router, prefix="/integrations", tags=["integrations"])
 api_router.include_router(webhooks.router, prefix="/webhooks", tags=["webhooks"])
@@ -57,6 +60,10 @@ api_router.include_router(browser_context.router, prefix="/browser-context", tag
 api_router.include_router(notifications.router, prefix="/notifications", tags=["notifications"])
 api_router.include_router(notification_endpoints.router, prefix="/notification-endpoints", tags=["notification-endpoints"])
 api_router.include_router(notification_preferences.router, prefix="/notification-preferences", tags=["notification-preferences"])
+# Bulk upload routes registered before the main growth router so that
+# /leads/bulk-upload and /leads/bulk-upload/template are matched before
+# the parameterised /leads/{lead_id} routes.
+api_router.include_router(growth_bulk_upload.router, prefix="/growth", tags=["growth"])
 api_router.include_router(growth.router, prefix="/growth", tags=["growth"])
 api_router.include_router(ops.router, prefix="/ops", tags=["ops"])
 api_router.include_router(agent_ping.router, prefix="/agent-ping", tags=["agent-ping"])

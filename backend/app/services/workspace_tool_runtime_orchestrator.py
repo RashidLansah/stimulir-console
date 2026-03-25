@@ -1069,6 +1069,9 @@ class WorkspaceToolRuntimeOrchestrator:
     ) -> AsyncGenerator[str, None]:
         decision = self.resolve_lane(domain=domain, context=context)
 
+        # ── Resolve skill metadata for SSE emission ─────
+        _active_skill = (context or {}).get("_active_skill")
+
         if not decision.use_sandbox:
             # ----------------------------------------------------------
             # Direct lane (non-sandbox): use streaming direct LLM as the
@@ -1080,6 +1083,9 @@ class WorkspaceToolRuntimeOrchestrator:
             # tool_intents via the prompt assembly's capability manifest.
             # ----------------------------------------------------------
             yield self._sse({"type": "phase", "phase": "analyzing"})
+            # Emit skill_activated AFTER the initial phase so it overrides the activity label
+            if _active_skill and isinstance(_active_skill, dict):
+                yield self._sse({"type": "skill_activated", **_active_skill})
             prompt = self._build_prompt(messages=messages, system_prompt=system_prompt)
             if not prompt:
                 yield self._sse({"type": "error", "error": "No prompt content provided", "error_code": "invalid_request"})
@@ -1361,6 +1367,9 @@ class WorkspaceToolRuntimeOrchestrator:
 
         # Emit an immediate user-facing progress phase while preflight checks run.
         yield self._sse({"type": "phase", "phase": "analyzing"})
+        # Emit skill_activated AFTER the initial phase so it overrides the activity label
+        if _active_skill and isinstance(_active_skill, dict):
+            yield self._sse({"type": "skill_activated", **_active_skill})
 
         try:
             tool_intents = self._extract_tool_intents(context)

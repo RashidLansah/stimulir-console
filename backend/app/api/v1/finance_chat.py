@@ -4065,6 +4065,21 @@ async def finance_chat_stream(
         persona_selection=persona_selection,
         current_user=current_user,
     )
+
+    # ── Skill matching and injection ──────────────────────────────────
+    _active_skill_meta: Optional[Dict[str, Any]] = None
+    try:
+        from app.services.skill_loader import match_and_format_skill
+        _skill_block, _active_skill_meta = await match_and_format_skill(
+            user_message=last_user_message,
+            domain="finance_ops",
+        )
+        if _skill_block:
+            chat_system_prompt = f"{chat_system_prompt}\n\n{_skill_block}"
+            logger.info("[skill] Activated: %s for message: %s", _active_skill_meta.get("skill_id"), last_user_message[:60])
+    except Exception as _skill_exc:
+        logger.debug("Skill matching failed: %s", _skill_exc)
+
     if require_artifact:
         chat_system_prompt = (
             f"{chat_system_prompt}\n\n"
@@ -4080,11 +4095,16 @@ async def finance_chat_stream(
             "</stream_delivery_contract>"
         )
 
+    # Inject skill metadata into context for SSE event emission
+    _stream_context = dict(request.context or {})
+    if _active_skill_meta:
+        _stream_context["_active_skill"] = _active_skill_meta
+
     if lane_decision.use_sandbox:
         return StreamingResponse(
             workspace_tool_runtime_orchestrator.stream_chat_turn(
                 domain="finance",
-                context=request.context,
+                context=_stream_context,
                 messages=[message.model_dump() for message in request.messages],
                 system_prompt=chat_system_prompt,
                 db=db,
@@ -4098,7 +4118,7 @@ async def finance_chat_stream(
     return StreamingResponse(
         workspace_tool_runtime_orchestrator.stream_chat_turn(
             domain="finance",
-            context={**(request.context or {}), "sandbox_enabled": False, "sandbox_mode": "off"},
+            context={**_stream_context, "sandbox_enabled": False, "sandbox_mode": "off"},
             messages=[message.model_dump() for message in request.messages],
             system_prompt=chat_system_prompt,
             db=db,

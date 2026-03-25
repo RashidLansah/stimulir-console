@@ -20,6 +20,7 @@ PyYAML>=6.0.1
 croniter>=2.0.1
 playwright>=1.40.0
 posthog>=3.0.0
+openpyxl>=3.1.2
 
 # OASIS - Multi-agent social simulation (optional)
 # Optional dependency: keep it out of the default (Docker/CI) install to avoid

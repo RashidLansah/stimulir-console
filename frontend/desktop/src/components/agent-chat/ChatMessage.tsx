@@ -28,10 +28,11 @@ import {
 import type { ChatMessage as ChatMessageType, ToolCall, ChatAttachment } from '@/lib/types/agent-chat';
 import { ThinkingBlock } from './ThinkingBlock';
 import { ExtAppCardHost } from './ExtAppCardHost';
-import { normalizeMarkdownForDisplay, parseArtifactsFromText, stripArtifactMarkupFromText } from '@/lib/artifacts/parser';
+import { normalizeMarkdownForDisplay, parseArtifactsFromText, parseInlineContentBlocks, stripArtifactMarkupFromText } from '@/lib/artifacts/parser';
 import type { ParsedArtifactPayload } from '@/lib/types/artifacts';
 import { StimulirLogo } from '@/components/brand/StimulirLogo';
 import { coalesceFinanceParsedArtifacts } from '@/lib/types/finance-artifacts';
+import { buildWidgetSrcDoc } from './InlineArtifactWidget';
 import type { RuntimeExtAppCard } from '@/lib/api/capabilities';
 
 type SyntaxHighlighterModule = {
@@ -225,6 +226,12 @@ export function ChatMessage({
     return [{ identifier: 'generated-artifact', title: 'Generated artifact', type: 'text/markdown', content: '' }];
   }, [isAssistant, isStreaming, message.activity, message.content]);
   const visibleContent = isAssistant ? stripArtifactMarkupFromText(message.content || '') : message.content;
+  // Parse interleaved text + HTML widget blocks from visible content (after artifact stripping)
+  const inlineBlocks = useMemo(
+    () => (isAssistant && visibleContent ? parseInlineContentBlocks(visibleContent, isStreaming) : []),
+    [isAssistant, visibleContent, isStreaming],
+  );
+  const hasInlineWidgets = inlineBlocks.some((b) => b.kind === 'html_widget' || b.kind === 'html_widget_loading');
   const isArtifactStreaming = isAssistant && isStreaming && /<antArtifact\b/i.test(message.content || '');
   const artifactOnlyNotice =
     isAssistant && !isStreaming && !visibleContent?.trim() && inlineArtifacts.length > 0
@@ -392,18 +399,33 @@ export function ChatMessage({
             />
           )}
 
-          {/* Message content */}
-          <div className="chat-prose prose prose-neutral max-w-none prose-headings:mb-2 prose-headings:mt-6 prose-headings:font-semibold prose-headings:tracking-tight prose-p:my-3 prose-p:leading-[1.75] prose-ul:my-3 prose-ol:my-3 prose-li:my-1 prose-li:marker:text-[hsl(var(--chat-muted,30_10%_55%))]/40 prose-strong:font-semibold prose-code:rounded-md prose-code:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] prose-code:px-1.5 prose-code:py-0.5 prose-code:text-[0.875em] prose-code:font-medium prose-code:before:content-none prose-code:after:content-none prose-pre:my-4 prose-pre:overflow-x-auto prose-pre:rounded-xl prose-pre:border prose-pre:border-[hsl(var(--chat-border,30_15%_90%))] prose-a:text-[hsl(var(--chat-accent,27_55%_63%))] prose-a:no-underline hover:prose-a:underline prose-blockquote:border-l-[hsl(var(--chat-accent,27_55%_63%))]/30">
-            {visibleContent ? (
-              <MarkdownContent content={visibleContent} />
-            ) : isArtifactStreaming ? (
-              <p className="text-sm text-[hsl(var(--chat-muted,30_10%_55%))]">Generating visual artifact...</p>
-            ) : artifactOnlyNotice ? (
-              <p className="text-sm text-[hsl(var(--chat-muted,30_10%_55%))]">{artifactOnlyNotice}</p>
-            ) : null}
-
-            {/* No inline cursor/icon here: transient activity row below communicates stream progress. */}
-          </div>
+          {/* Message content — interleaved text + inline HTML widgets */}
+          {hasInlineWidgets ? (
+            inlineBlocks.map((block, idx) =>
+              block.kind === 'text' ? (
+                <div key={`ib-text-${idx}`} className="chat-prose prose prose-neutral max-w-none prose-headings:mb-2 prose-headings:mt-6 prose-headings:font-semibold prose-headings:tracking-tight prose-p:my-3 prose-p:leading-[1.75] prose-ul:my-3 prose-ol:my-3 prose-li:my-1 prose-li:marker:text-[hsl(var(--chat-muted,30_10%_55%))]/40 prose-strong:font-semibold prose-code:rounded-md prose-code:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] prose-code:px-1.5 prose-code:py-0.5 prose-code:text-[0.875em] prose-code:font-medium prose-code:before:content-none prose-code:after:content-none prose-pre:my-4 prose-pre:overflow-x-auto prose-pre:rounded-xl prose-pre:border prose-pre:border-[hsl(var(--chat-border,30_15%_90%))] prose-a:text-[hsl(var(--chat-accent,27_55%_63%))] prose-a:no-underline hover:prose-a:underline prose-blockquote:border-l-[hsl(var(--chat-accent,27_55%_63%))]/30">
+                  <MarkdownContent content={block.content} />
+                </div>
+              ) : block.kind === 'html_widget' ? (
+                <InlineHtmlWidget key={`ib-widget-${idx}`} html={block.html} widgetIndex={idx} onSendPrompt={onSendPrompt} />
+              ) : (
+                <div key={`ib-loading-${idx}`} className="my-3 flex items-center gap-2.5 rounded-2xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] px-4 py-3.5 shadow-[var(--chat-shadow-sm)]">
+                  <div className="h-4 w-4 animate-spin rounded-full border-2 border-[hsl(var(--chat-accent,27_55%_63%))] border-t-transparent" />
+                  <span className="text-[13px] text-[hsl(var(--chat-muted,30_10%_55%))]">Rendering component...</span>
+                </div>
+              )
+            )
+          ) : (
+            <div className="chat-prose prose prose-neutral max-w-none prose-headings:mb-2 prose-headings:mt-6 prose-headings:font-semibold prose-headings:tracking-tight prose-p:my-3 prose-p:leading-[1.75] prose-ul:my-3 prose-ol:my-3 prose-li:my-1 prose-li:marker:text-[hsl(var(--chat-muted,30_10%_55%))]/40 prose-strong:font-semibold prose-code:rounded-md prose-code:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] prose-code:px-1.5 prose-code:py-0.5 prose-code:text-[0.875em] prose-code:font-medium prose-code:before:content-none prose-code:after:content-none prose-pre:my-4 prose-pre:overflow-x-auto prose-pre:rounded-xl prose-pre:border prose-pre:border-[hsl(var(--chat-border,30_15%_90%))] prose-a:text-[hsl(var(--chat-accent,27_55%_63%))] prose-a:no-underline hover:prose-a:underline prose-blockquote:border-l-[hsl(var(--chat-accent,27_55%_63%))]/30">
+              {visibleContent ? (
+                <MarkdownContent content={visibleContent} />
+              ) : isArtifactStreaming ? (
+                <p className="text-sm text-[hsl(var(--chat-muted,30_10%_55%))]">Generating visual artifact...</p>
+              ) : artifactOnlyNotice ? (
+                <p className="text-sm text-[hsl(var(--chat-muted,30_10%_55%))]">{artifactOnlyNotice}</p>
+              ) : null}
+            </div>
+          )}
 
           {/* Transient activity tracks live cursor/progress below response body */}
           {shouldRenderActivityRow && (
@@ -509,6 +531,43 @@ export function ChatMessage({
 // =============================================================================
 // SUB-COMPONENTS
 // =============================================================================
+
+/** Renders an inline HTML widget block in a sandboxed iframe with sendPrompt bridge. */
+function InlineHtmlWidget({ html, widgetIndex, onSendPrompt }: { html: string; widgetIndex: number; onSendPrompt?: (prompt: string) => void }) {
+  const iframeRef = React.useRef<HTMLIFrameElement | null>(null);
+  const widgetId = `inline-hw-${widgetIndex}`;
+  const [height, setHeight] = useState(280);
+  const srcDoc = useMemo(() => buildWidgetSrcDoc(html, 'Interactive widget', widgetId), [html, widgetId]);
+
+  useEffect(() => {
+    const handleMessage = (event: MessageEvent) => {
+      const data = event.data || {};
+      if (data.widgetId !== widgetId) return;
+      if (data.type === 'stimulir.widget.resize') {
+        const next = Number(data.height || 0);
+        if (Number.isFinite(next) && next > 80) setHeight(Math.min(Math.max(next, 180), 2000));
+      }
+      if (data.type === 'stimulir.widget.prompt' && typeof data.text === 'string' && data.text.trim()) {
+        onSendPrompt?.(data.text.trim());
+      }
+    };
+    window.addEventListener('message', handleMessage);
+    return () => window.removeEventListener('message', handleMessage);
+  }, [onSendPrompt, widgetId]);
+
+  return (
+    <div className="my-3 overflow-hidden rounded-2xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] shadow-[var(--chat-shadow-sm)]">
+      <iframe
+        ref={iframeRef}
+        title="Interactive widget"
+        srcDoc={srcDoc}
+        sandbox="allow-scripts"
+        className="block w-full border-0 bg-transparent"
+        style={{ height }}
+      />
+    </div>
+  );
+}
 
 function CollapsibleCodeBlock({
   code,

@@ -4,6 +4,11 @@ export type MessageRenderBlock =
   | { type: 'text'; content: string }
   | { type: 'artifact'; artifact: ParsedArtifactPayload };
 
+export type InlineContentBlock =
+  | { kind: 'text'; content: string }
+  | { kind: 'html_widget'; html: string }
+  | { kind: 'html_widget_loading' };
+
 const DEFAULT_TYPE: ArtifactType = 'text/markdown';
 
 function normalizeType(type?: string): ArtifactType {
@@ -634,4 +639,154 @@ export function stripArtifactMarkupFromText(text: string): string {
 
 export function toArtifactType(type?: string): ArtifactType {
   return normalizeType(type);
+}
+
+/**
+ * Split message content into interleaved text and inline HTML widget blocks.
+ *
+ * Detects substantial HTML blocks (div/svg with inline styles, 3+ tags, 200+ chars)
+ * and splits around them so each can be rendered independently:
+ * - text blocks → MarkdownContent
+ * - html_widget blocks → sandboxed iframe
+ *
+ * This is independent of the artifact pipeline — it handles raw HTML the LLM
+ * emits directly in the response stream.
+ *
+ * When `streaming` is true, incomplete HTML blocks (no matching close tag)
+ * are represented as `html_widget_loading` placeholders instead of raw text.
+ */
+export function parseInlineContentBlocks(text: string, streaming = false): InlineContentBlock[] {
+  const source = String(text || '').trim();
+  if (!source) return [];
+
+  const blocks: InlineContentBlock[] = [];
+  // Match substantial HTML blocks: starts with <div or <svg with a style attribute,
+  // balanced to the outermost closing tag of the same type.
+  // We use a greedy approach: find the opening tag, then find its matching close.
+  let remaining = source;
+
+  while (remaining.length > 0) {
+    // Find the next HTML widget opening: <div or <svg with style=
+    const openMatch = /(<(?:div|svg)\b[^>]*\bstyle\s*=\s*"[^"]*"[^>]*>)/i.exec(remaining);
+    if (!openMatch) {
+      // No more HTML widgets — rest is text
+      if (remaining.trim()) blocks.push({ kind: 'text', content: remaining.trim() });
+      break;
+    }
+
+    const openIdx = openMatch.index;
+    const tagName = /<(div|svg)\b/i.exec(openMatch[1])![1].toLowerCase();
+
+    // Push text before this HTML block
+    const before = remaining.slice(0, openIdx).trim();
+    if (before) blocks.push({ kind: 'text', content: before });
+
+    // Find the matching closing tag by counting nesting depth
+    const htmlStart = remaining.slice(openIdx);
+    const closeIdx = findMatchingCloseTag(htmlStart, tagName);
+    if (closeIdx === -1) {
+      // No matching close tag — try to find the boundary heuristically.
+      // Look for the next text paragraph after a run of HTML (a line that
+      // doesn't start with < and isn't inside a tag).
+      const heuristicEnd = findHeuristicHtmlEnd(htmlStart);
+      if (heuristicEnd > 0) {
+        // Found a boundary — split: HTML block + continue scanning remaining
+        const html = htmlStart.slice(0, heuristicEnd).trim();
+        remaining = htmlStart.slice(heuristicEnd).trim();
+        const tagCount = (html.match(/<[a-z][^>]*>/gi) || []).length;
+        if (tagCount >= 3 && html.length >= 200) {
+          blocks.push({ kind: 'html_widget', html });
+        } else if (html) {
+          blocks.push({ kind: 'text', content: html });
+        }
+        continue;
+      }
+
+      // Truly incomplete — last block in stream
+      if (streaming) {
+        blocks.push({ kind: 'html_widget_loading' });
+      } else {
+        const html = htmlStart.trim();
+        if (html.length >= 100 && (html.match(/<[a-z][^>]*>/gi) || []).length >= 3) {
+          blocks.push({ kind: 'html_widget', html });
+        } else if (html) {
+          blocks.push({ kind: 'text', content: html });
+        }
+      }
+      break;
+    }
+
+    const htmlBlock = htmlStart.slice(0, closeIdx).trim();
+    remaining = htmlStart.slice(closeIdx).trim();
+
+    // Validate it's substantial enough to be a widget (not a simple <div>text</div>)
+    const tagCount = (htmlBlock.match(/<[a-z][^>]*>/gi) || []).length;
+    if (tagCount >= 3 && htmlBlock.length >= 200) {
+      blocks.push({ kind: 'html_widget', html: htmlBlock });
+    } else {
+      // Too simple — keep as text
+      blocks.push({ kind: 'text', content: htmlBlock });
+    }
+  }
+
+  // Merge adjacent text blocks
+  const merged: InlineContentBlock[] = [];
+  for (const block of blocks) {
+    const last = merged[merged.length - 1];
+    if (block.kind === 'text' && last?.kind === 'text') {
+      last.content = `${last.content}\n\n${block.content}`;
+    } else {
+      merged.push(block);
+    }
+  }
+
+  return merged;
+}
+
+/**
+ * Heuristic boundary finder for HTML blocks without a matching close tag.
+ * Looks for a transition from HTML-heavy content to prose text (a line
+ * that doesn't start with `<` or whitespace-then-`<`, separated by a blank line).
+ */
+function findHeuristicHtmlEnd(html: string): number {
+  // Look for a blank-line boundary followed by a line starting with a letter (prose)
+  const pattern = /\n\s*\n([A-Z*-#>])/;
+  const match = pattern.exec(html);
+  if (!match || match.index === undefined) return -1;
+  // Only use this boundary if there's substantial HTML before it
+  const before = html.slice(0, match.index);
+  const tagCount = (before.match(/<[a-z][^>]*>/gi) || []).length;
+  if (tagCount < 3 || before.length < 150) return -1;
+  return match.index;
+}
+
+/** Find the end index (after closing tag) of a balanced HTML tag. */
+function findMatchingCloseTag(html: string, tagName: string): number {
+  const openRe = new RegExp(`<${tagName}\\b`, 'gi');
+  const closeRe = new RegExp(`</${tagName}\\s*>`, 'gi');
+  let depth = 0;
+  let pos = 0;
+
+  while (pos < html.length) {
+    openRe.lastIndex = pos;
+    closeRe.lastIndex = pos;
+    const nextOpen = openRe.exec(html);
+    const nextClose = closeRe.exec(html);
+
+    if (!nextClose) return -1; // No closing tag found
+
+    if (nextOpen && nextOpen.index < nextClose.index) {
+      // Found another opening tag before the next close
+      depth++;
+      pos = nextOpen.index + nextOpen[0].length;
+    } else {
+      // Found a closing tag
+      depth--;
+      if (depth <= 0) {
+        return nextClose.index + nextClose[0].length;
+      }
+      pos = nextClose.index + nextClose[0].length;
+    }
+  }
+  return -1;
 }

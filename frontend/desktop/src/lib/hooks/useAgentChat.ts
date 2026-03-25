@@ -1261,6 +1261,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
       let accumulatedReasoning = '';
       let currentPhase = '';
       let currentActivityLabel = '';
+      let activeSkillLabel = '';
       let latestStreamTraceId = '';
       let latestStreamErrorMessage = '';
       let streamingArtifact: {
@@ -2144,6 +2145,20 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                   };
                 }));
               };
+
+              if (eventType === 'skill_activated') {
+                const skillName = String(event.skill_name || event.skill_id || '').trim();
+                if (skillName) {
+                  activeSkillLabel = skillName;
+                  currentActivityLabel = skillName;
+                  const nowIso = new Date().toISOString();
+                  setMessages(prev => prev.map(msg =>
+                    msg.id === assistantMsgId
+                      ? { ...msg, activity: skillName, activityStartedAt: nowIso }
+                      : msg
+                  ));
+                }
+              }
 
               if (eventType === 'phase') {
                 currentPhase = phaseText || currentPhase;

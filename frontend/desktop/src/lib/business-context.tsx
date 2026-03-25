@@ -96,7 +96,7 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
       return null;
     }
   });
-  const { user } = useAuth();
+  const { user, session } = useAuth();
   const userId = String(user?.id || '').trim();
   const profilesRef = useRef<BusinessProfile[]>([]);
   const emptyStatePromptsRef = useRef<OpsEmptyStatePrompt[]>([]);
@@ -254,6 +254,21 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     setRuntimeBusinessProfileId(activeProfile?.id || null);
   }, [activeProfile?.id]);
+
+  // Connect memory link tunnel when profile is selected (desktop only)
+  useEffect(() => {
+    const electron = (window as any).electron;
+    if (!electron?.memoryLink || !activeProfile?.id || !session?.access_token) return;
+    const apiBaseUrl = import.meta.env.VITE_API_URL || 'http://localhost:8000';
+    electron.memoryLink.connect({
+      apiBaseUrl,
+      token: session.access_token,
+      businessProfileId: activeProfile.id,
+    }).then((r: any) => {
+      if (r?.success) console.log('[memory-link] Tunnel connected for', activeProfile.id);
+    }).catch(() => {});
+    return () => { electron.memoryLink.disconnect().catch(() => {}); };
+  }, [activeProfile?.id, session?.access_token]);
 
   useEffect(() => {
     const userId = String(user?.id || '').trim() || null;

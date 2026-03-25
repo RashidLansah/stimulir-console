@@ -40,6 +40,7 @@ import {
   BarChart3,
   Bot,
   Banknote,
+  Zap,
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { cn } from '@/lib/utils';
@@ -60,7 +61,7 @@ import {
   isCommunicationProvider,
 } from '@/lib/integrations/communication';
 import { resolveBackToAppPath } from '@/lib/navigation/continuity';
-import { PromptsManager, TracesViewer } from '@/components/admin';
+import { PromptsManager, SkillsManager, TracesViewer } from '@/components/admin';
 import { SignupRequests } from '@/pages/admin/SignupRequests';
 import { ConsoleUsers } from '@/pages/admin/ConsoleUsers';
 import { AdminBillingPage } from '@/pages/admin/AdminBilling';
@@ -548,7 +549,7 @@ function withPlatformAiScopeFallback(
 // Cache keys for sessionStorage
 const CACHE_KEY_STATS = 'overlord_stats_cache';
 const CACHE_KEY_BUSINESSES = 'overlord_businesses_cache';
-const ADMIN_TABS = ['businesses', 'users', 'ai-workspaces', 'integrations', 'workers', 'billing', 'prompts', 'traces', 'growth'] as const;
+const ADMIN_TABS = ['businesses', 'users', 'ai-workspaces', 'integrations', 'workers', 'billing', 'prompts', 'skills', 'traces', 'growth'] as const;
 type AdminTab = typeof ADMIN_TABS[number];
 
 export function AdminDashboard() {
@@ -2070,6 +2071,18 @@ export function AdminDashboard() {
               Prompts
             </button>
             <button
+              onClick={() => navigate('/admin/skills')}
+              className={cn(
+                "px-4 py-2 text-sm font-medium border-b-2 transition-colors",
+                activeTab === 'skills'
+                  ? "border-primary text-primary"
+                  : "border-transparent text-muted-foreground hover:text-foreground"
+              )}
+            >
+              <Zap className="w-4 h-4 inline-block mr-2" />
+              Skills
+            </button>
+            <button
               onClick={() => navigate('/admin/traces')}
               className={cn(
                 "px-4 py-2 text-sm font-medium border-b-2 transition-colors",
@@ -3155,6 +3168,10 @@ export function AdminDashboard() {
 
         {activeTab === 'prompts' && (
           <PromptsManager />
+        )}
+
+        {activeTab === 'skills' && (
+          <SkillsManager />
         )}
 
         {activeTab === 'traces' && (

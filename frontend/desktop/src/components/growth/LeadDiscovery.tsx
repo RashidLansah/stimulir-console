@@ -15,9 +15,11 @@ import {
   Pencil,
   Trash2,
   Save,
+  Upload,
 } from 'lucide-react';
 import { LeadCard } from './LeadCard';
 import { LeadSidePanel } from './LeadSidePanel';
+import { BulkUploadDialog } from './BulkUploadDialog';
 import { useToast } from '@/components/ui/toaster';
 import { useAppDialog } from '@/components/ui/app-dialog';
 import { useBusiness } from '@/lib/business-context';
@@ -49,6 +51,7 @@ export function LeadDiscovery({ onSelectLead, compact = false }: LeadDiscoveryPr
   const [leadArtifactCounts, setLeadArtifactCounts] = useState<Record<string, number>>({});
   const [editingICP, setEditingICP] = useState<GrowthICP | null>(null);
   const [savingICP, setSavingICP] = useState(false);
+  const [showBulkUpload, setShowBulkUpload] = useState(false);
   const { addToast } = useToast();
   const { confirm } = useAppDialog();
 
@@ -409,6 +412,16 @@ export function LeadDiscovery({ onSelectLead, compact = false }: LeadDiscoveryPr
           </p>
         </div>
         <div className="flex items-center gap-2">
+          <button
+            onClick={() => setShowBulkUpload(true)}
+            className={cn(
+              "flex items-center gap-2 border border-border rounded-lg font-medium hover:bg-secondary transition-colors",
+              compact ? "px-3 py-1.5 text-sm" : "px-4 py-2"
+            )}
+          >
+            <Upload className="w-4 h-4" />
+            Upload CSV
+          </button>
           <button
             onClick={() => setShowLeadForm(true)}
             className={cn(
@@ -1018,6 +1031,14 @@ export function LeadDiscovery({ onSelectLead, compact = false }: LeadDiscoveryPr
           </div>
         </>
       )}
+
+      {/* Bulk Upload Dialog */}
+      <BulkUploadDialog
+        isOpen={showBulkUpload}
+        onClose={() => setShowBulkUpload(false)}
+        onSuccess={() => fetchLeads()}
+        icps={icps}
+      />
     </div>
   );
 }

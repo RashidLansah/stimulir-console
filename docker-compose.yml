@@ -29,7 +29,7 @@ services:
 
   # HybrIE - Primary inference layer
   hybrie:
-    image: ghcr.io/tosi-n/hybrie-server:${HYBRIE_SERVER_IMAGE_TAG:-0.1.5}
+    image: ghcr.io/tosi-n/hybrie-server:${HYBRIE_SERVER_IMAGE_TAG:-0.1.6}
     platform: linux/amd64
     environment:
       - RUST_LOG=info

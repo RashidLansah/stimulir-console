@@ -847,6 +847,34 @@ export const leadsApi = {
     });
     return (response.result.data?.result || { success: true }) as { success: boolean; message: string };
   },
+
+  bulkUpload: async (
+    file: File,
+    options?: { icp_id?: string; default_stage?: string },
+  ): Promise<{ created: number; skipped: number; duplicates: number; errors: Array<{ row?: number; error: string }> }> => {
+    const formData = new FormData();
+    formData.append('file', file);
+    if (options?.icp_id) formData.append('icp_id', options.icp_id);
+    if (options?.default_stage) formData.append('stage', options.default_stage);
+    const res = await apiClient.post(`${GROWTH_BASE}/leads/bulk-upload`, formData, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+    });
+    return res.data;
+  },
+
+  downloadTemplate: async (): Promise<void> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/leads/bulk-upload/template`, {
+      responseType: 'blob',
+    });
+    const url = window.URL.createObjectURL(new Blob([res.data]));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'lead_upload_template.csv';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.URL.revokeObjectURL(url);
+  },
 };
 
 // =============================================================================

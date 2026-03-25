@@ -271,6 +271,27 @@ jobs:
           require_secret_version "${REPO_PREFIX}/backend/hybrie"
           require_secret_version "${REPO_PREFIX}/backend/growth"
           require_secret_version "${REPO_PREFIX}/backend/notification"
+          require_secret_version "${REPO_PREFIX}/execution-engine/chat-adapters"
+
+          require_secret_key() {
+            local secret_name="$1"
+            local key_name="$2"
+            if ! aws secretsmanager get-secret-value \
+              --region "${AWS_REGION}" \
+              --secret-id "${secret_name}" \
+              --query 'SecretString' \
+              --output text | jq -e --arg key_name "${key_name}" 'fromjson | has($key_name)' >/dev/null; then
+              echo "Missing required key ${key_name} in secret: ${secret_name}"
+              exit 1
+            fi
+            echo "OK: ${secret_name} contains ${key_name}"
+          }
+
+          CHAT_ADAPTERS_SECRET="${REPO_PREFIX}/execution-engine/chat-adapters"
+          require_secret_key "${CHAT_ADAPTERS_SECRET}" "SLACK_CLIENT_ID"
+          require_secret_key "${CHAT_ADAPTERS_SECRET}" "SLACK_CLIENT_SECRET"
+          require_secret_key "${CHAT_ADAPTERS_SECRET}" "SLACK_SIGNING_SECRET"
+          require_secret_key "${CHAT_ADAPTERS_SECRET}" "SLACK_BOT_TOKEN"
 
       - name: Roll ECS services to immutable image tag
         run: |

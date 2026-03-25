@@ -138,6 +138,7 @@ export interface ChatMessage {
   traceId?: string;
   activity?: string;
   activityStartedAt?: string;
+  skillName?: string;
 }
 
 // =============================================================================
