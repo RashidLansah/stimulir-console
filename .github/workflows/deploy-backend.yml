@@ -280,7 +280,12 @@ jobs:
               --region "${AWS_REGION}" \
               --secret-id "${secret_name}" \
               --query 'SecretString' \
-              --output text | jq -e --arg key_name "${key_name}" 'fromjson | has($key_name)' >/dev/null; then
+              --output text | jq -e --arg key_name "${key_name}" '
+                (if type == "string" then (try fromjson catch .) else . end) as $secret
+                | ($secret | type) == "object"
+                | if . then $secret else empty end
+                | has($key_name)
+              ' >/dev/null; then
               echo "Missing required key ${key_name} in secret: ${secret_name}"
               exit 1
             fi
