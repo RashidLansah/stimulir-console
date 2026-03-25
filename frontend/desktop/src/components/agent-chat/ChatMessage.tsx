@@ -226,10 +226,19 @@ export function ChatMessage({
     return [{ identifier: 'generated-artifact', title: 'Generated artifact', type: 'text/markdown', content: '' }];
   }, [isAssistant, isStreaming, message.activity, message.content]);
   const visibleContent = isAssistant ? stripArtifactMarkupFromText(message.content || '') : message.content;
-  // Parse interleaved text + HTML widget blocks from visible content (after artifact stripping)
+  // Parse inline blocks from the RAW content (before artifact stripping) so we catch
+  // HTML widgets even if the backend wrapped them in antArtifact tags.
+  // Strip antArtifact tag markers but keep the HTML content inside them for inline parsing.
+  const rawForInlineParse = useMemo(() => {
+    if (!isAssistant) return message.content || '';
+    return (message.content || '')
+      .replace(/<\/?antArtifact[^>]*>/gi, '')
+      .replace(/(?<![<])antArtifact[^>]*>/gi, '')
+      .trim();
+  }, [isAssistant, message.content]);
   const inlineBlocks = useMemo(
-    () => (isAssistant && visibleContent ? parseInlineContentBlocks(visibleContent, isStreaming) : []),
-    [isAssistant, visibleContent, isStreaming],
+    () => (isAssistant && rawForInlineParse ? parseInlineContentBlocks(rawForInlineParse, isStreaming) : []),
+    [isAssistant, rawForInlineParse, isStreaming],
   );
   const hasInlineWidgets = inlineBlocks.some((b) => b.kind === 'html_widget' || b.kind === 'html_widget_loading');
   const isArtifactStreaming = isAssistant && isStreaming && /<antArtifact\b/i.test(message.content || '');
@@ -536,7 +545,7 @@ export function ChatMessage({
 function InlineHtmlWidget({ html, widgetIndex, onSendPrompt }: { html: string; widgetIndex: number; onSendPrompt?: (prompt: string) => void }) {
   const iframeRef = React.useRef<HTMLIFrameElement | null>(null);
   const widgetId = `inline-hw-${widgetIndex}`;
-  const [height, setHeight] = useState(280);
+  const [height, setHeight] = useState(0);
   const srcDoc = useMemo(() => buildWidgetSrcDoc(html, 'Interactive widget', widgetId), [html, widgetId]);
 
   useEffect(() => {
@@ -545,7 +554,7 @@ function InlineHtmlWidget({ html, widgetIndex, onSendPrompt }: { html: string; w
       if (data.widgetId !== widgetId) return;
       if (data.type === 'stimulir.widget.resize') {
         const next = Number(data.height || 0);
-        if (Number.isFinite(next) && next > 80) setHeight(Math.min(Math.max(next, 180), 2000));
+        if (Number.isFinite(next) && next > 20) setHeight(Math.min(next + 4, 2000));
       }
       if (data.type === 'stimulir.widget.prompt' && typeof data.text === 'string' && data.text.trim()) {
         onSendPrompt?.(data.text.trim());

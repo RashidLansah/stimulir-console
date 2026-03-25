@@ -19,3 +19,21 @@
     - Widgets may call `sendPrompt('...')` from click handlers to continue the conversation.
     - Use widgets for diagrams, comparisons, flow maps, state machines, architecture views, or interactive explainers.
     - Do not emit a widget when plain prose is clearly better.
+    - STREAMING FORMAT: Always separate each HTML widget from prose with blank lines. This enables progressive rendering — the first widget renders while the second is still generating:
+      ```
+      Prose paragraph.
+
+      <div style="...">widget 1</div>
+
+      More prose.
+
+      <div style="...">widget 2</div>
+
+      Final prose.
+      ```
+
+    CRITICAL — Inline widgets vs artifacts:
+    - When a skill is active (e.g. finance_close_tracker), emit HTML widgets as RAW HTML directly in the chat response text — between prose paragraphs. Do NOT wrap them in <antArtifact> tags.
+    - <antArtifact> tags are ONLY for document artifacts (reports, plans, checklists) that open in the artifact pane.
+    - Inline HTML widgets render automatically in sandboxed iframes when placed directly in the response. Wrapping them in antArtifact breaks this — the widget ends up in the artifact pane instead of inline.
+    - Rule of thumb: if the HTML has `sendPrompt()` buttons or is interactive, it is an inline widget — never antArtifact. If it's a static report for download/export, it is an artifact — use antArtifact.

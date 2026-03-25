@@ -436,17 +436,25 @@ class WorkspaceToolRuntimeOrchestrator:
             return "", []
 
         artifacts = extract_artifacts_from_text(raw_content)
+        # Filter out artifacts that contain sendPrompt — these are inline widgets, not document artifacts
+        artifacts = [a for a in artifacts if "sendPrompt(" not in str(a.get("content") or "")]
         if not artifacts:
-            wrapped_html = wrap_bare_html_as_artifact(
-                raw_content,
-                title="Generated artifact",
-                preferred_type="text/html",
-            )
-            if wrapped_html:
-                visible_text, html_artifact = wrapped_html
-                artifacts = [html_artifact]
+            # Skip artifact wrapping for interactive inline widgets (they have sendPrompt calls).
+            # These render inline in the chat via the frontend's InlineHtmlWidget, not in the artifact pane.
+            has_inline_widgets = "sendPrompt(" in raw_content
+            if has_inline_widgets:
+                visible_text = raw_content.strip()
             else:
-                visible_text = strip_artifact_markup_for_stream(raw_content).strip()
+                wrapped_html = wrap_bare_html_as_artifact(
+                    raw_content,
+                    title="Generated artifact",
+                    preferred_type="text/html",
+                )
+                if wrapped_html:
+                    visible_text, html_artifact = wrapped_html
+                    artifacts = [html_artifact]
+                else:
+                    visible_text = strip_artifact_markup_for_stream(raw_content).strip()
         else:
             visible_text = strip_artifact_markup_for_stream(raw_content).strip()
 

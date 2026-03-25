@@ -8,6 +8,17 @@ vi.mock('@/lib/auth/auth-context', () => ({
   useAuth: () => ({ session: null }),
 }));
 
+vi.mock('@/lib/business-context', () => ({
+  useBusiness: () => ({
+    activeProfile: null,
+    profiles: [],
+    emptyStatePrompts: [],
+    loading: false,
+    setActiveProfile: vi.fn(),
+    refreshProfiles: vi.fn(),
+  }),
+}));
+
 vi.mock('../growth/InsightsPanel', () => ({
   InsightsPanel: () => <div data-testid="growth-insights-panel" />,
 }));

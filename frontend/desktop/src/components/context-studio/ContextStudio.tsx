@@ -3364,6 +3364,16 @@ export function ContextStudio({
     }
   };
 
+  // Callback for inline widget sendPrompt() bridge — sends the prompt text as a new message
+  const handleWidgetPrompt = useCallback(async (prompt: string) => {
+    if (!prompt.trim() || isStreaming) return;
+    try {
+      await sendContextPrompt(prompt.trim());
+    } catch (err) {
+      console.error('[ContextStudio] widget sendPrompt failed:', err);
+    }
+  }, [sendContextPrompt, isStreaming]);
+
   useEffect(() => {
     if (!chat.initialPrompt) return;
     if (!chat.autoSendInitialPrompt) return;
@@ -3624,6 +3634,7 @@ export function ContextStudio({
             userInitials={userInitials}
             assistantAvatar="logo"
             onOpenArtifact={(payload) => handleInlineOpenArtifact(payload, msg.id)}
+            onSendPrompt={handleWidgetPrompt}
             extAppCards={msg.role === 'assistant' && index === renderMessages.length - 1 ? extAppCards : undefined}
           />
           {voiceAgentState.pendingConfirmation && index === latestAssistantDisplayIndex ? (

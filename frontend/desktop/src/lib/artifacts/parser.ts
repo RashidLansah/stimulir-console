@@ -427,7 +427,12 @@ function splitFusedMarkdownSections(lines: string[]): string[] {
 // Keeps content mostly intact while repairing a known provider failure mode where
 // an entire markdown table is collapsed onto one line.
 export function normalizeMarkdownForDisplay(content: string): string {
-  const normalized = String(content || '').replace(/\r\n/g, '\n');
+  const normalized = String(content || '')
+    .replace(/\r\n/g, '\n')
+    // Strip orphan tool_intents JSON code fences that leak into visible text
+    .replace(/```(?:json)?\s*\n?\s*\{\s*"tool_intents"\s*:[\s\S]*?\}\s*\n?\s*```/gi, '')
+    // Also strip bare tool_intents JSON (without code fences)
+    .replace(/\{\s*"tool_intents"\s*:\s*\[[\s\S]*?\]\s*\}/g, '');
   if (!normalized.trim()) return '';
   const financeHeading =
     '(?:Situation|Stance|Business Stake|Confidence(?: Reason)?|Next (?:Action|Move)|Decision|Bottom Line)';
@@ -681,27 +686,29 @@ export function parseInlineContentBlocks(text: string, streaming = false): Inlin
     const before = remaining.slice(0, openIdx).trim();
     if (before) blocks.push({ kind: 'text', content: before });
 
-    // Find the matching closing tag by counting nesting depth
+    // Find the end of this HTML block using two strategies:
+    // 1. Heuristic boundary: blank line followed by prose (most reliable during streaming)
+    // 2. Balanced tag matching: count open/close tags (fallback)
     const htmlStart = remaining.slice(openIdx);
-    const closeIdx = findMatchingCloseTag(htmlStart, tagName);
-    if (closeIdx === -1) {
-      // No matching close tag — try to find the boundary heuristically.
-      // Look for the next text paragraph after a run of HTML (a line that
-      // doesn't start with < and isn't inside a tag).
-      const heuristicEnd = findHeuristicHtmlEnd(htmlStart);
-      if (heuristicEnd > 0) {
-        // Found a boundary — split: HTML block + continue scanning remaining
-        const html = htmlStart.slice(0, heuristicEnd).trim();
-        remaining = htmlStart.slice(heuristicEnd).trim();
-        const tagCount = (html.match(/<[a-z][^>]*>/gi) || []).length;
-        if (tagCount >= 3 && html.length >= 200) {
-          blocks.push({ kind: 'html_widget', html });
-        } else if (html) {
-          blocks.push({ kind: 'text', content: html });
-        }
-        continue;
-      }
 
+    // Try heuristic first — finds where HTML transitions back to prose text
+    const heuristicEnd = findHeuristicHtmlEnd(htmlStart);
+    // Then try balanced tag matching
+    const balancedEnd = findMatchingCloseTag(htmlStart, tagName);
+
+    // Pick the best boundary: prefer heuristic (works during streaming),
+    // fall back to balanced tags, otherwise the block is incomplete
+    let endIdx = -1;
+    if (heuristicEnd > 0 && balancedEnd > 0) {
+      // Both found — use whichever is shorter (tighter boundary)
+      endIdx = Math.min(heuristicEnd, balancedEnd);
+    } else if (balancedEnd > 0) {
+      endIdx = balancedEnd;
+    } else if (heuristicEnd > 0) {
+      endIdx = heuristicEnd;
+    }
+
+    if (endIdx === -1) {
       // Truly incomplete — last block in stream
       if (streaming) {
         blocks.push({ kind: 'html_widget_loading' });
@@ -716,15 +723,14 @@ export function parseInlineContentBlocks(text: string, streaming = false): Inlin
       break;
     }
 
-    const htmlBlock = htmlStart.slice(0, closeIdx).trim();
-    remaining = htmlStart.slice(closeIdx).trim();
+    const htmlBlock = htmlStart.slice(0, endIdx).trim();
+    remaining = htmlStart.slice(endIdx).trim();
 
-    // Validate it's substantial enough to be a widget (not a simple <div>text</div>)
+    // Validate it's substantial enough to be a widget
     const tagCount = (htmlBlock.match(/<[a-z][^>]*>/gi) || []).length;
     if (tagCount >= 3 && htmlBlock.length >= 200) {
       blocks.push({ kind: 'html_widget', html: htmlBlock });
     } else {
-      // Too simple — keep as text
       blocks.push({ kind: 'text', content: htmlBlock });
     }
   }
@@ -740,6 +746,38 @@ export function parseInlineContentBlocks(text: string, streaming = false): Inlin
     }
   }
 
+  // During streaming: if the last text block ends with partial HTML that looks like
+  // the start of a widget (e.g. `<div style="...` without closing `>`), strip it
+  // and add a loading placeholder so the user doesn't see raw HTML code.
+  if (streaming && merged.length > 0) {
+    const last = merged[merged.length - 1];
+    if (last.kind === 'text') {
+      // Check for trailing partial HTML tag or substantial HTML fragment
+      const trailingHtml = /<(?:div|svg)\b[^>]*(?:style\s*=\s*"[^"]*)?$/i.exec(last.content);
+      if (trailingHtml) {
+        last.content = last.content.slice(0, trailingHtml.index).trim();
+        if (!last.content) merged.pop();
+        merged.push({ kind: 'html_widget_loading' });
+      } else {
+        // Also catch when partial HTML has started accumulating (open tags without closes)
+        const tail = last.content.slice(-300);
+        const openTags = (tail.match(/<(?:div|svg)\b[^>]*>/gi) || []).length;
+        const closeTags = (tail.match(/<\/(?:div|svg)\s*>/gi) || []).length;
+        if (openTags > closeTags && openTags >= 2) {
+          // Strip from the first unmatched open tag
+          const firstOpen = last.content.lastIndexOf('<div style=');
+          const altOpen = last.content.lastIndexOf('<svg ');
+          const cutPoint = Math.max(firstOpen, altOpen);
+          if (cutPoint > 0) {
+            last.content = last.content.slice(0, cutPoint).trim();
+            if (!last.content) merged.pop();
+            merged.push({ kind: 'html_widget_loading' });
+          }
+        }
+      }
+    }
+  }
+
   return merged;
 }
 
@@ -749,15 +787,36 @@ export function parseInlineContentBlocks(text: string, streaming = false): Inlin
  * that doesn't start with `<` or whitespace-then-`<`, separated by a blank line).
  */
 function findHeuristicHtmlEnd(html: string): number {
-  // Look for a blank-line boundary followed by a line starting with a letter (prose)
-  const pattern = /\n\s*\n([A-Z*#>-])/;
-  const match = pattern.exec(html);
-  if (!match || match.index === undefined) return -1;
-  // Only use this boundary if there's substantial HTML before it
-  const before = html.slice(0, match.index);
-  const tagCount = (before.match(/<[a-z][^>]*>/gi) || []).length;
-  if (tagCount < 3 || before.length < 150) return -1;
-  return match.index;
+  // Strategy 1: Look for a closing </div> or </svg> followed by text content
+  // This catches the transition from widget HTML back to prose regardless of blank lines.
+  const closeFollowedByText = /<\/(?:div|svg)\s*>\s*\n+\s*([A-Za-z*#>\-\d"'])/g;
+  let bestEnd = -1;
+  let match: RegExpExecArray | null;
+  while ((match = closeFollowedByText.exec(html)) !== null) {
+    // Check if there's substantial HTML before this point
+    const before = html.slice(0, match.index + match[0].length - 1);
+    const tagCount = (before.match(/<[a-z][^>]*>/gi) || []).length;
+    if (tagCount >= 3 && before.length >= 100) {
+      // End right after the closing tag, before the text starts
+      const closeTagEnd = html.indexOf('>', match.index) + 1;
+      if (closeTagEnd > 0) {
+        bestEnd = closeTagEnd;
+        break; // Use the first valid boundary
+      }
+    }
+  }
+  if (bestEnd > 0) return bestEnd;
+
+  // Strategy 2: Blank line followed by prose (original heuristic)
+  const blankLinePattern = /\n\s*\n([A-Za-z*#>\-\d])/;
+  const blankMatch = blankLinePattern.exec(html);
+  if (blankMatch && blankMatch.index !== undefined) {
+    const before = html.slice(0, blankMatch.index);
+    const tagCount = (before.match(/<[a-z][^>]*>/gi) || []).length;
+    if (tagCount >= 3 && before.length >= 100) return blankMatch.index;
+  }
+
+  return -1;
 }
 
 /** Find the end index (after closing tag) of a balanced HTML tag. */

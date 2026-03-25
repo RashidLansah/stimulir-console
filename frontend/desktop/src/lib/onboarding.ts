@@ -122,10 +122,9 @@ export function resolveAppAccessPhase(input: {
   const hasPlan = hasCompletedPlanOnboarding(user) || hasCompletedFreeTierBootstrap(user) || !user.signup_requested_at;
   const hasSetupDomain = hasExplicitDefaultOpsDomain(user);
   const completedSetup = hasCompletedSetupCheckpoint(user);
-  const hasGoal = Boolean(getOnboardingGoal(user));
-  const legacyReady = hasNonDraftBusinessProfile(profiles) && hasPlan && hasGoal;
+  const legacyReady = hasNonDraftBusinessProfile(profiles) && hasPlan;
 
-  if (legacyReady || (hasAnyProfile && hasPlan && hasGoal && hasSetupDomain && completedSetup)) {
+  if (legacyReady || (hasAnyProfile && hasPlan && hasSetupDomain && completedSetup)) {
     return 'ready';
   }
 

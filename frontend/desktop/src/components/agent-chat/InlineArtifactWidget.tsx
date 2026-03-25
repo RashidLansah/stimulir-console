@@ -53,7 +53,8 @@ export function buildWidgetSrcDoc(content: string, title: string, widgetId: stri
       html, body { margin: 0; padding: 0; background: transparent; color: var(--color-text-primary); font-family: var(--font-sans); }
       body { width: 100%; overflow: hidden; }
       .widget-root { width: 100%; }
-      svg { width: 100%; height: auto; display: block; }
+      svg:not([width]) { width: 100%; height: auto; display: block; }
+      input[type="checkbox"] { margin: 0; }
       .t { font: 14px var(--font-sans); fill: var(--color-text-primary); }
       .ts { font: 12px var(--font-sans); fill: var(--color-text-secondary); }
       .th { font: 500 14px var(--font-sans); fill: var(--color-text-primary); }
@@ -76,6 +77,19 @@ export function buildWidgetSrcDoc(content: string, title: string, widgetId: stri
     <script>
       window.sendPrompt = function(text) {
         parent.postMessage({ type: 'stimulir.widget.prompt', widgetId: '${widgetId}', text: String(text || '') }, '*');
+        // Visual feedback: find the button that triggered this and show confirmed state
+        try {
+          const btn = document.activeElement;
+          if (btn && btn.tagName === 'BUTTON') {
+            const original = btn.textContent;
+            btn.textContent = 'Sent ✓';
+            btn.style.opacity = '0.6';
+            btn.style.pointerEvents = 'none';
+            btn.style.background = '${accent}';
+            btn.style.color = '#fff';
+            btn.style.borderColor = '${accent}';
+          }
+        } catch(e) {}
       };
       const emitHeight = () => {
         const height = Math.max(document.body.scrollHeight, document.documentElement.scrollHeight, 120);

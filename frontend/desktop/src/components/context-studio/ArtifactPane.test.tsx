@@ -537,9 +537,9 @@ describe('ArtifactPane', () => {
         />
       );
       fireEvent.click(screen.getByRole('button', { name: 'Download artifact' }));
-      const docx = screen.getByRole('button', { name: /Download as \.docx/ });
+      const doc = screen.getByRole('button', { name: /Download as \.doc\b/ });
       const pdf = screen.getByRole('button', { name: /Download as \.pdf/ });
-      expect(docx.getAttribute('disabled')).not.toBeNull();
+      expect(doc.getAttribute('disabled')).not.toBeNull();
       expect(pdf.getAttribute('disabled')).not.toBeNull();
     });
 
