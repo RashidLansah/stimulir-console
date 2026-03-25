@@ -750,7 +750,7 @@ export function parseInlineContentBlocks(text: string, streaming = false): Inlin
  */
 function findHeuristicHtmlEnd(html: string): number {
   // Look for a blank-line boundary followed by a line starting with a letter (prose)
-  const pattern = /\n\s*\n([A-Z*-#>])/;
+  const pattern = /\n\s*\n([A-Z*#>-])/;
   const match = pattern.exec(html);
   if (!match || match.index === undefined) return -1;
   // Only use this boundary if there's substantial HTML before it
