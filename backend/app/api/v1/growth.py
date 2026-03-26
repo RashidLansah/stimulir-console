@@ -8501,15 +8501,33 @@ async def chat_completion_stream(
             "</artifact_generation_phase>"
         )
 
+    # ── Skill matching and injection ──────────────────────────────────
+    _active_skill_meta: Optional[dict] = None
+    try:
+        from app.services.skill_loader import match_and_format_skill
+        _skill_block, _active_skill_meta = await match_and_format_skill(
+            user_message=last_user_message,
+            domain="growth_ops",
+        )
+        if _skill_block:
+            chat_system_prompt = f"{chat_system_prompt}\n\n{_skill_block}"
+            logger.info("[skill] Activated: %s for message: %s", _active_skill_meta.get("skill_id") if _active_skill_meta else "?", last_user_message[:60])
+    except Exception as _skill_exc:
+        logger.debug("Skill matching failed: %s", _skill_exc)
+
+    _stream_context = dict(billing_context)
+    if _active_skill_meta:
+        _stream_context["_active_skill"] = _active_skill_meta
+
     lane_decision = workspace_tool_runtime_orchestrator.resolve_lane(
         domain="growth",
-        context=billing_context,
+        context=_stream_context,
     )
     if lane_decision.use_sandbox:
         return StreamingResponse(
             workspace_tool_runtime_orchestrator.stream_chat_turn(
                 domain="growth",
-                context=billing_context,
+                context=_stream_context,
                 messages=[message.model_dump() for message in request.messages],
                 system_prompt=chat_system_prompt,
                 db=db,
@@ -8523,7 +8541,7 @@ async def chat_completion_stream(
     return StreamingResponse(
         workspace_tool_runtime_orchestrator.stream_chat_turn(
             domain="growth",
-            context={**(billing_context or {}), "sandbox_enabled": False, "sandbox_mode": "off"},
+            context={**(_stream_context or {}), "sandbox_enabled": False, "sandbox_mode": "off"},
             messages=[message.model_dump() for message in request.messages],
             system_prompt=chat_system_prompt,
             db=db,

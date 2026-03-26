@@ -1465,8 +1465,9 @@ class WorkspaceToolRuntimeOrchestrator:
                                 _args = _intent.get("args") or {}
                                 try:
                                     _defn = get_capability_definition(_key)
-                                    # Only execute action/ui capabilities — queries are pre-fetched
-                                    if _defn.kind not in ("action", "ui"):
+                                    # Execute action/ui capabilities and query capabilities
+                                    # that return ext-app cards (e.g. search_growth_signals).
+                                    if _defn.kind not in ("action", "ui") and not _defn.ext_app_supported:
                                         continue
 
                                     yield self._sse({

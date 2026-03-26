@@ -148,19 +148,19 @@ DEFAULT_EMPTY_STATE_PROMPTS: dict[str, list[dict[str, str]]] = {
     ],
     "growth": [
         {
-            "key": "weekly-signals",
-            "label": "Weekly signals",
-            "prompt": "Summarize the signals that came in this week and call out anything important.",
+            "key": "search-signals",
+            "label": "Search signals",
+            "prompt": "Show me the latest demand signals and flag the ones worth qualifying.",
         },
         {
-            "key": "pipeline-board",
-            "label": "Pipeline board",
-            "prompt": "Show me the pipeline board and point out the items that need attention first.",
+            "key": "pipeline-status",
+            "label": "Pipeline status",
+            "prompt": "What's the status of my growth pipeline? How many signals, qualified leads, and active conversations?",
         },
         {
-            "key": "demand-radar",
-            "label": "Demand radar",
-            "prompt": "Run a demand radar scan and show the strongest themes you find.",
+            "key": "find-prospects",
+            "label": "Find prospects",
+            "prompt": "Find me high-urgency signals that look like buying intent — prioritize the ones with company names.",
         },
     ],
     "engineering": [

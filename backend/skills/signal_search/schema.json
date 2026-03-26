@@ -1,0 +1,18 @@
+{
+  "id": "signal_search",
+  "name": "Signal Search & Triage",
+  "domain": "growth_ops",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "find signals", "search signals", "find companies", "search for",
+    "look for signals", "signal search", "find leads", "discover",
+    "what signals", "any new signals", "triage signals",
+    "qualify signals", "show me signals", "signal pipeline",
+    "find me", "search for companies", "look for prospects",
+    "what's in the pipeline", "pipeline status", "growth signals",
+    "demand signals", "buying signals", "intent signals"
+  ],
+  "output_format": "tool_intents",
+  "requires_data": ["growth_signals", "growth_pipeline"],
+  "inline": false
+}

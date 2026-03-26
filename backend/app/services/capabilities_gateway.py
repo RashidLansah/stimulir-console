@@ -731,44 +731,8 @@ CAPABILITY_REGISTRY: dict[str, CapabilityDefinition] = {
         ),
         output_schema=_object_schema({"signal": {"type": "object"}}, required=("signal",)),
     ),
-    "qualify_growth_signal": CapabilityDefinition(
-        key="qualify_growth_signal",
-        kind="action",
-        title="Qualify growth signal",
-        description="Qualify a scoped growth signal into a lead.",
-        domains=("growth_ops",),
-        mutates=True,
-        requires_confirmation=False,
-        audit_level="high",
-        ext_app_supported=False,
-        input_schema=_object_schema(
-            {
-                "signalId": {"type": "string"},
-                "lead": {"type": "object"},
-            },
-            required=("signalId",),
-        ),
-        output_schema=_object_schema({"lead": {"type": "object"}}, required=("lead",)),
-    ),
-    "dismiss_growth_signal": CapabilityDefinition(
-        key="dismiss_growth_signal",
-        kind="action",
-        title="Dismiss growth signal",
-        description="Dismiss a scoped growth signal.",
-        domains=("growth_ops",),
-        mutates=True,
-        requires_confirmation=False,
-        audit_level="standard",
-        ext_app_supported=False,
-        input_schema=_object_schema(
-            {
-                "signalId": {"type": "string"},
-                "reason": {"type": "string"},
-            },
-            required=("signalId",),
-        ),
-        output_schema=_object_schema({"success": {"type": "boolean"}}),
-    ),
+    # qualify_growth_signal and dismiss_growth_signal moved to the
+    # "Growth worker capabilities" section below with ext_app_supported=True.
     "delete_growth_signal": CapabilityDefinition(
         key="delete_growth_signal",
         kind="action",
@@ -1060,6 +1024,59 @@ CAPABILITY_REGISTRY: dict[str, CapabilityDefinition] = {
         ext_app_supported=False,
         input_schema=_object_schema({"leadId": {"type": "string"}}, required=("leadId",)),
         output_schema=_object_schema({"lead": {"type": "object"}}),
+    ),
+    # -- Growth worker capabilities (chat-triggered, return ext-app cards) ------
+    "search_growth_signals": CapabilityDefinition(
+        key="search_growth_signals",
+        kind="query",
+        title="Search growth signals",
+        description="Search demand signals by keyword, source, or pipeline stage. Returns interactive signal cards with qualify/dismiss actions.",
+        domains=("growth_ops",),
+        mutates=False,
+        requires_confirmation=False,
+        audit_level="standard",
+        ext_app_supported=True,
+        input_schema=_object_schema(
+            {
+                "query": {"type": "string", "description": "Free-text search across title, content, author, company"},
+                "source": {"type": "string", "description": "Filter by source: reddit, hackernews, twitter_x, linkedin, web_search, producthunt, or empty for all"},
+                "stage": {"type": "string", "description": "Filter by stage: signal, qualified, contacted, engaged, demo, converted, lost, or empty for all"},
+                "limit": {"type": "integer", "description": "Max results (default 10)"},
+            }
+        ),
+        output_schema=_object_schema({"signals": {"type": "array"}, "count": {"type": "integer"}}),
+    ),
+    "qualify_growth_signal": CapabilityDefinition(
+        key="qualify_growth_signal",
+        kind="action",
+        title="Qualify growth signal",
+        description="Convert a demand signal into a growth lead for outreach. Creates the lead record and updates signal stage to qualified.",
+        domains=("growth_ops",),
+        mutates=True,
+        requires_confirmation=False,
+        audit_level="high",
+        ext_app_supported=True,
+        input_schema=_object_schema({"signalId": {"type": "string"}}, required=("signalId",)),
+        output_schema=_object_schema({"lead": {"type": "object"}, "signal": {"type": "object"}}),
+    ),
+    "dismiss_growth_signal": CapabilityDefinition(
+        key="dismiss_growth_signal",
+        kind="action",
+        title="Dismiss growth signal",
+        description="Dismiss a demand signal as not relevant.",
+        domains=("growth_ops",),
+        mutates=True,
+        requires_confirmation=False,
+        audit_level="standard",
+        ext_app_supported=True,
+        input_schema=_object_schema(
+            {
+                "signalId": {"type": "string"},
+                "reason": {"type": "string", "description": "Optional dismissal reason"},
+            },
+            required=("signalId",),
+        ),
+        output_schema=_object_schema({"signal": {"type": "object"}}),
     ),
     "list_business_profiles": CapabilityDefinition(
         key="list_business_profiles",
@@ -3749,6 +3766,269 @@ async def _handle_get_growth_lead(
     return {"success": True, "data": {"lead": {}}}
 
 
+async def _handle_search_growth_signals(
+    *,
+    db: AsyncSession,
+    scope: dict[str, Any],
+    args: dict[str, Any],
+    authorized_scope: BusinessScope | None,
+    invocation: "CapabilityInvocation | None" = None,
+    **_: Any,
+) -> dict[str, Any]:
+    """Search demand signals with text matching and return ext-app cards."""
+    from app.models.growth import DemandSignal
+
+    tenant_scope = _require_authorized_scope(authorized_scope, "search_growth_signals")
+    bp_id = tenant_scope.business_profile_id
+
+    query_text = str(args.get("query") or "").strip()
+    source_filter = str(args.get("source") or "").strip().lower()
+    stage_filter = str(args.get("stage") or "").strip().lower()
+    limit = min(int(args.get("limit") or 10), 20)
+
+    stmt = select(DemandSignal).where(
+        DemandSignal.business_profile_id == bp_id,
+        DemandSignal.dismissed.is_(False),
+    )
+    if source_filter:
+        stmt = stmt.where(DemandSignal.source == source_filter)
+    if stage_filter:
+        stmt = stmt.where(DemandSignal.stage == stage_filter)
+    if query_text:
+        like_pattern = f"%{query_text}%"
+        stmt = stmt.where(
+            DemandSignal.title.ilike(like_pattern)
+            | DemandSignal.content.ilike(like_pattern)
+            | DemandSignal.author.ilike(like_pattern)
+            | DemandSignal.author_company.ilike(like_pattern)
+        )
+    stmt = stmt.order_by(DemandSignal.created_at.desc()).limit(limit)
+    result = await db.execute(stmt)
+    signals = result.scalars().all()
+
+    inv_id = str(invocation.id) if invocation else ""
+    cards = []
+    serialized = []
+    for sig in signals:
+        sig_id_short = str(sig.id)[:8]
+        source_label = str(sig.source or "unknown").replace("_", " ").title()
+        pain_points = sig.pain_points or []
+        urgency = sig.urgency_score or 0.0
+
+        serialized.append({
+            "id": str(sig.id),
+            "title": sig.title,
+            "source": sig.source,
+            "author": sig.author,
+            "author_company": sig.author_company,
+            "stage": sig.stage,
+            "urgency_score": urgency,
+            "sentiment": sig.sentiment,
+            "posted_ago": sig.posted_ago,
+        })
+
+        urgency_label = "High" if urgency >= 0.7 else "Medium" if urgency >= 0.4 else "Low"
+        cards.append({
+            "invocationId": inv_id,
+            "cardId": f"signal-{sig_id_short}",
+            "type": "growth_signal_result",
+            "title": sig.title or "Untitled signal",
+            "subtitle": f"{source_label} · {sig.author or 'Unknown'}",
+            "description": (str(sig.content or "")[:180] + "...") if sig.content and len(sig.content) > 180 else str(sig.content or ""),
+            "status": "active",
+            "payload": {
+                "signalId": str(sig.id),
+                "source": sig.source,
+                "sourceUrl": sig.source_url,
+                "author": sig.author,
+                "authorCompany": sig.author_company,
+                "authorTitle": sig.author_title,
+                "urgency": urgency,
+                "sentiment": sig.sentiment,
+                "painPoints": pain_points[:3],
+                "postedAgo": sig.posted_ago,
+                "stage": sig.stage,
+            },
+            "sections": [
+                {
+                    "id": f"summary-{sig_id_short}",
+                    "kind": "summary",
+                    "items": [
+                        {"label": "Source", "value": source_label},
+                        {"label": "Author", "value": f"{sig.author or 'Unknown'}{(' at ' + sig.author_company) if sig.author_company else ''}"},
+                        {"label": "Urgency", "value": urgency_label},
+                        {"label": "Posted", "value": sig.posted_ago or "Unknown"},
+                    ],
+                }
+            ],
+            "actions": [
+                {"id": "qualify", "label": "Qualify to Lead", "kind": "primary", "eventType": "submit", "payload": {"signalId": str(sig.id)}},
+                {"id": "dismiss", "label": "Dismiss", "kind": "secondary", "eventType": "dismiss", "payload": {"signalId": str(sig.id)}},
+                {"id": "view_source", "label": "View Source", "kind": "external", "eventType": "submit", "externalUrl": sig.source_url or ""},
+            ],
+        })
+
+    if not signals:
+        match_suffix = ' matching "' + query_text + '"' if query_text else ""
+        empty_msg = f"No signals found{match_suffix}."
+        return {
+            "success": True,
+            "data": {"signals": [], "count": 0, "message": empty_msg},
+            "cards": [
+                {
+                    "invocationId": inv_id,
+                    "cardId": "empty-signal-search",
+                    "type": "growth_empty_search",
+                    "title": "No signals found",
+                    "description": f"{empty_msg} Run Demand Radar to discover new signals from Reddit, HackerNews, LinkedIn, and other sources.",
+                    "status": "active",
+                    "payload": {"query": query_text},
+                    "actions": [
+                        {"id": "run_radar", "label": "Run Demand Radar", "kind": "primary", "eventType": "submit"},
+                        {"id": "broaden", "label": "Broaden Search", "kind": "secondary", "eventType": "submit"},
+                    ],
+                }
+            ],
+        }
+
+    return {
+        "success": True,
+        "data": {"signals": serialized, "count": len(signals)},
+        "cards": cards,
+    }
+
+
+async def _handle_qualify_growth_signal(
+    *,
+    db: AsyncSession,
+    args: dict[str, Any],
+    authorized_scope: BusinessScope | None,
+    invocation: "CapabilityInvocation | None" = None,
+    **_: Any,
+) -> dict[str, Any]:
+    """Convert a demand signal into a growth lead."""
+    from app.models.growth import DemandSignal, GrowthLead
+
+    tenant_scope = _require_authorized_scope(authorized_scope, "qualify_growth_signal")
+    signal_id = str(args.get("signalId") or "").strip()
+    if not signal_id:
+        raise CapabilityExecutionError("signalId is required", status_code=422)
+
+    sig = await db.get(DemandSignal, signal_id)
+    if not sig or str(sig.business_profile_id) != str(tenant_scope.business_profile_id):
+        raise CapabilityExecutionError("Signal not found", status_code=404)
+
+    if sig.stage == "qualified" and sig.lead_id:
+        lead = await db.get(GrowthLead, sig.lead_id)
+        return {
+            "success": True,
+            "data": {"signal": {"id": str(sig.id), "stage": sig.stage}, "lead": {"id": str(sig.lead_id)}},
+            "uiActions": [{"type": "toast", "message": "Signal already qualified", "tone": "info"}],
+        }
+
+    # Create the lead from signal data
+    from uuid import uuid4
+
+    lead = GrowthLead(
+        id=uuid4(),
+        business_profile_id=sig.business_profile_id,
+        name=sig.author or "",
+        company_name=sig.author_company or "",
+        job_title=sig.author_title or "",
+        email="",
+        stage="qualified",
+        enrichment_status="pending",
+        notes=f"Qualified from {sig.source} signal: {sig.title}",
+        tags=list(sig.pain_points or [])[:5],
+    )
+    if sig.author_profile_url:
+        if "linkedin" in (sig.author_profile_url or "").lower():
+            lead.linkedin_url = sig.author_profile_url
+        elif "twitter" in (sig.author_profile_url or "").lower() or "x.com" in (sig.author_profile_url or "").lower():
+            lead.twitter_handle = sig.author_profile_url
+
+    db.add(lead)
+    sig.stage = "qualified"
+    sig.lead_id = lead.id
+    await db.flush()
+
+    inv_id = str(invocation.id) if invocation else ""
+    lead_id_short = str(lead.id)[:8]
+
+    return {
+        "success": True,
+        "data": {
+            "signal": {"id": str(sig.id), "title": sig.title, "stage": "qualified"},
+            "lead": {"id": str(lead.id), "name": lead.name, "company": lead.company_name, "stage": "qualified"},
+        },
+        "cards": [
+            {
+                "invocationId": inv_id,
+                "cardId": f"lead-{lead_id_short}",
+                "type": "growth_lead_created",
+                "title": f"Lead: {lead.name or lead.company_name or 'New Lead'}",
+                "subtitle": f"Qualified from {sig.source or 'signal'}",
+                "status": "complete",
+                "payload": {
+                    "leadId": str(lead.id),
+                    "signalId": str(sig.id),
+                    "name": lead.name,
+                    "company": lead.company_name,
+                    "jobTitle": lead.job_title,
+                    "enrichmentStatus": "pending",
+                },
+                "sections": [
+                    {
+                        "id": f"lead-summary-{lead_id_short}",
+                        "kind": "summary",
+                        "items": [
+                            {"label": "Name", "value": lead.name or "Unknown"},
+                            {"label": "Company", "value": lead.company_name or "Unknown"},
+                            {"label": "Title", "value": lead.job_title or "Unknown"},
+                            {"label": "Enrichment", "value": "Pending"},
+                        ],
+                    }
+                ],
+                "actions": [
+                    {"id": "enrich", "label": "Enrich Lead", "kind": "primary", "eventType": "submit", "payload": {"leadId": str(lead.id)}},
+                    {"id": "view", "label": "View Lead", "kind": "secondary", "eventType": "submit", "payload": {"leadId": str(lead.id)}},
+                ],
+            }
+        ],
+        "uiActions": [{"type": "toast", "message": f"Signal qualified — lead created for {lead.name or lead.company_name}", "tone": "success"}],
+    }
+
+
+async def _handle_dismiss_growth_signal(
+    *,
+    db: AsyncSession,
+    args: dict[str, Any],
+    authorized_scope: BusinessScope | None,
+    **_: Any,
+) -> dict[str, Any]:
+    """Dismiss a demand signal."""
+    from app.models.growth import DemandSignal
+
+    tenant_scope = _require_authorized_scope(authorized_scope, "dismiss_growth_signal")
+    signal_id = str(args.get("signalId") or "").strip()
+    if not signal_id:
+        raise CapabilityExecutionError("signalId is required", status_code=422)
+
+    sig = await db.get(DemandSignal, signal_id)
+    if not sig or str(sig.business_profile_id) != str(tenant_scope.business_profile_id):
+        raise CapabilityExecutionError("Signal not found", status_code=404)
+
+    sig.dismissed = True
+    sig.dismissed_reason = str(args.get("reason") or "").strip() or None
+    await db.flush()
+
+    return {
+        "success": True,
+        "data": {"signal": {"id": str(sig.id), "title": sig.title, "dismissed": True}},
+        "uiActions": [{"type": "toast", "message": f"Signal dismissed: {sig.title}", "tone": "info"}],
+    }
+
+
 async def _handle_list_business_profiles(
     *,
     db: AsyncSession,
@@ -3820,8 +4100,6 @@ CAPABILITY_HANDLERS: dict[str, CapabilityHandler] = {
     "get_first_task_launcher": _handle_get_first_task_launcher,
     "get_subscription_nudge": _handle_get_subscription_nudge,
     "update_growth_signal": _handle_update_growth_signal,
-    "qualify_growth_signal": _handle_qualify_growth_signal,
-    "dismiss_growth_signal": _handle_dismiss_growth_signal,
     "delete_growth_signal": _handle_delete_growth_signal,
     "update_growth_lead": _handle_update_growth_lead,
     "update_growth_lead_stage": _handle_update_growth_lead_stage,
@@ -3842,6 +4120,9 @@ CAPABILITY_HANDLERS: dict[str, CapabilityHandler] = {
     "get_growth_signal": _handle_get_growth_signal,
     "list_growth_leads": _handle_list_growth_leads,
     "get_growth_lead": _handle_get_growth_lead,
+    "search_growth_signals": _handle_search_growth_signals,
+    "qualify_growth_signal": _handle_qualify_growth_signal,
+    "dismiss_growth_signal": _handle_dismiss_growth_signal,
     "list_business_profiles": _handle_list_business_profiles,
     "get_billing_status": _handle_get_billing_status,
     "get_dashboard_summary": _handle_get_dashboard_summary,
