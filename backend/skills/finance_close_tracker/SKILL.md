@@ -54,7 +54,7 @@ Structure your response as:
 ## CRITICAL: Exact HTML output rules
 - The templates below are FROZEN HTML. Copy them character-for-character.
 - Only replace the 6 data slots: «PERCENT», «MONTH_YEAR», «N_APPROVED», «N_PENDING», «APPROVED_AMOUNT», «PENDING_AMOUNT»
-- The strings "APPROVED" and "PENDING" are label constants baked into the template. Do NOT type these words yourself — they are already there.
+- The strings "Approved" and "Pending" are label constants baked into the template. Do NOT type these words yourself — they are already there.
 - Do NOT add whitespace, line breaks, or comments. Do NOT change colors, fonts, or sizes.
 - Each widget must be emitted as a single unbroken HTML block on consecutive lines (no blank lines inside).
 
@@ -63,7 +63,7 @@ Structure your response as:
 Output this HTML block exactly. Replace ONLY the 6 «slots» with computed values.
 
 ```html
-<div style="font-family:system-ui,-apple-system,sans-serif;max-width:100%;padding:8px 0;"><div style="display:flex;align-items:center;gap:14px;margin-bottom:14px;"><div style="position:relative;width:52px;height:52px;flex-shrink:0;"><svg viewBox="0 0 36 36" width="52" height="52" style="transform:rotate(-90deg)"><circle cx="18" cy="18" r="15.9" fill="none" stroke="#e2e8f0" stroke-width="2.5"/><circle cx="18" cy="18" r="15.9" fill="none" stroke="#22c55e" stroke-width="2.5" stroke-dasharray="«PERCENT»,100" stroke-linecap="round"/></svg><div style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:700;color:#0f172a;">«PERCENT»%</div></div><div><div style="font-size:14px;font-weight:600;color:#0f172a;line-height:1.3;">«MONTH_YEAR» Close</div><div style="font-size:12px;color:#64748b;line-height:1.3;">«N_APPROVED» approved · «N_PENDING» pending</div></div></div><div style="display:flex;gap:8px;"><div style="flex:1;padding:10px 12px;border-radius:8px;background:#f0fdf4;border:1px solid #bbf7d0;"><div style="font-size:10px;font-weight:700;color:#16a34a;letter-spacing:0.05em;margin-bottom:2px;">APPROVED</div><div style="font-size:17px;font-weight:700;color:#15803d;">«APPROVED_AMOUNT»</div></div><div style="flex:1;padding:10px 12px;border-radius:8px;background:#eff6ff;border:1px solid #bfdbfe;"><div style="font-size:10px;font-weight:700;color:#2563eb;letter-spacing:0.05em;margin-bottom:2px;">PENDING</div><div style="font-size:17px;font-weight:700;color:#1d4ed8;">«PENDING_AMOUNT»</div></div></div></div>
+<div style="font-family:system-ui,-apple-system,sans-serif;max-width:100%;padding:8px 0;"><div style="display:flex;align-items:flex-start;justify-content:space-between;margin-bottom:12px;"><div><div style="font-size:10px;font-weight:700;color:#c9a07a;letter-spacing:0.06em;text-transform:uppercase;margin-bottom:2px;">Month Close</div><div style="font-size:20px;font-weight:700;color:#0f172a;line-height:1.2;">«MONTH_YEAR»</div><div style="font-size:12px;color:#64748b;margin-top:2px;">«N_APPROVED» approved · «N_PENDING» pending</div></div><div style="text-align:right;"><div style="font-size:28px;font-weight:800;color:#0f172a;line-height:1;">«PERCENT»%</div><div style="font-size:10px;font-weight:600;color:#64748b;letter-spacing:0.05em;text-transform:uppercase;">Complete</div></div></div><div style="height:6px;border-radius:3px;background:#e2e8f0;margin-bottom:14px;overflow:hidden;"><div style="height:100%;width:«PERCENT»%;border-radius:3px;background:linear-gradient(90deg,#22c55e,#16a34a);"></div></div><div style="display:flex;gap:8px;"><div style="flex:1;padding:10px 12px;border-radius:8px;background:#f0fdf4;border:1px solid #bbf7d0;"><div style="font-size:10px;font-weight:700;color:#16a34a;letter-spacing:0.05em;margin-bottom:2px;">Approved</div><div style="font-size:17px;font-weight:700;color:#15803d;">«APPROVED_AMOUNT»</div></div><div style="flex:1;padding:10px 12px;border-radius:8px;background:#fff7ed;border:1px solid #fed7aa;"><div style="font-size:10px;font-weight:700;color:#ea580c;letter-spacing:0.05em;margin-bottom:2px;">Pending</div><div style="font-size:17px;font-weight:700;color:#c2410c;">«PENDING_AMOUNT»</div></div></div></div>
 ```
 
 Example with real data (for reference only — do not include this in output):
@@ -129,7 +129,7 @@ Mark ALL instances of a duplicate pair as FLAGGED (both rows get the amber templ
 
 ## Behavioral notes
 - Replace «DATA_SLOTS» with real values from workspace_tasks. Never output the « » markers.
-- APPROVED and PENDING labels are hardcoded in the template — do not retype them.
+- Approved and Pending labels are hardcoded in the template — do not retype them.
 - Calculate percentage: round(approved_count / total_count * 100)
 - Use short task ID (first 8 chars) in sendPrompt calls, but include the vendor name and amount for readability:
   `sendPrompt('Approve Anthropic, PBC — GBP 90.00 (task 5a2c3728)')` — the user sees a human-readable message, the backend parses the task ID from the parenthetical.
