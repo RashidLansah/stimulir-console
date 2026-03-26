@@ -183,11 +183,11 @@ def _build_prompt_from_messages(messages: List[ChatMessage]) -> str:
         if not content:
             continue
         # Avoid ballooning artifact markup loops.
-        content = re.sub(r"<antArtifact\\b[^>]*>[\\s\\S]*?</antArtifact>", "", content, flags=re.IGNORECASE).strip()
+        content = re.sub(r"<antArtifact\b[^>]*>[\s\S]*?</antArtifact>", "", content, flags=re.IGNORECASE).strip()
         if not content:
             continue
-        parts.append(f"{role_labels[role]}:\\n{content}")
-    prompt = "\\n\\n".join(parts).strip()
+        parts.append(f"{role_labels[role]}:\n{content}")
+    prompt = "\n\n".join(parts).strip()
     if len(prompt) > MAX_CONTEXT_PROMPT_CHARS:
         return prompt[-MAX_CONTEXT_PROMPT_CHARS:]
     return prompt
@@ -234,12 +234,12 @@ def _context_with_artifact_flags(
 
 def _serialize_artifact_block(artifact: Dict[str, Any]) -> str:
     def _attr(value: Any) -> str:
-        return str(value or "").replace('"', "'").replace("\\n", " ").strip()
+        return str(value or "").replace('"', "'").replace("\n", " ").strip()
 
     return (
         f"<antArtifact identifier=\"{_attr(artifact.get('identifier'))}\" type=\"{_attr(artifact.get('type'))}\" "
-        f"title=\"{_attr(artifact.get('title'))}\">\\n"
-        f"{artifact.get('content') or ''}\\n"
+        f"title=\"{_attr(artifact.get('title'))}\">\n"
+        f"{artifact.get('content') or ''}\n"
         "</antArtifact>"
     )
 
@@ -247,29 +247,29 @@ def _serialize_artifact_block(artifact: Dict[str, Any]) -> str:
 def _build_run_command_prompt(command: str, cwd: str, timeout_seconds: int) -> str:
     safe_timeout = max(5, min(int(timeout_seconds), 900))
     return (
-        "<developer_worker_request>\\n"
-        "  <mode>run_command</mode>\\n"
-        "  <instruction>Execute exactly one shell command in the sandbox workspace.</instruction>\\n"
-        "  <command><![CDATA[" + command + "]]></command>\\n"
-        "  <cwd>" + cwd + "</cwd>\\n"
-        "  <timeout_seconds>" + str(safe_timeout) + "</timeout_seconds>\\n"
-        "  <rules>\\n"
-        "    <rule>Run only the provided command once and do not chain additional commands.</rule>\\n"
-        "    <rule>If the command is destructive or unsafe, refuse execution and explain in STATUS.</rule>\\n"
-        "    <rule>Return plain text only in the exact section order below.</rule>\\n"
-        "  </rules>\\n"
-        "  <response_format>\\n"
-        "COMMAND:\\n"
-        f"{command}\\n"
-        "EXIT_CODE:\\n"
-        "<integer_or_unknown>\\n"
-        "STDOUT:\\n"
-        "<captured stdout>\\n"
-        "STDERR:\\n"
-        "<captured stderr>\\n"
-        "STATUS:\\n"
-        "<single short line>\\n"
-        "  </response_format>\\n"
+        "<developer_worker_request>\n"
+        "  <mode>run_command</mode>\n"
+        "  <instruction>Execute exactly one shell command in the sandbox workspace.</instruction>\n"
+        "  <command><![CDATA[" + command + "]]></command>\n"
+        "  <cwd>" + cwd + "</cwd>\n"
+        "  <timeout_seconds>" + str(safe_timeout) + "</timeout_seconds>\n"
+        "  <rules>\n"
+        "    <rule>Run only the provided command once and do not chain additional commands.</rule>\n"
+        "    <rule>If the command is destructive or unsafe, refuse execution and explain in STATUS.</rule>\n"
+        "    <rule>Return plain text only in the exact section order below.</rule>\n"
+        "  </rules>\n"
+        "  <response_format>\n"
+        "COMMAND:\n"
+        f"{command}\n"
+        "EXIT_CODE:\n"
+        "<integer_or_unknown>\n"
+        "STDOUT:\n"
+        "<captured stdout>\n"
+        "STDERR:\n"
+        "<captured stderr>\n"
+        "STATUS:\n"
+        "<single short line>\n"
+        "  </response_format>\n"
         "</developer_worker_request>"
     )
 
@@ -549,6 +549,89 @@ async def _build_engineering_assembled_prompt(
     return append_evidence_to_prompt(assembled, evidence_sections, augmentation=augmentation)
 
 
+async def _augment_engineering_prompt_context(
+    *,
+    db: AsyncSession,
+    business_profile_id: UUID,
+    user_id: Optional[UUID],
+    context: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Enrich the prompt context with live engineering workspace data.
+
+    Queries EngineeringSandboxSession counts and engineering-domain tasks
+    to give the LLM awareness of the operator's active workspace state.
+    """
+    ctx: Dict[str, Any] = dict(context or {})
+
+    # -- Sandbox session counts --------------------------------------------------
+    try:
+        from sqlalchemy import func as _func
+        session_count_result = await db.execute(
+            select(_func.count(EngineeringSandboxSession.id))
+            .where(EngineeringSandboxSession.business_profile_id == business_profile_id)
+        )
+        total_sessions = session_count_result.scalar() or 0
+        ctx["engineering_sandbox_session_count"] = total_sessions
+
+        if user_id:
+            user_session_result = await db.execute(
+                select(_func.count(EngineeringSandboxSession.id))
+                .where(
+                    EngineeringSandboxSession.business_profile_id == business_profile_id,
+                    EngineeringSandboxSession.user_id == user_id,
+                )
+            )
+            user_sessions = user_session_result.scalar() or 0
+            ctx["engineering_user_sandbox_sessions"] = user_sessions
+    except Exception as _sess_exc:
+        logger.debug("_augment_engineering_prompt_context: sandbox session counts failed: %s", _sess_exc)
+
+    # -- Engineering task summary ------------------------------------------------
+    try:
+        from app.models.task import Task
+        from app.services.audit_mode import infer_task_audit_domain
+
+        task_result = await db.execute(
+            select(Task).where(
+                Task.business_profile_id == business_profile_id,
+                Task.deleted_at.is_(None),
+            ).order_by(Task.created_at.desc())
+        )
+        all_tasks = [
+            t for t in task_result.scalars().all()
+            if infer_task_audit_domain(
+                t.task_type,
+                t.extracted_data if isinstance(t.extracted_data, dict) else {},
+            ) == "engineering"
+        ]
+        if all_tasks:
+            status_counts: Dict[str, int] = {}
+            for t in all_tasks:
+                status_counts[t.status] = status_counts.get(t.status, 0) + 1
+
+            counts_line = ", ".join(f"{k}: {v}" for k, v in sorted(status_counts.items()))
+            ctx["engineering_task_summary"] = f"Engineering tasks: {len(all_tasks)} total ({counts_line})"
+            ctx["engineering_task_status_counts"] = status_counts
+        else:
+            ctx["engineering_task_summary"] = "No engineering tasks found."
+    except Exception as _task_exc:
+        logger.debug("_augment_engineering_prompt_context: task summary failed: %s", _task_exc)
+
+    # -- Build a human-readable workspace summary --------------------------------
+    summary_parts: List[str] = []
+    sandbox_count = ctx.get("engineering_sandbox_session_count", 0)
+    user_sandbox_count = ctx.get("engineering_user_sandbox_sessions")
+    summary_parts.append(f"Sandbox sessions: {sandbox_count} total for workspace")
+    if user_sandbox_count is not None:
+        summary_parts.append(f"  your sessions: {user_sandbox_count}")
+    task_summary = ctx.get("engineering_task_summary")
+    if task_summary:
+        summary_parts.append(task_summary)
+
+    ctx["engineering_workspace_summary"] = "\n".join(summary_parts)
+    return ctx
+
+
 @router.post("/chat", response_model=ChatResponse)
 async def engineering_chat(
     request: ChatRequest,
@@ -598,6 +681,12 @@ async def engineering_chat(
         business_profile_id=scope.business_profile_id,
         context=ctx,
         user_prompt=last_user_message,
+    )
+    ctx = await _augment_engineering_prompt_context(
+        db=db,
+        business_profile_id=scope.business_profile_id,
+        user_id=UUID(str(current_user.get("id", ""))) if current_user.get("id") else None,
+        context=ctx,
     )
 
     charge = prepare_cloud_query_charge(
@@ -833,6 +922,12 @@ async def engineering_chat_stream(
         context=ctx,
         user_prompt=user_messages[-1].content if user_messages else "",
     )
+    ctx = await _augment_engineering_prompt_context(
+        db=db,
+        business_profile_id=scope.business_profile_id,
+        user_id=UUID(str(current_user.get("id", ""))) if current_user.get("id") else None,
+        context=ctx,
+    )
     last_user_message = user_messages[-1].content
     persona_selection = select_persona(
         "engineering_ops",
@@ -1009,7 +1104,7 @@ async def _engineering_chat_stream_impl(
     except Exception as _skill_exc:
         logger.debug("Skill matching failed: %s", _skill_exc)
 
-    prompt = assembled_system + "\\n\\n" + _build_prompt_from_messages(request.messages)
+    prompt = assembled_system + "\n\n" + _build_prompt_from_messages(request.messages)
 
     # Trace this EngineeringOps chat in AgentChat so Overlord can filter it.
     assistant_chunks: List[str] = []
@@ -1096,6 +1191,12 @@ async def engineering_chat_prompt_debug(
         business_profile_id=business_profile_id,
         context=ctx,
         user_prompt=last_user_message,
+    )
+    augmented = await _augment_engineering_prompt_context(
+        db=db,
+        business_profile_id=business_profile_id,
+        user_id=UUID(str(current_user.get("id", ""))) if current_user.get("id") else None,
+        context=augmented,
     )
     persona_selection = select_persona("engineering_ops", user_prompt=last_user_message, context=augmented)
     system_prompt = await _build_engineering_assembled_prompt(

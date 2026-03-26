@@ -1,0 +1,18 @@
+{
+  "id": "vendor_analysis",
+  "name": "Vendor Analysis",
+  "domain": "finance_ops",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "vendor analysis", "vendor breakdown", "who do we pay",
+    "spending by vendor", "vendor patterns", "top vendors",
+    "vendor spend", "recurring charges", "vendor summary",
+    "biggest vendors", "where's the money going",
+    "vendor report", "supplier spend", "supplier breakdown"
+  ],
+  "output_format": "inline_widget",
+  "requires_data": ["workspace_tasks", "month_key"],
+  "widget_type": "application/vnd.stimulir.widget+html",
+  "inline": true,
+  "max_widget_chars": 2000
+}

@@ -1,0 +1,17 @@
+{
+  "id": "experiment_dashboard",
+  "name": "Experiment Dashboard",
+  "domain": "growth_ops",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "experiment", "experiments", "A/B test", "ab test", "test results",
+    "how are my experiments", "experiment status", "experiment dashboard",
+    "what's running", "active experiments", "test performance",
+    "variant", "control", "conversion", "experiment metrics"
+  ],
+  "output_format": "inline_widget",
+  "requires_data": ["growth_experiments"],
+  "widget_type": "application/vnd.stimulir.widget+html",
+  "inline": true,
+  "max_widget_chars": 2000
+}

@@ -1,0 +1,16 @@
+{
+  "id": "code_review",
+  "name": "Code Review",
+  "domain": "engineering_ops",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "review this PR", "code review", "review changes", "diff",
+    "what changed", "review pull request", "check this diff",
+    "look at this PR", "review my code", "give feedback on PR",
+    "approve this PR", "request changes on PR", "comment on PR",
+    "analyze this PR", "PR feedback", "review #"
+  ],
+  "output_format": "tool_intents",
+  "requires_data": ["engineering_prs", "engineering_pipeline"],
+  "inline": false
+}

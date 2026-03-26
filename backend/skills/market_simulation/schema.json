@@ -1,0 +1,18 @@
+{
+  "id": "market_simulation",
+  "name": "Market Simulation",
+  "domain": "growth_ops",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "simulate", "simulation", "market simulation", "model the market",
+    "what if", "scenario", "TAM", "total addressable market",
+    "market size", "forecast", "project", "projection",
+    "how big is the market", "estimate the opportunity",
+    "market analysis", "segment analysis", "target market",
+    "if we target", "market potential", "opportunity size",
+    "run a simulation", "model this", "calculate TAM"
+  ],
+  "output_format": "tool_intents",
+  "requires_data": ["growth_signals", "growth_leads", "growth_pipeline"],
+  "inline": false
+}

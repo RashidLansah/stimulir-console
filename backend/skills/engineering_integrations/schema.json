@@ -1,0 +1,16 @@
+{
+  "id": "engineering_integrations",
+  "name": "Engineering Integrations",
+  "domain": "engineering_ops",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "connect github", "connect linear",
+    "set up github", "set up linear",
+    "link repo", "link repository", "link my repo",
+    "integration", "integrations", "what's connected",
+    "disconnect github", "disconnect linear", "disconnect"
+  ],
+  "output_format": "tool_intents",
+  "requires_data": ["connected_engineering_providers", "integration_lifecycle_summary"],
+  "inline": false
+}

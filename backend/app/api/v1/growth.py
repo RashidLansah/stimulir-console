@@ -38,6 +38,7 @@ from app.core.tenant_scope import pop_growth_scope, push_growth_scope
 from app.core.database import get_db
 from app.services.persona_router import PersonaSelection, select_persona
 from app.services.business_provider_context import augment_business_provider_prompt_context
+from app.services.growth_prompt_context import augment_growth_prompt_context as _augment_growth_prompt_context
 from app.services.chat_capability_manifest import build_capability_scope
 from app.services.prompt_assembly import assemble_prompt, render_xml_evidence_sections
 from app.services.prompt_evidence import append_evidence_to_prompt, build_provider_evidence_bundle
@@ -8430,6 +8431,11 @@ async def chat_completion_stream(
         business_profile_id=scope.business_profile_id,
         context=billing_context,
         user_prompt=last_user_message,
+    )
+    billing_context = await _augment_growth_prompt_context(
+        db=db,
+        business_profile_id=scope.business_profile_id,
+        context=billing_context,
     )
     logger.info(f"User message (stream): {last_user_message[:100]}...")
     persona_selection = select_persona(
