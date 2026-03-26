@@ -237,10 +237,14 @@ AI_FEATURE_DEFAULTS: Dict[str, Dict[str, Any]] = {
     },
     "context_studio": {"label": "Context Studio", "workspace": "finance", "enabled": True, "is_preview": False, "superadmin_only": False},
     "artifact_generation": {"label": "Artifact Generation", "workspace": "finance", "enabled": True, "is_preview": False, "superadmin_only": False},
-    "artifact_download_docx": {"label": "Artifact Download .docx", "workspace": "finance", "enabled": True, "is_preview": True, "superadmin_only": False},
-    "artifact_download_pdf": {"label": "Artifact Download .pdf", "workspace": "finance", "enabled": True, "is_preview": True, "superadmin_only": False},
-    "artifact_publish_notion": {"label": "Artifact Publish Notion", "workspace": "finance", "enabled": True, "is_preview": True, "superadmin_only": False},
-    "artifact_publish_email": {"label": "Artifact Publish Email", "workspace": "finance", "enabled": True, "is_preview": True, "superadmin_only": False},
+    "artifact_download_csv": {"label": "Artifact Download .csv", "workspace": "finance", "enabled": True, "is_preview": False, "superadmin_only": False, "business_admin_toggleable": True},
+    "artifact_download_xlsx": {"label": "Artifact Download .xlsx", "workspace": "finance", "enabled": True, "is_preview": False, "superadmin_only": False, "business_admin_toggleable": True},
+    "artifact_download_json": {"label": "Artifact Download .json", "workspace": "finance", "enabled": True, "is_preview": False, "superadmin_only": False, "business_admin_toggleable": True},
+    "artifact_download_docx": {"label": "Artifact Download .docx", "workspace": "finance", "enabled": True, "is_preview": True, "superadmin_only": False, "business_admin_toggleable": True},
+    "artifact_download_pdf": {"label": "Artifact Download .pdf", "workspace": "finance", "enabled": True, "is_preview": True, "superadmin_only": False, "business_admin_toggleable": True},
+    "artifact_publish_enabled": {"label": "Artifact Publish", "workspace": "finance", "enabled": True, "is_preview": False, "superadmin_only": False, "business_admin_toggleable": True},
+    "artifact_publish_notion": {"label": "Artifact Publish Notion", "workspace": "finance", "enabled": True, "is_preview": True, "superadmin_only": False, "business_admin_toggleable": True},
+    "artifact_publish_email": {"label": "Artifact Publish Email", "workspace": "finance", "enabled": True, "is_preview": True, "superadmin_only": False, "business_admin_toggleable": True},
     "agent_chat": {"label": "Agent Chat", "workspace": "engineering", "enabled": True, "is_preview": False, "superadmin_only": False},
 }
 

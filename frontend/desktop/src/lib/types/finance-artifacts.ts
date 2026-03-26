@@ -225,10 +225,44 @@ export function coalesceFinanceArtifactRecords(records: ArtifactRecord[]): Artif
   return bundledRecords;
 }
 
+/** Attempt to repair common LLM JSON corruption before parsing. */
+function repairJson(raw: string): string {
+  const json = raw.trim();
+  // Remove trailing incomplete items in arrays: },{<truncated> → }]
+  // Handles: ...,"timestamp":"15 Mar"}abel":"Prosperia... → truncate at last valid }
+  // Strategy: try parsing; if it fails, progressively trim from the end
+  try { JSON.parse(json); return json; } catch { /* needs repair */ }
+
+  // Close unclosed strings, arrays, and objects
+  // Step 1: find the last valid closing brace/bracket
+  for (let cut = json.length; cut > 10; cut--) {
+    const candidate = json.slice(0, cut);
+    // Count open/close braces and brackets
+    let braces = 0;
+    let brackets = 0;
+    for (const ch of candidate) {
+      if (ch === '{') braces++;
+      else if (ch === '}') braces--;
+      else if (ch === '[') brackets++;
+      else if (ch === ']') brackets--;
+    }
+    // Try adding the missing closers
+    const suffix = ']'.repeat(Math.max(0, brackets)) + '}'.repeat(Math.max(0, braces));
+    try {
+      JSON.parse(candidate + suffix);
+      return candidate + suffix;
+    } catch { /* keep trimming */ }
+  }
+  return json;
+}
+
 export function parseFinanceArtifactContent(content: string): FinanceArtifactPayload | null {
   if (!content.trim()) return null;
   try {
-    const parsed = JSON.parse(content);
+    // Only attempt JSON repair on substantial content (LLM-generated artifacts).
+    // Short fragments from manual edits should fail cleanly to show validation errors.
+    const repaired = content.length > 100 ? repairJson(content) : content;
+    const parsed = JSON.parse(repaired);
     if (!parsed || typeof parsed !== 'object') {
       return null;
     }

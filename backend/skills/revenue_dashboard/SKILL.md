@@ -56,6 +56,39 @@ Structure your response as:
 7. Inline widget: revenue by source/segment cards with drill-down buttons (one HTML block)
 8. BLANK LINE
 9. One closing sentence with the recommended next move
+10. BLANK LINE
+11. Finance dashboard artifact (KPI cards + charts + timeline in artifact pane)
+12. Grid artifact (raw data table for export/editing)
+
+## Companion finance dashboard artifact
+
+After the inline widgets and closing prose, emit ONE finance dashboard artifact.
+This renders as interactive KPI cards + chart in the artifact pane.
+
+CRITICAL: Keep the JSON compact. Max 3 KPIs, max 1 chart with 3 data points, max 1 timeline with 4 items. No extra whitespace. The entire artifact must be under 800 tokens.
+
+```
+<antArtifact identifier="revenue-dashboard-«MONTH_KEY»" type="application/vnd.stimulir.finance+json" title="Revenue Dashboard — «MONTH_YEAR»">
+{"intent":"revenue_summary","artifacts":[«KPI_ARRAY»,«CHART»,«TIMELINE»]}
+</antArtifact>
+```
+
+**KPI item** (include exactly 3):
+```json
+{"kind":"kpi","id":"«ID»","label":"«LABEL»","value":"«VALUE»","trend":"«up|down|flat»","delta":"«SHORT_DELTA»"}
+```
+
+**Chart item** (include exactly 1, max 3 data points):
+```json
+{"kind":"chart","id":"rev-trend","title":"Billed vs collected","chartType":"bar","xKey":"month","series":[{"key":"billed","label":"Billed"},{"key":"collected","label":"Collected"}],"data":[{"month":"Jan","billed":0,"collected":0},{"month":"Feb","billed":0,"collected":0},{"month":"Mar","billed":29542,"collected":10410}]}
+```
+
+**Timeline item** (include exactly 1, max 4 items):
+```json
+{"kind":"timeline","id":"open-inv","title":"Open invoices","items":[{"label":"«NAME»","detail":"«AMOUNT» remaining","timestamp":"«DATE»"}]}
+```
+
+Do NOT include a grid artifact here. If the user wants a spreadsheet, they can ask and the financial_reporting skill handles it separately.
 
 ## CRITICAL: Exact HTML output rules
 - The templates below are FROZEN HTML. Copy them character-for-character.
