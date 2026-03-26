@@ -1,0 +1,18 @@
+{
+  "id": "financial_modeling",
+  "name": "Financial Modeling",
+  "domain": "finance_ops",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "financial model", "forecast", "projection", "scenario analysis",
+    "three statement model", "DCF", "pro forma", "what if financial",
+    "growth model", "revenue forecast", "build a model",
+    "revenue projection", "expense projection", "financial plan",
+    "budget forecast", "sales forecast", "headcount model",
+    "unit economics", "sensitivity analysis", "monte carlo",
+    "best case worst case", "scenario planning", "forward looking model"
+  ],
+  "output_format": "artifact",
+  "requires_data": ["workspace_tasks", "month_key", "business_profile"],
+  "artifact_type": "application/vnd.stimulir.grid+json"
+}

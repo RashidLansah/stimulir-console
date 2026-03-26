@@ -1,0 +1,18 @@
+{
+  "id": "financial_reporting",
+  "name": "Financial Reporting",
+  "domain": "finance_ops",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "financial report", "P&L", "income statement", "balance sheet",
+    "monthly report", "quarterly report", "profit and loss",
+    "trial balance", "financial statements", "revenue report",
+    "expense report by category", "generate P&L", "generate balance sheet",
+    "show me the financials", "monthly financials", "quarterly financials",
+    "annual report", "year-end report", "financial summary",
+    "earnings report", "statement of operations"
+  ],
+  "output_format": "artifact",
+  "requires_data": ["workspace_tasks", "month_key", "business_profile"],
+  "artifact_type": "application/vnd.stimulir.grid+json"
+}

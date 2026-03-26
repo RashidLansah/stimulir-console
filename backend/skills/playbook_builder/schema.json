@@ -1,0 +1,18 @@
+{
+  "id": "playbook_builder",
+  "name": "Playbook Builder",
+  "domain": "growth_ops",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "playbook", "outreach playbook", "outreach sequence", "email sequence",
+    "campaign", "nurture sequence", "drip campaign", "cold outreach",
+    "outbound strategy", "build a playbook", "create a sequence",
+    "email campaign", "sales sequence", "prospecting playbook",
+    "follow-up sequence", "multi-touch campaign", "ABM playbook",
+    "cold email", "outbound playbook", "engagement sequence"
+  ],
+  "output_format": "artifact",
+  "artifact_type": "text/markdown",
+  "requires_data": ["growth_pipeline", "growth_leads"],
+  "inline": false
+}

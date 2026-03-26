@@ -1,0 +1,18 @@
+{
+  "id": "investor_update",
+  "name": "Investor Update",
+  "domain": "finance_ops",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "investor update", "investor report", "board deck", "board update",
+    "monthly update for investors", "shareholder update", "fundraising update",
+    "investor letter", "investor memo", "board memo",
+    "investor email", "monthly investor", "quarterly update",
+    "investor summary", "update for the board", "LP update",
+    "stakeholder update", "investor narrative"
+  ],
+  "output_format": "artifact",
+  "artifact_type": "text/markdown",
+  "requires_data": ["workspace_tasks", "growth_pipeline", "growth_leads", "month_key"],
+  "inline": false
+}

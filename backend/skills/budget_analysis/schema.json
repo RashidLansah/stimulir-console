@@ -1,0 +1,18 @@
+{
+  "id": "budget_analysis",
+  "name": "Budget Analysis",
+  "domain": "finance_ops",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "budget vs actual", "budget analysis", "variance analysis",
+    "spending vs budget", "over budget", "under budget",
+    "budget comparison", "budget report", "budget variance",
+    "how are we tracking against budget", "are we on budget",
+    "budget performance", "spending analysis", "cost variance",
+    "departmental budget", "budget utilization", "budget remaining",
+    "how much budget is left", "budget burn", "expense vs budget"
+  ],
+  "output_format": "artifact",
+  "requires_data": ["workspace_tasks", "month_key", "business_profile"],
+  "artifact_type": "application/vnd.stimulir.grid+json"
+}

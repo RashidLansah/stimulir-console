@@ -1,0 +1,20 @@
+{
+  "id": "revenue_dashboard",
+  "name": "Revenue Dashboard",
+  "domain": "finance_ops",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "revenue", "revenue dashboard", "revenue breakdown", "MRR", "ARR",
+    "revenue intelligence", "revenue trend", "revenue by source",
+    "monthly recurring revenue", "annual recurring revenue",
+    "revenue growth", "revenue report", "revenue numbers",
+    "how's revenue", "what's our MRR", "what's our ARR",
+    "revenue by segment", "revenue by customer", "revenue metrics",
+    "top line", "recurring revenue", "revenue split"
+  ],
+  "output_format": "inline_widget",
+  "requires_data": ["workspace_tasks", "month_key"],
+  "widget_type": "application/vnd.stimulir.widget+html",
+  "inline": true,
+  "max_widget_chars": 2000
+}

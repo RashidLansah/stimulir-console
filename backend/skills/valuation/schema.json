@@ -1,0 +1,18 @@
+{
+  "id": "valuation",
+  "name": "Valuation Analysis",
+  "domain": "finance_ops",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "valuation", "company valuation", "DCF", "discounted cash flow",
+    "multiples", "comparable analysis", "comps", "enterprise value",
+    "equity value", "WACC", "weighted average cost of capital",
+    "what are we worth", "fair value", "intrinsic value",
+    "precedent transactions", "trading comps", "EV/EBITDA",
+    "EV/Revenue", "price to earnings", "valuation model",
+    "terminal value", "exit multiple", "implied valuation"
+  ],
+  "output_format": "artifact",
+  "requires_data": ["workspace_tasks", "month_key", "business_profile"],
+  "artifact_type": "application/vnd.stimulir.grid+json"
+}

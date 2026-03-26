@@ -1,0 +1,18 @@
+{
+  "id": "cash_flow",
+  "name": "Cash Flow Analysis",
+  "domain": "finance_ops",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "cash flow", "cash position", "burn rate", "runway",
+    "cash forecast", "liquidity", "cash flow statement",
+    "cash in cash out", "operating cash flow", "free cash flow",
+    "how much cash do we have", "when do we run out of money",
+    "cash burn", "monthly burn", "cash runway",
+    "working capital", "cash conversion", "cash balance",
+    "net cash", "cash projection", "treasury"
+  ],
+  "output_format": "artifact",
+  "requires_data": ["workspace_tasks", "month_key", "business_profile"],
+  "artifact_type": "application/vnd.stimulir.grid+json"
+}

@@ -1,0 +1,18 @@
+{
+  "id": "growth_reporting",
+  "name": "Growth Reporting",
+  "domain": "growth_ops",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "growth report", "pipeline report", "signal report", "lead report",
+    "growth metrics", "conversion report", "funnel report",
+    "growth summary", "pipeline metrics", "stage conversion",
+    "how's growth", "growth numbers", "growth performance",
+    "pipeline performance", "lead conversion", "funnel metrics",
+    "stage breakdown report", "growth dashboard report"
+  ],
+  "output_format": "artifact",
+  "artifact_type": "application/vnd.stimulir.grid+json",
+  "requires_data": ["growth_pipeline", "growth_leads"],
+  "inline": false
+}
