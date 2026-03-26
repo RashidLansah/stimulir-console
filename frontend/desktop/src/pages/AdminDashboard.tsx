@@ -499,6 +499,8 @@ const PLATFORM_AI_SCOPE_DEFAULTS: Record<
     { key: 'voice_mode', label: 'Voice Mode', workspace: 'finance', enabled: false, is_preview: true, superadmin_only: false, business_admin_toggleable: true },
     { key: 'context_studio', label: 'Context Studio', workspace: 'finance', enabled: true, is_preview: false, superadmin_only: false },
     { key: 'artifact_generation', label: 'Artifact Generation', workspace: 'finance', enabled: true, is_preview: false, superadmin_only: false },
+    { key: 'artifact_download_enabled', label: 'Artifact Download (CSV, XLSX, JSON, PDF)', workspace: 'finance', enabled: true, is_preview: false, superadmin_only: false, business_admin_toggleable: true },
+    { key: 'artifact_publish_enabled', label: 'Artifact Publish', workspace: 'finance', enabled: true, is_preview: false, superadmin_only: false, business_admin_toggleable: true },
     { key: 'artifact_download_docx', label: 'Artifact Download .docx', workspace: 'finance', enabled: true, is_preview: true, superadmin_only: false },
     { key: 'artifact_download_pdf', label: 'Artifact Download .pdf', workspace: 'finance', enabled: true, is_preview: true, superadmin_only: false },
     { key: 'artifact_publish_notion', label: 'Artifact Publish Notion', workspace: 'finance', enabled: true, is_preview: true, superadmin_only: false },

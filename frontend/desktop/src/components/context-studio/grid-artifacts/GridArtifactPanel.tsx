@@ -8,6 +8,7 @@ import {
   stringifyGridCellValue,
   type GridDisplayCell,
   type GridDisplayColumn,
+  type GridDisplayRow,
 } from '@/lib/types/grid-artifacts';
 import { cn } from '@/lib/utils';
 
@@ -152,6 +153,28 @@ function downloadBlob(filename: string, content: string, mimeType: string) {
   link.click();
   link.remove();
   URL.revokeObjectURL(objectUrl);
+}
+
+function downloadXlsx(
+  gridId: string,
+  columns: GridDisplayColumn[],
+  rows: GridDisplayRow[],
+  draftEdits: DraftEdits
+) {
+  void import('xlsx').then((XLSX) => {
+    const headers = columns.map((c) => c.label);
+    const data = rows.map((row) =>
+      row.cells.map((cell) => {
+        const draft = draftEdits[cell.key];
+        const value = draft !== undefined ? draft : cell.value;
+        return value;
+      })
+    );
+    const ws = XLSX.utils.aoa_to_sheet([headers, ...data]);
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, 'Sheet1');
+    XLSX.writeFile(wb, `${gridId}.xlsx`);
+  });
 }
 
 export function GridArtifactPanel({ artifact, className, onRepairArtifact, onSaveArtifact }: GridArtifactPanelProps) {
@@ -338,6 +361,9 @@ export function GridArtifactPanel({ artifact, className, onRepairArtifact, onSav
   const canExportJson =
     display.capabilities.export === true ||
     (typeof display.capabilities.export === 'object' && display.capabilities.export.json !== false);
+  const canExportXlsx =
+    display.capabilities.export === true ||
+    (typeof display.capabilities.export === 'object' && display.capabilities.export.xlsx !== false);
 
   const handleHeaderSort = (columnId: string) => {
     setSort((previous) => {
@@ -476,6 +502,15 @@ export function GridArtifactPanel({ artifact, className, onRepairArtifact, onSav
                 className="rounded-lg border border-[hsl(var(--chat-border,30_15%_90%))] bg-white px-3 py-2 text-xs font-medium text-foreground transition hover:bg-[hsl(var(--chat-bg,30_25%_98%))]"
               >
                 Download JSON
+              </button>
+            )}
+            {canExportXlsx && (
+              <button
+                type="button"
+                onClick={() => downloadXlsx(display.gridId, display.columns, visibleRows, draftEdits)}
+                className="rounded-lg border border-[hsl(var(--chat-border,30_15%_90%))] bg-white px-3 py-2 text-xs font-medium text-foreground transition hover:bg-[hsl(var(--chat-bg,30_25%_98%))]"
+              >
+                Download XLSX
               </button>
             )}
           </div>

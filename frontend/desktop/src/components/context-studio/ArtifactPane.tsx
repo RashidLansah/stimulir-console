@@ -621,6 +621,38 @@ function slugifyArtifactTitle(title: string): string {
   return slug || 'artifact';
 }
 
+function parseGridForDownload(content: string): { headers: string[]; rows: unknown[][] } | null {
+  try {
+    const parsed = JSON.parse(content);
+    const model = parsed?.model;
+    if (!model) return null;
+    if (model.kind === 'record' && Array.isArray(model.columns) && Array.isArray(model.rows)) {
+      const cols = model.columns as Array<Record<string, string>>;
+      const headers = cols.map((c: Record<string, string>) => c.header || c.label || c.headerName || c.key || c.field || '');
+      const fields = cols.map((c: Record<string, string>) => c.key || c.field || c.id || '');
+      const rows = (model.rows as Array<Record<string, unknown>>).map((row: Record<string, unknown>) => fields.map((f: string) => row[f] ?? ''));
+      return { headers, rows };
+    }
+    if (model.kind === 'sheet') {
+      const sheet = (model.sheets || model.tabs || [])[0];
+      if (!sheet) return null;
+      const cols = (sheet.columns || model.columns || []) as Array<Record<string, string>>;
+      const headers = cols.map((c: Record<string, string>) => c.header || c.label || c.key || '');
+      if (Array.isArray(sheet.values)) {
+        return { headers, rows: sheet.values };
+      }
+      if (Array.isArray(sheet.rows)) {
+        const fields = cols.map((c: Record<string, string>) => c.key || c.field || c.id || '');
+        const rows = (sheet.rows as Array<Record<string, unknown>>).map((row: Record<string, unknown>) =>
+          Array.isArray(row) ? row : fields.map((f: string) => (row as Record<string, unknown>)[f] ?? '')
+        );
+        return { headers, rows };
+      }
+    }
+  } catch { /* ignore parse errors */ }
+  return null;
+}
+
 function renderArtifactTextForClipboard(artifact: ArtifactRecord): string {
   if (artifact.type === 'text/markdown') {
     return normalizeArtifactContentForType('text/markdown', artifact.content || '');
@@ -1201,6 +1233,7 @@ export function ArtifactPane({
   );
   const hasPublishMenu = Boolean(onPublishAction && normalizedPublishActions.length > 0);
   const sourceExtension = artifactFileExtension(displayedArtifact.type);
+  const isGridArtifact = displayedArtifact.type === 'application/vnd.stimulir.grid+json';
   const supportsOfficeExport =
     displayedArtifact.type === 'text/markdown' || displayedArtifact.type === 'text/html';
   const docxAction = supportsOfficeExport
@@ -1335,6 +1368,32 @@ export function ArtifactPane({
     } finally {
       scheduleReset('download');
     }
+  };
+
+  const handleDownloadGridCsv = () => {
+    try {
+      const parsed = parseGridForDownload(displayedArtifact.content || '');
+      if (!parsed) return;
+      const csv = [parsed.headers.join(','), ...parsed.rows.map(r => r.map(v => `"${String(v ?? '').replace(/"/g, '""')}"`).join(','))].join('\n');
+      const blob = new Blob(['\ufeff', csv], { type: 'text/csv;charset=utf-8' });
+      triggerBlobDownload(blob, `${slugifyArtifactTitle(displayedArtifact.title)}-v${displayedArtifact.version}.csv`);
+      setDownloadStatus('done');
+      setDownloadMenuOpen(false);
+    } catch { setDownloadStatus('error'); } finally { scheduleReset('download'); }
+  };
+
+  const handleDownloadGridXlsx = async () => {
+    try {
+      const parsed = parseGridForDownload(displayedArtifact.content || '');
+      if (!parsed) return;
+      const XLSX = await import('xlsx');
+      const ws = XLSX.utils.aoa_to_sheet([parsed.headers, ...parsed.rows]);
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, ws, 'Sheet1');
+      XLSX.writeFile(wb, `${slugifyArtifactTitle(displayedArtifact.title)}-v${displayedArtifact.version}.xlsx`);
+      setDownloadStatus('done');
+      setDownloadMenuOpen(false);
+    } catch { setDownloadStatus('error'); } finally { scheduleReset('download'); }
   };
 
   const handleDownloadDoc = async () => {
@@ -1495,6 +1554,24 @@ export function ArtifactPane({
                 >
                   Download source (.{sourceExtension})
                 </button>
+                {isGridArtifact ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={handleDownloadGridCsv}
+                      className="flex w-full items-center rounded-lg px-2 py-1.5 text-left text-xs font-medium text-foreground hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))]"
+                    >
+                      Download as .csv
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleDownloadGridXlsx()}
+                      className="flex w-full items-center rounded-lg px-2 py-1.5 text-left text-xs font-medium text-foreground hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))]"
+                    >
+                      Download as .xlsx
+                    </button>
+                  </>
+                ) : null}
                 {supportsOfficeExport ? (
                   <>
                     {docxAction.visible ? (
