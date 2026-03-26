@@ -1078,6 +1078,99 @@ CAPABILITY_REGISTRY: dict[str, CapabilityDefinition] = {
         ),
         output_schema=_object_schema({"signal": {"type": "object"}}),
     ),
+    # -- Communication gateway capabilities (invoice chase, team messaging) -----
+    "list_pending_chases": CapabilityDefinition(
+        key="list_pending_chases",
+        kind="query",
+        title="List pending invoice chases",
+        description="List transactions missing invoices/receipts, grouped by team member. Shows who needs to be chased and through which channel.",
+        domains=("finance_ops",),
+        mutates=False,
+        requires_confirmation=False,
+        audit_level="standard",
+        ext_app_supported=True,
+        input_schema=_object_schema(
+            {
+                "month_key": {"type": "string", "description": "Month to check (YYYY-MM), defaults to current"},
+                "group_by": {"type": "string", "description": "Group results by: assignee, vendor, or date"},
+            }
+        ),
+        output_schema=_object_schema({"chases": {"type": "array"}, "count": {"type": "integer"}}),
+    ),
+    "send_chase_message": CapabilityDefinition(
+        key="send_chase_message",
+        kind="action",
+        title="Send invoice chase message",
+        description="Send a chase message to a team member via Slack, email, or WhatsApp asking for missing invoices or receipts.",
+        domains=("finance_ops",),
+        mutates=True,
+        requires_confirmation=True,
+        audit_level="high",
+        ext_app_supported=True,
+        input_schema=_object_schema(
+            {
+                "recipient": {"type": "string", "description": "Email or name of team member"},
+                "channel": {"type": "string", "description": "slack, email, whatsapp, or auto"},
+                "transactions": {"type": "array", "description": "List of {task_id, vendor, amount, date} objects"},
+                "tone": {"type": "string", "description": "friendly, firm, or urgent"},
+                "message_override": {"type": "string", "description": "Custom message text"},
+            },
+            required=("recipient", "channel", "transactions"),
+        ),
+        output_schema=_object_schema({"sent": {"type": "boolean"}, "channel_used": {"type": "string"}, "message_id": {"type": "string"}}),
+    ),
+    "batch_chase": CapabilityDefinition(
+        key="batch_chase",
+        kind="action",
+        title="Batch chase for invoices",
+        description="Send chase messages to multiple team members at once for all missing invoices in a given month.",
+        domains=("finance_ops",),
+        mutates=True,
+        requires_confirmation=True,
+        audit_level="high",
+        ext_app_supported=True,
+        input_schema=_object_schema(
+            {
+                "month_key": {"type": "string", "description": "Month to chase for (YYYY-MM)"},
+                "channel": {"type": "string", "description": "Default channel: slack, email, whatsapp, or auto"},
+                "tone": {"type": "string", "description": "friendly, firm, or urgent"},
+                "exclude": {"type": "array", "description": "Email addresses to skip"},
+            },
+            required=("month_key",),
+        ),
+        output_schema=_object_schema({"sent_count": {"type": "integer"}, "chases": {"type": "array"}}),
+    ),
+    "check_chase_status": CapabilityDefinition(
+        key="check_chase_status",
+        kind="query",
+        title="Check chase status",
+        description="Check which invoice chases have been responded to and which are still pending.",
+        domains=("finance_ops",),
+        mutates=False,
+        requires_confirmation=False,
+        audit_level="standard",
+        ext_app_supported=True,
+        input_schema=_object_schema({"month_key": {"type": "string"}}),
+        output_schema=_object_schema({"chases": {"type": "array"}, "responded": {"type": "integer"}, "pending": {"type": "integer"}}),
+    ),
+    "scan_inbox_for_invoices": CapabilityDefinition(
+        key="scan_inbox_for_invoices",
+        kind="action",
+        title="Scan inbox for invoices",
+        description="Scan connected email inbox for invoice attachments that match pending transactions.",
+        domains=("finance_ops",),
+        mutates=False,
+        requires_confirmation=False,
+        audit_level="standard",
+        ext_app_supported=True,
+        input_schema=_object_schema(
+            {
+                "month_key": {"type": "string", "description": "Month to match against"},
+                "sender_filter": {"type": "string", "description": "Only scan emails from this sender"},
+            }
+        ),
+        output_schema=_object_schema({"matches": {"type": "array"}, "count": {"type": "integer"}}),
+    ),
     "list_business_profiles": CapabilityDefinition(
         key="list_business_profiles",
         kind="query",
@@ -4029,6 +4122,125 @@ async def _handle_dismiss_growth_signal(
     }
 
 
+async def _handle_list_pending_chases(
+    *, db: AsyncSession, scope: dict[str, Any], args: dict[str, Any], authorized_scope: BusinessScope | None, invocation: "CapabilityInvocation | None" = None, **_: Any,
+) -> dict[str, Any]:
+    """List transactions missing invoices, grouped by assignee."""
+    from app.models.task import Task
+
+    tenant_scope = _require_authorized_scope(authorized_scope, "list_pending_chases")
+    bp_id = tenant_scope.business_profile_id
+    month_key = str(args.get("month_key") or "").strip()
+
+    stmt = select(Task).where(
+        Task.business_profile_id == bp_id,
+        Task.status.in_(["pending", "needs_context"]),
+    )
+    if month_key:
+        stmt = stmt.where(Task.month_key == month_key)
+    result = await db.execute(stmt.order_by(Task.created_at.desc()).limit(50))
+    tasks = result.scalars().all()
+
+    # Group by leased_by or extracted_data assignee
+    by_assignee: dict[str, list[dict[str, Any]]] = {}
+    for t in tasks:
+        extracted = t.extracted_data or {}
+        assignee = str(extracted.get("assignee") or extracted.get("card_holder") or t.leased_by or "Unassigned")
+        by_assignee.setdefault(assignee, []).append({
+            "task_id": str(t.id)[:8],
+            "vendor": extracted.get("vendor_name") or extracted.get("description") or "Unknown",
+            "amount": str(extracted.get("amount") or ""),
+            "date": str(extracted.get("date") or t.created_at.isoformat()[:10] if t.created_at else ""),
+        })
+
+    inv_id = str(invocation.id) if invocation else ""
+    cards = []
+    for assignee, items in by_assignee.items():
+        cards.append({
+            "invocationId": inv_id,
+            "cardId": f"chase-{assignee[:8]}",
+            "type": "invoice_chase_group",
+            "title": f"{assignee} — {len(items)} missing",
+            "subtitle": f"{len(items)} invoice{'s' if len(items) != 1 else ''} needed",
+            "status": "active",
+            "payload": {"assignee": assignee, "transactions": items},
+            "actions": [
+                {"id": "chase_slack", "label": "Chase on Slack", "kind": "primary", "eventType": "submit", "payload": {"recipient": assignee, "channel": "slack"}},
+                {"id": "chase_email", "label": "Chase on Email", "kind": "secondary", "eventType": "submit", "payload": {"recipient": assignee, "channel": "email"}},
+            ],
+        })
+
+    return {"success": True, "data": {"chases": list(by_assignee.values()), "count": len(tasks)}, "cards": cards}
+
+
+async def _handle_send_chase_message(
+    *, db: AsyncSession, args: dict[str, Any], authorized_scope: BusinessScope | None, invocation: "CapabilityInvocation | None" = None, **_: Any,
+) -> dict[str, Any]:
+    """Send a chase message via Slack/email/WhatsApp. Stub — wire to actual messaging APIs."""
+    _require_authorized_scope(authorized_scope, "send_chase_message")
+    recipient = str(args.get("recipient") or "").strip()
+    channel = str(args.get("channel") or "auto").strip().lower()
+    transactions = args.get("transactions") or []
+    tone = str(args.get("tone") or "friendly").strip()
+
+    if not recipient:
+        raise CapabilityExecutionError("recipient is required", status_code=422)
+    if not transactions:
+        raise CapabilityExecutionError("transactions list is required", status_code=422)
+
+    # TODO: Wire to actual Slack API / email service / WhatsApp gateway
+    # For now, return a confirmation card showing what would be sent
+    inv_id = str(invocation.id) if invocation else ""
+    items_summary = ", ".join(f"{t.get('vendor', '?')} ({t.get('amount', '?')})" for t in transactions[:3])
+    if len(transactions) > 3:
+        items_summary += f" and {len(transactions) - 3} more"
+
+    return {
+        "success": True,
+        "data": {"sent": False, "channel_used": channel, "message_id": "", "status": "pending_integration"},
+        "cards": [{
+            "invocationId": inv_id,
+            "cardId": f"chase-sent-{recipient[:8]}",
+            "type": "invoice_chase_sent",
+            "title": f"Chase: {recipient}",
+            "description": f"Ready to send {tone} {channel} message for: {items_summary}",
+            "status": "pending",
+            "payload": {"recipient": recipient, "channel": channel, "transactions": transactions, "tone": tone},
+            "actions": [
+                {"id": "confirm_send", "label": f"Send via {channel.title()}", "kind": "primary", "eventType": "submit"},
+                {"id": "edit_message", "label": "Edit Message", "kind": "secondary", "eventType": "submit"},
+            ],
+        }],
+        "uiActions": [{"type": "toast", "message": f"Chase prepared for {recipient} via {channel}", "tone": "info"}],
+    }
+
+
+async def _handle_batch_chase(
+    *, db: AsyncSession, args: dict[str, Any], authorized_scope: BusinessScope | None, invocation: "CapabilityInvocation | None" = None, **_: Any,
+) -> dict[str, Any]:
+    """Batch chase — stub that delegates to list_pending_chases + send_chase_message."""
+    _require_authorized_scope(authorized_scope, "batch_chase")
+    # TODO: Implement actual batch sending
+    return {"success": True, "data": {"sent_count": 0, "status": "pending_integration", "chases": []},
+            "uiActions": [{"type": "toast", "message": "Batch chase capability ready — connect Slack or email to activate", "tone": "info"}]}
+
+
+async def _handle_check_chase_status(
+    *, db: AsyncSession, args: dict[str, Any], authorized_scope: BusinessScope | None, **_: Any,
+) -> dict[str, Any]:
+    """Check chase response status — stub."""
+    _require_authorized_scope(authorized_scope, "check_chase_status")
+    return {"success": True, "data": {"chases": [], "responded": 0, "pending": 0}}
+
+
+async def _handle_scan_inbox_for_invoices(
+    *, db: AsyncSession, args: dict[str, Any], authorized_scope: BusinessScope | None, **_: Any,
+) -> dict[str, Any]:
+    """Scan inbox for matching invoices — stub."""
+    _require_authorized_scope(authorized_scope, "scan_inbox_for_invoices")
+    return {"success": True, "data": {"matches": [], "count": 0}}
+
+
 async def _handle_list_business_profiles(
     *,
     db: AsyncSession,
@@ -4123,6 +4335,11 @@ CAPABILITY_HANDLERS: dict[str, CapabilityHandler] = {
     "search_growth_signals": _handle_search_growth_signals,
     "qualify_growth_signal": _handle_qualify_growth_signal,
     "dismiss_growth_signal": _handle_dismiss_growth_signal,
+    "list_pending_chases": _handle_list_pending_chases,
+    "send_chase_message": _handle_send_chase_message,
+    "batch_chase": _handle_batch_chase,
+    "check_chase_status": _handle_check_chase_status,
+    "scan_inbox_for_invoices": _handle_scan_inbox_for_invoices,
     "list_business_profiles": _handle_list_business_profiles,
     "get_billing_status": _handle_get_billing_status,
     "get_dashboard_summary": _handle_get_dashboard_summary,
