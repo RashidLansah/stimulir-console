@@ -66,6 +66,160 @@ class LaneDecision:
     policy: RuntimePolicy | None = None
 
 
+# ---------------------------------------------------------------------------
+# StreamChunker — splits a linear token stream into typed prose/widget chunks
+# ---------------------------------------------------------------------------
+# Sits between the LLM delta stream and SSE emission. Detects blank-line +
+# `<div style=` transitions to split prose from HTML widgets. Prose deltas
+# stream immediately; widget HTML is buffered until balanced tags complete,
+# then emitted as a single shot.
+#
+# Emits lightweight boundary events (chunk_start / chunk_end) alongside the
+# normal `content` events so the frontend can build a typed chunk array
+# without reparsing the full response string.
+# ---------------------------------------------------------------------------
+
+_WIDGET_OPEN_RE = re.compile(
+    r"<(?:div|svg)\b[^>]*\bstyle\s*=", re.IGNORECASE
+)
+
+
+class StreamChunker:
+    """Splits a linear content stream into typed prose / html_widget chunks."""
+
+    def __init__(self, sse_fn):
+        self._sse = sse_fn  # function to serialize an SSE event dict → str
+        self._mode: str = "idle"  # idle | prose | widget
+        self._chunk_idx: int = 0
+        self._buffer: str = ""
+        self._widget_tag: str = "div"  # tag name of the current widget root
+
+    # -- public API ----------------------------------------------------------
+
+    def feed(self, delta: str) -> list[str]:
+        """Accept a content delta. Return list of SSE event strings to yield."""
+        if not delta:
+            return []
+        self._buffer += delta
+        return self._drain()
+
+    def flush(self) -> list[str]:
+        """Flush remaining buffer at end of stream."""
+        events: list[str] = []
+        if self._mode == "widget" and self._buffer.strip():
+            # Widget never closed — emit what we have as widget content
+            events.append(self._sse({"type": "content", "content": self._buffer.strip()}))
+            events.append(self._sse({"type": "chunk_end", "chunk_id": f"c-{self._chunk_idx}"}))
+            self._buffer = ""
+        elif self._buffer.strip():
+            if self._mode == "idle":
+                self._mode = "prose"
+                events.append(self._sse({"type": "chunk_start", "chunk_id": f"c-{self._chunk_idx}", "chunk_type": "prose"}))
+            events.append(self._sse({"type": "content", "content": self._buffer}))
+            events.append(self._sse({"type": "chunk_end", "chunk_id": f"c-{self._chunk_idx}"}))
+            self._buffer = ""
+        elif self._mode not in ("idle",):
+            events.append(self._sse({"type": "chunk_end", "chunk_id": f"c-{self._chunk_idx}"}))
+        return events
+
+    # -- internal ------------------------------------------------------------
+
+    def _drain(self) -> list[str]:
+        events: list[str] = []
+        iterations = 0
+        while self._buffer and iterations < 50:
+            iterations += 1
+            if self._mode == "idle":
+                self._mode = "prose"
+                events.append(self._sse({"type": "chunk_start", "chunk_id": f"c-{self._chunk_idx}", "chunk_type": "prose"}))
+
+            if self._mode == "prose":
+                consumed = self._drain_prose(events)
+                if not consumed:
+                    break
+
+            elif self._mode == "widget":
+                consumed = self._drain_widget(events)
+                if not consumed:
+                    break
+        return events
+
+    def _drain_prose(self, events: list[str]) -> bool:
+        """Process buffer in prose mode. Returns True if progress was made."""
+        # Look for widget start: blank line followed by <div style= or <svg style=
+        match = re.search(r"\n\s*\n\s*(?=<(?:div|svg)\b)", self._buffer, re.IGNORECASE)
+        if match:
+            # Check that the tag after the blank line actually has style=
+            after = self._buffer[match.end():]
+            if _WIDGET_OPEN_RE.match(after):
+                # Emit prose up to the blank line
+                prose = self._buffer[: match.start()]
+                if prose.strip():
+                    events.append(self._sse({"type": "content", "content": prose}))
+                # End prose chunk, start widget chunk
+                events.append(self._sse({"type": "chunk_end", "chunk_id": f"c-{self._chunk_idx}"}))
+                self._chunk_idx += 1
+                # Detect tag name for balanced matching
+                tag_m = re.match(r"<(div|svg)\b", after, re.IGNORECASE)
+                self._widget_tag = tag_m.group(1).lower() if tag_m else "div"
+                events.append(self._sse({"type": "chunk_start", "chunk_id": f"c-{self._chunk_idx}", "chunk_type": "html_widget"}))
+                self._mode = "widget"
+                self._buffer = after  # drop the blank lines, keep from <div...
+                return True
+
+        # No widget transition found — emit safe prose (hold back tail for partial match)
+        hold = 20  # enough to cover `\n\n<div style=`
+        safe = len(self._buffer) - hold
+        if safe > 0:
+            emit = self._buffer[:safe]
+            self._buffer = self._buffer[safe:]
+            events.append(self._sse({"type": "content", "content": emit}))
+            return True
+        return False  # need more data
+
+    def _drain_widget(self, events: list[str]) -> bool:
+        """Process buffer in widget mode. Returns True if progress was made."""
+        end = self._find_balanced_close(self._buffer, self._widget_tag)
+        if end <= 0:
+            return False  # widget incomplete, wait for more tokens
+
+        widget_html = self._buffer[:end].strip()
+        remaining = self._buffer[end:]
+
+        # Emit the complete widget as a single content event
+        events.append(self._sse({"type": "content", "content": widget_html}))
+        events.append(self._sse({"type": "chunk_end", "chunk_id": f"c-{self._chunk_idx}"}))
+        self._chunk_idx += 1
+
+        # Start new prose chunk
+        self._mode = "prose"
+        events.append(self._sse({"type": "chunk_start", "chunk_id": f"c-{self._chunk_idx}", "chunk_type": "prose"}))
+        self._buffer = remaining
+        return True
+
+    @staticmethod
+    def _find_balanced_close(html: str, tag_name: str) -> int:
+        """Find end index (after closing tag) of the outermost balanced tag."""
+        open_re = re.compile(rf"<{tag_name}\b", re.IGNORECASE)
+        close_re = re.compile(rf"</{tag_name}\s*>", re.IGNORECASE)
+        depth = 0
+        pos = 0
+        while pos < len(html):
+            next_open = open_re.search(html, pos)
+            next_close = close_re.search(html, pos)
+            if not next_close:
+                return -1
+            if next_open and next_open.start() < next_close.start():
+                depth += 1
+                pos = next_open.end()
+            else:
+                depth -= 1
+                if depth <= 0:
+                    return next_close.end()
+                pos = next_close.end()
+        return -1
+
+
 class WorkspaceToolRuntimeOrchestrator:
     """Unified workspace runtime selector + sandbox stream normalizer."""
 
@@ -1107,6 +1261,7 @@ class WorkspaceToolRuntimeOrchestrator:
             artifact_phase_emitted = False
             artifact_marker_window = ""
             inside_think_tag = False  # Track if we're inside a <think> block
+            chunker = StreamChunker(self._sse)
 
             def _is_artifact_marker_pending(window: str) -> bool:
                 marker = "<antartifact"
@@ -1169,7 +1324,8 @@ class WorkspaceToolRuntimeOrchestrator:
                                     writing_phase_emitted = True
                                     yield self._sse({"type": "phase", "phase": "writing"})
                                 content_emitted = True
-                                yield self._sse({"type": "content", "content": visible_delta})
+                                for _evt in chunker.feed(visible_delta):
+                                    yield _evt
                         continue
 
                     if event_type == "item.completed":
@@ -1190,7 +1346,8 @@ class WorkspaceToolRuntimeOrchestrator:
                                     yield self._sse({"type": "phase", "phase": "writing"})
                                 content_emitted = True
                                 streamed_text_accumulated = completed_text
-                                yield self._sse({"type": "content", "content": completed_text})
+                                for _evt in chunker.feed(completed_text):
+                                    yield _evt
                         continue
 
                     if event_type in {"reasoning_start", "reasoning_delta", "reasoning_done"}:
@@ -1214,6 +1371,10 @@ class WorkspaceToolRuntimeOrchestrator:
                 yield self._sse({"type": "error", "error": str(exc), "error_code": "llm_stream_error"})
                 yield self._sse({"type": "done"})
                 return
+
+            # Flush any buffered content from the chunker
+            for _evt in chunker.flush():
+                yield _evt
 
             if not content_emitted:
                 yield self._sse({"type": "error", "error": "LLM turn ended without assistant response content.", "error_code": "llm_no_content"})
@@ -1547,6 +1708,7 @@ class WorkspaceToolRuntimeOrchestrator:
             runtime_tool_action_count = 0
             non_text_output_emitted = False
             seen_tool_call_ids: set[str] = set()
+            chunker = StreamChunker(self._sse)
             artifact_marker_window = ""
             artifact_event_seen = False
             fallback_used = False
@@ -1656,7 +1818,8 @@ class WorkspaceToolRuntimeOrchestrator:
                                     writing_phase_emitted = True
                                     yield self._sse({"type": "phase", "phase": "writing"})
                                 content_emitted = True
-                                yield self._sse({"type": "content", "content": delta})
+                                for _evt in chunker.feed(delta):
+                                    yield _evt
                             continue
 
                         if event_type == "item.completed":
@@ -1669,7 +1832,8 @@ class WorkspaceToolRuntimeOrchestrator:
                                         yield self._sse({"type": "phase", "phase": "writing"})
                                     content_emitted = True
                                     streamed_text_accumulated = completed_text
-                                    yield self._sse({"type": "content", "content": completed_text})
+                                    for _evt in chunker.feed(completed_text):
+                                        yield _evt
                                 else:
                                     normalized_completed = self._normalize_stream_text(completed_text)
                                     normalized_streamed = self._normalize_stream_text(streamed_text_accumulated)
@@ -1865,6 +2029,10 @@ class WorkspaceToolRuntimeOrchestrator:
             yield self._sse({"type": "error", "error": str(exc), "error_code": "sandbox_stream_error"})
             yield self._sse({"type": "done"})
             return
+
+        # Flush any buffered content from the chunker
+        for _evt in chunker.flush():
+            yield _evt
 
         if not content_emitted and not non_text_output_emitted and not awaiting_agent_input:
             error_code = "sandbox_no_content" if decision.mode == "force" else "llm_no_content"

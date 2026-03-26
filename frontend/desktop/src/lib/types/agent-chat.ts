@@ -111,6 +111,15 @@ export interface BrowserExecutionStep {
   error?: string;
 }
 
+/** A typed chunk in an interleaved prose/widget response stream. */
+export interface MessageChunk {
+  id: string;
+  type: 'prose' | 'html_widget';
+  content: string;
+  /** True while this chunk is still receiving deltas. */
+  streaming: boolean;
+}
+
 export interface ChatMessage {
   id: string;
   sessionId: string;
@@ -139,6 +148,9 @@ export interface ChatMessage {
   activity?: string;
   activityStartedAt?: string;
   skillName?: string;
+
+  /** Typed content chunks from the StreamChunker (prose/html_widget interleaving). */
+  chunks?: MessageChunk[];
 }
 
 // =============================================================================

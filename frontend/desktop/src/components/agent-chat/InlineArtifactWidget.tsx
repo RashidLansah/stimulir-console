@@ -51,7 +51,7 @@ export function buildWidgetSrcDoc(content: string, title: string, widgetId: stri
       }
       * { box-sizing: border-box; }
       html, body { margin: 0; padding: 0; background: transparent; color: var(--color-text-primary); font-family: var(--font-sans); }
-      body { width: 100%; overflow: hidden; }
+      body { width: 100%; overflow: hidden; padding: 4px 10px; }
       .widget-root { width: 100%; }
       svg:not([width]) { width: 100%; height: auto; display: block; }
       input[type="checkbox"] { margin: 0; }

@@ -63,7 +63,7 @@ Structure your response as:
 Output this HTML block exactly. Replace ONLY the 6 «slots» with computed values.
 
 ```html
-<div style="font-family:system-ui,-apple-system,sans-serif;max-width:100%;padding:8px 0;"><div style="display:flex;align-items:flex-start;justify-content:space-between;margin-bottom:12px;"><div><div style="font-size:10px;font-weight:700;color:#c9a07a;letter-spacing:0.06em;text-transform:uppercase;margin-bottom:2px;">Month Close</div><div style="font-size:20px;font-weight:700;color:#0f172a;line-height:1.2;">«MONTH_YEAR»</div><div style="font-size:12px;color:#64748b;margin-top:2px;">«N_APPROVED» approved · «N_PENDING» pending</div></div><div style="text-align:right;"><div style="font-size:28px;font-weight:800;color:#0f172a;line-height:1;">«PERCENT»%</div><div style="font-size:10px;font-weight:600;color:#64748b;letter-spacing:0.05em;text-transform:uppercase;">Complete</div></div></div><div style="height:6px;border-radius:3px;background:#e2e8f0;margin-bottom:14px;overflow:hidden;"><div style="height:100%;width:«PERCENT»%;border-radius:3px;background:linear-gradient(90deg,#22c55e,#16a34a);"></div></div><div style="display:flex;gap:8px;"><div style="flex:1;padding:10px 12px;border-radius:8px;background:#f0fdf4;border:1px solid #bbf7d0;"><div style="font-size:10px;font-weight:700;color:#16a34a;letter-spacing:0.05em;margin-bottom:2px;">Approved</div><div style="font-size:17px;font-weight:700;color:#15803d;">«APPROVED_AMOUNT»</div></div><div style="flex:1;padding:10px 12px;border-radius:8px;background:#fff7ed;border:1px solid #fed7aa;"><div style="font-size:10px;font-weight:700;color:#ea580c;letter-spacing:0.05em;margin-bottom:2px;">Pending</div><div style="font-size:17px;font-weight:700;color:#c2410c;">«PENDING_AMOUNT»</div></div></div></div>
+<div style="font-family:system-ui,-apple-system,sans-serif;max-width:100%;padding:10px 14px;"><div style="display:flex;align-items:flex-start;justify-content:space-between;margin-bottom:12px;"><div><div style="font-size:10px;font-weight:700;color:#c9a07a;letter-spacing:0.06em;text-transform:uppercase;margin-bottom:2px;">Month Close</div><div style="font-size:20px;font-weight:700;color:#0f172a;line-height:1.2;">«MONTH_YEAR»</div><div style="font-size:12px;color:#64748b;margin-top:2px;">«N_APPROVED» approved · «N_PENDING» pending</div></div><div style="text-align:right;"><div style="font-size:28px;font-weight:800;color:#0f172a;line-height:1;">«PERCENT»%</div><div style="font-size:10px;font-weight:600;color:#64748b;letter-spacing:0.05em;text-transform:uppercase;">Complete</div></div></div><div style="height:6px;border-radius:3px;background:#e2e8f0;margin-bottom:14px;overflow:hidden;"><div style="height:100%;width:«PERCENT»%;border-radius:3px;background:linear-gradient(90deg,#22c55e,#16a34a);"></div></div><div style="display:flex;gap:8px;"><div style="flex:1;padding:10px 12px;border-radius:8px;background:#f0fdf4;border:1px solid #bbf7d0;"><div style="font-size:10px;font-weight:700;color:#16a34a;letter-spacing:0.05em;margin-bottom:2px;">Approved</div><div style="font-size:17px;font-weight:700;color:#15803d;">«APPROVED_AMOUNT»</div></div><div style="flex:1;padding:10px 12px;border-radius:8px;background:#fff7ed;border:1px solid #fed7aa;"><div style="font-size:10px;font-weight:700;color:#ea580c;letter-spacing:0.05em;margin-bottom:2px;">Pending</div><div style="font-size:17px;font-weight:700;color:#c2410c;">«PENDING_AMOUNT»</div></div></div></div>
 ```
 
 Example with real data (for reference only — do not include this in output):
@@ -77,7 +77,7 @@ the task is a suspected duplicate.
 
 **Outer wrapper** (copy once, put rows inside):
 ```html
-<div style="font-family:system-ui,-apple-system,sans-serif;max-width:100%;padding:4px 0;">
+<div style="font-family:system-ui,-apple-system,sans-serif;max-width:100%;padding:6px 14px;">
 <div style="display:flex;align-items:center;justify-content:space-between;padding:6px 0;margin-bottom:2px;">
 <label style="display:flex;align-items:center;gap:6px;font-size:11px;font-weight:600;color:#64748b;cursor:pointer;">
 <input type="checkbox" id="sa" onchange="document.querySelectorAll('.tc').forEach(c=>{c.checked=this.checked});ub()" style="width:15px;height:15px;accent-color:#c9a07a;cursor:pointer;"/>Select all
@@ -90,9 +90,9 @@ the task is a suspected duplicate.
 </div>
 «TASK_ROWS_HERE»
 <script>
-function gs(){return[...document.querySelectorAll('.tc:checked')].map(c=>c.value)}
+function gs(){return[...document.querySelectorAll('.tc:checked')]}
 function ub(){var n=gs().length;var b=document.getElementById('ab');b.style.display=n>0?'flex':'none';document.getElementById('sc').textContent=n+' selected';}
-function ba(a){var ids=gs();if(!ids.length)return;sendPrompt((a==='approve'?'Approve':'Reject')+' tasks '+ids.join(', '));}
+function ba(a){var els=gs();if(!els.length)return;var verb=a==='approve'?'Approve':'Reject';var items=els.map(function(c){return c.getAttribute('data-label')+' (task '+c.value+')'});sendPrompt(verb+' '+items.join(', '));}
 </script>
 </div>
 ```
@@ -100,7 +100,7 @@ function ba(a){var ids=gs();if(!ids.length)return;sendPrompt((a==='approve'?'App
 **CLEAN task row** (no issues — green Approve button):
 ```html
 <div style="display:flex;align-items:center;gap:8px;padding:9px 12px;border:1px solid #e2e8f0;border-radius:8px;margin-bottom:5px;background:#fff;">
-<input type="checkbox" class="tc" value="«TASK_ID»" onchange="ub()" style="width:15px;height:15px;accent-color:#c9a07a;cursor:pointer;flex-shrink:0;"/>
+<input type="checkbox" class="tc" value="«TASK_ID»" data-label="«VENDOR_NAME» — «AMOUNT»" onchange="ub()" style="width:15px;height:15px;accent-color:#c9a07a;cursor:pointer;flex-shrink:0;"/>
 <div style="flex:1;min-width:0;">
 <div style="font-size:13px;font-weight:600;color:#0f172a;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">«VENDOR_NAME»</div>
 <div style="font-size:11px;color:#64748b;">«TASK_TYPE» · «AMOUNT»</div>
@@ -112,7 +112,7 @@ function ba(a){var ids=gs();if(!ids.length)return;sendPrompt((a==='approve'?'App
 **FLAGGED task row** (duplicate/anomaly — amber Review button, highlighted background):
 ```html
 <div style="display:flex;align-items:center;gap:8px;padding:9px 12px;border:1px solid #f59e0b;border-radius:8px;margin-bottom:5px;background:#fefce8;">
-<input type="checkbox" class="tc" value="«TASK_ID»" onchange="ub()" style="width:15px;height:15px;accent-color:#c9a07a;cursor:pointer;flex-shrink:0;"/>
+<input type="checkbox" class="tc" value="«TASK_ID»" data-label="«VENDOR_NAME» — «AMOUNT»" onchange="ub()" style="width:15px;height:15px;accent-color:#c9a07a;cursor:pointer;flex-shrink:0;"/>
 <div style="flex:1;min-width:0;">
 <div style="font-size:13px;font-weight:600;color:#0f172a;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">«VENDOR_NAME» <span style="font-size:10px;font-weight:500;color:#d97706;background:#fef3c7;padding:1px 6px;border-radius:4px;margin-left:4px;">duplicate</span></div>
 <div style="font-size:11px;color:#64748b;">«TASK_TYPE» · «AMOUNT»</div>

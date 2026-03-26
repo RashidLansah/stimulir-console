@@ -226,21 +226,26 @@ export function ChatMessage({
     return [{ identifier: 'generated-artifact', title: 'Generated artifact', type: 'text/markdown', content: '' }];
   }, [isAssistant, isStreaming, message.activity, message.content]);
   const visibleContent = isAssistant ? stripArtifactMarkupFromText(message.content || '') : message.content;
-  // Parse inline blocks from the RAW content (before artifact stripping) so we catch
-  // HTML widgets even if the backend wrapped them in antArtifact tags.
-  // Strip antArtifact tag markers but keep the HTML content inside them for inline parsing.
+
+  // ── Typed chunks (new StreamChunker path) ──────────────────────────
+  // When the backend emits chunk_start/chunk_end events, message.chunks
+  // is populated with typed prose/html_widget blocks. Render directly
+  // from chunks — no HTML parsing needed.
+  const hasTypedChunks = isAssistant && (message.chunks?.length ?? 0) > 0;
+
+  // ── Legacy parser fallback (old messages without chunks) ───────────
   const rawForInlineParse = useMemo(() => {
-    if (!isAssistant) return message.content || '';
+    if (!isAssistant || hasTypedChunks) return '';
     return (message.content || '')
       .replace(/<\/?antArtifact[^>]*>/gi, '')
       .replace(/(?<![<])antArtifact[^>]*>/gi, '')
       .trim();
-  }, [isAssistant, message.content]);
+  }, [isAssistant, hasTypedChunks, message.content]);
   const inlineBlocks = useMemo(
     () => (isAssistant && rawForInlineParse ? parseInlineContentBlocks(rawForInlineParse, isStreaming) : []),
     [isAssistant, rawForInlineParse, isStreaming],
   );
-  const hasInlineWidgets = inlineBlocks.some((b) => b.kind === 'html_widget' || b.kind === 'html_widget_loading');
+  const hasInlineWidgets = hasTypedChunks || inlineBlocks.some((b) => b.kind === 'html_widget' || b.kind === 'html_widget_loading');
   const isArtifactStreaming = isAssistant && isStreaming && /<antArtifact\b/i.test(message.content || '');
   const artifactOnlyNotice =
     isAssistant && !isStreaming && !visibleContent?.trim() && inlineArtifacts.length > 0
@@ -409,7 +414,28 @@ export function ChatMessage({
           )}
 
           {/* Message content — interleaved text + inline HTML widgets */}
-          {hasInlineWidgets ? (
+          {hasTypedChunks ? (
+            /* ── Primary path: typed chunks from StreamChunker ─────── */
+            message.chunks!.map((chunk, idx) =>
+              chunk.type === 'prose' ? (
+                chunk.content.trim() ? (
+                  <div key={chunk.id} className="chat-prose prose prose-neutral max-w-none prose-headings:mb-2 prose-headings:mt-6 prose-headings:font-semibold prose-headings:tracking-tight prose-p:my-3 prose-p:leading-[1.75] prose-ul:my-3 prose-ol:my-3 prose-li:my-1 prose-li:marker:text-[hsl(var(--chat-muted,30_10%_55%))]/40 prose-strong:font-semibold prose-code:rounded-md prose-code:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] prose-code:px-1.5 prose-code:py-0.5 prose-code:text-[0.875em] prose-code:font-medium prose-code:before:content-none prose-code:after:content-none prose-pre:my-4 prose-pre:overflow-x-auto prose-pre:rounded-xl prose-pre:border prose-pre:border-[hsl(var(--chat-border,30_15%_90%))] prose-a:text-[hsl(var(--chat-accent,27_55%_63%))] prose-a:no-underline hover:prose-a:underline prose-blockquote:border-l-[hsl(var(--chat-accent,27_55%_63%))]/30">
+                    <MarkdownContent content={chunk.content} />
+                  </div>
+                ) : null
+              ) : chunk.type === 'html_widget' ? (
+                chunk.streaming ? (
+                  <div key={chunk.id} className="my-3 flex items-center gap-2.5 rounded-2xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] px-4 py-3.5 shadow-[var(--chat-shadow-sm)]">
+                    <div className="h-4 w-4 animate-spin rounded-full border-2 border-[hsl(var(--chat-accent,27_55%_63%))] border-t-transparent" />
+                    <span className="text-[13px] text-[hsl(var(--chat-muted,30_10%_55%))]">Rendering component...</span>
+                  </div>
+                ) : chunk.content.trim() ? (
+                  <InlineHtmlWidget key={chunk.id} html={chunk.content} widgetIndex={idx} onSendPrompt={onSendPrompt} />
+                ) : null
+              ) : null
+            )
+          ) : hasInlineWidgets ? (
+            /* ── Fallback: parser-based detection for old messages ── */
             inlineBlocks.map((block, idx) =>
               block.kind === 'text' ? (
                 <div key={`ib-text-${idx}`} className="chat-prose prose prose-neutral max-w-none prose-headings:mb-2 prose-headings:mt-6 prose-headings:font-semibold prose-headings:tracking-tight prose-p:my-3 prose-p:leading-[1.75] prose-ul:my-3 prose-ol:my-3 prose-li:my-1 prose-li:marker:text-[hsl(var(--chat-muted,30_10%_55%))]/40 prose-strong:font-semibold prose-code:rounded-md prose-code:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] prose-code:px-1.5 prose-code:py-0.5 prose-code:text-[0.875em] prose-code:font-medium prose-code:before:content-none prose-code:after:content-none prose-pre:my-4 prose-pre:overflow-x-auto prose-pre:rounded-xl prose-pre:border prose-pre:border-[hsl(var(--chat-border,30_15%_90%))] prose-a:text-[hsl(var(--chat-accent,27_55%_63%))] prose-a:no-underline hover:prose-a:underline prose-blockquote:border-l-[hsl(var(--chat-accent,27_55%_63%))]/30">

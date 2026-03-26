@@ -1898,6 +1898,8 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
         try {
           const streamStartIso = new Date().toISOString();
           currentActivityLabel = 'Reasoning';
+          // -- Typed chunk tracking (StreamChunker protocol) --
+          let activeChunkId: string | null = null;
           setMessages(prev => prev.map(msg =>
             msg.id === assistantMsgId
               ? {
@@ -1928,11 +1930,19 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                 streamingArtifact,
                 trailingContentAfterArtifact
               );
-              setMessages(prev => prev.map(msg =>
-                msg.id === assistantMsgId
-                  ? { ...msg, content: nextContent }
-                  : msg
-              ));
+              // Update both content (backwards compat) and active chunk
+              setMessages(prev => prev.map(msg => {
+                if (msg.id !== assistantMsgId) return msg;
+                const updated: Record<string, any> = { ...msg, content: nextContent };
+                if (activeChunkId && msg.chunks?.length) {
+                  updated.chunks = msg.chunks.map((c: import('@/lib/types/agent-chat').MessageChunk) =>
+                    c.id === activeChunkId
+                      ? { ...c, content: c.content + chunkText }
+                      : c
+                  );
+                }
+                return updated as typeof msg;
+              }));
             },
             // onDone - mark message complete and save to storage
             async () => {
@@ -2158,6 +2168,31 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                       : msg
                   ));
                 }
+              }
+
+              // ── StreamChunker typed chunk events ──────────────────
+              if (eventType === 'chunk_start') {
+                const chunkId = String(event.chunk_id || '');
+                const chunkType = String(event.chunk_type || 'prose') as 'prose' | 'html_widget';
+                activeChunkId = chunkId;
+                setMessages(prev => prev.map(msg => {
+                  if (msg.id !== assistantMsgId) return msg;
+                  const chunks = [...(msg.chunks || [])];
+                  chunks.push({ id: chunkId, type: chunkType, content: '', streaming: true });
+                  return { ...msg, chunks };
+                }));
+              }
+
+              if (eventType === 'chunk_end') {
+                const chunkId = String(event.chunk_id || '');
+                if (activeChunkId === chunkId) activeChunkId = null;
+                setMessages(prev => prev.map(msg => {
+                  if (msg.id !== assistantMsgId) return msg;
+                  const chunks = (msg.chunks || []).map(c =>
+                    c.id === chunkId ? { ...c, streaming: false } : c
+                  );
+                  return { ...msg, chunks };
+                }));
               }
 
               if (eventType === 'phase') {
