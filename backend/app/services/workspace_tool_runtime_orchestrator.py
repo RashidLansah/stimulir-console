@@ -89,7 +89,7 @@ class StreamChunker:
 
     def __init__(self, sse_fn):
         self._sse = sse_fn  # function to serialize an SSE event dict → str
-        self._mode: str = "idle"  # idle | prose | widget
+        self._mode: str = "idle"  # idle | prose | widget | artifact
         self._chunk_idx: int = 0
         self._buffer: str = ""
         self._widget_tag: str = "div"  # tag name of the current widget root
@@ -106,6 +106,10 @@ class StreamChunker:
     def flush(self) -> list[str]:
         """Flush remaining buffer at end of stream."""
         events: list[str] = []
+        if self._mode == "artifact":
+            # Artifact never closed — discard silently (post-stream finalization handles it)
+            self._buffer = ""
+            return events
         if self._mode == "widget" and self._buffer.strip():
             # Widget never closed — emit what we have as widget content
             events.append(self._sse({"type": "content", "content": self._buffer.strip()}))
@@ -146,10 +150,29 @@ class StreamChunker:
                 consumed = self._drain_widget(events)
                 if not consumed:
                     break
+
+            elif self._mode == "artifact":
+                consumed = self._drain_artifact(events)
+                if not consumed:
+                    break
         return events
 
     def _drain_prose(self, events: list[str]) -> bool:
         """Process buffer in prose mode. Returns True if progress was made."""
+        # Check for artifact start: <antArtifact — must NOT leak into chat stream
+        artifact_match = re.search(r"<antArtifact\b", self._buffer, re.IGNORECASE)
+        if artifact_match:
+            # Emit prose before the artifact tag
+            prose = self._buffer[: artifact_match.start()]
+            if prose.strip():
+                events.append(self._sse({"type": "content", "content": prose}))
+            # End prose chunk, switch to artifact mode (silently absorbs content)
+            events.append(self._sse({"type": "chunk_end", "chunk_id": f"c-{self._chunk_idx}"}))
+            self._chunk_idx += 1
+            self._mode = "artifact"
+            self._buffer = self._buffer[artifact_match.start():]
+            return True
+
         # Look for widget start: blank line followed by <div style= or <svg style=
         match = re.search(r"\n\s*\n\s*(?=<(?:div|svg)\b)", self._buffer, re.IGNORECASE)
         if match:
@@ -171,8 +194,9 @@ class StreamChunker:
                 self._buffer = after  # drop the blank lines, keep from <div...
                 return True
 
-        # No widget transition found — emit safe prose (hold back tail for partial match)
-        hold = 20  # enough to cover `\n\n<div style=`
+        # No widget or artifact transition found — emit safe prose
+        # Hold back enough tail to detect partial `<antArtifact` or `\n\n<div style=`
+        hold = 20
         safe = len(self._buffer) - hold
         if safe > 0:
             emit = self._buffer[:safe]
@@ -199,6 +223,26 @@ class StreamChunker:
         self._mode = "prose"
         events.append(self._sse({"type": "chunk_start", "chunk_id": f"c-{self._chunk_idx}", "chunk_type": "prose"}))
         self._buffer = remaining
+        return True
+
+    def _drain_artifact(self, events: list[str]) -> bool:
+        """Silently absorb artifact content — never emit to chat stream.
+
+        Artifact markup (<antArtifact>...</antArtifact>) is processed
+        post-stream by _finalize_stream_content. The chunker just needs
+        to prevent it from leaking into visible prose chunks.
+        """
+        close_match = re.search(r"</antArtifact\s*>", self._buffer, re.IGNORECASE)
+        if not close_match:
+            return False  # artifact still incomplete, wait for more tokens
+
+        # Artifact closed — discard everything up to and including the close tag
+        remaining = self._buffer[close_match.end():]
+        self._buffer = remaining
+
+        # Resume prose mode
+        self._mode = "prose"
+        events.append(self._sse({"type": "chunk_start", "chunk_id": f"c-{self._chunk_idx}", "chunk_type": "prose"}))
         return True
 
     @staticmethod
