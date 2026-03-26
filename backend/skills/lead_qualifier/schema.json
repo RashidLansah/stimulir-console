@@ -1,0 +1,16 @@
+{
+  "id": "lead_qualifier",
+  "name": "Lead Qualifier",
+  "domain": "growth_ops",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "qualify", "qualify this", "qualify lead", "qualify signal",
+    "add as lead", "create lead", "convert to lead",
+    "enrich", "enrich lead", "enrich this",
+    "tell me about this lead", "lead detail", "lead info",
+    "who is", "what do we know about"
+  ],
+  "output_format": "tool_intents",
+  "requires_data": ["growth_signals", "growth_leads"],
+  "inline": false
+}

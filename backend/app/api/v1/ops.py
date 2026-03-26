@@ -165,19 +165,19 @@ DEFAULT_EMPTY_STATE_PROMPTS: dict[str, list[dict[str, str]]] = {
     ],
     "engineering": [
         {
-            "key": "review-backlog",
-            "label": "Review backlog",
-            "prompt": "Review my backlog and identify the most important item to tackle next.",
+            "key": "pr-review-queue",
+            "label": "PR review queue",
+            "prompt": "What PRs need review? Show me the open ones and flag any that are blocking.",
         },
         {
             "key": "deploy-status",
             "label": "Deploy status",
-            "prompt": "Show me the current deployment status and any blockers or failed checks.",
+            "prompt": "What's the current deployment status across environments? Any failed or pending deploys?",
         },
         {
-            "key": "dispatch-worker",
-            "label": "Dispatch worker",
-            "prompt": "Dispatch a worker for the next task and explain what it should do first.",
+            "key": "engineering-overview",
+            "label": "Engineering overview",
+            "prompt": "Give me a quick overview of engineering activity — open PRs, recent deploys, and any incidents.",
         },
     ],
 }

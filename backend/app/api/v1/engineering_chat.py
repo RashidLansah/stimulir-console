@@ -991,6 +991,24 @@ async def _engineering_chat_stream_impl(
         profile_name=str(profile.name or ""),
         profile_industry=str(profile.industry or ""),
     )
+
+    # ── Skill matching and injection ──────────────────────────────────
+    user_messages = [m for m in request.messages if m.role == "user"]
+    last_user_message = user_messages[-1].content if user_messages else ""
+    try:
+        from app.services.skill_loader import match_and_format_skill
+        _skill_block, _active_skill_meta = await match_and_format_skill(
+            user_message=last_user_message,
+            domain="engineering_ops",
+        )
+        if _skill_block:
+            assembled_system = f"{assembled_system}\n\n{_skill_block}"
+            logger.info("[skill] Activated: %s for message: %s",
+                        _active_skill_meta.get("skill_id") if _active_skill_meta else "?",
+                        last_user_message[:60])
+    except Exception as _skill_exc:
+        logger.debug("Skill matching failed: %s", _skill_exc)
+
     prompt = assembled_system + "\\n\\n" + _build_prompt_from_messages(request.messages)
 
     # Trace this EngineeringOps chat in AgentChat so Overlord can filter it.

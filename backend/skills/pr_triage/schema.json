@@ -1,0 +1,16 @@
+{
+  "id": "pr_triage",
+  "name": "PR Triage",
+  "domain": "engineering_ops",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "what PRs need review", "PR queue", "show open PRs", "triage PRs",
+    "any PRs waiting", "pull requests", "open PRs", "pending reviews",
+    "stale PRs", "PR status", "review queue", "what needs review",
+    "PRs to review", "unreviewed PRs", "approve PR", "request changes",
+    "PR backlog", "who has open PRs", "my PRs", "team PRs"
+  ],
+  "output_format": "tool_intents",
+  "requires_data": ["engineering_prs", "engineering_pipeline"],
+  "inline": false
+}

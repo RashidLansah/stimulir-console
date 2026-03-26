@@ -1,0 +1,19 @@
+{
+  "id": "deploy_tracker",
+  "name": "Deploy Tracker",
+  "domain": "engineering_ops",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "deploy status", "deployment status", "what's deployed", "deploy history",
+    "recent deploys", "production status", "staging status", "rollback",
+    "deploy pipeline", "last deploy", "deploy failed", "deploy health",
+    "environment status", "what's on staging", "what's on prod",
+    "who deployed", "deploy queue", "release status", "ship it",
+    "is production healthy", "any failed deploys"
+  ],
+  "output_format": "inline_widget",
+  "requires_data": ["engineering_deploys"],
+  "widget_type": "application/vnd.stimulir.widget+html",
+  "inline": true,
+  "max_widget_chars": 2000
+}

@@ -1,0 +1,18 @@
+{
+  "id": "pipeline_tracker",
+  "name": "Growth Pipeline Tracker",
+  "domain": "growth_ops",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "pipeline", "pipeline status", "pipeline board", "funnel",
+    "how's my pipeline", "what's in the pipeline", "pipeline overview",
+    "lead status", "leads overview", "how many leads",
+    "conversion rate", "stage breakdown", "pipeline health",
+    "growth status", "growth overview", "what's my growth"
+  ],
+  "output_format": "inline_widget",
+  "requires_data": ["growth_signals", "growth_pipeline", "growth_leads"],
+  "widget_type": "application/vnd.stimulir.widget+html",
+  "inline": true,
+  "max_widget_chars": 2000
+}
