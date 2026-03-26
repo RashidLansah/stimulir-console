@@ -122,6 +122,10 @@ class StreamChunker:
             events.append(self._sse({"type": "chunk_end", "chunk_id": f"c-{self._chunk_idx}"}))
         return events
 
+    def clear_pending_buffer(self) -> None:
+        """Discard any buffered tail when a completed snapshot replaces streamed text."""
+        self._buffer = ""
+
     # -- internal ------------------------------------------------------------
 
     def _drain(self) -> list[str]:
@@ -1852,6 +1856,7 @@ class WorkspaceToolRuntimeOrchestrator:
 
                                     if should_emit_snapshot:
                                         streamed_text_accumulated = completed_text
+                                        chunker.clear_pending_buffer()
                                         yield self._sse({"type": "content", "content": completed_text})
                             continue
 
