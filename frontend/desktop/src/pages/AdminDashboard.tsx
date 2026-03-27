@@ -508,8 +508,8 @@ const PLATFORM_AI_SCOPE_DEFAULTS: Record<
     { key: 'artifact_publish_notion', label: 'Artifact Publish Notion', workspace: 'finance', enabled: true, is_preview: true, superadmin_only: false, business_admin_toggleable: true },
     { key: 'artifact_publish_email', label: 'Artifact Publish Email', workspace: 'finance', enabled: true, is_preview: true, superadmin_only: false, business_admin_toggleable: true },
     { key: 'agent_chat', label: 'Agent Chat', workspace: 'engineering', enabled: true, is_preview: false, superadmin_only: false },
-    { key: 'auto_chase_slack', label: 'Auto Chase via Slack', workspace: 'finance', enabled: false, is_preview: true, superadmin_only: false, business_admin_toggleable: true },
-    { key: 'receipt_ingestion_slack', label: 'Receipt Ingestion via Slack', workspace: 'finance', enabled: false, is_preview: true, superadmin_only: false, business_admin_toggleable: true },
+    // auto_chase_slack and receipt_ingestion_slack are defined in backend
+    // AI_FEATURE_DEFAULTS and returned by the API — no frontend hardcode needed.
   ],
 };
 

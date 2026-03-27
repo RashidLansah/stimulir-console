@@ -249,7 +249,7 @@ AI_FEATURE_DEFAULTS: Dict[str, Dict[str, Any]] = {
     "auto_chase_slack": {
         "label": "Auto Chase via Slack",
         "workspace": "finance",
-        "enabled": False,
+        "enabled": True,
         "is_preview": True,
         "superadmin_only": False,
         "business_admin_toggleable": True,
@@ -257,7 +257,7 @@ AI_FEATURE_DEFAULTS: Dict[str, Dict[str, Any]] = {
     "receipt_ingestion_slack": {
         "label": "Receipt Ingestion via Slack",
         "workspace": "finance",
-        "enabled": False,
+        "enabled": True,
         "is_preview": True,
         "superadmin_only": False,
         "business_admin_toggleable": True,
