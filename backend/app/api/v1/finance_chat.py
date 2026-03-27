@@ -1834,7 +1834,8 @@ FINANCE_FIXTURE_INTENT_PATTERNS = [
     (
         "revenue_breakdown",
         [
-            re.compile(r"\b(revenue|billing|payments?)\b.*\b(breakdown|mix|composition|by category)\b", re.IGNORECASE),
+            re.compile(r"\b(revenue|billing|payments?)\b.*\b(breakdown|break down|mix|composition|by category|by customer|by source)\b", re.IGNORECASE),
+            re.compile(r"\b(breakdown|break down)\b.*\b(revenue|billing|payments?|subscriptions?|invoices?)\b", re.IGNORECASE),
             re.compile(r"\b(bar chart|stacked chart)\b", re.IGNORECASE),
         ],
     ),

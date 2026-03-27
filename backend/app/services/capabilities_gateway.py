@@ -1078,6 +1078,57 @@ CAPABILITY_REGISTRY: dict[str, CapabilityDefinition] = {
         ),
         output_schema=_object_schema({"signal": {"type": "object"}}),
     ),
+    # -- Provider data query capabilities (Stripe, Xero, etc.) -------------------
+    "query_stripe_invoices": CapabilityDefinition(
+        key="query_stripe_invoices",
+        kind="query",
+        title="Query Stripe invoices",
+        description="Fetch recent invoices from the connected Stripe account. Returns customer names, amounts, statuses, and payment details. Use this to break down revenue by customer or find specific transactions.",
+        domains=("finance_ops",),
+        mutates=False,
+        requires_confirmation=False,
+        audit_level="standard",
+        ext_app_supported=True,
+        input_schema=_object_schema(
+            {
+                "month_key": {"type": "string", "description": "Month to query (YYYY-MM), defaults to current"},
+                "limit": {"type": "integer", "description": "Max results (default 50)"},
+                "status_filter": {"type": "string", "description": "Filter by status: paid, open, draft, void, or empty for all"},
+            }
+        ),
+        output_schema=_object_schema({"invoices": {"type": "array"}, "count": {"type": "integer"}, "total_amount": {"type": "number"}}),
+    ),
+    "query_stripe_charges": CapabilityDefinition(
+        key="query_stripe_charges",
+        kind="query",
+        title="Query Stripe charges",
+        description="Fetch recent charges/payments from the connected Stripe account. Returns payment amounts, customer names, and capture status.",
+        domains=("finance_ops",),
+        mutates=False,
+        requires_confirmation=False,
+        audit_level="standard",
+        ext_app_supported=True,
+        input_schema=_object_schema(
+            {
+                "month_key": {"type": "string", "description": "Month to query (YYYY-MM), defaults to current"},
+                "limit": {"type": "integer", "description": "Max results (default 50)"},
+            }
+        ),
+        output_schema=_object_schema({"charges": {"type": "array"}, "count": {"type": "integer"}, "total_amount": {"type": "number"}}),
+    ),
+    "query_stripe_balance": CapabilityDefinition(
+        key="query_stripe_balance",
+        kind="query",
+        title="Query Stripe balance",
+        description="Fetch the current Stripe account balance (available and pending amounts by currency).",
+        domains=("finance_ops",),
+        mutates=False,
+        requires_confirmation=False,
+        audit_level="standard",
+        ext_app_supported=False,
+        input_schema=_object_schema({}),
+        output_schema=_object_schema({"available": {"type": "object"}, "pending": {"type": "object"}}),
+    ),
     # -- Communication gateway capabilities (invoice chase, team messaging) -----
     "list_pending_chases": CapabilityDefinition(
         key="list_pending_chases",
@@ -4122,6 +4173,156 @@ async def _handle_dismiss_growth_signal(
     }
 
 
+async def _handle_query_stripe_invoices(
+    *, db: AsyncSession, args: dict[str, Any], authorized_scope: BusinessScope | None, invocation: "CapabilityInvocation | None" = None, **_: Any,
+) -> dict[str, Any]:
+    """Query Stripe invoices for the connected account."""
+    from app.services.finance_integrations import get_business_stripe_client
+    from datetime import datetime
+
+    tenant_scope = _require_authorized_scope(authorized_scope, "query_stripe_invoices")
+    stripe_client = await get_business_stripe_client(db, business_profile_id=tenant_scope.business_profile_id)
+    if stripe_client is None:
+        return {"success": True, "data": {"invoices": [], "count": 0, "total_amount": 0, "message": "Stripe is not connected. Connect Stripe to query invoice data."}}
+
+    month_key = str(args.get("month_key") or "").strip()
+    limit = min(int(args.get("limit") or 50), 100)
+    status_filter = str(args.get("status_filter") or "").strip().lower()
+
+    start_at = None
+    if month_key:
+        import re as _re
+        if _re.fullmatch(r"\d{4}-\d{2}", month_key):
+            start_at = datetime(int(month_key[:4]), int(month_key[5:7]), 1)
+
+    invoices = await stripe_client.list_recent_invoices(start_at=start_at, limit=limit)
+    if status_filter:
+        invoices = [inv for inv in invoices if inv.status == status_filter]
+
+    total_amount = sum(inv.total for inv in invoices)
+    currency = invoices[0].currency if invoices else "GBP"
+    formatted_total = f"{currency} {total_amount / 100:.2f}"
+
+    inv_id = str(invocation.id) if invocation else ""
+    serialized = []
+    cards = []
+    for inv in invoices:
+        amount_str = f"{inv.currency} {inv.total / 100:.2f}"
+        remaining_str = f"{inv.currency} {inv.amount_remaining / 100:.2f}"
+        serialized.append({
+            "invoice_id": inv.invoice_id,
+            "customer": inv.customer_name,
+            "total": inv.total / 100,
+            "amount_paid": inv.amount_paid / 100,
+            "amount_remaining": inv.amount_remaining / 100,
+            "currency": inv.currency,
+            "status": inv.status,
+            "billing_reason": inv.billing_reason,
+            "created_at": inv.created_at.isoformat() if inv.created_at else None,
+            "due_at": inv.due_at.isoformat() if inv.due_at else None,
+        })
+        cards.append({
+            "invocationId": inv_id,
+            "cardId": f"inv-{inv.invoice_id[:8]}",
+            "type": "stripe_invoice",
+            "title": f"{inv.customer_name or 'Invoice'} — {amount_str}",
+            "subtitle": f"{inv.status.title()} · {inv.billing_reason or 'invoice'}",
+            "status": "complete" if inv.status == "paid" else "active",
+            "payload": {
+                "invoiceId": inv.invoice_id,
+                "customer": inv.customer_name,
+                "total": amount_str,
+                "remaining": remaining_str,
+                "status": inv.status,
+                "hostedUrl": inv.hosted_invoice_url,
+            },
+            "sections": [{
+                "id": f"inv-detail-{inv.invoice_id[:8]}",
+                "kind": "summary",
+                "items": [
+                    {"label": "Customer", "value": inv.customer_name or "Unknown"},
+                    {"label": "Amount", "value": amount_str},
+                    {"label": "Status", "value": inv.status.title()},
+                    {"label": "Remaining", "value": remaining_str},
+                ],
+            }],
+            "actions": [
+                {"id": "view", "label": "View Invoice", "kind": "external", "eventType": "submit", "externalUrl": inv.hosted_invoice_url or ""},
+                {"id": "chase", "label": "Chase Payment", "kind": "primary", "eventType": "submit", "payload": {"invoiceId": inv.invoice_id, "customer": inv.customer_name}},
+            ] if inv.status != "paid" else [
+                {"id": "view", "label": "View Invoice", "kind": "external", "eventType": "submit", "externalUrl": inv.hosted_invoice_url or ""},
+            ],
+        })
+
+    return {
+        "success": True,
+        "data": {"invoices": serialized, "count": len(invoices), "total_amount": total_amount / 100, "formatted_total": formatted_total},
+        "cards": cards,
+    }
+
+
+async def _handle_query_stripe_charges(
+    *, db: AsyncSession, args: dict[str, Any], authorized_scope: BusinessScope | None, **_: Any,
+) -> dict[str, Any]:
+    """Query Stripe charges for the connected account."""
+    from app.services.finance_integrations import get_business_stripe_client
+    from datetime import datetime
+
+    tenant_scope = _require_authorized_scope(authorized_scope, "query_stripe_charges")
+    stripe_client = await get_business_stripe_client(db, business_profile_id=tenant_scope.business_profile_id)
+    if stripe_client is None:
+        return {"success": True, "data": {"charges": [], "count": 0, "total_amount": 0, "message": "Stripe is not connected."}}
+
+    month_key = str(args.get("month_key") or "").strip()
+    limit = min(int(args.get("limit") or 50), 100)
+
+    start_at = None
+    if month_key:
+        import re as _re
+        if _re.fullmatch(r"\d{4}-\d{2}", month_key):
+            start_at = datetime(int(month_key[:4]), int(month_key[5:7]), 1)
+
+    charges = await stripe_client.list_recent_charges(start_at=start_at, limit=limit)
+    total_amount = sum(c.amount_captured for c in charges)
+    currency = charges[0].currency if charges else "GBP"
+
+    serialized = [{
+        "charge_id": c.charge_id,
+        "customer": c.customer_name,
+        "amount": c.amount / 100,
+        "amount_captured": c.amount_captured / 100,
+        "currency": c.currency,
+        "status": c.status,
+        "paid": c.paid,
+        "description": c.description,
+        "created_at": c.created_at.isoformat() if c.created_at else None,
+    } for c in charges]
+
+    return {"success": True, "data": {"charges": serialized, "count": len(charges), "total_amount": total_amount / 100, "currency": currency}}
+
+
+async def _handle_query_stripe_balance(
+    *, db: AsyncSession, authorized_scope: BusinessScope | None, **_: Any,
+) -> dict[str, Any]:
+    """Query Stripe account balance."""
+    from app.services.finance_integrations import get_business_stripe_client
+
+    tenant_scope = _require_authorized_scope(authorized_scope, "query_stripe_balance")
+    stripe_client = await get_business_stripe_client(db, business_profile_id=tenant_scope.business_profile_id)
+    if stripe_client is None:
+        return {"success": True, "data": {"available": {}, "pending": {}, "message": "Stripe is not connected."}}
+
+    balance = await stripe_client.retrieve_balance()
+    return {
+        "success": True,
+        "data": {
+            "available": {k: v / 100 for k, v in balance.available.items()},
+            "pending": {k: v / 100 for k, v in balance.pending.items()},
+            "livemode": balance.livemode,
+        },
+    }
+
+
 async def _handle_list_pending_chases(
     *, db: AsyncSession, scope: dict[str, Any], args: dict[str, Any], authorized_scope: BusinessScope | None, invocation: "CapabilityInvocation | None" = None, **_: Any,
 ) -> dict[str, Any]:
@@ -4335,6 +4536,9 @@ CAPABILITY_HANDLERS: dict[str, CapabilityHandler] = {
     "search_growth_signals": _handle_search_growth_signals,
     "qualify_growth_signal": _handle_qualify_growth_signal,
     "dismiss_growth_signal": _handle_dismiss_growth_signal,
+    "query_stripe_invoices": _handle_query_stripe_invoices,
+    "query_stripe_charges": _handle_query_stripe_charges,
+    "query_stripe_balance": _handle_query_stripe_balance,
     "list_pending_chases": _handle_list_pending_chases,
     "send_chase_message": _handle_send_chase_message,
     "batch_chase": _handle_batch_chase,
