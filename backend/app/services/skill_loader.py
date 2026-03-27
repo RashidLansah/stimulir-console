@@ -4,15 +4,18 @@ Skills are directories under backend/skills/ with a SKILL.md and schema.json.
 The loader matches user intent against skill trigger patterns and injects
 the matching skill's SKILL.md content into the system prompt.
 
-Matching strategy (priority order):
-1. Semantic search via pgvector embeddings (when available)
-2. Keyword pattern matching (fast fallback)
+Matching strategy (priority order — each tier catches what the previous missed):
+1. Keyword pattern matching (instant, deterministic, <1ms)
+2. TF-IDF similarity (fast, in-memory, no API call, <5ms)
+3. Semantic search via HybrIE embeddings (understands paraphrasing, ~50ms)
 """
 
 import json
 import logging
+import math
 import os
 import re
+from collections import Counter
 from pathlib import Path
 from typing import Any, Optional
 
@@ -119,6 +122,139 @@ def _load_all_skills() -> dict[str, SkillDefinition]:
     return _skill_cache
 
 
+# ---------------------------------------------------------------------------
+# Tier 2: TF-IDF matching — catches partial token overlap without API calls
+# ---------------------------------------------------------------------------
+
+_tfidf_idf: dict[str, float] = {}  # token → IDF weight
+_tfidf_skill_vectors: dict[str, dict[str, float]] = {}  # skill_id → {token: tfidf_weight}
+_tfidf_built = False
+
+
+def _tokenize(text: str) -> list[str]:
+    """Simple whitespace + punctuation tokenizer with lowercasing."""
+    return re.findall(r"[a-z0-9]+", text.lower())
+
+
+def _build_skill_corpus_text(skill: SkillDefinition) -> str:
+    """Build a rich text representation of a skill for TF-IDF and embeddings."""
+    parts = [skill.name]
+    parts.extend(skill.trigger_patterns)
+    # Extract "When to activate" and "Trigger phrases" from SKILL.md
+    md = skill.skill_md_content or ""
+    for section in ["When to activate", "Trigger phrases"]:
+        match = re.search(rf"## {section}\s*\n(.*?)(?=\n## |\Z)", md, re.DOTALL)
+        if match:
+            lines = match.group(1).strip().split("\n")
+            for line in lines:
+                cleaned = re.sub(r"^[-*]\s*", "", line).strip().strip('"').strip("'")
+                if cleaned:
+                    parts.append(cleaned)
+    parts.append(skill.domain.replace("_", " "))
+    return " ".join(parts)
+
+
+def _build_tfidf_index() -> None:
+    """Build TF-IDF vectors for all loaded skills. Called once, cached."""
+    global _tfidf_idf, _tfidf_skill_vectors, _tfidf_built
+    if _tfidf_built:
+        return
+
+    skills = _load_all_skills()
+    if not skills:
+        _tfidf_built = True
+        return
+
+    # Build document frequency
+    doc_freq: Counter[str] = Counter()
+    skill_tokens: dict[str, list[str]] = {}
+    for skill in skills.values():
+        corpus_text = _build_skill_corpus_text(skill)
+        tokens = _tokenize(corpus_text)
+        skill_tokens[skill.id] = tokens
+        unique_tokens = set(tokens)
+        for token in unique_tokens:
+            doc_freq[token] += 1
+
+    n_docs = len(skills)
+    # IDF: log(N / df) with smoothing
+    _tfidf_idf = {
+        token: math.log((n_docs + 1) / (df + 1)) + 1
+        for token, df in doc_freq.items()
+    }
+
+    # TF-IDF vectors per skill
+    for skill_id, tokens in skill_tokens.items():
+        tf = Counter(tokens)
+        max_tf = max(tf.values()) if tf else 1
+        vector: dict[str, float] = {}
+        for token, count in tf.items():
+            # Augmented TF to prevent bias toward longer documents
+            normalized_tf = 0.5 + 0.5 * (count / max_tf)
+            vector[token] = normalized_tf * _tfidf_idf.get(token, 1.0)
+        _tfidf_skill_vectors[skill_id] = vector
+
+    _tfidf_built = True
+    logger.info("TF-IDF index built for %d skills, %d unique tokens", n_docs, len(_tfidf_idf))
+
+
+def _tfidf_score(query_tokens: list[str], skill_vector: dict[str, float]) -> float:
+    """Compute TF-IDF cosine similarity between query and skill vector."""
+    if not query_tokens or not skill_vector:
+        return 0.0
+
+    # Build query vector
+    qtf = Counter(query_tokens)
+    max_qtf = max(qtf.values()) if qtf else 1
+    query_vector: dict[str, float] = {}
+    for token, count in qtf.items():
+        if token in _tfidf_idf:
+            normalized_tf = 0.5 + 0.5 * (count / max_qtf)
+            query_vector[token] = normalized_tf * _tfidf_idf[token]
+
+    if not query_vector:
+        return 0.0
+
+    # Cosine similarity
+    dot = sum(query_vector.get(t, 0) * skill_vector.get(t, 0) for t in set(query_vector) | set(skill_vector))
+    mag_q = math.sqrt(sum(v * v for v in query_vector.values()))
+    mag_s = math.sqrt(sum(v * v for v in skill_vector.values()))
+    if mag_q == 0 or mag_s == 0:
+        return 0.0
+    return dot / (mag_q * mag_s)
+
+
+def _tfidf_match(
+    user_message: str,
+    skills: dict[str, SkillDefinition],
+    domain: str = "",
+    threshold: float = 0.15,
+) -> Optional[tuple[SkillDefinition, float]]:
+    """Match skills using TF-IDF similarity. Returns (skill, score) or None."""
+    _build_tfidf_index()
+    query_tokens = _tokenize(user_message)
+    if not query_tokens:
+        return None
+
+    best_skill: Optional[SkillDefinition] = None
+    best_score = 0.0
+
+    for skill in skills.values():
+        if skill.domain and domain and skill.domain != domain:
+            continue
+        vector = _tfidf_skill_vectors.get(skill.id)
+        if not vector:
+            continue
+        score = _tfidf_score(query_tokens, vector)
+        if score > best_score and score >= threshold:
+            best_score = score
+            best_skill = skill
+
+    if best_skill:
+        return best_skill, best_score
+    return None
+
+
 async def _embed_text(text: str) -> Optional[list[float]]:
     """Generate an embedding vector via HybrIE (OpenAI-compatible /v1/embeddings).
 
@@ -178,8 +314,8 @@ async def _get_skill_embedding(skill: SkillDefinition) -> Optional[list[float]]:
     if skill.id in _embeddings_cache:
         return _embeddings_cache[skill.id]
 
-    # Build a text representation of the skill for embedding
-    skill_text = f"{skill.name}. Triggers: {', '.join(skill.trigger_patterns[:8])}. {skill.domain}."
+    # Build a rich text representation for embedding (same corpus as TF-IDF)
+    skill_text = _build_skill_corpus_text(skill)
     embedding = await _embed_text(skill_text)
     if embedding:
         _embeddings_cache[skill.id] = embedding
@@ -223,9 +359,10 @@ async def match_skill(
 ) -> Optional[SkillDefinition]:
     """Find the best matching skill for the user's message.
 
-    Strategy:
-    1. Try semantic search via embeddings (if available and use_semantic=True)
-    2. Fall back to keyword pattern matching
+    Three-tier strategy (each catches what the previous missed):
+    1. Keyword pattern matching — instant, deterministic (<1ms)
+    2. TF-IDF similarity — in-memory, no API call (<5ms)
+    3. HybrIE semantic embeddings — understands paraphrasing (~50ms)
 
     Returns the skill with the highest confidence score above threshold,
     or None if no skill matches.
@@ -234,18 +371,7 @@ async def match_skill(
     if not skills:
         return None
 
-    # Try semantic matching first
-    if use_semantic:
-        semantic_result = await _semantic_match(user_message, skills, domain)
-        if semantic_result:
-            skill, score = semantic_result
-            logger.info(
-                "Semantic matched skill: %s (score=%.3f) for: %s",
-                skill.id, score, user_message[:80],
-            )
-            return skill
-
-    # Fall back to keyword matching
+    # ── Tier 1: Keyword pattern matching (instant, deterministic) ──────
     best_skill: Optional[SkillDefinition] = None
     best_score = 0.0
 
@@ -257,10 +383,33 @@ async def match_skill(
 
     if best_skill:
         logger.info(
-            "Keyword matched skill: %s (score=%.2f) for: %s",
+            "[tier1-keyword] Matched skill: %s (score=%.2f) for: %s",
             best_skill.id, best_score, user_message[:80],
         )
+        return best_skill
 
+    # ── Tier 2: TF-IDF similarity (fast, no API call) ─────────────────
+    tfidf_result = _tfidf_match(user_message, skills, domain, threshold=0.15)
+    if tfidf_result:
+        skill, score = tfidf_result
+        logger.info(
+            "[tier2-tfidf] Matched skill: %s (score=%.3f) for: %s",
+            skill.id, score, user_message[:80],
+        )
+        return skill
+
+    # ── Tier 3: HybrIE semantic embeddings (understands paraphrasing) ──
+    if use_semantic:
+        semantic_result = await _semantic_match(user_message, skills, domain)
+        if semantic_result:
+            skill, score = semantic_result
+            logger.info(
+                "[tier3-semantic] Matched skill: %s (score=%.3f) for: %s",
+                skill.id, score, user_message[:80],
+            )
+            return skill
+
+    logger.debug("[skill-match] No skill matched for: %s", user_message[:80])
     return best_skill
 
 
@@ -300,9 +449,13 @@ async def match_and_format_skill(
 
 def reload_skills() -> int:
     """Force reload all skills from disk. Returns the number of skills loaded."""
-    global _cache_loaded
+    global _cache_loaded, _tfidf_built
     _skill_cache.clear()
     _cache_loaded = False
+    _tfidf_built = False
+    _tfidf_idf.clear()
+    _tfidf_skill_vectors.clear()
+    _embeddings_cache.clear()
     skills = _load_all_skills()
     return len(skills)
 
