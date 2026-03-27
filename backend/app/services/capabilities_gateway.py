@@ -4377,10 +4377,14 @@ async def _handle_list_pending_chases(
 async def _handle_send_chase_message(
     *, db: AsyncSession, args: dict[str, Any], authorized_scope: BusinessScope | None, invocation: "CapabilityInvocation | None" = None, **_: Any,
 ) -> dict[str, Any]:
-    """Send a chase message via Slack/email/WhatsApp. Stub — wire to actual messaging APIs."""
-    _require_authorized_scope(authorized_scope, "send_chase_message")
+    """Send a chase message via Slack DM using Agent-Ping."""
+    from app.services.agent_ping_client import AgentPingClient
+    from app.models.communication import CommunicationRouteLink
+
+    tenant_scope = _require_authorized_scope(authorized_scope, "send_chase_message")
+    bp_id = tenant_scope.business_profile_id
     recipient = str(args.get("recipient") or "").strip()
-    channel = str(args.get("channel") or "auto").strip().lower()
+    channel = str(args.get("channel") or "slack").strip().lower()
     transactions = args.get("transactions") or []
     tone = str(args.get("tone") or "friendly").strip()
 
@@ -4389,30 +4393,100 @@ async def _handle_send_chase_message(
     if not transactions:
         raise CapabilityExecutionError("transactions list is required", status_code=422)
 
-    # TODO: Wire to actual Slack API / email service / WhatsApp gateway
-    # For now, return a confirmation card showing what would be sent
     inv_id = str(invocation.id) if invocation else ""
+
+    # Build the chase message from transactions
+    if len(transactions) == 1:
+        t = transactions[0]
+        vendor = t.get("vendor", "a transaction")
+        amount = t.get("amount", "")
+        date = t.get("date", "")
+        task_ref = f"TASK-{str(t.get('task_id', ''))[:8]}"
+        if tone == "urgent":
+            msg = f"Hi! This is urgent — we're closing the books and still missing the receipt for {vendor} ({amount} on {date}). Please send it ASAP. Ref: {task_ref}"
+        elif tone == "firm":
+            msg = f"Hi, we need the receipt for {vendor} ({amount}, {date}) to close the books. Please send it by end of day tomorrow. Ref: {task_ref}"
+        else:
+            msg = f"Hi! Quick reminder — we're missing the receipt for {vendor} ({amount} on {date}). Could you send it as a reply to this message? I'll match it automatically. Ref: {task_ref}"
+    else:
+        items_list = "\n".join(f"• {t.get('vendor', '?')} — {t.get('amount', '?')} ({t.get('date', '?')})" for t in transactions)
+        task_refs = ", ".join(f"TASK-{str(t.get('task_id', ''))[:8]}" for t in transactions)
+        msg = f"Hi! We're missing receipts for these transactions:\n{items_list}\n\nCould you send them as replies? Refs: {task_refs}"
+
+    # Resolve Slack workspace for this business
+    route_result = await db.execute(
+        select(CommunicationRouteLink).where(
+            CommunicationRouteLink.business_profile_id == bp_id,
+            CommunicationRouteLink.provider == "slack",
+            CommunicationRouteLink.enabled.is_(True),
+        ).limit(1)
+    )
+    route = route_result.scalar_one_or_none()
+
+    if not route or not route.account_id:
+        # Slack not connected for this business — return card for manual action
+        items_summary = ", ".join(f"{t.get('vendor', '?')} ({t.get('amount', '?')})" for t in transactions[:3])
+        return {
+            "success": True,
+            "data": {"sent": False, "channel_used": channel, "status": "no_slack_connection"},
+            "cards": [{
+                "invocationId": inv_id,
+                "cardId": f"chase-nosend-{recipient[:8]}",
+                "type": "invoice_chase_sent",
+                "title": f"Chase: {recipient}",
+                "description": f"Slack is not connected for this workspace. Connect Slack to send chases automatically. Message: {msg[:100]}...",
+                "status": "pending",
+                "payload": {"recipient": recipient, "channel": channel, "transactions": transactions, "message": msg},
+                "actions": [
+                    {"id": "connect_slack", "label": "Connect Slack", "kind": "primary", "eventType": "submit"},
+                ],
+            }],
+            "uiActions": [{"type": "toast", "message": "Slack not connected — connect to send chases", "tone": "warning"}],
+        }
+
+    # Send via Agent-Ping
+    team_id = route.account_id
+    session_key = f"chase:{bp_id}:{team_id}:{recipient[:20]}"
+
+    try:
+        client = AgentPingClient()
+        result = await client.send_message(
+            session_key=session_key,
+            text=msg,
+            channel="slack",
+            account_id=team_id,
+            peer_id=route.peer_id,  # will DM the linked user; Agent-Ping resolves
+        )
+        message_id = str(result.get("message_id") or result.get("id") or "")
+    except Exception as exc:
+        import logging as _logging
+        _logging.getLogger(__name__).warning("Chase Slack send failed: %s", exc)
+        return {
+            "success": False,
+            "data": {"sent": False, "error": str(exc)},
+            "uiActions": [{"type": "toast", "message": f"Failed to send Slack message: {exc}", "tone": "error"}],
+        }
+
+    # Store chase reference so inbound reply can be matched
     items_summary = ", ".join(f"{t.get('vendor', '?')} ({t.get('amount', '?')})" for t in transactions[:3])
-    if len(transactions) > 3:
-        items_summary += f" and {len(transactions) - 3} more"
 
     return {
         "success": True,
-        "data": {"sent": False, "channel_used": channel, "message_id": "", "status": "pending_integration"},
+        "data": {"sent": True, "channel_used": "slack", "message_id": message_id, "session_key": session_key},
         "cards": [{
             "invocationId": inv_id,
             "cardId": f"chase-sent-{recipient[:8]}",
             "type": "invoice_chase_sent",
-            "title": f"Chase: {recipient}",
-            "description": f"Ready to send {tone} {channel} message for: {items_summary}",
-            "status": "pending",
-            "payload": {"recipient": recipient, "channel": channel, "transactions": transactions, "tone": tone},
+            "title": f"Chase sent: {recipient}",
+            "subtitle": "Sent via Slack",
+            "description": f"Chasing for: {items_summary}",
+            "status": "complete",
+            "payload": {"recipient": recipient, "channel": "slack", "transactions": transactions, "session_key": session_key, "message_id": message_id},
             "actions": [
-                {"id": "confirm_send", "label": f"Send via {channel.title()}", "kind": "primary", "eventType": "submit"},
-                {"id": "edit_message", "label": "Edit Message", "kind": "secondary", "eventType": "submit"},
+                {"id": "view_thread", "label": "View in Slack", "kind": "secondary", "eventType": "submit"},
             ],
         }],
-        "uiActions": [{"type": "toast", "message": f"Chase prepared for {recipient} via {channel}", "tone": "info"}],
+        "uiActions": [{"type": "toast", "message": f"Chase sent to {recipient} on Slack", "tone": "success"}],
     }
 
 

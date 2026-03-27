@@ -246,6 +246,22 @@ AI_FEATURE_DEFAULTS: Dict[str, Dict[str, Any]] = {
     "artifact_publish_notion": {"label": "Artifact Publish Notion", "workspace": "finance", "enabled": True, "is_preview": True, "superadmin_only": False, "business_admin_toggleable": True},
     "artifact_publish_email": {"label": "Artifact Publish Email", "workspace": "finance", "enabled": True, "is_preview": True, "superadmin_only": False, "business_admin_toggleable": True},
     "agent_chat": {"label": "Agent Chat", "workspace": "engineering", "enabled": True, "is_preview": False, "superadmin_only": False},
+    "auto_chase_slack": {
+        "label": "Auto Chase via Slack",
+        "workspace": "finance",
+        "enabled": False,
+        "is_preview": True,
+        "superadmin_only": False,
+        "business_admin_toggleable": True,
+    },
+    "receipt_ingestion_slack": {
+        "label": "Receipt Ingestion via Slack",
+        "workspace": "finance",
+        "enabled": False,
+        "is_preview": True,
+        "superadmin_only": False,
+        "business_admin_toggleable": True,
+    },
 }
 
 # Legacy: growth_radar and market_simulation were initially shipped as feature-scope toggles.
@@ -5690,6 +5706,11 @@ async def inject_test_bank_transactions(
             "category": "Professional Services",
             "default_account_code": "6010",
             "notes": "Consulting services"
+        },
+        "Rondo": {
+            "category": "Meals & Entertainment",
+            "default_account_code": "455",
+            "notes": "Restaurant / food"
         }
     }
 
@@ -5747,6 +5768,19 @@ async def inject_test_bank_transactions(
             "txn_type": "SPEND",
             "category": "Professional Services",
             "date": "2026-01-05T10:00:00",  # Mid-range test date
+        },
+        {
+            "contact_name": "Rondo",
+            "contact_id": "RONDO001",
+            "amount": 10.69,
+            "currency": "GBP",
+            "description": "Rondo - Oluwatosin Aladenola Dairo",
+            "txn_type": "SPEND",
+            "category": "Meals & Entertainment",
+            "date": "2026-01-21T12:30:00",
+            "bank_account": "Revolut GBP Main",
+            "card_holder": "Oluwatosin Aladenola Dairo",
+            "account_code": "455",
         },
     ]
 
@@ -5811,15 +5845,16 @@ async def inject_test_bank_transactions(
                 "currency": currency,
                 "category": category,
                 "date": txn_date,
+                "description": description,
                 "reference": f"TEST-REF-{i+1}",
-                "bank_account": "Mettle",
+                "bank_account": txn_data.get("bank_account", "Mettle"),
+                "card_holder": txn_data.get("card_holder", ""),
+                "assignee": txn_data.get("card_holder", ""),
                 "line_items": [
                     {
                         "description": description,
                         "amount": amount,
-                        # Default is chart-of-accounts specific; "463" matches the dev org's
-                        # "IT Software and Consumables".
-                        "account_code": "463",
+                        "account_code": txn_data.get("account_code", "463"),
                     }
                 ],
                 # Suggested/default codes should not be treated as hard constraints.
