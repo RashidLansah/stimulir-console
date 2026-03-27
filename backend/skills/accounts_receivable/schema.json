@@ -1,0 +1,20 @@
+{
+  "id": "accounts_receivable",
+  "name": "Accounts Receivable Management",
+  "domain": "finance_ops",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "accounts receivable", "AR", "receivables", "collections",
+    "who owes us", "outstanding invoices", "open invoices",
+    "unpaid invoices", "overdue invoices", "chase payment",
+    "collection status", "payment status", "when will they pay",
+    "send payment reminder", "follow up on payment",
+    "mark as paid", "record payment", "write off",
+    "collection rate", "DSO", "days sales outstanding",
+    "receivables aging", "outstanding balance",
+    "how much are we owed", "what's outstanding"
+  ],
+  "output_format": "tool_intents",
+  "requires_data": ["workspace_tasks", "connected_finance_providers"],
+  "inline": false
+}
