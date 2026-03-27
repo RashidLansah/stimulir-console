@@ -5760,16 +5760,6 @@ async def inject_test_bank_transactions(
             "date": "2025-12-25T10:00:00",  # 25 Dec - matches real invoice date
         },
         {
-            "contact_name": "Enterprise Solutions Ltd",
-            "contact_id": "ENT001",
-            "amount": 2450.00,
-            "currency": "GBP",
-            "description": "Consulting services - Q1 retainer",
-            "txn_type": "SPEND",
-            "category": "Professional Services",
-            "date": "2026-01-05T10:00:00",  # Mid-range test date
-        },
-        {
             "contact_name": "Rondo",
             "contact_id": "RONDO001",
             "amount": 10.69,
@@ -5781,6 +5771,16 @@ async def inject_test_bank_transactions(
             "bank_account": "Revolut GBP Main",
             "card_holder": "Oluwatosin Aladenola Dairo",
             "account_code": "455",
+        },
+        {
+            "contact_name": "Enterprise Solutions Ltd",
+            "contact_id": "ENT001",
+            "amount": 2450.00,
+            "currency": "GBP",
+            "description": "Consulting services - Q1 retainer",
+            "txn_type": "SPEND",
+            "category": "Professional Services",
+            "date": "2026-01-05T10:00:00",  # Mid-range test date
         },
     ]
 
