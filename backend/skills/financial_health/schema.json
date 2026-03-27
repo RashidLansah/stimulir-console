@@ -1,0 +1,19 @@
+{
+  "id": "financial_health",
+  "name": "Financial Health",
+  "domain": "finance_ops",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "financial health", "health check", "financial checkup", "how healthy",
+    "financial score", "risk assessment", "cash health", "spending analysis",
+    "anomaly", "anomalies", "unusual spending", "financial risk",
+    "spending spikes", "health scorecard", "finance health",
+    "financial overview", "risk score", "how are we doing financially",
+    "any anomalies", "unusual transactions", "spending patterns"
+  ],
+  "output_format": "inline_widget",
+  "requires_data": ["workspace_tasks", "month_key"],
+  "widget_type": "application/vnd.stimulir.widget+html",
+  "inline": true,
+  "max_widget_chars": 2000
+}

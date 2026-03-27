@@ -1,0 +1,21 @@
+{
+  "id": "vat_return",
+  "name": "VAT Return",
+  "domain": "finance_ops",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "VAT return", "VAT", "MTD", "making tax digital",
+    "VAT calculation", "VAT due", "VAT period",
+    "VAT submission", "output tax", "input tax", "VAT boxes",
+    "VAT report", "VAT summary", "how much VAT",
+    "VAT quarter", "VAT filing", "submit VAT",
+    "HMRC", "VAT liability", "VAT reclaim",
+    "Box 1", "Box 2", "Box 3", "Box 4", "Box 5",
+    "Box 6", "Box 7", "Box 8", "Box 9"
+  ],
+  "output_format": "inline_widget",
+  "requires_data": ["workspace_tasks", "vat_period", "connected_providers"],
+  "widget_type": "application/vnd.stimulir.widget+html",
+  "inline": true,
+  "max_widget_chars": 3500
+}

@@ -1,0 +1,18 @@
+{
+  "id": "aged_receivables",
+  "name": "Aged Receivables & Payables",
+  "domain": "finance_ops",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "aged receivables", "aging report", "who owes us", "outstanding invoices",
+    "overdue", "accounts receivable", "AR aging", "aged debtors",
+    "aged payables", "accounts payable", "AP aging", "what we owe",
+    "overdue invoices", "receivables aging", "payables aging",
+    "outstanding balances", "past due", "collections report",
+    "debtor report", "creditor report", "unpaid invoices",
+    "who hasn't paid", "what's outstanding", "aging analysis"
+  ],
+  "output_format": "artifact",
+  "requires_data": ["workspace_tasks", "month_key", "business_profile"],
+  "artifact_type": "application/vnd.stimulir.grid+json"
+}

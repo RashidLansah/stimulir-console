@@ -1,0 +1,19 @@
+{
+  "id": "period_comparison",
+  "name": "Period Comparison",
+  "domain": "finance_ops",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "compare", "comparison", "vs last month", "vs last year",
+    "period comparison", "MoM", "month over month", "YoY",
+    "year over year", "QoQ", "quarter over quarter",
+    "how does this month compare", "trend", "period over period",
+    "compared to last", "versus prior", "variance analysis",
+    "change from last month", "change from last year",
+    "this month vs", "this quarter vs", "growth rate",
+    "how did we do compared", "performance comparison"
+  ],
+  "output_format": "artifact",
+  "requires_data": ["workspace_tasks", "month_key", "business_profile"],
+  "artifact_type": "application/vnd.stimulir.grid+json"
+}

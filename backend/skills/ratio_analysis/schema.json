@@ -1,0 +1,21 @@
+{
+  "id": "ratio_analysis",
+  "name": "Ratio Analysis",
+  "domain": "finance_ops",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "ratio", "ratios", "financial ratios", "current ratio",
+    "quick ratio", "debt to equity", "gross margin", "net margin",
+    "EBITDA", "working capital", "liquidity ratio",
+    "profitability ratio", "efficiency ratio", "leverage ratio",
+    "return on equity", "ROE", "return on assets", "ROA",
+    "operating margin", "EBITDA margin", "solvency ratio",
+    "coverage ratio", "key ratios", "ratio dashboard",
+    "financial metrics", "KPI ratios"
+  ],
+  "output_format": "inline_widget",
+  "requires_data": ["workspace_tasks", "month_key", "business_profile"],
+  "widget_type": "application/vnd.stimulir.widget+html",
+  "inline": true,
+  "max_widget_chars": 2000
+}

@@ -1,0 +1,18 @@
+{
+  "id": "transaction_entry",
+  "name": "Transaction Entry",
+  "domain": "finance_ops",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "record transaction", "record payment", "log expense", "add transaction",
+    "enter transaction", "book a payment", "record a bill", "create invoice",
+    "paid", "spent", "bought", "log a payment", "new expense",
+    "new transaction", "add expense", "record expense", "book expense",
+    "create a bill", "invoice for", "bill from", "payment to",
+    "charge from", "purchased", "subscribed to", "renewed",
+    "record these expenses", "log these transactions", "batch entry"
+  ],
+  "output_format": "tool_intents",
+  "requires_data": ["workspace_tasks", "connected_providers", "category_list"],
+  "inline": false
+}

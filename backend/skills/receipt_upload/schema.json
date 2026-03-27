@@ -1,0 +1,17 @@
+{
+  "id": "receipt_upload",
+  "name": "Receipt Upload",
+  "domain": "finance_ops",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "upload receipt", "scan receipt", "upload invoice", "attach receipt",
+    "photo of receipt", "snap receipt", "OCR", "receipt from",
+    "I have a receipt", "upload a receipt", "scan this receipt",
+    "attach this invoice", "got a receipt", "here's the receipt",
+    "receipt image", "snap this", "photograph receipt",
+    "expense receipt", "upload expense", "scan invoice"
+  ],
+  "output_format": "tool_intents",
+  "requires_data": ["workspace_tasks", "connected_providers"],
+  "inline": false
+}

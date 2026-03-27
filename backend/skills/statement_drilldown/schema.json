@@ -1,0 +1,18 @@
+{
+  "id": "statement_drilldown",
+  "name": "Statement Drilldown",
+  "domain": "finance_ops",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "drill down", "drill into", "show transactions for", "what makes up",
+    "break down this line", "underlying transactions", "detail for",
+    "expand this", "drilldown", "what's in this line",
+    "show me what's behind", "transaction detail", "line item detail",
+    "break this down", "decompose this", "show underlying",
+    "what transactions", "itemise this", "itemize this",
+    "explain this line"
+  ],
+  "output_format": "tool_intents",
+  "requires_data": ["workspace_tasks", "month_key", "connected_providers"],
+  "inline": false
+}

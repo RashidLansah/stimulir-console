@@ -1,0 +1,17 @@
+{
+  "id": "bank_reconciliation",
+  "name": "Bank Reconciliation",
+  "domain": "finance_ops",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "reconcile", "reconciliation", "bank reconciliation", "match transactions",
+    "unmatched transactions", "bank feed", "bank statement", "reconcile bank",
+    "bank rec", "bank matching", "unreconciled", "unreconciled items",
+    "reconcile the bank", "match bank", "bank feed items",
+    "statement matching", "auto reconcile", "reconcile account",
+    "unmatched items", "bank discrepancy"
+  ],
+  "output_format": "tool_intents",
+  "requires_data": ["workspace_tasks", "month_key", "connected_providers"],
+  "inline": false
+}

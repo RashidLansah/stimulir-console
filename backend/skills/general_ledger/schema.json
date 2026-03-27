@@ -1,0 +1,18 @@
+{
+  "id": "general_ledger",
+  "name": "General Ledger",
+  "domain": "finance_ops",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "general ledger", "ledger", "GL", "transaction log",
+    "all transactions", "journal entries", "account history",
+    "show me every transaction", "transaction register",
+    "GL report", "ledger entries", "posting history",
+    "account ledger", "transaction detail", "journal log",
+    "list all entries", "full transaction history",
+    "debit credit log", "book entries", "accounting entries"
+  ],
+  "output_format": "artifact",
+  "requires_data": ["workspace_tasks", "month_key", "business_profile"],
+  "artifact_type": "application/vnd.stimulir.grid+json"
+}

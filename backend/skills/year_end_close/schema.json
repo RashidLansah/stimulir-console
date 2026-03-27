@@ -1,0 +1,19 @@
+{
+  "id": "year_end_close",
+  "name": "Year-End Close",
+  "domain": "finance_ops",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "year end", "year-end close", "annual close", "year end checklist",
+    "fiscal year end", "close the year", "annual accounts", "year end process",
+    "year-end", "year end review", "close the books for the year",
+    "annual close process", "year end status", "year end progress",
+    "fiscal year close", "end of year close", "annual closing",
+    "year end tasks", "year end reconciliation"
+  ],
+  "output_format": "inline_widget",
+  "requires_data": ["workspace_tasks", "month_key"],
+  "widget_type": "application/vnd.stimulir.widget+html",
+  "inline": true,
+  "max_widget_chars": 2000
+}
