@@ -1,0 +1,29 @@
+{
+  "id": "financial_statements",
+  "name": "Financial Statements",
+  "domain": "finance_ops",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "financial statements", "produce financial statements",
+    "profit and loss", "profit & loss", "P&L statement", "P&L",
+    "balance sheet", "statement of financial position",
+    "cash flow statement", "statement of cash flows",
+    "income statement", "comprehensive income",
+    "trial balance", "TB", "extended trial balance",
+    "statutory accounts", "statutory financial statements",
+    "FRS 102", "FRS 105", "IFRS", "iXBRL",
+    "Companies House accounts", "abbreviated accounts",
+    "directors report", "notes to accounts",
+    "show me the P&L", "show me the balance sheet",
+    "generate statements", "prepare statements",
+    "three statements", "full financials",
+    "equity statement", "statement of changes in equity",
+    "comparative statements", "prior year comparison",
+    "management accounts", "month end accounts"
+  ],
+  "output_format": "artifact",
+  "artifact_type": "application/vnd.stimulir.grid+json",
+  "requires_data": ["workspace_tasks", "month_key", "business_profile", "connected_providers"],
+  "context_vars": {},
+  "inline": false
+}

@@ -26,6 +26,10 @@ interface GridSelection {
 
 type DraftEdits = Record<string, unknown>;
 
+function hasDraftEdit(edits: DraftEdits, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(edits, key);
+}
+
 function columnWidthClass(width?: GridDisplayColumn['width']): string {
   if (typeof width === 'number') {
     if (width <= 96) return 'w-24 min-w-24';
@@ -135,9 +139,14 @@ function buildTsv(
   const header = columns.map((column) => column.label).join('\t');
   const body = rows.map((row) =>
     row.cells
-      .map((cell, index) =>
-        formatGridCellValue(edits[cell.key] ?? cell.value, columns[index]?.dataType || cell.dataType, cell.display)
-      )
+      .map((cell, index) => {
+        const draftApplied = hasDraftEdit(edits, cell.key);
+        return formatGridCellValue(
+          edits[cell.key] ?? cell.value,
+          columns[index]?.dataType || cell.dataType,
+          draftApplied ? undefined : cell.display
+        );
+      })
       .join('\t')
   );
   return [header, ...body].join('\n');
@@ -179,7 +188,24 @@ function downloadXlsx(
 
 export function GridArtifactPanel({ artifact, className, onRepairArtifact, onSaveArtifact }: GridArtifactPanelProps) {
   const parsed = useMemo(() => parseGridArtifactContent(artifact.content || ''), [artifact.content]);
-  const display = useMemo(() => (parsed ? buildGridDisplayModel(parsed) : null), [parsed]);
+  const display = useMemo(() => {
+    const model = parsed ? buildGridDisplayModel(parsed) : null;
+    if (model && model.capabilities.editable === undefined) {
+      model.capabilities = { ...model.capabilities, editable: true };
+    }
+    // Ensure all columns/cells default to editable when grid-level is editable
+    if (model && model.capabilities.editable !== false) {
+      for (const col of model.columns) {
+        if (col.editable === undefined) col.editable = true;
+      }
+      for (const row of model.rows) {
+        for (const cell of row.cells) {
+          if (cell.editable === undefined) cell.editable = true;
+        }
+      }
+    }
+    return model;
+  }, [parsed]);
   const gridRef = useRef<HTMLDivElement | null>(null);
   const inlineInputRef = useRef<HTMLInputElement | null>(null);
   const saveTimerRef = useRef<number | null>(null);
@@ -233,7 +259,7 @@ export function GridArtifactPanel({ artifact, className, onRepairArtifact, onSav
       : null;
   const activeColumn = display && selection ? display.columns[selection.col] : null;
   const activeValue = activeCell ? draftEdits[activeCell.key] ?? activeCell.value : '';
-  const canEditActiveCell = Boolean(display?.capabilities.editable && activeCell?.editable);
+  const canEditActiveCell = display?.capabilities.editable !== false && activeCell?.editable !== false && Boolean(activeCell);
 
   useEffect(() => {
     if (!display || !display.rows.length || !display.columns.length) {
@@ -264,7 +290,7 @@ export function GridArtifactPanel({ artifact, className, onRepairArtifact, onSav
   }, [editingCellKey]);
 
   useEffect(() => {
-    if (!onSaveArtifact || !parsed || !display || !display.capabilities.editable) {
+    if (!onSaveArtifact || !parsed || !display || display.capabilities.editable === false) {
       if (!Object.keys(draftEdits).length) {
         setSaveState('idle');
         setSaveError(null);
@@ -380,18 +406,40 @@ export function GridArtifactPanel({ artifact, className, onRepairArtifact, onSav
   const startEditingCell = (row: number, col: number) => {
     const rowData = visibleRows[row];
     const cell = rowData?.cells[col];
-    if (!display.capabilities.editable || !cell?.editable) return;
+    // Allow editing if the grid-level capability is true, even if the individual
+    // cell/column didn't explicitly set editable (default-open policy).
+    const gridEditable = display.capabilities.editable !== false;
+    const cellEditable = cell?.editable !== false;
+    if (!gridEditable || !cellEditable || !cell) return;
     setSelection({ row, col });
+    setEditingCellKey(cell.key);
+  };
+
+  const startKeyboardEditing = (cell: GridDisplayCell, nextValue?: string) => {
+    if (nextValue !== undefined) {
+      setDraftEdits((previous) => ({ ...previous, [cell.key]: nextValue }));
+    }
     setEditingCellKey(cell.key);
   };
 
   const handleKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
     if (!display.columns.length || !visibleRows.length) return;
 
+    const isPrintableKey =
+      event.key.length === 1 &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.altKey;
+
     if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'c' && activeCell) {
       event.preventDefault();
+      const draftApplied = hasDraftEdit(draftEdits, activeCell.key);
       void navigator.clipboard.writeText(
-        formatGridCellValue(activeValue, activeColumn?.dataType || activeCell.dataType, activeCell.display)
+        formatGridCellValue(
+          activeValue,
+          activeColumn?.dataType || activeCell.dataType,
+          draftApplied ? undefined : activeCell.display
+        )
       );
       return;
     }
@@ -409,7 +457,16 @@ export function GridArtifactPanel({ artifact, className, onRepairArtifact, onSav
     const maxCol = Math.max(display.columns.length - 1, 0);
     if (event.key === 'Enter' && canEditActiveCell && activeCell) {
       event.preventDefault();
-      setEditingCellKey(activeCell.key);
+      startKeyboardEditing(activeCell);
+    } else if (event.key === 'F2' && canEditActiveCell && activeCell) {
+      event.preventDefault();
+      startKeyboardEditing(activeCell);
+    } else if ((event.key === 'Backspace' || event.key === 'Delete') && canEditActiveCell && activeCell) {
+      event.preventDefault();
+      startKeyboardEditing(activeCell, '');
+    } else if (isPrintableKey && canEditActiveCell && activeCell) {
+      event.preventDefault();
+      startKeyboardEditing(activeCell, event.key);
     } else if (event.key === 'ArrowDown' || event.key === 'Enter') {
       event.preventDefault();
       setSelection({ row: Math.min(selection.row + 1, maxRow), col: selection.col });
@@ -551,7 +608,11 @@ export function GridArtifactPanel({ artifact, className, onRepairArtifact, onSav
             ) : (
               <div className="min-h-10 rounded-md border border-[hsl(var(--chat-border,30_15%_90%))] bg-white px-3 py-2 text-sm text-foreground">
                 {activeCell && activeColumn
-                  ? formatGridCellValue(activeValue, activeColumn.dataType || activeCell.dataType, activeCell.display)
+                  ? formatGridCellValue(
+                      activeValue,
+                      activeColumn.dataType || activeCell.dataType,
+                      hasDraftEdit(draftEdits, activeCell.key) ? undefined : activeCell.display
+                    )
                   : 'Select a cell to inspect its value'}
               </div>
             )}
@@ -635,7 +696,9 @@ export function GridArtifactPanel({ artifact, className, onRepairArtifact, onSav
                     {row.cells.map((cell, colIndex) => {
                       const column = display.columns[colIndex];
                       const selected = selection?.row === rowIndex && selection?.col === colIndex;
+                      const editable = display.capabilities.editable !== false && cell.editable !== false;
                       const value = draftEdits[cell.key] ?? cell.value;
+                      const draftApplied = hasDraftEdit(draftEdits, cell.key);
                       return (
                         <td
                           key={cell.key}
@@ -682,8 +745,12 @@ export function GridArtifactPanel({ artifact, className, onRepairArtifact, onSav
                           ) : (
                             <button
                               type="button"
-                              onClick={() => {
+                              onClick={(event) => {
                                 setSelection({ row: rowIndex, col: colIndex });
+                                if (editable && (selected || event.detail >= 2)) {
+                                  setEditingCellKey(cell.key);
+                                  return;
+                                }
                                 setEditingCellKey(null);
                                 gridRef.current?.focus();
                               }}
@@ -697,7 +764,11 @@ export function GridArtifactPanel({ artifact, className, onRepairArtifact, onSav
                               )}
                             >
                               <span className="block truncate">
-                                {formatGridCellValue(value, column.dataType || cell.dataType, cell.display) || '\u00A0'}
+                                {formatGridCellValue(
+                                  value,
+                                  column.dataType || cell.dataType,
+                                  draftApplied ? undefined : cell.display
+                                ) || '\u00A0'}
                               </span>
                             </button>
                           )}

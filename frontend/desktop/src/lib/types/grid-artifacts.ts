@@ -801,7 +801,7 @@ function normalizeRecordModel(
   const defaults = {
     width: envelope.view?.default_column_width,
     frozenColumns: Math.max(0, Number(envelope.view?.frozen_columns || 0)),
-    editable: Boolean(envelope.capabilities?.editable),
+    editable: envelope.capabilities?.editable !== undefined ? Boolean(envelope.capabilities.editable) : true,
   };
   const columns =
     Array.isArray(model.columns) && model.columns.length > 0
@@ -920,7 +920,7 @@ function normalizeSheetModel(
   const defaults = {
     width: envelope.view?.default_column_width,
     frozenColumns: Math.max(0, Number(envelope.view?.frozen_columns || 0)),
-    editable: Boolean(envelope.capabilities?.editable),
+    editable: envelope.capabilities?.editable !== undefined ? Boolean(envelope.capabilities.editable) : true,
   };
 
   const rawRows =
@@ -1185,11 +1185,23 @@ export function parseGridArtifactContent(content: string): NormalizedGridArtifac
       if (values) model.values = values;
     }
 
+    // Extract capabilities if present; default editable to true
+    let capabilities: Record<string, unknown> | undefined;
+    const capabilitiesRaw = extractBalancedValueForKey(normalized, 'capabilities');
+    if (capabilitiesRaw) {
+      try {
+        capabilities = JSON.parse(sanitizeJsonLike(capabilitiesRaw));
+      } catch {
+        // ignore parse failure
+      }
+    }
+
     return {
       type: GRID_ARTIFACT_MIME,
       schema_version: extractStringValue(normalized, 'schema_version') || '1.0.0',
       grid_id: extractStringValue(normalized, 'grid_id') || extractStringValue(normalized, 'id') || 'grid-artifact',
       title: extractStringValue(normalized, 'title') || extractStringValue(normalized, 'name'),
+      capabilities: capabilities || { editable: true },
       model,
     };
   };
@@ -1234,7 +1246,7 @@ function buildNormalizedSheetDisplayModel(
   const defaults = {
     width: envelope.view.default_column_width,
     frozenColumns: Math.max(0, Number(envelope.view.frozen_columns || 0)),
-    editable: Boolean(envelope.capabilities.editable),
+    editable: envelope.capabilities.editable !== undefined ? Boolean(envelope.capabilities.editable) : true,
   };
   const columns = sheet.columns.map((column, index) => normalizeColumn(column, index, defaults));
 
@@ -1280,7 +1292,9 @@ export function buildGridDisplayModel(envelope: NormalizedGridArtifactEnvelope):
     source: envelope.source,
     view: envelope.view || {},
     state: envelope.state || {},
-    capabilities: envelope.capabilities || {},
+    capabilities: envelope.capabilities?.editable !== undefined
+      ? envelope.capabilities
+      : { ...envelope.capabilities, editable: true },
     deltaCount: Array.isArray(envelope.delta) ? envelope.delta.length : 0,
   };
 
@@ -1321,6 +1335,14 @@ function isCellObjectShape(value: unknown): value is Record<string, unknown> {
 
 function columnIdentity(column: GridArtifactColumn, index: number): string {
   return asString(column.id) || asString(column.key) || asString(column.field) || `column_${index + 1}`;
+}
+
+function stripEditedCellMeta(meta: GridArtifactCellMeta | undefined): GridArtifactCellMeta | undefined {
+  if (!meta) return undefined;
+  const nextMeta = { ...meta };
+  delete nextMeta.display;
+  delete nextMeta.formula;
+  return Object.keys(nextMeta).length > 0 ? nextMeta : undefined;
 }
 
 function coerceEditedGridValue(value: unknown, dataType: GridDataType): unknown {
@@ -1405,42 +1427,66 @@ export function buildEditedGridArtifactContent(
   const nextSheets = envelope.model.sheets.map((sheet) => {
     if (sheet.name !== activeSheetName && sheet.id !== activeSheetName) return sheet;
 
+    let nextCellMeta = sheet.cell_meta;
+    let cellMetaChanged = false;
+
+    const updateCellMetaEntry = (key: string) => {
+      if (!(key in sheet.cell_meta)) return;
+      if (!cellMetaChanged) {
+        nextCellMeta = { ...sheet.cell_meta };
+        cellMetaChanged = true;
+      }
+      const sanitized = stripEditedCellMeta(sheet.cell_meta[key]);
+      if (sanitized) {
+        nextCellMeta[key] = sanitized;
+      } else {
+        delete nextCellMeta[key];
+      }
+    };
+
+    const nextRows = sheet.rows.map((row, rowIndex) => {
+      const rowId = row.id || `${envelope.grid_id || 'grid'}:sheet-row:${rowIndex + 1}`;
+      const nextCells = [...row.cells];
+
+      sheet.columns.forEach((column, columnIndex) => {
+        const cellKey = `${rowId}:${columnIdentity(column, columnIndex)}:${columnIndex}`;
+        if (!(cellKey in edits)) return;
+
+        const rawCell = nextCells[columnIndex];
+        const extracted = extractSheetCell(rawCell);
+        const meta = normalizedSheetCellMeta(sheet, rowIndex, columnIndex) || extracted.meta;
+        const inferredType =
+          meta?.data_type ||
+          meta?.dataType ||
+          (meta?.format ? normalizeDataType(meta.format) : undefined) ||
+          normalizeDataType(column.data_type || column.dataType || column.type || column.format) ||
+          inferDataType(extracted.value);
+        const nextValue = coerceEditedGridValue(edits[cellKey], inferredType);
+
+        if (isCellObjectShape(rawCell) || meta) {
+          const nextCell = isCellObjectShape(rawCell) ? { ...rawCell } : {};
+          delete nextCell.display;
+          delete nextCell.formula;
+          nextCell.value = nextValue;
+          nextCells[columnIndex] = nextCell;
+        } else {
+          nextCells[columnIndex] = nextValue;
+        }
+
+        updateCellMetaEntry(`${rowIndex}:${columnIndex}`);
+        updateCellMetaEntry(`${columnLetter(columnIndex)}${rowIndex + 1}`);
+      });
+
+      return {
+        ...row,
+        cells: nextCells,
+      };
+    });
+
     return {
       ...sheet,
-      rows: sheet.rows.map((row, rowIndex) => {
-        const rowId = row.id || `${envelope.grid_id || 'grid'}:sheet-row:${rowIndex + 1}`;
-        const nextCells = [...row.cells];
-
-        sheet.columns.forEach((column, columnIndex) => {
-          const cellKey = `${rowId}:${columnIdentity(column, columnIndex)}:${columnIndex}`;
-          if (!(cellKey in edits)) return;
-
-          const rawCell = nextCells[columnIndex];
-          const extracted = extractSheetCell(rawCell);
-          const meta = normalizedSheetCellMeta(sheet, rowIndex, columnIndex) || extracted.meta;
-          const inferredType =
-            meta?.data_type ||
-            meta?.dataType ||
-            (meta?.format ? normalizeDataType(meta.format) : undefined) ||
-            normalizeDataType(column.data_type || column.dataType || column.type || column.format) ||
-            inferDataType(extracted.value);
-          const nextValue = coerceEditedGridValue(edits[cellKey], inferredType);
-
-          if (isCellObjectShape(rawCell) || meta) {
-            const nextCell = isCellObjectShape(rawCell) ? { ...rawCell } : {};
-            delete nextCell.formula;
-            nextCell.value = nextValue;
-            nextCells[columnIndex] = nextCell;
-          } else {
-            nextCells[columnIndex] = nextValue;
-          }
-        });
-
-        return {
-          ...row,
-          cells: nextCells,
-        };
-      }),
+      cell_meta: cellMetaChanged ? nextCellMeta : sheet.cell_meta,
+      rows: nextRows,
     };
   });
 

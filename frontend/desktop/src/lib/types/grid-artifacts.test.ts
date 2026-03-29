@@ -276,6 +276,56 @@ extra trailing text
     expect(redisplay?.rows[0]?.cells[1]?.value).toBe(1550.5);
   });
 
+  it('clears stale sheet display metadata after editing a cell', () => {
+    const parsed = parseGridArtifactContent(
+      JSON.stringify({
+        type: 'application/vnd.stimulir.grid+json',
+        schema_version: '1.0.0',
+        grid_id: 'sheet-display-grid',
+        capabilities: { editable: true },
+        state: { selection: { row: 0, col: 0 } },
+        model: {
+          kind: 'sheet',
+          sheets: [
+            {
+              id: 'summary',
+              name: 'Summary',
+              columns: [
+                { key: 'A', header: 'Metric', type: 'string' },
+                { key: 'B', header: 'Value', type: 'currency' },
+              ],
+              rows: [
+                {
+                  cells: {
+                    A: { value: 'Cash Collected', display: 'Cash Collected', formula: '=UPPER("cash collected")' },
+                    B: { value: 10410.44, display: '£10,410.44' },
+                  },
+                },
+              ],
+              cell_meta: {
+                A1: { display: 'Cash Collected', formula: '=UPPER("cash collected")' },
+              },
+            },
+          ],
+        },
+      })
+    );
+
+    const display = parsed ? buildGridDisplayModel(parsed) : null;
+    expect(parsed && display).toBeTruthy();
+
+    const content = buildEditedGridArtifactContent(parsed!, display!, {
+      [display!.rows[0].cells[0].key]: 'Cash Received',
+    });
+
+    const reparsed = parseGridArtifactContent(content);
+    const redisplay = reparsed ? buildGridDisplayModel(reparsed) : null;
+
+    expect(redisplay?.rows[0]?.cells[0]?.value).toBe('Cash Received');
+    expect(redisplay?.rows[0]?.cells[0]?.display).toBeUndefined();
+    expect(redisplay?.rows[0]?.cells[0]?.formula).toBeUndefined();
+  });
+
   it('accepts a matrix-style sheet with row cells keyed by column letters', () => {
     const parsed = parseGridArtifactContent(
       JSON.stringify({

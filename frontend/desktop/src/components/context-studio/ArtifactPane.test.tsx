@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { ArtifactPane, ArtifactFullscreen } from './ArtifactPane';
 import type { ArtifactRecord } from '@/lib/types/artifacts';
 
@@ -220,6 +221,36 @@ describe('ArtifactPane', () => {
       expect(screen.getByRole('button', { name: 'Copy TSV' })).toBeTruthy();
     });
 
+    it('does not show source editing controls for grid artifacts', () => {
+      const onSaveArtifact = vi.fn().mockResolvedValue(undefined);
+
+      render(
+        <ArtifactPane
+          artifact={makeArtifact({
+            type: 'application/vnd.stimulir.grid+json',
+            content: JSON.stringify({
+              type: 'application/vnd.stimulir.grid+json',
+              schema_version: '1.0.0',
+              grid_id: 'grid-source-edit',
+              title: 'Editable source grid',
+              model: {
+                kind: 'record',
+                columns: [
+                  { id: 'company', label: 'Company', type: 'string' },
+                  { id: 'stage', label: 'Stage', type: 'string' },
+                ],
+                rows: [{ row_id: 'row-1', company: 'Acme', stage: 'Qualified' }],
+              },
+            }),
+          })}
+          {...defaultProps}
+          onSaveArtifact={onSaveArtifact}
+        />
+      );
+
+      expect(screen.queryByRole('button', { name: 'Edit source' })).toBeNull();
+    });
+
     it('auto-saves editable finance artifacts and keeps the native finance preview', async () => {
       const onSaveArtifact = vi.fn().mockResolvedValue(undefined);
 
@@ -363,8 +394,66 @@ describe('ArtifactPane', () => {
       expect(savedContent).toContain('Acme Updated');
     });
 
+    it('updates sheet-grid cells immediately when editing values with display metadata', async () => {
+      const onSaveArtifact = vi.fn().mockResolvedValue(undefined);
+
+      render(
+        <ArtifactPane
+          artifact={makeArtifact({
+            type: 'application/vnd.stimulir.grid+json',
+            content: JSON.stringify({
+              type: 'application/vnd.stimulir.grid+json',
+              schema_version: '1.0.0',
+              grid_id: 'display-grid',
+              title: 'Display grid',
+              capabilities: { editable: true },
+              state: { selection: { row: 0, col: 0 } },
+              model: {
+                kind: 'sheet',
+                sheets: [
+                  {
+                    id: 'summary',
+                    name: 'Summary',
+                    columns: [
+                      { key: 'A', header: 'Metric', type: 'string' },
+                      { key: 'B', header: 'Value', type: 'currency' },
+                    ],
+                    rows: [
+                      {
+                        cells: {
+                          A: { value: 'Cash Collected', display: 'Cash Collected', formula: '=UPPER("cash collected")' },
+                          B: { value: 10410.44, display: '£10,410.44' },
+                        },
+                      },
+                    ],
+                    cell_meta: {
+                      A1: { display: 'Cash Collected', formula: '=UPPER("cash collected")' },
+                    },
+                  },
+                ],
+              },
+            }),
+          })}
+          {...defaultProps}
+          onSaveArtifact={onSaveArtifact}
+        />
+      );
+
+      fireEvent.change(screen.getByDisplayValue('Cash Collected'), { target: { value: 'Cash Received' } });
+
+      expect(screen.getByRole('button', { name: 'Cash Received' })).toBeTruthy();
+
+      await waitFor(() => expect(onSaveArtifact).toHaveBeenCalledTimes(1), { timeout: 2000 });
+      const savedContent = JSON.parse(String(onSaveArtifact.mock.calls[0]?.[1] || '{}'));
+      expect(savedContent.model.sheets[0].rows[0].cells[0].value).toBe('Cash Received');
+      expect(savedContent.model.sheets[0].rows[0].cells[0].display).toBeUndefined();
+      expect(savedContent.model.sheets[0].cell_meta.A1?.display).toBeUndefined();
+      expect(savedContent.model.sheets[0].cell_meta.A1?.formula).toBeUndefined();
+    });
+
     it('supports inline cell editing for editable grid artifacts', async () => {
       const onSaveArtifact = vi.fn().mockResolvedValue(undefined);
+      const user = userEvent.setup();
 
       render(
         <ArtifactPane
@@ -391,7 +480,7 @@ describe('ArtifactPane', () => {
         />
       );
 
-      fireEvent.doubleClick(screen.getByRole('button', { name: 'Acme' }));
+      await user.dblClick(screen.getByRole('button', { name: 'Acme' }));
 
       const inlineInput = screen.getByRole('textbox', { name: 'Edit cell A1' });
       fireEvent.change(inlineInput, { target: { value: 'Acme Inline' } });
@@ -399,6 +488,50 @@ describe('ArtifactPane', () => {
       await waitFor(() => expect(onSaveArtifact).toHaveBeenCalledTimes(1), { timeout: 2000 });
       const savedContent = onSaveArtifact.mock.calls[0]?.[1];
       expect(savedContent).toContain('Acme Inline');
+    });
+
+    it('starts inline cell editing when typing on a selected grid cell', async () => {
+      const onSaveArtifact = vi.fn().mockResolvedValue(undefined);
+      const user = userEvent.setup();
+
+      const { container } = render(
+        <ArtifactPane
+          artifact={makeArtifact({
+            type: 'application/vnd.stimulir.grid+json',
+            content: JSON.stringify({
+              type: 'application/vnd.stimulir.grid+json',
+              schema_version: '1.0.0',
+              grid_id: 'editable-grid-keyboard',
+              title: 'Editable keyboard grid',
+              capabilities: { editable: true },
+              model: {
+                kind: 'record',
+                columns: [
+                  { id: 'company', label: 'Company', type: 'string' },
+                  { id: 'mrr', label: 'MRR', type: 'currency' },
+                ],
+                rows: [{ row_id: 'row-1', company: 'Acme', mrr: 1240 }],
+              },
+            }),
+          })}
+          {...defaultProps}
+          onSaveArtifact={onSaveArtifact}
+        />
+      );
+
+      await user.click(screen.getByRole('button', { name: 'Acme' }));
+      const gridViewport = container.querySelector('[tabindex="0"]') as HTMLDivElement;
+      gridViewport.focus();
+      await user.keyboard('B');
+
+      const inlineInput = screen.getByRole('textbox', { name: 'Edit cell A1' }) as HTMLInputElement;
+      expect(inlineInput.value).toBe('B');
+
+      fireEvent.change(inlineInput, { target: { value: 'Beta' } });
+
+      await waitFor(() => expect(onSaveArtifact).toHaveBeenCalledTimes(1), { timeout: 2000 });
+      const savedContent = onSaveArtifact.mock.calls[0]?.[1];
+      expect(savedContent).toContain('Beta');
     });
 
     it('offers a repair action for malformed grid artifacts', async () => {
