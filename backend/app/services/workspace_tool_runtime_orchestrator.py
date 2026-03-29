@@ -937,11 +937,23 @@ class WorkspaceToolRuntimeOrchestrator:
         # Build the capability manifest as an XML instruction block injected into
         # the system prompt. This works with ANY model (no function-calling required).
         # The model outputs tool_intents as JSON in its text response.
-        from app.services.chat_capability_manifest import render_capability_manifest
+        from app.services.chat_capability_manifest import render_capability_manifest, render_slack_team_members_context
         capability_manifest = render_capability_manifest(scope=cap_scope, current_user=current_user)
+
+        # Inject Slack workspace members so the LLM can auto-resolve chase recipients
+        business_profile_id_for_slack = str(context.get("business_profile_id") or "").strip()
+        slack_members_context = ""
+        if business_profile_id_for_slack:
+            try:
+                slack_members_context = await render_slack_team_members_context(
+                    db, business_profile_id=business_profile_id_for_slack,
+                )
+            except Exception:
+                logger.debug("Failed to load Slack members context", exc_info=True)
+
         from app.services.prompt_assembly import TOOL_INTENT_SCHEMA
         tool_intent_instruction = (
-            f"\n\n{capability_manifest}\n\n{TOOL_INTENT_SCHEMA}\n\n"
+            f"\n\n{capability_manifest}\n\n{slack_members_context}\n\n{TOOL_INTENT_SCHEMA}\n\n"
             "When you need data to answer the user's question, output a JSON block with key `tool_intents` "
             "containing an array of tool calls. Example:\n"
             '```json\n{"tool_intents": [{"tool": "list_tasks", "operation": "query", "args": {"statuses": ["pending"]}}]}\n```\n'

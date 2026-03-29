@@ -310,8 +310,22 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
 
   const [frozenContext, setFrozenContext] = useState<ContextPack | null>(() => {
     if (threadType === 'setup') return null;
-    if (sessionRef) return null;
     if (freshToken) return null;
+    // When resuming a session via ?session=, restore contextPack from session metadata
+    if (sessionRef) {
+      try {
+        const raw = localStorage.getItem('stimulir_chat_sessions');
+        const sessions = raw ? (JSON.parse(raw) as any[]) : [];
+        const match = sessions.find((s: any) => s.id === sessionRef);
+        const pack = match?.metadata?.contextPack as ContextPack | undefined;
+        if (pack && Array.isArray(pack.tasks) && pack.tasks.length > 0) {
+          return pack;
+        }
+      } catch {
+        // noop
+      }
+      return null;
+    }
     if (!ctxRef) {
       try {
         const raw = contextPersistKey ? localStorage.getItem(contextPersistKey) : null;
@@ -358,6 +372,23 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
       setFrozenContext(null);
     }
   }, [contextPersistKey, ctxRef, freshToken, sessionRef, threadType]);
+
+  // Restore frozenContext from stored session's contextPack when resuming via ?session=
+  useEffect(() => {
+    if (threadType === 'setup') return;
+    if (!sessionRef) return;
+    try {
+      const raw = localStorage.getItem('stimulir_chat_sessions');
+      const sessions = raw ? (JSON.parse(raw) as any[]) : [];
+      const match = sessions.find((s) => s.id === sessionRef);
+      const pack = match?.metadata?.contextPack as ContextPack | undefined;
+      if (pack && Array.isArray(pack.tasks) && pack.tasks.length > 0) {
+        setFrozenContext(pack);
+      }
+    } catch {
+      // noop
+    }
+  }, [sessionRef, threadType]);
 
   useEffect(() => {
     if (threadType === 'setup' || !contextPersistKey) return;

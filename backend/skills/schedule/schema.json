@@ -1,0 +1,19 @@
+{
+  "id": "schedule",
+  "name": "Schedule",
+  "domain": "",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "schedule this", "run this on a schedule", "set a schedule",
+    "every month", "every week", "recurring", "repeat this",
+    "automate this", "run automatically", "cron",
+    "/schedule", "schedule it", "set up recurring",
+    "remind me monthly", "do this every", "run on the 1st",
+    "schedule a chase", "schedule monthly", "schedule weekly",
+    "run this again next month", "keep running this"
+  ],
+  "output_format": "tool_intents",
+  "requires_data": [],
+  "context_vars": {},
+  "inline": false
+}

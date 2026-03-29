@@ -24,6 +24,7 @@ class AgentPingClient:
         account_id: Optional[str] = None,
         peer_id: Optional[str] = None,
         reply_to: Optional[str] = None,
+        blocks: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         payload = {
             "session_key": session_key,
@@ -34,6 +35,8 @@ class AgentPingClient:
             "peer_id": peer_id,
             "reply_to": reply_to,
         }
+        if blocks:
+            payload["blocks"] = blocks
         async with httpx.AsyncClient(timeout=30.0) as client:
             resp = await client.post(
                 f"{self.base_url}/v1/messages/send",

@@ -139,3 +139,47 @@ class CommunicationRouteLink(Base):
             postgresql_where=text("enabled = true"),
         ),
     )
+
+
+class SlackWorkspaceMember(Base):
+    """Cached Slack workspace member — synced after OAuth install."""
+
+    __tablename__ = "slack_workspace_members"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    business_profile_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("business_profiles.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    team_id = Column(String(64), nullable=False, index=True)
+    slack_user_id = Column(String(64), nullable=False, index=True)
+    display_name = Column(String(255), nullable=True)
+    real_name = Column(String(255), nullable=True)
+    email = Column(String(320), nullable=True, index=True)
+    is_bot = Column(Boolean, nullable=False, default=False)
+    is_admin = Column(Boolean, nullable=False, default=False)
+    is_deleted = Column(Boolean, nullable=False, default=False)
+    avatar_url = Column(String(1024), nullable=True)
+    timezone = Column(String(128), nullable=True)
+    metadata_json = Column("metadata", JSONB, default=dict, nullable=False)
+    synced_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+
+    __table_args__ = (
+        Index(
+            "uq_slack_member_team_user",
+            "business_profile_id",
+            "team_id",
+            "slack_user_id",
+            unique=True,
+        ),
+        Index(
+            "ix_slack_member_name_search",
+            "business_profile_id",
+            "team_id",
+            "display_name",
+        ),
+    )

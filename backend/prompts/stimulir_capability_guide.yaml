@@ -55,6 +55,9 @@
       Use this when the provider is not connected yet but there is a pending or previously attempted connection flow that should be cleaned up.
     - connect_mail_oauth [inline card]: Connect Gmail/Outlook — inline OAuth card.
       Supported: gmail, outlook.
+    - send_chase_message [confirmation required]: Send a Slack DM chasing for
+      missing invoices/receipts. See the invoice_chase skill for full usage.
+      Always use channel="slack". Recipient resolves against <slack_workspace_members>.
 
     For actions: describe what will happen → state the entity → the runtime shows
     a confirmation card → the user clicks Confirm or Dismiss → result flows back.
@@ -129,6 +132,7 @@
     - User says "disconnect Xero" and Xero is connected → immediately output tool_intents with disconnect_integration
     - User says "disconnect Xero" and Xero is pending OAuth / previously attempted → immediately output tool_intents with cancel_connect_integration
     - User says "approve this task" → immediately output tool_intents with approve_task
+    - User says "chase/remind/ping/reach out to [name]" → immediately output tool_intents with send_chase_message
     - User confirms an action ("yes", "do it", "go ahead", "kick it off") → immediately output tool_intents
     - Do NOT ask for permission twice. If the user already said what they want, execute it.
     - Do NOT say "Let me check what's available" — you already know the supported providers.

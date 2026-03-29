@@ -605,6 +605,21 @@ async def slack_oauth_callback(
         metadata={"team_id": team_id, "team_name": team_name, "source": "slack_oauth"},
     )
     await db.commit()
+
+    # Sync workspace members in the background (non-blocking)
+    try:
+        from app.services.slack_member_sync import sync_slack_workspace_members
+        synced = await sync_slack_workspace_members(
+            db,
+            bot_token=bot_token,
+            team_id=team_id,
+            business_profile_id=state_row.business_profile_id,
+        )
+        await db.commit()
+        logger.info("Synced %d Slack members for team %s after OAuth", synced, team_id)
+    except Exception as exc:
+        logger.warning("Failed to sync Slack members after OAuth: %s", exc)
+
     return RedirectResponse(
         _frontend_callback_redirect(
             provider=provider,

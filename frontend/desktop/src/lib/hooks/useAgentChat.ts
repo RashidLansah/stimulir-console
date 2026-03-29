@@ -31,6 +31,8 @@ import { emitLocalChatHistoryChanged } from '../agent-chat/history';
 // Local storage keys for chat history
 const CHAT_SESSIONS_KEY = 'stimulir_chat_sessions';
 const CHAT_MESSAGES_KEY = 'stimulir_chat_messages';
+const EXT_APP_CARDS_KEY = 'stimulir_ext_app_cards';
+const PENDING_ACTIONS_KEY = 'stimulir_pending_actions';
 const FINANCE_ARTIFACT_TYPE = 'application/vnd.stimulir.finance+json' as const;
 
 interface StoredSession {
@@ -83,7 +85,13 @@ function saveStoredSessions(sessions: StoredSession[]): boolean {
 function getStoredMessages(sessionId: string): ChatMessage[] {
   try {
     const stored = localStorage.getItem(`${CHAT_MESSAGES_KEY}_${sessionId}`);
-    return stored ? JSON.parse(stored) : [];
+    if (!stored) return [];
+    const messages: ChatMessage[] = JSON.parse(stored);
+    // Sanitize: fix messages with literal "undefined" or "null" content
+    return messages.map(m => ({
+      ...m,
+      content: m.content === 'undefined' || m.content === 'null' ? '' : (m.content || ''),
+    }));
   } catch {
     return [];
   }
@@ -103,6 +111,62 @@ function saveStoredMessages(sessionId: string, messages: ChatMessage[]): boolean
 // Helper to delete messages for a session
 function deleteStoredMessages(sessionId: string) {
   localStorage.removeItem(`${CHAT_MESSAGES_KEY}_${sessionId}`);
+}
+
+// Helper to get ext-app cards for a session
+function getStoredExtAppCards(sessionId: string): RuntimeExtAppCard[] {
+  try {
+    const stored = localStorage.getItem(`${EXT_APP_CARDS_KEY}_${sessionId}`);
+    return stored ? JSON.parse(stored) : [];
+  } catch {
+    return [];
+  }
+}
+
+// Helper to save ext-app cards for a session
+function saveStoredExtAppCards(sessionId: string, cards: RuntimeExtAppCard[]): void {
+  try {
+    if (cards.length === 0) {
+      localStorage.removeItem(`${EXT_APP_CARDS_KEY}_${sessionId}`);
+    } else {
+      localStorage.setItem(`${EXT_APP_CARDS_KEY}_${sessionId}`, JSON.stringify(cards));
+    }
+  } catch {
+    // noop
+  }
+}
+
+// Helper to delete ext-app cards for a session
+function deleteStoredExtAppCards(sessionId: string) {
+  localStorage.removeItem(`${EXT_APP_CARDS_KEY}_${sessionId}`);
+}
+
+// Helper to get pending actions for a session
+function getStoredPendingActions(sessionId: string): ActionProposal[] {
+  try {
+    const stored = localStorage.getItem(`${PENDING_ACTIONS_KEY}_${sessionId}`);
+    return stored ? JSON.parse(stored) : [];
+  } catch {
+    return [];
+  }
+}
+
+// Helper to save pending actions for a session
+function saveStoredPendingActions(sessionId: string, actions: ActionProposal[]): void {
+  try {
+    if (actions.length === 0) {
+      localStorage.removeItem(`${PENDING_ACTIONS_KEY}_${sessionId}`);
+    } else {
+      localStorage.setItem(`${PENDING_ACTIONS_KEY}_${sessionId}`, JSON.stringify(actions));
+    }
+  } catch {
+    // noop
+  }
+}
+
+// Helper to delete pending actions for a session
+function deleteStoredPendingActions(sessionId: string) {
+  localStorage.removeItem(`${PENDING_ACTIONS_KEY}_${sessionId}`);
 }
 
 function sanitizeSessionTitle(title: string): string {
@@ -548,8 +612,27 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
   const [streamingMessageId, setStreamingMessageId] = useState<string | null>(null);
   const [useSimpleMode, setUseSimpleMode] = useState(true); // Use simple API by default
   const [useStreaming, setUseStreaming] = useState(() => transport !== 'engineering');
-  const [pendingActions, setPendingActions] = useState<ActionProposal[]>([]); // Proposed actions awaiting confirmation
-  const [extAppCards, setExtAppCards] = useState<RuntimeExtAppCard[]>([]);
+  const [pendingActions, _setPendingActions] = useState<ActionProposal[]>([]); // Proposed actions awaiting confirmation
+  const [extAppCards, _setExtAppCards] = useState<RuntimeExtAppCard[]>([]);
+
+  // Wrapped setters that auto-persist to localStorage
+  const sessionIdRef = useRef<string | null>(null);
+  const setPendingActions: typeof _setPendingActions = useCallback((value) => {
+    _setPendingActions((prev) => {
+      const next = typeof value === 'function' ? value(prev) : value;
+      const sid = sessionIdRef.current;
+      if (sid) saveStoredPendingActions(sid, next);
+      return next;
+    });
+  }, []);
+  const setExtAppCards: typeof _setExtAppCards = useCallback((value) => {
+    _setExtAppCards((prev) => {
+      const next = typeof value === 'function' ? value(prev) : value;
+      const sid = sessionIdRef.current;
+      if (sid) saveStoredExtAppCards(sid, next);
+      return next;
+    });
+  }, []);
 
   type NotionPickerState = {
     businessProfileId: string;
@@ -2304,11 +2387,17 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                     toolResultPayload?._invocationId || toolResultPayload?.invocationId || toolCallId || ''
                   ).trim();
                   const sessionMeta = (sessionRef.current?.context?.metadata || session?.context?.metadata || {}) as Record<string, any>;
+                  const resolvedBpId = String(
+                    sessionMeta.businessProfileId
+                    || sessionMeta.business_profile_id
+                    || financeContext.business_profile_id
+                    || ''
+                  ).trim() || null;
                   const minimalScope: import('../api/capabilities').CapabilityScope = {
-                    businessProfileId: (sessionMeta.businessProfileId as string | null) || null,
-                    opsDomain: ((sessionMeta.opsDomain || sessionMeta.domain || 'finance_ops') as import('../api/capabilities').CapabilityScope['opsDomain']),
+                    businessProfileId: resolvedBpId,
+                    opsDomain: ((sessionMeta.opsDomain || sessionMeta.domain || financeContext.domain || 'finance_ops') as import('../api/capabilities').CapabilityScope['opsDomain']),
                     mode: 'chat',
-                    monthKey: (sessionMeta.monthKey as string | null) || null,
+                    monthKey: (sessionMeta.monthKey || sessionMeta.month_key || financeContext.month_key || null) as string | null,
                   };
                   const runtimeCards: RuntimeExtAppCard[] = embeddedCards.map((card: any) => ({
                     ...card,
@@ -2334,6 +2423,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
               // Handle ext-app cards delivered as a separate SSE event
               if (eventType === 'ext_app_cards' && Array.isArray(event.cards) && event.invocationId) {
                 nonTextOutputSeen = true;
+                const extInvocationId = String(event.invocationId);
                 const sessionMeta = (sessionRef.current?.context?.metadata || session?.context?.metadata || {}) as Record<string, any>;
                 const minimalScope: import('../api/capabilities').CapabilityScope = {
                   businessProfileId: (sessionMeta.businessProfileId as string | null) || null,
@@ -2343,11 +2433,37 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                 };
                 const incomingCards: RuntimeExtAppCard[] = event.cards.map((card: any) => ({
                   ...card,
-                  invocationId: String(event.invocationId),
+                  invocationId: extInvocationId,
                   scope: minimalScope,
                 }));
                 if (incomingCards.length > 0) {
                   setExtAppCards((prev) => mergeRuntimeExtAppCards(prev, incomingCards));
+                  // Embed into the matching tool call output for persistence across refreshes
+                  if (toolCallId) {
+                    upsertToolCall('completed', {
+                      output: {
+                        _extAppCards: event.cards,
+                        _invocationId: extInvocationId,
+                      },
+                    });
+                  } else {
+                    // No active tool call — try to embed in the last tool call on the message
+                    setMessages(prev => prev.map(msg => {
+                      if (msg.id !== assistantMsgId || !msg.toolCalls?.length) return msg;
+                      const tools = [...msg.toolCalls];
+                      const lastTool = tools[tools.length - 1];
+                      const existingOutput = (typeof lastTool.output === 'object' && lastTool.output) ? lastTool.output : {};
+                      tools[tools.length - 1] = {
+                        ...lastTool,
+                        output: {
+                          ...existingOutput,
+                          _extAppCards: event.cards,
+                          _invocationId: extInvocationId,
+                        },
+                      };
+                      return { ...msg, toolCalls: tools };
+                    }));
+                  }
                 }
               }
 
@@ -2641,6 +2757,8 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
       const filtered = sessions.filter(s => s.id !== sessionId);
       saveStoredSessions(filtered);
       deleteStoredMessages(sessionId);
+      deleteStoredExtAppCards(sessionId);
+      deleteStoredPendingActions(sessionId);
 
       if (session?.id === sessionId) {
         sessionRef.current = null;
@@ -2679,10 +2797,21 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
 
   useEffect(() => {
     sessionRef.current = session;
+    sessionIdRef.current = session?.id || null;
   }, [session]);
 
+  // Restore ext-app cards and pending actions when session changes
   useEffect(() => {
-    setExtAppCards([]);
+    if (session?.id) {
+      const restoredCards = getStoredExtAppCards(session.id);
+      const restoredActions = getStoredPendingActions(session.id);
+      // Use the raw setters to avoid re-persisting what we just loaded
+      _setExtAppCards(restoredCards);
+      _setPendingActions(restoredActions);
+    } else {
+      _setExtAppCards([]);
+      _setPendingActions([]);
+    }
   }, [session?.id]);
 
   useEffect(() => {
@@ -2815,11 +2944,11 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
   // Clear all pending actions
   const clearPendingActions = useCallback(() => {
     setPendingActions([]);
-  }, []);
+  }, [setPendingActions]);
 
   const clearExtAppCards = useCallback(() => {
     setExtAppCards([]);
-  }, []);
+  }, [setExtAppCards]);
 
   // =========================================================================
   // AUTO MODE FUNCTIONS

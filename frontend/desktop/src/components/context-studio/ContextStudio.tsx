@@ -18,6 +18,7 @@ import {
   Radar,
   Send,
   Terminal,
+  Timer,
   UserPlus,
   X,
 } from 'lucide-react';
@@ -397,6 +398,35 @@ const SOFT_TOOL_DESCRIPTORS: Array<{
   { tag: 'accounting', command: '@accounting', label: 'Accounting', description: 'Use connected accounting integration context' },
 ];
 
+// Persistence helpers for runtime pinned items
+const RUNTIME_PINS_KEY = 'stimulir_runtime_pins';
+
+function getStoredRuntimePins(scopeKey: string): { items: ContextStudioPinnedItem[]; attachments: ChatAttachment[] } {
+  try {
+    const raw = localStorage.getItem(`${RUNTIME_PINS_KEY}_${scopeKey}`);
+    if (!raw) return { items: [], attachments: [] };
+    const parsed = JSON.parse(raw);
+    return {
+      items: Array.isArray(parsed.items) ? parsed.items : [],
+      attachments: Array.isArray(parsed.attachments) ? parsed.attachments : [],
+    };
+  } catch {
+    return { items: [], attachments: [] };
+  }
+}
+
+function saveStoredRuntimePins(scopeKey: string, items: ContextStudioPinnedItem[], attachments: ChatAttachment[]): void {
+  try {
+    if (items.length === 0 && attachments.length === 0) {
+      localStorage.removeItem(`${RUNTIME_PINS_KEY}_${scopeKey}`);
+    } else {
+      localStorage.setItem(`${RUNTIME_PINS_KEY}_${scopeKey}`, JSON.stringify({ items, attachments }));
+    }
+  } catch {
+    // noop
+  }
+}
+
 function PinnedItemMini({
   item,
   onRemove,
@@ -594,6 +624,8 @@ function ChatInputArea({
   onChangePermissionProfile,
   continuityKey,
   layoutStyle = 'docked',
+  scheduleFlag = false,
+  onScheduleFlagChange,
 }: {
   pinnedItems: ContextStudioPinnedItem[];
   onRemovePinnedItem?: (id: string) => void;
@@ -624,6 +656,8 @@ function ChatInputArea({
   onChangePermissionProfile: (value: 'default' | 'full') => void;
   continuityKey?: string;
   layoutStyle?: 'docked' | 'floating';
+  scheduleFlag?: boolean;
+  onScheduleFlagChange?: (flag: boolean) => void;
 }) {
   const showPinnedTray = pinnedItems.length > 0;
   const canOpenTools = Boolean(
@@ -1312,8 +1346,34 @@ function ChatInputArea({
 
           <div
 	            ref={composerRef}
-	            className="flex items-end gap-3 rounded-2xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] px-4 py-3 shadow-[var(--chat-shadow-lg)] transition-shadow focus-within:border-[hsl(var(--chat-accent,27_55%_63%))]/40 focus-within:shadow-[0_0_0_3px_hsl(27_55%_63%/0.08)]"
+	            className={cn(
+	              "flex flex-col rounded-2xl border bg-[hsl(var(--chat-surface,0_0%_100%))] shadow-[var(--chat-shadow-lg)] transition-shadow focus-within:border-[hsl(var(--chat-accent,27_55%_63%))]/40 focus-within:shadow-[0_0_0_3px_hsl(27_55%_63%/0.08)]",
+	              scheduleFlag
+	                ? "border-[hsl(var(--chat-accent,27_55%_63%))]/50"
+	                : "border-[hsl(var(--chat-border,30_15%_90%))]"
+	            )}
 	          >
+	            {/* Schedule flag badge */}
+	            {scheduleFlag ? (
+	              <div className="flex items-center gap-2 px-4 pt-3 pb-1">
+	                <span className="inline-flex items-center gap-1.5 rounded-lg bg-[hsl(var(--chat-accent,27_55%_63%))]/10 px-2.5 py-1 text-xs font-medium text-[hsl(var(--chat-accent,27_55%_63%))]">
+	                  <Timer className="h-3 w-3" />
+	                  Schedule
+	                </span>
+	                <span className="text-[11px] text-[hsl(var(--chat-muted,30_10%_55%))]/60">
+	                  Describe what to schedule and the interval
+	                </span>
+	                <button
+	                  type="button"
+	                  onClick={() => onScheduleFlagChange?.(false)}
+	                  className="ml-auto inline-flex h-5 w-5 items-center justify-center rounded-md text-[hsl(var(--chat-muted,30_10%_55%))]/60 hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] hover:text-foreground transition-colors"
+	                  aria-label="Remove schedule flag"
+	                >
+	                  <X className="h-3 w-3" />
+	                </button>
+	              </div>
+	            ) : null}
+	            <div className={cn("flex items-end gap-3 px-4", scheduleFlag ? "pb-3 pt-1" : "py-3")}>
 	            {canOpenTools ? (
 	              <button
 	                type="button"
@@ -1368,10 +1428,30 @@ function ChatInputArea({
                 }
               }}
               rows={1}
-              placeholder="Message Stimulir..."
+              placeholder={scheduleFlag ? "e.g. Chase the team for missing invoices every month on the 1st..." : "Message Stimulir..."}
               className="max-h-40 min-h-[40px] flex-1 resize-none bg-transparent py-1 text-[15px] leading-relaxed text-foreground outline-none placeholder:text-[hsl(var(--chat-muted,30_10%_55%))]/50"
               style={{ fontFamily: 'var(--font-sans)' }}
             />
+            <HoverTooltip
+              content={scheduleFlag ? "Remove schedule" : "Schedule"}
+              align="end"
+              bubbleClassName="max-w-none whitespace-nowrap"
+            >
+              <button
+                type="button"
+                onClick={() => onScheduleFlagChange?.(!scheduleFlag)}
+                aria-pressed={scheduleFlag}
+                aria-label={scheduleFlag ? "Remove schedule flag" : "Add schedule flag"}
+                className={cn(
+                  'inline-flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-xl border transition-all',
+                  scheduleFlag
+                    ? 'border-[hsl(var(--chat-accent,27_55%_63%))]/40 bg-[hsl(var(--chat-accent,27_55%_63%))]/10 text-[hsl(var(--chat-accent,27_55%_63%))]'
+                    : 'border-transparent bg-transparent text-[hsl(var(--chat-muted,30_10%_55%))]/50 hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] hover:text-[hsl(var(--chat-accent,27_55%_63%))]'
+                )}
+              >
+                <Timer className="h-4 w-4" />
+              </button>
+            </HoverTooltip>
             {voiceControl?.visible ? (
               <HoverTooltip
                 content={voiceControl.helperText || voiceControl.title}
@@ -1414,6 +1494,7 @@ function ChatInputArea({
                 <Send className="h-4 w-4" />
               )}
             </button>
+            </div>
           </div>
         </div>
 
@@ -1610,6 +1691,7 @@ export function ContextStudio({
   const { addToast } = useToast();
   const { prompt, alert, confirm, select: selectDialog } = useAppDialog();
   const [input, setInput] = useState(chat.initialPrompt || '');
+  const [scheduleFlag, setScheduleFlag] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
   const describeContextStudioError = useCallback((value: unknown, fallback: string): string => {
     if (typeof value === 'string') {
@@ -1656,8 +1738,12 @@ export function ContextStudio({
     return `stimulir_overlay:context-studio-tools:${chat.transport}:${businessProfileId}:${workspace.scopeKey}:${location.pathname}`;
   }, [activeProfile?.id, chat.sessionMetadata, chat.transport, location.pathname, workspace.scopeKey]);
   const [workspacePath, setWorkspacePath] = useState(() => readDeveloperWorkerPrefs().workspacePath);
-  const [runtimePinnedItems, setRuntimePinnedItems] = useState<ContextStudioPinnedItem[]>([]);
-  const [runtimePinnedAttachments, setRuntimePinnedAttachments] = useState<ChatAttachment[]>([]);
+  const [runtimePinnedItems, setRuntimePinnedItems] = useState<ContextStudioPinnedItem[]>(() => {
+    return getStoredRuntimePins(workspace.scopeKey).items;
+  });
+  const [runtimePinnedAttachments, setRuntimePinnedAttachments] = useState<ChatAttachment[]>(() => {
+    return getStoredRuntimePins(workspace.scopeKey).attachments;
+  });
   const streamingArtifactsRef = useRef<Record<string, ParsedArtifactPayload>>({});
   const streamingArtifactIdsRef = useRef<Record<string, string>>({});
   const artifactSessionScopeRef = useRef<string>('');
@@ -1685,6 +1771,12 @@ export function ContextStudio({
   } = useContextStudioStore();
 
   const scopeKey = workspace.scopeKey;
+
+  // Persist runtime pinned items when they change
+  useEffect(() => {
+    saveStoredRuntimePins(scopeKey, runtimePinnedItems, runtimePinnedAttachments);
+  }, [scopeKey, runtimePinnedItems, runtimePinnedAttachments]);
+
   const artifactsRaw = getArtifactsForScope(scopeKey);
   const artifacts = useMemo(() => getDisplayArtifacts(artifactsRaw), [artifactsRaw]);
   const openArtifactRecordRaw = getOpenArtifactForScope(scopeKey);
@@ -3347,7 +3439,8 @@ export function ContextStudio({
     if (!input.trim()) return;
     setLocalError(null);
 
-    const rawInput = input;
+    const rawInput = scheduleFlag ? `[SCHEDULE] ${input}` : input;
+    if (scheduleFlag) setScheduleFlag(false);
     setInput('');
     try {
       await sendContextPrompt(rawInput);
@@ -3360,7 +3453,7 @@ export function ContextStudio({
         message: msg,
       });
       setLocalError(msg);
-      setInput(rawInput);
+      setInput(input);
     }
   };
 
@@ -4019,6 +4112,8 @@ export function ContextStudio({
                       onChangeExecutionTarget={handleChangeExecutionTarget}
                       onChangePermissionProfile={handleChangePermissionProfile}
                       continuityKey={chatInputContinuityKey}
+                      scheduleFlag={scheduleFlag}
+                      onScheduleFlagChange={setScheduleFlag}
                     />
                   </div>
                 </div>
@@ -4078,6 +4173,8 @@ export function ContextStudio({
                       onChangePermissionProfile={handleChangePermissionProfile}
                       continuityKey={chatInputContinuityKey}
                       layoutStyle="floating"
+                      scheduleFlag={scheduleFlag}
+                      onScheduleFlagChange={setScheduleFlag}
                     />
                     {floatingSuggestedPromptsBlock}
                   </div>
@@ -4118,6 +4215,8 @@ export function ContextStudio({
                       onChangeExecutionTarget={handleChangeExecutionTarget}
                       onChangePermissionProfile={handleChangePermissionProfile}
                       continuityKey={chatInputContinuityKey}
+                      scheduleFlag={scheduleFlag}
+                      onScheduleFlagChange={setScheduleFlag}
                     />
                   </div>
                 </>

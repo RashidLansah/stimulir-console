@@ -225,7 +225,8 @@ export function ChatMessage({
     // Fallback card for artifact streams that start before artifact markup is emitted.
     return [{ identifier: 'generated-artifact', title: 'Generated artifact', type: 'text/markdown', content: '' }];
   }, [isAssistant, isStreaming, message.activity, message.content]);
-  const visibleContent = isAssistant ? stripArtifactMarkupFromText(message.content || '') : message.content;
+  const rawContent = message.content === 'undefined' || message.content === 'null' ? '' : (message.content || '');
+  const visibleContent = isAssistant ? stripArtifactMarkupFromText(rawContent) : rawContent;
 
   // ── Typed chunks (new StreamChunker path) ──────────────────────────
   // When the backend emits chunk_start/chunk_end events, message.chunks

@@ -262,6 +262,13 @@ AI_FEATURE_DEFAULTS: Dict[str, Dict[str, Any]] = {
         "superadmin_only": False,
         "business_admin_toggleable": True,
     },
+    "scheduled_chat": {
+        "label": "Scheduled Chat",
+        "enabled": True,
+        "is_preview": True,
+        "superadmin_only": False,
+        "business_admin_toggleable": True,
+    },
 }
 
 # Legacy: growth_radar and market_simulation were initially shipped as feature-scope toggles.
@@ -5826,11 +5833,17 @@ async def inject_test_bank_transactions(
         if txn_type == "RECEIVE":
             summary = f"Review bank receipt: {currency} {amount:.2f} from {contact_name}"
 
-        # Create task as LEASED - Choreo worker picks up via event, leases atomically
+        # Tasks with card_holder start as NEEDS_CONTEXT (receipt chase flow).
+        # Others start as LEASED for normal Choreo ingestion.
+        initial_status = (
+            TaskStatus.NEEDS_CONTEXT.value
+            if txn_data.get("card_holder")
+            else TaskStatus.LEASED.value
+        )
         task = Task(
             task_type=TaskType.BANK_TRANSACTION.value,
             summary=summary,
-            status=TaskStatus.LEASED.value,  # LEASED - Choreo worker leases on pickup
+            status=initial_status,
             confidence_score=0.1,  # LOW - needs browser agent context
             business_profile_id=business_id,
             source_connection_id=active_xero_connection.id if active_xero_connection else None,

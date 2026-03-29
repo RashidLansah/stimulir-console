@@ -128,6 +128,12 @@ def _ensure_shared_choreo_functions_loaded() -> None:
         except Exception as e:
             logger.warning("Failed to import engineering choreo function modules: %s", e)
 
+    # Schedule choreo worker — always loaded (domain-agnostic)
+    try:
+        from app.services import schedule_choreo_worker  # noqa: F401
+    except Exception as e:
+        logger.warning("Failed to import schedule choreo worker: %s", e)
+
     if not getattr(settings, "BOOKKEEPER_ENABLED", False):
         return
     try:

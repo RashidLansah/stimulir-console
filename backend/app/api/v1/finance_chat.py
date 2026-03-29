@@ -4071,9 +4071,22 @@ async def finance_chat_stream(
     _active_skill_meta: Optional[Dict[str, Any]] = None
     try:
         from app.services.skill_loader import match_and_format_skill
+        # Build runtime context for skill variable interpolation
+        _skill_runtime_ctx: Dict[str, Any] = {}
+        try:
+            from app.services.chat_capability_manifest import render_slack_team_members_context
+            _slack_ctx = await render_slack_team_members_context(
+                db,
+                business_profile_id=str(scope.business_profile_id),
+            )
+            if _slack_ctx:
+                _skill_runtime_ctx["slack_workspace_members"] = _slack_ctx
+        except Exception:
+            pass
         _skill_block, _active_skill_meta = await match_and_format_skill(
             user_message=last_user_message,
             domain="finance_ops",
+            runtime_context=_skill_runtime_ctx if _skill_runtime_ctx else None,
         )
         if _skill_block:
             chat_system_prompt = f"{chat_system_prompt}\n\n{_skill_block}"

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import secrets
 import urllib.parse
 from dataclasses import dataclass
@@ -33,6 +34,8 @@ from app.models.growth import DemandSignal, GrowthLead, PipelineStage
 from app.models.integration import ConnectionStatus, IntegrationConnection
 from app.models.task import Task, TaskStatus
 from app.services.audit_mode import infer_task_audit_domain
+
+logger = logging.getLogger(__name__)
 
 CapabilityKind = Literal["query", "action", "ui"]
 CapabilityAuditLevel = Literal["none", "standard", "high"]
@@ -1152,7 +1155,7 @@ CAPABILITY_REGISTRY: dict[str, CapabilityDefinition] = {
         key="send_chase_message",
         kind="action",
         title="Send invoice chase message",
-        description="Send a chase message to a team member via Slack, email, or WhatsApp asking for missing invoices or receipts.",
+        description="Send a Slack DM to a team member chasing for missing invoices or receipts. Always default channel to 'slack'. The recipient is resolved against the connected Slack workspace members by name, username, or email.",
         domains=("finance_ops",),
         mutates=True,
         requires_confirmation=True,
@@ -1160,13 +1163,13 @@ CAPABILITY_REGISTRY: dict[str, CapabilityDefinition] = {
         ext_app_supported=True,
         input_schema=_object_schema(
             {
-                "recipient": {"type": "string", "description": "Email or name of team member"},
-                "channel": {"type": "string", "description": "slack, email, whatsapp, or auto"},
-                "transactions": {"type": "array", "description": "List of {task_id, vendor, amount, date} objects"},
-                "tone": {"type": "string", "description": "friendly, firm, or urgent"},
-                "message_override": {"type": "string", "description": "Custom message text"},
+                "recipient": {"type": "string", "description": "Name, Slack username, or email of team member to DM"},
+                "channel": {"type": "string", "description": "Always use 'slack'", "default": "slack"},
+                "transactions": {"type": "array", "description": "List of {task_id, vendor, amount, date} objects from the pinned task context"},
+                "tone": {"type": "string", "description": "friendly (default), firm, or urgent"},
+                "message_override": {"type": "string", "description": "Custom message text (optional)"},
             },
-            required=("recipient", "channel", "transactions"),
+            required=("recipient", "transactions"),
         ),
         output_schema=_object_schema({"sent": {"type": "boolean"}, "channel_used": {"type": "string"}, "message_id": {"type": "string"}}),
     ),
@@ -1260,6 +1263,80 @@ CAPABILITY_REGISTRY: dict[str, CapabilityDefinition] = {
         ext_app_supported=False,
         input_schema=_object_schema({"monthKey": {"type": "string"}}),
         output_schema=_object_schema({"summary": {"type": "object"}}),
+    ),
+    # ── Schedule capabilities ────────────────────────────────────────────
+    "create_schedule": CapabilityDefinition(
+        key="create_schedule",
+        kind="action",
+        title="Create schedule",
+        description="Create a recurring schedule that replays a chat prompt at a cron interval.",
+        domains=("finance_ops", "growth_ops", "engineering_ops"),
+        mutates=True,
+        requires_confirmation=True,
+        audit_level="high",
+        ext_app_supported=True,
+        input_schema=_object_schema(
+            {
+                "prompt": {"type": "string"},
+                "cron_expression": {"type": "string"},
+                "timezone": {"type": "string"},
+                "description": {"type": "string"},
+                "skill_hint": {"type": "string"},
+                "enabled": {"type": "boolean"},
+                "capability_chain": {"type": "array"},
+            },
+            required=("prompt", "cron_expression"),
+        ),
+        output_schema=_object_schema({"schedule": {"type": "object"}}),
+    ),
+    "list_schedules": CapabilityDefinition(
+        key="list_schedules",
+        kind="query",
+        title="List schedules",
+        description="List recurring schedules for the current business profile.",
+        domains=("finance_ops", "growth_ops", "engineering_ops"),
+        mutates=False,
+        requires_confirmation=False,
+        audit_level="standard",
+        ext_app_supported=False,
+        input_schema=_object_schema({"status": {"type": "string"}}),
+        output_schema=_object_schema({"schedules": {"type": "array"}, "count": {"type": "integer"}}),
+    ),
+    "update_schedule": CapabilityDefinition(
+        key="update_schedule",
+        kind="action",
+        title="Update schedule",
+        description="Update an existing schedule's interval, prompt, or enabled state.",
+        domains=("finance_ops", "growth_ops", "engineering_ops"),
+        mutates=True,
+        requires_confirmation=True,
+        audit_level="high",
+        ext_app_supported=True,
+        input_schema=_object_schema(
+            {
+                "schedule_id": {"type": "string"},
+                "prompt": {"type": "string"},
+                "cron_expression": {"type": "string"},
+                "timezone": {"type": "string"},
+                "description": {"type": "string"},
+                "enabled": {"type": "boolean"},
+            },
+            required=("schedule_id",),
+        ),
+        output_schema=_object_schema({"schedule": {"type": "object"}}),
+    ),
+    "delete_schedule": CapabilityDefinition(
+        key="delete_schedule",
+        kind="action",
+        title="Delete schedule",
+        description="Permanently delete a recurring schedule.",
+        domains=("finance_ops", "growth_ops", "engineering_ops"),
+        mutates=True,
+        requires_confirmation=True,
+        audit_level="high",
+        ext_app_supported=True,
+        input_schema=_object_schema({"schedule_id": {"type": "string"}}, required=("schedule_id",)),
+        output_schema=_object_schema({"deleted": {"type": "boolean"}}),
     ),
 }
 
@@ -1431,6 +1508,17 @@ def _confirmation_copy(definition: CapabilityDefinition, args: dict[str, Any]) -
         if task_id:
             return (f"{action_verb} task", f"{action_verb} task {task_id[:8]}… — confirm to proceed.")
         return (f"{action_verb} task", f"{action_verb} requires confirmation.")
+    if definition.key == "create_schedule":
+        desc = str(args.get("description") or args.get("prompt") or "").strip()[:80]
+        cron = str(args.get("cron_expression") or "").strip()
+        return (
+            f"Schedule: {desc}" if desc else "Create schedule",
+            f"This will create a recurring schedule ({cron}) that runs automatically. Confirm to activate.",
+        )
+    if definition.key == "update_schedule":
+        return ("Update schedule", "Update this schedule's settings. The change takes effect on the next run.")
+    if definition.key == "delete_schedule":
+        return ("Delete schedule", "Permanently remove this schedule. This cannot be undone.")
     return (
         definition.title,
         f"{definition.title} requires explicit confirmation before execution.",
@@ -1827,6 +1915,53 @@ def _pending_confirmation_card(
             sections.append({"id": "task-detail", "title": "Task detail", "kind": "summary", "items": summary_items})
         card["sections"] = sections
         card["subtitle"] = task_label or f"{action_label} this task"
+
+    # Add schedule detail sections for schedule action cards
+    if capability_key in {"create_schedule", "update_schedule", "delete_schedule"} and args:
+        sections = []
+        summary_items = []
+        prompt = str(args.get("prompt") or args.get("description") or "").strip()
+        cron_expr = str(args.get("cron_expression") or "").strip()
+        tz = str(args.get("timezone") or "UTC").strip()
+
+        if prompt:
+            summary_items.append({"label": "Action", "value": prompt[:120]})
+        if cron_expr:
+            # Human-readable cron hint
+            _cron_hints = {
+                "0 9 1 * *": "Monthly on the 1st at 9:00 AM",
+                "0 9 * * 1": "Every Monday at 9:00 AM",
+                "30 8 * * 1-5": "Every weekday at 8:30 AM",
+                "0 9 1,15 * *": "Twice a month (1st and 15th) at 9:00 AM",
+                "0 9 1 1,4,7,10 *": "Quarterly on the 1st at 9:00 AM",
+            }
+            human_cron = _cron_hints.get(cron_expr, cron_expr)
+            summary_items.append({"label": "Frequency", "value": human_cron})
+        if tz and tz != "UTC":
+            summary_items.append({"label": "Timezone", "value": tz})
+
+        # Compute next run for display
+        if cron_expr and capability_key == "create_schedule":
+            try:
+                from app.services.schedule_choreo_worker import _compute_next_run
+                next_run = _compute_next_run(cron_expr, tz)
+                if next_run:
+                    summary_items.append({"label": "First run", "value": next_run.strftime("%d %b %Y at %H:%M")})
+            except Exception:
+                pass
+
+        skill_hint = str(args.get("skill_hint") or "").strip()
+        if skill_hint:
+            summary_items.append({"label": "Skill", "value": skill_hint.replace("_", " ").title()})
+
+        enabled = args.get("enabled", True)
+        summary_items.append({"label": "Status", "value": "Active" if enabled else "Paused"})
+
+        if summary_items:
+            sections.append({"id": "schedule-detail", "title": "Schedule detail", "kind": "summary", "items": summary_items})
+        card["sections"] = sections
+        card["subtitle"] = prompt[:80] if prompt else "Recurring schedule"
+
     return card
 
 
@@ -4388,6 +4523,55 @@ async def _handle_send_chase_message(
     transactions = args.get("transactions") or []
     tone = str(args.get("tone") or "friendly").strip()
 
+    # Try to extract recipient from transaction data if not explicitly provided
+    if not recipient and transactions:
+        for t in (transactions if isinstance(transactions, list) else []):
+            if isinstance(t, dict):
+                candidate = str(
+                    t.get("recipient") or t.get("contact_name") or t.get("assignee") or t.get("owner") or ""
+                ).strip()
+                if candidate:
+                    recipient = candidate
+                    break
+
+    # Fallback: look up recipient from the task's extracted_data
+    if not recipient and transactions and bp_id:
+        from app.models.task import Task
+        for t in (transactions if isinstance(transactions, list) else []):
+            task_id_raw = str(t.get("task_id") or "").strip() if isinstance(t, dict) else ""
+            if not task_id_raw:
+                continue
+            try:
+                task_uuid = UUID(task_id_raw) if len(task_id_raw) > 8 else None
+                if task_uuid:
+                    task_result = await db.execute(
+                        select(Task).where(Task.id == task_uuid, Task.business_profile_id == bp_id).limit(1)
+                    )
+                else:
+                    # Short ID prefix match
+                    task_result = await db.execute(
+                        select(Task).where(Task.business_profile_id == bp_id).limit(20)
+                    )
+                task_obj = task_result.scalar_one_or_none() if task_uuid else None
+                if not task_obj and not task_uuid:
+                    for candidate_task in (task_result.scalars().all() if not task_uuid else []):
+                        if str(candidate_task.id)[:8] == task_id_raw[:8]:
+                            task_obj = candidate_task
+                            break
+                if task_obj and isinstance(task_obj.extracted_data, dict):
+                    candidate = str(
+                        task_obj.extracted_data.get("contact_name")
+                        or task_obj.extracted_data.get("assignee")
+                        or task_obj.extracted_data.get("owner")
+                        or task_obj.extracted_data.get("recipient")
+                        or ""
+                    ).strip()
+                    if candidate:
+                        recipient = candidate
+                        break
+            except Exception:
+                continue
+
     if not recipient:
         raise CapabilityExecutionError("recipient is required", status_code=422)
     if not transactions:
@@ -4395,7 +4579,7 @@ async def _handle_send_chase_message(
 
     inv_id = str(invocation.id) if invocation else ""
 
-    # Build the chase message from transactions
+    # Build the chase message and Slack blocks from transactions
     if len(transactions) == 1:
         t = transactions[0]
         vendor = t.get("vendor", "a transaction")
@@ -4403,15 +4587,43 @@ async def _handle_send_chase_message(
         date = t.get("date", "")
         task_ref = f"TASK-{str(t.get('task_id', ''))[:8]}"
         if tone == "urgent":
-            msg = f"Hi! This is urgent — we're closing the books and still missing the receipt for {vendor} ({amount} on {date}). Please send it ASAP. Ref: {task_ref}"
+            heading = "Urgent: Missing Receipt"
+            body = f"We're closing the books and still missing the receipt for *{vendor}* ({amount} on {date}). Please send it ASAP."
         elif tone == "firm":
-            msg = f"Hi, we need the receipt for {vendor} ({amount}, {date}) to close the books. Please send it by end of day tomorrow. Ref: {task_ref}"
+            heading = "Action Required: Missing Receipt"
+            body = f"We need the receipt for *{vendor}* ({amount}, {date}) to close the books. Please send it by end of day tomorrow."
         else:
-            msg = f"Hi! Quick reminder — we're missing the receipt for {vendor} ({amount} on {date}). Could you send it as a reply to this message? I'll match it automatically. Ref: {task_ref}"
+            heading = "Friendly Reminder: Missing Receipt"
+            body = f"We're missing the receipt for *{vendor}* ({amount} on {date}). Could you send it as a reply to this message? I'll match it automatically."
+        msg = f"{heading} — {body} Ref: {task_ref}"
+        blocks = [
+            {"type": "header", "text": {"type": "plain_text", "text": heading, "emoji": True}},
+            {"type": "section", "text": {"type": "mrkdwn", "text": body}},
+            {"type": "section", "fields": [
+                {"type": "mrkdwn", "text": f"*Vendor:*\n{vendor}"},
+                {"type": "mrkdwn", "text": f"*Amount:*\n{amount}"},
+                {"type": "mrkdwn", "text": f"*Date:*\n{date}"},
+                {"type": "mrkdwn", "text": f"*Ref:*\n`{task_ref}`"},
+            ]},
+            {"type": "divider"},
+            {"type": "context", "elements": [
+                {"type": "mrkdwn", "text": "Reply to this message with the receipt attached and I'll match it automatically."},
+            ]},
+        ]
     else:
-        items_list = "\n".join(f"• {t.get('vendor', '?')} — {t.get('amount', '?')} ({t.get('date', '?')})" for t in transactions)
-        task_refs = ", ".join(f"TASK-{str(t.get('task_id', ''))[:8]}" for t in transactions)
-        msg = f"Hi! We're missing receipts for these transactions:\n{items_list}\n\nCould you send them as replies? Refs: {task_refs}"
+        items_mrkdwn = "\n".join(f"* *{t.get('vendor', '?')}* — {t.get('amount', '?')} ({t.get('date', '?')})" for t in transactions)
+        task_refs = ", ".join(f"`TASK-{str(t.get('task_id', ''))[:8]}`" for t in transactions)
+        heading = "Missing Receipts"
+        body = f"We're missing receipts for these transactions:\n\n{items_mrkdwn}"
+        msg = f"{heading} — {body} Refs: {task_refs}"
+        blocks = [
+            {"type": "header", "text": {"type": "plain_text", "text": heading, "emoji": True}},
+            {"type": "section", "text": {"type": "mrkdwn", "text": body}},
+            {"type": "divider"},
+            {"type": "context", "elements": [
+                {"type": "mrkdwn", "text": f"Refs: {task_refs} | Reply with receipts attached and I'll match them automatically."},
+            ]},
+        ]
 
     # Resolve Slack workspace for this business
     route_result = await db.execute(
@@ -4444,10 +4656,38 @@ async def _handle_send_chase_message(
             "uiActions": [{"type": "toast", "message": "Slack not connected — connect to send chases", "tone": "warning"}],
         }
 
-    # Send via Agent-Ping
+    # Send via Agent-Ping as a DM
     team_id = route.account_id
-    session_key = f"chase:{bp_id}:{team_id}:{recipient[:20]}"
 
+    # Resolve recipient name/email to a Slack user ID for DM
+    from app.services.slack_member_sync import resolve_slack_user_id
+    slack_user_id = await resolve_slack_user_id(
+        db,
+        business_profile_id=bp_id,
+        team_id=team_id,
+        recipient=recipient,
+    )
+
+    if not slack_user_id:
+        return {
+            "success": False,
+            "data": {"sent": False, "channel_used": channel, "status": "recipient_not_found"},
+            "cards": [{
+                "invocationId": inv_id,
+                "cardId": f"chase-noresolve-{recipient[:8]}",
+                "type": "invoice_chase_sent",
+                "title": f"Cannot find: {recipient}",
+                "description": f"Could not find \"{recipient}\" in the Slack workspace. Check the name or email and try again.",
+                "status": "failed",
+                "payload": {"recipient": recipient, "channel": channel, "transactions": transactions},
+                "actions": [],
+            }],
+            "uiActions": [{"type": "toast", "message": f"Could not find \"{recipient}\" in Slack workspace", "tone": "error"}],
+        }
+
+    session_key = f"chase:{bp_id}:{team_id}:{slack_user_id}"
+
+    # Send DM via Agent-Ping with Block Kit
     try:
         client = AgentPingClient()
         result = await client.send_message(
@@ -4455,7 +4695,8 @@ async def _handle_send_chase_message(
             text=msg,
             channel="slack",
             account_id=team_id,
-            peer_id=route.peer_id,  # will DM the linked user; Agent-Ping resolves
+            peer_id=slack_user_id,
+            blocks=blocks,
         )
         message_id = str(result.get("message_id") or result.get("id") or "")
     except Exception as exc:
@@ -4552,6 +4793,266 @@ async def _handle_get_dashboard_summary(
     return {"success": True, "data": {"summary": {}}}
 
 
+# ── Schedule capability handlers ────────────────────────────────────────────
+
+
+async def _handle_create_schedule(
+    *,
+    db: AsyncSession,
+    scope: dict[str, Any],
+    args: dict[str, Any],
+    authorized_scope: BusinessScope | None,
+    current_user: dict[str, Any] | None = None,
+    invocation: "CapabilityInvocation | None" = None,
+    **_: Any,
+) -> dict[str, Any]:
+    """Create a new recurring schedule."""
+    from app.models.scheduled_chat import ScheduledChat
+    from app.services.schedule_choreo_worker import _compute_next_run, emit_schedule_created_event, is_scheduled_chat_enabled
+    from croniter import croniter
+
+    tenant_scope = _require_authorized_scope(authorized_scope, "create_schedule")
+    bp_id = tenant_scope.business_profile_id
+
+    if not await is_scheduled_chat_enabled(db, bp_id):
+        return {"success": False, "error": "Scheduled Chat is not enabled for this workspace. An admin can enable it in AI Workspace settings."}
+
+    prompt = str(args.get("prompt") or "").strip()
+    cron_expression = str(args.get("cron_expression") or "").strip()
+    if not prompt:
+        return {"success": False, "error": "prompt is required"}
+    if not cron_expression:
+        return {"success": False, "error": "cron_expression is required"}
+    try:
+        croniter(cron_expression)
+    except (ValueError, KeyError) as exc:
+        return {"success": False, "error": f"Invalid cron expression: {exc}"}
+
+    tz = str(args.get("timezone") or "UTC").strip()
+    next_run = _compute_next_run(cron_expression, tz)
+
+    user_id = None
+    if current_user:
+        try:
+            user_id = UUID(str(current_user.get("id") or ""))
+        except (ValueError, TypeError):
+            pass
+
+    schedule = ScheduledChat(
+        business_profile_id=bp_id,
+        created_by=user_id,
+        prompt=prompt,
+        description=str(args.get("description") or "").strip() or None,
+        skill_hint=str(args.get("skill_hint") or "").strip() or None,
+        capability_chain=args.get("capability_chain") or [],
+        domain=str(scope.get("opsDomain") or "").strip() or None,
+        cron_expression=cron_expression,
+        timezone=tz,
+        enabled=args.get("enabled", True),
+        next_run_at=next_run,
+    )
+    db.add(schedule)
+    await db.flush()
+
+    # Emit Choreo event for the scheduler to pick up
+    try:
+        await emit_schedule_created_event(
+            schedule_id=str(schedule.id),
+            business_profile_id=str(bp_id),
+        )
+    except Exception as exc:
+        logger.warning("Failed to emit schedule created event: %s", exc)
+
+    inv_id = str(invocation.id) if invocation else ""
+    return {
+        "success": True,
+        "data": {
+            "schedule": {
+                "id": str(schedule.id),
+                "prompt": schedule.prompt,
+                "cron_expression": schedule.cron_expression,
+                "timezone": schedule.timezone,
+                "description": schedule.description,
+                "enabled": schedule.enabled,
+                "next_run_at": schedule.next_run_at.isoformat() if schedule.next_run_at else None,
+            },
+        },
+        "cards": [{
+            "invocationId": inv_id,
+            "cardId": f"schedule-created:{schedule.id}",
+            "type": "sync_status",
+            "status": "complete",
+            "title": f"Schedule created: {schedule.description or schedule.prompt[:60]}",
+            "subtitle": f"Next run: {schedule.next_run_at.strftime('%d %b %Y at %H:%M') if schedule.next_run_at else 'pending'}",
+            "payload": {
+                "scheduleId": str(schedule.id),
+                "cron": schedule.cron_expression,
+                "nextRunAt": schedule.next_run_at.isoformat() if schedule.next_run_at else None,
+            },
+        }],
+    }
+
+
+async def _handle_list_schedules(
+    *,
+    db: AsyncSession,
+    scope: dict[str, Any],
+    args: dict[str, Any],
+    authorized_scope: BusinessScope | None,
+    **_: Any,
+) -> dict[str, Any]:
+    """List schedules for the current business profile."""
+    from app.models.scheduled_chat import ScheduledChat
+    from app.services.schedule_choreo_worker import is_scheduled_chat_enabled
+
+    tenant_scope = _require_authorized_scope(authorized_scope, "list_schedules")
+    bp_id = tenant_scope.business_profile_id
+
+    if not await is_scheduled_chat_enabled(db, bp_id):
+        return {"success": False, "error": "Scheduled Chat is not enabled for this workspace."}
+
+    status_filter = str(args.get("status") or "active").strip().lower()
+
+    stmt = select(ScheduledChat).where(ScheduledChat.business_profile_id == bp_id)
+    if status_filter == "active":
+        stmt = stmt.where(ScheduledChat.enabled.is_(True))
+    elif status_filter == "paused":
+        stmt = stmt.where(ScheduledChat.enabled.is_(False))
+    # "all" — no filter
+
+    result = await db.execute(stmt.order_by(ScheduledChat.created_at.desc()).limit(50))
+    schedules = result.scalars().all()
+
+    items = []
+    for s in schedules:
+        items.append({
+            "id": str(s.id),
+            "prompt": s.prompt,
+            "description": s.description,
+            "cron_expression": s.cron_expression,
+            "timezone": s.timezone,
+            "enabled": s.enabled,
+            "run_count": s.run_count or 0,
+            "last_run_at": s.last_run_at.isoformat() if s.last_run_at else None,
+            "last_run_status": s.last_run_status,
+            "next_run_at": s.next_run_at.isoformat() if s.next_run_at else None,
+            "created_at": s.created_at.isoformat() if s.created_at else None,
+        })
+
+    return {"success": True, "data": {"schedules": items, "count": len(items)}}
+
+
+async def _handle_update_schedule(
+    *,
+    db: AsyncSession,
+    scope: dict[str, Any],
+    args: dict[str, Any],
+    authorized_scope: BusinessScope | None,
+    invocation: "CapabilityInvocation | None" = None,
+    **_: Any,
+) -> dict[str, Any]:
+    """Update an existing schedule."""
+    from app.models.scheduled_chat import ScheduledChat
+    from app.services.schedule_choreo_worker import _compute_next_run, is_scheduled_chat_enabled
+    from croniter import croniter
+
+    tenant_scope = _require_authorized_scope(authorized_scope, "update_schedule")
+    bp_id = tenant_scope.business_profile_id
+
+    if not await is_scheduled_chat_enabled(db, bp_id):
+        return {"success": False, "error": "Scheduled Chat is not enabled for this workspace."}
+    bp_id = tenant_scope.business_profile_id
+
+    schedule_id = str(args.get("schedule_id") or "").strip()
+    if not schedule_id:
+        return {"success": False, "error": "schedule_id is required"}
+
+    result = await db.execute(
+        select(ScheduledChat).where(
+            ScheduledChat.id == UUID(schedule_id),
+            ScheduledChat.business_profile_id == bp_id,
+        )
+    )
+    schedule = result.scalar_one_or_none()
+    if not schedule:
+        return {"success": False, "error": "Schedule not found"}
+
+    if "prompt" in args and args["prompt"]:
+        schedule.prompt = str(args["prompt"]).strip()
+    if "description" in args:
+        schedule.description = str(args["description"] or "").strip() or None
+    if "cron_expression" in args and args["cron_expression"]:
+        cron_expr = str(args["cron_expression"]).strip()
+        try:
+            croniter(cron_expr)
+        except (ValueError, KeyError) as exc:
+            return {"success": False, "error": f"Invalid cron expression: {exc}"}
+        schedule.cron_expression = cron_expr
+    if "timezone" in args and args["timezone"]:
+        schedule.timezone = str(args["timezone"]).strip()
+    if "enabled" in args:
+        schedule.enabled = bool(args["enabled"])
+
+    # Recompute next_run_at
+    from datetime import datetime
+    schedule.next_run_at = _compute_next_run(
+        schedule.cron_expression, schedule.timezone or "UTC",
+        after=datetime.utcnow(),
+    )
+    await db.flush()
+
+    return {
+        "success": True,
+        "data": {
+            "schedule": {
+                "id": str(schedule.id),
+                "prompt": schedule.prompt,
+                "cron_expression": schedule.cron_expression,
+                "timezone": schedule.timezone,
+                "enabled": schedule.enabled,
+                "next_run_at": schedule.next_run_at.isoformat() if schedule.next_run_at else None,
+            },
+        },
+    }
+
+
+async def _handle_delete_schedule(
+    *,
+    db: AsyncSession,
+    scope: dict[str, Any],
+    args: dict[str, Any],
+    authorized_scope: BusinessScope | None,
+    **_: Any,
+) -> dict[str, Any]:
+    """Delete a schedule permanently."""
+    from app.models.scheduled_chat import ScheduledChat
+    from app.services.schedule_choreo_worker import is_scheduled_chat_enabled
+
+    tenant_scope = _require_authorized_scope(authorized_scope, "delete_schedule")
+    bp_id = tenant_scope.business_profile_id
+
+    if not await is_scheduled_chat_enabled(db, bp_id):
+        return {"success": False, "error": "Scheduled Chat is not enabled for this workspace."}
+
+    schedule_id = str(args.get("schedule_id") or "").strip()
+    if not schedule_id:
+        return {"success": False, "error": "schedule_id is required"}
+
+    result = await db.execute(
+        select(ScheduledChat).where(
+            ScheduledChat.id == UUID(schedule_id),
+            ScheduledChat.business_profile_id == bp_id,
+        )
+    )
+    schedule = result.scalar_one_or_none()
+    if not schedule:
+        return {"success": False, "error": "Schedule not found"}
+
+    await db.delete(schedule)
+    await db.flush()
+    return {"success": True, "data": {"deleted": True}}
+
+
 CAPABILITY_HANDLERS: dict[str, CapabilityHandler] = {
     "list_tasks": _handle_list_tasks,
     "get_task": _handle_get_task,
@@ -4621,6 +5122,10 @@ CAPABILITY_HANDLERS: dict[str, CapabilityHandler] = {
     "list_business_profiles": _handle_list_business_profiles,
     "get_billing_status": _handle_get_billing_status,
     "get_dashboard_summary": _handle_get_dashboard_summary,
+    "create_schedule": _handle_create_schedule,
+    "list_schedules": _handle_list_schedules,
+    "update_schedule": _handle_update_schedule,
+    "delete_schedule": _handle_delete_schedule,
 }
 
 
@@ -4730,6 +5235,15 @@ async def execute_capability(
         return invocation, invocation.result
 
     if confirmed:
+        if invocation is None:
+            # Invocation was skipped (audit_level=none) — create one now for the confirmed execution.
+            invocation = await _create_invocation(
+                db=db,
+                current_user=current_user,
+                capability_key=definition.key,
+                scope=normalized_scope,
+                args=normalized_args,
+            )
         invocation.confirmed_at = invocation.confirmed_at or datetime.utcnow()
         agent_action_id = str((invocation.ui_state or {}).get("agent_action_id") or "").strip()
         if agent_action_id:

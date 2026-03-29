@@ -25,6 +25,7 @@ from app.services.confidence_scale import normalize_confidence_to_percent
 from app.services.finance_documents import DocumentCreateInput, create_finance_document
 from app.services.growth_llm import get_growth_llm
 from app.services.prompt_assembly import assemble_prompt
+from app.services.prompt_calibration import build_behavioral_prompt_variables
 from app.services.prompt_manager import PromptManager
 from app.services.tool_endpoint_resolver import resolve_tool_base_url
 
@@ -951,6 +952,14 @@ async def _build_mail_query_plan(
             "planner_context": context,
         }
 
+    behavioral_vars = build_behavioral_prompt_variables(
+        {
+            "surface_mode": "govern",
+            "operation_type": "finance_ingestion_mail_query_planner",
+            "pending_workflow_count": "0",
+        }
+    )
+
     try:
         system_prompt = await assemble_prompt(
             db,
@@ -966,11 +975,18 @@ async def _build_mail_query_plan(
                 "artifact_policy": "no_artifact_generation",
                 "tool_tags": "mailcli,finance_ingestion",
                 "quality_requirements": "return strict JSON query plan only",
+                "surface_mode": behavioral_vars["surface_mode"],
+                "workflow_state": behavioral_vars["workflow_state"],
+                "operator_sophistication": behavioral_vars["operator_sophistication"],
+                "previous_persona_mode": behavioral_vars["previous_persona_mode"],
             },
             runtime_context={
                 "operation_type": "finance_ingestion_mail_query_planner",
                 "response_format": "json_only",
                 "max_queries": _MAX_PLANNED_QUERIES,
+                "surface_mode": behavioral_vars["surface_mode"],
+                "workflow_state": behavioral_vars["workflow_state"],
+                "previous_persona_mode": behavioral_vars["previous_persona_mode"],
             },
         )
     except Exception as exc:

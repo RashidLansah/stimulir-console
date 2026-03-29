@@ -191,6 +191,10 @@ services:
       - execution-engine-tools-data:/tmp/embedded-tools
       - agent-ping-data:/home/appuser/.agent-ping
       - ${HOME}/.aws:/aws-config:ro
+      # To test local agent-ping builds, cross-compile with:
+      #   cd ../agent-ping && cross build --release --target x86_64-unknown-linux-gnu
+      # Then uncomment:
+      # - ../agent-ping/target/x86_64-unknown-linux-gnu/release/main:/usr/local/bin/agent-ping:ro
     depends_on:
       - hybrie
     networks:

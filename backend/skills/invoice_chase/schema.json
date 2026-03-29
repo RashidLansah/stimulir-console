@@ -2,7 +2,7 @@
   "id": "invoice_chase",
   "name": "Invoice Chase",
   "domain": "finance_ops",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "trigger_patterns": [
     "chase invoices", "chase receipts", "missing invoices", "missing receipts",
     "who owes invoices", "chase the team", "month-end chase",
@@ -10,10 +10,14 @@
     "chase", "follow up on invoices", "nudge for invoices",
     "what's missing", "incomplete transactions",
     "ask for the invoice", "get the receipt from",
-    "message them for", "slack them", "email them",
-    "chase on slack", "chase on email", "chase on whatsapp"
+    "message them for", "slack them", "reach out to",
+    "chase on slack", "ping them", "remind them"
   ],
   "output_format": "tool_intents",
   "requires_data": ["workspace_tasks", "team_members", "connected_channels"],
+  "context_vars": {
+    "slack_members": {"source": "slack_workspace_members", "description": "Slack workspace member names and emails for recipient resolution"},
+    "channel": {"source": "connected_channels", "default": "slack", "description": "Default communication channel"}
+  },
   "inline": false
 }

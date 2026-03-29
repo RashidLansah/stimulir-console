@@ -827,6 +827,65 @@ async def test_mail_query_plan_includes_prompt_context_and_multiple_anchors(monk
     assert any("invoice" in q for q in queries)
 
 
+@pytest.mark.asyncio
+async def test_mail_query_plan_supplies_behavioral_prompt_variables(monkeypatch):
+    captured: dict[str, object] = {}
+
+    class _FakePromptManager:
+        def __init__(self, db):
+            self.db = db
+
+        async def load_and_render(self, *_args, **_kwargs):
+            return "planner task prompt"
+
+    async def _fake_assemble_prompt(*_args, **kwargs):
+        captured["variables"] = kwargs["variables"]
+        captured["runtime_context"] = kwargs["runtime_context"]
+        return "planner system prompt"
+
+    class _FakeLLM:
+        def is_configured(self):
+            return True
+
+        async def generate(self, **_kwargs):
+            return {
+                "success": True,
+                "content": {"queries": [{"query": 'from:supabase invoice', "reason": "vendor"}]},
+                "model": "fake-model",
+                "provider": "fake-provider",
+            }
+
+    monkeypatch.setattr(finance_ingestion, "PromptManager", _FakePromptManager)
+    monkeypatch.setattr(finance_ingestion, "assemble_prompt", _fake_assemble_prompt)
+    monkeypatch.setattr(finance_ingestion, "get_growth_llm", lambda: _FakeLLM())
+
+    class _FakeSession:
+        async def commit(self):
+            return None
+
+    planner_round = await finance_ingestion._build_mail_query_plan(
+        _FakeSession(),
+        extracted={
+            "vendor_name": "Supabase Pte. Ltd.",
+            "amount": "25.00",
+            "currency": "USD",
+            "date": "2025-12-28",
+        },
+        task_summary="Bank transaction needs invoice evidence",
+    )
+
+    assert planner_round["ok"] is True
+    variables = captured["variables"]
+    runtime_context = captured["runtime_context"]
+    assert variables["surface_mode"] == "govern"
+    assert variables["workflow_state"] == "steady"
+    assert variables["operator_sophistication"] == "experienced operator"
+    assert variables["previous_persona_mode"] == "none"
+    assert runtime_context["surface_mode"] == "govern"
+    assert runtime_context["workflow_state"] == "steady"
+    assert runtime_context["previous_persona_mode"] == "none"
+
+
 def test_accounting_invoice_match_prefers_reference_amount_vendor_alignment():
     rows = [
         {

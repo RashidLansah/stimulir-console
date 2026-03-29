@@ -860,6 +860,9 @@ export function ExtAppCardHost({ cards, className, onSendPrompt }: { cards: Runt
           addToast(response.result.data?.message || `${card.title} confirmed.`, 'success');
           return;
         }
+        // Lock the original pending card as removed so it doesn't reappear from props
+        const originalKey = runtimeCardKey(card);
+        setCardLocks((prev) => ({ ...prev, [originalKey]: null }));
         replaceFromResponse(card, response);
         return;
       }

@@ -32,7 +32,7 @@ _embeddings_cache: dict[str, list[float]] = {}  # skill_id -> embedding vector
 class SkillDefinition:
     __slots__ = (
         "id", "name", "domain", "version", "trigger_patterns",
-        "output_format", "requires_data", "widget_type", "inline",
+        "output_format", "requires_data", "context_vars", "widget_type", "inline",
         "skill_md_content", "schema",
     )
 
@@ -44,6 +44,7 @@ class SkillDefinition:
         self.trigger_patterns: list[str] = schema.get("trigger_patterns", [])
         self.output_format: str = schema.get("output_format", "prose")
         self.requires_data: list[str] = schema.get("requires_data", [])
+        self.context_vars: dict[str, Any] = schema.get("context_vars", {})
         self.widget_type: str = schema.get("widget_type", "")
         self.inline: bool = schema.get("inline", False)
         self.skill_md_content: str = skill_md
@@ -413,11 +414,32 @@ async def match_skill(
     return best_skill
 
 
-def get_skill_context_block(skill: SkillDefinition) -> str:
-    """Format a skill for injection into the system prompt as an XML block."""
+def get_skill_context_block(
+    skill: SkillDefinition,
+    runtime_context: dict[str, Any] | None = None,
+) -> str:
+    """Format a skill for injection into the system prompt as an XML block.
+
+    If the skill schema defines ``context_vars``, resolved values from
+    ``runtime_context`` are interpolated into the SKILL.md content using
+    ``{var_name}`` placeholders.  Unresolved vars are left as-is.
+    """
+    content = skill.skill_md_content.strip()
+
+    if skill.context_vars and runtime_context:
+        replacements: dict[str, str] = {}
+        for var_name, var_def in skill.context_vars.items():
+            source_key = var_def.get("source", var_name) if isinstance(var_def, dict) else str(var_def)
+            default = var_def.get("default", "") if isinstance(var_def, dict) else ""
+            value = runtime_context.get(source_key) or runtime_context.get(var_name) or default
+            if value:
+                replacements[var_name] = str(value) if not isinstance(value, str) else value
+        for var_name, value in replacements.items():
+            content = content.replace(f"{{{var_name}}}", value)
+
     return (
         f'<active_skill id="{skill.id}" name="{skill.name}" format="{skill.output_format}">\n'
-        f"{skill.skill_md_content.strip()}\n"
+        f"{content}\n"
         f"</active_skill>"
     )
 
@@ -426,17 +448,20 @@ async def match_and_format_skill(
     user_message: str,
     domain: str = "",
     threshold: float = 0.25,
+    runtime_context: dict[str, Any] | None = None,
 ) -> tuple[Optional[str], Optional[dict[str, Any]]]:
     """Match a skill and return (formatted_context_block, skill_metadata) or (None, None).
 
     The context block is ready to inject into the system prompt.
+    If the skill defines ``context_vars``, values from ``runtime_context``
+    are interpolated into the SKILL.md content.
     The metadata dict can be sent as a skill_activated SSE event.
     """
     skill = await match_skill(user_message, domain, threshold)
     if not skill:
         return None, None
 
-    context_block = get_skill_context_block(skill)
+    context_block = get_skill_context_block(skill, runtime_context=runtime_context)
     metadata = {
         "skill_id": skill.id,
         "skill_name": skill.name,

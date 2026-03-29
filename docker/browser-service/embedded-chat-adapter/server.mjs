@@ -7,7 +7,7 @@ import { createSlackAdapter } from "@chat-adapter/slack";
 import { createTeamsAdapter } from "@chat-adapter/teams";
 import { createTelegramAdapter } from "@chat-adapter/telegram";
 import { createWhatsAppAdapter } from "@chat-adapter/whatsapp";
-import { Chat } from "chat";
+import { Chat, Card, CardText, Section, Fields, Field, Divider } from "chat";
 import { createWhatsAppBaileysRuntime } from "./whatsapp-baileys.mjs";
 import { createHybridState } from "./hybrid-state.mjs";
 
@@ -231,6 +231,65 @@ function extractSlackTeamId(rawPayload) {
   } catch {
     return null;
   }
+}
+
+/**
+ * Convert a Slack-style blocks array into a Chat SDK Card element.
+ * The Card renders as Block Kit on Slack, Adaptive Cards on Teams, etc.
+ */
+function blocksToCard(blocks, fallbackText) {
+  let title = "";
+  const children = [];
+
+  for (const block of blocks) {
+    switch (block.type) {
+      case "header":
+        title = block.text?.text || "";
+        break;
+      case "section":
+        if (block.fields) {
+          children.push(
+            Fields(
+              block.fields
+                .filter((f) => f.type === "mrkdwn" || f.type === "plain_text")
+                .map((f) => {
+                  const raw = f.text || "";
+                  const match = raw.match(/^\*(.+?):\*\n(.+)$/s);
+                  if (match) return Field({ label: match[1], value: match[2] });
+                  return Field({ label: "", value: raw });
+                })
+            )
+          );
+        } else if (block.text) {
+          children.push(
+            Section([CardText(block.text.text || "", { style: "plain" })])
+          );
+        }
+        break;
+      case "divider":
+        children.push(Divider());
+        break;
+      case "context":
+        if (Array.isArray(block.elements)) {
+          const contextText = block.elements
+            .map((el) => el.text || "")
+            .filter(Boolean)
+            .join(" · ");
+          if (contextText) {
+            children.push(
+              Section([CardText(contextText, { style: "muted" })])
+            );
+          }
+        }
+        break;
+    }
+  }
+
+  return Card({
+    title: title || undefined,
+    children,
+    fallbackText: fallbackText || title || "Card message",
+  });
 }
 
 function buildMessagePayload(text, attachments) {
@@ -539,6 +598,30 @@ async function handleAdapterSend(channel, payload) {
   const threadId = payload.thread_id || (await deriveThreadId(channel, payload));
   if (!threadId) {
     return jsonResponse({ error: `unable to resolve thread for ${channel}` }, 400);
+  }
+
+  // Rich card messages: convert blocks payload to Chat SDK Card for cross-platform rendering
+  if (Array.isArray(payload.blocks) && payload.blocks.length > 0) {
+    const card = blocksToCard(payload.blocks, payload.text);
+    let sent;
+    if (channel === "slack" && payload.account_id) {
+      const installation = await slackAdapter.getInstallation(payload.account_id);
+      if (installation?.botToken) {
+        sent = await slackAdapter.withBotToken(installation.botToken, () =>
+          adapter.postMessage(threadId, card)
+        );
+      } else if (!process.env.SLACK_BOT_TOKEN) {
+        return jsonResponse(
+          { error: `no slack installation token found for team ${payload.account_id}` },
+          400
+        );
+      } else {
+        sent = await adapter.postMessage(threadId, card);
+      }
+    } else {
+      sent = await adapter.postMessage(threadId, card);
+    }
+    return jsonResponse({ message_id: sent.id || null });
   }
 
   const message = buildMessagePayload(payload.text ?? null, payload.attachments || []);

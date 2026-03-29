@@ -1,6 +1,12 @@
 from __future__ import annotations
 
+import logging
 from typing import Any
+from uuid import UUID
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+logger = logging.getLogger(__name__)
 
 
 def build_capability_scope(
@@ -138,3 +144,74 @@ def render_tool_definitions(
     from app.services.capabilities_gateway import export_tool_definitions
 
     return export_tool_definitions(scope=scope, current_user=current_user)
+
+
+async def render_slack_team_members_context(
+    db: AsyncSession,
+    *,
+    business_profile_id: str | None,
+) -> str:
+    """Render available Slack workspace members as XML context for the LLM.
+
+    This lets the agent know who it can send chases to without asking the user.
+    """
+    if not business_profile_id:
+        return ""
+
+    try:
+        bp_uuid = UUID(business_profile_id)
+    except (ValueError, TypeError):
+        return ""
+
+    from sqlalchemy import select, and_
+    from app.models.communication import SlackWorkspaceMember, CommunicationRouteLink
+
+    # Find the Slack team_id for this business
+    route_result = await db.execute(
+        select(CommunicationRouteLink).where(
+            and_(
+                CommunicationRouteLink.business_profile_id == bp_uuid,
+                CommunicationRouteLink.provider == "slack",
+                CommunicationRouteLink.enabled.is_(True),
+            )
+        ).limit(1)
+    )
+    route = route_result.scalar_one_or_none()
+    if not route or not route.account_id:
+        return ""
+
+    team_id = route.account_id
+
+    result = await db.execute(
+        select(SlackWorkspaceMember).where(
+            and_(
+                SlackWorkspaceMember.business_profile_id == bp_uuid,
+                SlackWorkspaceMember.team_id == team_id,
+                SlackWorkspaceMember.is_bot.is_(False),
+                SlackWorkspaceMember.is_deleted.is_(False),
+            )
+        )
+    )
+    members = result.scalars().all()
+
+    if not members:
+        return ""
+
+    lines: list[str] = [
+        "<slack_workspace_members>",
+        "These are the team members in the connected Slack workspace. Use their name or username as the 'recipient' for send_chase_message. Always use channel='slack'.",
+    ]
+    for m in members:
+        meta = m.metadata_json or {}
+        username = meta.get("username") or ""
+        title = meta.get("title") or ""
+        parts = [m.display_name or m.real_name or username]
+        if username:
+            parts.append(f"@{username}")
+        if m.email:
+            parts.append(m.email)
+        if title:
+            parts.append(title)
+        lines.append(f"- {' | '.join(parts)}")
+    lines.append("</slack_workspace_members>")
+    return "\n".join(lines)

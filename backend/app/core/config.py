@@ -242,7 +242,7 @@ class Settings(BaseSettings):
     SLACK_OAUTH_SCOPES: str = (
         "app_mentions:read,channels:history,channels:read,groups:history,"
         "groups:read,im:history,im:read,mpim:history,mpim:read,chat:write,"
-        "files:write,users:read"
+        "files:write,users:read,users:read.email"
     )
 
     # GitHub OAuth App (for github_mcp token acquisition)

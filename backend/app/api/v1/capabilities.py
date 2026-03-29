@@ -140,6 +140,7 @@ class ExtAppCard(BaseModel):
         "batch_approval_summary",
         "sync_status",
         "worker_dispatch_progress",
+        "invoice_chase_sent",
     ]
     status: Literal["pending", "active", "in_progress", "awaiting_external", "complete", "failed", "dismissed"]
     title: str

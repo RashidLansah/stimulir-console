@@ -295,16 +295,17 @@ export function mergeRuntimeExtAppCards(
 }
 
 function cleanScope(scope: CapabilityScope): CapabilityScope {
+  const s = scope || ({} as Partial<CapabilityScope>);
   return {
-    businessProfileId: scope.businessProfileId || undefined,
-    opsDomain: scope.opsDomain,
-    monthKey: scope.monthKey || undefined,
-    taskId: scope.taskId || undefined,
-    topicId: scope.topicId || undefined,
-    sessionId: scope.sessionId || undefined,
-    mode: scope.mode,
-    modeContext: scope.modeContext || undefined,
-    filters: scope.filters || {},
+    businessProfileId: s.businessProfileId || undefined,
+    opsDomain: s.opsDomain || 'finance_ops',
+    monthKey: s.monthKey || undefined,
+    taskId: s.taskId || undefined,
+    topicId: s.topicId || undefined,
+    sessionId: s.sessionId || undefined,
+    mode: s.mode || 'chat',
+    modeContext: s.modeContext || undefined,
+    filters: s.filters || {},
   };
 }
 
