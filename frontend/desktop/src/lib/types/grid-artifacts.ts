@@ -652,10 +652,8 @@ function normalizeSheet(raw: unknown, index: number, fallbackName?: string): Nor
   if (!obj) return null;
 
   const rawRows = Array.isArray(obj.rows) ? obj.rows : Array.isArray(obj.values) ? obj.values : [];
-  const columns =
-    Array.isArray(obj.columns) && obj.columns.length > 0
-      ? obj.columns.map((column, columnIndex) => normalizeArtifactColumn(column, columnIndex))
-      : inferSheetColumns(rawRows);
+  if (!Array.isArray(obj.columns) || obj.columns.length === 0) return null;
+  const columns = obj.columns.map((column, columnIndex) => normalizeArtifactColumn(column, columnIndex));
   if (!columns.length && !rawRows.length) return null;
 
   const name = asString(obj.name) || asString(obj.title) || fallbackName || `Sheet ${index + 1}`;
@@ -942,20 +940,10 @@ function normalizeSheetModel(
           return [];
         })
       : [];
-  const columnCount = rawRows.reduce((max, row) => {
-    if (Array.isArray(row)) return Math.max(max, row.length);
-    if (asObject(row)) return Math.max(max, Object.keys(row).length);
-    return max;
-  }, 0);
-  const baseColumns =
-    Array.isArray(sheet.columns) && sheet.columns.length > 0
-      ? sheet.columns
-      : new Array(columnCount).fill(null).map((_, index) => ({
-          id: columnLetter(index),
-          field: columnLetter(index),
-          label: columnLetter(index),
-        }));
-  const columns = baseColumns.map((column, index) => normalizeColumn(column, index, defaults));
+  if (!Array.isArray(sheet.columns) || sheet.columns.length === 0) {
+    return { activeSheetName: asString(sheet.name) || asString(sheet.id), columns: [], rows: [] };
+  }
+  const columns = sheet.columns.map((column, index) => normalizeColumn(column, index, defaults));
 
   return {
     activeSheetName: asString(sheet.name) || asString(sheet.id),

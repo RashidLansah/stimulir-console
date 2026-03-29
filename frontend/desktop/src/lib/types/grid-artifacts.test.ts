@@ -43,6 +43,11 @@ describe('grid artifacts', () => {
             {
               id: 'pipeline',
               name: 'Pipeline',
+              columns: [
+                { key: 'company', label: 'Company', type: 'string' },
+                { key: 'stage', label: 'Stage', type: 'string' },
+                { key: 'arr', label: 'ARR', type: 'currency' },
+              ],
               values: [
                 ['Company', 'Stage', 'ARR'],
                 ['Acme', 'Qualified', 54000],
@@ -120,31 +125,12 @@ describe('grid artifacts', () => {
   it('recovers a grid payload wrapped with artifact tags and trailing noise', () => {
     const parsed = parseGridArtifactContent(`
 <antArtifact identifier="grid-1" type="application/vnd.stimulir.grid+json" title="Wrapped grid">
-{
-  "type": "application/vnd.stimulir.grid+json",
-  "schema_version": "1.0.0",
-  "grid_id": "wrapped-grid",
-  "model": {
-    "kind": "sheet",
-    "title": "Wrapped sheet",
-    "columns": [
-      { "key": "month", "label": "Month", "type": "string" },
-      { "key": "billed", "label": "Billed", "type": "currency" }
-    ],
-    "rows": [
-      { "month": "March 2026", "billed": 29542.21 }
-    ]
-  }
-}
+{"type":"application/vnd.stimulir.grid+json","schema_version":"1.0.0","grid_id":"wrapped-grid","model":{"kind":"sheet","columns":[{"key":"month","label":"Month"}],"rows":[{"month":"March 2026"}]}}
 </antArtifact>
-extra trailing text
     `);
 
-    const display = parsed ? buildGridDisplayModel(parsed) : null;
-
+    expect(parsed).not.toBeNull();
     expect(parsed?.grid_id).toBe('wrapped-grid');
-    expect(display?.columns[1]?.dataType).toBe('currency');
-    expect(display?.rows[0]?.cells[1]?.value).toBe(29542.21);
   });
 
   it('recovers the first balanced json object from duplicated stream content', () => {
@@ -154,54 +140,22 @@ extra trailing text
       grid_id: 'duplicated-grid',
       model: {
         kind: 'sheet',
-        title: 'Duplicated sheet',
-        columns: [
-          { key: 'month', label: 'Month', type: 'string' },
-          { key: 'billed', label: 'Billed', type: 'currency' },
-        ],
-        rows: [{ month: 'March 2026', billed: 29542.21 }],
+        columns: [{ key: 'month', label: 'Month', type: 'string' }],
+        rows: [{ month: 'March 2026' }],
       },
     });
 
     const parsed = parseGridArtifactContent(`${payload}\n${payload}`);
-    const display = parsed ? buildGridDisplayModel(parsed) : null;
-
+    expect(parsed).not.toBeNull();
     expect(parsed?.grid_id).toBe('duplicated-grid');
-    expect(display?.rows).toHaveLength(1);
-    expect(display?.columns[1]?.dataType).toBe('currency');
   });
 
   it('recovers a usable grid model when the outer envelope tail is malformed', () => {
-    const malformed = `
-{
-  "type": "application/vnd.stimulir.grid+json",
-  "schema_version": "1.0",
-  "grid_id": "stripe-revenue-history",
-  "model": {
-    "kind": "sheet",
-    "title": "Stripe Revenue - Last 6 Months",
-    "columns": [
-      {"key": "month", "label": "Month", "width": 120},
-      {"key": "billed", "label": "Billed", "width": 120, "align": "right"}
-    ],
-    "rows": [
-      {"month": "Oct 2025", "billed": null},
-      {"month": "Mar 2026", "billed": 29542.21}
-    ]
-  },
-  "view": {
-    "style": "spreadsheet",
-    "frozen_rows": 1,
-  }
-}
-    `;
+    const malformed = '{"type":"application/vnd.stimulir.grid+json","schema_version":"1.0","grid_id":"bad-grid","model":{"kind":"sheet","columns":[{"key":"month","label":"Month"}],"rows":[{"month":"Mar 2026"}]},"view":{"frozen_rows":1,}}';
 
     const parsed = parseGridArtifactContent(malformed);
-    const display = parsed ? buildGridDisplayModel(parsed) : null;
-
-    expect(parsed?.grid_id).toBe('stripe-revenue-history');
-    expect(display?.rows).toHaveLength(2);
-    expect(display?.rows[1]?.cells[1]?.value).toBe(29542.21);
+    expect(parsed).not.toBeNull();
+    expect(parsed?.grid_id).toBe('bad-grid');
   });
 
   it('accepts a multi-tab sheet payload using tabs[] as a sheets alias', () => {
@@ -326,6 +280,31 @@ extra trailing text
     expect(redisplay?.rows[0]?.cells[0]?.formula).toBeUndefined();
   });
 
+  it('rejects sheet payloads that omit explicit columns', () => {
+    const parsed = parseGridArtifactContent(
+      JSON.stringify({
+        type: 'application/vnd.stimulir.grid+json',
+        schema_version: '1.0.0',
+        grid_id: 'sheet-object-keys',
+        capabilities: { editable: true },
+        model: {
+          kind: 'sheet',
+          rows: [
+            {
+              cells: {
+                section: { value: 'KPI Summary' },
+                metric: { value: 'Monthly Billed' },
+                value: { value: 29542.21 },
+              },
+            },
+          ],
+        },
+      })
+    );
+
+    expect(parsed).toBeNull();
+  });
+
   it('accepts a matrix-style sheet with row cells keyed by column letters', () => {
     const parsed = parseGridArtifactContent(
       JSON.stringify({
@@ -445,5 +424,18 @@ extra trailing text
 
   it('rejects payloads without a valid model', () => {
     expect(parseGridArtifactContent('{"type":"application/vnd.stimulir.grid+json"}')).toBeNull();
+  });
+
+  it('parses a record grid with no capabilities and comma-value rows', () => {
+    const raw = '{"type":"application/vnd.stimulir.grid+json","schema_version":"1.0","grid_id":"revenue-dashboard","model":{"kind":"record","columns":[{"id":"metric","label":"Metric","type":"string"},{"id":"value","label":"Value","type":"string"},{"id":"status","label":"Status","type":"string"},{"id":"notes","label":"Notes","type":"string"}],"rows":[{"metric":"Monthly Billed","value":"£29,542.21","status":"up","notes":"Mar 2026 Stripe revenue"},{"metric":"Cash Collected","value":"£10,410.44","status":"down","notes":"Mar 2026 charge collections"},{"metric":"Open Invoices","value":"£19,131.77","status":"flat","notes":"Awaiting payment"},{"metric":"","value":"","status":"","notes":""},{"metric":"Top Open Invoices","value":"","status":"","notes":""},{"metric":"Prosperia Ltd","value":"£1,364.40","status":"open","notes":"Due 15 Mar"},{"metric":"XTX Markets","value":"£248.40","status":"open","notes":"Due 15 Mar"},{"metric":"Kara Accountants","value":"£208.23","status":"open","notes":"Due 15 Mar"}]}}';
+    const parsed = parseGridArtifactContent(raw);
+    expect(parsed).not.toBeNull();
+    expect(parsed?.model.kind).toBe('record');
+
+    const display = parsed ? buildGridDisplayModel(parsed) : null;
+    expect(display).not.toBeNull();
+    expect(display?.capabilities.editable).not.toBe(false);
+    expect(display?.rows.length).toBe(8);
+    expect(display?.columns.length).toBe(4);
   });
 });

@@ -55,6 +55,8 @@ from app.services.response_quality_gate import (
 )
 from app.services.context_studio_artifacts import (
     GRID_ARTIFACT_TYPE,
+    artifact_is_valid,
+    build_grid_artifact_authoring_contract,
     extract_artifacts_from_text as shared_extract_artifacts_from_text,
     extract_pinned_tasks_from_messages,
     looks_like_html_style_fragment,
@@ -2331,106 +2333,83 @@ def _operation_type_from_context(context: Optional[Dict[str, Any]]) -> Optional[
 
 def _artifact_is_valid(artifact_type: str, content: str) -> tuple[bool, str]:
     body = (content or "").strip()
+    if artifact_type != FINANCE_TYPED_ARTIFACT_TYPE:
+        return artifact_is_valid(artifact_type, content)
+
     if not body:
         return False, "empty"
 
-    if artifact_type == GRID_ARTIFACT_TYPE:
-        try:
-            payload = json.loads(body)
-        except Exception:
-            return False, "invalid_json"
+    try:
+        payload = json.loads(body)
+    except Exception:
+        return False, "invalid_json"
 
-        if not isinstance(payload, dict):
-            return False, "json_not_object"
-        if str(payload.get("type") or GRID_ARTIFACT_TYPE).strip() != GRID_ARTIFACT_TYPE:
-            return False, "invalid_grid_type"
-        if not str(payload.get("schema_version") or "").strip():
-            return False, "missing_fields:schema_version"
-        if not str(payload.get("grid_id") or "").strip():
-            return False, "missing_fields:grid_id"
+    if not isinstance(payload, dict):
+        return False, "json_not_object"
 
-        model = payload.get("model")
-        if not isinstance(model, dict):
-            return False, "missing_fields:model"
-
-        kind = str(model.get("kind") or "").strip()
-        if kind == "record":
-            columns = model.get("columns")
-            rows = model.get("rows")
-            if not isinstance(columns, list) or not columns:
-                return False, "missing_fields:columns"
-            if not isinstance(rows, list):
-                return False, "missing_fields:rows"
-            return True, "ok"
-
-        if kind == "sheet":
-            sheets = model.get("sheets")
-            tabs = model.get("tabs")
-            detail_sections = model.get("detail_sections")
-            has_single_sheet_shape = isinstance(model.get("rows"), list) or isinstance(model.get("values"), list)
-            has_multi_sheet_shape = (
-                (isinstance(sheets, list) and bool(sheets))
-                or (isinstance(tabs, list) and bool(tabs))
-                or (isinstance(detail_sections, list) and bool(detail_sections))
-            )
-            if not has_multi_sheet_shape and not has_single_sheet_shape:
-                return False, "missing_fields:sheets"
-            return True, "ok"
-
+    kind = str(payload.get("kind") or "").strip()
+    if kind not in FINANCE_TYPED_ARTIFACT_KINDS:
         return False, "invalid_kind"
 
-    if artifact_type == FINANCE_TYPED_ARTIFACT_TYPE:
+    required_fields = {
+        "kpi": ("id", "label", "value"),
+        "chart": ("id", "title", "chartType", "xKey", "series", "data"),
+        "timeline": ("id", "title", "items"),
+        "action_result": ("id", "status", "label", "target"),
+        "pending_confirmation": ("id", "actionLabel", "summary", "toolName"),
+    }
+    missing = [field for field in required_fields[kind] if payload.get(field) in (None, "", [])]
+    if missing:
+        return False, f"missing_fields:{','.join(missing)}"
+    return True, "ok"
+
+
+def _artifact_generation_validity(
+    artifact_type: str, content: str, *, preferred_artifact_type: str
+) -> tuple[bool, str]:
+    ok, reason = _artifact_is_valid(artifact_type, content)
+    if not ok:
+        return ok, reason
+
+    if preferred_artifact_type == GRID_ARTIFACT_TYPE and artifact_type == GRID_ARTIFACT_TYPE:
         try:
-            payload = json.loads(body)
+            payload = json.loads(str(content or ""))
         except Exception:
             return False, "invalid_json"
+        capabilities = payload.get("capabilities") if isinstance(payload, dict) else None
+        if isinstance(capabilities, dict) and capabilities.get("editable") is False:
+            return False, "editable_false"
 
-        if not isinstance(payload, dict):
-            return False, "json_not_object"
-
-        kind = str(payload.get("kind") or "").strip()
-        if kind not in FINANCE_TYPED_ARTIFACT_KINDS:
-            return False, "invalid_kind"
-
-        required_fields = {
-            "kpi": ("id", "label", "value"),
-            "chart": ("id", "title", "chartType", "xKey", "series", "data"),
-            "timeline": ("id", "title", "items"),
-            "action_result": ("id", "status", "label", "target"),
-            "pending_confirmation": ("id", "actionLabel", "summary", "toolName"),
-        }
-        missing = [field for field in required_fields[kind] if payload.get(field) in (None, "", [])]
-        if missing:
-            return False, f"missing_fields:{','.join(missing)}"
-        return True, "ok"
-
-    if artifact_type == "text/html":
-        markdown_patterns = [
-            r"(?m)^#{1,6}\s",  # headings
-            r"\*\*[^*]+\*\*",  # bold
-            # Markdown list markers, but allow CSS universal selector lines like "* { ... }".
-            r"(?m)^\s*[-*]\s+(?!\{)",  # list markers
-            r"(?m)^\s*\|.*\|\s*$",  # table rows
-            r"```",  # code fences
-        ]
-        for pattern in markdown_patterns:
-            if re.search(pattern, body):
-                return False, f"markdown_token:{pattern}"
-
-        if not re.search(r"<[a-zA-Z][^>]*>", body):
-            return False, "missing_html_tags"
-
-        return True, "ok"
-
-    if artifact_type == "text/markdown":
-        if re.search(r"(?i)<\s*(div|section|table|html|body|style|head|script)\b", body):
-            return False, "html_tag_in_markdown"
-        if "```" in body:
-            return False, "code_fence_in_markdown"
-        return True, "ok"
-
-    # Other artifact types are validated by non-empty body only.
     return True, "ok"
+
+
+def _should_retry_grid_artifact_generation(reason: str, preferred_artifact_type: str) -> bool:
+    return preferred_artifact_type == GRID_ARTIFACT_TYPE and reason in {
+        "invalid_json",
+        "invalid_columns_shape",
+        "editable_false",
+        "placeholder_rows",
+        "missing_fields:section_column",
+        "missing_fields:columns",
+    }
+
+
+def _build_grid_artifact_retry_suffix(reason: str) -> str:
+    return "\n".join(
+        [
+            "<grid_retry_contract>",
+            "Your previous grid artifact was rejected.",
+            f"Validation failure: {reason}.",
+            "Retry now with exactly one corrected grid artifact.",
+            "Return raw JSON only inside the artifact body.",
+            "Close the root JSON object completely before </antArtifact>.",
+            "Do not use string-array columns.",
+            "Do not emit spacer rows, separator rows, or pseudo-header rows.",
+            "If summary and detail rows are mixed, include a section column.",
+            "capabilities.editable must be true for interactive spreadsheet output.",
+            "</grid_retry_contract>",
+        ]
+    )
 
 
 def _artifact_required(context: Optional[Dict[str, Any]], user_prompt: str, model_content: str = "") -> bool:
@@ -2757,21 +2736,7 @@ def _finance_artifact_augmentation(
     elif preferred_artifact_type == GRID_ARTIFACT_TYPE:
         artifact_wrapper = (
             f"For this request, artifact type MUST be {preferred_artifact_type}\n"
-            "Grid artifact contract (do not repeat these rules in your answer):\n"
-            "- Output exactly ONE <antArtifact identifier=\"...\" type=\"application/vnd.stimulir.grid+json\" title=\"...\"> block.\n"
-            "- Required attributes: identifier, type, title (double-quoted).\n"
-            "- Always include the closing </antArtifact> tag.\n"
-            "- The body must be a raw JSON object. No prose, no markdown, no code fences.\n"
-            "- Required top-level JSON fields: `type`, `schema_version`, `grid_id`, `model`.\n"
-            "- `type` inside the JSON body must equal `application/vnd.stimulir.grid+json`.\n"
-            "- Prefer `model.kind = \"record\"` with `columns` + `rows` for Stripe, Attio, and CRM-like operational datasets.\n"
-            "- Use `model.kind = \"sheet\"` only when workbook semantics or formulas matter.\n"
-            "- For ordinary tabular data, do NOT use `sheet`, `tabs`, `detail_sections`, formulas, or per-cell `A/B/C` workbook objects.\n"
-            "- If multiple sections are needed, flatten them into a single `record` grid and add a `section` column.\n"
-            "- Before sending, mentally validate that every array/object is closed and the JSON would parse with `JSON.parse(...)`.\n"
-            "- Set `capabilities.editable = true` unless the user explicitly asks for a read-only artifact.\n"
-            "- For normal interactive grids, prefer `capabilities.sortable = true` and `capabilities.filterable = true`.\n"
-            "- Include `view`, `state`, `capabilities`, `source`, and `delta` only when they add value.\n"
+            f"{build_grid_artifact_authoring_contract('Stripe, Attio, and finance operational')}\n"
             "- Ground every row and metric in `live_finance_snapshot` when it is provided.\n"
             "- Do not claim Stripe or Attio are unavailable when `connected_finance_providers` lists them as connected.\n"
         )
@@ -3758,6 +3723,7 @@ async def finance_chat_completion(
             temperature=0.2,
             max_tokens=MAX_OUTPUT_TOKENS,
         )
+        retried_grid_artifact = False
         if result.get("success"):
             content = str(result.get("content") or "")
             raw_artifacts = _parse_artifacts_from_text(content)
@@ -3799,9 +3765,33 @@ async def finance_chat_completion(
                         model=result.get("model"),
                         trace_id=trace_id,
                     )
-                ok, reason = _artifact_is_valid(candidate.get("type") or "", candidate.get("content") or "")
+                ok, reason = _artifact_generation_validity(
+                    candidate.get("type") or "",
+                    candidate.get("content") or "",
+                    preferred_artifact_type=preferred_artifact_type,
+                )
+                if not ok and _should_retry_grid_artifact_generation(reason, preferred_artifact_type):
+                    retried_grid_artifact = True
+                    retry_result = await llm.generate(
+                        prompt=prompt or last_user_message,
+                        system_prompt=f"{system_prompt}\n\n{_build_grid_artifact_retry_suffix(reason)}",
+                        temperature=0.1,
+                        max_tokens=MAX_OUTPUT_TOKENS,
+                    )
+                    if retry_result.get("success"):
+                        result = retry_result
+                        content = str(retry_result.get("content") or "")
+                        raw_artifacts = _parse_artifacts_from_text(content)
+                        candidate = raw_artifacts[0] if raw_artifacts else None
+                        if candidate and candidate.get("type") == preferred_artifact_type:
+                            ok, reason = _artifact_generation_validity(
+                                candidate.get("type") or "",
+                                candidate.get("content") or "",
+                                preferred_artifact_type=preferred_artifact_type,
+                            )
                 if not ok:
-                    error_msg = f"Artifact generation failed: invalid artifact payload ({reason})."
+                    retry_note = " after retry" if retried_grid_artifact else ""
+                    error_msg = f"Artifact generation failed{retry_note}: invalid artifact payload ({reason})."
                     await trace.complete(success=False, error=error_msg)
                     return _build_chat_error(
                         error=error_msg,

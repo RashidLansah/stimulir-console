@@ -188,24 +188,7 @@ function downloadXlsx(
 
 export function GridArtifactPanel({ artifact, className, onRepairArtifact, onSaveArtifact }: GridArtifactPanelProps) {
   const parsed = useMemo(() => parseGridArtifactContent(artifact.content || ''), [artifact.content]);
-  const display = useMemo(() => {
-    const model = parsed ? buildGridDisplayModel(parsed) : null;
-    if (model && model.capabilities.editable === undefined) {
-      model.capabilities = { ...model.capabilities, editable: true };
-    }
-    // Ensure all columns/cells default to editable when grid-level is editable
-    if (model && model.capabilities.editable !== false) {
-      for (const col of model.columns) {
-        if (col.editable === undefined) col.editable = true;
-      }
-      for (const row of model.rows) {
-        for (const cell of row.cells) {
-          if (cell.editable === undefined) cell.editable = true;
-        }
-      }
-    }
-    return model;
-  }, [parsed]);
+  const display = useMemo(() => (parsed ? buildGridDisplayModel(parsed) : null), [parsed]);
   const gridRef = useRef<HTMLDivElement | null>(null);
   const inlineInputRef = useRef<HTMLInputElement | null>(null);
   const saveTimerRef = useRef<number | null>(null);

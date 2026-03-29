@@ -38,6 +38,81 @@ ENGINEERING_TYPED_ARTIFACT_TYPE = "application/vnd.stimulir.engineering+json"
 ENGINEERING_TYPED_ARTIFACT_TYPE_V1 = "application/vnd.stimulir.engineering+json;v=1"
 
 
+def build_grid_artifact_authoring_contract(dataset_hint: str = "operational") -> str:
+    hint = str(dataset_hint or "operational").strip()
+    return (
+        "Grid artifact contract (do not repeat these rules in your answer):\n"
+        "- Decide on a grid artifact only when the user is asking for spreadsheet/table/rows-and-columns output.\n"
+        "- Output exactly ONE <antArtifact identifier=\"...\" type=\"application/vnd.stimulir.grid+json\" title=\"...\"> block.\n"
+        "- Required attributes: identifier, type, title (double-quoted).\n"
+        "- Always include the closing </antArtifact> tag.\n"
+        "- The body must be a raw JSON object. No prose, no markdown, no code fences.\n"
+        "- Required top-level JSON fields: `type`, `schema_version`, `grid_id`, `model`.\n"
+        f"- Use this for {hint} datasets when rows/columns are the intended UX.\n"
+        "- `type` inside the JSON body must equal `application/vnd.stimulir.grid+json`.\n"
+        "- Prefer `model.kind = \"record\"`. Use `model.kind = \"sheet\"` only when workbook semantics or formulas are explicitly required.\n"
+        "- For ordinary tabular data, do NOT use `sheet`, `tabs`, `detail_sections`, formulas, or per-cell `A/B/C` workbook objects.\n"
+        "- `model.columns` MUST be an array of objects like `{ \"id\": \"metric\", \"label\": \"Metric\", \"type\": \"string\" }`. Never use a string array like `[\"Metric\", \"Value\"]`.\n"
+        "- `model.rows` MUST be an array of objects keyed by the declared column ids.\n"
+        "- Do not insert spacer rows, separator rows, comma rows, blank rows, or pseudo-header rows inside `model.rows`. Every row must represent real data.\n"
+        "- If multiple sections are needed, flatten them into a single `record` grid and add a `section` column.\n"
+        "- If the dataset mixes summary metrics and detail rows, add a `section` column instead of inserting a label row like `Open Invoice Details`.\n"
+        "- For interactive spreadsheet output, set `capabilities.editable = true`, `capabilities.sortable = true`, and `capabilities.filterable = true`.\n"
+        "- Include `view`, `state`, `source`, and `delta` only when they add real value.\n"
+        "- Do not stop early: close the root JSON object and then close the </antArtifact> tag. A truncated final `}` makes the artifact invalid.\n"
+        "- Before sending, validate mentally that every array/object is closed and the JSON would parse with `JSON.parse(...)`.\n"
+        "- If you cannot satisfy this exact shape, do not improvise a near-miss schema. Emit a different artifact type or repair the JSON first."
+    )
+
+
+def _is_placeholder_grid_value(value: Any) -> bool:
+    text = str(value or "").strip()
+    if not text:
+        return True
+    return bool(re.fullmatch(r"[,;|:\-_/\\.]+", text))
+
+
+def _record_grid_has_placeholder_rows(columns: List[Dict[str, Any]], rows: List[Dict[str, Any]]) -> bool:
+    column_ids = [
+        str(column.get("id") or column.get("key") or column.get("field") or "").strip()
+        for column in columns
+        if isinstance(column, dict)
+    ]
+    usable_column_ids = [column_id for column_id in column_ids if column_id and column_id not in {"row_id", "id", "__rowId"}]
+    if not usable_column_ids:
+        return False
+
+    for row in rows:
+        values = [row.get(column_id) for column_id in usable_column_ids]
+        if values and all(_is_placeholder_grid_value(value) for value in values):
+            return True
+    return False
+
+
+def _record_grid_requires_section_column(columns: List[Dict[str, Any]], rows: List[Dict[str, Any]]) -> bool:
+    column_ids = {
+        str(column.get("id") or column.get("key") or column.get("field") or "").strip().lower()
+        for column in columns
+        if isinstance(column, dict)
+    }
+    if "section" in column_ids:
+        return False
+
+    metrics = [str(row.get("metric") or "").strip().lower() for row in rows if isinstance(row, dict)]
+    if not metrics:
+        return False
+
+    has_summary_metric = any(
+        metric in {"monthly billed", "cash collected", "outstanding", "collection rate", "open invoices"}
+        for metric in metrics
+    )
+    has_detail_like_rows = any(
+        metric and metric not in {"monthly billed", "cash collected", "outstanding", "collection rate", "open invoices"}
+        for metric in metrics
+    )
+    return has_summary_metric and has_detail_like_rows
+
+
 _LIKELY_HTML_TAG_RE = re.compile(
     r"<\s*(div|section|table|style|svg|canvas|html|head|body|main|header|footer|article|aside|nav|h1|h2|h3|p|ul|ol|li)\b",
     re.IGNORECASE,
@@ -151,6 +226,11 @@ def clean_artifact_body(content: str) -> str:
     cleaned = re.sub(r"^<\/?antArtifactContent>\s*", "", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"\s*<\/?antArtifactContent>$", "", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"^\s*/\s*<antArtifact>\s*$", "", cleaned, flags=re.IGNORECASE | re.MULTILINE)
+    return cleaned.strip()
+
+
+def _normalize_grid_artifact_content(content: str) -> str:
+    cleaned = clean_artifact_body(content)
     return cleaned.strip()
 
 
@@ -398,6 +478,8 @@ def normalize_artifact(raw: Dict[str, Any], fallback_title: str = "Generated art
     content = clean_artifact_body(str(raw.get("content") or ""))
     if artifact_type == "text/markdown":
         content = normalize_markdown_artifact_content(content)
+    elif artifact_type == GRID_ARTIFACT_TYPE:
+        content = _normalize_grid_artifact_content(content)
 
     return {
         "id": raw.get("id") or identifier,
@@ -442,6 +524,23 @@ def artifact_is_valid(artifact_type: str, content: str) -> Tuple[bool, str]:
                 return False, "missing_fields:columns"
             if not isinstance(rows, list):
                 return False, "missing_fields:rows"
+            if not all(isinstance(column, dict) for column in columns):
+                return False, "invalid_columns_shape"
+            if not all(
+                str(column.get("id") or column.get("key") or column.get("field") or "").strip()
+                and str(column.get("label") or column.get("header") or column.get("headerName") or "").strip()
+                for column in columns
+                if isinstance(column, dict)
+            ):
+                return False, "invalid_columns_shape"
+            if not all(isinstance(row, dict) for row in rows):
+                return False, "invalid_rows_shape"
+            typed_columns = [column for column in columns if isinstance(column, dict)]
+            typed_rows = [row for row in rows if isinstance(row, dict)]
+            if _record_grid_has_placeholder_rows(typed_columns, typed_rows):
+                return False, "placeholder_rows"
+            if _record_grid_requires_section_column(typed_columns, typed_rows):
+                return False, "missing_fields:section_column"
             return True, "ok"
 
         if kind == "sheet":
@@ -456,6 +555,10 @@ def artifact_is_valid(artifact_type: str, content: str) -> Tuple[bool, str]:
             )
             if not has_multi_sheet_shape and not has_single_sheet_shape:
                 return False, "missing_fields:sheets"
+            if has_single_sheet_shape:
+                columns = model.get("columns")
+                if not isinstance(columns, list) or not columns:
+                    return False, "missing_fields:columns"
             return True, "ok"
 
         return False, "invalid_kind"

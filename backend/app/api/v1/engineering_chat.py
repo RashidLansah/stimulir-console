@@ -46,6 +46,7 @@ from app.services.credit_meter import (
 )
 from app.services.context_studio_artifacts import (
     artifact_is_valid,
+    build_grid_artifact_authoring_contract,
     extract_artifacts_from_text,
     GRID_ARTIFACT_TYPE,
     looks_like_html_style_fragment,
@@ -297,21 +298,7 @@ def _engineering_response_augmentation(
     if preferred_artifact_type == GRID_ARTIFACT_TYPE:
         artifact_wrapper = (
             f"For this request, artifact type MUST be {preferred_artifact_type}\n"
-            "Grid artifact contract (do not repeat these rules in your answer):\n"
-            "- Output exactly ONE <antArtifact identifier=\"...\" type=\"application/vnd.stimulir.grid+json\" title=\"...\"> block.\n"
-            "- Required attributes: identifier, type, title (double-quoted).\n"
-            "- Always include the closing </antArtifact> tag.\n"
-            "- The body must be a raw JSON object. No prose, no markdown, no code fences.\n"
-            "- Required top-level JSON fields: `type`, `schema_version`, `grid_id`, `model`.\n"
-            "- `type` inside the JSON body must equal `application/vnd.stimulir.grid+json`.\n"
-            "- Prefer `model.kind = \"record\"` with `columns` + `rows` for Stripe/CRM-like operational datasets.\n"
-            "- Use `model.kind = \"sheet\"` only when workbook semantics or formulas matter.\n"
-            "- For ordinary tabular data, do NOT use `sheet`, `tabs`, `detail_sections`, formulas, or per-cell `A/B/C` workbook objects.\n"
-            "- If multiple sections are needed, flatten them into a single `record` grid and add a `section` column.\n"
-            "- Before sending, mentally validate that every array/object is closed and the JSON would parse with `JSON.parse(...)`.\n"
-            "- Set `capabilities.editable = true` unless the user explicitly asks for a read-only artifact.\n"
-            "- For normal interactive grids, prefer `capabilities.sortable = true` and `capabilities.filterable = true`.\n"
-            "- Include `view`, `state`, `capabilities`, `source`, and `delta` only when they add value.\n"
+            f"{build_grid_artifact_authoring_contract('engineering operational')}\n"
         )
     else:
         artifact_wrapper = (

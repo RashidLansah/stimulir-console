@@ -136,7 +136,7 @@ function buildGridArtifactRepairPrompt(artifact: ArtifactRecord, attempt: number
     '  "model": {',
     '    "kind": "record",',
     '    "columns": [',
-    '      { "id": "column_key", "label": "Column Label", "type": "string|number|currency|percent|date" }',
+      '      { "id": "column_key", "label": "Column Label", "type": "string|number|currency|percent|date" }',
     '    ],',
     '    "rows": [',
     '      { "row_id": "row-1", "column_key": "value" }',
@@ -149,6 +149,9 @@ function buildGridArtifactRepairPrompt(artifact: ArtifactRecord, attempt: number
     '  }',
     '}',
     'Prefer model.kind="record". Do not use model.kind="sheet", tabs, detail_sections, formulas, or per-cell A/B/C workbook objects unless they are absolutely required.',
+    'Do not use a string array for columns like ["Metric", "Value"]. Every column must be an object with id, label, and type.',
+    'Every row must be an object keyed by those declared column ids.',
+    'Do not copy a broken or read-only capabilities block from the malformed artifact. For repaired spreadsheet artifacts, capabilities.editable MUST be true.',
     'If the broken artifact contains multiple sections, flatten them into one record grid and add a "section" column.',
     'Before sending, ensure every object and array is closed and the JSON would parse with JSON.parse.',
     'Do not explain the repair. Just send the corrected grid artifact.',
@@ -200,7 +203,27 @@ function findLatestGridRepairCandidate(
 
 function isGridArtifactValid(artifact: ArtifactRecord | null): boolean {
   if (!artifact || artifact.type !== GRID_ARTIFACT_MIME) return false;
-  return Boolean(parseGridArtifactContent(String(artifact.content || '')));
+  const parsed = parseGridArtifactContent(String(artifact.content || ''));
+  return Boolean(parsed && parsed.capabilities?.editable !== false);
+}
+
+function forceEditableGridCapabilities(content: string): string {
+  try {
+    const parsed = JSON.parse(String(content || ''));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return String(content || '');
+    const next = parsed as Record<string, unknown>;
+    const capabilities =
+      next.capabilities && typeof next.capabilities === 'object' && !Array.isArray(next.capabilities)
+        ? { ...(next.capabilities as Record<string, unknown>) }
+        : {};
+    capabilities.editable = true;
+    capabilities.sortable = true;
+    capabilities.filterable = true;
+    next.capabilities = capabilities;
+    return JSON.stringify(next);
+  } catch {
+    return String(content || '');
+  }
 }
 
 function isGeneratedPlaceholderArtifact(record: ArtifactRecord): boolean {
@@ -3180,6 +3203,17 @@ export function ContextStudio({
           currentArtifact,
           requestedAtMs
         );
+        if (latestCandidate) {
+          const forcedContent = forceEditableGridCapabilities(latestCandidate.content || '');
+          if (forcedContent !== latestCandidate.content) {
+            upsertArtifact(scopeKey, {
+              ...latestCandidate,
+              content: forcedContent,
+              updatedAt: new Date().toISOString(),
+            });
+            latestCandidate.content = forcedContent;
+          }
+        }
 
         return {
           repaired: isGridArtifactValid(latestCandidate),
@@ -3212,7 +3246,7 @@ export function ContextStudio({
         throw repairErr;
       }
     },
-    [addToast, buildPinnedAttachmentsForSend, chat.systemPreamble, getArtifactsForScope, scopeKey, sendMessage]
+    [addToast, buildPinnedAttachmentsForSend, chat.systemPreamble, getArtifactsForScope, scopeKey, sendMessage, upsertArtifact]
   );
 
   const handleSaveArtifact = useCallback(

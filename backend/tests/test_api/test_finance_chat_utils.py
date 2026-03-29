@@ -4,14 +4,17 @@ import app.services.context_studio_artifacts as csa
 
 from app.api.v1.finance_chat import (
     _artifact_is_valid,
+    _artifact_generation_validity,
     _artifact_required,
     _build_artifact_only_chat_summary,
+    _build_grid_artifact_retry_suffix,
     _build_structured_finance_chat_commentary,
     _build_trace_kwargs,
     _clean_artifact_body,
     _normalize_finance_required_signals,
     _parse_artifacts_from_text,
     _preferred_artifact_type,
+    _should_retry_grid_artifact_generation,
     _strip_artifact_markup_for_stream,
 )
 from app.services.context_studio_artifacts import (
@@ -171,6 +174,101 @@ def test_parse_artifacts_repairs_multiline_rows_missing_leading_pipe():
     assert "| Total transactions | 5 |" in body
     assert "| Gross exposure | £267.11 |" in body
     assert "| Approved | 1 (£18.56) |" in body
+
+
+def test_normalize_artifact_preserves_generated_grid_capabilities():
+    artifact = csa.normalize_artifact(
+        {
+            "title": "Revenue Dashboard",
+            "type": "application/vnd.stimulir.grid+json",
+            "content": '{"type":"application/vnd.stimulir.grid+json","schema_version":"1.0.0","grid_id":"revenue-grid","capabilities":{"editable":false},"model":{"kind":"record","columns":[{"id":"metric","label":"Metric"}],"rows":[{"row_id":"row-1","metric":"MRR"}]}}',
+        }
+    )
+
+    payload = csa.json.loads(artifact["content"])
+    assert payload["capabilities"]["editable"] is False
+
+
+def test_normalize_artifact_preserves_explicit_read_only_grid_request():
+    artifact = csa.normalize_artifact(
+        {
+            "title": "Locked Revenue Dashboard",
+            "type": "application/vnd.stimulir.grid+json",
+            "content": '{"type":"application/vnd.stimulir.grid+json","schema_version":"1.0.0","grid_id":"revenue-grid","read_only":true,"capabilities":{"editable":false},"model":{"kind":"record","columns":[{"id":"metric","label":"Metric"}],"rows":[{"row_id":"row-1","metric":"MRR"}]}}',
+        }
+    )
+
+    payload = csa.json.loads(artifact["content"])
+    assert payload["capabilities"]["editable"] is False
+
+
+def test_grid_artifact_contract_calls_for_object_columns_and_editable_grid():
+    contract = csa.build_grid_artifact_authoring_contract("finance operational")
+
+    assert 'columns` MUST be an array of objects' in contract
+    assert 'Never use a string array like `["Metric", "Value"]`' in contract
+    assert '`capabilities.editable = true`' in contract
+
+
+def test_artifact_is_valid_rejects_record_grid_with_string_columns():
+    ok, reason = csa.artifact_is_valid(
+        "application/vnd.stimulir.grid+json",
+        '{"type":"application/vnd.stimulir.grid+json","schema_version":"1.0","grid_id":"revenue","model":{"kind":"record","columns":["Metric","Value"],"rows":[{"metric":"MRR","value":42}]}}',
+    )
+
+    assert ok is False
+    assert reason == "invalid_columns_shape"
+
+
+def test_artifact_is_valid_rejects_sheet_grid_without_explicit_columns():
+    ok, reason = csa.artifact_is_valid(
+        "application/vnd.stimulir.grid+json",
+        '{"type":"application/vnd.stimulir.grid+json","schema_version":"1.0","grid_id":"sheet","model":{"kind":"sheet","rows":[{"metric":"MRR"}]}}',
+    )
+
+    assert ok is False
+    assert reason == "missing_fields:columns"
+
+
+def test_artifact_is_valid_rejects_placeholder_separator_rows():
+    ok, reason = csa.artifact_is_valid(
+        "application/vnd.stimulir.grid+json",
+        '{"type":"application/vnd.stimulir.grid+json","schema_version":"1.0","grid_id":"revenue","model":{"kind":"record","columns":[{"id":"metric","label":"Metric","type":"string"},{"id":"value","label":"Value","type":"string"},{"id":"trend","label":"Trend","type":"string"},{"id":"notes","label":"Notes","type":"string"}],"rows":[{"metric":"Monthly Billed","value":"GBP 29,542.21","trend":"up","notes":"Mar billed revenue"},{"metric":",","value":",","trend":",","notes":""}]}}',
+    )
+
+    assert ok is False
+    assert reason == "placeholder_rows"
+
+
+def test_artifact_is_valid_rejects_mixed_summary_and_detail_rows_without_section_column():
+    ok, reason = csa.artifact_is_valid(
+        "application/vnd.stimulir.grid+json",
+        '{"type":"application/vnd.stimulir.grid+json","schema_version":"1.0","grid_id":"revenue","model":{"kind":"record","columns":[{"id":"metric","label":"Metric","type":"string"},{"id":"value","label":"Value","type":"string"},{"id":"trend","label":"Trend","type":"string"},{"id":"notes","label":"Notes","type":"string"}],"rows":[{"metric":"Monthly Billed","value":"GBP 29,542.21","trend":"up","notes":"Mar billed revenue"},{"metric":"Prosperia Ltd","value":"GBP 1,364.40","trend":"open","notes":"Due 15 Mar"}]}}',
+    )
+
+    assert ok is False
+    assert reason == "missing_fields:section_column"
+
+
+def test_grid_retry_helpers_target_truncation_and_schema_failures():
+    assert _should_retry_grid_artifact_generation("invalid_json", csa.GRID_ARTIFACT_TYPE) is True
+    assert _should_retry_grid_artifact_generation("placeholder_rows", csa.GRID_ARTIFACT_TYPE) is True
+    assert _should_retry_grid_artifact_generation("invalid_json", "text/markdown") is False
+
+    suffix = _build_grid_artifact_retry_suffix("invalid_json")
+    assert "Validation failure: invalid_json." in suffix
+    assert "Close the root JSON object completely" in suffix
+
+
+def test_artifact_generation_validity_rejects_read_only_grid_for_interactive_flow():
+    ok, reason = _artifact_generation_validity(
+        csa.GRID_ARTIFACT_TYPE,
+        '{"type":"application/vnd.stimulir.grid+json","schema_version":"1.0","grid_id":"revenue-dashboard","model":{"kind":"record","columns":[{"id":"section","label":"Section","type":"string"},{"id":"metric","label":"Metric","type":"string"}],"rows":[{"section":"Summary","metric":"Monthly Billed"}]},"capabilities":{"editable":false,"sortable":true,"filterable":true}}',
+        preferred_artifact_type=csa.GRID_ARTIFACT_TYPE,
+    )
+
+    assert ok is False
+    assert reason == "editable_false"
 
 
 def test_preferred_artifact_type_uses_html_for_chart_requests():
