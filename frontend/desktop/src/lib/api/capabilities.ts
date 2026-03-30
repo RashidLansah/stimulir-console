@@ -55,6 +55,8 @@ export interface ExtAppFieldDefinition {
   value?: string | number | null;
   required?: boolean;
   disabled?: boolean;
+  collapsible?: boolean;
+  collapsedByDefault?: boolean;
   options?: ExtAppFieldOption[];
 }
 
@@ -63,6 +65,7 @@ export interface ExtAppSection {
   title?: string;
   description?: string;
   kind?: 'summary' | 'form' | 'status' | 'list' | 'table';
+  collapsed?: boolean;
   fields?: ExtAppFieldDefinition[];
   items?: Array<{ label: string; value: string; tone?: 'default' | 'success' | 'warning' | 'error' }>;
 }

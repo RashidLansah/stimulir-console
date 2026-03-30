@@ -1,5 +1,5 @@
-from datetime import datetime
-from typing import Any, Dict
+from datetime import datetime, timezone
+from typing import Any, Dict, List
 import uuid
 import logging
 
@@ -53,11 +53,32 @@ class UserOut(BaseModel):
     approved_by: uuid.UUID | None
     approved_at: datetime | None
     approval_notes: str | None
+    last_sign_in_at: datetime | None
+    auth_created_at: datetime | None
     created_at: datetime
     updated_at: datetime | None
 
     class Config:
         from_attributes = True
+
+
+# ---------------------------------------------------------------------------
+# MFA status response models
+# ---------------------------------------------------------------------------
+
+class MFAFactorOut(BaseModel):
+    id: str
+    friendly_name: str | None = None
+    factor_type: str
+    status: str
+
+
+class MFAStatusOut(BaseModel):
+    aal: str
+    amr: List[Any]
+    factors: List[MFAFactorOut]
+    totp_enrolled: bool
+    totp_verified: bool
 
 
 def _extract_signup_metadata(metadata: Dict[str, Any]) -> tuple[str | None, str | None, str | None]:
@@ -77,6 +98,23 @@ def _normalize_signup_field(value: str | None) -> str | None:
         return None
     cleaned = value.strip()
     return cleaned or None
+
+
+def _coerce_auth_datetime(value: Any) -> datetime | None:
+    if isinstance(value, datetime):
+        return value.astimezone(timezone.utc).replace(tzinfo=None) if value.tzinfo else value
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if cleaned.endswith("Z"):
+        cleaned = f"{cleaned[:-1]}+00:00"
+    try:
+        parsed = datetime.fromisoformat(cleaned)
+    except ValueError:
+        return None
+    return parsed.astimezone(timezone.utc).replace(tzinfo=None) if parsed.tzinfo else parsed
 
 
 def _default_business_name(*, email: str, full_name: str | None, signup_business_name: str | None) -> str:
@@ -228,6 +266,8 @@ async def sync_user(
     full_name = metadata.get("full_name") or metadata.get("name")
     original_avatar_url = metadata.get("avatar_url") or metadata.get("picture")
     signup_business_name, signup_industry, signup_job_role = _extract_signup_metadata(metadata)
+    last_sign_in_at = _coerce_auth_datetime(current_user.get("last_sign_in_at"))
+    auth_created_at = _coerce_auth_datetime(current_user.get("auth_created_at"))
 
     # Check if user exists by auth UUID first.
     result = await db.execute(select(User).where(User.id == user_id))
@@ -247,6 +287,10 @@ async def sync_user(
         db_user.email = email
         db_user.full_name = full_name
         db_user.updated_at = datetime.utcnow()
+        if last_sign_in_at is not None:
+            db_user.last_sign_in_at = last_sign_in_at
+        if auth_created_at is not None:
+            db_user.auth_created_at = auth_created_at
 
         # Check if avatar needs syncing
         should_sync_avatar = avatar_sync_service.should_sync_avatar(
@@ -293,6 +337,8 @@ async def sync_user(
             signup_industry=_normalize_signup_field(signup_industry),
             signup_job_role=_normalize_signup_field(signup_job_role),
             signup_requested_at=None,
+            last_sign_in_at=last_sign_in_at,
+            auth_created_at=auth_created_at,
         )
         db_user.approved_at = datetime.utcnow()
         db_user.approval_notes = 'Auto-approved for self-serve onboarding'
@@ -324,6 +370,10 @@ async def sync_user(
         db_user.full_name = full_name
         db_user.updated_at = datetime.utcnow()
         db_user.original_avatar_url = original_avatar_url
+        if last_sign_in_at is not None:
+            db_user.last_sign_in_at = last_sign_in_at
+        if auth_created_at is not None:
+            db_user.auth_created_at = auth_created_at
         if not db_user.avatar_url and original_avatar_url:
             db_user.avatar_url = original_avatar_url
         if signup_business_name is not None:
@@ -390,3 +440,44 @@ async def get_me(
         raise HTTPException(status_code=404, detail="User not found in local DB. Please sync.")
 
     return db_user
+
+
+# ---------------------------------------------------------------------------
+# MFA status endpoint
+# ---------------------------------------------------------------------------
+
+@router.get("/me/mfa-status", response_model=MFAStatusOut)
+async def get_mfa_status(
+    current_user: dict = Depends(get_current_user),
+):
+    """Return current user's MFA enrollment and assurance level.
+
+    The response includes:
+    - ``aal``: Authenticator Assurance Level from the JWT (``aal1`` or ``aal2``).
+    - ``amr``: Authentication Methods Reference from the JWT.
+    - ``factors``: MFA factors registered on the Supabase user object.
+    - ``totp_enrolled``: Whether at least one TOTP factor exists (any status).
+    - ``totp_verified``: Whether at least one TOTP factor is verified.
+    """
+    factors_raw: list[dict[str, Any]] = current_user.get("factors", []) or []
+    factors_out = [
+        MFAFactorOut(
+            id=f.get("id", ""),
+            friendly_name=f.get("friendly_name"),
+            factor_type=f.get("factor_type", "unknown"),
+            status=f.get("status", "unknown"),
+        )
+        for f in factors_raw
+    ]
+
+    totp_factors = [f for f in factors_out if f.factor_type == "totp"]
+    totp_enrolled = len(totp_factors) > 0
+    totp_verified = any(f.status == "verified" for f in totp_factors)
+
+    return MFAStatusOut(
+        aal=current_user.get("aal", "aal1"),
+        amr=current_user.get("amr", []),
+        factors=factors_out,
+        totp_enrolled=totp_enrolled,
+        totp_verified=totp_verified,
+    )

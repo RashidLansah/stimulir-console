@@ -35,14 +35,24 @@ class OpenBankingConnection(Base):
         index=True,
     )
 
+    # Provider discriminator: "truelayer" (default for backward compat) or "plaid".
+    provider = Column(String(50), nullable=False, default="truelayer", server_default="truelayer")
+
     environment = Column(String(16), nullable=False, default="sandbox")
-    truelayer_credentials_id = Column(String(128), nullable=False, unique=True, index=True)
+
+    # --- TrueLayer-specific columns (remain populated only when provider == "truelayer") ---
+    truelayer_credentials_id = Column(String(128), nullable=True, unique=True, index=True)
     credentials_status = Column(String(64), nullable=True)
     consent_expires_at = Column(DateTime, nullable=True)
     access_token_expires_at = Column(DateTime, nullable=True)
     access_token_encrypted = Column(Text, nullable=False)
     refresh_token_encrypted = Column(Text, nullable=True)
 
+    # --- Plaid-specific columns (populated only when provider == "plaid") ---
+    plaid_item_id = Column(String(255), nullable=True, unique=True, index=True)
+    plaid_cursor = Column(Text, nullable=True)
+
+    # --- Shared columns ---
     provider_id = Column(String(128), nullable=True)
     provider_display_name = Column(String(255), nullable=True)
     connected_account_count = Column(Integer, nullable=False, default=0)

@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import {
   CheckCircle2,
   BellRing,
+  Eye,
   MailQuestion,
   RotateCcw,
   Shield,
@@ -17,6 +18,14 @@ import {
 import apiClient from '@/lib/api/client';
 import { useToast } from '@/components/ui/toaster';
 import { useAppDialog } from '@/components/ui/app-dialog';
+import { useAuth } from '@/lib/auth/auth-context';
+import {
+  ACTIVE_PROFILE_STORAGE_KEY,
+  getActiveImpersonationSession,
+  IMPERSONATION_CHANGE_EVENT,
+  setImpersonationSession,
+  type ImpersonationSession,
+} from '@/lib/auth/impersonation';
 
 type SignupStatusFilter = 'all' | 'pending_approval' | 'approved' | 'rejected';
 type QueuedActionType = 'approve' | 'reject' | 'delete';
@@ -47,6 +56,8 @@ interface ConsoleUser {
   approved_by_email: string | null;
   approved_at: string | null;
   approval_notes: string | null;
+  last_sign_in_at: string | null;
+  auth_created_at: string | null;
   created_at: string;
   updated_at: string | null;
   memberships: ConsoleUserMembership[];
@@ -66,6 +77,7 @@ interface ConsoleUsersProps {
 const ACTION_UNDO_WINDOW_MS = 7000;
 
 export function ConsoleUsers({ embedded = false }: ConsoleUsersProps) {
+  const { user: currentUser } = useAuth();
   const { addToast } = useToast();
   const { confirm } = useAppDialog();
   const navigate = useNavigate();
@@ -76,6 +88,9 @@ export function ConsoleUsers({ embedded = false }: ConsoleUsersProps) {
   const [manageUserId, setManageUserId] = useState<string | null>(null);
   const [manageNotes, setManageNotes] = useState('');
   const [queuedAction, setQueuedAction] = useState<QueuedAction | null>(null);
+  const [impersonation, setImpersonation] = useState<ImpersonationSession | null>(() =>
+    getActiveImpersonationSession(String(currentUser?.id || '').trim() || null)
+  );
   const queuedActionTimerRef = useRef<number | null>(null);
 
   const clearQueuedTimer = () => {
@@ -118,6 +133,21 @@ export function ConsoleUsers({ embedded = false }: ConsoleUsersProps) {
     };
   }, []);
 
+  useEffect(() => {
+    const syncImpersonation = () => {
+      setImpersonation(getActiveImpersonationSession(String(currentUser?.id || '').trim() || null));
+    };
+
+    syncImpersonation();
+    window.addEventListener('storage', syncImpersonation);
+    window.addEventListener(IMPERSONATION_CHANGE_EVENT, syncImpersonation as EventListener);
+
+    return () => {
+      window.removeEventListener('storage', syncImpersonation);
+      window.removeEventListener(IMPERSONATION_CHANGE_EVENT, syncImpersonation as EventListener);
+    };
+  }, [currentUser?.id]);
+
   const managedUser = useMemo(
     () => users.find((user) => user.id === manageUserId) || null,
     [manageUserId, users]
@@ -147,12 +177,16 @@ export function ConsoleUsers({ embedded = false }: ConsoleUsersProps) {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [manageUserId]);
 
-  const formatDate = (value: string | null) => {
+  const formatDate = (value: string | null, fallback = '—') => {
     if (!value) {
-      return '—';
+      return fallback;
     }
     return new Date(value).toLocaleString();
   };
+
+  const resolveUserCreatedAt = (user: ConsoleUser) => user.auth_created_at || user.created_at;
+  const resolveImpersonationProfileId = (user: ConsoleUser) =>
+    user.memberships.find((membership) => membership.role === 'owner')?.profile_id || user.memberships[0]?.profile_id || null;
 
   const statusBadge = (status: string) => {
     if (status === 'approved') {
@@ -372,6 +406,57 @@ export function ConsoleUsers({ embedded = false }: ConsoleUsersProps) {
     }
   };
 
+  const handleImpersonate = async (user: ConsoleUser) => {
+    if (!currentUser?.id) {
+      addToast('You must be signed in to impersonate a user', 'error');
+      return;
+    }
+    if (user.signup_status !== 'approved') {
+      addToast('Only approved users can be impersonated', 'warning');
+      return;
+    }
+
+    try {
+      setActiveUserId(user.id);
+      const response = await apiClient.post(`/api/v1/admin/impersonate/${user.id}`);
+      const impersonatedUser = response.data?.impersonated_user as
+        | { id?: string; email?: string; full_name?: string | null }
+        | undefined;
+
+      if (!impersonatedUser?.id || !impersonatedUser.email) {
+        throw new Error('Impersonation payload was incomplete');
+      }
+
+      const defaultProfileId = resolveImpersonationProfileId(user);
+      const existingSession = getActiveImpersonationSession(String(currentUser.id));
+      const previousProfileId =
+        existingSession?.previousProfileId ??
+        (String(localStorage.getItem(ACTIVE_PROFILE_STORAGE_KEY) || '').trim() || null);
+      if (defaultProfileId) {
+        localStorage.setItem(ACTIVE_PROFILE_STORAGE_KEY, defaultProfileId);
+      } else {
+        localStorage.removeItem(ACTIVE_PROFILE_STORAGE_KEY);
+      }
+
+      setImpersonationSession({
+        adminUserId: String(currentUser.id),
+        userId: impersonatedUser.id,
+        email: impersonatedUser.email,
+        fullName: impersonatedUser.full_name || null,
+        startedAt: new Date().toISOString(),
+        previousProfileId,
+      });
+      addToast(`Now viewing the app as ${impersonatedUser.email}`, 'success');
+      setManageUserId(null);
+      navigate('/', { replace: true });
+      window.setTimeout(() => window.location.reload(), 0);
+    } catch (error: any) {
+      addToast(error?.response?.data?.detail || error?.message || 'Failed to impersonate user', 'error');
+    } finally {
+      setActiveUserId(null);
+    }
+  };
+
   const usersTableSection = (
     <div className="rounded-xl border border-[#c9a07a]/30 bg-card/95 p-4 shadow-sm">
       <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
@@ -412,6 +497,8 @@ export function ConsoleUsers({ embedded = false }: ConsoleUsersProps) {
                 <th className="px-4 py-3 font-medium">Role</th>
                 <th className="px-4 py-3 font-medium">Businesses</th>
                 <th className="px-4 py-3 font-medium">Status</th>
+                <th className="px-4 py-3 font-medium">Created</th>
+                <th className="px-4 py-3 font-medium">Last Sign-In</th>
                 <th className="px-4 py-3 font-medium">Requested</th>
                 <th className="px-4 py-3 font-medium text-right">Action</th>
               </tr>
@@ -433,9 +520,27 @@ export function ConsoleUsers({ embedded = false }: ConsoleUsersProps) {
                   <td className="px-4 py-3 text-muted-foreground">{userRole(user)}</td>
                   <td className="px-4 py-3">{ownerMemberships(user.memberships)}</td>
                   <td className="px-4 py-3">{statusBadge(user.signup_status)}</td>
+                  <td className="px-4 py-3 text-xs text-muted-foreground">{formatDate(resolveUserCreatedAt(user))}</td>
+                  <td className="px-4 py-3 text-xs text-muted-foreground">
+                    {formatDate(user.last_sign_in_at, 'Never')}
+                  </td>
                   <td className="px-4 py-3 text-xs text-muted-foreground">{formatDate(user.signup_requested_at)}</td>
                   <td className="px-4 py-3">
-                    <div className="flex items-center justify-end">
+                    <div className="flex items-center justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => void handleImpersonate(user)}
+                        disabled={
+                          activeUserId === user.id ||
+                          user.signup_status !== 'approved' ||
+                          impersonation?.userId === user.id
+                        }
+                        title={user.signup_status !== 'approved' ? 'Only approved users can be impersonated' : undefined}
+                        className="inline-flex items-center gap-1 rounded bg-primary/10 px-2.5 py-1.5 text-xs text-primary transition hover:bg-primary hover:text-primary-foreground disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        <Eye className="h-3 w-3" />
+                        {impersonation?.userId === user.id ? 'Impersonating' : 'Impersonate'}
+                      </button>
                       <button
                         type="button"
                         onClick={() => openManageDialog(user)}
@@ -532,9 +637,33 @@ export function ConsoleUsers({ embedded = false }: ConsoleUsersProps) {
             </div>
             <div className="rounded-xl border border-border bg-background p-4">
               <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Timeline</p>
-              <p className="mt-2 text-xs text-muted-foreground">Requested: {formatDate(managedUser.signup_requested_at)}</p>
+              <p className="mt-2 text-xs text-muted-foreground">Account created: {formatDate(resolveUserCreatedAt(managedUser))}</p>
+              <p className="mt-1 text-xs text-muted-foreground">Last sign-in: {formatDate(managedUser.last_sign_in_at, 'Never')}</p>
+              <p className="mt-1 text-xs text-muted-foreground">Requested: {formatDate(managedUser.signup_requested_at)}</p>
               <p className="mt-1 text-xs text-muted-foreground">Approved: {formatDate(managedUser.approved_at)}</p>
               <p className="mt-1 text-xs text-muted-foreground">Approved by: {managedUser.approved_by_email || '—'}</p>
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-border bg-background p-4">
+            <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Impersonation</p>
+            <p className="mt-1 text-sm text-muted-foreground">
+              View the app using this user&apos;s business scope and permissions. Business-level impersonation is disabled.
+            </p>
+            <div className="mt-3 flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() => void handleImpersonate(managedUser)}
+                disabled={
+                  activeUserId === managedUser.id ||
+                  managedUser.signup_status !== 'approved' ||
+                  impersonation?.userId === managedUser.id
+                }
+                className="inline-flex items-center gap-1 rounded bg-primary/10 px-3 py-1.5 text-xs font-medium text-primary transition hover:bg-primary hover:text-primary-foreground disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <Eye className="h-3.5 w-3.5" />
+                {impersonation?.userId === managedUser.id ? 'Impersonating' : 'Impersonate User'}
+              </button>
             </div>
           </div>
 

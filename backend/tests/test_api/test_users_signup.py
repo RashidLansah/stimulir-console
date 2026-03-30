@@ -83,6 +83,8 @@ def test_sync_new_user_persists_signup_metadata():
         "id": str(user_id),
         "email": "founder@example.com",
         "is_superadmin": False,
+        "last_sign_in_at": "2026-03-30T09:15:00Z",
+        "auth_created_at": "2026-03-01T08:00:00Z",
         "metadata": {
             "signup_business_name": "Acme Holdings",
             "signup_industry": "SaaS",
@@ -130,6 +132,8 @@ def test_sync_new_user_persists_signup_metadata():
     assert data["signup_job_role"] == "Founder"
     assert UUID(data["id"]) == user_id
     assert data["signup_requested_at"] is None
+    assert data["last_sign_in_at"].startswith("2026-03-30T09:15:00")
+    assert data["auth_created_at"].startswith("2026-03-01T08:00:00")
 
 
 def test_sync_updates_existing_user_from_metadata():
@@ -155,6 +159,8 @@ def test_sync_updates_existing_user_from_metadata():
         "id": str(user_id),
         "email": "builder@example.com",
         "is_superadmin": False,
+        "last_sign_in_at": "2026-03-28T11:45:00Z",
+        "auth_created_at": "2026-02-20T10:30:00Z",
         "metadata": {
             "signup_business_name": "Builder Co.",
             "signup_industry": "Fintech",
@@ -195,6 +201,8 @@ def test_sync_updates_existing_user_from_metadata():
     assert data["signup_industry"] == "Fintech"
     assert data["signup_job_role"] == "Founder"
     assert data["signup_requested_at"] is None
+    assert data["last_sign_in_at"].startswith("2026-03-28T11:45:00")
+    assert data["auth_created_at"].startswith("2026-02-20T10:30:00")
 
 
 def test_sync_auto_approves_user_when_invites_are_claimed():

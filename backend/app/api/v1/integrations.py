@@ -57,6 +57,7 @@ from app.services.integration_crypto import decrypt_secret, encrypt_secret, has_
 from app.services.tool_endpoint_resolver import resolve_tool_base_url
 from app.services.tool_connection_state import ToolConnectionStatus, sync_accounting_projection_from_tool_truth
 from app.services.truelayer import truelayer_service, TrueLayerError
+from app.services.plaid_service import plaid_service
 from app.services.posthog_client import get_posthog_client, identify_context, new_context
 
 logger = logging.getLogger(__name__)
@@ -97,6 +98,12 @@ PROVIDER_DEFS: dict[str, dict[str, Any]] = {
         "scopes": ["info", "accounts", "balance", "transactions", "offline_access"],
         "is_preview": False,
     },
+    "plaid": {
+        "display_name": "Plaid",
+        "logo": "/assets/integrations/plaid.svg",
+        "scopes": ["auth", "transactions"],
+        "is_preview": False,
+    },
     "slack": {
         "display_name": "Slack",
         "logo": "",
@@ -128,6 +135,7 @@ PROVIDER_DEFAULTS: dict[str, dict[str, bool]] = {
     "quickbooks": {"enabled": True, "is_preview": True, "superadmin_only": False},
     "free_agent": {"enabled": True, "is_preview": True, "superadmin_only": False},
     "truelayer": {"enabled": True, "is_preview": False, "superadmin_only": False},
+    "plaid": {"enabled": True, "is_preview": False, "superadmin_only": False},
     "slack": {"enabled": True, "is_preview": True, "superadmin_only": False},
     "teams": {"enabled": True, "is_preview": True, "superadmin_only": False},
     "telegram": {"enabled": True, "is_preview": True, "superadmin_only": False},
@@ -157,6 +165,8 @@ def _normalize_source(raw: str) -> str:
         return ConnectionSource.ACCOUNTINGCLI.value
     if value in {"truelayer", "open_banking", "open-banking"}:
         return ConnectionSource.TRUELAYER.value
+    if value in {"plaid", "plaid_link"}:
+        return ConnectionSource.PLAID.value
     return value
 
 
@@ -172,6 +182,8 @@ def _provider_source(provider: str) -> str:
     if provider == "free_agent":
         configured = _normalize_source(settings.ACCOUNTING_PROVIDER_FREE_AGENT_SOURCE)
         return ConnectionSource.ACCOUNTINGCLI.value if configured == LEGACY_CONNECTION_SOURCE else configured
+    if provider == "plaid":
+        return ConnectionSource.PLAID.value
     if provider in {"slack", "teams", "telegram", "whatsapp"}:
         return "agent_ping"
     return ""
@@ -192,6 +204,11 @@ def _truelayer_provider_available() -> bool:
     surface as connectable once platform/provider toggles are enabled.
     """
     return bool(truelayer_service.available())
+
+
+def _plaid_provider_available() -> bool:
+    """Provider visibility gate for Plaid in UI listing."""
+    return bool(plaid_service.available())
 
 
 def _agent_ping_available() -> bool:
@@ -219,11 +236,23 @@ def _truelayer_runtime_unavailable_detail() -> str:
     return "TrueLayer is unavailable."
 
 
+def _plaid_runtime_unavailable_detail() -> str:
+    if not plaid_service.available():
+        return "Plaid is unavailable. Missing PLAID_CLIENT_ID/PLAID_CLIENT_SECRET."
+    if not has_configured_key():
+        return (
+            "Plaid is unavailable. INTEGRATION_ENCRYPTION_KEY is missing or invalid "
+            "(must decode to 32 bytes)."
+        )
+    return "Plaid is unavailable."
+
+
 def _connection_source(connection: IntegrationConnection) -> str:
     raw = _normalize_source(str(connection.source or "").strip().lower())
     if raw in {
         ConnectionSource.ACCOUNTINGCLI.value,
         ConnectionSource.TRUELAYER.value,
+        ConnectionSource.PLAID.value,
         "finance_oauth",
         "mailcli",
         "mcp",
@@ -236,11 +265,14 @@ def _connection_source(connection: IntegrationConnection) -> str:
         return ConnectionSource.ACCOUNTINGCLI.value
     if connection.provider == "truelayer":
         return ConnectionSource.TRUELAYER.value
+    if connection.provider == "plaid":
+        return ConnectionSource.PLAID.value
     return LEGACY_CONNECTION_SOURCE
 
 
 def _connection_ownership_scope(connection: IntegrationConnection) -> Literal["user", "business"]:
-    if _connection_source(connection) == ConnectionSource.TRUELAYER.value:
+    source = _connection_source(connection)
+    if source in (ConnectionSource.TRUELAYER.value, ConnectionSource.PLAID.value):
         return OWNERSHIP_SCOPE_BUSINESS
     return OWNERSHIP_SCOPE_USER
 
@@ -261,7 +293,7 @@ def _filter_connections_to_selected_provider_source(
 
 
 def _assert_supported_connection_source(provider: str, source: str) -> None:
-    if source in {ConnectionSource.ACCOUNTINGCLI.value, ConnectionSource.TRUELAYER.value}:
+    if source in {ConnectionSource.ACCOUNTINGCLI.value, ConnectionSource.TRUELAYER.value, ConnectionSource.PLAID.value}:
         return
     raise HTTPException(
         status_code=status.HTTP_409_CONFLICT,
@@ -979,6 +1011,7 @@ class ProviderInfo(BaseModel):
     display_name: str
     logo: str
     available: bool
+    unavailable_reason: Optional[str] = None
     platform_enabled: bool
     is_preview: bool = False
     superadmin_only: bool = False
@@ -1585,13 +1618,26 @@ async def list_providers(
         superadmin_only = await _is_platform_provider_superadmin_only(db, key)
         if source == ConnectionSource.ACCOUNTINGCLI.value:
             available = _accountingcli_available() and _provider_enabled(key)
+            unavailable_reason = None if available else "Accounting CLI is not configured"
         elif source == ConnectionSource.TRUELAYER.value:
             available = _truelayer_provider_available() and _provider_enabled(key)
+            unavailable_reason = None if available else _truelayer_runtime_unavailable_detail()
+        elif source == ConnectionSource.PLAID.value:
+            available = _plaid_provider_available() and _provider_enabled(key)
+            unavailable_reason = None if available else _plaid_runtime_unavailable_detail()
         elif source == "agent_ping":
             available = _agent_ping_available() and _provider_enabled(key)
+            unavailable_reason = None if available else "Communication runtime is not configured"
         else:
             available = False
+            unavailable_reason = "Provider runtime is unavailable"
         available = available and platform_enabled and (is_superadmin or not superadmin_only)
+        if available:
+            unavailable_reason = None
+        elif not platform_enabled:
+            unavailable_reason = "Disabled at platform level"
+        elif superadmin_only and not is_superadmin:
+            unavailable_reason = "Restricted to superadmins"
 
         rows.append(
             ProviderInfo(
@@ -1599,6 +1645,7 @@ async def list_providers(
                 display_name=base["display_name"],
                 logo=base["logo"],
                 available=available,
+                unavailable_reason=unavailable_reason,
                 platform_enabled=platform_enabled,
                 is_preview=is_preview,
                 superadmin_only=superadmin_only,
@@ -1606,7 +1653,7 @@ async def list_providers(
                 source=source,
                 ownership_scope=(
                     OWNERSHIP_SCOPE_BUSINESS
-                    if source == ConnectionSource.TRUELAYER.value
+                    if source in (ConnectionSource.TRUELAYER.value, ConnectionSource.PLAID.value)
                     else OWNERSHIP_SCOPE_USER
                 ),
             )
@@ -1690,7 +1737,7 @@ async def list_integrations(
     if owner_ids:
         email_rows = await db.execute(select(User.id, User.email).where(User.id.in_(owner_ids)))
         owner_emails = {row[0]: row[1] for row in email_rows.all() if row[0]}
-    connection_ids = [c.id for c in connections if _connection_source(c) == ConnectionSource.TRUELAYER.value]
+    connection_ids = [c.id for c in connections if _connection_source(c) in (ConnectionSource.TRUELAYER.value, ConnectionSource.PLAID.value)]
     open_banking_by_connection_id: dict[UUID, OpenBankingConnection] = {}
     if connection_ids:
         open_banking_rows = await db.execute(

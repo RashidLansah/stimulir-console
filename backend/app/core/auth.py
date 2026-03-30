@@ -1,7 +1,9 @@
+import base64
+import json
 import logging
 from supabase import create_client, Client
 from app.core.config import settings
-from typing import Optional
+from typing import Any, Optional
 import os
 from types import SimpleNamespace
 
@@ -11,6 +13,30 @@ logger = logging.getLogger(__name__)
 # `config_module.settings.*` and have those overrides take precedence over env.
 _ORIG_SUPABASE_URL = (getattr(settings, "SUPABASE_URL", "") or "").strip()
 _ORIG_SUPABASE_SERVICE_ROLE_KEY = (getattr(settings, "SUPABASE_SERVICE_ROLE_KEY", "") or "").strip()
+
+
+def _decode_jwt_payload_unverified(token: str) -> dict[str, Any]:
+    """Decode the payload section of a JWT without verifying the signature.
+
+    We only use this to extract Supabase-specific claims (``aal``, ``amr``)
+    that are present in the JWT but not surfaced by the ``get_user`` admin
+    endpoint.  The token has *already* been verified by ``get_user`` at this
+    point, so skipping verification here is safe.
+    """
+    try:
+        parts = token.split(".")
+        if len(parts) != 3:
+            return {}
+        payload_b64 = parts[1]
+        # JWT uses base64url encoding -- add padding if necessary
+        padding = 4 - len(payload_b64) % 4
+        if padding != 4:
+            payload_b64 += "=" * padding
+        payload_bytes = base64.urlsafe_b64decode(payload_b64)
+        return json.loads(payload_bytes)
+    except Exception:
+        return {}
+
 
 class AuthService:
     def __init__(self):
@@ -80,7 +106,7 @@ class AuthService:
     @property
     def init_error(self) -> Optional[str]:
         return self._init_error
-    
+
     async def verify_token(self, token: str) -> Optional[dict]:
         """Verify Supabase JWT token"""
         if not self.supabase:
@@ -89,16 +115,39 @@ class AuthService:
             user = self.supabase.auth.get_user(token)
             if not user or not user.user:
                 return None
-                
+
+            # Extract MFA-related claims (aal, amr) from the JWT payload.
+            # These are standard Supabase claims not surfaced by the admin
+            # get_user endpoint. The token is already verified above so
+            # unverified decode is safe.
+            jwt_payload = _decode_jwt_payload_unverified(token)
+
+            # Build list of serialisable factor dicts from the user object.
+            factors_raw: list[dict[str, Any]] = []
+            if user.user.factors:
+                for f in user.user.factors:
+                    factors_raw.append({
+                        "id": f.id,
+                        "friendly_name": f.friendly_name,
+                        "factor_type": f.factor_type,
+                        "status": f.status,
+                    })
+
             return {
                 "id": user.user.id,
                 "email": user.user.email,
-                "metadata": user.user.user_metadata
+                "metadata": user.user.user_metadata,
+                "last_sign_in_at": getattr(user.user, "last_sign_in_at", None),
+                "auth_created_at": getattr(user.user, "created_at", None),
+                # MFA fields
+                "aal": jwt_payload.get("aal", "aal1"),
+                "amr": jwt_payload.get("amr", []),
+                "factors": factors_raw,
             }
-        except Exception as e:
+        except Exception:
             # Log error in production
             return None
-    
+
     async def get_current_user(self, token: str):
         """Get current user from token"""
         return await self.verify_token(token)

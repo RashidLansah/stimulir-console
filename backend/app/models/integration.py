@@ -16,12 +16,14 @@ class IntegrationProvider(str, enum.Enum):
     QUICKBOOKS = "quickbooks"
     FREE_AGENT = "free_agent"
     TRUELAYER = "truelayer"
+    PLAID = "plaid"
 
 
 class ConnectionSource(str, enum.Enum):
     LEGACY = "legacy"
     ACCOUNTINGCLI = "accountingcli"
     TRUELAYER = "truelayer"
+    PLAID = "plaid"
 
 
 class ConnectionStatus(str, enum.Enum):
@@ -158,7 +160,7 @@ class IntegrationConnection(Base):
             "provider",
             "connected_by",
             unique=True,
-            postgresql_where=text("status <> 'disconnected' AND provider <> 'truelayer'"),
+            postgresql_where=text("status <> 'disconnected' AND provider NOT IN ('truelayer','plaid')"),
         ),
     )
 
@@ -171,13 +173,19 @@ class IntegrationConnection(Base):
         if raw:
             if raw == "tool_accounting":
                 return ConnectionSource.ACCOUNTINGCLI.value
-            if raw not in {ConnectionSource.ACCOUNTINGCLI.value, ConnectionSource.TRUELAYER.value}:
+            if raw not in {
+                ConnectionSource.ACCOUNTINGCLI.value,
+                ConnectionSource.TRUELAYER.value,
+                ConnectionSource.PLAID.value,
+            }:
                 return ConnectionSource.LEGACY.value
             return raw
         if (self.connection_id or "").startswith(("accountingcli:", "tool_accounting:")):
             return ConnectionSource.ACCOUNTINGCLI.value
         if (self.connection_id or "").startswith("truelayer:"):
             return ConnectionSource.TRUELAYER.value
+        if (self.connection_id or "").startswith("plaid:"):
+            return ConnectionSource.PLAID.value
         return ConnectionSource.LEGACY.value
 
     @source.setter

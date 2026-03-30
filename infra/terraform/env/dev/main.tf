@@ -62,6 +62,7 @@ locals {
     try(module.secrets_manager.secret_arns["backend/hybrie"], null),
     try(module.secrets_manager.secret_arns["backend/growth"], null),
     try(module.secrets_manager.secret_arns["backend/truelayer"], null),
+    try(module.secrets_manager.secret_arns["backend/plaid"], null),
     try(module.secrets_manager.secret_arns["backend/posthog"], null),
     try(module.secrets_manager.secret_arns["backend/notification"], null),
     try(module.secrets_manager.secret_arns["backend/mail"], null),
@@ -883,6 +884,7 @@ module "secrets_manager" {
     "backend/hybrie",
     "backend/growth",
     "backend/truelayer",
+    "backend/plaid",
     "backend/posthog",
     "backend/notification",
     "backend/mail",
@@ -925,6 +927,13 @@ module "secrets_manager" {
       TRUELAYER_CLIENT_SECRET    = "REPLACE_ME"
       TRUELAYER_REDIRECT_URI     = "REPLACE_ME_CALLBACK_URL"
       TRUELAYER_WEBHOOK_SECRET   = "REPLACE_ME"
+    }
+    "backend/plaid" = {
+      PLAID_ENV           = "sandbox"
+      PLAID_CLIENT_ID     = "REPLACE_ME"
+      PLAID_CLIENT_SECRET = "REPLACE_ME"
+      PLAID_PRODUCTS      = "auth transactions"
+      PLAID_COUNTRY_CODES = "GB IE"
     }
     "backend/posthog" = {
       POSTHOG_API_KEY = "REPLACE_ME"

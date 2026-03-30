@@ -1,9 +1,15 @@
 import axios from 'axios'
 import { supabase } from '../supabase'
 import { normalizeApiBaseUrl } from './base-url'
+import {
+  getActiveImpersonationSession,
+  IMPERSONATION_HEADER_NAME,
+  shouldAttachImpersonationToPath,
+} from '../auth/impersonation'
 
 const ACTIVE_PROFILE_STORAGE_KEY = 'stimulir_active_profile_id'
 let runtimeBusinessProfileId: string | null = null
+const API_BASE_URL = normalizeApiBaseUrl(import.meta.env.VITE_API_URL || 'http://localhost:8000')
 
 export function setRuntimeBusinessProfileId(profileId: string | null | undefined): void {
   const normalized = String(profileId || '').trim()
@@ -14,8 +20,20 @@ export function getRuntimeBusinessProfileId(): string | undefined {
   return runtimeBusinessProfileId || undefined
 }
 
+/**
+ * Custom error class for 403 responses where the backend indicates that
+ * MFA verification is required (via the `X-MFA-Required` response header).
+ * Consuming code can use `instanceof MFARequiredError` to gate UI flows.
+ */
+export class MFARequiredError extends Error {
+  constructor(message?: string) {
+    super(message || 'MFA verification required.')
+    this.name = 'MFARequiredError'
+  }
+}
+
 const apiClient = axios.create({
-  baseURL: normalizeApiBaseUrl(import.meta.env.VITE_API_URL || 'http://localhost:8000'),
+  baseURL: API_BASE_URL,
   headers: {
     'Content-Type': 'application/json',
   },
@@ -45,6 +63,20 @@ apiClient.interceptors.request.use(async (config) => {
     ;(config.headers as any)['X-Business-Profile-Id'] = resolvedProfileId
   }
 
+  const impersonation = getActiveImpersonationSession(session?.user?.id ?? null)
+  if (impersonation) {
+    const pathname = (() => {
+      try {
+        return new URL(String(config.url || ''), API_BASE_URL).pathname
+      } catch {
+        return String(config.url || '')
+      }
+    })()
+    if (shouldAttachImpersonationToPath(pathname)) {
+      ;(config.headers as any)[IMPERSONATION_HEADER_NAME] = impersonation.userId
+    }
+  }
+
   return config
 })
 
@@ -52,6 +84,18 @@ apiClient.interceptors.response.use(
   (response) => response,
   async (error) => {
     const originalRequest = error.config
+
+    // Detect MFA-required 403 responses from the backend.
+    // The `require_mfa` dependency sets the `X-MFA-Required: true` header
+    // so we can distinguish it from regular 403s (e.g. RBAC denials).
+    if (
+      error.response?.status === 403 &&
+      error.response?.headers?.['x-mfa-required'] === 'true'
+    ) {
+      return Promise.reject(new MFARequiredError(
+        error.response?.data?.detail || 'MFA verification required.',
+      ))
+    }
 
     if (error.response?.status === 401 && !originalRequest._retry) {
       originalRequest._retry = true

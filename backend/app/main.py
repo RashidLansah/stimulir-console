@@ -180,6 +180,21 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# Security headers middleware — enforce HSTS, X-Content-Type-Options, etc.
+# Only active in non-development environments to avoid interfering with local dev.
+class SecurityHeadersMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request: Request, call_next):
+        response = await call_next(request)
+        response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["X-XSS-Protection"] = "1; mode=block"
+        response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+        return response
+
+if settings.ENVIRONMENT != "development":
+    app.add_middleware(SecurityHeadersMiddleware)
+
 app.include_router(api_router, prefix=settings.API_V1_STR)
 # WebSocket deprecated - replaced by lease-based worker loop (polling)
 # app.include_router(websocket.router)

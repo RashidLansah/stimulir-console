@@ -4073,13 +4073,44 @@ async def finance_chat_stream(
                 _skill_runtime_ctx["slack_workspace_members"] = _slack_ctx
         except Exception:
             pass
-        _skill_block, _active_skill_meta = await match_and_format_skill(
-            user_message=last_user_message,
-            domain="finance_ops",
-            runtime_context=_skill_runtime_ctx if _skill_runtime_ctx else None,
-        )
+        # Check if pinned context has an intent marker that forces a specific skill.
+        # Pinned attachments are serialized into system messages as JSON text,
+        # so we scan the conversation messages for intent markers.
+        _forced_skill_id: Optional[str] = None
+        try:
+            for _msg in (request.messages or []):
+                _msg_content = _msg.content if hasattr(_msg, 'content') else str(_msg.get("content", "") if isinstance(_msg, dict) else "")
+                if '"intent"' in _msg_content and '"send_email"' in _msg_content:
+                    _forced_skill_id = "send_via_email"
+                    break
+        except Exception:
+            pass
+
+        if _forced_skill_id:
+            from app.services.skill_loader import _load_all_skills, get_skill_context_block
+            _forced_skill = _load_all_skills().get(_forced_skill_id)
+            if _forced_skill:
+                _skill_block = get_skill_context_block(_forced_skill, runtime_context=_skill_runtime_ctx if _skill_runtime_ctx else None)
+                _active_skill_meta = {"skill_id": _forced_skill.id, "skill_name": _forced_skill.name, "output_format": _forced_skill.output_format, "inline": _forced_skill.inline, "widget_type": _forced_skill.widget_type}
+                logger.info("[skill] Force-activated via pinned intent: %s", _forced_skill_id)
+        if not _skill_block:
+            _skill_block, _active_skill_meta = await match_and_format_skill(
+                user_message=last_user_message,
+                domain="finance_ops",
+                runtime_context=_skill_runtime_ctx if _skill_runtime_ctx else None,
+            )
         if _skill_block:
             chat_system_prompt = f"{chat_system_prompt}\n\n{_skill_block}"
+            # For intent-forced skills, add a hard instruction to guarantee tool_intent output
+            if _forced_skill_id:
+                chat_system_prompt += (
+                    "\n\n<forced_tool_intent_instruction>\n"
+                    "IMPORTANT: The pinned context contains an explicit intent marker. "
+                    "You MUST output a tool_intents JSON block in your response to fulfil this intent. "
+                    "Do NOT just describe what you would do — actually emit the JSON block. "
+                    "Write a brief confirmation sentence, then output the tool_intents block.\n"
+                    "</forced_tool_intent_instruction>"
+                )
             logger.info("[skill] Activated: %s for message: %s", _active_skill_meta.get("skill_id"), last_user_message[:60])
     except Exception as _skill_exc:
         logger.debug("Skill matching failed: %s", _skill_exc)

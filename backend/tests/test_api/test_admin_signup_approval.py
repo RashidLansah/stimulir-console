@@ -89,6 +89,8 @@ def test_list_console_users_includes_memberships_and_approver_email():
         signup_job_role="Founder",
         approval_requested_at=datetime.utcnow(),
         approved_by=approver_id,
+        last_sign_in_at=datetime(2026, 3, 29, 8, 30, 0),
+        auth_created_at=datetime(2026, 3, 10, 9, 0, 0),
         created_at=now,
         updated_at=now,
     )
@@ -143,6 +145,8 @@ def test_list_console_users_includes_memberships_and_approver_email():
         }
     ]
     assert pending["approved_by_email"] == "admin@example.com"
+    assert pending["last_sign_in_at"].startswith("2026-03-29T08:30:00")
+    assert pending["auth_created_at"].startswith("2026-03-10T09:00:00")
 
 
 def test_approve_signup_request_moves_user_to_approved_and_grants_owner_membership():

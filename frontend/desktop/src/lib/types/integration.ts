@@ -5,11 +5,12 @@ export interface Provider {
   display_name: string;
   logo: string;
   available: boolean;
+  unavailable_reason?: string | null;
   platform_enabled?: boolean;
   is_preview?: boolean;
   superadmin_only?: boolean;
   scopes: string[];
-  source?: 'accountingcli' | 'truelayer' | 'finance_oauth' | 'agent_ping' | string;
+  source?: 'accountingcli' | 'truelayer' | 'plaid' | 'finance_oauth' | 'agent_ping' | string;
   ownership_scope?: 'user' | 'business';
 }
 
@@ -32,7 +33,7 @@ export interface Integration {
   connected_account_count?: number | null;
   sync_frequency: string;
   enabled_syncs: string[];
-  source?: 'accountingcli' | 'truelayer' | 'finance_oauth' | 'agent_ping' | string;
+  source?: 'accountingcli' | 'truelayer' | 'plaid' | 'finance_oauth' | 'agent_ping' | string;
 }
 
 export interface FinanceOAuthConnection {
@@ -257,6 +258,7 @@ export const PROVIDER_ICONS: Record<string, string> = {
   quickbooks: '/assets/integrations/quickbooks.svg',
   free_agent: '/assets/integrations/free-agent.svg',
   truelayer: '/assets/integrations/truelayer.png',
+  plaid: '/assets/integrations/plaid.svg',
   attio: '/assets/integrations/attio.svg',
   stripe: '/assets/integrations/stripe.svg',
   gmail: '/assets/integrations/gmail.svg',

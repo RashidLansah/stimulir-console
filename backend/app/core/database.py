@@ -18,6 +18,11 @@ if database_url.startswith("postgres://"):
 elif database_url.startswith("postgresql://"):
     database_url = database_url.replace("postgresql://", "postgresql+asyncpg://", 1)
 
+# Enforce SSL for production/staging database connections (Plaid Q8 compliance).
+if settings.ENVIRONMENT in ("production", "prod", "staging") and "sslmode" not in database_url:
+    separator = "&" if "?" in database_url else "?"
+    database_url = f"{database_url}{separator}sslmode=require"
+
 pool_size = settings.DB_POOL_SIZE
 max_overflow = settings.DB_MAX_OVERFLOW
 is_sqlite = database_url.startswith("sqlite")

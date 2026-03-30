@@ -85,6 +85,7 @@ PLATFORM_PROVIDER_DEFAULTS: Dict[str, Dict[str, bool]] = {
     "quickbooks": {"enabled": True, "is_preview": True, "superadmin_only": False},
     "free_agent": {"enabled": True, "is_preview": True, "superadmin_only": False},
     "truelayer": {"enabled": True, "is_preview": False, "superadmin_only": False},
+    "plaid": {"enabled": True, "is_preview": False, "superadmin_only": False},
     "attio": {"enabled": True, "is_preview": False, "superadmin_only": False},
     "stripe": {"enabled": True, "is_preview": True, "superadmin_only": False},
     "gmail": {"enabled": True, "is_preview": False, "superadmin_only": False},
@@ -109,6 +110,8 @@ def _normalize_connection_source(raw: str) -> str:
         return ConnectionSource.ACCOUNTINGCLI.value
     if value in {"truelayer", "open_banking", "open-banking"}:
         return ConnectionSource.TRUELAYER.value
+    if value in {"plaid", "plaid_link"}:
+        return ConnectionSource.PLAID.value
     return value
 
 
@@ -244,7 +247,7 @@ AI_FEATURE_DEFAULTS: Dict[str, Dict[str, Any]] = {
     "artifact_download_pdf": {"label": "Artifact Download .pdf", "workspace": "finance", "enabled": True, "is_preview": True, "superadmin_only": False, "business_admin_toggleable": True},
     "artifact_publish_enabled": {"label": "Artifact Publish", "workspace": "finance", "enabled": True, "is_preview": False, "superadmin_only": False, "business_admin_toggleable": True},
     "artifact_publish_notion": {"label": "Artifact Publish Notion", "workspace": "finance", "enabled": True, "is_preview": True, "superadmin_only": False, "business_admin_toggleable": True},
-    "artifact_publish_email": {"label": "Artifact Publish Email", "workspace": "finance", "enabled": True, "is_preview": True, "superadmin_only": False, "business_admin_toggleable": True},
+    "artifact_publish_email": {"label": "Artifact Publish Email", "enabled": True, "is_preview": True, "superadmin_only": False, "business_admin_toggleable": True},
     "agent_chat": {"label": "Agent Chat", "workspace": "engineering", "enabled": True, "is_preview": False, "superadmin_only": False},
     "auto_chase_slack": {
         "label": "Auto Chase via Slack",
@@ -1236,6 +1239,8 @@ class ConsoleUserOut(BaseModel):
     approved_by_email: str | None
     approved_at: datetime | None
     approval_notes: str | None
+    last_sign_in_at: datetime | None
+    auth_created_at: datetime | None
     created_at: datetime
     updated_at: datetime | None
     memberships: list[ConsoleUserMembership]
@@ -1257,7 +1262,9 @@ async def list_console_users(
     db: AsyncSession = Depends(get_db),
     admin: User = Depends(superadmin_only),
 ):
-    result = await db.execute(select(User).order_by(User.created_at.desc()))
+    result = await db.execute(
+        select(User).order_by(func.coalesce(User.auth_created_at, User.created_at).desc())
+    )
     users = result.scalars().all()
 
     if not users:
@@ -1316,6 +1323,8 @@ async def list_console_users(
             "approved_by_email": approver_emails.get(user.approved_by) if user.approved_by else None,
             "approved_at": user.approved_at,
             "approval_notes": user.approval_notes,
+            "last_sign_in_at": user.last_sign_in_at,
+            "auth_created_at": user.auth_created_at,
             "created_at": user.created_at,
             "updated_at": user.updated_at,
             "memberships": memberships_by_user.get(user.id, []),

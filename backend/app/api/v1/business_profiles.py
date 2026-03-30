@@ -348,6 +348,7 @@ class ApprovalWorkflow(BaseModel):
     """Approval workflow configuration"""
     threshold: float = Field(default=1000.0, description="Amount threshold requiring approval")
     requires_approval: bool = True
+    requires_mfa: bool = False
     approvers: List[str] = []
     auto_approve_categories: List[str] = []
 
@@ -834,6 +835,7 @@ async def update_approval_workflow(
     db_profile.approval_workflows = {
         "threshold": workflow.threshold,
         "requires_approval": workflow.requires_approval,
+        "requires_mfa": workflow.requires_mfa,
         "approvers": workflow.approvers,
         "auto_approve_categories": workflow.auto_approve_categories,
     }

@@ -42,6 +42,8 @@ class User(Base):
     approved_at = Column(DateTime, nullable=True)
     approval_notes = Column(String, nullable=True)
     is_superadmin = Column(Boolean, default=False)  # Global Stimulir admin
+    last_sign_in_at = Column(DateTime, nullable=True)
+    auth_created_at = Column(DateTime, nullable=True)
 
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)

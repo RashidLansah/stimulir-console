@@ -91,6 +91,7 @@ locals {
     try(module.secrets_manager.secret_arns["backend/hybrie"], null),
     try(module.secrets_manager.secret_arns["backend/growth"], null),
     try(module.secrets_manager.secret_arns["backend/truelayer"], null),
+    try(module.secrets_manager.secret_arns["backend/plaid"], null),
     try(module.secrets_manager.secret_arns["backend/posthog"], null),
     try(module.secrets_manager.secret_arns["backend/notification"], null),
     try(module.secrets_manager.secret_arns["backend/mail"], null),
@@ -974,6 +975,7 @@ module "secrets_manager" {
     "backend/hybrie",
     "backend/growth",
     "backend/truelayer",
+    "backend/plaid",
     "backend/posthog",
     "backend/notification",
     "backend/mail",
@@ -1017,6 +1019,14 @@ module "secrets_manager" {
       TRUELAYER_CLIENT_SECRET    = "REPLACE_ME"
       TRUELAYER_REDIRECT_URI     = "https://api.stimulir.com/api/v1/integrations/truelayer/callback"
       TRUELAYER_WEBHOOK_SECRET   = "REPLACE_ME"
+    }
+    "backend/plaid" = {
+      PLAID_ENV           = "production"
+      PLAID_CLIENT_ID     = "REPLACE_ME"
+      PLAID_CLIENT_SECRET = "REPLACE_ME"
+      PLAID_PRODUCTS      = "auth transactions"
+      PLAID_COUNTRY_CODES = "GB IE"
+      PLAID_WEBHOOK_URL   = "https://api.stimulir.com/api/v1/webhooks/plaid"
     }
     "backend/posthog" = {
       POSTHOG_API_KEY = "REPLACE_ME"

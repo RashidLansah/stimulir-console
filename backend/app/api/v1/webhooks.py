@@ -32,6 +32,7 @@ PROVIDER_DEFAULTS: Dict[str, Dict[str, bool]] = {
     "quickbooks": {"enabled": True},
     "free_agent": {"enabled": True},
     "truelayer": {"enabled": True},
+    "plaid": {"enabled": True},
     "gmail": {"enabled": True},
     "outlook": {"enabled": False},
     "github_mcp": {"enabled": True},
@@ -207,7 +208,6 @@ async def create_tasks_from_bank_transactions(db: AsyncSession, connection: Inte
 
             amount = txn.get("amount")
             currency = str(txn.get("currency") or "GBP")
-            description = str(txn.get("description") or "bank transaction")
             contact_name = str(txn.get("contact_name") or txn.get("counterparty") or "Unknown")
             bank_account_name = str(txn.get("bank_account_name") or txn.get("bank_account") or "") or None
             total_amount = float(amount or 0)

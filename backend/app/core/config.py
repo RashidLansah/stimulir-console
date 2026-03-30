@@ -67,6 +67,20 @@ class Settings(BaseSettings):
     TRUELAYER_CONSENT_REMINDER_LEADER_LOCK_ID: int = 438724
     TRUELAYER_CONSENT_REMINDER_DAYS: str = "14 7 3 1"
 
+    # Plaid Open Banking
+    PLAID_ENV: str = "sandbox"  # sandbox | production
+    PLAID_CLIENT_ID: str = ""
+    PLAID_CLIENT_SECRET: str = ""
+    PLAID_WEBHOOK_URL: str = ""  # override; defaults to BACKEND_PUBLIC_ORIGIN + /api/v1/webhooks/plaid
+    PLAID_PRODUCTS: str = "auth transactions"  # space-separated
+    PLAID_COUNTRY_CODES: str = "GB IE"  # space-separated ISO country codes
+    PLAID_LANGUAGE: str = "en"
+    PLAID_REDIRECT_URI: str = ""  # for OAuth institutions
+    PLAID_SYNC_SCHEDULER_ENABLED: bool = False
+    PLAID_SYNC_POLL_INTERVAL_SECONDS: int = 900
+    PLAID_SYNC_MAX_CONNECTIONS_PER_PASS: int = 25
+    PLAID_SYNC_LEADER_LOCK_ID: int = 438725
+
     # Autumn Billing
     AUTUMN_SECRET_KEY: str = ""
     AUTUMN_BASE_URL: str = "https://api.useautumn.com/v1"
@@ -335,6 +349,14 @@ class Settings(BaseSettings):
     @field_validator("TRUELAYER_AUTH_BASE_URL", "TRUELAYER_API_BASE_URL", "TRUELAYER_REDIRECT_URI", mode="before")
     @classmethod
     def _normalize_optional_url(cls, v: object) -> str:
+        s = ("" if v is None else str(v)).strip()
+        if not s or s == "REPLACE_ME":
+            return ""
+        return s.rstrip("/")
+
+    @field_validator("PLAID_REDIRECT_URI", mode="before")
+    @classmethod
+    def _normalize_plaid_redirect_uri(cls, v: object) -> str:
         s = ("" if v is None else str(v)).strip()
         if not s or s == "REPLACE_ME":
             return ""

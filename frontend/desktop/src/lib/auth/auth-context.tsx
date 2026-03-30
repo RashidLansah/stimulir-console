@@ -2,6 +2,7 @@ import { createContext, useContext, useState, useEffect, useRef, type ReactNode 
 import { User, Session } from '@supabase/supabase-js'
 import { supabase } from '../supabase'
 import apiClient from '../api/client'
+import { clearImpersonationSession } from './impersonation'
 
 // Extension IDs for Stimulir Browser Extension (dev and prod)
 const EXTENSION_IDS: string[] = [
@@ -226,6 +227,8 @@ export interface SyncedUser extends User {
   approved_by: string | null
   approved_at: string | null
   approval_notes: string | null
+  last_sign_in_at?: string
+  auth_created_at: string | null
 }
 
 type CachedAuthSnapshot = {
@@ -327,6 +330,10 @@ const toNullableString = (value: unknown): string | null => {
   return typeof value === 'string' && value.length > 0 ? value : null
 }
 
+const toOptionalString = (value: unknown): string | undefined => {
+  return typeof value === 'string' && value.length > 0 ? value : undefined
+}
+
 const buildSyncedUser = (authUser: User, previous: SyncedUser | null = null): SyncedUser => ({
   ...authUser,
   is_superadmin: previous?.is_superadmin ?? false,
@@ -343,6 +350,8 @@ const buildSyncedUser = (authUser: User, previous: SyncedUser | null = null): Sy
   approved_by: previous?.approved_by ?? null,
   approved_at: previous?.approved_at ?? null,
   approval_notes: previous?.approval_notes ?? null,
+  last_sign_in_at: previous?.last_sign_in_at ?? authUser.last_sign_in_at ?? undefined,
+  auth_created_at: previous?.auth_created_at ?? null,
 })
 
 const mergeSyncedFields = (authUser: User, syncedUser: SyncedBackendData): SyncedUser => ({
@@ -361,6 +370,8 @@ const mergeSyncedFields = (authUser: User, syncedUser: SyncedBackendData): Synce
   approved_by: toNullableString(syncedUser.approved_by),
   approved_at: toNullableString(syncedUser.approved_at),
   approval_notes: toNullableString(syncedUser.approval_notes),
+  last_sign_in_at: toOptionalString(syncedUser.last_sign_in_at) ?? authUser.last_sign_in_at ?? undefined,
+  auth_created_at: toNullableString(syncedUser.auth_created_at),
 })
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined)
@@ -569,6 +580,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         notificationLastAttemptAtByUserId.clear()
         notificationCompletedByUserId.clear()
         clearCachedAuthSnapshot();
+        clearImpersonationSession({ restoreProfile: true });
       }
 
       if (typeof window !== 'undefined') {
@@ -808,6 +820,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     broadcastLogoutToExtension()
 
     await supabase.auth.signOut()
+    clearImpersonationSession({ restoreProfile: true })
     setSession(null)
     setUser(null)
     setIsSynced(false)

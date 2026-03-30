@@ -8,6 +8,7 @@ import {
 } from '@/components/profile/BusinessProfileCard';
 import { BusinessProfileEditor } from '@/components/profile/BusinessProfileEditor';
 import { UserProfile } from '@/components/auth/UserProfile';
+// MFASetup is now in BusinessProfileEditor Workflows tab
 import { BusinessSwitcher } from '@/components/profile/BusinessSwitcher';
 import { StimulirLogo } from '@/components/brand/StimulirLogo';
 import { useToast } from '@/components/ui/toaster';
@@ -34,7 +35,7 @@ import {
   RefreshCw,
   Brain,
   Database,
-  GitBranch
+  GitBranch,
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';

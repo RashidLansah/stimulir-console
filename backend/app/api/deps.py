@@ -1,6 +1,8 @@
 import json
+import logging
 from collections import OrderedDict
 from dataclasses import dataclass
+from datetime import datetime
 from time import monotonic
 from uuid import UUID
 
@@ -13,11 +15,20 @@ from app.core.cache import TTL_SHORT, cache_delete, cache_get, cache_set
 from app.core.database import get_async_session
 from app.models.user import SignupStatus, User
 
+logger = logging.getLogger(__name__)
+
 
 _UNAPPROVED_ALLOWED_PATH_PREFIXES = (
     "/api/v1/users/sync",
     "/api/v1/users/me",
     "/api/v1/admin/signup-actions/",
+    "/api/v1/notification-endpoints/",
+    "/api/v1/notification-preferences/",
+)
+
+_IMPERSONATION_EXCLUDED_PATH_PREFIXES = (
+    "/api/v1/admin/",
+    "/api/v1/users/",
     "/api/v1/notification-endpoints/",
     "/api/v1/notification-preferences/",
 )
@@ -31,6 +42,16 @@ class _LocalUserSnapshot:
     id: UUID
     signup_status: str | None
     is_superadmin: bool
+
+
+@dataclass(frozen=True)
+class _ImpersonationTarget:
+    id: UUID
+    email: str | None
+    signup_status: str | None
+    is_superadmin: bool
+    last_sign_in_at: datetime | None
+    auth_created_at: datetime | None
 
 
 _local_user_cache: OrderedDict[str, tuple[float, _LocalUserSnapshot | None]] = OrderedDict()
@@ -136,11 +157,18 @@ async def _resolve_local_user(user: dict) -> _LocalUserSnapshot | None:
                 result = await db.execute(select(User).where(User.id == user_id))
                 local_user = result.scalar_one_or_none()
             except Exception:
+                await db.rollback()
+                logger.exception("Failed resolving local user by id; falling back to email lookup", extra={"raw_id": str(raw_id)})
                 local_user = None
 
         if local_user is None and email:
-            by_email = await db.execute(select(User).where(func.lower(User.email) == email))
-            local_user = by_email.scalar_one_or_none()
+            try:
+                by_email = await db.execute(select(User).where(func.lower(User.email) == email))
+                local_user = by_email.scalar_one_or_none()
+            except Exception:
+                await db.rollback()
+                logger.exception("Failed resolving local user by email", extra={"email": email})
+                local_user = None
 
         if local_user is None:
             _write_cached_local_user(cache_key, None)
@@ -175,6 +203,26 @@ async def invalidate_user_cache(user_id: str | UUID, email: str | None = None) -
         await cache_delete(f"user:{email_key}")
 
 
+def _path_allows_impersonation(path: str) -> bool:
+    return not any(path.startswith(prefix) for prefix in _IMPERSONATION_EXCLUDED_PATH_PREFIXES)
+
+
+async def _resolve_impersonation_target(user_id: UUID) -> _ImpersonationTarget | None:
+    async with get_async_session() as db:
+        result = await db.execute(select(User).where(User.id == user_id))
+        target = result.scalar_one_or_none()
+        if target is None:
+            return None
+        return _ImpersonationTarget(
+            id=target.id,
+            email=target.email,
+            signup_status=str(target.signup_status) if target.signup_status is not None else None,
+            is_superadmin=bool(getattr(target, "is_superadmin", False)),
+            last_sign_in_at=getattr(target, "last_sign_in_at", None),
+            auth_created_at=getattr(target, "auth_created_at", None),
+        )
+
+
 def _path_allows_unapproved(path: str) -> bool:
     return any(path.startswith(prefix) for prefix in _UNAPPROVED_ALLOWED_PATH_PREFIXES)
 
@@ -207,6 +255,7 @@ async def _enforce_signup_approval(
 async def get_current_user(
     request: Request,
     authorization: str = Header(None),
+    x_impersonate_user_id: str | None = Header(None, alias="X-Impersonate-User-Id"),
     auth_service: AuthService = Depends(),
 ):
     if not auth_service.is_configured:
@@ -232,6 +281,37 @@ async def get_current_user(
         # current_user. Source it from local DB to avoid stale/missing JWT claim data.
         normalized["is_superadmin"] = bool(getattr(local_user, "is_superadmin", False))
         user = normalized
+
+    if x_impersonate_user_id and _path_allows_impersonation(request.url.path):
+        if local_user is None or not bool(local_user.is_superadmin):
+            raise HTTPException(status_code=403, detail="Impersonation requires superadmin access")
+        try:
+            impersonated_user_id = UUID(str(x_impersonate_user_id).strip())
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Invalid impersonation user id") from exc
+
+        if impersonated_user_id != local_user.id:
+            target = await _resolve_impersonation_target(impersonated_user_id)
+            if target is None:
+                raise HTTPException(status_code=404, detail="Impersonated user not found")
+
+            user = {
+                **dict(user),
+                "id": str(target.id),
+                "email": target.email,
+                "metadata": {},
+                "is_superadmin": bool(target.is_superadmin),
+                "is_impersonating": True,
+                "impersonated_by_id": str(local_user.id),
+                "impersonated_by_email": str(user.get("email") or "").strip() or None,
+                "last_sign_in_at": target.last_sign_in_at.isoformat() if target.last_sign_in_at else None,
+                "auth_created_at": target.auth_created_at.isoformat() if target.auth_created_at else None,
+            }
+            local_user = _LocalUserSnapshot(
+                id=target.id,
+                signup_status=target.signup_status,
+                is_superadmin=bool(target.is_superadmin),
+            )
 
     await _enforce_signup_approval(
         request.url.path,
@@ -270,3 +350,36 @@ async def get_current_user_from_token(
     )
 
     return user
+
+
+# ---------------------------------------------------------------------------
+# MFA enforcement dependency
+# ---------------------------------------------------------------------------
+
+async def require_mfa(
+    current_user: dict = Depends(get_current_user),
+) -> dict:
+    """Require aal2 (MFA verified) for sensitive endpoints.
+
+    Use as a FastAPI dependency on any route that must enforce multi-factor
+    authentication.  The Supabase JWT ``aal`` claim is set to ``aal2`` after
+    the user completes TOTP verification; any other value results in a 403.
+
+    Example usage on a route::
+
+        @router.post("/sensitive-action")
+        async def sensitive_action(
+            current_user: dict = Depends(require_mfa),
+        ):
+            ...
+
+    This is NOT enforced globally -- opt in per-endpoint.
+    """
+    aal = current_user.get("aal", "aal1")
+    if aal != "aal2":
+        raise HTTPException(
+            status_code=403,
+            detail="MFA verification required. Please complete two-factor authentication.",
+            headers={"X-MFA-Required": "true"},
+        )
+    return current_user

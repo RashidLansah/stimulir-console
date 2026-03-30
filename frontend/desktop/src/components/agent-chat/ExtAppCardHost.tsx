@@ -7,6 +7,8 @@ import {
   ExternalLink,
   FileEdit,
   Link2,
+  ChevronDown,
+  ChevronRight,
   Loader2,
   RefreshCw,
   ShieldCheck,
@@ -168,6 +170,66 @@ function withDraftValue(card: RuntimeExtAppCard, fieldId: string, value: string)
   };
 }
 
+function CollapsibleSection({ section, children }: { section: ExtAppSection; children: React.ReactNode }) {
+  const [expanded, setExpanded] = useState(!section.collapsed);
+  if (!section.collapsed) return <>{children}</>;
+  return (
+    <div className="rounded-xl border border-border/60 bg-card">
+      <button
+        type="button"
+        onClick={() => setExpanded((v) => !v)}
+        className="flex w-full items-center gap-2 px-4 py-2.5 text-left text-xs font-semibold text-muted-foreground hover:text-foreground transition-colors"
+      >
+        {expanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+        <span>{section.title}</span>
+      </button>
+      {expanded && children}
+    </div>
+  );
+}
+
+/** Inline toggle for collapsible fields within a form section (e.g., CC/BCC under To). */
+function CollapsibleFieldGroup({
+  fields,
+  label,
+  children,
+}: {
+  fields: ExtAppFieldDefinition[];
+  label: string;
+  children: (expanded: boolean) => React.ReactNode;
+}) {
+  const hasValues = fields.some((f) => f.value && String(f.value).trim());
+  const allCollapsedByDefault = fields.every((f) => f.collapsedByDefault !== false);
+  const [expanded, setExpanded] = useState(hasValues || !allCollapsedByDefault);
+
+  return (
+    <>
+      {expanded ? (
+        <>
+          {children(true)}
+          <button
+            type="button"
+            onClick={() => setExpanded(false)}
+            className="mt-1 flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground transition-colors"
+          >
+            <ChevronDown className="h-3 w-3" />
+            <span>Hide {label}</span>
+          </button>
+        </>
+      ) : (
+        <button
+          type="button"
+          onClick={() => setExpanded(true)}
+          className="mt-1 flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground transition-colors"
+        >
+          <ChevronRight className="h-3 w-3" />
+          <span>{label}</span>
+        </button>
+      )}
+    </>
+  );
+}
+
 function SummarySection({ section }: { section: ExtAppSection }) {
   const items = Array.isArray(section.items) ? section.items : [];
   if (items.length === 0) return null;
@@ -230,27 +292,43 @@ function FormSection({
   const draftValues = readDraftValues(card);
   const fields = Array.isArray(section.fields) ? section.fields : [];
   if (fields.length === 0) return null;
+
+  const regularFields = fields.filter((f) => !(f as any).collapsible);
+  const collapsibleFields = fields.filter((f) => (f as any).collapsible);
+
+  const renderField = (field: ExtAppFieldDefinition) => {
+    const rawValue = draftValues[field.id] ?? field.value ?? '';
+    const value = rawValue == null ? '' : String(rawValue);
+    return (
+      <label key={`${section.id}:${field.id}`} className={cn('block', field.type === 'hidden' && 'hidden')}>
+        {field.type !== 'hidden' ? (
+          <div className="mb-1 flex items-center justify-between gap-2">
+            <span className="text-xs font-medium text-foreground">{field.label}</span>
+            {field.required ? <span className="text-[11px] uppercase tracking-wide text-muted-foreground">Required</span> : null}
+          </div>
+        ) : null}
+        {field.description && field.type !== 'hidden' ? <p className="mb-2 text-xs text-muted-foreground">{field.description}</p> : null}
+        {renderFieldControl(field, value, (nextValue) => onDraftChange(card, field.id, nextValue), () => onPersistField(card, field.id, value))}
+      </label>
+    );
+  };
+
   return (
     <div className="rounded-xl border border-border bg-background p-3">
       {section.title ? <div className="mb-1 text-sm font-semibold text-foreground">{section.title}</div> : null}
       {section.description ? <p className="mb-3 text-xs text-muted-foreground">{section.description}</p> : null}
       <div className="space-y-3">
-        {fields.map((field) => {
-          const rawValue = draftValues[field.id] ?? field.value ?? '';
-          const value = rawValue == null ? '' : String(rawValue);
-          return (
-            <label key={`${section.id}:${field.id}`} className={cn('block', field.type === 'hidden' && 'hidden')}>
-              {field.type !== 'hidden' ? (
-                <div className="mb-1 flex items-center justify-between gap-2">
-                  <span className="text-xs font-medium text-foreground">{field.label}</span>
-                  {field.required ? <span className="text-[11px] uppercase tracking-wide text-muted-foreground">Required</span> : null}
-                </div>
-              ) : null}
-              {field.description && field.type !== 'hidden' ? <p className="mb-2 text-xs text-muted-foreground">{field.description}</p> : null}
-              {renderFieldControl(field, value, (nextValue) => onDraftChange(card, field.id, nextValue), () => onPersistField(card, field.id, value))}
-            </label>
-          );
-        })}
+        {regularFields.map(renderField)}
+        {collapsibleFields.length > 0 && (
+          <CollapsibleFieldGroup
+            fields={collapsibleFields}
+            label="Add CC / BCC"
+          >
+            {(expanded) => expanded ? (
+              <div className="space-y-3">{collapsibleFields.map(renderField)}</div>
+            ) : null}
+          </CollapsibleFieldGroup>
+        )}
       </div>
     </div>
   );
@@ -400,12 +478,14 @@ function EmbeddedCardBody({
       {card.type === 'sync_status' ? <SyncStatusBody card={card} /> : null}
       {card.type === 'worker_dispatch_progress' ? <WorkerDispatchProgressBody card={card} /> : null}
       {card.type === 'first_task_launcher' ? <FirstTaskLauncherBody card={card} onSendPrompt={onSendPrompt} /> : null}
-      {sections.map((section) => {
-        if (section.kind === 'form') {
-          return <FormSection key={section.id} card={card} section={section} onDraftChange={onDraftChange} onPersistField={onPersistField} />;
-        }
-        return <SummarySection key={section.id} section={section} />;
-      })}
+      {sections.map((section) => (
+        <CollapsibleSection key={section.id} section={section}>
+          {section.kind === 'form'
+            ? <FormSection card={card} section={section} onDraftChange={onDraftChange} onPersistField={onPersistField} />
+            : <SummarySection section={section} />
+          }
+        </CollapsibleSection>
+      ))}
     </div>
   );
 }

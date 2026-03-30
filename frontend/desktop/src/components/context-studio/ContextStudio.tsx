@@ -457,10 +457,24 @@ function PinnedItemMini({
   item: ContextStudioPinnedItem;
   onRemove?: (id: string) => void;
 }) {
+  const isEmailAttachment = item.json?.intent === 'send_email';
+  const isSchedule = item.id.startsWith('schedule:');
+  const icon = isEmailAttachment
+    ? <Send className="h-3.5 w-3.5 flex-shrink-0 text-[hsl(var(--chat-accent,27_55%_63%))]" />
+    : isSchedule
+    ? <Timer className="h-3.5 w-3.5 flex-shrink-0 text-[hsl(var(--chat-accent,27_55%_63%))]" />
+    : null;
+
   return (
-    <div className="group relative min-w-[220px] max-w-[260px] rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] px-3 py-2 shadow-[var(--chat-shadow-sm)]">
-      <div className="flex items-start justify-between gap-2">
-        <div className="min-w-0">
+    <div className={cn(
+      "group relative min-w-[180px] max-w-[260px] rounded-xl border bg-[hsl(var(--chat-surface,0_0%_100%))] px-3 py-2 shadow-[var(--chat-shadow-sm)]",
+      isEmailAttachment
+        ? "border-[hsl(var(--chat-accent,27_55%_63%))]/25"
+        : "border-[hsl(var(--chat-border,30_15%_90%))]"
+    )}>
+      <div className="flex items-center gap-2">
+        {icon}
+        <div className="min-w-0 flex-1">
           <p className="truncate text-[12px] font-semibold text-foreground">{item.title}</p>
           {item.subtitle && (
             <p className="truncate text-[11px] font-medium text-[hsl(var(--chat-muted,30_10%_55%))]/60">
@@ -480,6 +494,130 @@ function PinnedItemMini({
           </button>
         )}
       </div>
+    </div>
+  );
+}
+
+function isArtifactPin(json: any): boolean {
+  return Boolean(json && typeof json === 'object' && json.artifactType && json.artifactContent);
+}
+
+function ArtifactPinMini({
+  item,
+  onRemove,
+}: {
+  item: ContextStudioPinnedItem;
+  onRemove?: (id: string) => void;
+}) {
+  const json = item.json || {};
+  const artifactType = String(json.artifactType || '').toLowerCase();
+  const content = String(json.artifactContent || '');
+  const isGrid = artifactType.includes('grid');
+  const isFinance = artifactType.includes('finance');
+  const isMarkdown = artifactType.includes('markdown');
+  const isHtml = artifactType.includes('html');
+  const isEmail = json.intent === 'send_email';
+
+  // Extract preview data based on artifact type
+  let badge = '';
+  const metrics: string[] = [];
+
+  if (isGrid) {
+    badge = json.attachXlsx ? 'XLSX' : 'Grid';
+    try {
+      const parsed = JSON.parse(content);
+      const model = parsed.model || parsed;
+      const rows = model.rows || model.sheets?.[0]?.rows || [];
+      const cols = model.columns || model.sheets?.[0]?.columns || [];
+      metrics.push(`${rows.length} rows`);
+      if (cols.length) metrics.push(`${cols.length} cols`);
+      // Preview first row key value
+      if (rows.length > 0 && typeof rows[0] === 'object') {
+        const firstRow = rows[0];
+        const keys = Object.keys(firstRow).filter((k) => k !== 'row_id' && k !== '__rowId' && k !== 'id');
+        if (keys.length >= 2) {
+          const label = String(firstRow[keys[0]] || '').slice(0, 20);
+          const value = String(firstRow[keys[1]] || '').slice(0, 15);
+          if (label && value) metrics.push(`${label}: ${value}`);
+        }
+      }
+    } catch {
+      metrics.push('Spreadsheet');
+    }
+  } else if (isFinance) {
+    badge = 'Finance';
+    try {
+      const parsed = JSON.parse(content);
+      if (parsed.label) metrics.push(parsed.label);
+      if (parsed.value) metrics.push(String(parsed.value));
+    } catch {
+      // ignore
+    }
+  } else if (isMarkdown) {
+    badge = 'Markdown';
+    const preview = content.replace(/^#+ /gm, '').replace(/[*_`~]/g, '').trim().slice(0, 60);
+    if (preview) metrics.push(preview);
+    const wordCount = content.split(/\s+/).filter(Boolean).length;
+    if (wordCount > 5) metrics.push(`${wordCount} words`);
+  } else if (isHtml) {
+    badge = 'HTML';
+    const textPreview = content.replace(/<[^>]+>/g, '').trim().slice(0, 60);
+    if (textPreview) metrics.push(textPreview);
+  } else {
+    badge = artifactType.split('/').pop()?.replace('+json', '').toUpperCase() || 'Artifact';
+  }
+
+  return (
+    <div className={cn(
+      "group relative min-w-[220px] max-w-[280px] rounded-xl border bg-[hsl(var(--chat-surface,0_0%_100%))] p-3 shadow-[var(--chat-shadow-sm)]",
+      isEmail
+        ? "border-[hsl(var(--chat-accent,27_55%_63%))]/25"
+        : "border-[hsl(var(--chat-border,30_15%_90%))]"
+    )}>
+      {onRemove && (
+        <button
+          type="button"
+          onClick={() => onRemove(item.id)}
+          className="absolute right-2 top-2 opacity-0 group-hover:opacity-100 transition-opacity rounded-md p-1 text-[hsl(var(--chat-muted,30_10%_55%))] hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] hover:text-foreground"
+          aria-label="Remove"
+          title="Remove"
+        >
+          <X className="h-3.5 w-3.5" />
+        </button>
+      )}
+
+      <div className="flex items-center gap-2">
+        <div className={cn(
+          "flex items-center gap-1.5 rounded-lg px-2 py-0.5 text-[11px] font-semibold",
+          isEmail
+            ? "bg-[hsl(var(--chat-accent,27_55%_63%))]/10 text-[hsl(var(--chat-accent,27_55%_63%))]"
+            : isGrid
+            ? "bg-blue-50 text-blue-700"
+            : isFinance
+            ? "bg-emerald-50 text-emerald-700"
+            : "bg-slate-100 text-slate-600"
+        )}>
+          {isEmail ? <Send className="h-3 w-3" /> : isGrid ? <FileText className="h-3 w-3" /> : null}
+          <span>{badge}</span>
+        </div>
+      </div>
+
+      <p className="mt-1.5 truncate text-[12px] font-medium leading-snug text-foreground">
+        {item.title}
+      </p>
+
+      {metrics.length > 0 && (
+        <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+          {metrics.map((m, i) => (
+            <span
+              key={i}
+              className="truncate rounded-md bg-[hsl(var(--chat-bg,30_25%_98%))] px-1.5 py-0.5 text-[10px] text-[hsl(var(--chat-muted,30_10%_55%))]"
+            >
+              {m}
+            </span>
+          ))}
+        </div>
+      )}
     </div>
   );
 }
@@ -1132,6 +1270,8 @@ function ChatInputArea({
               {pinnedItems.map((item) =>
                 !pinnedTrayCollapsed && isContextTaskAttachment(item.json) ? (
                   <TaskCardMini key={item.id} task={item.json} onRemove={onRemovePinnedItem} />
+                ) : !pinnedTrayCollapsed && isArtifactPin(item.json) ? (
+                  <ArtifactPinMini key={item.id} item={item} onRemove={onRemovePinnedItem} />
                 ) : (
                   <PinnedItemMini key={item.id} item={item} onRemove={onRemovePinnedItem} />
                 )
@@ -2097,83 +2237,47 @@ export function ContextStudio({
         }
 
         if (actionId === 'email') {
-          const toEmail = await prompt({
-            title: 'Send Artifact Email',
-            message: 'Enter recipient email',
-            inputLabel: 'To',
-            placeholder: 'name@company.com',
-            confirmText: 'Next',
-            cancelText: 'Cancel',
-          });
-          if (!toEmail) return false;
-          const normalizedEmail = toEmail.trim();
-          const subject = await prompt({
-            title: 'Email subject',
-            inputLabel: 'Subject',
-            defaultValue: artifact.title || 'Stimulir artifact',
-            placeholder: 'Artifact subject',
-            confirmText: 'Send',
-            cancelText: 'Cancel',
-          });
-          if (!subject) return false;
-
-          let res;
-          try {
-            res = await toolMailApi.sendArtifactEmail({
-              business_profile_id: publishBusinessProfileId,
-              to_email: normalizedEmail,
-              subject,
-              artifact_title: artifact.title,
-              artifact_type: artifact.type,
-              artifact_content: artifact.content,
-              artifact_rendered_html: renderSnapshot?.html,
-              artifact_rendered_text: renderSnapshot?.text,
-            });
-          } catch (err: any) {
-            const detail = String(err?.response?.data?.detail || err?.message || '').trim();
-            if (/invalid recipient email/i.test(detail)) {
-              await alert({
-                title: 'Invalid email',
-                message: 'Please enter a valid recipient email address.',
-                confirmText: 'OK',
-              });
-              return false;
-            }
-            throw err;
-          }
-
-          const failure = String(res.error || '').trim();
-          const failureCode = String(res.error_code || '').trim().toLowerCase();
-          if (!res.success) {
-            if (
-              failureCode === 'mail_provider_not_connected' ||
-              /no connected mail provider/i.test(failure)
-            ) {
-              const shouldConnect = await confirm({
-                title: 'Connect Gmail to send email',
-                message: 'No connected mail provider was found for this business profile. Connect Gmail now?',
-                confirmText: 'Connect Gmail',
-                cancelText: 'Cancel',
-              });
-              if (!shouldConnect) return false;
-
-              const oauth = await toolMailApi.startOAuth({
-                provider: 'gmail',
-                business_profile_id: publishBusinessProfileId,
-                referrer_url: window.location.href,
-              });
-              const oauthUrl = String(oauth.authorization_url || oauth.auth_url || '').trim();
-              if (!oauthUrl) {
-                throw new Error('Unable to start Gmail OAuth flow');
-              }
-              const returnTo = `${window.location.pathname}${window.location.search}${window.location.hash}`;
-              storeReturnTo(returnTo);
-              window.location.assign(oauthUrl);
-              return false;
-            }
-            throw new Error(failure || 'Unable to send artifact email');
-          }
-          addToast(`Stimulir emailed "${normalizedEmail}"`, 'success');
+          // Pin the artifact as context and seed the input with a send prompt.
+          // The LLM activates the send_via_email skill and produces a tool_intent
+          // which renders as an ext-app confirmation card with editable fields.
+          const pinId = `artifact-email:${artifact.id}`;
+          const isGrid = artifact.type === 'application/vnd.stimulir.grid+json';
+          const artifactJson = {
+            artifactId: artifact.id,
+            artifactTitle: artifact.title,
+            artifactType: artifact.type,
+            artifactContent: artifact.content,
+            intent: 'send_email',
+            attachXlsx: isGrid,
+          };
+          // Pin the visual item in the tray
+          setRuntimePinnedItems((prev) => [
+            {
+              id: pinId,
+              title: artifact.title || 'Artifact',
+              subtitle: isGrid ? 'Spreadsheet attachment' : artifact.type.split('/').pop()?.replace('+json', '') || 'artifact',
+              json: artifactJson,
+            },
+            ...prev.filter((item) => item.id !== pinId),
+          ]);
+          // CRITICAL: Also pin the ChatAttachment so the LLM receives the artifact data
+          setRuntimePinnedAttachments((prev) => [
+            {
+              id: pinId,
+              type: 'artifact_email',
+              name: artifact.title || 'Artifact for email',
+              content: JSON.stringify(artifactJson),
+              metadata: {
+                artifactTitle: artifact.title,
+                artifactType: artifact.type,
+                intent: 'send_email',
+                attachXlsx: isGrid,
+              },
+            },
+            ...prev.filter((att) => att.id !== pinId),
+          ]);
+          setInput(`Send "${artifact.title || 'this artifact'}" via email to `);
+          addToast('Artifact pinned — type the recipient email and send', 'success', 2500);
           return true;
         }
 
@@ -2425,7 +2529,7 @@ export function ContextStudio({
         setRuntimePinnedAttachments((prev) => prev.filter((att) => att.id !== id));
         return;
       }
-      if (id.startsWith(TOOL_PIN_PREFIX)) {
+      if (id.startsWith(TOOL_PIN_PREFIX) || id.startsWith('artifact-email:')) {
         setRuntimePinnedItems((prev) => prev.filter((item) => item.id !== id));
         setRuntimePinnedAttachments((prev) => prev.filter((att) => att.id !== id));
         return;

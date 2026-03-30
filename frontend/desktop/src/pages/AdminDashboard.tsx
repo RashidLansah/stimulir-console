@@ -92,7 +92,7 @@ interface BusinessIntegration {
   tenant_name: string | null;
   last_sync_at: string | null;
 }
-const ACCOUNTING_PROVIDER_SET = new Set(['xero', 'quickbooks', 'free_agent', 'truelayer']);
+const ACCOUNTING_PROVIDER_SET = new Set(['xero', 'quickbooks', 'free_agent', 'truelayer', 'plaid']);
 const COMMUNICATION_PROVIDER_SET = new Set(['slack', 'teams', 'telegram', 'whatsapp', 'discord']);
 
 interface BusinessSummary {
@@ -334,6 +334,7 @@ const PROVIDER_LABELS: Record<string, string> = {
   quickbooks: 'QuickBooks',
   free_agent: 'FreeAgent',
   truelayer: 'TrueLayer',
+  plaid: 'Plaid',
   attio: 'Attio',
   stripe: 'Stripe',
   gmail: 'Gmail',
@@ -353,6 +354,7 @@ const PROVIDER_ORDER = [
   'quickbooks',
   'free_agent',
   'truelayer',
+  'plaid',
   'attio',
   'stripe',
   'gmail',
@@ -367,6 +369,7 @@ const PLATFORM_PROVIDER_DEFAULTS: Record<string, { enabled: boolean; is_preview:
   quickbooks: { enabled: true, is_preview: true, superadmin_only: false },
   free_agent: { enabled: true, is_preview: true, superadmin_only: false },
   truelayer: { enabled: true, is_preview: false, superadmin_only: false },
+  plaid: { enabled: true, is_preview: false, superadmin_only: false },
   attio: { enabled: true, is_preview: false, superadmin_only: false },
   stripe: { enabled: true, is_preview: true, superadmin_only: false },
   gmail: { enabled: true, is_preview: false, superadmin_only: false },
@@ -904,19 +907,6 @@ export function AdminDashboard() {
       fetchWorkerOverview();
     }
   }, [activeTab]);
-
-  const handleImpersonate = async (biz: BusinessSummary) => {
-    if (!biz.owner_email) {
-      addToast('Cannot impersonate: No owner found for this business', 'warning');
-      return;
-    }
-
-    addToast(`Entering 'View As' mode for ${biz.name}...`, 'info');
-    // For now, we'll just navigate to the business view
-    // In a real system, we would swap the active profile and user session
-    localStorage.setItem('stimulir_active_profile_id', biz.id);
-    navigate('/', { replace: true });
-  };
 
   const handleAdminResync = async (biz: BusinessSummary) => {
     if (!getAdminActiveIntegrations(biz).some((item) => ACCOUNTING_PROVIDER_SET.has(item.provider))) return;
@@ -2364,7 +2354,12 @@ export function AdminDashboard() {
             {/* Business Management Table */}
             <div className="bg-card border border-border rounded-2xl overflow-hidden shadow-sm">
               <div className="px-6 py-5 border-b border-border flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                <h2 className="text-lg font-bold">Platform Businesses</h2>
+                <div>
+                  <h2 className="text-lg font-bold">Platform Businesses</h2>
+                  <p className="mt-1 text-xs text-muted-foreground">
+                    User impersonation is managed from Console Users. Business-level impersonation is disabled.
+                  </p>
+                </div>
                 <div className="relative w-full sm:w-80">
                   <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
                   <input
@@ -2454,13 +2449,6 @@ export function AdminDashboard() {
                         </td>
                         <td className="px-6 py-4 text-right">
                           <div className="flex justify-end gap-2">
-                            <button
-                              onClick={() => handleImpersonate(biz)}
-                              className="flex items-center gap-1.5 px-3 py-1.5 bg-primary/10 text-primary hover:bg-primary hover:text-primary-foreground rounded-lg text-xs font-bold transition-all"
-                            >
-                              <Eye className="w-3.5 h-3.5" />
-                              Impersonate
-                            </button>
                             <button
                               onClick={() => setSelectedBusiness(biz)}
                               className={cn(
@@ -3444,12 +3432,6 @@ export function AdminDashboard() {
                         <p className="text-xs text-muted-foreground">Owner</p>
                         <p className="text-sm font-medium">{selectedBusiness.owner_email || 'N/A'}</p>
                       </div>
-                      <button
-                        onClick={() => handleImpersonate(selectedBusiness)}
-                        className="ml-auto px-3 py-1 text-xs font-semibold rounded-full bg-primary/10 text-primary hover:bg-primary/20"
-                      >
-                        Impersonate
-                      </button>
                     </div>
                     <div className="flex items-center gap-3 p-3 bg-secondary/30 rounded-lg">
                       <Users className="w-4 h-4 text-muted-foreground" />

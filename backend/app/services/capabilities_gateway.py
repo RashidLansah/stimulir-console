@@ -1338,6 +1338,35 @@ CAPABILITY_REGISTRY: dict[str, CapabilityDefinition] = {
         input_schema=_object_schema({"schedule_id": {"type": "string"}}, required=("schedule_id",)),
         output_schema=_object_schema({"deleted": {"type": "boolean"}}),
     ),
+    # ── Email artifact capabilities ──────────────────────────────────────
+    "send_via_email": CapabilityDefinition(
+        key="send_via_email",
+        kind="action",
+        title="Send artifact via email",
+        description="Send the current artifact as an email with optional XLSX attachment. Supports To, CC, BCC, template selection, and sender identity.",
+        domains=("finance_ops", "growth_ops", "engineering_ops"),
+        mutates=True,
+        requires_confirmation=True,
+        audit_level="high",
+        ext_app_supported=True,
+        input_schema=_object_schema(
+            {
+                "to_email": {"type": "string"},
+                "cc": {"type": "string"},
+                "bcc": {"type": "string"},
+                "subject": {"type": "string"},
+                "body": {"type": "string"},
+                "template_id": {"type": "string", "enum": ["formal_report", "internal_update", "client_deliverable", "brief_summary"]},
+                "sender_identity": {"type": "string", "enum": ["gmail", "stimulir"]},
+                "attach_xlsx": {"type": "boolean"},
+                "artifact_title": {"type": "string"},
+                "artifact_type": {"type": "string"},
+                "artifact_content": {"type": "string"},
+            },
+            required=("to_email", "subject"),
+        ),
+        output_schema=_object_schema({"success": {"type": "boolean"}, "provider": {"type": "string"}}),
+    ),
 }
 
 
@@ -1508,6 +1537,13 @@ def _confirmation_copy(definition: CapabilityDefinition, args: dict[str, Any]) -
         if task_id:
             return (f"{action_verb} task", f"{action_verb} task {task_id[:8]}… — confirm to proceed.")
         return (f"{action_verb} task", f"{action_verb} requires confirmation.")
+    if definition.key == "send_via_email":
+        to = str(args.get("to_email") or "").strip() or "recipient"
+        title = str(args.get("artifact_title") or args.get("subject") or "artifact").strip()[:60]
+        return (
+            f"Send '{title}' via email",
+            f"Review the email details below before sending to {to}.",
+        )
     if definition.key == "create_schedule":
         desc = str(args.get("description") or args.get("prompt") or "").strip()[:80]
         cron = str(args.get("cron_expression") or "").strip()
@@ -1961,6 +1997,90 @@ def _pending_confirmation_card(
             sections.append({"id": "schedule-detail", "title": "Schedule detail", "kind": "summary", "items": summary_items})
         card["sections"] = sections
         card["subtitle"] = prompt[:80] if prompt else "Recurring schedule"
+
+    # Add email artifact sections for send_via_email cards
+    if capability_key == "send_via_email" and args:
+        to_email = str(args.get("to_email") or "").strip()
+        cc = str(args.get("cc") or "").strip()
+        bcc = str(args.get("bcc") or "").strip()
+        subject = str(args.get("subject") or args.get("artifact_title") or "").strip()
+        body = str(args.get("body") or "").strip()
+        sender_identity = str(args.get("sender_identity") or "gmail").strip()
+        artifact_title = str(args.get("artifact_title") or "Untitled").strip()
+        artifact_type = str(args.get("artifact_type") or "").strip()
+        is_grid = "grid" in artifact_type.lower()
+        attach_xlsx = bool(args.get("attach_xlsx", is_grid))
+
+        is_markdown = "markdown" in artifact_type.lower()
+        is_html_type = artifact_type.lower() in ("text/html",)
+
+        # Determine attachment description
+        if is_grid:
+            attach_file = f"{artifact_title}.xlsx"
+        elif is_markdown or is_html_type:
+            # Markdown/HTML are formatted into the email body, not attached as files
+            attach_file = None
+        else:
+            attach_file = None
+
+        # Recipients section — To always visible, CC/BCC collapsible underneath
+        recipient_fields: list[dict[str, Any]] = [
+            {"id": "to_email", "type": "text", "label": "To", "value": to_email, "required": True, "placeholder": "recipient@company.com"},
+            {"id": "cc", "type": "text", "label": "CC", "value": cc, "required": False, "placeholder": "cc1@example.com, cc2@example.com", "collapsible": True, "collapsedByDefault": not bool(cc)},
+            {"id": "bcc", "type": "text", "label": "BCC", "value": bcc, "required": False, "placeholder": "bcc@example.com", "collapsible": True, "collapsedByDefault": not bool(bcc)},
+        ]
+
+        sections: list[dict[str, Any]] = [
+            {
+                "id": "email-recipients",
+                "title": "Recipients",
+                "kind": "form",
+                "fields": recipient_fields,
+            },
+        ]
+
+        sections.append({
+            "id": "email-compose",
+            "title": "Compose",
+            "kind": "form",
+            "fields": [
+                {"id": "subject", "type": "text", "label": "Subject", "value": subject, "required": True},
+                {"id": "body", "type": "textarea", "label": "Body", "value": body, "placeholder": "Email message..."},
+                {
+                    "id": "sender_identity",
+                    "type": "select",
+                    "label": "Send from",
+                    "value": sender_identity,
+                    "options": [
+                        {"value": "gmail", "label": "Gmail (connected account)"},
+                        {"value": "stimulir", "label": "Stimulir (on behalf)"},
+                    ],
+                },
+            ],
+        })
+
+        # Attachment section — form with toggle so user can opt out
+        attachment_fields: list[dict[str, Any]] = [
+            {
+                "id": "attach_xlsx",
+                "type": "select",
+                "label": "Include attachment",
+                "value": "true" if (is_grid and attach_xlsx) else "false",
+                "options": [
+                    {"value": "true", "label": f"Attach {attach_file or 'file'}" if attach_file else "Yes"},
+                    {"value": "false", "label": "No attachment — email body only"},
+                ],
+            },
+        ]
+        sections.append({
+            "id": "email-attachment",
+            "title": f"Attachment — {artifact_title}",
+            "kind": "form",
+            "fields": attachment_fields,
+        })
+
+        card["sections"] = sections
+        card["subtitle"] = f"To: {to_email}" if to_email else "Compose email"
 
     return card
 
@@ -5053,6 +5173,177 @@ async def _handle_delete_schedule(
     return {"success": True, "data": {"deleted": True}}
 
 
+# ── Email artifact capability handler ────────────────────────────────────────
+
+
+def _parse_email_list(raw: str) -> list[str]:
+    """Split comma/semicolon-separated emails and validate each."""
+    import re as _re
+    _email_re = _re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
+    if not raw:
+        return []
+    parts = _re.split(r'[,;\s]+', raw.strip())
+    return [p.strip() for p in parts if p.strip() and _email_re.match(p.strip())]
+
+
+async def _handle_send_via_email(
+    *,
+    db: AsyncSession,
+    request: Any,
+    current_user: dict[str, Any] | None = None,
+    scope: dict[str, Any],
+    args: dict[str, Any],
+    authorized_scope: BusinessScope | None,
+    invocation: "CapabilityInvocation | None" = None,
+    **_: Any,
+) -> dict[str, Any]:
+    """Send an artifact via email with optional XLSX attachment."""
+    import base64
+    import html as _html
+
+    tenant_scope = _require_authorized_scope(authorized_scope, "send_via_email")
+    bp_id = str(tenant_scope.business_profile_id)
+    user_id = str((current_user or {}).get("id") or "")
+
+    # Draft overrides from ext-app card edits
+    draft = args.get("draftValues") or {}
+    to_email = str(draft.get("to_email") or args.get("to_email") or "").strip()
+    cc_raw = str(draft.get("cc") or args.get("cc") or "").strip()
+    bcc_raw = str(draft.get("bcc") or args.get("bcc") or "").strip()
+    subject = str(draft.get("subject") or args.get("subject") or "").strip()[:240]
+    body_html = str(draft.get("body") or args.get("body") or "").strip()
+    sender_identity = str(draft.get("sender_identity") or args.get("sender_identity") or "gmail").strip().lower()
+    _attach_raw = draft.get("attach_xlsx") if "attach_xlsx" in draft else args.get("attach_xlsx", False)
+    attach_xlsx = str(_attach_raw).strip().lower() not in ("false", "0", "no", "none", "")
+    artifact_title = str(args.get("artifact_title") or "Export").strip()
+    artifact_type = str(args.get("artifact_type") or "text/markdown").strip()
+    artifact_content = str(args.get("artifact_content") or "").strip()
+
+    # Validate recipients
+    if not to_email:
+        return {"success": False, "error": "Recipient email (To) is required."}
+    to_list = _parse_email_list(to_email)
+    if not to_list:
+        return {"success": False, "error": f"Invalid recipient email: {to_email}"}
+    cc_list = _parse_email_list(cc_raw)
+    bcc_list = _parse_email_list(bcc_raw)
+
+    if not subject:
+        subject = artifact_title or "Stimulir artifact"
+
+    # Build email HTML body
+    if body_html and not body_html.strip().startswith("<"):
+        # Plain text body — wrap in HTML paragraphs
+        body_html = "".join(f"<p>{_html.escape(line)}</p>" for line in body_html.split("\n") if line.strip())
+
+    wrapped_html = (
+        '<!doctype html><html><body style="margin:0;padding:24px;background:#f7f4ef;'
+        'font-family:system-ui,-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;color:#111827;">'
+        f'<h2 style="margin:0 0 12px;">{_html.escape(subject)}</h2>'
+        f'{body_html}'
+        '</body></html>'
+    )
+
+    # Build text fallback
+    import re as _re
+    text_body = _re.sub(r'<[^>]+>', '', body_html or "").strip() or subject
+
+    # Build XLSX attachment if requested
+    attachments: list[dict[str, str]] = []
+    if attach_xlsx and "grid" in artifact_type.lower() and artifact_content:
+        try:
+            from app.services.grid_to_xlsx import grid_artifact_to_xlsx
+            filename, xlsx_bytes = grid_artifact_to_xlsx(artifact_content, artifact_title)
+            attachments.append({
+                "filename": filename,
+                "content_type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                "content_base64": base64.b64encode(xlsx_bytes).decode("ascii"),
+            })
+        except Exception as exc:
+            logger.warning("XLSX conversion failed for send_via_email: %s", exc)
+
+    # Resolve sender / provider
+    provider = "auto"
+    if sender_identity == "gmail":
+        try:
+            from app.api.v1.tool_mail import _mailcli_get, _normalize_mail_status
+            gmail_status = await _mailcli_get(
+                "/internal/oauth/gmail/status",
+                params={"business_profile_id": bp_id, "user_id": user_id, "ownership_scope": "user"},
+            )
+            if _normalize_mail_status(gmail_status.get("status")) == "connected":
+                provider = "gmail"
+            else:
+                provider = "auto"
+        except Exception:
+            provider = "auto"
+
+    # Send via mailcli
+    try:
+        from app.api.v1.tool_mail import _mailcli_post
+        await _mailcli_post(
+            "/internal/mail/send",
+            json_body={
+                "business_profile_id": bp_id,
+                "user_id": user_id,
+                "ownership_scope": "user",
+                "to_email": to_list[0],
+                "cc": cc_list if cc_list else None,
+                "bcc": bcc_list if bcc_list else None,
+                "subject": subject,
+                "text": text_body,
+                "html": wrapped_html,
+                "provider": provider,
+                "attachments": attachments if attachments else None,
+            },
+        )
+    except Exception as exc:
+        logger.error("send_via_email mailcli call failed: %s", exc)
+        error_str = str(exc)[:200]
+        inv_id = str(invocation.id) if invocation else ""
+        is_no_provider = "no connected mail provider" in error_str.lower() or "404" in error_str
+        return {
+            "success": False,
+            "error": "No connected email provider. Connect Gmail in Integrations to send emails." if is_no_provider else f"Failed to send email: {error_str}",
+            "cards": [{
+                "invocationId": inv_id,
+                "cardId": f"email-error:{inv_id}",
+                "type": "sync_status",
+                "status": "failed",
+                "title": "Email not sent — no mail provider connected" if is_no_provider else "Email failed",
+                "subtitle": "Connect Gmail in Settings > Integrations to enable email sending" if is_no_provider else error_str[:80],
+                "payload": {"error": error_str, "needsMailConnect": is_no_provider},
+            }],
+        }
+
+    inv_id = str(invocation.id) if invocation else ""
+    return {
+        "success": True,
+        "data": {
+            "provider": provider,
+            "to": to_list[0],
+            "cc": cc_list,
+            "bcc": bcc_list,
+            "subject": subject,
+            "has_attachment": bool(attachments),
+        },
+        "cards": [{
+            "invocationId": inv_id,
+            "cardId": f"email-sent:{inv_id}",
+            "type": "sync_status",
+            "status": "complete",
+            "title": f"Email sent to {to_list[0]}",
+            "subtitle": subject[:80],
+            "payload": {
+                "provider": provider,
+                "to": to_list[0],
+                "cc": cc_list,
+                "attachment": attachments[0]["filename"] if attachments else None,
+            },
+        }],
+    }
+
+
 CAPABILITY_HANDLERS: dict[str, CapabilityHandler] = {
     "list_tasks": _handle_list_tasks,
     "get_task": _handle_get_task,
@@ -5126,6 +5417,7 @@ CAPABILITY_HANDLERS: dict[str, CapabilityHandler] = {
     "list_schedules": _handle_list_schedules,
     "update_schedule": _handle_update_schedule,
     "delete_schedule": _handle_delete_schedule,
+    "send_via_email": _handle_send_via_email,
 }
 
 

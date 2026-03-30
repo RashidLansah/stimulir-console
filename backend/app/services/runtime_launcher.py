@@ -73,6 +73,7 @@ class RuntimeTasks:
     ops_outbox_task: Optional[asyncio.Task] = None
     truelayer_sync_task: Optional[asyncio.Task] = None
     truelayer_consent_reminder_task: Optional[asyncio.Task] = None
+    plaid_sync_task: Optional[asyncio.Task] = None
 
     def iter_tasks(self):
         for task in (
@@ -93,6 +94,7 @@ class RuntimeTasks:
             self.ops_outbox_task,
             self.truelayer_sync_task,
             self.truelayer_consent_reminder_task,
+            self.plaid_sync_task,
         ):
             if task:
                 yield task
@@ -286,6 +288,12 @@ async def start_runtime_tasks(app_role: str) -> RuntimeTasks:
 
         tasks.truelayer_consent_reminder_task = asyncio.create_task(run_truelayer_consent_loop())
         logger.info("Started TrueLayer consent reminder scheduler")
+
+    if run_scheduler and getattr(settings, "PLAID_SYNC_SCHEDULER_ENABLED", False):
+        from app.services.plaid_sync_scheduler import run_loop as run_plaid_sync_loop
+
+        tasks.plaid_sync_task = asyncio.create_task(run_plaid_sync_loop())
+        logger.info("Started Plaid sync scheduler")
 
     return tasks
 

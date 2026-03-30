@@ -6,6 +6,7 @@ import { useBusiness } from '@/lib/business-context';
 import { isChatFirstOnboardingEnabled } from '@/lib/flags';
 import { getDefaultOpsDomain, resolveAppAccessPhase } from '@/lib/onboarding';
 import { resolveLastOpsLaunchPath } from '@/lib/ops/routing';
+import { RequireMFA } from '@/components/auth/RequireMFA';
 
 function AuthGateFallback() {
   return (
@@ -87,5 +88,5 @@ export function RequireAuth({ children }: { children: ReactNode }) {
     return <Navigate to="/signup/plan" state={{ from: location }} replace />;
   }
 
-  return children;
+  return <RequireMFA>{children}</RequireMFA>;
 }

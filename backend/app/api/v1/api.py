@@ -29,6 +29,8 @@ from app.api.v1 import (
     notification_endpoints,
     notification_preferences,
     notifications,
+    plaid_routes,
+    plaid_webhooks,
     sessions,
     tasks,
     users,
@@ -54,7 +56,9 @@ api_router.include_router(admin.router, prefix="/admin", tags=["admin"])
 api_router.include_router(skills.router, prefix="/admin/skills-manager", tags=["skills"])
 api_router.include_router(context.router, prefix="/context", tags=["context"])
 api_router.include_router(integrations.router, prefix="/integrations", tags=["integrations"])
+api_router.include_router(plaid_routes.router, prefix="/integrations/plaid", tags=["plaid"])
 api_router.include_router(webhooks.router, prefix="/webhooks", tags=["webhooks"])
+api_router.include_router(plaid_webhooks.router, prefix="/webhooks", tags=["plaid-webhooks"])
 api_router.include_router(worker.router, prefix="/worker", tags=["worker"])
 api_router.include_router(browser_context.router, prefix="/browser-context", tags=["browser-context"])
 api_router.include_router(notifications.router, prefix="/notifications", tags=["notifications"])

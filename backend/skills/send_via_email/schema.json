@@ -1,0 +1,25 @@
+{
+  "id": "send_via_email",
+  "name": "Send via Email",
+  "domain": "",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "email this", "send this via email", "send via email",
+    "email the report", "email the artifact", "email this to",
+    "send this report to", "send this by email",
+    "mail this", "forward this by email",
+    "email the spreadsheet", "email the dashboard",
+    "email the P&L", "send the balance sheet by email",
+    "email it to", "send to their email",
+    "share via email", "share by email",
+    "sending to", "send to",
+    "send_email", "intent send_email",
+    "sending the", "send the dashboard to",
+    "send the report to", "send the spreadsheet to",
+    "send it to", "send this to"
+  ],
+  "output_format": "tool_intents",
+  "requires_data": ["current_artifact", "business_profile"],
+  "context_vars": {},
+  "inline": false
+}

@@ -24,6 +24,8 @@ import {
   type CommunicationProvider,
 } from '@/lib/integrations/communication';
 import { StimulirLogo } from '@/components/brand/StimulirLogo';
+import { usePlaidConnect } from '@/hooks/usePlaidConnect';
+import { MFASetup } from '@/components/auth/MFASetup';
 import {
   X,
   Save,
@@ -196,6 +198,7 @@ interface ProfileFormState {
   vendor_patterns: Record<string, string | object>;
   approval_workflows: {
     threshold?: number;
+    requires_mfa?: boolean;
     requires_approval?: boolean;
     approvers?: string[];
     auto_approve_categories?: string[];
@@ -224,9 +227,12 @@ function buildProfileFormState(profile?: BusinessProfile | null): ProfileFormSta
     industry: profile?.industry || '',
     metadata: sortJsonValue(profile?.metadata || { size: '', location: '' }),
     vendor_patterns: sortJsonValue(profile?.vendor_patterns || {}),
-    approval_workflows: sortJsonValue(
-      profile?.approval_workflows || { threshold: 1000, requires_approval: true }
-    ),
+    approval_workflows: sortJsonValue({
+      threshold: 1000,
+      requires_mfa: false,
+      requires_approval: true,
+      ...(profile?.approval_workflows || {}),
+    }),
   };
 }
 
@@ -304,6 +310,7 @@ const ACCOUNTING_PROVIDER_META: Record<string, { blurb: string }> = {
   quickbooks: { blurb: 'Banking, bills and invoices' },
   free_agent: { blurb: 'Transactions, bills and expenses' },
   truelayer: { blurb: 'Open banking bank feeds and consented account access' },
+  plaid: { blurb: 'Open banking via Plaid Link' },
 };
 
 const TRUELAYER_SYNC_OPTIONS = [
@@ -636,6 +643,12 @@ export function BusinessProfileEditor({
   const [updatingSyncIntegrationId, setUpdatingSyncIntegrationId] = useState<string | null>(null);
   const [syncingLinear, setSyncingLinear] = useState(false);
   const [connecting, setConnecting] = useState(false);
+  const plaidConnect = usePlaidConnect({
+    onSuccess: () => {
+      fetchIntegrationData();
+      addToast('Plaid bank account connected', 'success');
+    },
+  });
   const [connectingBusinessOpsProvider, setConnectingBusinessOpsProvider] = useState<BusinessOpsProvider | null>(null);
   const [connectingMailProvider, setConnectingMailProvider] = useState<MailProvider | null>(null);
   const [mailStatuses, setMailStatuses] = useState<Record<MailProvider, MailOAuthStatus>>({
@@ -1802,8 +1815,17 @@ export function BusinessProfileEditor({
     if (!profile) return;
 
     const isTrueLayer = provider.key === 'truelayer' || (provider.source ?? 'accountingcli') === 'truelayer';
+    const isPlaid = provider.key === 'plaid' || (provider.source ?? 'accountingcli') === 'plaid';
+    const isBanking = isTrueLayer || isPlaid;
+
+    // Plaid uses embedded Link widget, not OAuth redirect
+    if (isPlaid) {
+      plaidConnect.initiate();
+      return;
+    }
+
     if (
-      !isTrueLayer &&
+      !isBanking &&
       activeExternalAccountingProvider &&
       activeExternalAccountingProvider.key !== provider.key
     ) {
@@ -3053,7 +3075,8 @@ export function BusinessProfileEditor({
 
   const bankProviders = providers.filter((provider) => {
     const source = provider.source ?? 'accountingcli';
-    return provider.key === 'truelayer' || source === 'truelayer';
+    return provider.key === 'truelayer' || source === 'truelayer'
+      || provider.key === 'plaid' || source === 'plaid';
   });
 
   const mcpProviderItems = useMemo(
@@ -3589,11 +3612,14 @@ export function BusinessProfileEditor({
     const isPreview = Boolean(provider.is_preview);
     const superadminOnly = Boolean(provider.superadmin_only);
     const canUseProvider = !superadminOnly || isOverlord;
-    const providerEnabled = Boolean(provider.available) && canUseProvider;
+    const platformEnabled = provider.platform_enabled ?? true;
+    const providerEnabled = platformEnabled && canUseProvider;
     const providerSource = provider.source ?? 'accountingcli';
     const isTrueLayer = provider.key === 'truelayer';
+    const isPlaid = provider.key === 'plaid';
+    const isBanking = isTrueLayer || isPlaid;
     const ownershipScope =
-      provider.ownership_scope ?? (isTrueLayer ? 'business' : 'user');
+      provider.ownership_scope ?? (isBanking ? 'business' : 'user');
     const allProviderIntegrations = getVisibleProviderIntegrations(provider.key);
     const providerIntegrations = getCurrentUserProviderIntegrations(provider.key, ownershipScope);
     const providerIntegration = getCurrentUserProviderIntegration(provider.key, ownershipScope);
@@ -3602,9 +3628,9 @@ export function BusinessProfileEditor({
     const visibleProviderIntegrationCount = allProviderIntegrations.length;
     const isCurrent = providerIntegrations.length > 0;
     const ledgerConnected = Boolean(ledgerOverview?.connection?.enabled);
-    const ledgerLocksProvider = ledgerConnected && !isTrueLayer;
+    const ledgerLocksProvider = ledgerConnected && !isBanking;
     const lockedByActiveAccountingProvider =
-      !isTrueLayer &&
+      !isBanking &&
       !isCurrent &&
       Boolean(activeExternalAccountingProvider && activeExternalAccountingProvider.key !== provider.key);
     const status = ledgerLocksProvider && !providerIntegration
@@ -3681,7 +3707,7 @@ export function BusinessProfileEditor({
                 alt={provider.display_name}
                 className={cn(
                   "h-7 w-7",
-                  !provider.available && !isCurrent && !isPreview && "grayscale"
+                  !providerEnabled && !isCurrent && !isPreview && "grayscale"
                 )}
               />
             ) : (
@@ -3842,14 +3868,14 @@ export function BusinessProfileEditor({
         <div className="mt-3 grid grid-cols-1 gap-2 sm:flex sm:justify-end">
           {isCurrent ? (
             <>
-              {isTrueLayer ? (
+              {isBanking ? (
                 <button
                   type="button"
                   onClick={() => handleConnect(provider)}
-                  disabled={connecting}
+                  disabled={connecting || plaidConnect.isProcessing}
                   className="w-full sm:w-auto px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-50"
                 >
-                  {connecting
+                  {(connecting || plaidConnect.isProcessing)
                     ? (providerIntegration?.status === 'expired' ? 'Reconnecting...' : 'Connecting...')
                     : (providerIntegration?.status === 'expired' ? 'Reconnect bank' : 'Add bank')}
                 </button>
@@ -3893,7 +3919,7 @@ export function BusinessProfileEditor({
               disabled={connecting}
               className="w-full sm:w-auto px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-50"
             >
-              {connecting ? 'Connecting...' : (isTrueLayer ? 'Add bank' : 'Connect')}
+              {(connecting || plaidConnect.isProcessing) ? 'Connecting...' : (isBanking ? 'Add bank' : 'Connect')}
             </button>
           ) : (
             <button
@@ -3907,7 +3933,7 @@ export function BusinessProfileEditor({
                   ? `Using ${activeExternalAccountingProvider?.display_name || 'another provider'}`
                 : superadminOnly && !isOverlord
                 ? 'Superadmin only'
-                : provider.available
+                : providerEnabled
                   ? 'Connect'
                   : 'Disabled'}
             </button>
@@ -5341,6 +5367,37 @@ export function BusinessProfileEditor({
                 </p>
 
                 <div className="space-y-4">
+                  <div className="flex items-center justify-between p-4 bg-secondary/50 rounded-lg">
+                    <div>
+                      <p className="font-medium">Require MFA</p>
+                      <p className="text-sm text-muted-foreground">Require multi-factor authentication for users accessing this workspace</p>
+                    </div>
+                    <button
+                      onClick={() => setFormData(prev => ({
+                        ...prev,
+                        approval_workflows: {
+                          ...prev.approval_workflows,
+                          requires_mfa: !prev.approval_workflows.requires_mfa,
+                        },
+                      }))}
+                      className={cn(
+                        "w-12 h-7 rounded-full transition-colors relative",
+                        formData.approval_workflows.requires_mfa ? "bg-primary" : "bg-secondary"
+                      )}
+                    >
+                      <div className={cn(
+                        "absolute top-1 w-5 h-5 bg-white rounded-full shadow transition-transform",
+                        formData.approval_workflows.requires_mfa ? "translate-x-6" : "translate-x-1"
+                      )} />
+                    </button>
+                  </div>
+
+                  {formData.approval_workflows.requires_mfa && (
+                    <div className="ml-1">
+                      <MFASetup />
+                    </div>
+                  )}
+
                   <div className="flex items-center justify-between p-4 bg-secondary/50 rounded-lg">
                     <div>
                       <p className="font-medium">Require Approval</p>
