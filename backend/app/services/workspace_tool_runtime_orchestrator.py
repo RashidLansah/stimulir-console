@@ -1009,6 +1009,7 @@ class WorkspaceToolRuntimeOrchestrator:
 
         router = get_inference_router()
         llm = get_growth_llm()
+        stream_started_at = time.monotonic()
         if not llm.is_configured():
             yield self._sse({
                 "type": "error",
@@ -1115,6 +1116,18 @@ class WorkspaceToolRuntimeOrchestrator:
 
             # If no tool calls, the model is done -- emit final content and return
             if not tool_calls:
+                # Track skill feedback: no tool_intent produced despite skill activation
+                _skill_exec_id = (context or {}).get("_skill_execution_id")
+                if _skill_exec_id and db:
+                    try:
+                        from app.services.skill_feedback import update_skill_execution_outcome
+                        await update_skill_execution_outcome(
+                            db, execution_id=__import__("uuid").UUID(_skill_exec_id),
+                            outcome="no_tool_intent",
+                            execution_time_ms=int((time.monotonic() - stream_started_at) * 1000),
+                        )
+                    except Exception:
+                        pass
                 if text_content:
                     final_content, recovered_artifacts = self._finalize_stream_content(text_content)
                     if recovered_artifacts:
@@ -1214,6 +1227,21 @@ class WorkspaceToolRuntimeOrchestrator:
 
                     tool_result_content = json.dumps(result) if isinstance(result, dict) else str(result)
                     tool_success = bool(result.get("success")) if isinstance(result, dict) else True
+
+                    # Track skill feedback: tool_intent produced and executed
+                    _skill_exec_id = (context or {}).get("_skill_execution_id")
+                    if _skill_exec_id and db:
+                        try:
+                            from app.services.skill_feedback import update_skill_execution_outcome
+                            await update_skill_execution_outcome(
+                                db,
+                                execution_id=__import__("uuid").UUID(_skill_exec_id),
+                                outcome="completed" if tool_success else "failed",
+                                capability_keys=[capability_key],
+                                invocation_id=invocation.id if invocation else None,
+                            )
+                        except Exception:
+                            pass
 
                     yield self._sse({
                         "type": "tool_result",

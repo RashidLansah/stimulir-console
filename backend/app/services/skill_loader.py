@@ -86,6 +86,25 @@ class SkillDefinition:
 
 _skill_cache: dict[str, SkillDefinition] = {}
 _cache_loaded = False
+# Utility scores from the feedback loop (skill_id -> 0.0-1.0)
+# Updated periodically by the skill_evolution_worker
+_skill_utility_scores: dict[str, float] = {}
+
+
+async def refresh_utility_scores() -> dict[str, float]:
+    """Refresh skill utility scores from the database. Called by the evolution worker."""
+    global _skill_utility_scores
+    try:
+        from app.core.database import get_async_session
+        from app.services.skill_feedback import compute_skill_metrics
+        async with get_async_session() as db:
+            metrics = await compute_skill_metrics(db, since_days=30)
+            for skill_id, m in metrics.items():
+                _skill_utility_scores[skill_id] = m.get("success_rate", 0.5)
+        logger.info("[skill-utility] Refreshed scores for %d skills", len(_skill_utility_scores))
+    except Exception as exc:
+        logger.debug("[skill-utility] Refresh failed: %s", exc)
+    return _skill_utility_scores
 
 
 def _load_all_skills() -> dict[str, SkillDefinition]:
@@ -378,14 +397,18 @@ async def match_skill(
 
     for skill in skills.values():
         score = skill.matches_intent(user_message, domain)
-        if score > best_score and score >= threshold:
-            best_score = score
-            best_skill = skill
+        if score >= threshold:
+            # Tiebreaker: utility_score from feedback loop (if available)
+            utility = _skill_utility_scores.get(skill.id, 0.5)
+            effective_score = score + (utility * 0.05)  # Small boost, max 0.05
+            if effective_score > best_score:
+                best_score = effective_score
+                best_skill = skill
 
     if best_skill:
         logger.info(
-            "[tier1-keyword] Matched skill: %s (score=%.2f) for: %s",
-            best_skill.id, best_score, user_message[:80],
+            "[tier1-keyword] Matched skill: %s (score=%.2f, utility=%.2f) for: %s",
+            best_skill.id, best_score, _skill_utility_scores.get(best_skill.id, 0.5), user_message[:80],
         )
         return best_skill
 

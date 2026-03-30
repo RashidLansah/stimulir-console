@@ -4056,6 +4056,7 @@ async def finance_chat_stream(
         persona_selection=persona_selection,
         current_user=current_user,
     )
+    _stream_context = dict(request.context or {})
 
     # ── Skill matching and injection ──────────────────────────────────
     _active_skill_meta: Optional[Dict[str, Any]] = None
@@ -4112,6 +4113,23 @@ async def finance_chat_stream(
                     "</forced_tool_intent_instruction>"
                 )
             logger.info("[skill] Activated: %s for message: %s", _active_skill_meta.get("skill_id"), last_user_message[:60])
+            # Record skill execution for the feedback loop
+            try:
+                from app.services.skill_feedback import record_skill_execution
+                _skill_exec = await record_skill_execution(
+                    db,
+                    business_profile_id=scope.business_profile_id,
+                    skill_id=_active_skill_meta.get("skill_id", ""),
+                    skill_version=_active_skill_meta.get("skill_version"),
+                    match_tier="forced" if _forced_skill_id else None,
+                    match_score=None,
+                    user_message=last_user_message,
+                    ops_domain="finance_ops",
+                    chat_session_id=str(request.context.get("sessionId", "") if request.context else ""),
+                )
+                _stream_context["_skill_execution_id"] = str(_skill_exec.id)
+            except Exception as _rec_exc:
+                logger.debug("Skill execution recording failed: %s", _rec_exc)
     except Exception as _skill_exc:
         logger.debug("Skill matching failed: %s", _skill_exc)
 
@@ -4131,7 +4149,6 @@ async def finance_chat_stream(
         )
 
     # Inject skill metadata into context for SSE event emission
-    _stream_context = dict(request.context or {})
     if _active_skill_meta:
         _stream_context["_active_skill"] = _active_skill_meta
 

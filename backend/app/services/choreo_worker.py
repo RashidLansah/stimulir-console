@@ -134,6 +134,13 @@ def _ensure_shared_choreo_functions_loaded() -> None:
     except Exception as e:
         logger.warning("Failed to import schedule choreo worker: %s", e)
 
+    # Skill self-improvement workers — always loaded
+    try:
+        from app.services import skill_reflection_worker  # noqa: F401
+        from app.services import skill_evolution_worker  # noqa: F401
+    except Exception as e:
+        logger.warning("Failed to import skill feedback workers: %s", e)
+
     if not getattr(settings, "BOOKKEEPER_ENABLED", False):
         return
     try:

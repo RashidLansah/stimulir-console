@@ -67,6 +67,7 @@ from app.models.ops_outbox import OpsOutboxEvent, OpsOutboxStatus
 from app.models.platform_access import PlatformAIAccessSetting
 from app.models.capability_invocation import CapabilityInvocation
 from app.models.scheduled_chat import ScheduledChat
+from app.models.skill_execution import SkillExecution
 from app.models.daily_memory import (
     BusinessPattern,
     DailyNote,
