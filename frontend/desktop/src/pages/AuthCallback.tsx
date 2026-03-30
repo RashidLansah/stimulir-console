@@ -2,19 +2,24 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '@/lib/auth/auth-context';
 import { Loader2, CheckCircle } from 'lucide-react';
-import { clearReturnTo, resolvePostAuthPath } from '@/lib/navigation/continuity';
+import { clearReturnTo, normalizeMobileChatHomePath, resolvePostAuthPath } from '@/lib/navigation/continuity';
 import { isChatFirstOnboardingEnabled } from '@/lib/flags';
+import { useIsMobile } from '@/lib/hooks/useIsMobile';
 
 export function AuthCallback() {
   const { user, loading } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
+  const isMobile = useIsMobile();
   const [callbackError, setCallbackError] = useState<string | null>(null);
   const [graceElapsed, setGraceElapsed] = useState(false);
   const preferRootPostAuth = isChatFirstOnboardingEnabled();
   const targetPath = useMemo(
-    () => resolvePostAuthPath(location.state, { preferRoot: preferRootPostAuth }),
-    [location.state, preferRootPostAuth]
+    () => {
+      const resolved = resolvePostAuthPath(location.state, { preferRoot: preferRootPostAuth });
+      return isMobile ? normalizeMobileChatHomePath(resolved) : resolved;
+    },
+    [isMobile, location.state, preferRootPostAuth]
   );
 
   const parsedCallbackError = useMemo(() => {

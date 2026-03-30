@@ -84,6 +84,14 @@ export function MobileChatThread({ opsDomain, mode }: { opsDomain: OpsDomain; mo
     [taskIdsParam]
   );
   const prompt = searchParams.get('prompt') || '';
+  const backLabel = threadType === 'workspace' ? 'Chats' : 'Back';
+  const handleBack = useCallback(() => {
+    if (threadType === 'workspace') {
+      navigate(`${basePath}/inbox`);
+      return;
+    }
+    navigate(-1);
+  }, [basePath, navigate, threadType]);
 
   const entity = useMemo(() => parseMobileEntityId(taskId), [taskId]);
 
@@ -250,23 +258,22 @@ export function MobileChatThread({ opsDomain, mode }: { opsDomain: OpsDomain; mo
         <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={() => navigate(-1)}
+            onClick={handleBack}
             className="inline-flex items-center gap-2 rounded-xl border border-border bg-card px-3 py-2 text-sm font-semibold hover:bg-secondary/60"
           >
             <ArrowLeft className="h-4 w-4" />
-            Back
+            {backLabel}
           </button>
           <div className="min-w-0 flex-1 text-center">
-            <div className="text-sm font-bold text-foreground">{threadType === 'task' ? 'AI Chat' : 'AI Chat'}</div>
             <div className="truncate text-xs text-muted-foreground">{scopedTitle} · {monthKey}</div>
           </div>
-          <MobileSegmentedControl<MobilePrimaryMode>
-            value="chat"
-            onChange={(next) => {
-              if (next === 'govern') {
-                navigate(basePath);
-              }
-            }}
+            <MobileSegmentedControl<MobilePrimaryMode>
+              value="chat"
+              onChange={(next) => {
+                if (next === 'govern') {
+                  navigate(`${basePath}/govern`);
+                }
+              }}
             items={[
               { value: 'chat', label: 'Chat', icon: <MessageSquareText className="h-4 w-4" /> },
               { value: 'govern', label: 'Govern', icon: <SlidersHorizontal className="h-4 w-4" /> },

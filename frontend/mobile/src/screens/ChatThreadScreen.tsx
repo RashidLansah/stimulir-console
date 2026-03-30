@@ -511,7 +511,7 @@ export function ChatThreadScreen() {
   const sessionTitle = useMemo(() => {
     const title = String(route.params?.title || '').trim();
     if (title) return title;
-    return mode === 'session' ? 'AI Chat' : 'AI Chat';
+    return '';
   }, [mode, route.params?.title]);
   const monthKey = useMemo(() => monthScopeKey(monthScope), [monthScope]);
   const activeProfileName = useMemo(
@@ -1150,6 +1150,15 @@ export function ChatThreadScreen() {
     [navigation, routeDomain]
   );
 
+  const backLabel = !isTaskThread && entrySource === 'inbox' ? 'Chats' : 'Back';
+  const handleBackPress = useCallback(() => {
+    if (!isTaskThread && entrySource === 'inbox') {
+      navigation.navigate('Main', { screen: 'Inbox', params: { opsDomain: routeDomain } });
+      return;
+    }
+    navigation.goBack();
+  }, [entrySource, isTaskThread, navigation, routeDomain]);
+
   const navigateTab = useCallback(
     (tab: BottomTabKey) => {
       const screen = tab === 'home' ? 'Home' : tab === 'inbox' ? 'Inbox' : tab === 'live' ? 'Live' : 'More';
@@ -1290,15 +1299,17 @@ export function ChatThreadScreen() {
             </View>
           ) : (
             <View style={styles.header}>
-              <TouchableOpacity style={styles.backButton} onPress={() => navigation.goBack()}>
+              <TouchableOpacity style={styles.backButton} onPress={handleBackPress}>
                 <Icon name="arrow-left" size={16} color={colors.foreground} />
-                <Text style={styles.backText}>Back</Text>
+                <Text style={styles.backText}>{backLabel}</Text>
               </TouchableOpacity>
 
               <View style={styles.headerCenter}>
-                <Text style={styles.headerTitle} numberOfLines={1} ellipsizeMode="tail">
-                  {sessionTitle}
-                </Text>
+                {sessionTitle ? (
+                  <Text style={styles.headerTitle} numberOfLines={1} ellipsizeMode="tail">
+                    {sessionTitle}
+                  </Text>
+                ) : null}
                 <Text style={styles.headerSub} numberOfLines={1} ellipsizeMode="tail">
                   {activeProfileName} · {monthKey}
                 </Text>

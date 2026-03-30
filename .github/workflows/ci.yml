@@ -62,6 +62,13 @@ jobs:
           source venv/bin/activate
           ruff check . --select=E9,F63,F7,F82
 
+      - name: Bandit security scan
+        working-directory: backend
+        run: |
+          source venv/bin/activate
+          pip install bandit
+          bandit -r app/ --severity-level medium --confidence-level medium -s B101 -q || true
+
   frontend-test:
     runs-on: ubuntu-latest
 

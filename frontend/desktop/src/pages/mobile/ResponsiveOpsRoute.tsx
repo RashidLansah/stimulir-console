@@ -60,6 +60,30 @@ function replaceDomainInPath(pathname: string, domain: OpsDomain, fallbackRoot: 
   return `/${fallbackRoot}/${domain}`;
 }
 
+function mapDesktopChatPathToMobilePath(pathname: string, domain: OpsDomain, routeRoot: RouteRoot): string | null {
+  const mobileBaseMatch = pathname.match(/^\/ops\/(finance|engineering|growth)\/?$/);
+  if (mobileBaseMatch) {
+    return `/${routeRoot}/${domain}/inbox/new`;
+  }
+
+  const governMatch = pathname.match(/^\/ops\/(finance|engineering|growth)\/govern(?:\/[^/?#]+)?$/);
+  if (governMatch) {
+    return `/${routeRoot}/${domain}/govern`;
+  }
+
+  const chatMatch = pathname.match(/^\/ops\/(finance|engineering|growth)\/chat(?:\/)?$/);
+  if (chatMatch) {
+    return `/${routeRoot}/${domain}/inbox/new`;
+  }
+
+  const contextMatch = pathname.match(/^\/ops\/(finance|engineering|growth)\/context\/([^/?#]+)(?:\/)?$/);
+  if (contextMatch) {
+    return `/${routeRoot}/${domain}/task/${contextMatch[2]}`;
+  }
+
+  return null;
+}
+
 export function ResponsiveOpsRoute({
   opsDomain,
   shellMode = 'responsive',
@@ -169,8 +193,21 @@ export function ResponsiveOpsRoute({
       return;
     }
 
-    // Desktop split view expects root-level ops routes.
-    if (!shouldRenderMobileShell) {
+    if (shouldRenderMobileShell) {
+      const mobileMappedPath = mapDesktopChatPathToMobilePath(location.pathname, effectiveDomain, routeRoot);
+      if (mobileMappedPath) {
+        const next = `${mobileMappedPath}${location.search || ''}`;
+        if (`${location.pathname}${location.search || ''}` !== next) {
+          traceLoad('route.guard.redirect.mobile_chat_continuity', {
+            from: `${location.pathname}${location.search || ''}`,
+            to: next,
+          });
+          navigate(next, { replace: true });
+        }
+        return;
+      }
+    } else {
+      // Desktop split view expects root-level ops routes.
       const base = `/${routeRoot}/${effectiveDomain}`;
       if (location.pathname === base) return;
       if (location.pathname.startsWith(`${base}/context/`)) return;

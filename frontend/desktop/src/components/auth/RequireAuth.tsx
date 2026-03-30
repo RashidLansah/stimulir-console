@@ -4,6 +4,7 @@ import { Navigate, useLocation } from 'react-router-dom';
 import { storeReturnToLocation } from '@/lib/navigation/continuity';
 import { useBusiness } from '@/lib/business-context';
 import { isChatFirstOnboardingEnabled } from '@/lib/flags';
+import { useIsMobile } from '@/lib/hooks/useIsMobile';
 import { getDefaultOpsDomain, resolveAppAccessPhase } from '@/lib/onboarding';
 import { resolveLastOpsLaunchPath } from '@/lib/ops/routing';
 import { RequireMFA } from '@/components/auth/RequireMFA';
@@ -22,6 +23,7 @@ export function RequireAuth({ children }: { children: ReactNode }) {
   const { user, loading, isSynced } = useAuth();
   const { profiles, loading: businessLoading } = useBusiness();
   const location = useLocation();
+  const isMobile = useIsMobile();
   const chatFirstOnboarding = isChatFirstOnboardingEnabled();
   const setupSessionId = new URLSearchParams(location.search).get('session');
 
@@ -71,13 +73,16 @@ export function RequireAuth({ children }: { children: ReactNode }) {
     }
 
   if (accessPhase === 'ready' && location.pathname === '/setup/chat') {
+    const defaultDomain = getDefaultOpsDomain(user);
     return (
-      <Navigate
-        to={resolveLastOpsLaunchPath(getDefaultOpsDomain(user), {
-          businessProfileId: profiles?.[0]?.id ?? null,
-          chatSessionId: setupSessionId ?? undefined,
-          forcePrimaryMode: 'chat',
-        })}
+        <Navigate
+        to={isMobile
+          ? `/ops/${defaultDomain}/inbox/new`
+          : resolveLastOpsLaunchPath(defaultDomain, {
+              businessProfileId: profiles?.[0]?.id ?? null,
+              chatSessionId: setupSessionId ?? undefined,
+              forcePrimaryMode: 'chat',
+            })}
         replace
       />
     );

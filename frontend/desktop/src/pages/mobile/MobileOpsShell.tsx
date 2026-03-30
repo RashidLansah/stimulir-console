@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { useLocation, useNavigate, useRoutes } from 'react-router-dom';
+import { Navigate, useLocation, useNavigate, useRoutes } from 'react-router-dom';
 import { MobileBottomTabs } from './components/MobileBottomTabs';
 import { MobileHome } from './screens/MobileHome';
 import { MobileInbox } from './screens/MobileInbox';
@@ -57,7 +57,8 @@ export function MobileOpsShell({ opsDomain, basePath }: { opsDomain: OpsDomain; 
 
   const routes = useMemo(
     () => [
-      { path: '', element: <MobileHome opsDomain={opsDomain} /> },
+      { path: '', element: <Navigate to="inbox/new" replace /> },
+      { path: 'govern', element: <MobileHome opsDomain={opsDomain} /> },
       { path: 'task/:taskId', element: <MobileTaskDetail opsDomain={opsDomain} /> },
       { path: 'inbox', element: <MobileInbox opsDomain={opsDomain} /> },
       { path: 'inbox/new', element: <MobileChatThread opsDomain={opsDomain} mode="new" /> },
@@ -79,6 +80,7 @@ export function MobileOpsShell({ opsDomain, basePath }: { opsDomain: OpsDomain; 
     if (rel.startsWith('/inbox')) return 'inbox';
     if (rel.startsWith('/live')) return 'live';
     if (rel.startsWith('/more')) return 'more';
+    if (rel === '/govern' || rel.startsWith('/task/')) return 'home';
     return 'home';
   })();
 
@@ -193,7 +195,7 @@ export function MobileOpsShell({ opsDomain, basePath }: { opsDomain: OpsDomain; 
         onNavigate={(tab) => {
           const next =
             tab === 'home'
-              ? base
+              ? `${base}/govern`
               : tab === 'inbox'
                 ? `${base}/inbox`
                 : tab === 'live'

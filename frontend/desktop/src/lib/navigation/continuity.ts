@@ -165,3 +165,26 @@ export function resolveBackToAppPath(): string {
   if (lastRoute) return preferChatOverGovern(lastRoute);
   return resolveDomainFallbackPath();
 }
+
+export function normalizeMobileChatHomePath(path: string): string {
+  const value = String(path || '').trim();
+  const chatMatch = value.match(/^\/ops\/(finance|engineering|growth)\/chat(?:\?([^#]+))?$/);
+  if (chatMatch) {
+    const domain = chatMatch[1];
+    const params = new URLSearchParams(chatMatch[2] || '');
+    params.delete('thread');
+    params.delete('session');
+    params.delete('fresh');
+    const query = params.toString();
+    return `/ops/${domain}/inbox/new${query ? `?${query}` : ''}`;
+  }
+
+  const baseMatch = value.match(/^\/ops\/(finance|engineering|growth)\/?(?:\?([^#]+))?$/);
+  if (baseMatch) {
+    const domain = baseMatch[1];
+    const query = String(baseMatch[2] || '').trim();
+    return `/ops/${domain}/inbox/new${query ? `?${query}` : ''}`;
+  }
+
+  return value;
+}

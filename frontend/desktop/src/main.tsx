@@ -21,6 +21,16 @@ import { useBusiness } from './lib/business-context'
 import { isChatFirstOnboardingEnabled } from './lib/flags'
 import { getDefaultOpsDomain, resolveAppAccessPhase } from './lib/onboarding'
 import { resolveLastOpsLaunchPath } from './lib/ops/routing'
+import { useIsMobile } from './lib/hooks/useIsMobile'
+
+function resolveMobileWorkspaceLaunchPath(domain: 'finance' | 'engineering' | 'growth', options?: {
+  monthKey?: string | null;
+}) {
+  const params = new URLSearchParams();
+  if (options?.monthKey) params.set('month', options.monthKey);
+  const query = params.toString();
+  return `/ops/${domain}/inbox/new${query ? `?${query}` : ''}`;
+}
 
 const TaskFeedPage = lazy(async () => {
   const module = await import('./pages/TaskFeed');
@@ -110,6 +120,7 @@ function MobileAppRedirect() {
 function IndexRouteRedirect() {
   const { user, loading } = useAuth();
   const { profiles, loading: businessLoading } = useBusiness();
+  const isMobile = useIsMobile();
   const chatFirstOnboarding = isChatFirstOnboardingEnabled();
 
   if (loading || (user?.signup_status === 'approved' && businessLoading)) {
@@ -131,12 +142,15 @@ function IndexRouteRedirect() {
   }
 
   if (accessPhase === 'ready') {
+    const defaultDomain = getDefaultOpsDomain(user);
     return (
       <Navigate
-        to={resolveLastOpsLaunchPath(getDefaultOpsDomain(user), {
-          businessProfileId: profiles?.[0]?.id ?? null,
-          forcePrimaryMode: 'chat',
-        })}
+        to={isMobile
+          ? resolveMobileWorkspaceLaunchPath(defaultDomain)
+          : resolveLastOpsLaunchPath(defaultDomain, {
+              businessProfileId: profiles?.[0]?.id ?? null,
+              forcePrimaryMode: 'chat',
+            })}
         replace
       />
     );
