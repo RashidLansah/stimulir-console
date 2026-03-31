@@ -1,36 +1,117 @@
 import { useState, useCallback, useEffect, useRef } from 'react';
-import { usePlaidLink, type PlaidLinkOnSuccess, type PlaidLinkOnExit } from 'react-plaid-link';
 import { plaidApi } from '@/lib/api/plaid';
 import { useBusiness } from '@/lib/business-context';
 import { useToast } from '@/components/ui/toaster';
 
 interface UsePlaidConnectOptions {
-  /** Called after a successful exchange with the backend. */
   onSuccess?: (connectionId: string) => void;
-  /** Called when any step of the flow fails. */
   onError?: (error: string) => void;
-  /** Pass an existing connection ID to trigger Plaid Link in update/re-auth mode. */
   connectionId?: string;
 }
 
-/**
- * Hook that encapsulates the full Plaid Link flow:
- *
- * 1. `initiate()` - Creates a link_token from the backend
- * 2. Plaid Link widget opens automatically when the token is ready
- * 3. On success, exchanges the public_token for an access_token via the backend
- * 4. Fires `onSuccess` / `onError` callbacks
- */
+interface PlaidInstitution {
+  institution_id?: string;
+  name?: string;
+}
+
+interface PlaidAccount {
+  id: string;
+  name: string;
+  type: string;
+  subtype?: string | null;
+}
+
+interface PlaidSuccessMetadata {
+  institution?: PlaidInstitution;
+  accounts?: PlaidAccount[];
+}
+
+interface PlaidExitError {
+  display_message?: string | null;
+  error_message?: string | null;
+}
+
+interface PlaidHandler {
+  open: () => void;
+  destroy?: () => void;
+  exit?: (options?: { force?: boolean }, callback?: () => void) => void;
+}
+
+interface PlaidCreateConfig {
+  token: string;
+  onSuccess: (publicToken: string, metadata: PlaidSuccessMetadata) => void;
+  onExit: (error: PlaidExitError | null, metadata: unknown) => void;
+  onLoad?: () => void;
+}
+
+interface PlaidGlobal {
+  create: (config: PlaidCreateConfig) => PlaidHandler;
+}
+
+declare global {
+  interface Window {
+    Plaid?: PlaidGlobal;
+  }
+}
+
+const PLAID_SCRIPT_ID = 'plaid-link-script';
+const PLAID_SCRIPT_SRC = 'https://cdn.plaid.com/link/v2/stable/link-initialize.js';
+
+let plaidScriptPromise: Promise<void> | null = null;
+
+function loadPlaidScript(): Promise<void> {
+  if (typeof window === 'undefined') {
+    return Promise.reject(new Error('Plaid Link is only available in the browser.'));
+  }
+  if (window.Plaid?.create) {
+    return Promise.resolve();
+  }
+  if (plaidScriptPromise) {
+    return plaidScriptPromise;
+  }
+
+  plaidScriptPromise = new Promise<void>((resolve, reject) => {
+    const existing = document.getElementById(PLAID_SCRIPT_ID) as HTMLScriptElement | null;
+    if (existing) {
+      existing.addEventListener('load', () => resolve(), { once: true });
+      existing.addEventListener('error', () => reject(new Error('Failed to load Plaid Link')), {
+        once: true,
+      });
+      return;
+    }
+
+    const script = document.createElement('script');
+    script.id = PLAID_SCRIPT_ID;
+    script.src = PLAID_SCRIPT_SRC;
+    script.async = true;
+    script.onload = () => resolve();
+    script.onerror = () => reject(new Error('Failed to load Plaid Link'));
+    document.head.appendChild(script);
+  }).catch((error) => {
+    plaidScriptPromise = null;
+    throw error;
+  });
+
+  return plaidScriptPromise;
+}
+
 export function usePlaidConnect(options?: UsePlaidConnectOptions) {
   const { activeProfile } = useBusiness();
   const { addToast } = useToast();
   const [linkToken, setLinkToken] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [exchanging, setExchanging] = useState(false);
+  const [ready, setReady] = useState(false);
 
-  // Stabilize option callbacks to avoid re-creating Plaid Link config on every render.
   const optionsRef = useRef(options);
+  const handlerRef = useRef<PlaidHandler | null>(null);
+  const hasAutoOpened = useRef(false);
   optionsRef.current = options;
+
+  const open = useCallback(() => {
+    if (!handlerRef.current || !ready) return;
+    handlerRef.current.open();
+  }, [ready]);
 
   const initiate = useCallback(async () => {
     if (!activeProfile?.id) {
@@ -38,6 +119,7 @@ export function usePlaidConnect(options?: UsePlaidConnectOptions) {
       return;
     }
     setLoading(true);
+    setReady(false);
     try {
       const { link_token } = await plaidApi.createLinkToken(
         activeProfile.id,
@@ -45,8 +127,7 @@ export function usePlaidConnect(options?: UsePlaidConnectOptions) {
       );
       setLinkToken(link_token);
     } catch (err: any) {
-      const msg =
-        err.response?.data?.detail || 'Failed to initialize Plaid';
+      const msg = err.response?.data?.detail || 'Failed to initialize Plaid';
       addToast(msg, 'error');
       optionsRef.current?.onError?.(msg);
     } finally {
@@ -54,8 +135,8 @@ export function usePlaidConnect(options?: UsePlaidConnectOptions) {
     }
   }, [activeProfile?.id, addToast]);
 
-  const onSuccess: PlaidLinkOnSuccess = useCallback(
-    async (publicToken, metadata) => {
+  const onSuccess = useCallback(
+    async (publicToken: string, metadata: PlaidSuccessMetadata) => {
       if (!activeProfile?.id) return;
       setExchanging(true);
       try {
@@ -64,11 +145,11 @@ export function usePlaidConnect(options?: UsePlaidConnectOptions) {
           business_profile_id: activeProfile.id,
           institution_id: metadata.institution?.institution_id,
           institution_name: metadata.institution?.name,
-          accounts: metadata.accounts?.map((a) => ({
-            id: a.id,
-            name: a.name,
-            type: a.type,
-            subtype: a.subtype || '',
+          accounts: metadata.accounts?.map((account) => ({
+            id: account.id,
+            name: account.name,
+            type: account.type,
+            subtype: account.subtype || '',
           })),
         });
         addToast(
@@ -77,21 +158,26 @@ export function usePlaidConnect(options?: UsePlaidConnectOptions) {
         );
         optionsRef.current?.onSuccess?.(result.connection_id);
       } catch (err: any) {
-        const msg =
-          err.response?.data?.detail || 'Failed to complete Plaid connection';
+        const msg = err.response?.data?.detail || 'Failed to complete Plaid connection';
         addToast(msg, 'error');
         optionsRef.current?.onError?.(msg);
       } finally {
         setExchanging(false);
+        setReady(false);
         setLinkToken(null);
+        handlerRef.current?.destroy?.();
+        handlerRef.current = null;
       }
     },
     [activeProfile?.id, addToast],
   );
 
-  const onExit: PlaidLinkOnExit = useCallback(
-    (error, _metadata) => {
+  const onExit = useCallback(
+    (error: PlaidExitError | null) => {
       setLinkToken(null);
+      setReady(false);
+      handlerRef.current?.destroy?.();
+      handlerRef.current = null;
       if (error) {
         addToast(
           `Plaid: ${error.display_message || error.error_message || 'Connection cancelled'}`,
@@ -102,37 +188,68 @@ export function usePlaidConnect(options?: UsePlaidConnectOptions) {
     [addToast],
   );
 
-  const { open, ready } = usePlaidLink({
-    token: linkToken,
-    onSuccess,
-    onExit,
-  });
+  useEffect(() => {
+    let cancelled = false;
 
-  // Auto-open the Plaid Link widget as soon as the token is ready.
-  const hasAutoOpened = useRef(false);
+    if (!linkToken) {
+      setReady(false);
+      hasAutoOpened.current = false;
+      handlerRef.current?.destroy?.();
+      handlerRef.current = null;
+      return;
+    }
+
+    setReady(false);
+    handlerRef.current?.destroy?.();
+    handlerRef.current = null;
+
+    void loadPlaidScript()
+      .then(() => {
+        if (cancelled) return;
+        if (!window.Plaid?.create) {
+          throw new Error('Plaid Link is unavailable');
+        }
+        handlerRef.current = window.Plaid.create({
+          token: linkToken,
+          onSuccess,
+          onExit: (error) => onExit(error),
+          onLoad: () => {
+            if (!cancelled) {
+              setReady(true);
+            }
+          },
+        });
+      })
+      .catch((error) => {
+        if (cancelled) return;
+        const msg = error instanceof Error ? error.message : 'Failed to load Plaid Link';
+        setReady(false);
+        setLinkToken(null);
+        addToast(msg, 'error');
+        optionsRef.current?.onError?.(msg);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [linkToken, onExit, onSuccess, addToast]);
+
   useEffect(() => {
     if (ready && linkToken && !hasAutoOpened.current) {
       hasAutoOpened.current = true;
       open();
     }
-    // Reset the auto-open guard when the link token is cleared (flow ended).
     if (!linkToken) {
       hasAutoOpened.current = false;
     }
   }, [ready, linkToken, open]);
 
   return {
-    /** Call this to start the Plaid Link flow (fetches link_token, then auto-opens widget). */
     initiate,
-    /** Manually open the Plaid Link widget (only works when `ready` is true). */
     open,
-    /** Whether the Plaid Link widget is ready to open (link_token loaded + SDK ready). */
     ready: ready && !!linkToken,
-    /** Whether the link_token is being fetched from the backend. */
     loading,
-    /** Whether the public_token exchange is in progress. */
     exchanging,
-    /** Convenience: true when any async operation is in flight. */
     isProcessing: loading || exchanging,
   };
 }

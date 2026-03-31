@@ -25,6 +25,14 @@ data "aws_secretsmanager_secret" "execution_engine_chat_adapters" {
   name = "stimulir-${var.environment}/execution-engine/chat-adapters"
 }
 
+data "aws_secretsmanager_secret" "backend_plaid" {
+  name = "stimulir-${var.environment}/backend/plaid"
+}
+
+data "aws_secretsmanager_secret_version" "backend_plaid_current" {
+  secret_id = data.aws_secretsmanager_secret.backend_plaid.id
+}
+
 locals {
   name_prefix = "stimulir-${var.environment}"
   tags = {
@@ -45,6 +53,18 @@ locals {
       SUPABASE_SERVICE_ROLE_KEY = "REPLACE_ME"
       SECRET_KEY                = "REPLACE_ME"
       TOOL_DATABASE_URL         = "REPLACE_ME"
+    }
+  )
+
+  plaid_secret_bootstrap_value = try(
+    jsondecode(nonsensitive(data.aws_secretsmanager_secret_version.backend_plaid_current.secret_string)),
+    {
+      PLAID_ENV           = "production"
+      PLAID_CLIENT_ID     = "REPLACE_ME"
+      PLAID_CLIENT_SECRET = "REPLACE_ME"
+      PLAID_PRODUCTS      = "auth transactions"
+      PLAID_COUNTRY_CODES = "GB IE"
+      PLAID_WEBHOOK_URL   = "https://api.stimulir.com/api/v1/webhooks/plaid"
     }
   )
 
@@ -1020,14 +1040,7 @@ module "secrets_manager" {
       TRUELAYER_REDIRECT_URI     = "https://api.stimulir.com/api/v1/integrations/truelayer/callback"
       TRUELAYER_WEBHOOK_SECRET   = "REPLACE_ME"
     }
-    "backend/plaid" = {
-      PLAID_ENV           = "production"
-      PLAID_CLIENT_ID     = "REPLACE_ME"
-      PLAID_CLIENT_SECRET = "REPLACE_ME"
-      PLAID_PRODUCTS      = "auth transactions"
-      PLAID_COUNTRY_CODES = "GB IE"
-      PLAID_WEBHOOK_URL   = "https://api.stimulir.com/api/v1/webhooks/plaid"
-    }
+    "backend/plaid" = local.plaid_secret_bootstrap_value
     "backend/posthog" = {
       POSTHOG_API_KEY = "REPLACE_ME"
       POSTHOG_HOST    = "https://eu.i.posthog.com"
@@ -1093,6 +1106,11 @@ module "secrets_manager" {
 import {
   to = module.secrets_manager.aws_secretsmanager_secret.secret["execution-engine/chat-adapters"]
   id = data.aws_secretsmanager_secret.execution_engine_chat_adapters.arn
+}
+
+import {
+  to = module.secrets_manager.aws_secretsmanager_secret.secret["backend/plaid"]
+  id = data.aws_secretsmanager_secret.backend_plaid.arn
 }
 
 module "sns" {

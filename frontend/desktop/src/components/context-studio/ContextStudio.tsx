@@ -2264,7 +2264,7 @@ export function ContextStudio({
           setRuntimePinnedAttachments((prev) => [
             {
               id: pinId,
-              type: 'artifact_email',
+              type: 'artifact',
               name: artifact.title || 'Artifact for email',
               content: JSON.stringify(artifactJson),
               metadata: {
