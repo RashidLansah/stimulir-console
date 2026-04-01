@@ -4704,15 +4704,15 @@ export function BusinessProfileEditor({
                           statusChipLabel = 'Link ready';
                         }
                       } else if (provider === 'slack') {
-                        const userOwnedInstall = slackInstallations.find((i) => i.ownership_scope === 'user' && i.user_id);
+                        const myInstall = slackInstallations.find((i) => i.user_id && i.connected_by_email);
                         statusChipLabel =
                           runtimeConfigured === false
                             ? 'Not configured'
-                            : slackInstallationCount > 0
-                              ? userOwnedInstall
-                                ? `Your connection${slackInstallationCount > 1 ? ` + ${slackInstallationCount - 1} workspace` : ''}`
-                                : `${slackInstallationCount} workspace${slackInstallationCount === 1 ? '' : 's'}`
-                              : 'Needs install';
+                            : myInstall
+                              ? 'Your connection'
+                              : slackInstallationCount > 0
+                                ? `${slackInstallationCount} team member${slackInstallationCount === 1 ? '' : 's'} connected`
+                                : 'Needs install';
                       }
 
                       if (sessions.length > 0) {
@@ -4782,17 +4782,9 @@ export function BusinessProfileEditor({
 
                               <div className="mt-2 flex flex-wrap gap-1.5">
                                 {provider === 'slack' && slackInstallationCount > 0 ? (
-                                  <>
-                                    {slackInstallations.some((i) => i.ownership_scope === 'user' && i.connected_by_email) ? (
-                                      <span className="rounded-md border border-primary/30 bg-primary/5 px-2 py-0.5 text-[11px] font-medium text-primary">
-                                        your connection: {slackInstallations.find((i) => i.ownership_scope === 'user')?.connected_by_email?.split('@')[0]}
-                                      </span>
-                                    ) : (
-                                      <span className="rounded-md border border-amber-300/50 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-700">
-                                        workspace connection
-                                      </span>
-                                    )}
-                                  </>
+                                  <span className="rounded-md border border-primary/30 bg-primary/5 px-2 py-0.5 text-[11px] font-medium text-primary">
+                                    connected by: {slackInstallations[0]?.connected_by_email?.split('@')[0] || 'you'}
+                                  </span>
                                 ) : (
                                   <span className="rounded-md border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
                                     {meta.sourceLabel}
@@ -4913,36 +4905,66 @@ export function BusinessProfileEditor({
                               </button>
                             ) : isSlack ? (
                               <>
-                                {slackInstallationCount > 0 ? (
-                                  <button
-                                    type="button"
-                                    onClick={async () => {
-                                      try {
-                                        await apiClient.post('/api/v1/agent-ping/channels/slack/disconnect', null, {
-                                          headers: profile?.id ? { 'X-Business-Profile-Id': profile.id } : {},
-                                        });
-                                        await fetchSlackInstallations({ silent: true });
-                                        addToast('Slack disconnected', 'success');
-                                      } catch (err: any) {
-                                        addToast(err?.response?.data?.detail || 'Failed to disconnect Slack', 'error');
-                                      }
-                                    }}
-                                    className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-4 py-2 bg-secondary text-muted-foreground rounded-lg text-sm font-medium hover:bg-red-100 hover:text-red-700 transition-all disabled:opacity-50"
-                                  >
-                                    <Link2Off className="h-4 w-4" />
-                                    Disconnect
-                                  </button>
-                                ) : !isExpanded ? (
-                                  <button
-                                    type="button"
-                                    onClick={() => void handleStartSlackInstall()}
-                                    disabled={connectingSlackInstall || runtimeConfigured === false}
-                                    className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-50"
-                                  >
-                                    <Link2 className="h-4 w-4" />
-                                    {connectingSlackInstall ? 'Connecting...' : 'Connect'}
-                                  </button>
-                                ) : null}
+                                {(() => {
+                                  const myInstall = slackInstallations.find((i) => i.user_id && i.connected_by_email);
+                                  const hasAnyInstall = slackInstallationCount > 0;
+                                  const isMine = Boolean(myInstall);
+
+                                  if (isMine) {
+                                    // User has their own connection — show disconnect
+                                    return (
+                                      <button
+                                        type="button"
+                                        onClick={async () => {
+                                          try {
+                                            await apiClient.post('/api/v1/agent-ping/channels/slack/disconnect', null, {
+                                              headers: profile?.id ? { 'X-Business-Profile-Id': profile.id } : {},
+                                            });
+                                            await fetchSlackInstallations({ silent: true });
+                                            addToast('Slack disconnected', 'success');
+                                          } catch (err: any) {
+                                            addToast(err?.response?.data?.detail || 'Failed to disconnect Slack', 'error');
+                                          }
+                                        }}
+                                        className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-4 py-2 bg-secondary text-muted-foreground rounded-lg text-sm font-medium hover:bg-red-100 hover:text-red-700 transition-all disabled:opacity-50"
+                                      >
+                                        <Link2Off className="h-4 w-4" />
+                                        Disconnect
+                                      </button>
+                                    );
+                                  }
+
+                                  if (hasAnyInstall && !isMine) {
+                                    // Workspace has connections from other users — current user can connect their own
+                                    return (
+                                      <button
+                                        type="button"
+                                        onClick={() => void handleStartSlackInstall()}
+                                        disabled={connectingSlackInstall || runtimeConfigured === false}
+                                        className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-50"
+                                      >
+                                        <Link2 className="h-4 w-4" />
+                                        {connectingSlackInstall ? 'Connecting...' : 'Connect your Slack'}
+                                      </button>
+                                    );
+                                  }
+
+                                  // No connections at all — first install
+                                  if (!isExpanded) {
+                                    return (
+                                      <button
+                                        type="button"
+                                        onClick={() => void handleStartSlackInstall()}
+                                        disabled={connectingSlackInstall || runtimeConfigured === false}
+                                        className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-50"
+                                      >
+                                        <Link2 className="h-4 w-4" />
+                                        {connectingSlackInstall ? 'Connecting...' : 'Connect'}
+                                      </button>
+                                    );
+                                  }
+                                  return null;
+                                })()}
                                 {sessions.length > 0 ? (
                                   <button
                                     type="button"

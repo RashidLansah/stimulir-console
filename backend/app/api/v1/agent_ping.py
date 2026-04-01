@@ -751,6 +751,7 @@ async def slack_oauth_callback(
             )
         )
 
+    # Check if this Slack workspace is already linked to a DIFFERENT business
     conflicting = await find_conflicting_workspace_route(
         db,
         provider="slack",
@@ -758,6 +759,7 @@ async def slack_oauth_callback(
         business_profile_id=state_row.business_profile_id,
     )
     if conflicting is not None:
+        # Workspace belongs to another business — block
         await upsert_channel_state_payload(
             db,
             provider="slack",
@@ -780,8 +782,21 @@ async def slack_oauth_callback(
                 error="workspace_already_linked_to_another_business",
             )
         )
+    # Same business, different user — allowed (user-scoped connection)
 
     _connecting_user_id = state_row.created_by if hasattr(state_row, "created_by") else None
+    if not _connecting_user_id:
+        # All communication adapter connections require a user — reject anonymous installs
+        await db.commit()
+        return RedirectResponse(
+            _frontend_callback_redirect(
+                provider=provider,
+                ok=False,
+                business_profile_id=business_profile_id,
+                return_to=return_to,
+                error="user_authentication_required",
+            )
+        )
     await upsert_channel_state_payload(
         db,
         provider="slack",
@@ -795,7 +810,7 @@ async def slack_oauth_callback(
         last_error=None,
         business_profile_id=state_row.business_profile_id,
         user_id=_connecting_user_id,
-        ownership_scope="user" if _connecting_user_id else "workspace",
+        ownership_scope="user",
     )
     await upsert_communication_route_link(
         db,

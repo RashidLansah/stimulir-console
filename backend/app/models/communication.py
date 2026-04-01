@@ -38,7 +38,7 @@ class CommunicationChannelState(Base):
         nullable=True,
         index=True,
     )
-    ownership_scope = Column(String(16), nullable=False, default="workspace")
+    ownership_scope = Column(String(16), nullable=False, default="user")
 
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)

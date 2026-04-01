@@ -445,9 +445,9 @@ async def check_channel_ownership(
 ) -> dict[str, Any]:
     """Check if the current user owns the channel connection.
 
+    All communication adapter connections are user-scoped.
     Returns ownership status mirroring the mail adapter pattern.
     """
-    # First try user-scoped state
     user_row = await get_channel_state(db, provider=provider, account_key=account_key, user_id=current_user_id)
     if user_row and user_row.status == "connected":
         return {
@@ -455,16 +455,6 @@ async def check_channel_ownership(
             "status": "connected",
             "owner_user_id": str(user_row.user_id),
             "ownership_scope": "user",
-        }
-
-    # Fall back to workspace-level state
-    ws_row = await get_channel_state(db, provider=provider, account_key=account_key, user_id=None)
-    if ws_row and ws_row.status == "connected":
-        return {
-            "owned": True,
-            "status": "connected",
-            "owner_user_id": None,
-            "ownership_scope": "workspace",
         }
 
     return {

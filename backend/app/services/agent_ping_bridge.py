@@ -194,6 +194,78 @@ async def _handle_receipt_from_slack(
         if vision_data.get("items"):
             extracted["receipt_line_items"] = vision_data["items"]
 
+    # ── Accounting categorisation: fetch chart of accounts + tax codes ──
+    accounting_ctx: Dict[str, Any] = {}
+    try:
+        from app.services.finance_ingestion import (
+            _accounting_context,
+            _apply_accounting_context,
+            _extract_invoice_details,
+        )
+
+        # Determine the accounting provider from the task's source connection
+        provider_name = ""
+        if task.source_connection_id:
+            from app.models.integration import IntegrationConnection
+            conn_result = await db.execute(
+                select(IntegrationConnection.provider).where(
+                    IntegrationConnection.id == task.source_connection_id,
+                )
+            )
+            conn_row = conn_result.scalar_one_or_none()
+            if conn_row:
+                provider_name = str(conn_row).strip()
+
+        if not provider_name:
+            # Fallback: find any active accounting connection for this business
+            from app.models.integration import IntegrationConnection, ConnectionStatus
+            conn_result = await db.execute(
+                select(IntegrationConnection).where(
+                    IntegrationConnection.business_profile_id == business_profile_id,
+                    IntegrationConnection.provider.in_(["xero", "quickbooks", "free_agent"]),
+                    IntegrationConnection.status == ConnectionStatus.ACTIVE.value,
+                    IntegrationConnection.enabled.is_(True),
+                ).limit(1)
+            )
+            conn = conn_result.scalar_one_or_none()
+            if conn:
+                provider_name = str(conn.provider).strip()
+                task.source_connection_id = conn.id
+
+        if provider_name and business_profile_id:
+            ctx = await _accounting_context(
+                db=db,
+                business_profile_id=str(business_profile_id),
+                provider=provider_name,
+                extracted=extracted,
+                source_connection_uuid=task.source_connection_id,
+            )
+            if ctx:
+                accounting_ctx = ctx
+                result_meta: Dict[str, Any] = extracted.get("ingestion_result_meta") or {}
+                _apply_accounting_context(
+                    extracted=extracted,
+                    result_meta=result_meta,
+                    ctx=ctx,
+                    evidence_doc_ids=[],
+                )
+                extracted["ingestion_result_meta"] = result_meta
+
+                # Extract and apply invoice details (account_code, tax_code, category)
+                invoice_details = _extract_invoice_details(extracted)
+                if invoice_details:
+                    for key in ("account_code", "account_name", "category", "category_name", "tax_code"):
+                        if invoice_details.get(key):
+                            extracted[key] = invoice_details[key]
+
+                logger.info(
+                    "[receipt-ingestion] Accounting context applied: matched=%s invoice_matched=%s accounts=%d taxes=%d",
+                    ctx.get("matched"), ctx.get("invoice_matched"),
+                    ctx.get("account_code_catalog_count", 0), ctx.get("tax_code_catalog_count", 0),
+                )
+    except Exception as exc:
+        logger.warning("[receipt-ingestion] Accounting categorisation failed: %s", exc)
+
     # Update task with receipt evidence and move to pending reconciliation
     extracted.update({
         "receipt_matched": True,
@@ -212,6 +284,11 @@ async def _handle_receipt_from_slack(
         confidence = 85.0
     if vision_data.get("total_amount") and vision_data.get("vendor") and vision_data.get("invoice_number"):
         confidence = 95.0
+    # Boost confidence when accounting categorisation succeeded
+    if extracted.get("account_code") and extracted.get("tax_code"):
+        confidence = min(confidence + 5.0, 99.0)
+    if accounting_ctx.get("invoice_matched"):
+        confidence = min(confidence + 5.0, 99.0)
     task.confidence_score = max(task.confidence_score or 0, confidence)
     await db.commit()
 
@@ -226,8 +303,25 @@ async def _handle_receipt_from_slack(
         extras.append(f"dated {vision_data['date']}")
     extra_str = f" ({', '.join(extras)})" if extras else ""
 
+    # Accounting categorisation summary
+    categorisation_line = ""
+    account_code = extracted.get("account_code")
+    account_name = extracted.get("account_name") or extracted.get("category_name") or extracted.get("category")
+    tax_code = extracted.get("tax_code")
+    if account_code or account_name or tax_code:
+        cat_parts = []
+        if account_name:
+            cat_parts.append(f"Account: {account_name}")
+        elif account_code:
+            cat_parts.append(f"Account: {account_code}")
+        if tax_code:
+            cat_parts.append(f"Tax: {tax_code}")
+        if accounting_ctx.get("invoice_matched"):
+            cat_parts.append("Invoice matched in accounting system")
+        categorisation_line = f"\n\nCategorised as: {' · '.join(cat_parts)}"
+
     return (
-        f"Got it! Receipt received for {receipt_vendor} — {receipt_currency} {receipt_amount}{extra_str}.\n\n"
+        f"Got it! Receipt received for {receipt_vendor} — {receipt_currency} {receipt_amount}{extra_str}.{categorisation_line}\n\n"
         f"I've matched it to the transaction and extracted the details. "
         f"It's now pending approval in Stimulir with {confidence:.0f}% confidence."
     )
