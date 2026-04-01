@@ -995,10 +995,13 @@ async def disconnect_slack(
 
     disabled_count = 0
     disconnected_channel_states = 0
+    disconnected_account_ids: set[str] = set()
     for link in links:
         link.enabled = False
         disabled_count += 1
-        # Also disconnect user-scoped channel state if this is a user-owned route
+        if link.account_id:
+            disconnected_account_ids.add(str(link.account_id).strip().lower())
+        # Disconnect user-scoped channel state
         if link.user_id and link.account_id:
             try:
                 from app.services.communication_channels import get_channel_state
@@ -1011,6 +1014,20 @@ async def disconnect_slack(
                     disconnected_channel_states += 1
             except Exception:
                 pass
+
+    # Also disconnect workspace-level channel states for the same account_ids
+    for account_id in disconnected_account_ids:
+        try:
+            from app.services.communication_channels import get_channel_state
+            ws_state = await get_channel_state(
+                db, provider="slack", account_key=account_id, user_id=None
+            )
+            if ws_state and ws_state.status == "connected":
+                ws_state.status = "disconnected"
+                ws_state.disconnected_at = datetime.utcnow()
+                disconnected_channel_states += 1
+        except Exception:
+            pass
 
     await db.commit()
     return {"status": "disconnected", "routes_disabled": disabled_count, "channel_states_disconnected": disconnected_channel_states}
