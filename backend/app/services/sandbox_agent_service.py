@@ -312,19 +312,33 @@ class SandboxAgentService:
         mcp_servers: Optional[List[Dict[str, Any]]] = None,
         env_vars: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
-        """Create an ACP session with the specified agent.
+        """Create a session with the specified agent.
 
-        Supported agents depend on the sandbox-agent upstream; common values
-        are ``"opencode"``, ``"claude"``, and ``"codex"``.
-
-        ``env_vars`` are passed as session-level environment overrides
-        (e.g. per-business OAuth tokens for cloud execution).
+        Routes through REST API when SANDBOX_USE_REST_API=true,
+        falls back to ACP protocol otherwise.
         """
-        await self._ensure_upstream_available()
+        use_rest = getattr(settings, "SANDBOX_USE_REST_API", False)
+        effective_agent = (agent or "").strip() or getattr(settings, "SANDBOX_AGENT_DEFAULT_AGENT", "opencode")
         sid = (server_id or "").strip()
         if not sid:
             raise ValueError("server_id is required")
-        effective_agent = (agent or "").strip() or getattr(settings, "SANDBOX_AGENT_DEFAULT_AGENT", "opencode")
+
+        if use_rest:
+            result = await self._create_upstream_session(
+                sid,
+                agent=effective_agent,
+                cwd=cwd,
+                env_vars=env_vars,
+            )
+            return {
+                "serverId": sid,
+                "sessionId": result.get("sessionId", sid),
+                "agent": effective_agent,
+                "result": result.get("result", {}),
+            }
+
+        # Legacy ACP path
+        await self._ensure_upstream_available()
         await self._acp_initialize(sid, agent=effective_agent)
         params: Dict[str, Any] = {"cwd": cwd, "mcpServers": mcp_servers or []}
         if env_vars:
@@ -336,13 +350,13 @@ class SandboxAgentService:
             "params": params,
         }
         res = await self._acp_call(sid, payload)
-        result = res.get("result") if isinstance(res.get("result"), dict) else {}
-        session_id = str((result or {}).get("sessionId") or "").strip()
+        result_data = res.get("result") if isinstance(res.get("result"), dict) else {}
+        session_id = str((result_data or {}).get("sessionId") or "").strip()
         if not session_id:
             raise RuntimeError("ACP session/new did not return sessionId")
-        return {"serverId": sid, "sessionId": session_id, "agent": effective_agent, "result": result}
+        return {"serverId": sid, "sessionId": session_id, "agent": effective_agent, "result": result_data}
 
-    # Backward-compat alias — existing callers don't need to change yet.
+    # Backward-compat alias — routes through REST or ACP based on feature flag.
     async def create_acp_opencode_session(
         self,
         *,
@@ -350,7 +364,244 @@ class SandboxAgentService:
         cwd: str,
         mcp_servers: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
+        use_rest = getattr(settings, "SANDBOX_USE_REST_API", False)
+        if use_rest:
+            result = await self._create_upstream_session(
+                server_id,
+                agent="opencode",
+                cwd=cwd,
+            )
+            # Return compatible shape for existing callers
+            return {"serverId": server_id, "sessionId": result.get("sessionId", server_id), "result": result.get("result", {})}
         return await self.create_acp_session(server_id=server_id, cwd=cwd, agent="opencode", mcp_servers=mcp_servers)
+
+    # =====================================================================
+    # REST API methods (sandbox-agent /v1/sessions — replaces ACP protocol)
+    # =====================================================================
+
+    async def _create_upstream_session(
+        self,
+        session_id: str,
+        *,
+        agent: Optional[str] = None,
+        agent_mode: Optional[str] = None,
+        permission_mode: Optional[str] = None,
+        model: Optional[str] = None,
+        cwd: Optional[str] = None,
+        env_vars: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
+        """Create a session via the REST API.
+
+        This is the replacement for create_acp_session — no server lifecycle,
+        no JSON-RPC, just a direct REST call.
+        """
+        await self._ensure_upstream_available()
+        sid = (session_id or "").strip()
+        if not sid:
+            raise ValueError("session_id is required")
+
+        effective_agent = (agent or "").strip() or getattr(settings, "SANDBOX_AGENT_DEFAULT_AGENT", "opencode")
+        body: Dict[str, Any] = {"agent": effective_agent}
+        if agent_mode:
+            body["agentMode"] = agent_mode
+        if permission_mode:
+            body["permissionMode"] = permission_mode
+        elif getattr(settings, "SANDBOX_AGENT_DEFAULT_PERMISSION_MODE", ""):
+            body["permissionMode"] = settings.SANDBOX_AGENT_DEFAULT_PERMISSION_MODE
+        if model:
+            body["model"] = model
+        if cwd:
+            body["cwd"] = cwd
+        if env_vars:
+            body["env"] = env_vars
+
+        result = await self._request_json(
+            method="POST",
+            path=f"/v1/sessions/{quote(sid)}",
+            payload=body,
+            expected_statuses={200, 201},
+            allow_empty=False,
+        )
+        return {"sessionId": sid, "agent": effective_agent, "result": result or {}}
+
+    async def send_message(self, session_id: str, message: str) -> Dict[str, Any]:
+        """Send a message to a session via the REST API."""
+        sid = (session_id or "").strip()
+        if not sid:
+            raise ValueError("session_id is required")
+        result = await self._request_json(
+            method="POST",
+            path=f"/v1/sessions/{quote(sid)}/messages",
+            payload={"message": message},
+            expected_statuses={200, 202},
+            allow_empty=True,
+        )
+        return result if isinstance(result, dict) else {}
+
+    async def stream_events(
+        self,
+        session_id: str,
+        *,
+        offset: int = 0,
+        timeout_seconds: Optional[int] = None,
+    ) -> AsyncIterator[Dict[str, Any]]:
+        """Stream events from a session via SSE.
+
+        Yields universal events: session.started, turn.started, item.started,
+        item.delta, item.completed, turn.ended, permission.requested,
+        question.requested, error, session.ended.
+        """
+        sid = (session_id or "").strip()
+        if not sid:
+            raise ValueError("session_id is required")
+        if not self._base_url:
+            raise self._unavailable_error(
+                message="Missing SANDBOX_AGENT_BASE_URL",
+                raw_detail="Missing SANDBOX_AGENT_BASE_URL",
+            )
+
+        url = f"{self._base_url}/v1/sessions/{quote(sid)}/events/sse"
+        effective_timeout = float(timeout_seconds if timeout_seconds is not None else self._timeout_seconds)
+        timeout = httpx.Timeout(effective_timeout, connect=min(10.0, effective_timeout))
+        headers: Dict[str, str] = {"Accept": "text/event-stream"}
+        api_key = (getattr(settings, "SANDBOX_AGENT_API_KEY", "") or "").strip()
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            async with client.stream(
+                "GET",
+                url,
+                headers=headers,
+                params={"offset": offset},
+            ) as response:
+                response.raise_for_status()
+                async for line in response.aiter_lines():
+                    if line.startswith("data: "):
+                        data_str = line[6:]
+                        if data_str.strip():
+                            try:
+                                event = json.loads(data_str)
+                                if isinstance(event, dict):
+                                    yield event
+                            except json.JSONDecodeError:
+                                continue
+                    elif line == "":
+                        # SSE event boundary — already handled per data line
+                        pass
+
+    async def iter_prompt_events_rest(
+        self,
+        *,
+        session_id: str,
+        prompt: str,
+        timeout_seconds: int = 90,
+        chat_session_id: Optional[str] = None,
+        business_profile_id: Optional[UUID | str] = None,
+        workspace_domain: Optional[str] = None,
+        task_id: Optional[UUID | str] = None,
+    ) -> AsyncIterator[Dict[str, Any]]:
+        """Send a prompt and stream events via the REST API.
+
+        This replaces iter_prompt_events (ACP) with the simpler REST flow:
+        1. POST /v1/sessions/{id}/messages — send prompt
+        2. GET /v1/sessions/{id}/events/sse — stream universal events
+
+        No JSON-RPC, no envelope parsing, no deduplication needed —
+        sandbox-agent normalizes events across all agents.
+        """
+        sid = (session_id or "").strip()
+        if not sid:
+            raise ValueError("session_id is required")
+
+        # Send the prompt
+        await self.send_message(sid, prompt)
+
+        # Stream events
+        async for event in self.stream_events(sid, offset=0, timeout_seconds=timeout_seconds):
+            event_type = str(event.get("type") or "")
+
+            # Yield all events — callers filter what they need
+            yield event
+
+            # Stop streaming after turn ends
+            if event_type == "turn.ended" or event_type == "session.ended":
+                return
+
+    async def reply_permission(
+        self, session_id: str, permission_id: str, reply: str
+    ) -> None:
+        """Reply to a permission request via REST API.
+
+        reply: "once" | "always" | "reject"
+        """
+        sid = (session_id or "").strip()
+        pid = (permission_id or "").strip()
+        if not sid or not pid:
+            raise ValueError("session_id and permission_id required")
+        await self._request_json(
+            method="POST",
+            path=f"/v1/sessions/{quote(sid)}/reply/permissions/{quote(pid)}",
+            payload={"reply": reply},
+            expected_statuses={200, 204},
+            allow_empty=True,
+        )
+
+    async def reply_question(
+        self, session_id: str, question_id: str, answers: List[List[str]]
+    ) -> None:
+        """Reply to a question request via REST API.
+
+        answers: list of answer groups, e.g. [["yes"]] or [["option1"], ["option2"]]
+        """
+        sid = (session_id or "").strip()
+        qid = (question_id or "").strip()
+        if not sid or not qid:
+            raise ValueError("session_id and question_id required")
+        await self._request_json(
+            method="POST",
+            path=f"/v1/sessions/{quote(sid)}/reply/questions/{quote(qid)}",
+            payload={"answers": answers},
+            expected_statuses={200, 204},
+            allow_empty=True,
+        )
+
+    async def get_session_info(self, session_id: str) -> Optional[Dict[str, Any]]:
+        """Get session info. Returns None if session doesn't exist."""
+        sid = (session_id or "").strip()
+        if not sid:
+            return None
+        try:
+            result = await self._request_json(
+                method="GET",
+                path=f"/v1/sessions/{quote(sid)}",
+                payload=None,
+                expected_statuses={200},
+                allow_empty=False,
+            )
+            return result if isinstance(result, dict) else None
+        except Exception:
+            return None
+
+    async def delete_session(self, session_id: str) -> None:
+        """Delete/terminate a session."""
+        sid = (session_id or "").strip()
+        if not sid:
+            return
+        try:
+            await self._request_json(
+                method="DELETE",
+                path=f"/v1/sessions/{quote(sid)}",
+                payload=None,
+                expected_statuses={200, 204, 404},
+                allow_empty=True,
+            )
+        except Exception:
+            pass
+
+    # =====================================================================
+    # Legacy ACP methods (kept for backward compatibility during migration)
+    # =====================================================================
 
     async def reply_opencode_question(self, *, question_id: str, response: str) -> None:
         """Best-effort reply to an /opencode question request."""
@@ -502,17 +753,43 @@ class SandboxAgentService:
         workspace_domain: Optional[str] = None,
         task_id: Optional[UUID | str] = None,
     ) -> AsyncIterator[Dict[str, Any]]:
-        """Stream raw sandbox-agent events for a prompt."""
-        async for event in self._iter_stream_events(
-            sandbox_session_id,
-            prompt,
-            timeout_seconds=timeout_seconds,
-            chat_session_id=chat_session_id,
-            business_profile_id=business_profile_id,
-            workspace_domain=workspace_domain,
-            task_id=task_id,
-        ):
-            yield event
+        """Stream raw sandbox-agent events for a prompt.
+
+        Routes through the REST API when SANDBOX_USE_REST_API=true,
+        otherwise falls back to the legacy ACP protocol.
+        """
+        use_rest = getattr(settings, "SANDBOX_USE_REST_API", False)
+
+        if use_rest:
+            # REST path: session_id is used directly (no ACP encoding)
+            # For backward compat, strip ACP prefix if present
+            sid = sandbox_session_id
+            if sid.startswith("acp:"):
+                parts = sid.split(":", 2)
+                sid = parts[2] if len(parts) == 3 else sid
+
+            async for event in self.iter_prompt_events_rest(
+                session_id=sid,
+                prompt=prompt,
+                timeout_seconds=timeout_seconds,
+                chat_session_id=chat_session_id,
+                business_profile_id=business_profile_id,
+                workspace_domain=workspace_domain,
+                task_id=task_id,
+            ):
+                yield event
+        else:
+            # Legacy ACP path
+            async for event in self._iter_stream_events(
+                sandbox_session_id,
+                prompt,
+                timeout_seconds=timeout_seconds,
+                chat_session_id=chat_session_id,
+                business_profile_id=business_profile_id,
+                workspace_domain=workspace_domain,
+                task_id=task_id,
+            ):
+                yield event
 
     @property
     def _base_url(self) -> str:

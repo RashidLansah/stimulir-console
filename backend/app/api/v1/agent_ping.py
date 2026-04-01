@@ -242,6 +242,9 @@ class SlackInstallationOut(BaseModel):
     connected_identity: Optional[str] = None
     linked_at: Optional[datetime] = None
     metadata: Dict[str, Any] = Field(default_factory=dict)
+    ownership_scope: str = "workspace"
+    user_id: Optional[str] = None
+    connected_by_email: Optional[str] = None
 
 
 @router.post("/inbound")
@@ -421,6 +424,67 @@ async def start_slack_install(
     return SlackInstallStartResponse(auth_url=auth_url, state=state_token)
 
 
+@router.get("/sessions/communication-history")
+async def list_communication_session_history(
+    request: Request,
+    domain: Optional[str] = None,
+    limit: int = 20,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+):
+    """List communication adapter sessions (Slack/WhatsApp/Telegram) as chat history.
+
+    Returns sessions in the same format as regular chat history for merging in the frontend sidebar.
+    """
+    scope = await resolve_authorized_business_scope(
+        db=db, current_user=current_user, request=request,
+        x_business_profile_id=request.headers.get("X-Business-Profile-Id"),
+        required=False, context="communication session history",
+    )
+    bp_id = scope.business_profile_id if scope else None
+
+    from sqlalchemy import select
+    from app.models.agent_trace import AgentChat, AgentMessage
+
+    query = select(AgentChat).where(
+        AgentChat.communication_session_key.isnot(None),
+    )
+    if bp_id:
+        query = query.where(AgentChat.business_profile_id == bp_id)
+    if domain:
+        # Filter by domain via business_operation join
+        from app.models.business_operation import BusinessOperation
+        query = query.join(BusinessOperation, AgentChat.business_operation_id == BusinessOperation.id, isouter=True).where(
+            BusinessOperation.domain.ilike(f"%{domain}%")
+        )
+
+    query = query.order_by(AgentChat.created_at.desc()).limit(min(limit, 50))
+    result = await db.execute(query)
+    chats = result.scalars().all()
+
+    sessions = []
+    for chat in chats:
+        # Count messages
+        msg_result = await db.execute(
+            select(AgentMessage).where(AgentMessage.chat_id == chat.id).limit(1)
+        )
+        has_messages = msg_result.scalar_one_or_none() is not None
+
+        sessions.append({
+            "id": str(chat.id),
+            "title": chat.title or f"{(chat.communication_provider or 'chat').title()} conversation",
+            "provider": chat.communication_provider,
+            "communication_session_key": chat.communication_session_key,
+            "status": chat.status,
+            "context_type": chat.context_type,
+            "has_messages": has_messages,
+            "created_at": chat.created_at.isoformat() if chat.created_at else None,
+            "completed_at": chat.completed_at.isoformat() if chat.completed_at else None,
+        })
+
+    return {"sessions": sessions, "count": len(sessions)}
+
+
 @router.get("/channels/slack/installations", response_model=list[SlackInstallationOut])
 async def list_slack_installations(
     request: Request,
@@ -453,6 +517,9 @@ async def list_slack_installations(
             connected_identity=row.connected_identity,
             linked_at=row.linked_at,
             metadata=dict(row.metadata or {}),
+            ownership_scope=row.ownership_scope or "workspace",
+            user_id=row.user_id,
+            connected_by_email=row.connected_by_email,
         )
         for row in rows
     ]
@@ -580,6 +647,7 @@ async def slack_oauth_callback(
             )
         )
 
+    _connecting_user_id = state_row.created_by if hasattr(state_row, "created_by") else None
     await upsert_channel_state_payload(
         db,
         provider="slack",
@@ -591,6 +659,9 @@ async def slack_oauth_callback(
         linked_at=datetime.utcnow(),
         disconnected_at=None,
         last_error=None,
+        business_profile_id=state_row.business_profile_id,
+        user_id=_connecting_user_id,
+        ownership_scope="user" if _connecting_user_id else "workspace",
     )
     await upsert_communication_route_link(
         db,
@@ -599,6 +670,7 @@ async def slack_oauth_callback(
         account_id=team_id,
         peer_id=None,
         thread_id=None,
+        user_id=_connecting_user_id,
         agent_id="main",
         priority=10,
         enabled=True,
@@ -684,6 +756,56 @@ async def get_whatsapp_status(current_user: dict = Depends(deps.get_current_user
     return await client.get_whatsapp_status()
 
 
+@router.get("/channels/{provider}/connection-status")
+async def get_channel_connection_status(
+    provider: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+):
+    """Check the current user's ownership status for a communication channel.
+
+    Returns whether the user has a connected channel and the ownership scope.
+    """
+    scope = await resolve_authorized_business_scope(request, db, current_user)
+    user_id = _current_user_uuid(current_user)
+
+    # Find the user's route links for this provider
+    from app.services.communication_channels import list_business_workspace_installations, check_channel_ownership
+    installations = await list_business_workspace_installations(
+        db, provider=provider, business_profile_id=scope.business_profile_id,
+    )
+
+    results = []
+    for inst in installations:
+        ownership = await check_channel_ownership(
+            db, provider=provider, account_key=inst.account_id, current_user_id=user_id,
+        )
+        results.append({
+            "account_id": inst.account_id,
+            "team_name": inst.team_name,
+            **ownership,
+        })
+
+    # Also check for user-scoped installations not in the business list
+    user_installations = await list_business_workspace_installations(
+        db, provider=provider, business_profile_id=scope.business_profile_id, user_id=user_id,
+    )
+    seen = {r["account_id"] for r in results}
+    for inst in user_installations:
+        if inst.account_id not in seen:
+            results.append({
+                "account_id": inst.account_id,
+                "team_name": inst.team_name,
+                "owned": True,
+                "status": inst.status,
+                "owner_user_id": str(user_id),
+                "ownership_scope": "user",
+            })
+
+    return {"provider": provider, "connections": results}
+
+
 @router.post("/channels/slack/disconnect")
 async def disconnect_slack(
     request: Request,
@@ -738,12 +860,82 @@ async def disconnect_slack(
         links = result.scalars().all()
 
     disabled_count = 0
+    disconnected_channel_states = 0
     for link in links:
         link.enabled = False
         disabled_count += 1
+        # Also disconnect user-scoped channel state if this is a user-owned route
+        if link.user_id and link.account_id:
+            try:
+                from app.services.communication_channels import get_channel_state
+                user_state = await get_channel_state(
+                    db, provider="slack", account_key=link.account_id, user_id=link.user_id
+                )
+                if user_state and user_state.status == "connected":
+                    user_state.status = "disconnected"
+                    user_state.disconnected_at = datetime.utcnow()
+                    disconnected_channel_states += 1
+            except Exception:
+                pass
 
     await db.commit()
-    return {"status": "disconnected", "routes_disabled": disabled_count}
+    return {"status": "disconnected", "routes_disabled": disabled_count, "channel_states_disconnected": disconnected_channel_states}
+
+
+@router.post("/channels/whatsapp/claim")
+async def claim_whatsapp_connection(
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+):
+    """Bind a WhatsApp device pairing to the current user after linking.
+
+    Called after the QR code / device pairing completes. Creates or updates the
+    channel state and route link with user ownership.
+    """
+    scope = await resolve_authorized_business_scope(
+        db=db,
+        current_user=current_user,
+        request=request,
+        x_business_profile_id=request.headers.get("X-Business-Profile-Id"),
+        required=True,
+        context="whatsapp claim",
+    )
+    if scope is None:
+        raise HTTPException(status_code=400, detail="business_profile_id required")
+
+    body = await request.json()
+    account_key = str(body.get("account_key") or body.get("phone_number_id") or "").strip()
+    if not account_key:
+        raise HTTPException(status_code=400, detail="account_key or phone_number_id required")
+
+    user_id = _current_user_uuid(current_user)
+
+    await upsert_channel_state_payload(
+        db,
+        provider="whatsapp",
+        account_key=account_key,
+        state=None,
+        status="connected",
+        connected_identity=account_key,
+        linked_at=datetime.utcnow(),
+        business_profile_id=scope.business_profile_id,
+        user_id=user_id,
+        ownership_scope="user",
+    )
+    await upsert_communication_route_link(
+        db,
+        provider="whatsapp",
+        business_profile_id=scope.business_profile_id,
+        account_id=account_key,
+        user_id=user_id,
+        agent_id="main",
+        priority=10,
+        enabled=True,
+        metadata={"source": "whatsapp_claim", "claimed_by": str(user_id)},
+    )
+    await db.commit()
+    return {"status": "claimed", "provider": "whatsapp", "account_key": account_key, "user_id": str(user_id)}
 
 
 @router.post("/channels/whatsapp/link")

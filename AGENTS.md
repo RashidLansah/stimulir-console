@@ -304,6 +304,32 @@ VITE_SUPABASE_ANON_KEY=...
 3. **Auth required** - Most endpoints need `Depends(deps.get_current_user)`
 4. **Multi-tenant** - Data scoped to BusinessProfile
 5. **Migrations** - Never modify models without Alembic migration
+6. **RLS mandatory** - Every new table MUST have Row Level Security enabled (see below)
+
+## Database Security (RLS)
+
+**Every table in the `public` schema MUST have Row Level Security (RLS) enabled.** This is enforced by Supabase — tables without RLS are flagged as "UNRESTRICTED" and are a security risk.
+
+### Required in every migration that creates a table:
+
+```python
+# After op.create_table("my_table", ...):
+op.execute("ALTER TABLE my_table ENABLE ROW LEVEL SECURITY")
+op.execute("ALTER TABLE my_table FORCE ROW LEVEL SECURITY")
+_create_policy_if_missing("my_table", "service_role_bypass", "service_role")
+_create_policy_if_missing("my_table", "postgres_bypass", "postgres")
+```
+
+The `_create_policy_if_missing` helper is defined in existing migrations — copy it from `c0mmch001_add_communication_channel_state_and_route_links.py`.
+
+### Verify after migration:
+
+```sql
+-- Must return zero rows:
+SELECT tablename FROM pg_tables WHERE schemaname = 'public' AND NOT rowsecurity;
+```
+
+### Never skip this. There are no exceptions.
 
 ## Brand Colors
 

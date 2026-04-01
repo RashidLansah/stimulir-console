@@ -916,6 +916,15 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
         sessionRef.current = localSession;
         setSession(localSession);
         setMessages(storedMessages);
+        // Restore ext-app cards synchronously to avoid flash of empty state
+        const restoredCards = getStoredExtAppCards(sessionId);
+        if (restoredCards.length > 0) {
+          _setExtAppCards(restoredCards);
+        }
+        const restoredActions = getStoredPendingActions(sessionId);
+        if (restoredActions.length > 0) {
+          _setPendingActions(restoredActions);
+        }
         // Rebuild conversation ref from messages
         conversationRef.current = storedMessages.map(m => ({
           role: m.role as 'user' | 'assistant' | 'system',

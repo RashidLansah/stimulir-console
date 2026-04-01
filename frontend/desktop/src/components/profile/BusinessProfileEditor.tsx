@@ -4704,11 +4704,14 @@ export function BusinessProfileEditor({
                           statusChipLabel = 'Link ready';
                         }
                       } else if (provider === 'slack') {
+                        const userOwnedInstall = slackInstallations.find((i) => i.ownership_scope === 'user' && i.user_id);
                         statusChipLabel =
                           runtimeConfigured === false
                             ? 'Not configured'
                             : slackInstallationCount > 0
-                              ? `${slackInstallationCount} workspace${slackInstallationCount === 1 ? '' : 's'}`
+                              ? userOwnedInstall
+                                ? `Your connection${slackInstallationCount > 1 ? ` + ${slackInstallationCount - 1} workspace` : ''}`
+                                : `${slackInstallationCount} workspace${slackInstallationCount === 1 ? '' : 's'}`
                               : 'Needs install';
                       }
 
@@ -4778,9 +4781,23 @@ export function BusinessProfileEditor({
                               </div>
 
                               <div className="mt-2 flex flex-wrap gap-1.5">
-                                <span className="rounded-md border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
-                                  {meta.sourceLabel}
-                                </span>
+                                {provider === 'slack' && slackInstallationCount > 0 ? (
+                                  <>
+                                    {slackInstallations.some((i) => i.ownership_scope === 'user' && i.connected_by_email) ? (
+                                      <span className="rounded-md border border-primary/30 bg-primary/5 px-2 py-0.5 text-[11px] font-medium text-primary">
+                                        your connection: {slackInstallations.find((i) => i.ownership_scope === 'user')?.connected_by_email?.split('@')[0]}
+                                      </span>
+                                    ) : (
+                                      <span className="rounded-md border border-amber-300/50 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-700">
+                                        workspace connection
+                                      </span>
+                                    )}
+                                  </>
+                                ) : (
+                                  <span className="rounded-md border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                                    {meta.sourceLabel}
+                                  </span>
+                                )}
                                 {statusChipLabel ? (
                                   <span className="rounded-md border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
                                     {statusChipLabel}

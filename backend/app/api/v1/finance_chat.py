@@ -4069,6 +4069,7 @@ async def finance_chat_stream(
             _slack_ctx = await render_slack_team_members_context(
                 db,
                 business_profile_id=str(scope.business_profile_id),
+                user_id=str(current_user.get("id", "")) if current_user else None,
             )
             if _slack_ctx:
                 _skill_runtime_ctx["slack_workspace_members"] = _slack_ctx

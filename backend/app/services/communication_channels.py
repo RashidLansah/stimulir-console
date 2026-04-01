@@ -34,6 +34,9 @@ class WorkspaceInstallationSummary:
     status: str = "disconnected"
     linked_at: datetime | None = None
     metadata: dict[str, Any] | None = None
+    ownership_scope: str = "workspace"
+    user_id: str | None = None
+    connected_by_email: str | None = None
 
 
 _ONBOARDING_TOKEN_RE = re.compile(
@@ -165,6 +168,7 @@ async def resolve_communication_route(
     peer_id: str | None = None,
     thread_id: str | None = None,
     text: str | None = None,
+    user_id: str | UUID | None = None,
 ) -> ResolvedCommunicationRoute:
     provider_norm = _normalize_token(provider)
     if not provider_norm:
@@ -182,6 +186,7 @@ async def resolve_communication_route(
     peer_norm = _normalize_token(peer_id)
     thread_norm = _normalize_token(thread_id)
 
+    user_uuid_str = str(user_id).strip() if user_id else None
     best: CommunicationRouteLink | None = None
     best_score = -1
     for link in links:
@@ -194,6 +199,9 @@ async def resolve_communication_route(
         ):
             continue
         score = _route_score(link)
+        # User-owned routes get a strong preference bonus
+        if user_uuid_str and link.user_id and str(link.user_id) == user_uuid_str:
+            score += 10
         if score > best_score:
             best = link
             best_score = score
@@ -233,18 +241,23 @@ async def get_channel_state(
     *,
     provider: str,
     account_key: str,
+    user_id: str | UUID | None = None,
 ) -> CommunicationChannelState | None:
     provider_norm = _normalize_token(provider)
     account_norm = _normalize_token(account_key)
     if not provider_norm or not account_norm:
         return None
 
-    result = await db.execute(
-        select(CommunicationChannelState).where(
-            CommunicationChannelState.provider == provider_norm,
-            CommunicationChannelState.account_key == account_norm,
-        )
+    query = select(CommunicationChannelState).where(
+        CommunicationChannelState.provider == provider_norm,
+        CommunicationChannelState.account_key == account_norm,
     )
+    if user_id is not None:
+        query = query.where(CommunicationChannelState.user_id == UUID(str(user_id)))
+    else:
+        query = query.where(CommunicationChannelState.user_id.is_(None))
+
+    result = await db.execute(query)
     return result.scalar_one_or_none()
 
 
@@ -253,8 +266,9 @@ async def read_channel_state_payload(
     *,
     provider: str,
     account_key: str,
+    user_id: str | UUID | None = None,
 ) -> dict[str, Any]:
-    row = await get_channel_state(db, provider=provider, account_key=account_key)
+    row = await get_channel_state(db, provider=provider, account_key=account_key, user_id=user_id)
     state_payload: dict[str, Any] | None = None
     if row and row.state_encrypted:
         try:
@@ -271,6 +285,9 @@ async def read_channel_state_payload(
         "last_error": str(row.last_error or "").strip() or None if row else None,
         "metadata": dict(row.metadata_json or {}) if row else {},
         "state": state_payload,
+        "ownership_scope": str(row.ownership_scope or "workspace") if row else "workspace",
+        "user_id": str(row.user_id) if row and row.user_id else None,
+        "business_profile_id": str(row.business_profile_id) if row and row.business_profile_id else None,
     }
 
 
@@ -286,15 +303,21 @@ async def upsert_channel_state_payload(
     linked_at: datetime | None = None,
     disconnected_at: datetime | None = None,
     last_error: str | None = None,
+    business_profile_id: str | UUID | None = None,
+    user_id: str | UUID | None = None,
+    ownership_scope: str | None = None,
 ) -> CommunicationChannelState:
     provider_norm = _normalize_token(provider)
     account_norm = _normalize_token(account_key)
     if not provider_norm or not account_norm:
         raise ValueError("provider and account_key are required")
 
-    row = await get_channel_state(db, provider=provider_norm, account_key=account_norm)
+    user_uuid = UUID(str(user_id)) if user_id else None
+    row = await get_channel_state(db, provider=provider_norm, account_key=account_norm, user_id=user_uuid)
     if row is None:
         row = CommunicationChannelState(provider=provider_norm, account_key=account_norm)
+        if user_uuid:
+            row.user_id = user_uuid
         db.add(row)
 
     if state is not None:
@@ -307,6 +330,12 @@ async def upsert_channel_state_payload(
     row.linked_at = linked_at
     row.disconnected_at = disconnected_at
     row.last_error = str(last_error or "").strip() or None
+    if business_profile_id is not None:
+        row.business_profile_id = UUID(str(business_profile_id))
+    if user_id is not None:
+        row.user_id = user_uuid
+    if ownership_scope is not None:
+        row.ownership_scope = str(ownership_scope).strip() or "workspace"
     await db.flush()
     return row
 
@@ -407,25 +436,66 @@ async def find_conflicting_workspace_route(
     return result.scalar_one_or_none()
 
 
+async def check_channel_ownership(
+    db: AsyncSession,
+    *,
+    provider: str,
+    account_key: str,
+    current_user_id: str | UUID,
+) -> dict[str, Any]:
+    """Check if the current user owns the channel connection.
+
+    Returns ownership status mirroring the mail adapter pattern.
+    """
+    # First try user-scoped state
+    user_row = await get_channel_state(db, provider=provider, account_key=account_key, user_id=current_user_id)
+    if user_row and user_row.status == "connected":
+        return {
+            "owned": True,
+            "status": "connected",
+            "owner_user_id": str(user_row.user_id),
+            "ownership_scope": "user",
+        }
+
+    # Fall back to workspace-level state
+    ws_row = await get_channel_state(db, provider=provider, account_key=account_key, user_id=None)
+    if ws_row and ws_row.status == "connected":
+        return {
+            "owned": True,
+            "status": "connected",
+            "owner_user_id": None,
+            "ownership_scope": "workspace",
+        }
+
+    return {
+        "owned": False,
+        "status": "not_connected",
+        "owner_user_id": None,
+        "ownership_scope": "workspace",
+    }
+
+
 async def list_business_workspace_installations(
     db: AsyncSession,
     *,
     provider: str,
     business_profile_id: str | UUID,
+    user_id: str | UUID | None = None,
 ) -> list[WorkspaceInstallationSummary]:
     provider_norm = _normalize_token(provider)
     if not provider_norm:
         return []
     business_uuid = UUID(str(business_profile_id))
-    result = await db.execute(
-        select(CommunicationRouteLink).where(
-            CommunicationRouteLink.provider == provider_norm,
-            CommunicationRouteLink.business_profile_id == business_uuid,
-            CommunicationRouteLink.enabled.is_(True),
-            CommunicationRouteLink.peer_id.is_(None),
-            CommunicationRouteLink.thread_id.is_(None),
-        )
+    query = select(CommunicationRouteLink).where(
+        CommunicationRouteLink.provider == provider_norm,
+        CommunicationRouteLink.business_profile_id == business_uuid,
+        CommunicationRouteLink.enabled.is_(True),
+        CommunicationRouteLink.peer_id.is_(None),
+        CommunicationRouteLink.thread_id.is_(None),
     )
+    if user_id is not None:
+        query = query.where(CommunicationRouteLink.user_id == UUID(str(user_id)))
+    result = await db.execute(query)
     links = list(result.scalars().all())
     if not links:
         return []
@@ -440,6 +510,19 @@ async def list_business_workspace_installations(
             dict(link.metadata_json or {}),
             dict(state_payload.get("metadata") or {}),
         )
+        # Resolve ownership from channel state or route link
+        link_user_id = str(link.user_id) if link.user_id else None
+        ownership = str(state_payload.get("ownership_scope") or "workspace")
+        connected_by = None
+        if link_user_id:
+            try:
+                from app.models.user import User
+                user_row = await db.execute(select(User.email).where(User.id == link.user_id))
+                user_email = user_row.scalar_one_or_none()
+                connected_by = str(user_email) if user_email else None
+            except Exception:
+                pass
+
         summaries.append(
             WorkspaceInstallationSummary(
                 provider=provider_norm,
@@ -450,6 +533,9 @@ async def list_business_workspace_installations(
                 status=str(state_payload.get("status") or "disconnected"),
                 linked_at=datetime.fromisoformat(state_payload["linked_at"]) if state_payload.get("linked_at") else None,
                 metadata=metadata,
+                ownership_scope=ownership if link_user_id else "workspace",
+                user_id=link_user_id,
+                connected_by_email=connected_by,
             )
         )
     summaries.sort(key=lambda row: (row.linked_at or datetime.min), reverse=True)

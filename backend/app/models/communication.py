@@ -24,20 +24,52 @@ class CommunicationChannelState(Base):
     linked_at = Column(DateTime, nullable=True)
     disconnected_at = Column(DateTime, nullable=True)
     last_error = Column(Text, nullable=True)
+
+    # User-level scoping (added for multi-user workspace support)
+    business_profile_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("business_profiles.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    user_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    ownership_scope = Column(String(16), nullable=False, default="workspace")
+
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
 
     __table_args__ = (
+        # Workspace-level: one entry per (provider, account_key) when user_id is NULL
         Index(
-            "uq_communication_channel_states_provider_account",
+            "uq_communication_channel_states_provider_account_workspace",
             "provider",
             "account_key",
             unique=True,
+            postgresql_where=text("user_id IS NULL"),
+        ),
+        # User-level: one entry per (provider, account_key, user_id)
+        Index(
+            "uq_communication_channel_states_provider_account_user",
+            "provider",
+            "account_key",
+            "user_id",
+            unique=True,
+            postgresql_where=text("user_id IS NOT NULL"),
         ),
         Index(
             "ix_communication_channel_states_provider_status",
             "provider",
             "status",
+        ),
+        Index(
+            "ix_communication_channel_states_business_user",
+            "business_profile_id",
+            "user_id",
         ),
     )
 
@@ -97,6 +129,7 @@ class CommunicationRouteLink(Base):
     peer_id = Column(String(255), nullable=True, index=True)
     thread_id = Column(String(255), nullable=True, index=True)
     user_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    ops_domain = Column(String(32), nullable=True)  # finance_ops, growth_ops, engineering_ops
     agent_id = Column(String(128), nullable=True)
     contact_id = Column(
         UUID(as_uuid=True),

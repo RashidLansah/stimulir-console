@@ -9,16 +9,15 @@ Tracks:
 """
 import uuid
 from datetime import datetime
-from typing import Optional, List, Dict, Any
+from typing import Dict, Any
 from enum import Enum
 
 from sqlalchemy import (
-    Column, String, Text, Integer, Float, Boolean, DateTime,
-    ForeignKey, JSON, Index, Enum as SQLEnum
+    Column, String, Text, Integer, DateTime,
+    ForeignKey, JSON, Enum as SQLEnum
 )
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import relationship
-from sqlalchemy.future import select
 
 from app.core.database import Base
 
@@ -86,6 +85,10 @@ class AgentChat(Base):
     input_tokens = Column(Integer, nullable=True)
     output_tokens = Column(Integer, nullable=True)
     total_tokens = Column(Integer, nullable=True)
+
+    # Communication adapter session linkage
+    communication_session_key = Column(String(512), nullable=True, index=True)
+    communication_provider = Column(String(32), nullable=True)  # slack, whatsapp, telegram
 
     # Audit
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)

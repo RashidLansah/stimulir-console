@@ -61,6 +61,9 @@ export interface SlackInstallation {
   connected_identity?: string | null;
   linked_at?: string | null;
   metadata?: Record<string, any>;
+  ownership_scope?: 'workspace' | 'user';
+  user_id?: string | null;
+  connected_by_email?: string | null;
 }
 
 export interface SlackInstallStartResponse {
@@ -120,4 +123,28 @@ export const agentPingChatApi = {
     const res = await apiClient.post('/api/v1/agent-ping/channels/whatsapp/logout');
     return res.data as WhatsAppChannelStatus;
   },
+  listCommunicationSessions: async (businessProfileId: string, domain?: string) => {
+    const res = await apiClient.get('/api/v1/agent-ping/sessions/communication-history', {
+      headers: { 'X-Business-Profile-Id': businessProfileId },
+      params: domain ? { domain } : undefined,
+    });
+    return res.data as CommunicationSessionHistory;
+  },
 };
+
+export interface CommunicationSessionSummary {
+  id: string;
+  title: string;
+  provider?: string;
+  communication_session_key?: string;
+  status: string;
+  context_type?: string;
+  has_messages: boolean;
+  created_at?: string;
+  completed_at?: string;
+}
+
+export interface CommunicationSessionHistory {
+  sessions: CommunicationSessionSummary[];
+  count: number;
+}

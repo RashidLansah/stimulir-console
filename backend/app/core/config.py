@@ -575,6 +575,7 @@ class Settings(BaseSettings):
     SANDBOX_AGENT_DEFAULT_AGENT: str = "opencode"
     SANDBOX_AGENT_DEFAULT_MODEL: str = "hybrie-token-factory/moonshotai/Kimi-K2.5"
     SANDBOX_AGENT_DEFAULT_PERMISSION_MODE: str = "bypass"
+    SANDBOX_USE_REST_API: bool = True  # REST API is the default; set False only to fallback to legacy ACP
     SANDBOX_AGENT_DEFAULT_AGENT_MODE: str = "build"
     SANDBOX_AGENT_TIMEOUT_SECONDS: int = 90
     # Per-event idle guard for chat streaming. Set > 0 to enable, 0 to disable.

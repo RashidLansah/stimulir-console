@@ -1,6 +1,6 @@
 import logging
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -10,6 +10,9 @@ from app.services.trace_logger import ChatTraceLogger
 from app.services.growth_llm import GrowthLLMClient
 
 logger = logging.getLogger(__name__)
+
+if TYPE_CHECKING:
+    from app.models.agent_trace import AgentChat
 
 
 def _format_attachments(attachments: List[Dict[str, Any]]) -> str:
@@ -230,11 +233,130 @@ async def _handle_receipt_from_slack(
     )
 
 
+DOMAIN_ALIASES: Dict[str, str] = {
+    "finance": "finance_ops",
+    "finance_ops": "finance_ops",
+    "accounting": "finance_ops",
+    "engineering": "engineering_ops",
+    "engineering_ops": "engineering_ops",
+    "dev": "engineering_ops",
+    "growth": "growth_ops",
+    "growth_ops": "growth_ops",
+    "sales": "growth_ops",
+}
+
+DOMAIN_LABELS: Dict[str, str] = {
+    "finance_ops": "Finance",
+    "engineering_ops": "Engineering",
+    "growth_ops": "Growth",
+}
+
+DOMAIN_SYSTEM_PROMPTS: Dict[str, str] = {
+    "finance_ops": "You are Stimulir's finance assistant. Focus on accounting, invoices, expenses, reconciliation, and financial reporting.",
+    "engineering_ops": "You are Stimulir's engineering assistant. Focus on code reviews, sprint planning, deployments, and technical tasks.",
+    "growth_ops": "You are Stimulir's growth assistant. Focus on leads, signals, pipeline, outreach, and market intelligence.",
+}
+
+
+def parse_command(text: str) -> tuple[Optional[str], Optional[str], str]:
+    """Parse a command from the first line of a message.
+
+    Supports both `!command` and `/command` prefixes. The `!` prefix is preferred
+    because Slack intercepts `/` as native slash commands before they reach the bot.
+
+    Returns (command, arg, remaining_text). If no command, returns (None, None, original_text).
+    """
+    raw = (text or "").strip()
+    if not raw or (not raw.startswith("!") and not raw.startswith("/")):
+        return None, None, raw
+    first_line, _, rest = raw.partition("\n")
+    parts = first_line.strip().split(maxsplit=1)
+    # Normalize: strip the prefix character, keep as /command internally
+    command = "/" + parts[0].lstrip("!/").lower()
+    arg = parts[1].strip() if len(parts) > 1 else None
+    return command, arg, rest.strip()
+
+
+async def _find_or_create_comm_session(
+    db: AsyncSession,
+    *,
+    session_key: str,
+    provider: str,
+    business_profile_id: Optional[UUID],
+    ops_domain: str = "finance_ops",
+) -> "AgentChat":
+    """Find an existing AgentChat for this communication session, or create one."""
+    from sqlalchemy import select
+    from app.models.agent_trace import AgentChat
+
+    result = await db.execute(
+        select(AgentChat).where(
+            AgentChat.communication_session_key == session_key,
+            AgentChat.status == "running",
+        ).order_by(AgentChat.created_at.desc()).limit(1)
+    )
+    existing = result.scalar_one_or_none()
+    if existing:
+        return existing
+
+    # Create new session
+    chat = AgentChat(
+        business_profile_id=business_profile_id,
+        communication_session_key=session_key,
+        communication_provider=provider,
+        context_type="agent_ping",
+        status="running",
+        title=f"{DOMAIN_LABELS.get(ops_domain, 'Chat')} — {provider.title()}",
+    )
+    db.add(chat)
+    await db.flush()
+    return chat
+
+
+async def _list_recent_sessions(
+    db: AsyncSession,
+    *,
+    business_profile_id: Optional[UUID],
+    provider: str,
+    limit: int = 5,
+) -> List[Dict[str, Any]]:
+    """List recent communication sessions for a business + provider."""
+    from sqlalchemy import select
+    from app.models.agent_trace import AgentChat
+
+    query = select(AgentChat).where(
+        AgentChat.communication_provider == provider,
+        AgentChat.communication_session_key.isnot(None),
+    )
+    if business_profile_id:
+        query = query.where(AgentChat.business_profile_id == business_profile_id)
+    query = query.order_by(AgentChat.created_at.desc()).limit(limit)
+
+    result = await db.execute(query)
+    sessions = result.scalars().all()
+    return [
+        {
+            "id": str(s.id)[:8],
+            "title": s.title or "Untitled",
+            "session_key": s.communication_session_key,
+            "created_at": s.created_at.isoformat() if s.created_at else None,
+            "status": s.status,
+        }
+        for s in sessions
+    ]
+
+
+def _format_command_response(command: str, arg: Optional[str], result: str, provider: str) -> str:
+    """Format a command response appropriate for the platform."""
+    return result  # Plain text for all platforms; Slack blocks can be added later
+
+
 async def handle_inbound(db: AsyncSession, payload: Dict[str, Any]) -> None:
     session_key = payload.get("session_key")
     text = payload.get("text")
     attachments = payload.get("attachments") or []
     business_profile_id = payload.get("business_profile_id")
+    provider = payload.get("channel") or payload.get("provider") or "slack"
 
     if not session_key:
         logger.warning("AgentPing inbound missing session_key")
@@ -247,6 +369,115 @@ async def handle_inbound(db: AsyncSession, payload: Dict[str, Any]) -> None:
         except ValueError:
             logger.warning("Invalid business_profile_id in AgentPing inbound payload")
 
+    # ── Parse commands (/domain, /new, /sessions, /help) ────────────
+    command, arg, remaining_text = parse_command(text or "")
+
+    # Resolve ops_domain — from command, route link, or default
+    ops_domain = "finance_ops"  # Default
+    try:
+        from sqlalchemy import select
+        from app.models.communication import CommunicationRouteLink
+        route_result = await db.execute(
+            select(CommunicationRouteLink.ops_domain, CommunicationRouteLink.metadata_json).where(
+                CommunicationRouteLink.provider == provider,
+                CommunicationRouteLink.business_profile_id == profile_uuid,
+                CommunicationRouteLink.enabled.is_(True),
+            ).limit(1)
+        )
+        route_row = route_result.first()
+        if route_row:
+            route_domain = route_row[0]
+            route_metadata = route_row[1] or {}
+            ops_domain = route_domain or route_metadata.get("ops_domain") or ops_domain
+    except Exception:
+        pass
+
+    # Handle / commands
+    if command == "/domain":
+        new_domain = DOMAIN_ALIASES.get((arg or "").lower().strip())
+        if not new_domain:
+            valid = ", ".join(sorted(DOMAIN_ALIASES.keys()))
+            response = f"Unknown domain '{arg}'. Valid options: {valid}"
+        else:
+            # Update route link metadata with new domain
+            ops_domain = new_domain
+            try:
+                from sqlalchemy import update
+                from app.models.communication import CommunicationRouteLink
+                await db.execute(
+                    update(CommunicationRouteLink).where(
+                        CommunicationRouteLink.provider == provider,
+                        CommunicationRouteLink.business_profile_id == profile_uuid,
+                        CommunicationRouteLink.enabled.is_(True),
+                    ).values(ops_domain=new_domain)
+                )
+                await db.commit()
+            except Exception as exc:
+                logger.warning("Failed to update route domain: %s", exc)
+            label = DOMAIN_LABELS.get(new_domain, new_domain)
+            response = f"Switched to {label} workspace. I'll now focus on {label.lower()} tasks and operations."
+
+        client = AgentPingClient()
+        await client.send_message(session_key=session_key, text=response, attachments=[])
+        if not remaining_text:
+            return
+        text = remaining_text  # Process the rest of the message
+
+    elif command == "/new":
+        # Create a new session — update session_key with timestamp
+        new_domain = DOMAIN_ALIASES.get((arg or "").lower().strip()) or ops_domain
+        ops_domain = new_domain
+        label = DOMAIN_LABELS.get(new_domain, new_domain)
+        response = f"Started a new {label} session. What would you like to work on?"
+        client = AgentPingClient()
+        await client.send_message(session_key=session_key, text=response, attachments=[])
+        # Close the old session and let the next message create a new one
+        try:
+            from sqlalchemy import select as _select
+            from app.models.agent_trace import AgentChat
+            old_result = await db.execute(
+                _select(AgentChat).where(
+                    AgentChat.communication_session_key == session_key,
+                    AgentChat.status == "running",
+                )
+            )
+            for old_chat in old_result.scalars().all():
+                old_chat.complete(success=True)
+            await db.commit()
+        except Exception:
+            pass
+        if not remaining_text:
+            return
+        text = remaining_text
+
+    elif command == "/sessions":
+        sessions = await _list_recent_sessions(
+            db, business_profile_id=profile_uuid, provider=provider,
+        )
+        if not sessions:
+            response = "No recent sessions found."
+        else:
+            lines = ["Recent sessions:"]
+            for i, s in enumerate(sessions, 1):
+                lines.append(f"{i}. {s['title']} — {s['id']}")
+            response = "\n".join(lines)
+        client = AgentPingClient()
+        await client.send_message(session_key=session_key, text=response, attachments=[])
+        return
+
+    elif command == "/help":
+        response = (
+            "Available commands:\n"
+            "/domain <finance|engineering|growth> — Switch workspace domain\n"
+            "/new [domain] — Start a fresh session\n"
+            "/sessions — List recent sessions\n"
+            "/help — Show this help"
+        )
+        client = AgentPingClient()
+        await client.send_message(session_key=session_key, text=response, attachments=[])
+        return
+
+    # ── Fetch conversation history ───────────────────────────────────
     history: List[Dict[str, str]] = []
     try:
         client = AgentPingClient()
@@ -263,7 +494,6 @@ async def handle_inbound(db: AsyncSession, payload: Dict[str, Any]) -> None:
     is_chase = session_key and session_key.startswith("chase:")
 
     if is_chase:
-        # Try receipt image ingestion first (vision extraction is a side-effect, not the response driver)
         task_ref = await _is_chase_reply_with_image(session_key, attachments, history)
         receipt_context = ""
         if task_ref and profile_uuid:
@@ -273,7 +503,6 @@ async def handle_inbound(db: AsyncSession, payload: Dict[str, Any]) -> None:
             )
             receipt_context = f"\n\n[SYSTEM: Receipt was processed. Result: {receipt_result}]"
 
-        # Load the invoice_chase skill for LLM context
         skill_block = ""
         try:
             from app.services.skill_loader import _load_all_skills, get_skill_context_block
@@ -284,7 +513,6 @@ async def handle_inbound(db: AsyncSession, payload: Dict[str, Any]) -> None:
         except Exception:
             pass
 
-        # Build prompt with chase context + skill
         chase_prompt = _build_prompt(history, text, attachments)
         if receipt_context:
             chase_prompt += receipt_context
@@ -299,6 +527,12 @@ async def handle_inbound(db: AsyncSession, payload: Dict[str, Any]) -> None:
         llm = GrowthLLMClient()
         response = await llm.generate(prompt=chase_prompt, system_prompt=system_prompt)
         content = response.get("content") if response.get("success") else "I ran into an error processing that."
+
+        # Reuse or create communication session
+        await _find_or_create_comm_session(
+            db, session_key=session_key, provider=provider,
+            business_profile_id=profile_uuid, ops_domain="finance_ops",
+        )
 
         current_month_key = datetime.utcnow().strftime("%Y-%m")
         async with ChatTraceLogger(
@@ -315,7 +549,6 @@ async def handle_inbound(db: AsyncSession, payload: Dict[str, Any]) -> None:
                 await trace.log_user_message(f"[receipt image] {text}" if task_ref else text)
             await trace.log_assistant_message(content or "")
 
-        # Reply in-thread
         reply_to = None
         try:
             ap_client = AgentPingClient()
@@ -334,20 +567,49 @@ async def handle_inbound(db: AsyncSession, payload: Dict[str, Any]) -> None:
             )
         return
 
-    # ── Default: generic chat response ────────────────────────────────
+    # ── Default: domain-aware chat response ──────────────────────────
+
+    # Reuse or create communication session
+    await _find_or_create_comm_session(
+        db, session_key=session_key, provider=provider,
+        business_profile_id=profile_uuid, ops_domain=ops_domain,
+    )
+
+    # Load domain-specific skill if relevant
+    skill_block = ""
+    try:
+        from app.services.skill_loader import match_and_format_skill
+        matched_block, _ = await match_and_format_skill(
+            user_message=text or "",
+            domain=ops_domain,
+        )
+        if matched_block:
+            skill_block = matched_block
+    except Exception:
+        pass
+
     prompt = _build_prompt(history, text, attachments)
 
+    domain_system = DOMAIN_SYSTEM_PROMPTS.get(ops_domain, "You are Stimulir's assistant.")
+    system_prompt = f"{domain_system}\n\n{skill_block}" if skill_block else domain_system
+
     llm = GrowthLLMClient()
-    response = await llm.generate(prompt=prompt, system_prompt="You are Stimulir's assistant.")
+    response = await llm.generate(prompt=prompt, system_prompt=system_prompt)
     content = response.get("content") if response.get("success") else "I ran into an error processing that."
 
-    current_month_key = datetime.utcnow().strftime("%Y-%m")
+    # Map ops_domain to business operation domain
+    biz_op_domain = {
+        "finance_ops": "finance_accounting",
+        "engineering_ops": "engineering",
+        "growth_ops": "growth",
+    }.get(ops_domain, "finance_accounting")
 
+    current_month_key = datetime.utcnow().strftime("%Y-%m")
     async with ChatTraceLogger(
         db,
         business_profile_id=profile_uuid,
         context_type="agent_ping",
-        business_operation_domain="finance_accounting",
+        business_operation_domain=biz_op_domain,
         business_operation_type="reporting",
         business_operation_thread_type="month_workspace",
         business_operation_month_key=current_month_key,

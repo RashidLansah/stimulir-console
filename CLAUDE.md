@@ -347,6 +347,57 @@ npm run lint                  # Lint check
 5. **Preserve type safety** - maintain TypeScript strict mode compliance
 6. **Test auth flows** - most endpoints require authentication
 7. **Check RBAC** - some endpoints have role-based restrictions
+8. **Every new table MUST have RLS enabled** - see Database Security Rules below
+
+## Database Security Rules
+
+**All tables in the `public` schema MUST have Row Level Security (RLS) enabled with bypass policies for `service_role` and `postgres`.**
+
+This is a hard requirement — Supabase enforces RLS on all tables. Tables without RLS show as "UNRESTRICTED" in the Supabase dashboard and are a security risk.
+
+### When creating a new table (Alembic migration)
+
+Every migration that creates a table MUST include these steps after `op.create_table(...)`:
+
+```python
+def _create_policy_if_missing(table_name: str, policy_name: str, role_name: str) -> None:
+    op.execute(
+        f"""
+        DO $$
+        BEGIN
+            IF NOT EXISTS (
+                SELECT 1
+                FROM pg_policies
+                WHERE schemaname = 'public'
+                  AND tablename = '{table_name}'
+                  AND policyname = '{policy_name}'
+            ) THEN
+                EXECUTE 'CREATE POLICY {policy_name} ON {table_name} FOR ALL TO {role_name} USING (true) WITH CHECK (true)';
+            END IF;
+        END
+        $$;
+        """
+    )
+
+# After op.create_table("my_new_table", ...):
+op.execute("ALTER TABLE my_new_table ENABLE ROW LEVEL SECURITY")
+op.execute("ALTER TABLE my_new_table FORCE ROW LEVEL SECURITY")
+_create_policy_if_missing("my_new_table", "service_role_bypass", "service_role")
+_create_policy_if_missing("my_new_table", "postgres_bypass", "postgres")
+```
+
+### Reference migrations
+- `c0mmch001_add_communication_channel_state_and_route_links.py` — canonical pattern
+- `c0mmch003_add_business_contacts.py` — recent example with multiple tables
+
+### Verification
+After running migrations, verify no tables are missing RLS:
+```sql
+SELECT tablename FROM pg_tables
+WHERE schemaname = 'public' AND NOT rowsecurity
+ORDER BY tablename;
+```
+This query should return zero rows.
 
 ---
 

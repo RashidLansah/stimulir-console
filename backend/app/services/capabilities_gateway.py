@@ -4593,7 +4593,18 @@ async def _handle_list_pending_chases(
         Task.status.in_(["pending", "needs_context"]),
     )
     if month_key:
-        stmt = stmt.where(Task.month_key == month_key)
+        # Task has no month_key column — filter by created_at date range
+        try:
+            year, month = map(int, month_key.split("-"))
+            from datetime import datetime as _dt
+            month_start = _dt(year, month, 1)
+            if month == 12:
+                month_end = _dt(year + 1, 1, 1)
+            else:
+                month_end = _dt(year, month + 1, 1)
+            stmt = stmt.where(Task.created_at >= month_start, Task.created_at < month_end)
+        except (ValueError, AttributeError):
+            pass
     result = await db.execute(stmt.order_by(Task.created_at.desc()).limit(50))
     tasks = result.scalars().all()
 
@@ -4630,7 +4641,7 @@ async def _handle_list_pending_chases(
 
 
 async def _handle_send_chase_message(
-    *, db: AsyncSession, args: dict[str, Any], authorized_scope: BusinessScope | None, invocation: "CapabilityInvocation | None" = None, **_: Any,
+    *, db: AsyncSession, args: dict[str, Any], authorized_scope: BusinessScope | None, invocation: "CapabilityInvocation | None" = None, current_user: dict[str, Any] | None = None, **_: Any,
 ) -> dict[str, Any]:
     """Send a chase message via Slack DM using Agent-Ping."""
     from app.services.agent_ping_client import AgentPingClient
@@ -4745,14 +4756,20 @@ async def _handle_send_chase_message(
             ]},
         ]
 
-    # Resolve Slack workspace for this business
-    route_result = await db.execute(
-        select(CommunicationRouteLink).where(
-            CommunicationRouteLink.business_profile_id == bp_id,
-            CommunicationRouteLink.provider == "slack",
-            CommunicationRouteLink.enabled.is_(True),
-        ).limit(1)
+    # Resolve Slack workspace for this business — prefer user-owned routes
+    _chase_user_id = UUID(str(current_user.get("id"))) if current_user and current_user.get("id") else None
+    route_query = select(CommunicationRouteLink).where(
+        CommunicationRouteLink.business_profile_id == bp_id,
+        CommunicationRouteLink.provider == "slack",
+        CommunicationRouteLink.enabled.is_(True),
     )
+    if _chase_user_id:
+        route_query = route_query.order_by(
+            (CommunicationRouteLink.user_id == _chase_user_id).desc(),
+            CommunicationRouteLink.priority.desc(),
+        )
+    route_query = route_query.limit(1)
+    route_result = await db.execute(route_query)
     route = route_result.scalar_one_or_none()
 
     if not route or not route.account_id:

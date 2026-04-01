@@ -150,10 +150,12 @@ async def render_slack_team_members_context(
     db: AsyncSession,
     *,
     business_profile_id: str | None,
+    user_id: str | None = None,
 ) -> str:
     """Render available Slack workspace members as XML context for the LLM.
 
     This lets the agent know who it can send chases to without asking the user.
+    When user_id is provided, prefer that user's Slack route.
     """
     if not business_profile_id:
         return ""
@@ -166,16 +168,24 @@ async def render_slack_team_members_context(
     from sqlalchemy import select, and_
     from app.models.communication import SlackWorkspaceMember, CommunicationRouteLink
 
-    # Find the Slack team_id for this business
-    route_result = await db.execute(
-        select(CommunicationRouteLink).where(
-            and_(
-                CommunicationRouteLink.business_profile_id == bp_uuid,
-                CommunicationRouteLink.provider == "slack",
-                CommunicationRouteLink.enabled.is_(True),
-            )
-        ).limit(1)
+    # Find the Slack team_id for this business — prefer user-owned routes
+    route_query = select(CommunicationRouteLink).where(
+        and_(
+            CommunicationRouteLink.business_profile_id == bp_uuid,
+            CommunicationRouteLink.provider == "slack",
+            CommunicationRouteLink.enabled.is_(True),
+        )
     )
+    if user_id:
+        try:
+            user_uuid = UUID(user_id)
+            route_query = route_query.order_by(
+                (CommunicationRouteLink.user_id == user_uuid).desc(),
+                CommunicationRouteLink.priority.desc(),
+            )
+        except (ValueError, TypeError):
+            pass
+    route_result = await db.execute(route_query.limit(1))
     route = route_result.scalar_one_or_none()
     if not route or not route.account_id:
         return ""
