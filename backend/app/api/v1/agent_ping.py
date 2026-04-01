@@ -247,6 +247,140 @@ class SlackInstallationOut(BaseModel):
     connected_by_email: Optional[str] = None
 
 
+@router.post("/commands/slack")
+async def handle_slack_slash_command(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    db: AsyncSession = Depends(get_db),
+):
+    """Handle Slack slash commands (/domain, /new, /sessions, /help, /stimulir).
+
+    Slack sends application/x-www-form-urlencoded with:
+    - command: the slash command (e.g., "/domain" or "/stimulir")
+    - text: everything after the command
+    - user_id, team_id, channel_id, response_url, trigger_id
+    """
+    form = await request.form()
+    command = str(form.get("command") or "").strip().lower()
+    text = str(form.get("text") or "").strip()
+    team_id = str(form.get("team_id") or "").strip()
+
+    from app.services.agent_ping_bridge import (
+        DOMAIN_ALIASES,
+        DOMAIN_LABELS,
+        parse_command,
+        _list_recent_sessions,
+    )
+
+    # Resolve business profile from team_id
+    from app.models.communication import CommunicationRouteLink
+    route_result = await db.execute(
+        select(CommunicationRouteLink).where(
+            CommunicationRouteLink.provider == "slack",
+            CommunicationRouteLink.account_id == team_id,
+            CommunicationRouteLink.enabled.is_(True),
+        ).limit(1)
+    )
+    route = route_result.scalar_one_or_none()
+    bp_id = route.business_profile_id if route else None
+
+    # Handle /stimulir as a catch-all: "/stimulir domain finance" → command="/domain", arg="finance"
+    if command == "/stimulir":
+        sub_command, sub_arg, _ = parse_command(f"/{text}" if text else "/help")
+        command = sub_command or "/help"
+        text = sub_arg or ""
+
+    # Normalize direct slash commands: /domain, /new, /sessions, /help
+    if command in ("/domain",):
+        domain_key = DOMAIN_ALIASES.get(text.lower())
+        if not domain_key:
+            return {"response_type": "ephemeral", "text": f"Unknown domain '{text}'. Valid: finance, engineering, growth"}
+
+        # Update route link domain
+        if route:
+            try:
+                from sqlalchemy import update
+                await db.execute(
+                    update(CommunicationRouteLink).where(
+                        CommunicationRouteLink.id == route.id,
+                    ).values(ops_domain=domain_key)
+                )
+                await db.commit()
+            except Exception:
+                pass
+
+        label = DOMAIN_LABELS.get(domain_key, domain_key)
+        return {
+            "response_type": "in_channel",
+            "text": f"Switched to *{label}* workspace. I'll now focus on {label.lower()} tasks and operations.",
+        }
+
+    if command in ("/new",):
+        domain_key = DOMAIN_ALIASES.get(text.lower()) if text else None
+        label = DOMAIN_LABELS.get(domain_key, "current") if domain_key else "current"
+
+        # Close running sessions for this team+channel
+        if bp_id:
+            try:
+                from app.models.agent_trace import AgentChat
+                old_result = await db.execute(
+                    select(AgentChat).where(
+                        AgentChat.communication_provider == "slack",
+                        AgentChat.business_profile_id == bp_id,
+                        AgentChat.status == "running",
+                    )
+                )
+                for old_chat in old_result.scalars().all():
+                    old_chat.complete(success=True)
+                if domain_key and route:
+                    from sqlalchemy import update
+                    await db.execute(
+                        update(CommunicationRouteLink).where(
+                            CommunicationRouteLink.id == route.id,
+                        ).values(ops_domain=domain_key)
+                    )
+                await db.commit()
+            except Exception:
+                pass
+
+        return {
+            "response_type": "in_channel",
+            "text": f"Started a new {label} session. What would you like to work on?",
+        }
+
+    if command in ("/sessions",):
+        sessions = []
+        if bp_id:
+            sessions = await _list_recent_sessions(
+                db, business_profile_id=bp_id, provider="slack",
+            )
+        if not sessions:
+            return {"response_type": "ephemeral", "text": "No recent sessions found."}
+        lines = ["*Recent sessions:*"]
+        for i, s in enumerate(sessions, 1):
+            lines.append(f"{i}. {s['title']} — `{s['id']}`")
+        return {"response_type": "ephemeral", "text": "\n".join(lines)}
+
+    if command in ("/help", "/stimulir"):
+        return {
+            "response_type": "ephemeral",
+            "text": (
+                "*Available commands:*\n"
+                "`/domain <finance|engineering|growth>` — Switch workspace domain\n"
+                "`/new [domain]` — Start a fresh session\n"
+                "`/sessions` — List recent sessions\n"
+                "`/help` — Show this help\n\n"
+                "Or use `/stimulir <command>` as a catch-all."
+            ),
+        }
+
+    # Unknown command
+    return {
+        "response_type": "ephemeral",
+        "text": f"Unknown command `{command}`. Try `/help` for available commands.",
+    }
+
+
 @router.post("/inbound")
 async def inbound_message(request: Request, background_tasks: BackgroundTasks):
     _require_token(request)
