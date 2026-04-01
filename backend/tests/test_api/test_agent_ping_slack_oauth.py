@@ -185,7 +185,11 @@ def test_slack_oauth_callback_persists_installation_and_route(monkeypatch):
     from app.api.v1 import agent_ping
 
     fake_db = _FakeDb()
-    state_row = SimpleNamespace(business_profile_id=UUID(TEST_BP_ID), return_to="/business-profiles")
+    state_row = SimpleNamespace(
+        business_profile_id=UUID(TEST_BP_ID),
+        return_to="/business-profiles",
+        created_by=UUID(TEST_USER_ID),
+    )
     upsert_state = AsyncMock()
     upsert_route = AsyncMock()
 
