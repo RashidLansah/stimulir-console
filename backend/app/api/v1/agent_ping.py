@@ -517,9 +517,9 @@ async def list_slack_installations(
             connected_identity=row.connected_identity,
             linked_at=row.linked_at,
             metadata=dict(row.metadata or {}),
-            ownership_scope=row.ownership_scope or "workspace",
-            user_id=row.user_id,
-            connected_by_email=row.connected_by_email,
+            ownership_scope=getattr(row, "ownership_scope", None) or "workspace",
+            user_id=getattr(row, "user_id", None),
+            connected_by_email=getattr(row, "connected_by_email", None),
         )
         for row in rows
     ]

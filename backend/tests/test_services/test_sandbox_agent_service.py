@@ -30,13 +30,8 @@ async def test_create_session_sends_default_sandbox_payload(monkeypatch):
 
     async def fake_request_json(method, path, payload, expected_statuses, timeout_seconds=None, allow_empty=False):
         calls.append({"method": method, "path": path, "payload": payload})
-        if method == "POST" and path.endswith("?agent=opencode"):
-            return {"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}}
-        if method == "POST" and path.startswith("/v1/acp/"):
-            env = payload or {}
-            if env.get("method") == "session/new":
-                return {"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "ses_test_1"}}
-            return {"jsonrpc": "2.0", "id": env.get("id"), "result": {}}
+        if method == "POST" and path.startswith("/v1/sessions/"):
+            return {"ok": True}
         return {}
 
     monkeypatch.setattr(service, "_check_upstream_health", fake_health)
@@ -50,8 +45,13 @@ async def test_create_session_sends_default_sandbox_payload(monkeypatch):
 
     session = response["session"]
     assert session["id"].startswith("dev-")
-    assert any(call["path"].endswith("?agent=opencode") for call in calls)
-    assert any((call["payload"] or {}).get("method") == "session/new" for call in calls)
+    assert any(
+        call["method"] == "POST"
+        and call["path"].startswith("/v1/sessions/")
+        and (call["payload"] or {}).get("agent") == "opencode"
+        and (call["payload"] or {}).get("cwd") == "/workspace"
+        for call in calls
+    )
 
 
 @pytest.mark.asyncio

@@ -174,6 +174,9 @@ def test_list_slack_installations_returns_business_scoped_rows(monkeypatch):
             "connected_identity": "U12345",
             "linked_at": linked_at.isoformat(),
             "metadata": {"team_id": "T12345"},
+            "ownership_scope": "workspace",
+            "user_id": None,
+            "connected_by_email": None,
         }
     ]
 
