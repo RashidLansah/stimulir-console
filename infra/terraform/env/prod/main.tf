@@ -243,7 +243,8 @@ locals {
         },
         {
           name          = "redis"
-          image         = "redis:7-alpine"
+          # Use AWS Public ECR to avoid Docker Hub anonymous pull-rate limits during ECS rollouts.
+          image         = "public.ecr.aws/docker/library/redis:7-alpine"
           essential     = false
           port_mappings = [{ containerPort = 6379, protocol = "tcp" }]
           environment   = {}
