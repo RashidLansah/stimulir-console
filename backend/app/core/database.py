@@ -1,4 +1,5 @@
 from contextlib import asynccontextmanager
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
 from sqlalchemy.orm import sessionmaker, declarative_base
 from sqlalchemy.pool import AsyncAdaptedQueuePool, NullPool
@@ -18,14 +19,35 @@ if database_url.startswith("postgres://"):
 elif database_url.startswith("postgresql://"):
     database_url = database_url.replace("postgresql://", "postgresql+asyncpg://", 1)
 
-# Enforce SSL for production/staging database connections (Plaid Q8 compliance).
-if settings.ENVIRONMENT in ("production", "prod", "staging") and "sslmode" not in database_url:
-    separator = "&" if "?" in database_url else "?"
-    database_url = f"{database_url}{separator}sslmode=require"
-
 pool_size = settings.DB_POOL_SIZE
 max_overflow = settings.DB_MAX_OVERFLOW
 is_sqlite = database_url.startswith("sqlite")
+database_ssl_mode = None
+
+if not is_sqlite:
+    parsed_url = urlsplit(database_url)
+    query_params = parse_qsl(parsed_url.query, keep_blank_values=True)
+    filtered_query_params = []
+    for key, value in query_params:
+        if key == "sslmode" and value:
+            database_ssl_mode = value
+            continue
+        filtered_query_params.append((key, value))
+
+    database_url = urlunsplit(
+        (
+            parsed_url.scheme,
+            parsed_url.netloc,
+            parsed_url.path,
+            urlencode(filtered_query_params),
+            parsed_url.fragment,
+        )
+    )
+
+    # Enforce SSL for production/staging database connections (Plaid Q8 compliance)
+    # via asyncpg's supported `ssl` connect arg instead of URL query params.
+    if settings.ENVIRONMENT in ("production", "prod", "staging") and not database_ssl_mode:
+        database_ssl_mode = "require"
 
 engine_kwargs = {
     "echo": settings.ENVIRONMENT == "development",
@@ -59,6 +81,8 @@ else:
             "idle_in_transaction_session_timeout": "30000",
         },
     }
+    if database_ssl_mode:
+        engine_kwargs["connect_args"]["ssl"] = database_ssl_mode
 
 engine = create_async_engine(database_url, **engine_kwargs)
 
