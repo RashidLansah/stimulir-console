@@ -685,7 +685,7 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
         const scopedTasks = mapRowsToScopedHeaderTasks(rows, activeOpsDomain, monthScope);
         setOpsHeaderCounts(countHeaderStatuses(scopedTasks));
       } catch {
-        const cachedTasks = readDesktopWorkspaceTasks<Task>(activeProfile.id, activeOpsDomain, monthKey) || [];
+        const cachedTasks = readDesktopWorkspaceTasks<Task>(activeProfile?.id || '', activeOpsDomain, monthKey) || [];
         setOpsHeaderCounts(countHeaderStatuses(cachedTasks));
       } finally {
         if (isManualRefresh) {
