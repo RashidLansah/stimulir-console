@@ -156,6 +156,16 @@ TRUELAYER_OAUTH_FLOW_CONNECT = "connect"
 TRUELAYER_OAUTH_FLOW_EXTEND = "extend"
 
 
+def _provider_visible_in_business_profile(
+    *,
+    platform_enabled: bool,
+    is_preview: bool,
+    superadmin_only: bool,
+    is_superadmin: bool,
+) -> bool:
+    return (platform_enabled or is_preview) and (is_superadmin or not superadmin_only)
+
+
 def _is_missing_relation_error(exc: BaseException, relation_name: str) -> bool:
     detail = str(getattr(exc, "orig", exc)).lower()
     relation = str(relation_name or "").strip().lower()
@@ -1618,6 +1628,12 @@ async def list_providers(
         platform_enabled = await _is_platform_provider_enabled(db, key)
         is_preview = await _is_platform_provider_preview(db, key)
         superadmin_only = await _is_platform_provider_superadmin_only(db, key)
+        visible = _provider_visible_in_business_profile(
+            platform_enabled=platform_enabled,
+            is_preview=is_preview,
+            superadmin_only=superadmin_only,
+            is_superadmin=is_superadmin,
+        )
         if source == ConnectionSource.ACCOUNTINGCLI.value:
             available = _accountingcli_available() and _provider_enabled(key)
             unavailable_reason = None if available else "Accounting CLI is not configured"
@@ -1640,6 +1656,9 @@ async def list_providers(
             unavailable_reason = "Disabled at platform level"
         elif superadmin_only and not is_superadmin:
             unavailable_reason = "Restricted to superadmins"
+
+        if not visible:
+            continue
 
         rows.append(
             ProviderInfo(

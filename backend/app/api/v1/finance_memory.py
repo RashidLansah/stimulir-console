@@ -9,6 +9,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import deps
 from app.api.business_scope import authorize_business_profile_access_or_superadmin
+from app.api.v1.business_settings import (
+    KNOWLEDGE_MEMORY_FEATURE_KEY,
+    ensure_business_ai_feature_accessible,
+)
 from app.core.config import settings
 from app.core.database import get_db
 from app.services.autonomy_heartbeat_service import AutonomyHeartbeatService
@@ -295,6 +299,13 @@ async def query_profile_patterns(
     await authorize_business_profile_access_or_superadmin(
         db=db, business_profile_id=business_profile_id, current_user=current_user,
     )
+    await ensure_business_ai_feature_accessible(
+        db,
+        business_profile_id,
+        current_user,
+        KNOWLEDGE_MEMORY_FEATURE_KEY,
+        detail="Memory is disabled for this business",
+    )
     body = await request.json()
     await MemoryQueryService().get_finance_prompt_context(
         business_profile_id=str(business_profile_id),
@@ -329,6 +340,13 @@ async def query_knowledge_summary(
 ):
     await authorize_business_profile_access_or_superadmin(
         db=db, business_profile_id=business_profile_id, current_user=current_user,
+    )
+    await ensure_business_ai_feature_accessible(
+        db,
+        business_profile_id,
+        current_user,
+        KNOWLEDGE_MEMORY_FEATURE_KEY,
+        detail="Memory is disabled for this business",
     )
     result = await MemoryQueryService().get_knowledge_summary(
         business_profile_id=str(business_profile_id),

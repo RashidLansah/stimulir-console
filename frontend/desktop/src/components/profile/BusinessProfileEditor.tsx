@@ -25,6 +25,10 @@ import {
 } from '@/lib/integrations/communication';
 import { StimulirLogo } from '@/components/brand/StimulirLogo';
 import { usePlaidConnect } from '@/hooks/usePlaidConnect';
+import {
+  resolveBusinessProfileIntegrationVisibility,
+  resolveBusinessProfileVisibility,
+} from './integration-visibility';
 import { MFASetup } from '@/components/auth/MFASetup';
 import {
   X,
@@ -32,7 +36,6 @@ import {
   Building2,
   Settings2,
   Users,
-  TrendingUp,
   Trash2,
   ChevronRight,
   ChevronDown,
@@ -47,12 +50,7 @@ import {
   Clock,
   MessageSquare,
   SendHorizontal,
-  Brain,
-  Database,
-  GitBranch,
 } from 'lucide-react';
-import { financeMemoryApi, type KnowledgeSummaryResponse, type ProfilePattern } from '@/lib/api/finance-memory';
-import { MemoryGraphVisualization } from './MemoryGraphVisualization';
 import { motion, AnimatePresence } from 'framer-motion';
 import QRCode from 'qrcode';
 import {
@@ -97,7 +95,15 @@ type AiProvider = 'anthropic' | 'openai_codex';
 type MailProvider = 'gmail' | 'outlook';
 type BusinessOpsProvider = 'attio' | 'stripe';
 type AuditMode = 'timeline' | 'retro_video';
+type BusinessProfileEditorTab = 'general' | 'vendors' | 'workflows' | 'team' | 'integrations';
+type LegacyBusinessProfileEditorTab = BusinessProfileEditorTab | 'patterns' | 'memory';
 const WORKSPACE_AUDIT_FEATURE_KEY = 'workspace_audit';
+const KNOWLEDGE_MEMORY_FEATURE_KEY = 'knowledge_memory';
+
+function normalizeBusinessProfileEditorTab(tab?: LegacyBusinessProfileEditorTab | null): BusinessProfileEditorTab {
+  if (tab === 'patterns' || tab === 'memory') return 'general';
+  return tab ?? 'general';
+}
 
 interface AuditSettingsPayload {
   finance_mode: AuditMode;
@@ -515,8 +521,8 @@ interface BusinessProfileEditorProps {
   onIntegrationChange?: (profileId: string) => Promise<void> | void;
   onClose: () => void;
   isCreating?: boolean;
-  initialTab?: 'general' | 'vendors' | 'workflows' | 'patterns' | 'team' | 'integrations';
-  onTabChange?: (tab: 'general' | 'vendors' | 'workflows' | 'patterns' | 'team' | 'integrations') => void;
+  initialTab?: LegacyBusinessProfileEditorTab;
+  onTabChange?: (tab: BusinessProfileEditorTab) => void;
 }
 
 function isTrueLayerConsentExpiringSoon(consentExpiresAt?: string | null): boolean {
@@ -591,23 +597,8 @@ export function BusinessProfileEditor({
   initialTab,
   onTabChange,
 }: BusinessProfileEditorProps) {
-  const [activeTab, setActiveTab] = useState<'general' | 'vendors' | 'workflows' | 'patterns' | 'team' | 'integrations'>(initialTab || 'general');
+  const [activeTab, setActiveTab] = useState<BusinessProfileEditorTab>(normalizeBusinessProfileEditorTab(initialTab));
   const [saving, setSaving] = useState(false);
-  const [memorySummary, setMemorySummary] = useState<KnowledgeSummaryResponse | null>(null);
-  const [memoryPatterns, setMemoryPatterns] = useState<ProfilePattern[]>([]);
-  const [memoryLoading, setMemoryLoading] = useState(false);
-
-  useEffect(() => {
-    if (activeTab !== 'patterns' || !profile?.id) return;
-    setMemoryLoading(true);
-    Promise.all([
-      financeMemoryApi.getKnowledgeSummary(profile.id).catch(() => null),
-      financeMemoryApi.getProfilePatterns(profile.id, { limit: 20 }).catch(() => ({ patterns: [] })),
-    ]).then(([summary, patternsRes]) => {
-      if (summary) setMemorySummary(summary);
-      setMemoryPatterns(patternsRes?.patterns || []);
-    }).finally(() => setMemoryLoading(false));
-  }, [activeTab, profile?.id]);
   const [loadingMembers, setLoadingMembers] = useState(false);
   const [members, setMembers] = useState<Member[]>([]);
   const [currentMemberRole, setCurrentMemberRole] = useState<string | null>(null);
@@ -725,6 +716,57 @@ export function BusinessProfileEditor({
     () => new Map(providers.map((provider) => [provider.key, provider])),
     [providers]
   );
+  const resolvePlatformProviderVisibility = useCallback(
+    (
+      providerKey: string,
+      options?: {
+        providerInfo?: Pick<Provider, 'platform_enabled' | 'is_preview' | 'superadmin_only'> | null;
+        fallbackEnabled?: boolean;
+        fallbackPreview?: boolean;
+        fallbackSuperadminOnly?: boolean;
+        toggleKey?: string;
+      },
+    ) => {
+      const providerToggle = platformProviderToggles[options?.toggleKey ?? providerKey];
+      return resolveBusinessProfileIntegrationVisibility({
+        enabled:
+          providerToggle?.enabled ??
+          options?.providerInfo?.platform_enabled ??
+          options?.fallbackEnabled ??
+          true,
+        isPreview:
+          providerToggle?.is_preview ??
+          options?.providerInfo?.is_preview ??
+          options?.fallbackPreview ??
+          false,
+        superadminOnly:
+          providerToggle?.superadmin_only ??
+          options?.providerInfo?.superadmin_only ??
+          options?.fallbackSuperadminOnly ??
+          false,
+        isOverlord,
+      });
+    },
+    [isOverlord, platformProviderToggles],
+  );
+  const resolveAiToggleVisibility = useCallback(
+    (row: Pick<BusinessAiWorkspaceToggleState, 'platform_enabled' | 'is_preview' | 'superadmin_only'>) => {
+      const state = resolveBusinessProfileVisibility({
+        enabled: row.platform_enabled,
+        isPreview: row.is_preview,
+        superadminOnly: row.superadmin_only,
+        isOverlord,
+      });
+      return {
+        isPreview: state.isPreview,
+        superadminOnly: state.superadminOnly,
+        platformEnabled: state.enabled,
+        accessible: state.accessible,
+        visible: state.visible,
+      };
+    },
+    [isOverlord],
+  );
   const communicationProviderKeys = useMemo(() => {
     const configuredProviders = providers
       .filter((provider) => (provider.source ?? 'accountingcli') === 'agent_ping')
@@ -740,13 +782,10 @@ export function BusinessProfileEditor({
   }, [communicationSessions, providers]);
   const visibleCommunicationProviders = useMemo(() => {
     return communicationProviderKeys.filter((provider) => {
-      const providerToggle = platformProviderToggles[provider];
       const providerInfo = providerInfoByKey.get(provider);
-      const superadminOnly = providerToggle?.superadmin_only ?? providerInfo?.superadmin_only ?? false;
-      const providerEnabled = providerToggle?.enabled ?? providerInfo?.platform_enabled ?? true;
-      return providerEnabled && (!superadminOnly || isOverlord);
+      return resolvePlatformProviderVisibility(provider, { providerInfo }).visible;
     });
-  }, [communicationProviderKeys, isOverlord, platformProviderToggles, providerInfoByKey]);
+  }, [communicationProviderKeys, providerInfoByKey, resolvePlatformProviderVisibility]);
   const communicationSessionsByProvider = useMemo(() => {
     const grouped: Record<string, AgentPingSession[]> = Object.fromEntries(
       communicationProviderKeys.map((provider) => [provider, [] as AgentPingSession[]])
@@ -822,11 +861,11 @@ export function BusinessProfileEditor({
 
   useEffect(() => {
     if (!initialTab) return;
-    setActiveTab(initialTab);
+    setActiveTab(normalizeBusinessProfileEditorTab(initialTab));
   }, [initialTab, profile?.id, isCreating]);
 
   const handleTabSelect = useCallback(
-    (tab: 'general' | 'vendors' | 'workflows' | 'patterns' | 'team' | 'integrations') => {
+    (tab: BusinessProfileEditorTab) => {
       setActiveTab(tab);
       onTabChange?.(tab);
     },
@@ -1758,6 +1797,11 @@ export function BusinessProfileEditor({
     if (!expandedCommunicationProviders.slack) return;
     void prepareSlackInstallLink({ silent: true });
   }, [activeTab, expandedCommunicationProviders.slack, isCreating, prepareSlackInstallLink, profileId]);
+
+  useEffect(() => {
+    if (!profileId || isCreating) return;
+    void fetchAiWorkspaceAccess();
+  }, [fetchAiWorkspaceAccess, isCreating, profileId]);
 
   useEffect(() => {
     if (activeTab === 'team' && profileId && !isCreating) {
@@ -2918,11 +2962,13 @@ export function BusinessProfileEditor({
   const canEditAuditSettings = currentMemberRole === 'owner' || currentMemberRole === 'accountant';
   const canManageAiWorkspaces = currentMemberRole === 'owner';
   const ownerManagedAiWorkspaces = (aiWorkspaceAccess?.workspaces || []).filter(
-    (row) => Boolean(row.business_admin_toggleable)
+    (row) => Boolean(row.business_admin_toggleable) && resolveAiToggleVisibility(row).visible
   );
   const ownerManagedAiFeatures = (aiWorkspaceAccess?.features || []).filter(
-    (row) => Boolean(row.business_admin_toggleable)
+    (row) => Boolean(row.business_admin_toggleable) && resolveAiToggleVisibility(row).visible
   );
+  const showOwnerManagedAiWorkspaces = loadingAiWorkspaceAccess || ownerManagedAiWorkspaces.length > 0;
+  const showOwnerManagedAiFeatures = loadingAiWorkspaceAccess || ownerManagedAiFeatures.length > 0;
   const workspaceAuditFeature = (aiWorkspaceAccess?.features || []).find(
     (row) => row.key === WORKSPACE_AUDIT_FEATURE_KEY
   ) || null;
@@ -3029,16 +3075,17 @@ export function BusinessProfileEditor({
 
   const getBusinessOpsProviderAvailability = (provider: BusinessOpsProvider) => {
     const meta = BUSINESS_OPS_PROVIDER_META[provider];
-    const providerToggle = platformProviderToggles[provider];
-    const isPreview = providerToggle?.is_preview ?? meta.preview;
-    const superadminOnly = providerToggle?.superadmin_only ?? false;
-    const providerEnabled = providerToggle?.enabled ?? meta.enabled;
-    const providerAccessible = providerEnabled && (!superadminOnly || isOverlord);
+    const { isPreview, superadminOnly, providerEnabled, providerAccessible, visible } =
+      resolvePlatformProviderVisibility(provider, {
+        fallbackEnabled: meta.enabled,
+        fallbackPreview: meta.preview,
+      });
     return {
       isPreview,
       superadminOnly,
       providerEnabled,
       providerAccessible,
+      visible,
     };
   };
 
@@ -3059,7 +3106,11 @@ export function BusinessProfileEditor({
 
   const accountingProviders = providers.filter((provider) => {
     const source = provider.source ?? 'accountingcli';
-    return provider.key !== 'truelayer' && source === 'accountingcli';
+    return (
+      provider.key !== 'truelayer' &&
+      source === 'accountingcli' &&
+      resolvePlatformProviderVisibility(provider.key, { providerInfo: provider }).visible
+    );
   });
 
   const activeExternalAccountingProvider = useMemo(
@@ -3075,8 +3126,13 @@ export function BusinessProfileEditor({
 
   const bankProviders = providers.filter((provider) => {
     const source = provider.source ?? 'accountingcli';
-    return provider.key === 'truelayer' || source === 'truelayer'
-      || provider.key === 'plaid' || source === 'plaid';
+    return (
+      (provider.key === 'truelayer' ||
+        source === 'truelayer' ||
+        provider.key === 'plaid' ||
+        source === 'plaid') &&
+      resolvePlatformProviderVisibility(provider.key, { providerInfo: provider }).visible
+    );
   });
 
   const mcpProviderItems = useMemo(
@@ -3092,7 +3148,9 @@ export function BusinessProfileEditor({
   const visibleMcpProviderItems = useMemo(() => {
     if (loadingAiWorkspaceAccess && !aiWorkspaceAccess) return [];
     const hasWorkspaceAccessData = Boolean(aiWorkspaceAccess?.workspaces?.length);
-    if (!hasWorkspaceAccessData) return [...mcpProviderItems];
+    if (!hasWorkspaceAccessData) {
+      return mcpProviderItems.filter((item) => resolvePlatformProviderVisibility(item.key).visible);
+    }
 
     return mcpProviderItems.filter((item) => {
       const toolTag: IntendedToolTag =
@@ -3100,9 +3158,82 @@ export function BusinessProfileEditor({
       const usedIn = (['engineering', 'finance', 'growth'] as const).filter((domain) =>
         getToolsIntendedForOpsDomain(domain).includes(toolTag)
       );
-      return usedIn.some((domain) => enabledWorkspaceKeys.has(domain));
+      return (
+        usedIn.some((domain) => enabledWorkspaceKeys.has(domain)) &&
+        resolvePlatformProviderVisibility(item.key).visible
+      );
     });
-  }, [aiWorkspaceAccess, aiWorkspaceAccess?.workspaces, enabledWorkspaceKeys, loadingAiWorkspaceAccess, mcpProviderItems]);
+  }, [
+    aiWorkspaceAccess,
+    aiWorkspaceAccess?.workspaces,
+    enabledWorkspaceKeys,
+    loadingAiWorkspaceAccess,
+    mcpProviderItems,
+    resolvePlatformProviderVisibility,
+  ]);
+  const visibleMailProviders = useMemo(
+    () =>
+      (['gmail', 'outlook'] as const).filter((provider) =>
+        resolvePlatformProviderVisibility(provider, {
+          providerInfo: providerInfoByKey.get(provider),
+          fallbackEnabled: provider === 'gmail',
+          fallbackPreview: MAIL_PROVIDER_META[provider].preview,
+        }).visible,
+      ),
+    [providerInfoByKey, resolvePlatformProviderVisibility],
+  );
+  const visibleBusinessOpsSections = useMemo(
+    () =>
+      (
+        [
+          {
+            key: 'crm',
+            title: 'CRM Integration',
+            description: 'Choose one CRM provider for customer context and operating signals.',
+            providers: ['attio'] as const,
+          },
+          {
+            key: 'revenue',
+            title: 'Revenue Integration',
+            description: 'Choose one revenue provider for billing, payments context and revenue operations.',
+            providers: ['stripe'] as const,
+          },
+        ] as const
+      )
+        .map((section) => ({
+          ...section,
+          providers: section.providers.filter((provider) =>
+            resolvePlatformProviderVisibility(provider, {
+              fallbackEnabled: BUSINESS_OPS_PROVIDER_META[provider].enabled,
+              fallbackPreview: BUSINESS_OPS_PROVIDER_META[provider].preview,
+            }).visible,
+          ),
+        }))
+        .filter((section) => section.providers.length > 0),
+    [resolvePlatformProviderVisibility],
+  );
+  const visibleAiProviderItems = useMemo(
+    () =>
+      ([
+        {
+          key: 'anthropic' as AiProvider,
+          label: 'Anthropic',
+          blurb: 'Claude Code agent — uses your Claude subscription',
+          agent: 'claude',
+          toggleKey: 'anthropic',
+        },
+        {
+          key: 'openai_codex' as AiProvider,
+          label: 'OpenAI',
+          blurb: 'Codex agent — uses your ChatGPT/OpenAI subscription',
+          agent: 'codex',
+          toggleKey: 'openai',
+        },
+      ] as const).filter((item) =>
+        resolvePlatformProviderVisibility(item.key, { toggleKey: item.toggleKey }).visible,
+      ),
+    [resolvePlatformProviderVisibility],
+  );
 
   const renderLedgerSectionContent = () => {
     if (!activeLedgerSection) return null;
@@ -3948,7 +4079,6 @@ export function BusinessProfileEditor({
     { id: 'team' as const, label: 'Team', icon: Users, disabled: isCreating },
     { id: 'integrations' as const, label: 'Integrations', icon: Link2, disabled: isCreating },
     { id: 'workflows' as const, label: 'Workflows', icon: Settings2 },
-    { id: 'patterns' as const, label: 'Patterns', icon: TrendingUp },
   ];
 
   return (
@@ -4256,22 +4386,7 @@ export function BusinessProfileEditor({
                 )}
 
                 <div className="space-y-4">
-                  {(
-                    [
-                      {
-                        key: 'crm',
-                        title: 'CRM Integration',
-                        description: 'Choose one CRM provider for customer context and operating signals.',
-                        providers: ['attio'] as const,
-                      },
-                      {
-                        key: 'revenue',
-                        title: 'Revenue Integration',
-                        description: 'Choose one revenue provider for billing, payments context and revenue operations.',
-                        providers: ['stripe'] as const,
-                      },
-                    ] as const
-                  ).map((slotSection) => (
+                  {visibleBusinessOpsSections.map((slotSection) => (
                     <div key={slotSection.key} className="rounded-xl border border-border bg-secondary/20 p-4">
                       <div className="mb-3 flex items-start justify-between gap-3">
                         <div>
@@ -4453,25 +4568,27 @@ export function BusinessProfileEditor({
                   ))}
                 </div>
 
-                <div className="rounded-xl border border-border bg-secondary/20 p-4">
-                  <div className="mb-3 flex items-start justify-between gap-3">
-                    <div>
-                      <h3 className="text-sm font-semibold text-foreground">Mail Integrations</h3>
-                      <p className="text-xs text-muted-foreground">
-                        Provider availability and preview labels are inherited from Overlord platform toggles.
-                      </p>
+                {visibleMailProviders.length > 0 ? (
+                  <div className="rounded-xl border border-border bg-secondary/20 p-4">
+                    <div className="mb-3 flex items-start justify-between gap-3">
+                      <div>
+                        <h3 className="text-sm font-semibold text-foreground">Mail Integrations</h3>
+                        <p className="text-xs text-muted-foreground">
+                          Provider availability and preview labels are inherited from platform toggles.
+                        </p>
+                      </div>
                     </div>
-                  </div>
 
-                  <div className="space-y-2">
-                    {(['gmail', 'outlook'] as const).map((provider) => {
+                    <div className="space-y-2">
+                    {visibleMailProviders.map((provider) => {
                       const meta = MAIL_PROVIDER_META[provider];
-                      const providerToggle = platformProviderToggles[provider];
                       const providerInfo = providerInfoByKey.get(provider);
-                      const isPreview = providerToggle?.is_preview ?? providerInfo?.is_preview ?? meta.preview;
-                      const superadminOnly = providerToggle?.superadmin_only ?? providerInfo?.superadmin_only ?? false;
-                      const providerEnabled = providerToggle?.enabled ?? providerInfo?.platform_enabled ?? (provider === 'gmail');
-                      const providerAccessible = providerEnabled && (!superadminOnly || isOverlord);
+                      const { isPreview, superadminOnly, providerEnabled, providerAccessible } =
+                        resolvePlatformProviderVisibility(provider, {
+                          providerInfo,
+                          fallbackEnabled: provider === 'gmail',
+                          fallbackPreview: meta.preview,
+                        });
                       const mailStatus = mailStatuses[provider] || { status: 'not_connected', connected_email: null, owner_user_id: null, ownership_scope: 'user' };
                       const currentUserId = String(user?.id || '').trim();
                       const currentUserEmail = String(user?.email || '').trim().toLowerCase();
@@ -4606,6 +4723,7 @@ export function BusinessProfileEditor({
                     })}
                   </div>
                 </div>
+                ) : null}
 
                 {visibleCommunicationProviders.length > 0 ? (
                   <div className="rounded-xl border border-border bg-secondary/20 p-4">
@@ -4621,14 +4739,14 @@ export function BusinessProfileEditor({
                     <div className="space-y-2">
                       {visibleCommunicationProviders.map((provider) => {
                       const meta = getCommunicationProviderMeta(provider);
-                      const providerToggle = platformProviderToggles[provider];
                       const providerInfo = providerInfoByKey.get(provider);
                       const sessions = communicationSessionsByProvider[provider] || [];
                       const latestSession = sessions[0] || null;
-                      const isPreview = providerToggle?.is_preview ?? providerInfo?.is_preview ?? meta.preview;
-                      const superadminOnly = providerToggle?.superadmin_only ?? providerInfo?.superadmin_only ?? false;
-                      const providerEnabled = providerToggle?.enabled ?? providerInfo?.platform_enabled ?? true;
-                      const providerAccessible = providerEnabled && (!superadminOnly || isOverlord);
+                      const { isPreview, superadminOnly, providerEnabled, providerAccessible } =
+                        resolvePlatformProviderVisibility(provider, {
+                          providerInfo,
+                          fallbackPreview: meta.preview,
+                        });
                       const isActiveInbox = communicationInbox?.provider === provider;
                       const latestUpdatedAt = latestSession?.updated_at ? new Date(latestSession.updated_at).toLocaleString() : null;
                       const isWhatsApp = provider === 'whatsapp';
@@ -5178,6 +5296,7 @@ export function BusinessProfileEditor({
                     <div className="space-y-2">
                       {visibleMcpProviderItems.map((item) => {
                         const row = mcpIntegrations?.[item.key];
+                        const { isPreview } = resolvePlatformProviderVisibility(item.key);
                         const toolTag: IntendedToolTag =
                           item.key === 'github_mcp' ? 'github' : item.key === 'linear_mcp' ? 'linear' : 'notion';
                         const usedIn: OpsDomain[] = (['engineering', 'finance', 'growth'] as const).filter((d) =>
@@ -5213,6 +5332,11 @@ export function BusinessProfileEditor({
                                         title={loadingMcpIntegrations ? 'Loading…' : statusLabel}
                                         aria-label={loadingMcpIntegrations ? 'Loading…' : statusLabel}
                                       />
+                                      {isPreview ? (
+                                        <span className="rounded-md border border-border bg-secondary/50 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                                          Preview
+                                        </span>
+                                      ) : null}
                                     </div>
                                     <p className="text-xs text-muted-foreground">
                                       {item.blurb}
@@ -5304,7 +5428,7 @@ export function BusinessProfileEditor({
                 ) : null}
 
                 {/* AI Provider Integrations */}
-                {enabledWorkspaceKeys.has('engineering') ? (
+                {enabledWorkspaceKeys.has('engineering') && visibleAiProviderItems.length > 0 ? (
                   <div className="rounded-xl border border-border bg-secondary/20 p-4">
                     <div className="mb-3">
                       <h3 className="text-sm font-semibold text-foreground">AI Providers</h3>
@@ -5314,11 +5438,9 @@ export function BusinessProfileEditor({
                     </div>
 
                     <div className="space-y-2">
-                      {([
-                        { key: 'anthropic' as AiProvider, label: 'Anthropic', blurb: 'Claude Code agent — uses your Claude subscription', agent: 'claude' },
-                        { key: 'openai_codex' as AiProvider, label: 'OpenAI', blurb: 'Codex agent — uses your ChatGPT/OpenAI subscription', agent: 'codex' },
-                      ]).map((item) => {
+                      {visibleAiProviderItems.map((item) => {
                         const row = aiProviderIntegrations?.[item.key];
+                        const { isPreview } = resolvePlatformProviderVisibility(item.key, { toggleKey: item.toggleKey });
                         const connected = Boolean(row?.has_token && row?.enabled && !row?.last_error);
                         const isConnecting = connectingMcpProvider === item.key;
 
@@ -5352,6 +5474,11 @@ export function BusinessProfileEditor({
                                     className={cn("inline-block h-2.5 w-2.5 rounded-full", connected ? "bg-emerald-500" : "bg-red-500")}
                                     title={connected ? 'Connected' : 'Not connected'}
                                   />
+                                  {isPreview ? (
+                                    <span className="rounded-md border border-border bg-secondary/50 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                                      Preview
+                                    </span>
+                                  ) : null}
                                   {connected && (
                                     <span className="rounded-md border border-emerald-200 bg-emerald-100/60 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700">
                                       OAuth
@@ -5552,97 +5679,101 @@ export function BusinessProfileEditor({
                     )}
                   </div>
 
-                  {!isCreating ? (
+                  {!isCreating && (showOwnerManagedAiWorkspaces || showOwnerManagedAiFeatures) ? (
                     <div className="rounded-lg border border-border bg-card p-4 space-y-4">
-                      <div>
-                        <p className="font-medium">AI Workspace Access</p>
-                        <p className="text-sm text-muted-foreground">
-                          Workspaces marked by Overlord for owner control can be turned on or off here for this business.
-                        </p>
-                      </div>
+                      {showOwnerManagedAiWorkspaces ? (
+                        <div className="space-y-3">
+                          <div className="flex items-center justify-between gap-3">
+                            <div>
+                              <p className="font-medium">AI Workspace Access</p>
+                              <p className="text-xs text-muted-foreground">Owner-controlled workspaces.</p>
+                            </div>
+                            {!canManageAiWorkspaces ? (
+                              <p className="text-xs text-muted-foreground">Owner only</p>
+                            ) : null}
+                          </div>
 
-                      {loadingAiWorkspaceAccess ? (
-                        <div className="flex justify-center py-6">
-                          <div className="w-6 h-6 border-2 border-primary border-t-transparent rounded-full animate-spin" />
-                        </div>
-                      ) : ownerManagedAiWorkspaces.length > 0 ? (
-                        <div className="space-y-2">
-                          {ownerManagedAiWorkspaces.map((row) => {
-                            const disabled =
-                              togglingAiWorkspace === row.key ||
-                              !canManageAiWorkspaces ||
-                              !row.platform_enabled ||
-                              row.superadmin_only;
-                            const statusLabel = !row.platform_enabled
-                              ? 'Disabled by platform'
-                              : row.superadmin_only
-                                ? 'Superadmin only'
-                                : row.business_enabled
-                                  ? 'Enabled for this business'
-                                  : 'Available for owner enablement';
+                          {loadingAiWorkspaceAccess ? (
+                            <div className="flex justify-center py-6">
+                              <div className="w-6 h-6 border-2 border-primary border-t-transparent rounded-full animate-spin" />
+                            </div>
+                          ) : (
+                            <div className="space-y-2">
+                              {ownerManagedAiWorkspaces.map((row) => {
+                                const disabled =
+                                  togglingAiWorkspace === row.key ||
+                                  !canManageAiWorkspaces ||
+                                  !row.platform_enabled ||
+                                  row.superadmin_only;
+                                const statusLabel = !row.platform_enabled
+                                  ? 'Disabled by platform'
+                                  : row.superadmin_only
+                                    ? 'Superadmin only'
+                                    : row.business_enabled
+                                      ? 'Enabled for this business'
+                                      : 'Available for owner enablement';
 
-                            return (
-                              <div
-                                key={row.key}
-                                className="flex items-center justify-between gap-3 rounded-lg border border-border bg-secondary/30 px-4 py-3"
-                              >
-                                <div className="min-w-0">
-                                  <div className="flex items-center gap-2">
-                                    <p className="text-sm font-medium text-foreground">{row.label}</p>
-                                    {row.is_preview ? (
-                                      <span className="rounded-md border border-border bg-secondary/50 px-2 py-0.5 text-[10px] font-medium text-muted-foreground">
-                                        Preview
-                                      </span>
-                                    ) : null}
+                                return (
+                                  <div
+                                    key={row.key}
+                                    className="flex items-center justify-between gap-3 rounded-lg border border-border bg-secondary/30 px-4 py-3"
+                                  >
+                                    <div className="min-w-0">
+                                      <div className="flex items-center gap-2">
+                                        <p className="text-sm font-medium text-foreground">{row.label}</p>
+                                        {row.is_preview ? (
+                                          <span className="rounded-md border border-border bg-secondary/50 px-2 py-0.5 text-[10px] font-medium text-muted-foreground">
+                                            Preview
+                                          </span>
+                                        ) : null}
+                                      </div>
+                                      <p className="text-xs text-muted-foreground">{statusLabel}</p>
+                                    </div>
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleToggleAiWorkspace(row.key, !row.business_enabled)}
+                                      disabled={disabled}
+                                      className={cn(
+                                        "relative inline-flex h-7 w-12 shrink-0 rounded-full transition-colors",
+                                        row.business_enabled ? "bg-primary" : "bg-secondary",
+                                        disabled ? "cursor-not-allowed opacity-60" : "cursor-pointer"
+                                      )}
+                                      aria-pressed={row.business_enabled}
+                                      aria-disabled={disabled}
+                                      aria-label={`Toggle ${row.label}`}
+                                    >
+                                      <span
+                                        className={cn(
+                                          "absolute top-1 h-5 w-5 rounded-full bg-white shadow transition-transform",
+                                          row.business_enabled ? "translate-x-6" : "translate-x-1"
+                                        )}
+                                      />
+                                    </button>
                                   </div>
-                                  <p className="text-xs text-muted-foreground">{statusLabel}</p>
-                                </div>
-                                <button
-                                  type="button"
-                                  onClick={() => void handleToggleAiWorkspace(row.key, !row.business_enabled)}
-                                  disabled={disabled}
-                                  className={cn(
-                                    "relative inline-flex h-7 w-12 shrink-0 rounded-full transition-colors",
-                                    row.business_enabled ? "bg-primary" : "bg-secondary",
-                                    disabled ? "cursor-not-allowed opacity-60" : "cursor-pointer"
-                                  )}
-                                  aria-pressed={row.business_enabled}
-                                  aria-disabled={disabled}
-                                  aria-label={`Toggle ${row.label}`}
-                                >
-                                  <span
-                                    className={cn(
-                                      "absolute top-1 h-5 w-5 rounded-full bg-white shadow transition-transform",
-                                      row.business_enabled ? "translate-x-6" : "translate-x-1"
-                                    )}
-                                  />
-                                </button>
-                              </div>
-                            );
-                          })}
+                                );
+                              })}
+                            </div>
+                          )}
                         </div>
-                      ) : (
-                        <p className="text-xs text-muted-foreground">
-                          No AI workspaces are currently delegated to business owners.
-                        </p>
-                      )}
-
-                      {!canManageAiWorkspaces ? (
-                        <p className="text-xs text-muted-foreground">
-                          Only owners can change AI workspace availability.
-                        </p>
                       ) : null}
 
-                      <div className="border-t border-border pt-4">
-                        <div>
-                          <p className="font-medium">AI Feature Access</p>
-                          <p className="text-sm text-muted-foreground">
-                            Quick Validation controls swipe approvals; Voice Mode is desktop-only and installs locally on first use.
-                          </p>
-                        </div>
+                      {showOwnerManagedAiFeatures ? (
+                        <div className={cn("space-y-3", showOwnerManagedAiWorkspaces && "border-t border-border pt-4")}>
+                          <div className="flex items-center justify-between gap-3">
+                            <div>
+                              <p className="font-medium">AI Feature Access</p>
+                              <p className="text-xs text-muted-foreground">Owner-controlled features.</p>
+                            </div>
+                            {!canManageAiWorkspaces ? (
+                              <p className="text-xs text-muted-foreground">Owner only</p>
+                            ) : null}
+                          </div>
 
-                        <div className="mt-3">
-                          {ownerManagedAiFeatures.length > 0 ? (
+                          {loadingAiWorkspaceAccess ? (
+                            <div className="flex justify-center py-6">
+                              <div className="w-6 h-6 border-2 border-primary border-t-transparent rounded-full animate-spin" />
+                            </div>
+                          ) : (
                             <div className="space-y-2">
                               {ownerManagedAiFeatures.map((row) => {
                                 const disabled =
@@ -5675,7 +5806,11 @@ export function BusinessProfileEditor({
                                       <p className="text-xs text-muted-foreground">{statusLabel}</p>
                                       {row.key === 'voice_mode' ? (
                                         <p className="mt-1 text-xs text-muted-foreground">
-                                          Desktop-only. First use prompts for approval before installing local voice components.
+                                          Desktop-only.
+                                        </p>
+                                      ) : row.key === KNOWLEDGE_MEMORY_FEATURE_KEY ? (
+                                        <p className="mt-1 text-xs text-muted-foreground">
+                                          Controls the Memory view.
                                         </p>
                                       ) : null}
                                     </div>
@@ -5703,159 +5838,15 @@ export function BusinessProfileEditor({
                                 );
                               })}
                             </div>
-                          ) : (
-                            <p className="text-xs text-muted-foreground">
-                              No AI features are currently delegated to business owners.
-                            </p>
                           )}
                         </div>
-                      </div>
+                      ) : null}
                     </div>
                   ) : null}
                 </div>
               </motion.div>
             )}
 
-            {activeTab === 'patterns' && (
-              <motion.div
-                key="patterns"
-                initial={{ opacity: 0, x: -10 }}
-                animate={{ opacity: 1, x: 0 }}
-                exit={{ opacity: 0, x: 10 }}
-                className="space-y-4"
-              >
-                <div className="bg-secondary/30 border border-border rounded-lg p-4">
-                  <div className="flex items-start gap-3">
-                    <Brain className="w-5 h-5 text-primary mt-0.5" />
-                    <div>
-                      <p className="font-medium text-foreground">Knowledge Memory</p>
-                      <p className="text-sm text-muted-foreground">
-                        Patterns and entities are learned from your finance operations and stored in the knowledge graph.
-                      </p>
-                    </div>
-                  </div>
-                </div>
-
-                {memoryLoading ? (
-                  <div className="py-8 text-center text-muted-foreground">
-                    <RefreshCw className="w-5 h-5 animate-spin mx-auto mb-2" />
-                    <p className="text-sm">Loading memory graph...</p>
-                  </div>
-                ) : (
-                  <>
-                    {/* Graph Stats */}
-                    {memorySummary && memorySummary.total_nodes > 0 && (
-                      <div className="grid grid-cols-4 gap-2">
-                        <div className="text-center p-3 rounded-lg border border-border bg-card">
-                          <div className="text-xl font-bold text-foreground">{memorySummary.total_nodes}</div>
-                          <div className="text-[10px] text-muted-foreground uppercase">Nodes</div>
-                        </div>
-                        <div className="text-center p-3 rounded-lg border border-border bg-card">
-                          <div className="text-xl font-bold text-foreground">{memorySummary.total_edges}</div>
-                          <div className="text-[10px] text-muted-foreground uppercase">Edges</div>
-                        </div>
-                        <div className="text-center p-3 rounded-lg border border-border bg-card">
-                          <div className="text-xl font-bold text-foreground">{Object.keys(memorySummary.node_types || {}).length}</div>
-                          <div className="text-[10px] text-muted-foreground uppercase">Types</div>
-                        </div>
-                        <div className="text-center p-3 rounded-lg border border-border bg-card">
-                          <div className="text-xl font-bold text-foreground">{Object.keys(memorySummary.edge_types || {}).length}</div>
-                          <div className="text-[10px] text-muted-foreground uppercase">Relations</div>
-                        </div>
-                      </div>
-                    )}
-
-                    {/* Interactive Graph */}
-                    {memorySummary && Object.keys(memorySummary.node_types || {}).length > 0 && (
-                      <MemoryGraphVisualization
-                        nodeTypes={memorySummary.node_types || {}}
-                        edgeTypes={memorySummary.edge_types || {}}
-                      />
-                    )}
-
-                    {/* Entity Breakdown */}
-                    {memorySummary && Object.keys(memorySummary.node_types || {}).filter(k => k !== 'BusinessProfile').length > 0 && (
-                      <div className="rounded-lg border border-border bg-card p-4">
-                        <div className="flex items-center gap-2 mb-3">
-                          <Database className="w-4 h-4 text-primary" />
-                          <span className="text-sm font-semibold text-foreground">Entity Types</span>
-                        </div>
-                        <div className="space-y-1.5">
-                          {Object.entries(memorySummary.node_types || {})
-                            .filter(([k]) => k !== 'BusinessProfile')
-                            .sort(([, a], [, b]) => b - a)
-                            .map(([type, count]) => {
-                              const max = Math.max(...Object.values(memorySummary.node_types || {}).filter(v => v > 0));
-                              return (
-                                <div key={type} className="flex items-center gap-2">
-                                  <div className="w-24 text-xs text-foreground truncate">{type}</div>
-                                  <div className="flex-1 h-4 bg-secondary/30 rounded-full overflow-hidden">
-                                    <div className="h-full bg-primary/30 rounded-full" style={{ width: `${Math.max((count / max) * 100, 3)}%` }} />
-                                  </div>
-                                  <div className="w-8 text-right text-xs text-muted-foreground font-mono">{count}</div>
-                                </div>
-                              );
-                            })}
-                        </div>
-                      </div>
-                    )}
-
-                    {/* Relationships */}
-                    {memorySummary && Object.keys(memorySummary.edge_types || {}).length > 0 && (
-                      <div className="rounded-lg border border-border bg-card p-4">
-                        <div className="flex items-center gap-2 mb-3">
-                          <GitBranch className="w-4 h-4 text-emerald-600" />
-                          <span className="text-sm font-semibold text-foreground">Relationships</span>
-                        </div>
-                        <div className="flex flex-wrap gap-1.5">
-                          {Object.entries(memorySummary.edge_types || {}).sort(([, a], [, b]) => b - a).map(([type, count]) => (
-                            <span key={type} className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs bg-emerald-50 text-emerald-700 border border-emerald-200/50 font-medium">
-                              {type} <span className="text-emerald-400">{count}</span>
-                            </span>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-
-                    {/* Learned Patterns */}
-                    {memoryPatterns.length > 0 && (
-                      <div className="rounded-lg border border-border bg-card p-4">
-                        <div className="flex items-center gap-2 mb-3">
-                          <Brain className="w-4 h-4 text-primary" />
-                          <span className="text-sm font-semibold text-foreground">Learned Patterns</span>
-                          <span className="text-xs text-muted-foreground">({memoryPatterns.length})</span>
-                        </div>
-                        <div className="space-y-2">
-                          {memoryPatterns.map((pattern) => (
-                            <div key={pattern.id} className="flex items-start gap-3 p-3 rounded-lg bg-secondary/15">
-                              <div className="w-9 h-9 rounded-full bg-primary/10 flex items-center justify-center shrink-0">
-                                <span className="text-xs font-bold text-primary">{Math.round((pattern.confidence || 0) * 100)}%</span>
-                              </div>
-                              <div className="min-w-0 flex-1">
-                                <div className="text-sm font-medium text-foreground">{pattern.summary}</div>
-                                <div className="flex items-center gap-2 mt-1">
-                                  <span className="text-xs text-muted-foreground">{pattern.pattern_type}/{pattern.pattern_key}</span>
-                                  <span className="text-xs text-muted-foreground">{pattern.evidence_count} observations</span>
-                                </div>
-                              </div>
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-
-                    {/* Empty state */}
-                    {(!memorySummary || memorySummary.total_nodes === 0) && memoryPatterns.length === 0 && (
-                      <div className="py-8 text-center text-muted-foreground">
-                        <Database className="w-8 h-8 mx-auto mb-2 opacity-30" />
-                        <p className="text-sm font-medium">No memory data yet</p>
-                        <p className="text-xs mt-1">The knowledge graph populates as Stimulir processes finance tasks</p>
-                      </div>
-                    )}
-                  </>
-                )}
-              </motion.div>
-            )}
           </AnimatePresence>
         </div>
 

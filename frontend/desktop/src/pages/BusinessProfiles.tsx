@@ -21,6 +21,7 @@ import { resolvePathFromRouterState } from '@/lib/navigation/continuity';
 import { resolveLastOpsLaunchPath } from '@/lib/ops/routing';
 import { MobileBottomTabs } from '@/pages/mobile/components/MobileBottomTabs';
 import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
+import { resolveBusinessProfileVisibility } from '@/components/profile/integration-visibility';
 import { BillingPlansPanel } from '@/pages/Billing';
 import {
   ArrowLeft,
@@ -62,8 +63,10 @@ interface BrowserContextRequestItem {
   reauth_message?: string | null;
 }
 
-type EditorTab = 'general' | 'vendors' | 'workflows' | 'patterns' | 'team' | 'integrations';
+type EditorTab = 'general' | 'vendors' | 'workflows' | 'memory' | 'team' | 'integrations';
+type LegacyEditorTab = EditorTab | 'patterns';
 type ProfileViewTab = 'overview' | 'memory' | 'billing';
+const KNOWLEDGE_MEMORY_FEATURE_KEY = 'knowledge_memory';
 
 function MemoryVisualization({
   businessProfileId,
@@ -71,12 +74,14 @@ function MemoryVisualization({
   memoryPatterns,
   loading,
   onRefresh,
+  previewOnly = false,
 }: {
   businessProfileId?: string;
   memorySummary: KnowledgeSummaryResponse | null;
   memoryPatterns: ProfilePattern[];
   loading: boolean;
   onRefresh: () => void;
+  previewOnly?: boolean;
 }) {
   useEffect(() => {
     if (businessProfileId) onRefresh();
@@ -102,7 +107,7 @@ function MemoryVisualization({
         </div>
         <button
           onClick={onRefresh}
-          disabled={loading}
+          disabled={loading || previewOnly}
           className="px-3 py-1.5 rounded-lg border border-border text-sm font-medium hover:bg-secondary/50 transition-colors disabled:opacity-50 flex items-center gap-1.5"
         >
           <RefreshCw className={cn("w-3.5 h-3.5", loading && "animate-spin")} />
@@ -110,7 +115,11 @@ function MemoryVisualization({
         </button>
       </div>
 
-      {loading && !memorySummary ? (
+      {previewOnly ? (
+        <div className="rounded-xl border border-border bg-secondary/20 p-4 text-sm text-muted-foreground">
+          Memory is visible in preview mode. Enable the Memory feature in Edit Profile → Workflows to activate the live knowledge graph for this business.
+        </div>
+      ) : loading && !memorySummary ? (
         <div className="p-8 text-center text-muted-foreground">
           <RefreshCw className="w-6 h-6 animate-spin mx-auto mb-2" />
           <p className="text-sm">Loading memory graph...</p>
@@ -267,6 +276,14 @@ export function BusinessProfiles() {
   const editorStateKey = 'stimulir:business_profiles_editor:v1';
   const [editorRestoreDone, setEditorRestoreDone] = useState(false);
   const { availableWorkspaceDomains, defaultWorkspace } = useBusinessAiAccess();
+  const {
+    data: selectedProfileAiAccess,
+    getFeature,
+    isFeatureActionable,
+  } = useBusinessAiAccess({
+    businessProfileId: selectedProfile?.id ?? null,
+    enabled: Boolean(selectedProfile?.id),
+  });
 
   const resolveOpsDomain = (): 'finance' | 'engineering' | 'growth' => {
     const available: Array<'finance' | 'engineering' | 'growth'> =
@@ -338,6 +355,36 @@ export function BusinessProfiles() {
     setProfileViewTab(requestedTab);
   }, [searchParams]);
 
+  const memoryFeature = getFeature(KNOWLEDGE_MEMORY_FEATURE_KEY);
+  const memoryViewVisibility = memoryFeature
+    ? resolveBusinessProfileVisibility({
+        enabled: memoryFeature.effective_enabled,
+        isPreview: memoryFeature.is_preview,
+        superadminOnly: memoryFeature.superadmin_only,
+        isOverlord: Boolean(selectedProfileAiAccess?.is_superadmin),
+      })
+    : resolveBusinessProfileVisibility({
+        enabled: true,
+        isPreview: false,
+        superadminOnly: false,
+        isOverlord: Boolean(selectedProfileAiAccess?.is_superadmin),
+      });
+  const isMemoryViewVisible = memoryViewVisibility.visible;
+  const isMemoryViewActionable = memoryFeature
+    ? isFeatureActionable(KNOWLEDGE_MEMORY_FEATURE_KEY)
+    : true;
+
+  useEffect(() => {
+    if (profileViewTab !== 'memory') return;
+    if (isMemoryViewVisible) return;
+    setProfileViewTab('overview');
+    const nextParams = new URLSearchParams(searchParams);
+    if (nextParams.get('tab') === 'memory') {
+      nextParams.delete('tab');
+      setSearchParams(nextParams, { replace: true });
+    }
+  }, [isMemoryViewVisible, profileViewTab, searchParams, setSearchParams]);
+
   useEffect(() => {
     if (selectedProfile || profiles.length === 0) return;
     void handleProfileSelect(profiles[0]);
@@ -355,10 +402,10 @@ export function BusinessProfiles() {
         open?: boolean;
         is_creating?: boolean;
         selected_profile_id?: string | null;
-        active_tab?: EditorTab;
+        active_tab?: LegacyEditorTab;
       };
       if (parsed.active_tab) {
-        setEditorTab(parsed.active_tab);
+        setEditorTab(parsed.active_tab === 'patterns' ? 'memory' : parsed.active_tab);
       }
       if (!parsed.open) {
         setEditorRestoreDone(true);
@@ -686,17 +733,24 @@ export function BusinessProfiles() {
                     >
                       Overview
                     </button>
-                    <button
-                      onClick={() => setBusinessViewTab('memory')}
-                      className={cn(
-                        'min-w-[108px] rounded-lg px-4 py-2 text-sm font-semibold transition-colors',
-                        profileViewTab === 'memory'
-                          ? 'bg-card text-foreground shadow-sm ring-1 ring-primary/20'
-                          : 'text-muted-foreground hover:bg-card/70 hover:text-foreground',
-                      )}
-                    >
-                      Memory
-                    </button>
+                    {isMemoryViewVisible ? (
+                      <button
+                        onClick={() => setBusinessViewTab('memory')}
+                        className={cn(
+                          'min-w-[108px] rounded-lg px-4 py-2 text-sm font-semibold transition-colors',
+                          profileViewTab === 'memory'
+                            ? 'bg-card text-foreground shadow-sm ring-1 ring-primary/20'
+                            : 'text-muted-foreground hover:bg-card/70 hover:text-foreground',
+                        )}
+                      >
+                        Memory
+                        {memoryFeature?.is_preview ? (
+                          <span className="ml-2 rounded-md border border-border bg-secondary/50 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                            Preview
+                          </span>
+                        ) : null}
+                      </button>
+                    ) : null}
                     <button
                       onClick={() => setBusinessViewTab('billing')}
                       className={cn(
@@ -717,8 +771,15 @@ export function BusinessProfiles() {
                     memorySummary={memorySummary}
                     memoryPatterns={memoryPatterns}
                     loading={memoryLoading}
+                    previewOnly={!isMemoryViewActionable}
                     onRefresh={async () => {
                       if (!selectedProfile?.id) return;
+                      if (!isMemoryViewActionable) {
+                        setMemorySummary(null);
+                        setMemoryPatterns([]);
+                        setMemoryLoading(false);
+                        return;
+                      }
                       setMemoryLoading(true);
                       try {
                         const summary = await financeMemoryApi.getKnowledgeSummary(selectedProfile.id);
