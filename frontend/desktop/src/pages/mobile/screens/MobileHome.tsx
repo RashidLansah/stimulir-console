@@ -261,20 +261,20 @@ export function MobileHome({ opsDomain }: { opsDomain: OpsDomain }) {
       })();
 
       const rows = Array.isArray(integrationsRes.data) ? integrationsRes.data : [];
-      const activeTrueLayerRows = rows.filter((row) => {
+      const activeBankFeedRows = rows.filter((row) => {
         const provider = String(row?.provider || '').toLowerCase();
         const source = String(row?.source || '').toLowerCase();
         const status = String(row?.status || '').toLowerCase();
-        const isTrueLayer = provider === 'truelayer' || source === 'truelayer';
-        return isTrueLayer && status === 'active';
+        const isBanking = provider === 'truelayer' || source === 'truelayer' || provider === 'plaid' || source === 'plaid';
+        return isBanking && status === 'active';
       });
-      if (activeTrueLayerRows.length === 0) {
-        addToast('Connect an active TrueLayer bank first.', 'info');
+      if (activeBankFeedRows.length === 0) {
+        addToast('Connect an active bank feed first.', 'info');
         return;
       }
 
       const results = await Promise.allSettled(
-        activeTrueLayerRows.map((row) =>
+        activeBankFeedRows.map((row) =>
           resyncIntegrationViaCapability({
             businessProfileId: activeProfile.id,
             integrationId: row.id,
@@ -289,10 +289,10 @@ export function MobileHome({ opsDomain }: { opsDomain: OpsDomain }) {
         return;
       }
       addToast(
-        successCount === activeTrueLayerRows.length
+        successCount === activeBankFeedRows.length
           ? `Bank feed sync started for ${monthKey}.`
-          : `Started ${successCount}/${activeTrueLayerRows.length} bank feed sync jobs.`,
-        successCount === activeTrueLayerRows.length ? 'success' : 'warning'
+          : `Started ${successCount}/${activeBankFeedRows.length} bank feed sync jobs.`,
+        successCount === activeBankFeedRows.length ? 'success' : 'warning'
       );
       await fetchTasks(true);
     } catch (error) {

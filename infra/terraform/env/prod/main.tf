@@ -144,6 +144,7 @@ locals {
     GROWTH_WORKER_ENABLED                         = var.enable_growth_worker ? "true" : "false"
     EXPERIMENT_SCHEDULER_ENABLED                  = var.enable_experiment_scheduler ? "true" : "false"
     TRUELAYER_SYNC_SCHEDULER_ENABLED              = var.enable_truelayer_sync_scheduler ? "true" : "false"
+    PLAID_SYNC_SCHEDULER_ENABLED                  = var.enable_plaid_sync_scheduler ? "true" : "false"
     TRUELAYER_CONSENT_REMINDER_ENABLED            = var.enable_truelayer_consent_reminder ? "true" : "false"
     ENGINEERING_OPS_ENABLED                       = "true"
     MEMORY_PROJECTION_DISPATCHER_ENABLED          = "true"

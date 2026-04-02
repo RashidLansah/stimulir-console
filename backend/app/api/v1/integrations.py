@@ -54,10 +54,11 @@ from app.models.business_settings import BusinessSettings
 from app.models.user import ProfileMember, User, UserRole
 from app.services.audit_mode import resolve_audit_mode_for_new_task
 from app.services.integration_crypto import decrypt_secret, encrypt_secret, has_configured_key
+from app.services.plaid_sync_scheduler import sync_connection_now as sync_plaid_connection_now
 from app.services.tool_endpoint_resolver import resolve_tool_base_url
 from app.services.tool_connection_state import ToolConnectionStatus, sync_accounting_projection_from_tool_truth
 from app.services.truelayer import truelayer_service, TrueLayerError
-from app.services.plaid_service import plaid_service
+from app.services.plaid_service import PlaidError, plaid_service
 from app.services.posthog_client import get_posthog_client, identify_context, new_context
 
 logger = logging.getLogger(__name__)
@@ -148,7 +149,8 @@ IntegrationListScope = Literal["mine", "business"]
 TRUELAYER_MAX_REQUEST_WINDOW_DAYS = 7
 TRUELAYER_INITIAL_BACKFILL_DAYS = 30
 TRUELAYER_INCREMENTAL_LOOKBACK_DAYS = 2
-TRUELAYER_SYNC_FREQUENCIES = {"manual", "weekly", "twice_weekly"}
+BANK_SYNC_FREQUENCIES = {"manual", "weekly", "twice_weekly"}
+TRUELAYER_SYNC_FREQUENCIES = BANK_SYNC_FREQUENCIES
 SUPPORTED_ACCOUNTING_PROVIDERS = {"xero", "quickbooks", "free_agent"}
 TRUELAYER_OAUTH_FLOW_CONNECT = "connect"
 TRUELAYER_OAUTH_FLOW_EXTEND = "extend"
@@ -2542,11 +2544,11 @@ async def update_integration(
 
     if payload.sync_frequency is not None:
         normalized_frequency = str(payload.sync_frequency or "").strip().lower()
-        if source == ConnectionSource.TRUELAYER.value:
+        if source in {ConnectionSource.TRUELAYER.value, ConnectionSource.PLAID.value}:
             if normalized_frequency not in TRUELAYER_SYNC_FREQUENCIES:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="TrueLayer sync frequency must be one of: manual, weekly, twice_weekly",
+                    detail="Bank sync frequency must be one of: manual, weekly, twice_weekly",
                 )
         elif not normalized_frequency:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="sync_frequency cannot be blank")
@@ -2610,6 +2612,19 @@ async def disconnect_integration(
             open_banking.access_token_encrypted = ""
             open_banking.refresh_token_encrypted = None
             open_banking.access_token_expires_at = None
+            open_banking.credentials_status = "disconnected"
+            open_banking.updated_at = datetime.utcnow()
+    elif source == ConnectionSource.PLAID.value:
+        open_banking = await _get_open_banking_connection(db, connection.id)
+        if open_banking and open_banking.access_token_encrypted:
+            try:
+                access_token = decrypt_secret(open_banking.access_token_encrypted)
+                await plaid_service.remove_item(access_token)
+            except Exception:
+                logger.warning("Plaid disconnect revoke failed for connection %s", connection_id, exc_info=True)
+        if open_banking:
+            open_banking.access_token_encrypted = ""
+            open_banking.plaid_cursor = None
             open_banking.credentials_status = "disconnected"
             open_banking.updated_at = datetime.utcnow()
     else:
@@ -2686,6 +2701,35 @@ async def trigger_resync(
             detail=f"Cannot sync - connection status is {connection.status}"
         )
     await _assert_integration_enabled(db, connection, current_user)
+    source = _connection_source(connection)
+    if source == ConnectionSource.PLAID.value:
+        open_banking = await _get_open_banking_connection(db, connection.id)
+        if open_banking is None:
+            raise HTTPException(status_code=404, detail="Plaid metadata not found for this connection")
+        try:
+            result = await sync_plaid_connection_now(
+                db,
+                connection,
+                trigger=SyncTrigger.MANUAL,
+                triggered_by_user_id=user_uuid,
+            )
+            return {
+                "message": "Sync triggered successfully",
+                "sync_id": None,
+                "tasks_created": int(result.get("tasks_created") or 0),
+            }
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except PlaidError as exc:
+            raise HTTPException(
+                status_code=(exc.status_code or status.HTTP_502_BAD_GATEWAY),
+                detail=f"Sync failed: {exc.message}",
+            ) from exc
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Sync failed: {exc}",
+            ) from exc
 
     # Create telemetry record
     telemetry = SyncTelemetry(
@@ -2697,7 +2741,6 @@ async def trigger_resync(
         triggered_by_user_id=user_uuid,
     )
     db.add(telemetry)
-    source = _connection_source(connection)
     truelayer_rows: list[dict[str, Any]] = []
     truelayer_windows: list[tuple[date, date]] = []
     truelayer_account_count = 0

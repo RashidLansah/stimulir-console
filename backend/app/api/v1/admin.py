@@ -37,6 +37,7 @@ from app.models.integration import (
     ConnectionSource,
     ConnectionStatus,
     SyncStatus,
+    SyncTrigger,
     AlertStatus,
     AlertSeverity
 )
@@ -49,6 +50,7 @@ from app.api.v1.webhooks import create_tasks_from_bank_transactions
 from app.models.agent_trace import AgentChat
 from app.models.durable_session import DurableSessionFork, DurableSessionEvent
 from app.services.supabase_storage import supabase_storage_service
+from app.services.plaid_sync_scheduler import sync_connection_now as sync_plaid_connection_now
 from app.api.v1.notifications import create_notification
 from app.services.signup_onboarding import (
     consume_signup_action_token,
@@ -4200,6 +4202,41 @@ async def admin_force_resync(
     ):
         raise HTTPException(status_code=400, detail=f"Provider {connection.provider} is disabled at platform level")
     source = _connection_source(connection)
+
+    if source == ConnectionSource.PLAID.value:
+        db.add(
+            IntegrationAuditLog(
+                business_profile_id=connection.business_profile_id,
+                user_id=admin.id,
+                action="admin_resync",
+                provider=connection.provider,
+                connection_id=connection.id,
+                details={"reason": request.reason},
+                ip_address=req.client.host if req.client else None,
+                is_admin_action=True,
+            )
+        )
+        try:
+            result = await sync_plaid_connection_now(
+                db,
+                connection,
+                trigger=SyncTrigger.ADMIN,
+                triggered_by_user_id=admin.id,
+                sync_type="admin-triggered",
+            )
+            return {
+                "message": "Sync triggered successfully",
+                "sync_id": None,
+                "tasks_created": int(result.get("tasks_created") or 0),
+            }
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            detail = exc.message if hasattr(exc, "message") else str(exc)
+            raise HTTPException(
+                status_code=int(getattr(exc, "status_code", 500) or 500),
+                detail=f"Sync failed: {detail}",
+            ) from exc
 
     # Create telemetry record
     telemetry = SyncTelemetry(

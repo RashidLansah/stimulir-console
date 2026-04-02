@@ -1491,31 +1491,31 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
       })();
 
       const integrations = Array.isArray(integrationsRes.data) ? integrationsRes.data : [];
-      const trueLayerIntegrations = integrations.filter((row) => {
+      const bankFeedIntegrations = integrations.filter((row) => {
         const provider = String(row?.provider || '').toLowerCase();
         const source = String(row?.source || '').toLowerCase();
         const status = String(row?.status || '').toLowerCase();
-        const isTrueLayer = provider === 'truelayer' || source === 'truelayer';
+        const isBanking = provider === 'truelayer' || source === 'truelayer' || provider === 'plaid' || source === 'plaid';
         const isDisconnected = status === 'disconnected';
-        return isTrueLayer && !isDisconnected;
+        return isBanking && !isDisconnected;
       });
 
-      if (trueLayerIntegrations.length === 0) {
-        addToast('Connect TrueLayer in Business Profile integrations first.', 'info');
+      if (bankFeedIntegrations.length === 0) {
+        addToast('Connect a bank feed in Business Profile integrations first.', 'info');
         return;
       }
 
-      const activeTrueLayerIntegrations = trueLayerIntegrations.filter(
+      const activeBankFeedIntegrations = bankFeedIntegrations.filter(
         (row) => String(row?.status || '').toLowerCase() === 'active'
       );
 
-      if (activeTrueLayerIntegrations.length === 0) {
-        addToast('TrueLayer consent needs renewal before syncing.', 'warning');
+      if (activeBankFeedIntegrations.length === 0) {
+        addToast('An active bank feed is required before syncing.', 'warning');
         return;
       }
 
       const results = await Promise.allSettled(
-        activeTrueLayerIntegrations.map((row) =>
+        activeBankFeedIntegrations.map((row) =>
           resyncIntegrationViaCapability({
             businessProfileId: activeProfile.id,
             integrationId: row.id,
@@ -1534,11 +1534,11 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
         throw new Error(String(detail));
       }
 
-      if (successCount === activeTrueLayerIntegrations.length) {
+      if (successCount === activeBankFeedIntegrations.length) {
         addToast(`Bank feed sync started for ${monthKey}.`, 'success');
       } else {
         addToast(
-          `Started ${successCount}/${activeTrueLayerIntegrations.length} bank feed sync jobs for ${monthKey}.`,
+          `Started ${successCount}/${activeBankFeedIntegrations.length} bank feed sync jobs for ${monthKey}.`,
           'warning'
         );
       }

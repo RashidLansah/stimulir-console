@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import logging
 import uuid as uuid_mod
+from datetime import datetime
 from typing import Optional
 from uuid import UUID
 
@@ -240,6 +241,13 @@ async def exchange_plaid_public_token(
             ic = ic_result.scalar_one_or_none()
             if ic:
                 ic.status = ConnectionStatus.ACTIVE.value
+                ic.enabled = True
+                ic.connected_by = user_id
+                ic.connected_at = datetime.utcnow()
+                if not str(ic.sync_frequency or "").strip() or str(ic.sync_frequency).strip().lower() == "realtime":
+                    ic.sync_frequency = "manual"
+                if not isinstance(ic.enabled_syncs, list) or not ic.enabled_syncs:
+                    ic.enabled_syncs = ["bank-transactions"]
 
         connection_id = str(ob_conn.id)
     else:
@@ -253,6 +261,10 @@ async def exchange_plaid_public_token(
             status=ConnectionStatus.ACTIVE.value,
             business_profile_id=body.business_profile_id,
             connected_by=user_id,
+            enabled=True,
+            connected_at=datetime.utcnow(),
+            sync_frequency="manual",
+            enabled_syncs=["bank-transactions"],
         )
         # Set the deferred source column via the property setter.
         ic.source = ConnectionSource.PLAID.value

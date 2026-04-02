@@ -318,121 +318,130 @@ async def _handle_removed_transaction(
 # Core sync logic for one connection
 # ---------------------------------------------------------------------------
 
-async def _sync_connection(
+async def _sync_connection_core(
+    db: AsyncSession,
+    connection: IntegrationConnection,
+    ob_conn: OpenBankingConnection,
+) -> dict[str, Any]:
+    """Run a full cursor-based sync mutation for a single Plaid connection."""
+    # Decrypt access token
+    access_token = decrypt_secret(ob_conn.access_token_encrypted)
+
+    # Resolve audit mode for new tasks
+    try:
+        from app.services.audit_mode import resolve_audit_mode_for_new_task
+        audit_mode = await resolve_audit_mode_for_new_task(
+            db, connection.business_profile_id, "finance"
+        )
+    except Exception:
+        audit_mode = None
+
+    # Drain all pages from Plaid's cursor-based sync
+    cursor = ob_conn.plaid_cursor
+    total_added = 0
+    total_modified = 0
+    total_removed = 0
+    tasks_created = 0
+    tasks_updated = 0
+    tasks_deleted = 0
+    pages = 0
+
+    while True:
+        page = await plaid_service.sync_transactions(access_token, cursor=cursor)
+        pages += 1
+
+        added = page.get("added") or []
+        modified = page.get("modified") or []
+        removed = page.get("removed") or []
+
+        total_added += len(added)
+        total_modified += len(modified)
+        total_removed += len(removed)
+
+        # Process added transactions
+        for txn in added:
+            task = await _create_task_from_plaid_transaction(
+                db, connection, ob_conn, txn,
+                audit_mode_preference=audit_mode,
+            )
+            if task is not None:
+                tasks_created += 1
+
+        # Process modified transactions
+        for txn in modified:
+            if await _handle_modified_transaction(db, connection, txn):
+                tasks_updated += 1
+
+        # Process removed transactions
+        for txn in removed:
+            if await _handle_removed_transaction(db, connection, txn):
+                tasks_deleted += 1
+
+        cursor = page.get("next_cursor")
+        if not page.get("has_more"):
+            break
+
+    # Persist the cursor for the next sync pass
+    ob_conn.plaid_cursor = cursor
+    synced_at = datetime.utcnow()
+    ob_conn.updated_at = synced_at
+    connection.last_sync_at = synced_at
+    connection.status = ConnectionStatus.ACTIVE.value
+    connection.error_message = None
+    connection.error_code = None
+
+    return {
+        "provider_display_name": ob_conn.provider_display_name,
+        "credentials_status": ob_conn.credentials_status,
+        "connected_account_count": ob_conn.connected_account_count,
+        "pages_fetched": pages,
+        "transactions_added": total_added,
+        "transactions_modified": total_modified,
+        "transactions_removed": total_removed,
+        "tasks_created": tasks_created,
+        "tasks_updated": tasks_updated,
+        "tasks_deleted": tasks_deleted,
+        "cursor": cursor,
+        "synced_at": synced_at,
+    }
+
+
+async def sync_connection_now(
     db: AsyncSession,
     connection: IntegrationConnection,
     *,
-    now: datetime,
-) -> bool:
-    """Run a full cursor-based sync for a single Plaid connection.
-
-    Returns True on success, False on failure.
-    """
+    trigger: SyncTrigger,
+    triggered_by_user_id: UUID | None = None,
+    sync_type: str = "bank-transactions",
+) -> dict[str, Any]:
+    """Run a Plaid sync immediately and persist telemetry/audit state."""
     ob_conn = await _get_open_banking_connection(db, connection.id)
     if ob_conn is None:
-        logger.warning("Skipping Plaid sync for connection=%s: open_banking metadata row missing", connection.id)
-        connection.status = ConnectionStatus.ERROR.value
-        connection.error_message = "Plaid metadata not found for this connection"
-        connection.error_code = "missing_open_banking_metadata"
-        _record_audit(
-            db,
-            connection=connection,
-            action="sync_failed",
-            details={
-                "source": ConnectionSource.PLAID.value,
-                "trigger": SyncTrigger.SCHEDULE.value,
-                "error": connection.error_message,
-            },
-        )
-        await db.commit()
-        return False
+        raise ValueError("Plaid metadata not found for this connection")
 
+    started_at = datetime.utcnow()
     # Create telemetry record
     telemetry = SyncTelemetry(
         connection_id=connection.id,
-        sync_type="bank-transactions",
+        sync_type=sync_type,
         status=SyncStatus.RUNNING.value,
-        started_at=now,
-        triggered_by=SyncTrigger.SCHEDULE.value,
-        triggered_by_user_id=None,
+        started_at=started_at,
+        triggered_by=trigger.value,
+        triggered_by_user_id=triggered_by_user_id,
     )
     db.add(telemetry)
     await db.flush()
 
     try:
-        # Decrypt access token
-        access_token = decrypt_secret(ob_conn.access_token_encrypted)
-
-        # Resolve audit mode for new tasks
-        try:
-            from app.services.audit_mode import resolve_audit_mode_for_new_task
-            audit_mode = await resolve_audit_mode_for_new_task(
-                db, connection.business_profile_id, "finance"
-            )
-        except Exception:
-            audit_mode = None
-
-        # Drain all pages from Plaid's cursor-based sync
-        cursor = ob_conn.plaid_cursor
-        total_added = 0
-        total_modified = 0
-        total_removed = 0
-        tasks_created = 0
-        tasks_updated = 0
-        tasks_deleted = 0
-        pages = 0
-
-        while True:
-            page = await plaid_service.sync_transactions(access_token, cursor=cursor)
-            pages += 1
-
-            added = page.get("added") or []
-            modified = page.get("modified") or []
-            removed = page.get("removed") or []
-
-            total_added += len(added)
-            total_modified += len(modified)
-            total_removed += len(removed)
-
-            # Process added transactions
-            for txn in added:
-                task = await _create_task_from_plaid_transaction(
-                    db, connection, ob_conn, txn,
-                    audit_mode_preference=audit_mode,
-                )
-                if task is not None:
-                    tasks_created += 1
-
-            # Process modified transactions
-            for txn in modified:
-                if await _handle_modified_transaction(db, connection, txn):
-                    tasks_updated += 1
-
-            # Process removed transactions
-            for txn in removed:
-                if await _handle_removed_transaction(db, connection, txn):
-                    tasks_deleted += 1
-
-            cursor = page.get("next_cursor")
-            if not page.get("has_more"):
-                break
-
-        # Persist the cursor for the next sync pass
-        ob_conn.plaid_cursor = cursor
-        ob_conn.updated_at = datetime.utcnow()
-
-        synced_at = datetime.utcnow()
-        connection.last_sync_at = synced_at
-        connection.status = ConnectionStatus.ACTIVE.value
-        connection.error_message = None
-        connection.error_code = None
+        summary = await _sync_connection_core(db, connection, ob_conn)
+        synced_at = summary["synced_at"]
 
         telemetry.status = SyncStatus.SUCCESS.value
         telemetry.completed_at = synced_at
-        telemetry.duration_ms = int((synced_at - now).total_seconds() * 1000)
-        telemetry.records_added = tasks_created
-        telemetry.records_updated = tasks_updated
-        telemetry.records_deleted = tasks_deleted
+        telemetry.duration_ms = int((synced_at - started_at).total_seconds() * 1000)
+        telemetry.records_added = int(summary["tasks_created"])
+        telemetry.records_updated = int(summary["tasks_updated"])
+        telemetry.records_deleted = int(summary["tasks_deleted"])
 
         _record_audit(
             db,
@@ -440,30 +449,30 @@ async def _sync_connection(
             action="sync_triggered",
             details={
                 "source": ConnectionSource.PLAID.value,
-                "trigger": SyncTrigger.SCHEDULE.value,
+                "trigger": trigger.value,
                 "sync_frequency": connection.sync_frequency,
-                "pages_fetched": pages,
-                "transactions_added": total_added,
-                "transactions_modified": total_modified,
-                "transactions_removed": total_removed,
-                "tasks_created": tasks_created,
-                "tasks_updated": tasks_updated,
-                "tasks_deleted": tasks_deleted,
-                "cursor": cursor,
+                "pages_fetched": summary["pages_fetched"],
+                "transactions_added": summary["transactions_added"],
+                "transactions_modified": summary["transactions_modified"],
+                "transactions_removed": summary["transactions_removed"],
+                "tasks_created": summary["tasks_created"],
+                "tasks_updated": summary["tasks_updated"],
+                "tasks_deleted": summary["tasks_deleted"],
+                "cursor": summary["cursor"],
             },
         )
         await db.commit()
 
-        if tasks_created or tasks_updated or tasks_deleted:
+        if summary["tasks_created"] or summary["tasks_updated"] or summary["tasks_deleted"]:
             logger.info(
                 "Plaid sync connection=%s created=%s updated=%s deleted=%s pages=%s",
                 connection.id,
-                tasks_created,
-                tasks_updated,
-                tasks_deleted,
-                pages,
+                summary["tasks_created"],
+                summary["tasks_updated"],
+                summary["tasks_deleted"],
+                summary["pages_fetched"],
             )
-        return True
+        return summary
 
     except Exception as exc:
         failed_at = datetime.utcnow()
@@ -471,7 +480,7 @@ async def _sync_connection(
 
         telemetry.status = SyncStatus.FAILED.value
         telemetry.completed_at = failed_at
-        telemetry.duration_ms = int((failed_at - now).total_seconds() * 1000)
+        telemetry.duration_ms = int((failed_at - started_at).total_seconds() * 1000)
         telemetry.error_message = message[:2000]
 
         # Plaid ITEM_LOGIN_REQUIRED means the user needs to re-authenticate
@@ -502,7 +511,7 @@ async def _sync_connection(
             action="sync_failed",
             details={
                 "source": ConnectionSource.PLAID.value,
-                "trigger": SyncTrigger.SCHEDULE.value,
+                "trigger": trigger.value,
                 "sync_frequency": connection.sync_frequency,
                 "error": message[:800],
             },
@@ -515,6 +524,28 @@ async def _sync_connection(
             message,
             exc_info=True,
         )
+        raise
+
+
+async def _sync_connection(
+    db: AsyncSession,
+    connection: IntegrationConnection,
+    *,
+    now: datetime,
+) -> bool:
+    """Run a full cursor-based sync for a single Plaid connection.
+
+    Returns True on success, False on failure.
+    """
+    try:
+        await sync_connection_now(
+            db,
+            connection,
+            trigger=SyncTrigger.SCHEDULE,
+            triggered_by_user_id=None,
+        )
+        return True
+    except Exception:
         return False
 
 

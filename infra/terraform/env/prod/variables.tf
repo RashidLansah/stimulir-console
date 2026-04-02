@@ -244,6 +244,11 @@ variable "enable_truelayer_sync_scheduler" {
   default = false
 }
 
+variable "enable_plaid_sync_scheduler" {
+  type    = bool
+  default = false
+}
+
 variable "enable_truelayer_consent_reminder" {
   type    = bool
   default = true

@@ -59,14 +59,19 @@ interface StoredSession {
   };
 }
 
-// Helper to get sessions from local storage
-function getStoredSessions(): StoredSession[] {
+export function parseStoredArray<T>(stored: string | null): T[] {
+  if (!stored) return [];
   try {
-    const stored = localStorage.getItem(CHAT_SESSIONS_KEY);
-    return stored ? JSON.parse(stored) : [];
+    const parsed = JSON.parse(stored);
+    return Array.isArray(parsed) ? parsed : [];
   } catch {
     return [];
   }
+}
+
+// Helper to get sessions from local storage
+function getStoredSessions(): StoredSession[] {
+  return parseStoredArray<StoredSession>(localStorage.getItem(CHAT_SESSIONS_KEY));
 }
 
 // Helper to save sessions to local storage
@@ -83,18 +88,12 @@ function saveStoredSessions(sessions: StoredSession[]): boolean {
 
 // Helper to get messages for a session
 function getStoredMessages(sessionId: string): ChatMessage[] {
-  try {
-    const stored = localStorage.getItem(`${CHAT_MESSAGES_KEY}_${sessionId}`);
-    if (!stored) return [];
-    const messages: ChatMessage[] = JSON.parse(stored);
-    // Sanitize: fix messages with literal "undefined" or "null" content
-    return messages.map(m => ({
-      ...m,
-      content: m.content === 'undefined' || m.content === 'null' ? '' : (m.content || ''),
-    }));
-  } catch {
-    return [];
-  }
+  const messages = parseStoredArray<ChatMessage>(localStorage.getItem(`${CHAT_MESSAGES_KEY}_${sessionId}`));
+  // Sanitize: fix messages with literal "undefined" or "null" content
+  return messages.map((m) => ({
+    ...m,
+    content: m.content === 'undefined' || m.content === 'null' ? '' : (m.content || ''),
+  }));
 }
 
 // Helper to save messages for a session
@@ -115,12 +114,7 @@ function deleteStoredMessages(sessionId: string) {
 
 // Helper to get ext-app cards for a session
 function getStoredExtAppCards(sessionId: string): RuntimeExtAppCard[] {
-  try {
-    const stored = localStorage.getItem(`${EXT_APP_CARDS_KEY}_${sessionId}`);
-    return stored ? JSON.parse(stored) : [];
-  } catch {
-    return [];
-  }
+  return parseStoredArray<RuntimeExtAppCard>(localStorage.getItem(`${EXT_APP_CARDS_KEY}_${sessionId}`));
 }
 
 // Helper to save ext-app cards for a session
@@ -143,12 +137,7 @@ function deleteStoredExtAppCards(sessionId: string) {
 
 // Helper to get pending actions for a session
 function getStoredPendingActions(sessionId: string): ActionProposal[] {
-  try {
-    const stored = localStorage.getItem(`${PENDING_ACTIONS_KEY}_${sessionId}`);
-    return stored ? JSON.parse(stored) : [];
-  } catch {
-    return [];
-  }
+  return parseStoredArray<ActionProposal>(localStorage.getItem(`${PENDING_ACTIONS_KEY}_${sessionId}`));
 }
 
 // Helper to save pending actions for a session

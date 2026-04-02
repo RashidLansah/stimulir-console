@@ -41,7 +41,7 @@ vi.mock('../api/agent-chat', async () => {
   };
 });
 
-import { useAgentChat } from './useAgentChat';
+import { parseStoredArray, useAgentChat } from './useAgentChat';
 
 describe('useAgentChat pinned attachments', () => {
   beforeEach(() => {
@@ -140,6 +140,12 @@ describe('useAgentChat pinned attachments', () => {
     const userMsgs = result.current.messages.filter((m) => m.role === 'user');
     expect(userMsgs.some((m) => m.content === 'hello')).toBe(true);
     expect(result.current.messages.some((m) => m.role === 'assistant')).toBe(true);
+  });
+
+  it('falls back to empty arrays when restored local storage contains a non-array payload', () => {
+    expect(parseStoredArray(JSON.stringify({ nope: true }))).toEqual([]);
+    expect(parseStoredArray('not json')).toEqual([]);
+    expect(parseStoredArray(JSON.stringify(['ok']))).toEqual(['ok']);
   });
 
   it('sets initial streaming activity immediately before first stream event', async () => {

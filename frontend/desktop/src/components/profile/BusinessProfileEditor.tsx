@@ -313,7 +313,7 @@ const ACCOUNTING_PROVIDER_META: Record<string, { blurb: string }> = {
   plaid: { blurb: 'Open banking via Plaid Link' },
 };
 
-const TRUELAYER_SYNC_OPTIONS = [
+const BANK_SYNC_OPTIONS = [
   { value: 'manual', label: 'Manual only' },
   { value: 'weekly', label: 'Weekly' },
   { value: 'twice_weekly', label: 'Twice weekly' },
@@ -3653,7 +3653,7 @@ export function BusinessProfileEditor({
       (isTrueLayer || !providerIntegration)
     );
     const canSync = Boolean(providerIntegration?.status === 'active' && !ledgerLocksProvider);
-    const syncFrequencyValue = TRUELAYER_SYNC_OPTIONS.some(
+    const syncFrequencyValue = BANK_SYNC_OPTIONS.some(
       (option) => option.value === providerIntegration?.sync_frequency
     )
       ? String(providerIntegration?.sync_frequency)
@@ -3790,7 +3790,7 @@ export function BusinessProfileEditor({
                   {otherUserProviderIntegrations.length} other user connection{otherUserProviderIntegrations.length === 1 ? '' : 's'}
                 </span>
               ) : null}
-              {isTrueLayer && visibleProviderIntegrationCount > 0 ? (
+              {isBanking && visibleProviderIntegrationCount > 0 ? (
                 <span className="rounded-md border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
                   {visibleProviderIntegrationCount} connection{visibleProviderIntegrationCount === 1 ? '' : 's'}
                 </span>
@@ -3825,7 +3825,7 @@ export function BusinessProfileEditor({
                 </span>
               ) : null}
             </div>
-            {isTrueLayer && visibleProviderIntegrationCount > 1 ? (
+            {isBanking && visibleProviderIntegrationCount > 1 ? (
               <div className="mt-2 space-y-1">
                 {allProviderIntegrations.slice(0, 3).map((row) => (
                   <p key={row.id} className="text-[11px] text-muted-foreground truncate">
@@ -3842,7 +3842,7 @@ export function BusinessProfileEditor({
           </div>
         </div>
 
-        {isCurrent && isTrueLayer ? (
+        {isCurrent && isBanking ? (
           <div className="mt-3 flex flex-col gap-1.5 sm:max-w-[220px]">
             <label className="text-[11px] font-medium uppercase tracking-[0.08em] text-muted-foreground">
               Feed sync schedule
@@ -3856,7 +3856,7 @@ export function BusinessProfileEditor({
               }}
               className="rounded-lg border border-border bg-card px-3 py-2 text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-primary/30 disabled:opacity-50"
             >
-              {TRUELAYER_SYNC_OPTIONS.map((option) => (
+              {BANK_SYNC_OPTIONS.map((option) => (
                 <option key={option.value} value={option.value}>
                   {option.label}
                 </option>

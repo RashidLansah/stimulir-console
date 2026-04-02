@@ -52,6 +52,7 @@ enable_bookkeeper_worker    = true
 enable_growth_worker        = true
 enable_experiment_scheduler = false
 enable_truelayer_sync_scheduler = false
+enable_plaid_sync_scheduler     = false
 enable_truelayer_consent_reminder = true
 enable_agent_ping           = true
 agent_ping_token            = ""
