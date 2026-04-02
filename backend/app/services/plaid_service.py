@@ -14,6 +14,7 @@ endpoints.
 from __future__ import annotations
 
 import logging
+from datetime import date
 from typing import Any
 
 import httpx
@@ -323,6 +324,68 @@ class PlaidService:
             "removed": removed,
             "next_cursor": current_cursor,
             "has_more": False,
+        }
+
+    async def get_transactions(
+        self,
+        access_token: str,
+        *,
+        start_date: date,
+        end_date: date,
+        count: int = 500,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Date-window transaction fetch for manual month-scoped syncs."""
+        payload: dict[str, Any] = {
+            **self._auth_body(),
+            "access_token": access_token,
+            "start_date": start_date.isoformat(),
+            "end_date": end_date.isoformat(),
+            "options": {
+                "count": count,
+                "offset": offset,
+            },
+        }
+        async with httpx.AsyncClient(timeout=60) as client:
+            resp = await client.post(
+                f"{self.base_url}/transactions/get",
+                json=payload,
+                headers=self._headers(),
+            )
+            self._raise_for_plaid_error(resp)
+            return resp.json()
+
+    async def get_transactions_all(
+        self,
+        access_token: str,
+        *,
+        start_date: date,
+        end_date: date,
+        count: int = 500,
+    ) -> dict[str, Any]:
+        """Drain all pages of transactions/get into one aggregated response."""
+        transactions: list[dict[str, Any]] = []
+        total_transactions = 0
+        offset = 0
+
+        while True:
+            page = await self.get_transactions(
+                access_token,
+                start_date=start_date,
+                end_date=end_date,
+                count=count,
+                offset=offset,
+            )
+            batch = list(page.get("transactions") or [])
+            transactions.extend(batch)
+            total_transactions = int(page.get("total_transactions") or len(transactions))
+            offset += len(batch)
+            if not batch or offset >= total_transactions:
+                break
+
+        return {
+            "transactions": transactions,
+            "total_transactions": total_transactions,
         }
 
     # ------------------------------------------------------------------

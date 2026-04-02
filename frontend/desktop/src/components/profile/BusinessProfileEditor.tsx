@@ -2199,7 +2199,10 @@ export function BusinessProfileEditor({
     setSyncing(true);
     try {
       const payload =
-        targetIntegration.provider === 'truelayer' || targetIntegration.source === 'truelayer'
+        targetIntegration.provider === 'truelayer' ||
+        targetIntegration.source === 'truelayer' ||
+        targetIntegration.provider === 'plaid' ||
+        targetIntegration.source === 'plaid'
           ? { month: workspaceMonthKey }
           : undefined;
       await resyncIntegrationViaCapability({

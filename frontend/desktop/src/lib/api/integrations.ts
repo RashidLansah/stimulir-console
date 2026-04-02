@@ -1,3 +1,4 @@
+import apiClient from './client';
 import { capabilitiesApi, type CapabilityScope } from '@/lib/api/capabilities';
 import { toCapabilityOpsDomain } from '@/lib/capabilities/scope';
 
@@ -56,6 +57,26 @@ export async function resyncIntegrationViaCapability(params: {
   month?: string;
   syncTypes?: string[];
 }): Promise<Record<string, unknown>> {
+  const requestBody = {
+    month: params.month,
+    sync_types: params.syncTypes,
+  };
+
+  try {
+    const response = await apiClient.post(
+      `/api/v1/integrations/${params.integrationId}/resync`,
+      requestBody,
+    );
+    return (response.data || {}) as Record<string, unknown>;
+  } catch (error: any) {
+    const status = Number(error?.response?.status || 0);
+    // Fall back to the capability route for older environments or if the
+    // direct endpoint is temporarily unavailable behind a mismatched deploy.
+    if (status && ![404, 405, 501].includes(status)) {
+      throw error;
+    }
+  }
+
   const response = await capabilitiesApi.execute({
     key: 'resync_integration',
     scope: buildIntegrationScope(params),

@@ -2590,7 +2590,13 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
   const handleKanbanPointerDown = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
     if (event.button !== 0) return;
     const target = event.target as HTMLElement;
-    if (target.closest('[data-kanban-card]')) return;
+    if (
+      target.closest(
+        '[data-kanban-card], [data-kanban-interactive], button, a, input, select, textarea, [role="button"]'
+      )
+    ) {
+      return;
+    }
     const container = kanbanScrollRef.current;
     if (!container) return;
 
@@ -3036,6 +3042,8 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
                           {showLeasedSyncAction ? (
                             <button
                               type="button"
+                              data-kanban-interactive
+                              onPointerDown={(event) => event.stopPropagation()}
                               onClick={() => void handleLeasedLaneSync()}
                               disabled={leasedLaneSyncing}
                               title={`Sync bank feed tasks for ${monthKey}`}

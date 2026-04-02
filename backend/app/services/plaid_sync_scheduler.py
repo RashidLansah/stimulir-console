@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any, Optional
 from uuid import UUID
 
@@ -254,6 +254,48 @@ async def _create_task_from_plaid_transaction(
     return task
 
 
+async def _upsert_task_from_plaid_transaction(
+    db: AsyncSession,
+    connection: IntegrationConnection,
+    ob_conn: OpenBankingConnection,
+    txn: dict[str, Any],
+    *,
+    audit_mode_preference: Optional[str] = None,
+) -> tuple[Optional[Task], bool]:
+    """Upsert a task from a Plaid transaction.
+
+    Returns ``(task, created)``. Existing tasks are updated in place.
+    """
+    plaid_tx_id = str(txn.get("transaction_id") or "").strip()
+    if not plaid_tx_id:
+        return None, False
+
+    result = await db.execute(
+        select(Task).where(
+            Task.business_profile_id == connection.business_profile_id,
+            Task.deleted_at.is_(None),
+            cast(Task.extracted_data["bank_feed_provider"], String) == "plaid",
+            cast(Task.extracted_data["plaid_transaction_id"], String) == plaid_tx_id,
+        )
+    )
+    existing_task = result.scalar_one_or_none()
+    if existing_task is None:
+        task = await _create_task_from_plaid_transaction(
+            db,
+            connection,
+            ob_conn,
+            txn,
+            audit_mode_preference=audit_mode_preference,
+        )
+        return task, task is not None
+
+    existing_task.extracted_data = _plaid_txn_to_extracted_data(txn)
+    existing_task.summary = _build_plaid_tx_summary(txn)
+    existing_task.source_status = SourceStatus.ACTIVE.value
+    existing_task.deleted_at = None
+    return existing_task, False
+
+
 async def _handle_modified_transaction(
     db: AsyncSession,
     connection: IntegrationConnection,
@@ -406,6 +448,72 @@ async def _sync_connection_core(
     }
 
 
+async def _sync_connection_month_window_core(
+    db: AsyncSession,
+    connection: IntegrationConnection,
+    ob_conn: OpenBankingConnection,
+    *,
+    start_date: date,
+    end_date: date,
+) -> dict[str, Any]:
+    """Run a month-scoped Plaid backfill without advancing the cursor."""
+    access_token = decrypt_secret(ob_conn.access_token_encrypted)
+
+    try:
+        from app.services.audit_mode import resolve_audit_mode_for_new_task
+        audit_mode = await resolve_audit_mode_for_new_task(
+            db, connection.business_profile_id, "finance"
+        )
+    except Exception:
+        audit_mode = None
+
+    page = await plaid_service.get_transactions_all(
+        access_token,
+        start_date=start_date,
+        end_date=end_date,
+    )
+    transactions = list(page.get("transactions") or [])
+    tasks_created = 0
+    tasks_updated = 0
+
+    for txn in transactions:
+        _, created = await _upsert_task_from_plaid_transaction(
+            db,
+            connection,
+            ob_conn,
+            txn,
+            audit_mode_preference=audit_mode,
+        )
+        if created:
+            tasks_created += 1
+        else:
+            tasks_updated += 1
+
+    synced_at = datetime.utcnow()
+    ob_conn.updated_at = synced_at
+    connection.last_sync_at = synced_at
+    connection.status = ConnectionStatus.ACTIVE.value
+    connection.error_message = None
+    connection.error_code = None
+
+    return {
+        "provider_display_name": ob_conn.provider_display_name,
+        "credentials_status": ob_conn.credentials_status,
+        "connected_account_count": ob_conn.connected_account_count,
+        "pages_fetched": 1,
+        "transactions_added": len(transactions),
+        "transactions_modified": 0,
+        "transactions_removed": 0,
+        "tasks_created": tasks_created,
+        "tasks_updated": tasks_updated,
+        "tasks_deleted": 0,
+        "cursor": ob_conn.plaid_cursor,
+        "synced_at": synced_at,
+        "month_window_start": start_date.isoformat(),
+        "month_window_end": end_date.isoformat(),
+    }
+
+
 async def sync_connection_now(
     db: AsyncSession,
     connection: IntegrationConnection,
@@ -413,6 +521,7 @@ async def sync_connection_now(
     trigger: SyncTrigger,
     triggered_by_user_id: UUID | None = None,
     sync_type: str = "bank-transactions",
+    month_window: tuple[date, date] | None = None,
 ) -> dict[str, Any]:
     """Run a Plaid sync immediately and persist telemetry/audit state."""
     ob_conn = await _get_open_banking_connection(db, connection.id)
@@ -433,7 +542,16 @@ async def sync_connection_now(
     await db.flush()
 
     try:
-        summary = await _sync_connection_core(db, connection, ob_conn)
+        if month_window is not None:
+            summary = await _sync_connection_month_window_core(
+                db,
+                connection,
+                ob_conn,
+                start_date=month_window[0],
+                end_date=month_window[1],
+            )
+        else:
+            summary = await _sync_connection_core(db, connection, ob_conn)
         synced_at = summary["synced_at"]
 
         telemetry.status = SyncStatus.SUCCESS.value
@@ -459,6 +577,8 @@ async def sync_connection_now(
                 "tasks_updated": summary["tasks_updated"],
                 "tasks_deleted": summary["tasks_deleted"],
                 "cursor": summary["cursor"],
+                "month_window_start": summary.get("month_window_start"),
+                "month_window_end": summary.get("month_window_end"),
             },
         )
         await db.commit()

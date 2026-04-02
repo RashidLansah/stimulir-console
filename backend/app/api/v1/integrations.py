@@ -1127,7 +1127,7 @@ class ResyncRequest(BaseModel):
     sync_types: Optional[List[str]] = Field(None, description="Specific sync types to trigger")
     month: Optional[str] = Field(
         None,
-        description="Optional month key (YYYY-MM). For TrueLayer bank syncs, limits pull to that calendar month.",
+        description="Optional month key (YYYY-MM). For bank-feed manual syncs, limits pull to that calendar month when supported.",
     )
 
 
@@ -2725,12 +2725,22 @@ async def trigger_resync(
         open_banking = await _get_open_banking_connection(db, connection.id)
         if open_banking is None:
             raise HTTPException(status_code=404, detail="Plaid metadata not found for this connection")
+        plaid_month = str(request.month or "").strip() or None
+        month_window = None
+        if plaid_month:
+            month_window = _coerce_truelayer_month_range(plaid_month)
+            if month_window is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Invalid month. Use YYYY-MM.",
+                )
         try:
             result = await sync_plaid_connection_now(
                 db,
                 connection,
                 trigger=SyncTrigger.MANUAL,
                 triggered_by_user_id=user_uuid,
+                month_window=month_window,
             )
             return {
                 "message": "Sync triggered successfully",
