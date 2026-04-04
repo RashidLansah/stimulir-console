@@ -112,6 +112,19 @@ npm run dev
 - **Stimulir Browser:** WebSocket events (shared authentication)
 - **Supabase Auth:** Shared authentication between Browser and Console
 
+## 🧪 Code Runtime
+
+The engineering workspace includes a **Code Runtime** lane for live code execution and debugging:
+
+- **Code Runtime**: Isolated code execution via `code-runtime` backed by `claw-code-parity`
+- **Safe Execution:** Runs user code in a controlled, ephemeral container
+- **Language Support:** Python (with planned support for JavaScript/TypeScript)
+- **Session Management:** Audio and text sessions with file system access
+- **Integration:** Deeply integrated with the verification workflow for runtime task execution
+
+Code Runtime allows operators to execute scripts, validate data transformations, and interact with APIs directly from within the console interface during the verification process.
+## test
+
 ## 📋 Development Phases
 
 ### Phase 0: Foundation (Weeks 1-2)

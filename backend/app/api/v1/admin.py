@@ -696,8 +696,7 @@ def _default_ai_business_admin_toggleable(scope: AI_TOGGLE_SCOPE, key: str) -> b
 
 
 def _mcp_has_credentials(token_encrypted: Optional[str], config: Any) -> bool:
-    has_installation = isinstance(config, dict) and bool(config.get("installation_id"))
-    return bool(token_encrypted or has_installation)
+    return bool(token_encrypted)
 
 
 def _normalize_provider_overrides(raw_value: Any) -> Dict[str, bool]:

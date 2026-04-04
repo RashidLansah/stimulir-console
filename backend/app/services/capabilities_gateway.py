@@ -9,14 +9,17 @@ from types import SimpleNamespace
 from typing import Any, Awaitable, Callable, Iterable, Literal
 from uuid import UUID, uuid4
 
+import httpx
 from fastapi import HTTPException, Request
 from fastapi.encoders import jsonable_encoder
-from sqlalchemy import desc, func, select
+from sqlalchemy import String, cast, desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1 import billing as billing_api
 from app.api.v1 import business_profiles as business_profiles_api
 from app.api.v1 import developer_worker as developer_worker_api
+from app.api.v1 import engineering_integrations as engineering_integrations_api
+from app.api.v1 import engineering_oauth as engineering_oauth_api
 from app.api.v1 import finance_chat as finance_chat_api
 from app.api.v1 import finance_oauth as finance_oauth_api
 from app.api.v1 import growth as growth_api
@@ -30,10 +33,12 @@ from app.core.auth import AuthService
 from app.models.agent_actions import AgentAction, ActionStatus
 from app.models.capability_invocation import CapabilityInvocation
 from app.models.context import ContextRequest, ContextRequestStatus
+from app.models.engineering_ops import EngineeringIntegrationConfig, LinearIssue
 from app.models.growth import DemandSignal, GrowthLead, PipelineStage
 from app.models.integration import ConnectionStatus, IntegrationConnection
 from app.models.task import Task, TaskStatus
 from app.services.audit_mode import infer_task_audit_domain
+from app.services.integration_crypto import decrypt_secret, has_configured_key
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +64,10 @@ CardType = Literal[
     "batch_approval_summary",
     "sync_status",
     "worker_dispatch_progress",
+    "engineering_integration_summary",
+    "engineering_pull_request_summary",
+    "engineering_linear_issue_summary",
+    "growth_lead_summary",
 ]
 ExtAppEventType = Literal[
     "initialize",
@@ -84,6 +93,36 @@ class CapabilityExecutionError(Exception):
 def _json_safe(value: Any) -> Any:
     """Normalize capability payloads before writing them into JSONB columns."""
     return jsonable_encoder(value)
+
+
+ENGINEERING_PROVIDER_ALIASES: dict[str, str] = {
+    "github": "github_mcp",
+    "github_mcp": "github_mcp",
+    "linear": "linear_mcp",
+    "linear_mcp": "linear_mcp",
+    "notion": "notion_mcp",
+    "notion_mcp": "notion_mcp",
+}
+
+
+def _normalize_engineering_provider(provider: str | None) -> str | None:
+    normalized = str(provider or "").strip().lower()
+    if not normalized:
+        return None
+    return ENGINEERING_PROVIDER_ALIASES.get(normalized)
+
+
+def _integration_provider_label(provider: str | None) -> str:
+    normalized = _normalize_engineering_provider(provider) or str(provider or "").strip().lower()
+    if not normalized:
+        return "Integration"
+    labels = {
+        "github_mcp": "GitHub",
+        "linear_mcp": "Linear",
+        "notion_mcp": "Notion",
+        "openai_codex": "OpenAI Codex",
+    }
+    return labels.get(normalized, normalized.replace("_", " ").title())
 
 
 @dataclass(frozen=True)
@@ -151,7 +190,7 @@ CAPABILITY_REGISTRY: dict[str, CapabilityDefinition] = {
         mutates=False,
         requires_confirmation=False,
         audit_level="standard",
-        ext_app_supported=False,
+        ext_app_supported=True,
         input_schema=_object_schema({"taskId": {"type": "string"}}, required=("taskId",)),
         output_schema=_object_schema({"task": {"type": "object"}}, required=("task",)),
     ),
@@ -361,6 +400,146 @@ CAPABILITY_REGISTRY: dict[str, CapabilityDefinition] = {
         ),
         output_schema=_object_schema({"integrations": {"type": "array"}}, required=("integrations",)),
     ),
+    "list_engineering_integrations": CapabilityDefinition(
+        key="list_engineering_integrations",
+        kind="query",
+        title="List engineering integrations",
+        description="List connected GitHub, Linear, and Notion engineering integrations for this workspace.",
+        domains=("finance_ops", "growth_ops", "engineering_ops"),
+        mutates=False,
+        requires_confirmation=False,
+        audit_level="standard",
+        ext_app_supported=True,
+        input_schema=_object_schema(
+            {
+                "provider": {"type": "string"},
+            }
+        ),
+        output_schema=_object_schema({"integrations": {"type": "array"}}, required=("integrations",)),
+    ),
+    "list_pull_requests": CapabilityDefinition(
+        key="list_pull_requests",
+        kind="query",
+        title="List pull requests",
+        description="List pull requests from the connected GitHub integration and mapped repositories.",
+        domains=("finance_ops", "growth_ops", "engineering_ops"),
+        mutates=False,
+        requires_confirmation=False,
+        audit_level="standard",
+        ext_app_supported=True,
+        input_schema=_object_schema(
+            {
+                "status": {
+                    "type": "string",
+                    "enum": [
+                        "open",
+                        "draft",
+                        "review_requested",
+                        "approved",
+                        "changes_requested",
+                        "merged",
+                        "closed",
+                    ],
+                },
+                "author": {"type": "string"},
+                "repo": {"type": "string"},
+                "label": {"type": "string"},
+                "sort": {"type": "string", "enum": ["oldest_first", "newest_first", "most_changed"]},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+            }
+        ),
+        output_schema=_object_schema(
+            {
+                "pullRequests": {"type": "array"},
+                "count": {"type": "integer"},
+            },
+            required=("pullRequests", "count"),
+        ),
+    ),
+    "get_pull_request": CapabilityDefinition(
+        key="get_pull_request",
+        kind="query",
+        title="Get pull request",
+        description="Fetch full details for a pull request from the connected GitHub integration.",
+        domains=("finance_ops", "growth_ops", "engineering_ops"),
+        mutates=False,
+        requires_confirmation=False,
+        audit_level="standard",
+        ext_app_supported=True,
+        input_schema=_object_schema(
+            {
+                "repo": {"type": "string"},
+                "prId": {"type": "string"},
+                "pr_id": {"type": "string"},
+            },
+            required=("repo",),
+        ),
+        output_schema=_object_schema({"pullRequest": {"type": "object"}}, required=("pullRequest",)),
+    ),
+    "review_pull_request": CapabilityDefinition(
+        key="review_pull_request",
+        kind="action",
+        title="Review pull request",
+        description="Approve, comment on, or request changes on a pull request in the connected GitHub integration.",
+        domains=("finance_ops", "growth_ops", "engineering_ops"),
+        mutates=True,
+        requires_confirmation=True,
+        audit_level="high",
+        ext_app_supported=False,
+        input_schema=_object_schema(
+            {
+                "repo": {"type": "string"},
+                "prId": {"type": "string"},
+                "pr_id": {"type": "string"},
+                "verdict": {"type": "string", "enum": ["approved", "changes_requested", "commented"]},
+                "comment": {"type": "string"},
+            },
+            required=("repo", "verdict"),
+        ),
+        output_schema=_object_schema({"review": {"type": "object"}}, required=("review",)),
+    ),
+    "list_linear_issues": CapabilityDefinition(
+        key="list_linear_issues",
+        kind="query",
+        title="List Linear issues",
+        description="List issues synced from the connected Linear integration for this workspace.",
+        domains=("finance_ops", "growth_ops", "engineering_ops"),
+        mutates=False,
+        requires_confirmation=False,
+        audit_level="standard",
+        ext_app_supported=True,
+        input_schema=_object_schema(
+            {
+                "team": {"type": "string"},
+                "project": {"type": "string"},
+                "assignee": {"type": "string"},
+                "search": {"type": "string"},
+                "stateTypes": {"type": "array", "items": {"type": "string"}},
+                "sort": {"type": "string", "enum": ["updated_desc", "created_desc", "priority_desc"]},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+            }
+        ),
+        output_schema=_object_schema({"issues": {"type": "array"}, "count": {"type": "integer"}}, required=("issues", "count")),
+    ),
+    "sync_linear_issues": CapabilityDefinition(
+        key="sync_linear_issues",
+        kind="action",
+        title="Sync Linear issues",
+        description="Manually trigger a Linear issue sync for the active engineering workspace.",
+        domains=("engineering_ops",),
+        mutates=True,
+        requires_confirmation=False,
+        audit_level="standard",
+        ext_app_supported=True,
+        input_schema=_object_schema({}),
+        output_schema=_object_schema(
+            {
+                "synced": {"type": "integer"},
+                "businessProfileId": {"type": "string"},
+            },
+            required=("synced", "businessProfileId"),
+        ),
+    ),
     "list_finance_oauth_connections": CapabilityDefinition(
         key="list_finance_oauth_connections",
         kind="query",
@@ -400,8 +579,8 @@ CAPABILITY_REGISTRY: dict[str, CapabilityDefinition] = {
         key="connect_integration",
         kind="action",
         title="Connect integration",
-        description="Start an OAuth connection flow for a scoped provider.",
-        domains=("finance_ops", "engineering_ops"),
+        description="Start an OAuth connection flow for a supported finance or engineering provider.",
+        domains=("finance_ops", "growth_ops", "engineering_ops"),
         mutates=True,
         requires_confirmation=False,
         audit_level="high",
@@ -758,7 +937,7 @@ CAPABILITY_REGISTRY: dict[str, CapabilityDefinition] = {
         mutates=True,
         requires_confirmation=False,
         audit_level="standard",
-        ext_app_supported=False,
+        ext_app_supported=True,
         input_schema=_object_schema(
             {
                 "leadId": {"type": "string"},
@@ -777,7 +956,7 @@ CAPABILITY_REGISTRY: dict[str, CapabilityDefinition] = {
         mutates=True,
         requires_confirmation=False,
         audit_level="standard",
-        ext_app_supported=False,
+        ext_app_supported=True,
         input_schema=_object_schema(
             {
                 "leadId": {"type": "string"},
@@ -1024,7 +1203,7 @@ CAPABILITY_REGISTRY: dict[str, CapabilityDefinition] = {
         mutates=False,
         requires_confirmation=False,
         audit_level="standard",
-        ext_app_supported=False,
+        ext_app_supported=True,
         input_schema=_object_schema({"leadId": {"type": "string"}}, required=("leadId",)),
         output_schema=_object_schema({"lead": {"type": "object"}}),
     ),
@@ -1390,8 +1569,6 @@ def list_capability_definitions(
             continue
         if definition.key in {"dispatch_developer_worker", "run_growth_radar", "run_growth_experiment"} and not role_is_superadmin:
             continue
-        if definition.key in {"connect_integration", "disconnect_integration"} and ops_domain == "growth_ops":
-            continue
         available.append(definition)
     return available
 
@@ -1514,7 +1691,7 @@ def _refresh(*targets: str) -> dict[str, Any]:
 
 
 def _confirmation_copy(definition: CapabilityDefinition, args: dict[str, Any]) -> tuple[str, str]:
-    provider = str(args.get("provider") or "").strip().replace("_", " ").title()
+    provider = _integration_provider_label(str(args.get("provider") or "").strip())
     if definition.key == "disconnect_integration":
         label = provider or "this integration"
         return (
@@ -1623,7 +1800,7 @@ def _default_card_sections(card: dict[str, Any]) -> list[dict[str, Any]]:
                 "title": "Connection state",
                 "kind": "summary",
                 "items": [
-                    {"label": "Provider", "value": provider.title() if provider else "Unknown"},
+                    {"label": "Provider", "value": _integration_provider_label(provider) if provider else "Unknown"},
                     {"label": "Workspace", "value": profile or "Current workspace"},
                     {"label": "Connection", "value": connection_id or ("Awaiting callback" if auth_url else "Pending")},
                 ],
@@ -1644,7 +1821,7 @@ def _default_card_sections(card: dict[str, Any]) -> list[dict[str, Any]]:
         provider = str(payload.get("provider") or "").strip()
         profile = str(payload.get("businessProfileId") or "").strip()
         operation = str(payload.get("operation") or "disconnect").strip()
-        provider_label = provider.replace("_", " ").title() if provider else "Integration"
+        provider_label = _integration_provider_label(provider)
         return [
             {
                 "id": "disconnect-summary",
@@ -2094,7 +2271,7 @@ def _integration_disconnect_card(
     message: str,
     operation: Literal["disconnect", "cancel_pending_connect"] = "disconnect",
 ) -> dict[str, Any]:
-    provider_label = provider.replace("_", " ").title() if provider else "Integration"
+    provider_label = _integration_provider_label(provider)
     return {
         "cardId": f"integration-disconnect:{provider}:{invocation_id}",
         "type": "integration_disconnect",
@@ -2164,7 +2341,7 @@ def _integration_card(
         "cardId": f"integration:{provider}:{invocation_id}",
         "type": "integration_connect",
         "status": "in_progress",
-        "title": f"Connect {provider.title()}",
+        "title": f"Connect {_integration_provider_label(provider)}",
         "payload": {
             "provider": provider,
             "authUrl": auth_url,
@@ -2172,6 +2349,97 @@ def _integration_card(
         },
         "resumeToken": resume_token,
         "requiresConfirmation": False,
+    }
+
+
+async def _build_engineering_connect_result(
+    *,
+    provider: str,
+    business_profile_id: UUID,
+    db: AsyncSession,
+    current_user: dict[str, Any],
+    request: Request | None,
+    invocation: CapabilityInvocation | None,
+    message: str,
+) -> dict[str, Any]:
+    normalized_provider = _normalize_engineering_provider(provider)
+    if normalized_provider is None:
+        raise CapabilityExecutionError("Unsupported engineering provider.", status_code=422)
+
+    label = _integration_provider_label(normalized_provider)
+    invocation_id = getattr(invocation, "id", None) or uuid4()
+
+    if request is None:
+        return {
+            "success": False,
+            "error": f"{label} connection requires an HTTP request context.",
+            "cards": [
+                {
+                    "cardId": f"engineering-connect-error:{normalized_provider}:{invocation_id}",
+                    "type": "sync_status",
+                    "status": "failed",
+                    "title": f"{label} connection unavailable",
+                    "subtitle": "Chat runtime could not start the OAuth handoff.",
+                    "payload": {"provider": normalized_provider, "error": "missing_request_context"},
+                }
+            ],
+            "uiActions": [_toast("error", f"Could not start {label} OAuth from this runtime.")],
+        }
+
+    try:
+        response = await engineering_oauth_api.start_oauth(
+            business_profile_id=business_profile_id,
+            provider=normalized_provider,  # type: ignore[arg-type]
+            request=request,
+            x_business_profile_id=str(business_profile_id),
+            db=db,
+            current_user=current_user,
+        )
+    except HTTPException as exc:
+        error_message = str(exc.detail or f"{label} OAuth is unavailable").strip()
+        return {
+            "success": False,
+            "error": error_message,
+            "cards": [
+                {
+                    "cardId": f"engineering-connect-error:{normalized_provider}:{invocation_id}",
+                    "type": "sync_status",
+                    "status": "failed",
+                    "title": f"{label} connection unavailable",
+                    "subtitle": error_message[:120],
+                    "payload": {"provider": normalized_provider, "error": error_message},
+                }
+            ],
+            "uiActions": [_toast("error", error_message)],
+        }
+
+    if invocation is not None:
+        invocation.resume_token = invocation.resume_token or secrets.token_urlsafe(24)
+        resume_token = invocation.resume_token
+    else:
+        resume_token = secrets.token_urlsafe(24)
+
+    return {
+        "success": True,
+        "data": {
+            "provider": normalized_provider,
+            "authUrl": response.auth_url,
+            "state": response.state,
+            "connectionRequired": {
+                "provider": normalized_provider,
+                "message": message,
+            },
+        },
+        "cards": [
+            _integration_card(
+                provider=normalized_provider,
+                auth_url=response.auth_url,
+                resume_token=resume_token,
+                business_profile_id=str(business_profile_id),
+                invocation_id=invocation_id,
+            )
+        ],
+        "uiActions": [_toast("info", f"Continue {label} OAuth to complete the connection.")],
     }
 
 
@@ -2300,7 +2568,19 @@ async def _get_task_in_scope(
     try:
         task_uuid = UUID(raw)
     except Exception as exc:
-        raise CapabilityExecutionError("Invalid taskId", status_code=422) from exc
+        normalized = raw.lower()
+        if len(normalized) < 6 or any(ch not in "0123456789abcdef-" for ch in normalized):
+            raise CapabilityExecutionError("Invalid taskId", status_code=422) from exc
+        stmt = select(Task).where(cast(Task.id, String).ilike(f"{normalized}%"))
+        if authorized_scope:
+            stmt = stmt.where(Task.business_profile_id == authorized_scope.business_profile_id)
+        result = await db.execute(stmt.limit(2))
+        matches = result.scalars().all()
+        if not matches:
+            raise CapabilityExecutionError("Task not found", status_code=404)
+        if len(matches) > 1:
+            raise CapabilityExecutionError("Multiple tasks match this taskId prefix", status_code=409)
+        return matches[0]
     result = await db.execute(select(Task).where(Task.id == task_uuid))
     task = result.scalar_one_or_none()
     if task is None:
@@ -2344,7 +2624,19 @@ async def _get_growth_lead_in_scope(
     try:
         lead_uuid = UUID(raw)
     except Exception as exc:
-        raise CapabilityExecutionError("Invalid leadId", status_code=422) from exc
+        normalized = raw.lower()
+        if len(normalized) < 6 or any(ch not in "0123456789abcdef-" for ch in normalized):
+            raise CapabilityExecutionError("Invalid leadId", status_code=422) from exc
+        stmt = select(GrowthLead).where(cast(GrowthLead.id, String).ilike(f"{normalized}%"))
+        if authorized_scope:
+            stmt = stmt.where(GrowthLead.business_profile_id == authorized_scope.business_profile_id)
+        result = await db.execute(stmt.limit(2))
+        matches = result.scalars().all()
+        if not matches:
+            raise CapabilityExecutionError("Lead not found", status_code=404)
+        if len(matches) > 1:
+            raise CapabilityExecutionError("Multiple leads match this leadId prefix", status_code=409)
+        return matches[0]
     result = await db.execute(select(GrowthLead).where(GrowthLead.id == lead_uuid))
     lead = result.scalar_one_or_none()
     if lead is None:
@@ -2380,6 +2672,295 @@ def _task_payload(task: Task) -> dict[str, Any]:
         "tags": task.tags or [],
         "leased_by": task.leased_by,
         "leased_at": task.leased_at.isoformat() if task.leased_at else None,
+    }
+
+
+def _format_relative_value(value: str | None, *, fallback: str = "Not set") -> str:
+    text = str(value or "").strip()
+    return text or fallback
+
+
+def _task_detail_card(task: Task) -> dict[str, Any]:
+    extracted = task.extracted_data if isinstance(task.extracted_data, dict) else {}
+    vendor = str(extracted.get("vendor_name") or extracted.get("vendor") or "").strip()
+    amount_raw = extracted.get("total_amount") or extracted.get("amount")
+    currency = str(extracted.get("currency") or "").strip()
+    amount = ""
+    if amount_raw not in (None, ""):
+        amount = f"{currency} {amount_raw}".strip() if currency else str(amount_raw)
+    tags = ", ".join(str(tag).strip() for tag in (task.tags or []) if str(tag).strip())
+    fields = [
+        {"key": "summary", "label": "Summary", "value": task.summary or "--"},
+        {"key": "status", "label": "Status", "value": task.status or "--"},
+        {"key": "vendor", "label": "Vendor", "value": vendor or "--"},
+        {"key": "amount", "label": "Amount", "value": amount or "--"},
+        {"key": "confidence", "label": "Confidence", "value": f"{task.confidence_score:.0f}%" if task.confidence_score is not None else "--"},
+        {"key": "created_at", "label": "Created", "value": task.created_at.isoformat() if task.created_at else "--"},
+    ]
+    if tags:
+        fields.append({"key": "tags", "label": "Tags", "value": tags})
+
+    summary_items = [
+        {"label": "Task type", "value": task.task_type or "--"},
+        {"label": "Business profile", "value": str(task.business_profile_id) if task.business_profile_id else "--"},
+        {"label": "Verified", "value": task.verified_at.isoformat() if task.verified_at else "Not verified"},
+        {"label": "Assigned", "value": task.leased_by or "Unassigned"},
+    ]
+
+    title_parts = [part for part in [vendor, amount] if part]
+    title = title_parts[0] if len(title_parts) == 1 else " — ".join(title_parts) if title_parts else (task.summary or "Task details")
+    description_parts = [task.summary or "", task.task_type or ""]
+    description = " · ".join(part for part in description_parts if part).strip() or None
+
+    return {
+        "cardId": f"task-detail:{task.id}",
+        "type": "task_detail_edit",
+        "status": "complete",
+        "title": title,
+        "subtitle": "Task detail",
+        "description": description,
+        "payload": {
+            "taskId": str(task.id),
+            "taskType": task.task_type,
+            "fields": fields,
+        },
+        "sections": [
+            {
+                "id": f"task-summary:{task.id}",
+                "title": "Task state",
+                "kind": "summary",
+                "items": summary_items,
+            }
+        ],
+        "actions": [],
+    }
+
+
+def _growth_lead_summary_card(lead: GrowthLead, *, description: str | None = None) -> dict[str, Any]:
+    title = str(lead.name or lead.company_name or lead.email or "Growth lead").strip() or "Growth lead"
+    subtitle_bits = [part for part in [lead.company_name, lead.job_title] if str(part or "").strip()]
+    subtitle = " · ".join(str(part).strip() for part in subtitle_bits) or "Lead summary"
+    enrichment = str(lead.enrichment_status or "pending").replace("_", " ").strip().title()
+    tags = ", ".join(str(tag).strip() for tag in (lead.tags or []) if str(tag).strip())
+    return {
+        "cardId": f"growth-lead:{lead.id}",
+        "type": "growth_lead_summary",
+        "status": "complete",
+        "title": title,
+        "subtitle": subtitle,
+        "description": description,
+        "payload": {
+            "leadId": str(lead.id),
+            "stage": str(lead.stage or ""),
+        },
+        "sections": [
+            {
+                "id": f"growth-lead-overview:{lead.id}",
+                "title": "Lead status",
+                "kind": "summary",
+                "items": [
+                    {"label": "Stage", "value": _format_relative_value(str(lead.stage or "").replace("_", " ").title(), fallback="Unknown")},
+                    {"label": "Enrichment", "value": enrichment},
+                    {"label": "Next action", "value": _format_relative_value(lead.next_action)},
+                    {"label": "Last contacted", "value": lead.last_contacted_at.isoformat() if lead.last_contacted_at else "Not yet"},
+                ],
+            },
+            {
+                "id": f"growth-lead-contact:{lead.id}",
+                "title": "Contact details",
+                "kind": "summary",
+                "items": [
+                    {"label": "Name", "value": _format_relative_value(lead.name)},
+                    {"label": "Company", "value": _format_relative_value(lead.company_name)},
+                    {"label": "Title", "value": _format_relative_value(lead.job_title)},
+                    {"label": "Email", "value": _format_relative_value(lead.email)},
+                ],
+            },
+            *(
+                [
+                    {
+                        "id": f"growth-lead-tags:{lead.id}",
+                        "title": "Tags",
+                        "kind": "summary",
+                        "items": [{"label": "Signals", "value": tags}],
+                    }
+                ]
+                if tags
+                else []
+            ),
+        ],
+        "actions": [],
+    }
+
+
+def _engineering_integrations_summary_card(integrations: list[dict[str, Any]]) -> dict[str, Any]:
+    connected = [item for item in integrations if str(item.get("status") or "") == "connected"]
+    items = []
+    for integration in integrations:
+        provider = _integration_provider_label(str(integration.get("provider") or ""))
+        status = str(integration.get("status") or "not_connected").replace("_", " ").strip().title()
+        repos = integration.get("repos") or []
+        suffix = f" · {len(repos)} repo(s)" if isinstance(repos, list) and repos else ""
+        items.append({"label": provider, "value": f"{status}{suffix}"})
+    return {
+        "cardId": "engineering-integrations-summary",
+        "type": "engineering_integration_summary",
+        "status": "complete",
+        "title": "Engineering integrations",
+        "subtitle": f"{len(connected)} connected",
+        "description": "Workspace-level connection state for GitHub, Linear, and Notion.",
+        "payload": {"count": len(integrations)},
+        "sections": [
+            {
+                "id": "engineering-integrations",
+                "title": "Current status",
+                "kind": "summary",
+                "items": items or [{"label": "Integrations", "value": "No engineering integrations configured"}],
+            }
+        ],
+        "actions": [],
+    }
+
+
+def _pull_request_summary_card(
+    pull_requests: list[dict[str, Any]],
+    *,
+    status_filter: str,
+    repo_filter: str | None,
+) -> dict[str, Any]:
+    items = [
+        {
+            "label": f"#{int(pr.get('number') or 0)} {str(pr.get('title') or '').strip() or 'Untitled PR'}",
+            "value": " · ".join(
+                part
+                for part in [
+                    str(pr.get("status") or "").replace("_", " ").strip() or "open",
+                    str(pr.get("author") or "").strip(),
+                    str(pr.get("repo") or "").strip(),
+                ]
+                if part
+            ),
+        }
+        for pr in pull_requests[:6]
+    ]
+    description = (
+        f"Showing {len(pull_requests)} pull request(s)"
+        + (f" for {repo_filter}" if repo_filter else "")
+        + f" with filter {status_filter.replace('_', ' ')}."
+    )
+    return {
+        "cardId": "engineering-pull-requests-summary",
+        "type": "engineering_pull_request_summary",
+        "status": "complete",
+        "title": "GitHub pull requests",
+        "subtitle": f"{len(pull_requests)} result(s)",
+        "description": description,
+        "payload": {"provider": "github_mcp", "count": len(pull_requests)},
+        "sections": [
+            {
+                "id": "pull-request-summary",
+                "title": "Top pull requests",
+                "kind": "summary",
+                "items": items or [{"label": "Pull requests", "value": "No matching pull requests"}],
+            }
+        ],
+        "actions": [],
+    }
+
+
+def _single_pull_request_card(pull_request: dict[str, Any], *, description: str | None = None) -> dict[str, Any]:
+    file_items = [
+        {
+            "label": str(file_item.get("filename") or "").strip() or "Changed file",
+            "value": " · ".join(
+                part
+                for part in [
+                    str(file_item.get("status") or "").strip(),
+                    f"{int(file_item.get('changes') or 0)} changes",
+                ]
+                if part
+            ),
+        }
+        for file_item in (pull_request.get("files") or [])[:6]
+        if isinstance(file_item, dict)
+    ]
+    return {
+        "cardId": f"engineering-pull-request:{pull_request.get('repo')}:{pull_request.get('number')}",
+        "type": "engineering_pull_request_summary",
+        "status": "complete",
+        "title": f"#{int(pull_request.get('number') or 0)} {str(pull_request.get('title') or '').strip() or 'Pull request'}",
+        "subtitle": str(pull_request.get("repo") or "").strip() or "GitHub pull request",
+        "description": description,
+        "payload": {"provider": "github_mcp", "prId": pull_request.get("number")},
+        "sections": [
+            {
+                "id": f"pull-request-overview:{pull_request.get('number')}",
+                "title": "Pull request",
+                "kind": "summary",
+                "items": [
+                    {"label": "Status", "value": str(pull_request.get("status") or "").replace("_", " ").strip() or "Open"},
+                    {"label": "Author", "value": _format_relative_value(str(pull_request.get("author") or "").strip(), fallback="Unknown")},
+                    {"label": "Base", "value": _format_relative_value(str(pull_request.get("base_branch") or "").strip(), fallback="main")},
+                    {"label": "Head", "value": _format_relative_value(str(pull_request.get("head_branch") or "").strip(), fallback="unknown")},
+                ],
+            },
+            *(
+                [
+                    {
+                        "id": f"pull-request-files:{pull_request.get('number')}",
+                        "title": "Changed files",
+                        "kind": "summary",
+                        "items": file_items,
+                    }
+                ]
+                if file_items
+                else []
+            ),
+        ],
+        "actions": [],
+    }
+
+
+def _linear_issue_summary_card(
+    issues: list[dict[str, Any]],
+    *,
+    team_filter: str | None,
+    project_filter: str | None,
+) -> dict[str, Any]:
+    items = [
+        {
+            "label": f"{str(issue.get('identifier') or '').strip() or 'ISSUE'} {str(issue.get('title') or '').strip()}".strip(),
+            "value": " · ".join(
+                part
+                for part in [
+                    str(issue.get("state") or "").strip(),
+                    str(issue.get("team_name") or "").strip(),
+                    str(issue.get("assignee_name") or "").strip(),
+                ]
+                if part
+            ),
+        }
+        for issue in issues[:6]
+    ]
+    scope_bits = [bit for bit in [team_filter, project_filter] if str(bit or "").strip()]
+    description = "Showing the latest Linear issues." if not scope_bits else f"Showing issues for {' / '.join(scope_bits)}."
+    return {
+        "cardId": "engineering-linear-issues-summary",
+        "type": "engineering_linear_issue_summary",
+        "status": "complete",
+        "title": "Linear issues",
+        "subtitle": f"{len(issues)} result(s)",
+        "description": description,
+        "payload": {"provider": "linear_mcp", "count": len(issues)},
+        "sections": [
+            {
+                "id": "linear-issue-summary",
+                "title": "Top issues",
+                "kind": "summary",
+                "items": items or [{"label": "Issues", "value": "No matching Linear issues"}],
+            }
+        ],
+        "actions": [],
     }
 
 
@@ -2444,6 +3025,374 @@ def _scope_business_profile_uuid(scope: dict[str, Any]) -> UUID | None:
         return None
 
 
+def _current_user_uuid(current_user: dict[str, Any]) -> UUID | None:
+    raw = str((current_user or {}).get("id") or "").strip()
+    if not raw:
+        return None
+    try:
+        return UUID(raw)
+    except Exception:
+        return None
+
+
+async def _get_engineering_integration_config(
+    *,
+    db: AsyncSession,
+    business_profile_id: UUID,
+    provider: str,
+    current_user: dict[str, Any],
+) -> EngineeringIntegrationConfig | None:
+    base_stmt = (
+        select(EngineeringIntegrationConfig)
+        .where(
+            EngineeringIntegrationConfig.business_profile_id == business_profile_id,
+            EngineeringIntegrationConfig.provider == provider,
+            EngineeringIntegrationConfig.enabled.is_(True),
+        )
+        .order_by(desc(EngineeringIntegrationConfig.updated_at))
+    )
+
+    current_user_id = _current_user_uuid(current_user)
+    if current_user_id is not None:
+        owner_result = await db.execute(
+            base_stmt.where(EngineeringIntegrationConfig.owner_user_id == current_user_id).limit(1)
+        )
+        owner_row = owner_result.scalar_one_or_none()
+        if owner_row is not None:
+            return owner_row
+
+    any_result = await db.execute(base_stmt)
+    rows = any_result.scalars().all()
+    if _current_user_is_superadmin(current_user) and rows:
+        return rows[0]
+    if len(rows) == 1:
+        return rows[0]
+    return None
+
+
+async def _reconcile_engineering_integration_card(
+    *,
+    db: AsyncSession,
+    current_user: dict[str, Any],
+    invocation: CapabilityInvocation,
+    result_payload: dict[str, Any],
+    card_id: str | None,
+) -> dict[str, Any] | None:
+    invocation_ui_state = dict(invocation.ui_state or {}) if isinstance(invocation.ui_state, dict) else {}
+    invocation_scope = invocation.scope if isinstance(invocation.scope, dict) else {}
+    target_card_id = str(card_id or "").strip()
+    target_card: dict[str, Any] | None = None
+    for item in result_payload.get("cards") or []:
+        if not isinstance(item, dict):
+            continue
+        current_card_id = str(item.get("cardId") or "").strip()
+        if target_card_id and current_card_id != target_card_id:
+            continue
+        if str(item.get("type") or "").strip() != "integration_connect":
+            continue
+        target_card = dict(item)
+        break
+
+    if target_card is None:
+        return None
+
+    payload = dict(target_card.get("payload") or {})
+    provider = _normalize_engineering_provider(
+        str(payload.get("provider") or invocation_ui_state.get("integrationProvider") or "").strip()
+    )
+    if provider is None:
+        return None
+
+    business_profile_id = None
+    payload_business_profile_id = str(payload.get("businessProfileId") or "").strip()
+    if payload_business_profile_id:
+        try:
+            business_profile_id = UUID(payload_business_profile_id)
+        except Exception:
+            business_profile_id = None
+    if business_profile_id is None:
+        business_profile_id = _scope_business_profile_uuid(invocation_scope)
+    if business_profile_id is None:
+        ui_state_business_profile_id = str(invocation_ui_state.get("businessProfileId") or "").strip()
+        if ui_state_business_profile_id:
+            try:
+                business_profile_id = UUID(ui_state_business_profile_id)
+            except Exception:
+                business_profile_id = None
+    if business_profile_id is None:
+        return None
+
+    config_row = await _get_engineering_integration_config(
+        db=db,
+        business_profile_id=business_profile_id,
+        provider=provider,
+        current_user=current_user,
+    )
+    config_payload = dict(config_row.config or {}) if config_row and isinstance(config_row.config, dict) else {}
+    if config_row is None or not config_row.token_encrypted:
+        return None
+
+    label = _integration_provider_label(provider)
+    oauth_payload = dict(config_payload.get("oauth") or {}) if isinstance(config_payload.get("oauth"), dict) else {}
+    connected_at = str(oauth_payload.get("connected_at") or "").strip() or None
+    updated_cards = _update_result_card_payload(
+        result_payload.get("cards"),
+        card_id=target_card_id or None,
+        updater=lambda card: {
+            **dict(card),
+            "status": "complete",
+            "description": f"{label} connected.",
+            "payload": {
+                **dict(card.get("payload") or {}),
+                "provider": provider,
+                "businessProfileId": str(business_profile_id),
+                "connectionId": str(config_row.id),
+                **({"connectedAt": connected_at} if connected_at else {}),
+            },
+            "sections": [],
+            "actions": [],
+        },
+    )
+    invocation.status = "completed"
+    invocation.error = None
+    invocation.completed_at = datetime.utcnow()
+    return {
+        **result_payload,
+        "success": True,
+        "error": None,
+        "data": {
+            **dict(result_payload.get("data") or {}),
+            "oauth": {
+                key: value
+                for key, value in {
+                    "provider": provider,
+                    "source": "engineering_oauth",
+                    "businessProfileId": str(business_profile_id),
+                    "connectionId": str(config_row.id),
+                }.items()
+                if value not in (None, "")
+            },
+        },
+        "cards": updated_cards,
+        "uiActions": [
+            _refresh("integrations", "setup"),
+            _toast("success", f"{label} connection detected."),
+        ],
+    }
+
+
+def _configured_github_repos(config: dict[str, Any] | None) -> list[dict[str, str]]:
+    repos: list[dict[str, str]] = []
+    for entry in (config or {}).get("repos") or []:
+        if not isinstance(entry, dict):
+            continue
+        owner = str(entry.get("owner") or "").strip()
+        name = str(entry.get("name") or "").strip()
+        if not owner or not name:
+            continue
+        repos.append(
+            {
+                "owner": owner,
+                "name": name,
+                "full_name": f"{owner}/{name}",
+                "clone_path": str(entry.get("clone_path") or "").strip(),
+            }
+        )
+    return repos
+
+
+def _resolve_github_repo_targets(config: dict[str, Any] | None, repo_filter: str | None) -> list[dict[str, str]]:
+    configured = _configured_github_repos(config)
+    target = str(repo_filter or "").strip()
+    if not target:
+        if configured:
+            return configured
+        raise CapabilityExecutionError(
+            "No GitHub repos are configured for this workspace. Add repo mappings or specify repo as owner/name.",
+            status_code=422,
+        )
+
+    if configured:
+        target_lower = target.lower()
+        if "/" in target_lower:
+            matches = [repo for repo in configured if repo["full_name"].lower() == target_lower]
+        else:
+            matches = [repo for repo in configured if repo["name"].lower() == target_lower]
+        if not matches:
+            raise CapabilityExecutionError(f"Repo '{target}' is not mapped in the connected GitHub integration.", status_code=404)
+        if len(matches) > 1:
+            raise CapabilityExecutionError(
+                f"Repo '{target}' is ambiguous across mapped GitHub repositories. Use owner/name.",
+                status_code=422,
+            )
+        return matches
+
+    if "/" not in target:
+        raise CapabilityExecutionError(
+            "repo must be provided as owner/name when GitHub repo mappings are not configured.",
+            status_code=422,
+        )
+    owner, name = [part.strip() for part in target.split("/", 1)]
+    if not owner or not name:
+        raise CapabilityExecutionError("repo must be provided as owner/name.", status_code=422)
+    return [{"owner": owner, "name": name, "full_name": f"{owner}/{name}", "clone_path": ""}]
+
+
+async def _resolve_github_access_token(config_row: EngineeringIntegrationConfig) -> str:
+    if config_row.token_encrypted:
+        if not has_configured_key():
+            raise CapabilityExecutionError("GitHub token cannot be decrypted in this environment.", status_code=500)
+        try:
+            token = decrypt_secret(config_row.token_encrypted)
+        except Exception as exc:
+            raise CapabilityExecutionError("Failed to decrypt the stored GitHub token.", status_code=500) from exc
+        token = str(token or "").strip()
+        if token:
+            return token
+
+    raise CapabilityExecutionError("GitHub integration is enabled but no usable token is configured.", status_code=502)
+
+
+async def _github_api_request(
+    *,
+    token: str,
+    method: str,
+    path: str,
+    params: dict[str, Any] | None = None,
+    json_body: dict[str, Any] | None = None,
+) -> Any:
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "stimulir-console",
+    }
+    url = f"https://api.github.com{path}"
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        response = await client.request(method=method.upper(), url=url, headers=headers, params=params, json=json_body)
+
+    if response.status_code >= 400:
+        message = response.text[:300]
+        if response.status_code in {401, 403, 404}:
+            raise CapabilityExecutionError(f"GitHub API request failed ({response.status_code}): {message}", status_code=502)
+        raise CapabilityExecutionError(f"GitHub API request failed ({response.status_code}): {message}", status_code=502)
+
+    try:
+        return response.json()
+    except Exception as exc:
+        raise CapabilityExecutionError("GitHub API returned a non-JSON response.", status_code=502) from exc
+
+
+async def _fetch_github_pull_request_review_state(
+    *,
+    token: str,
+    owner: str,
+    repo: str,
+    pr_number: int,
+) -> str | None:
+    reviews = await _github_api_request(
+        token=token,
+        method="GET",
+        path=f"/repos/{owner}/{repo}/pulls/{pr_number}/reviews",
+    )
+    if not isinstance(reviews, list):
+        return None
+
+    latest_relevant: str | None = None
+    for review in reviews:
+        if not isinstance(review, dict):
+            continue
+        state = str(review.get("state") or "").strip().lower()
+        if state in {"approved", "changes_requested"}:
+            latest_relevant = state
+    return latest_relevant
+
+
+def _github_pull_request_payload(pr: dict[str, Any], *, review_state: str | None = None) -> dict[str, Any]:
+    base_repo = ((pr.get("base") or {}).get("repo") or {}) if isinstance(pr.get("base"), dict) else {}
+    requested_reviewers = [
+        str(reviewer.get("login") or "").strip()
+        for reviewer in (pr.get("requested_reviewers") or [])
+        if isinstance(reviewer, dict) and str(reviewer.get("login") or "").strip()
+    ]
+    requested_teams = [
+        str(team.get("name") or "").strip()
+        for team in (pr.get("requested_teams") or [])
+        if isinstance(team, dict) and str(team.get("name") or "").strip()
+    ]
+    labels = [
+        str(label.get("name") or "").strip()
+        for label in (pr.get("labels") or [])
+        if isinstance(label, dict) and str(label.get("name") or "").strip()
+    ]
+
+    state = str(pr.get("state") or "").strip().lower() or "open"
+    draft = bool(pr.get("draft"))
+    merged_at = pr.get("merged_at")
+
+    derived_status = "open"
+    if merged_at:
+        derived_status = "merged"
+    elif state == "closed":
+        derived_status = "closed"
+    elif review_state == "changes_requested":
+        derived_status = "changes_requested"
+    elif review_state == "approved":
+        derived_status = "approved"
+    elif draft:
+        derived_status = "draft"
+    elif requested_reviewers or requested_teams:
+        derived_status = "review_requested"
+
+    return {
+        "id": str(pr.get("id") or ""),
+        "number": int(pr.get("number") or 0),
+        "title": str(pr.get("title") or "").strip(),
+        "url": str(pr.get("html_url") or "").strip(),
+        "repo": str(base_repo.get("full_name") or "").strip(),
+        "author": str(((pr.get("user") or {}) if isinstance(pr.get("user"), dict) else {}).get("login") or "").strip(),
+        "status": derived_status,
+        "state": state,
+        "draft": draft,
+        "review_status": review_state,
+        "requested_reviewers": requested_reviewers,
+        "requested_teams": requested_teams,
+        "labels": labels,
+        "additions": int(pr.get("additions") or 0),
+        "deletions": int(pr.get("deletions") or 0),
+        "changed_files": int(pr.get("changed_files") or 0),
+        "created_at": str(pr.get("created_at") or "") or None,
+        "updated_at": str(pr.get("updated_at") or "") or None,
+        "merged_at": str(merged_at or "") or None,
+        "head_branch": str(((pr.get("head") or {}) if isinstance(pr.get("head"), dict) else {}).get("ref") or "").strip(),
+        "base_branch": str(((pr.get("base") or {}) if isinstance(pr.get("base"), dict) else {}).get("ref") or "").strip(),
+    }
+
+
+def _linear_issue_payload(issue: LinearIssue) -> dict[str, Any]:
+    return {
+        "id": str(issue.id),
+        "linear_issue_id": issue.linear_issue_id,
+        "identifier": issue.identifier,
+        "title": issue.title,
+        "description": issue.description,
+        "url": issue.url,
+        "state": issue.state,
+        "state_type": issue.state_type,
+        "priority": issue.priority,
+        "team_id": issue.team_id,
+        "team_name": issue.team_name,
+        "project_id": issue.project_id,
+        "project_name": issue.project_name,
+        "assignee_id": issue.assignee_id,
+        "assignee_name": issue.assignee_name,
+        "labels": list(issue.labels or []),
+        "created_at_remote": issue.created_at_remote.isoformat() if issue.created_at_remote else None,
+        "updated_at_remote": issue.updated_at_remote.isoformat() if issue.updated_at_remote else None,
+        "last_synced_at": issue.last_synced_at.isoformat() if issue.last_synced_at else None,
+    }
+
+
 async def _handle_list_tasks(
     *,
     db: AsyncSession,
@@ -2487,7 +3436,11 @@ async def _handle_get_task(
     **_: Any,
 ) -> dict[str, Any]:
     task = await _get_task_in_scope(db=db, task_id=args.get("taskId"), authorized_scope=authorized_scope)
-    return {"success": True, "data": {"task": _task_payload(task)}}
+    return {
+        "success": True,
+        "data": {"task": _task_payload(task)},
+        "cards": [_task_detail_card(task)],
+    }
 
 
 async def _handle_update_task_details(
@@ -2737,9 +3690,11 @@ async def _handle_update_growth_lead(
         current_user=current_user,
     )
     lead_payload = response.model_dump() if hasattr(response, "model_dump") else {}
+    refreshed_lead = await _get_growth_lead_in_scope(db=db, lead_id=str(lead.id), authorized_scope=authorized_scope)
     return {
         "success": True,
         "data": {"lead": lead_payload},
+        "cards": [_growth_lead_summary_card(refreshed_lead, description="Lead details updated.")],
         "uiActions": [_refresh("tasks", "growth"), _toast("success", "Lead details saved.")],
     }
 
@@ -2763,9 +3718,11 @@ async def _handle_update_growth_lead_stage(
         current_user=current_user,
     )
     lead_payload = response.model_dump() if hasattr(response, "model_dump") else {}
+    refreshed_lead = await _get_growth_lead_in_scope(db=db, lead_id=str(lead.id), authorized_scope=authorized_scope)
     return {
         "success": True,
         "data": {"lead": lead_payload},
+        "cards": [_growth_lead_summary_card(refreshed_lead, description=f"Moved to {args.get('stage')}.")],
         "uiActions": [_refresh("tasks", "growth"), _toast("success", f"Moved to {args.get('stage')}.")],
     }
 
@@ -3023,6 +3980,517 @@ async def _handle_list_integrations(
     return {"success": True, "data": {"integrations": payload}}
 
 
+async def _handle_list_engineering_integrations(
+    *,
+    db: AsyncSession,
+    current_user: dict[str, Any],
+    authorized_scope: BusinessScope | None,
+    args: dict[str, Any],
+    **_: Any,
+) -> dict[str, Any]:
+    tenant_scope = _require_authorized_scope(authorized_scope, "list_engineering_integrations")
+    provider_filter = str(args.get("provider") or "").strip().lower()
+    owner_user_id = _current_user_uuid(current_user)
+
+    stmt = select(EngineeringIntegrationConfig).where(
+        EngineeringIntegrationConfig.business_profile_id == tenant_scope.business_profile_id,
+        EngineeringIntegrationConfig.enabled.is_(True),
+    )
+    if owner_user_id is not None:
+        stmt = stmt.where(EngineeringIntegrationConfig.owner_user_id == owner_user_id)
+
+    result = await db.execute(stmt.order_by(desc(EngineeringIntegrationConfig.updated_at)))
+    rows = result.scalars().all()
+    if not rows and owner_user_id is not None and _current_user_is_superadmin(current_user):
+        fallback_result = await db.execute(
+            select(EngineeringIntegrationConfig).where(
+                EngineeringIntegrationConfig.business_profile_id == tenant_scope.business_profile_id,
+                EngineeringIntegrationConfig.enabled.is_(True),
+            )
+        )
+        rows = fallback_result.scalars().all()
+
+    by_provider = {str(row.provider or "").strip().lower(): row for row in rows}
+    providers = ("github_mcp", "linear_mcp", "notion_mcp")
+    integrations: list[dict[str, Any]] = []
+    for provider in providers:
+        if provider_filter and provider_filter != provider:
+            continue
+        row = by_provider.get(provider)
+        config = dict(row.config or {}) if row and isinstance(row.config, dict) else {}
+        repos = _configured_github_repos(config) if provider == "github_mcp" else []
+        integrations.append(
+            {
+                "provider": provider,
+                "enabled": bool(row.enabled) if row else False,
+                "status": "connected" if row and row.token_encrypted else "not_connected",
+                "has_token": bool(row.token_encrypted) if row else False,
+                "auth_type": str(row.auth_type or "").strip() if row else "oauth",
+                "repos": [repo["full_name"] for repo in repos],
+                "updated_at": row.updated_at.isoformat() if row and row.updated_at else None,
+                "last_validated_at": row.last_validated_at.isoformat() if row and row.last_validated_at else None,
+                "last_error": (str(row.last_error or "").strip() or None) if row else None,
+            }
+        )
+
+    return {
+        "success": True,
+        "data": {"integrations": integrations},
+        "cards": [_engineering_integrations_summary_card(integrations)],
+    }
+
+
+async def _handle_list_pull_requests(
+    *,
+    db: AsyncSession,
+    current_user: dict[str, Any],
+    request: Request | None = None,
+    authorized_scope: BusinessScope | None,
+    args: dict[str, Any],
+    invocation: CapabilityInvocation | None = None,
+    **_: Any,
+) -> dict[str, Any]:
+    tenant_scope = _require_authorized_scope(authorized_scope, "list_pull_requests")
+    config_row = await _get_engineering_integration_config(
+        db=db,
+        business_profile_id=tenant_scope.business_profile_id,
+        provider="github_mcp",
+        current_user=current_user,
+    )
+    if config_row is None:
+        return await _build_engineering_connect_result(
+            provider="github_mcp",
+            business_profile_id=tenant_scope.business_profile_id,
+            db=db,
+            current_user=current_user,
+            request=request,
+            invocation=invocation,
+            message="Connect GitHub to pull engineering PR state into chat.",
+        )
+
+    token = await _resolve_github_access_token(config_row)
+    config = config_row.config if isinstance(config_row.config, dict) else {}
+
+    status = str(args.get("status") or "review_requested").strip().lower()
+    if status not in {"open", "draft", "review_requested", "approved", "changes_requested", "merged", "closed"}:
+        raise CapabilityExecutionError("Unsupported PR status filter.", status_code=422)
+    author = str(args.get("author") or "").strip().lower()
+    repo_filter = str(args.get("repo") or "").strip()
+    label = str(args.get("label") or "").strip().lower()
+    sort = str(args.get("sort") or "oldest_first").strip().lower()
+    if sort not in {"oldest_first", "newest_first", "most_changed"}:
+        raise CapabilityExecutionError("sort must be oldest_first, newest_first, or most_changed.", status_code=422)
+    limit = max(1, min(int(args.get("limit") or 10), 50))
+
+    repo_targets = _resolve_github_repo_targets(config, repo_filter)
+    fetch_state = "closed" if status in {"merged", "closed"} else "open"
+    raw_pull_requests: list[dict[str, Any]] = []
+    per_repo_fetch = min(max(limit * 3, 20), 100)
+    for repo in repo_targets:
+        response = await _github_api_request(
+            token=token,
+            method="GET",
+            path=f"/repos/{repo['owner']}/{repo['name']}/pulls",
+            params={"state": fetch_state, "sort": "updated", "direction": "desc", "per_page": per_repo_fetch},
+        )
+        if isinstance(response, list):
+            raw_pull_requests.extend([item for item in response if isinstance(item, dict)])
+
+    filtered: list[dict[str, Any]] = []
+    for pr in raw_pull_requests:
+        pr_author = str(((pr.get("user") or {}) if isinstance(pr.get("user"), dict) else {}).get("login") or "").strip().lower()
+        if author and pr_author != author:
+            continue
+        label_names = {
+            str(item.get("name") or "").strip().lower()
+            for item in (pr.get("labels") or [])
+            if isinstance(item, dict) and str(item.get("name") or "").strip()
+        }
+        if label and label not in label_names:
+            continue
+
+        review_state: str | None = None
+        if status in {"approved", "changes_requested"}:
+            base_repo = ((pr.get("base") or {}).get("repo") or {}) if isinstance(pr.get("base"), dict) else {}
+            full_name = str(base_repo.get("full_name") or "").strip()
+            if "/" not in full_name:
+                continue
+            owner, repo_name = full_name.split("/", 1)
+            review_state = await _fetch_github_pull_request_review_state(
+                token=token,
+                owner=owner,
+                repo=repo_name,
+                pr_number=int(pr.get("number") or 0),
+            )
+
+        payload = _github_pull_request_payload(pr, review_state=review_state)
+        if payload["status"] != status:
+            if not (status == "open" and payload["status"] in {"open", "review_requested", "approved", "changes_requested"}):
+                continue
+        filtered.append(payload)
+
+    if sort == "oldest_first":
+        filtered.sort(key=lambda item: str(item.get("created_at") or ""))
+    elif sort == "newest_first":
+        filtered.sort(key=lambda item: str(item.get("created_at") or ""), reverse=True)
+    else:
+        filtered.sort(
+            key=lambda item: int(item.get("additions") or 0) + int(item.get("deletions") or 0),
+            reverse=True,
+        )
+
+    return {
+        "success": True,
+        "data": {
+            "pullRequests": filtered[:limit],
+            "count": len(filtered),
+        },
+        "cards": [
+            _pull_request_summary_card(
+                filtered[:limit],
+                status_filter=status,
+                repo_filter=repo_filter or None,
+            )
+        ],
+    }
+
+
+async def _handle_get_pull_request(
+    *,
+    db: AsyncSession,
+    current_user: dict[str, Any],
+    request: Request | None = None,
+    authorized_scope: BusinessScope | None,
+    args: dict[str, Any],
+    invocation: CapabilityInvocation | None = None,
+    **_: Any,
+) -> dict[str, Any]:
+    tenant_scope = _require_authorized_scope(authorized_scope, "get_pull_request")
+    config_row = await _get_engineering_integration_config(
+        db=db,
+        business_profile_id=tenant_scope.business_profile_id,
+        provider="github_mcp",
+        current_user=current_user,
+    )
+    if config_row is None:
+        return await _build_engineering_connect_result(
+            provider="github_mcp",
+            business_profile_id=tenant_scope.business_profile_id,
+            db=db,
+            current_user=current_user,
+            request=request,
+            invocation=invocation,
+            message="Connect GitHub to inspect pull requests in chat.",
+        )
+
+    token = await _resolve_github_access_token(config_row)
+    repo_target = _resolve_github_repo_targets(
+        config_row.config if isinstance(config_row.config, dict) else {},
+        str(args.get("repo") or "").strip(),
+    )[0]
+    raw_pr_id = str(args.get("prId") or args.get("pr_id") or "").strip()
+    if not raw_pr_id or not raw_pr_id.isdigit():
+        raise CapabilityExecutionError("prId is required and must be a pull request number.", status_code=422)
+    pr_number = int(raw_pr_id)
+
+    pr = await _github_api_request(
+        token=token,
+        method="GET",
+        path=f"/repos/{repo_target['owner']}/{repo_target['name']}/pulls/{pr_number}",
+    )
+    if not isinstance(pr, dict):
+        raise CapabilityExecutionError("GitHub returned an invalid pull request payload.", status_code=502)
+
+    review_state = await _fetch_github_pull_request_review_state(
+        token=token,
+        owner=repo_target["owner"],
+        repo=repo_target["name"],
+        pr_number=pr_number,
+    )
+    payload = _github_pull_request_payload(pr, review_state=review_state)
+
+    files = await _github_api_request(
+        token=token,
+        method="GET",
+        path=f"/repos/{repo_target['owner']}/{repo_target['name']}/pulls/{pr_number}/files",
+        params={"per_page": 100},
+    )
+    if isinstance(files, list):
+        payload["files"] = [
+            {
+                "filename": str(item.get("filename") or "").strip(),
+                "status": str(item.get("status") or "").strip(),
+                "changes": int(item.get("changes") or 0),
+                "additions": int(item.get("additions") or 0),
+                "deletions": int(item.get("deletions") or 0),
+            }
+            for item in files
+            if isinstance(item, dict) and str(item.get("filename") or "").strip()
+        ]
+
+    return {
+        "success": True,
+        "data": {"pullRequest": payload},
+        "cards": [_single_pull_request_card(payload)],
+    }
+
+
+async def _handle_review_pull_request(
+    *,
+    db: AsyncSession,
+    current_user: dict[str, Any],
+    request: Request | None = None,
+    authorized_scope: BusinessScope | None,
+    args: dict[str, Any],
+    invocation: CapabilityInvocation | None = None,
+    **_: Any,
+) -> dict[str, Any]:
+    tenant_scope = _require_authorized_scope(authorized_scope, "review_pull_request")
+    config_row = await _get_engineering_integration_config(
+        db=db,
+        business_profile_id=tenant_scope.business_profile_id,
+        provider="github_mcp",
+        current_user=current_user,
+    )
+    if config_row is None:
+        return await _build_engineering_connect_result(
+            provider="github_mcp",
+            business_profile_id=tenant_scope.business_profile_id,
+            db=db,
+            current_user=current_user,
+            request=request,
+            invocation=invocation,
+            message="Connect GitHub before reviewing pull requests from chat.",
+        )
+
+    token = await _resolve_github_access_token(config_row)
+    repo_target = _resolve_github_repo_targets(
+        config_row.config if isinstance(config_row.config, dict) else {},
+        str(args.get("repo") or "").strip(),
+    )[0]
+    raw_pr_id = str(args.get("prId") or args.get("pr_id") or "").strip()
+    if not raw_pr_id or not raw_pr_id.isdigit():
+        raise CapabilityExecutionError("prId is required and must be a pull request number.", status_code=422)
+    pr_number = int(raw_pr_id)
+
+    verdict = str(args.get("verdict") or "").strip().lower()
+    verdict_to_event = {
+        "approved": "APPROVE",
+        "changes_requested": "REQUEST_CHANGES",
+        "commented": "COMMENT",
+    }
+    event = verdict_to_event.get(verdict)
+    if event is None:
+        raise CapabilityExecutionError("verdict must be approved, changes_requested, or commented.", status_code=422)
+    comment = str(args.get("comment") or "").strip()
+    if verdict in {"changes_requested", "commented"} and not comment:
+        raise CapabilityExecutionError("comment is required for changes_requested and commented reviews.", status_code=422)
+
+    response = await _github_api_request(
+        token=token,
+        method="POST",
+        path=f"/repos/{repo_target['owner']}/{repo_target['name']}/pulls/{pr_number}/reviews",
+        json_body={"event": event, "body": comment or None},
+    )
+    review = response if isinstance(response, dict) else {}
+    return {
+        "success": True,
+        "data": {
+            "review": {
+                "id": str(review.get("id") or ""),
+                "state": str(review.get("state") or event).lower(),
+                "submitted_at": str(review.get("submitted_at") or "") or None,
+                "url": str(review.get("html_url") or "").strip() or None,
+                "repo": repo_target["full_name"],
+                "number": pr_number,
+                "verdict": verdict,
+            }
+        },
+        "cards": [
+            _single_pull_request_card(
+                {
+                    "number": pr_number,
+                    "title": f"Review submitted: {verdict.replace('_', ' ')}",
+                    "repo": repo_target["full_name"],
+                    "author": current_user.get("email") or current_user.get("id") or "current user",
+                    "status": "complete",
+                    "base_branch": "",
+                    "head_branch": "",
+                    "files": [],
+                },
+                description=f"GitHub review submitted for {repo_target['full_name']}#{pr_number}.",
+            )
+        ],
+        "uiActions": [_toast("success", f"GitHub review submitted for {repo_target['full_name']}#{pr_number}.")],
+    }
+
+
+async def _handle_list_linear_issues(
+    *,
+    db: AsyncSession,
+    current_user: dict[str, Any] | None = None,
+    request: Request | None = None,
+    authorized_scope: BusinessScope | None,
+    args: dict[str, Any],
+    invocation: CapabilityInvocation | None = None,
+    **_: Any,
+) -> dict[str, Any]:
+    tenant_scope = _require_authorized_scope(authorized_scope, "list_linear_issues")
+    config_row = await _get_engineering_integration_config(
+        db=db,
+        business_profile_id=tenant_scope.business_profile_id,
+        provider="linear_mcp",
+        current_user=current_user or {},
+    )
+    if config_row is None:
+        return await _build_engineering_connect_result(
+            provider="linear_mcp",
+            business_profile_id=tenant_scope.business_profile_id,
+            db=db,
+            current_user=current_user or {},
+            request=request,
+            invocation=invocation,
+            message="Connect Linear to pull backlog and issue state into chat.",
+        )
+
+    stmt = select(LinearIssue).where(LinearIssue.business_profile_id == tenant_scope.business_profile_id)
+    result = await db.execute(stmt)
+    issues = result.scalars().all()
+
+    team_filter = str(args.get("team") or "").strip().lower()
+    project_filter = str(args.get("project") or "").strip().lower()
+    assignee_filter = str(args.get("assignee") or "").strip().lower()
+    search = str(args.get("search") or "").strip().lower()
+    state_types = {
+        str(item).strip().lower()
+        for item in (args.get("stateTypes") or [])
+        if str(item).strip()
+    }
+    sort = str(args.get("sort") or "updated_desc").strip().lower()
+    if sort not in {"updated_desc", "created_desc", "priority_desc"}:
+        raise CapabilityExecutionError("sort must be updated_desc, created_desc, or priority_desc.", status_code=422)
+    limit = max(1, min(int(args.get("limit") or 20), 100))
+
+    filtered: list[LinearIssue] = []
+    for issue in issues:
+        if team_filter and team_filter not in str(issue.team_name or "").strip().lower() and team_filter != str(issue.team_id or "").strip().lower():
+            continue
+        if project_filter and project_filter not in str(issue.project_name or "").strip().lower() and project_filter != str(issue.project_id or "").strip().lower():
+            continue
+        if assignee_filter and assignee_filter not in str(issue.assignee_name or "").strip().lower():
+            continue
+        if state_types and str(issue.state_type or "").strip().lower() not in state_types:
+            continue
+        if search:
+            haystack = " ".join(
+                [
+                    str(issue.identifier or ""),
+                    str(issue.title or ""),
+                    str(issue.description or ""),
+                    str(issue.team_name or ""),
+                    str(issue.project_name or ""),
+                    str(issue.assignee_name or ""),
+                    " ".join(str(label) for label in (issue.labels or [])),
+                ]
+            ).lower()
+            if search not in haystack:
+                continue
+        filtered.append(issue)
+
+    if sort == "updated_desc":
+        filtered.sort(key=lambda issue: issue.updated_at_remote or datetime.min, reverse=True)
+    elif sort == "created_desc":
+        filtered.sort(key=lambda issue: issue.created_at_remote or datetime.min, reverse=True)
+    else:
+        filtered.sort(key=lambda issue: issue.priority if issue.priority is not None else 999, reverse=False)
+
+    return {
+        "success": True,
+        "data": {
+            "issues": [_linear_issue_payload(issue) for issue in filtered[:limit]],
+            "count": len(filtered),
+        },
+        "cards": [
+            _linear_issue_summary_card(
+                [_linear_issue_payload(issue) for issue in filtered[:limit]],
+                team_filter=team_filter or None,
+                project_filter=project_filter or None,
+            )
+        ],
+    }
+
+
+async def _handle_sync_linear_issues(
+    *,
+    db: AsyncSession,
+    current_user: dict[str, Any] | None = None,
+    request: Request | None = None,
+    authorized_scope: BusinessScope | None,
+    invocation: CapabilityInvocation | None = None,
+    **_: Any,
+) -> dict[str, Any]:
+    tenant_scope = _require_authorized_scope(authorized_scope, "sync_linear_issues")
+    config_row = await _get_engineering_integration_config(
+        db=db,
+        business_profile_id=tenant_scope.business_profile_id,
+        provider="linear_mcp",
+        current_user=current_user or {},
+    )
+    if config_row is None:
+        return await _build_engineering_connect_result(
+            provider="linear_mcp",
+            business_profile_id=tenant_scope.business_profile_id,
+            db=db,
+            current_user=current_user or {},
+            request=request,
+            invocation=invocation,
+            message="Connect Linear before triggering a manual issue sync.",
+        )
+
+    response = await engineering_integrations_api.sync_linear_issues(
+        business_profile_id=tenant_scope.business_profile_id,
+        request=request,
+        x_business_profile_id=str(tenant_scope.business_profile_id),
+        db=db,
+        current_user=current_user or {},
+    )
+    synced = int(getattr(response, "synced", 0) or 0)
+    business_profile_id = str(
+        getattr(response, "business_profile_id", "") or str(tenant_scope.business_profile_id)
+    )
+    status_text = f"Synced {synced} Linear issue{'s' if synced != 1 else ''}."
+
+    return {
+        "success": True,
+        "data": {
+            "synced": synced,
+            "businessProfileId": business_profile_id,
+        },
+        "cards": [
+            {
+                "invocationId": str(invocation.id) if invocation else "",
+                "cardId": f"linear-sync:{tenant_scope.business_profile_id}",
+                "type": "sync_status",
+                "status": "complete",
+                "title": "Linear sync complete",
+                "subtitle": "Engineering backlog refreshed",
+                "payload": {
+                    "provider": "linear_mcp",
+                    "syncType": "issues",
+                    "statusText": status_text,
+                    "progress": 100,
+                    "synced": synced,
+                    "businessProfileId": business_profile_id,
+                },
+            }
+        ],
+        "uiActions": [
+            _refresh("tasks", "integrations"),
+            _toast("success", status_text),
+        ],
+    }
+
+
 async def _handle_list_finance_oauth_connections(
     *,
     db: AsyncSession,
@@ -3085,6 +4553,7 @@ async def _handle_connect_integration(
 ) -> dict[str, Any]:
     tenant_scope = _require_authorized_scope(authorized_scope, "connect_integration")
     provider = str(args.get("provider") or "").strip().lower()
+    engineering_provider = _normalize_engineering_provider(provider)
     redirect_uri = str(args.get("redirectUri") or "").strip() or None
     response_payload: dict[str, Any]
     if provider in {"attio", "stripe"}:
@@ -3118,6 +4587,21 @@ async def _handle_connect_integration(
             "provider": provider,
             "authUrl": response.auth_url,
             "connectionId": response.connection_id,
+        }
+    elif engineering_provider is not None:
+        response = await engineering_oauth_api.start_oauth(
+            business_profile_id=tenant_scope.business_profile_id,
+            provider=engineering_provider,  # type: ignore[arg-type]
+            request=request,
+            x_business_profile_id=str(tenant_scope.business_profile_id),
+            db=db,
+            current_user=current_user,
+        )
+        provider = engineering_provider
+        response_payload = {
+            "provider": provider,
+            "authUrl": response.auth_url,
+            "state": response.state,
         }
     else:
         raise CapabilityExecutionError("Unsupported provider for connect_integration", status_code=422)
@@ -3155,7 +4639,7 @@ async def _handle_connect_integration(
                 invocation_id=invocation.id,
             )
         ],
-        "uiActions": [_toast("info", f"Continue {provider.title()} OAuth to complete the connection.")],
+        "uiActions": [_toast("info", f"Continue {_integration_provider_label(provider)} OAuth to complete the connection.")],
     }
 
 
@@ -3218,6 +4702,20 @@ async def _handle_disconnect_integration(
         )
         payload = connection if isinstance(connection, dict) else {"status": "disconnected"}
         message = f"Disconnected {provider.title()}."
+    elif provider in {"github_mcp", "linear_mcp", "notion_mcp", "github", "linear", "notion"}:
+        engineering_provider = _normalize_engineering_provider(provider)
+        if engineering_provider is None:
+            raise CapabilityExecutionError("Unsupported provider for disconnect_integration", status_code=422)
+        connection = await engineering_integrations_api.disconnect_engineering_integration(
+            business_profile_id=tenant_scope.business_profile_id,
+            provider=engineering_provider,  # type: ignore[arg-type]
+            request=request,
+            x_business_profile_id=str(tenant_scope.business_profile_id),
+            db=db,
+            current_user=current_user,
+        )
+        payload = connection.model_dump() if hasattr(connection, "model_dump") else dict(connection)
+        message = f"Disconnected {_integration_provider_label(engineering_provider)}."
     else:
         raise CapabilityExecutionError("Unsupported provider for disconnect_integration", status_code=422)
     return {
@@ -4157,12 +5655,29 @@ async def _handle_get_growth_lead(
     authorized_scope: BusinessScope | None,
     **_: Any,
 ) -> dict[str, Any]:
-    """Fetch a single growth lead -- stub handler."""
-    lead_id = str(args.get("leadId") or "").strip()
-    if not lead_id:
-        raise CapabilityExecutionError("leadId is required", status_code=422)
-    # TODO: Wire to growth API query logic
-    return {"success": True, "data": {"lead": {}}}
+    lead = await _get_growth_lead_in_scope(db=db, lead_id=args.get("leadId"), authorized_scope=authorized_scope)
+    payload = {
+        "id": str(lead.id),
+        "name": lead.name,
+        "email": lead.email,
+        "company_name": lead.company_name,
+        "job_title": lead.job_title,
+        "stage": lead.stage,
+        "enrichment_status": lead.enrichment_status,
+        "next_action": lead.next_action,
+        "next_action_at": lead.next_action_at.isoformat() if lead.next_action_at else None,
+        "last_contacted_at": lead.last_contacted_at.isoformat() if lead.last_contacted_at else None,
+        "notes": lead.notes,
+        "tags": list(lead.tags or []),
+        "linkedin_url": lead.linkedin_url,
+        "twitter_handle": lead.twitter_handle,
+        "updated_at": lead.updated_at.isoformat() if lead.updated_at else None,
+    }
+    return {
+        "success": True,
+        "data": {"lead": payload},
+        "cards": [_growth_lead_summary_card(lead)],
+    }
 
 
 async def _handle_search_growth_signals(
@@ -4654,6 +6169,45 @@ async def _handle_send_chase_message(
     transactions = args.get("transactions") or []
     tone = str(args.get("tone") or "friendly").strip()
 
+    # If no transactions array but a task_id is provided, build the transaction from the task
+    if not transactions:
+        task_id_raw = str(args.get("task_id") or "").strip()
+        if task_id_raw and bp_id:
+            from app.models.task import Task
+            try:
+                task_uuid = UUID(task_id_raw) if len(task_id_raw) > 8 else None
+                if task_uuid:
+                    task_result = await db.execute(
+                        select(Task).where(Task.id == task_uuid, Task.business_profile_id == bp_id).limit(1)
+                    )
+                    task_obj = task_result.scalar_one_or_none()
+                else:
+                    task_result = await db.execute(
+                        select(Task).where(Task.business_profile_id == bp_id).order_by(Task.created_at.desc()).limit(20)
+                    )
+                    task_obj = None
+                    for candidate in task_result.scalars().all():
+                        if str(candidate.id)[:8] == task_id_raw[:8]:
+                            task_obj = candidate
+                            break
+                if task_obj:
+                    extracted = task_obj.extracted_data or {}
+                    transactions = [{
+                        "task_id": str(task_obj.id),
+                        "vendor": extracted.get("vendor_name") or extracted.get("contact_name") or extracted.get("description") or "Unknown",
+                        "amount": str(extracted.get("amount") or extracted.get("total_amount") or ""),
+                        "date": str(extracted.get("date") or (task_obj.created_at.isoformat()[:10] if task_obj.created_at else "")),
+                    }]
+                    # Also extract recipient from task if not set
+                    if not recipient:
+                        recipient = str(
+                            extracted.get("contact_name") or extracted.get("assignee")
+                            or extracted.get("card_holder") or extracted.get("owner")
+                            or ""
+                        ).strip()
+            except Exception as exc:
+                logger.warning("Failed to build transaction from task_id %s: %s", task_id_raw, exc)
+
     # Try to extract recipient from transaction data if not explicitly provided
     if not recipient and transactions:
         for t in (transactions if isinstance(transactions, list) else []):
@@ -4702,6 +6256,44 @@ async def _handle_send_chase_message(
                         break
             except Exception:
                 continue
+
+    # Last resort: if still no transactions, find pending/needs_context tasks for this business
+    if not transactions and bp_id:
+        from app.models.task import Task
+        try:
+            task_result = await db.execute(
+                select(Task).where(
+                    Task.business_profile_id == bp_id,
+                    Task.status.in_(["needs_context", "pending"]),
+                ).order_by(Task.created_at.desc()).limit(5)
+            )
+            candidate_tasks = task_result.scalars().all()
+            # If recipient is set, try to match tasks by contact_name/assignee
+            for t in candidate_tasks:
+                ext = t.extracted_data or {}
+                task_contact = str(ext.get("contact_name") or ext.get("assignee") or ext.get("card_holder") or "").strip().lower()
+                if recipient and task_contact and (recipient.lower() in task_contact or task_contact in recipient.lower()):
+                    transactions = [{
+                        "task_id": str(t.id),
+                        "vendor": ext.get("vendor_name") or ext.get("description") or "Unknown",
+                        "amount": str(ext.get("amount") or ""),
+                        "date": str(ext.get("date") or (t.created_at.isoformat()[:10] if t.created_at else "")),
+                    }]
+                    break
+            # If still no match, just use the first needs_context task
+            if not transactions and candidate_tasks:
+                t = candidate_tasks[0]
+                ext = t.extracted_data or {}
+                transactions = [{
+                    "task_id": str(t.id),
+                    "vendor": ext.get("vendor_name") or ext.get("description") or "Unknown",
+                    "amount": str(ext.get("amount") or ""),
+                    "date": str(ext.get("date") or (t.created_at.isoformat()[:10] if t.created_at else "")),
+                }]
+                if not recipient:
+                    recipient = str(ext.get("contact_name") or ext.get("assignee") or ext.get("card_holder") or "").strip()
+        except Exception as exc:
+            logger.warning("Failed to find transactions for chase: %s", exc)
 
     if not recipient:
         raise CapabilityExecutionError("recipient is required", status_code=422)
@@ -5376,6 +6968,12 @@ CAPABILITY_HANDLERS: dict[str, CapabilityHandler] = {
     "list_notifications": _handle_list_notifications,
     "get_notification_unread_count": _handle_get_notification_unread_count,
     "list_integrations": _handle_list_integrations,
+    "list_engineering_integrations": _handle_list_engineering_integrations,
+    "list_pull_requests": _handle_list_pull_requests,
+    "get_pull_request": _handle_get_pull_request,
+    "review_pull_request": _handle_review_pull_request,
+    "list_linear_issues": _handle_list_linear_issues,
+    "sync_linear_issues": _handle_sync_linear_issues,
     "list_finance_oauth_connections": _handle_list_finance_oauth_connections,
     "get_mail_oauth_status": _handle_get_mail_oauth_status,
     "connect_integration": _handle_connect_integration,
@@ -5474,11 +7072,11 @@ async def execute_capability(
             _task_id = str(normalized_args.get("taskId") or "").strip()
             if _task_id:
                 try:
-                    from uuid import UUID as _UUID
-                    _task_result = await db.execute(
-                        select(Task).where(Task.id == _UUID(_task_id), Task.deleted_at.is_(None))
+                    _task_obj = await _get_task_in_scope(
+                        db=db,
+                        task_id=_task_id,
+                        authorized_scope=authorized_scope,
                     )
-                    _task_obj = _task_result.scalar_one_or_none()
                     if _task_obj:
                         _vendor = ""
                         _amount = ""
@@ -5749,6 +7347,16 @@ async def handle_ui_event(
                 ),
             ),
         }
+        if normalized_event in {"retry", "resume"}:
+            reconciled_payload = await _reconcile_engineering_integration_card(
+                db=db,
+                current_user=current_user,
+                invocation=invocation,
+                result_payload=result_payload,
+                card_id=tracked_card_id,
+            )
+            if reconciled_payload is not None:
+                result_payload = reconciled_payload
     if normalized_event == "dismiss":
         invocation.status = "dismissed"
         invocation.completed_at = datetime.utcnow()

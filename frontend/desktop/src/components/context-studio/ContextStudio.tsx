@@ -3866,7 +3866,7 @@ export function ContextStudio({
             assistantAvatar="logo"
             onOpenArtifact={(payload) => handleInlineOpenArtifact(payload, msg.id)}
             onSendPrompt={handleWidgetPrompt}
-            extAppCards={msg.role === 'assistant' && index === renderMessages.length - 1 ? extAppCards : undefined}
+            extAppCards={msg.role === 'assistant' ? extAppCards : undefined}
           />
           {voiceAgentState.pendingConfirmation && index === latestAssistantDisplayIndex ? (
             <div className="mx-auto w-full max-w-3xl px-6 pb-2">

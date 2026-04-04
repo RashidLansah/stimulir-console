@@ -460,11 +460,26 @@ def get_skill_context_block(
         for var_name, value in replacements.items():
             content = content.replace(f"{{{var_name}}}", value)
 
-    return (
+    block = (
         f'<active_skill id="{skill.id}" name="{skill.name}" format="{skill.output_format}">\n'
         f"{content}\n"
         f"</active_skill>"
     )
+
+    # For inline_widget skills, add explicit enforcement so the LLM doesn't
+    # fall back to plain text or artifact output.
+    if skill.output_format == "inline_widget" and skill.inline:
+        block += (
+            "\n\n<widget_output_enforcement>\n"
+            "CRITICAL: The matched skill requires inline HTML widget output.\n"
+            "You MUST embed at least one raw HTML <div> widget in your response.\n"
+            "Write the widget HTML on a single line between blank lines.\n"
+            "Do NOT use antArtifact tags. Do NOT output only plain text.\n"
+            "Pattern: prose paragraph, then blank line, then <div>widget</div>, then blank line, then prose.\n"
+            "</widget_output_enforcement>"
+        )
+
+    return block
 
 
 async def match_and_format_skill(
@@ -488,6 +503,7 @@ async def match_and_format_skill(
     metadata = {
         "skill_id": skill.id,
         "skill_name": skill.name,
+        "skill_version": skill.version,
         "output_format": skill.output_format,
         "inline": skill.inline,
         "widget_type": skill.widget_type,
@@ -522,3 +538,10 @@ def list_skills() -> list[dict[str, Any]]:
         }
         for s in skills.values()
     ]
+
+
+def get_skill_definition(skill_id: str) -> Optional[SkillDefinition]:
+    """Return a loaded skill definition by id, if present."""
+    if not skill_id:
+        return None
+    return _load_all_skills().get(str(skill_id).strip())

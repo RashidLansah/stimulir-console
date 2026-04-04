@@ -120,6 +120,64 @@ export interface MessageChunk {
   streaming: boolean;
 }
 
+export interface TextPart {
+  type: 'text';
+  text: string;
+  streaming?: boolean;
+}
+
+export interface ReasoningPart {
+  type: 'reasoning';
+  text: string;
+  streaming?: boolean;
+}
+
+export interface AnalysisPart {
+  type: 'analysis';
+  text: string;
+  streaming?: boolean;
+}
+
+export interface ToolCallPart {
+  type: 'tool_call';
+  toolCallId: string;
+  name: string;
+  args: Record<string, unknown>;
+  status: 'pending' | 'running' | 'completed' | 'error';
+  result?: unknown;
+  error?: string;
+  durationMs?: number;
+}
+
+export interface FileRefPart {
+  type: 'file_ref';
+  path: string;
+  action: 'create' | 'modify' | 'delete' | string;
+  diff?: string;
+}
+
+export interface StatusPart {
+  type: 'status';
+  label: string;
+  detail?: string;
+}
+
+export interface WidgetPart {
+  type: 'widget';
+  html: string;
+  streaming?: boolean;
+  widgetId?: string;
+}
+
+export type ContentPart =
+  | TextPart
+  | ReasoningPart
+  | AnalysisPart
+  | ToolCallPart
+  | FileRefPart
+  | StatusPart
+  | WidgetPart;
+
 export interface ChatMessage {
   id: string;
   sessionId: string;
@@ -148,9 +206,15 @@ export interface ChatMessage {
   activity?: string;
   activityStartedAt?: string;
   skillName?: string;
+  runtimeLane?: 'code-runtime' | 'direct' | 'sandbox' | string;
+  runtimeLabel?: string;
 
   /** Typed content chunks from the StreamChunker (prose/html_widget interleaving). */
   chunks?: MessageChunk[];
+
+  /** Interleaved content parts — ordered by arrival time for DenchClaw-quality rendering.
+   * When present, the ContentParts renderer is used instead of flat text + appended tools. */
+  contentParts?: ContentPart[];
 }
 
 // =============================================================================
@@ -254,6 +318,9 @@ export type StreamEventType =
   | 'message_start'
   | 'message_delta'
   | 'message_complete'
+  | 'runtime_selected'
+  | 'skill_matched'
+  | 'skill_activated'
   | 'tool_start'
   | 'tool_progress'
   | 'tool_complete'
@@ -272,12 +339,55 @@ export type StreamEventType =
   | 'agent_input_resolved'
   | 'error'
   | 'session_update'
-  | 'browser_screenshot';
+  | 'browser_screenshot'
+  | 'file_change'
+  | 'status_update';
 
 export interface StreamEvent {
   type: StreamEventType;
   sessionId: string;
   messageId?: string;
+  skill_id?: string;
+  skill_name?: string;
+  output_format?: string;
+  format?: string;
+  inline?: boolean;
+  widget_type?: string;
+  runtime_lane?: string;
+  runtime_label?: string;
+  content?: string;
+  delta?: string;
+  content_kind?: string;
+  reasoning?: string;
+  phase?: string;
+  label?: string;
+  detail?: string;
+  error?: string;
+  error_code?: string;
+  trace_id?: string;
+  provider?: string;
+  model?: string;
+  quality_failures?: string[];
+  request_id?: string;
+  chat_session_id?: string;
+  task_id?: string;
+  workspace_domain?: string;
+  business_profile_id?: string;
+  title?: string;
+  artifact?: {
+    id?: string;
+    identifier?: string;
+    title?: string;
+    type?: string;
+    content?: string;
+  };
+  tool_call_id?: string;
+  tool_name?: string;
+  arguments?: Record<string, any>;
+  result?: any;
+  output?: any;
+  invocationId?: string;
+  cards?: any[];
   data: {
     content?: string;
     toolCall?: ToolCall;
@@ -297,8 +407,16 @@ export interface StreamEvent {
     title?: string;
     message?: string;
     phase?: string;
+    runtime_lane?: string;
+    runtime_label?: string;
     session?: Partial<ChatSession>;
     screenshot?: string; // base64
+    // Interleaved content events
+    path?: string;
+    action?: string;
+    diff?: string;
+    label?: string;
+    detail?: string;
     artifact?: {
       id?: string;
       identifier?: string;

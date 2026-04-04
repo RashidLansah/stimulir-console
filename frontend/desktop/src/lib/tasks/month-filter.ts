@@ -20,7 +20,5 @@ export function applyMonthScopeToTasks(
   scope: MonthScope,
   opsDomain: TaskMonthScopedDomain
 ): Task[] {
-  return opsDomain === 'finance' || opsDomain === 'growth'
-    ? filterTasksByMonth(tasks, scope)
-    : tasks;
+  return filterTasksByMonth(tasks, scope);
 }

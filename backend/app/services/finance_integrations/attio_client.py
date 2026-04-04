@@ -1,6 +1,4 @@
 from __future__ import annotations
-
-import json
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -10,10 +8,10 @@ import httpx
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
 from app.models.finance_oauth import FinanceOAuthConnection
 from app.models.integration import ConnectionStatus
-from app.services.business_oauth_secrets import get_secret_payload
-from app.services.integration_crypto import decrypt_secret
+from app.services.finance_integrations.token_reader import get_connection_token_payload
 
 ATTIO_API_BASE = "https://api.attio.com/v2"
 
@@ -221,19 +219,8 @@ async def get_business_attio_client(
     if connection is None:
         raise AttioClientError("Attio is not connected for this business", status_code=400)
 
-    # Try encrypted-in-DB first (new path)
-    if connection.token_data_encrypted:
-        try:
-            payload = json.loads(decrypt_secret(connection.token_data_encrypted))
-        except Exception:
-            raise AttioClientError("Failed to decrypt Attio token data", status_code=500)
-    # Backward compatibility: fall back to AWS Secrets Manager
-    elif connection.secret_name:
-        payload = get_secret_payload(secret_name=connection.secret_name)
-    else:
-        raise AttioClientError("Attio connection is missing token data", status_code=400)
-
-    access_token = str(payload.get("access_token") or "").strip()
+    payload = get_connection_token_payload(connection)
+    access_token = str(payload.get("access_token") or "").strip() or str(settings.ATTIO_API_KEY or "").strip()
     if not access_token:
         raise AttioClientError("Attio connection is missing an access token", status_code=400)
     return BusinessAttioClient(access_token=access_token)

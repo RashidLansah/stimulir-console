@@ -3,7 +3,7 @@ Choreo-based Engineering Worker
 
 Replaces the manual dispatch_task endpoint with a durable, event-driven
 pipeline that automatically picks up pending engineering tasks and
-executes them in a sandbox agent session.
+executes them in a code-runtime session.
 
 Flow:
 1. engineering_task.dispatch_needed event (emitted by Linear ingestion
@@ -11,7 +11,7 @@ Flow:
 2. Choreo claims the function and runs durable steps:
    - step.run("load-task", ...) — load + lease the task
    - step.run("resolve-agent", ...) — pick opencode / claude-code / codex
-   - step.run("create-session", ...) — spin up ACP sandbox session
+   - step.run("create-session", ...) — spin up ACP code-runtime session
    - step.run("bootstrap", ...) — MCP tools + repo clone
    - step.run("execute", ...) — fire handoff prompt, stream output
    - step.run("finalize", ...) — mark result, sync back to Linear
@@ -31,7 +31,7 @@ from app.models.engineering_ops import EngineeringSandboxSession
 from app.models.task import Task, TaskStatus
 from app.services.choreo_runtime import choreo
 from app.services.engineering_agent_resolver import resolve_agent_for_task, resolve_platform_default
-from app.services.sandbox_agent_service import SandboxAgentUnavailableError, sandbox_agent_service
+from app.services.code_runtime_service import CodeRuntimeUnavailableError, code_runtime_service
 
 from sqlalchemy import select
 
@@ -44,11 +44,11 @@ STEP_TIMEOUTS = {
     "resolve-agent": 10,
     "create-session": 60,
     "bootstrap": 120,
-    "execute": 600,  # 10 minutes for sandbox execution
+    "execute": 600,  # 10 minutes for code-runtime execution
     "finalize": 60,
 }
 
-LEASE_DURATION_SECONDS = 900  # 15 min — sandbox tasks can be long
+LEASE_DURATION_SECONDS = 900  # 15 min — code-runtime tasks can be long
 LEASE_HEARTBEAT_INTERVAL_SECONDS = 30
 
 
@@ -171,13 +171,13 @@ async def _create_sandbox_session(
     # Resolve per-business credentials to inject into the session environment
     cred_env = await _resolve_agent_credential_env(agent, business_profile_id)
 
-    upstream = await sandbox_agent_service.create_acp_session(
+    upstream = await code_runtime_service.create_acp_session(
         server_id=server_id,
         cwd="/workspace",
         agent=agent,
         env_vars=cred_env if cred_env else None,
     )
-    sandbox_session_id = sandbox_agent_service._encode_acp_key(
+    sandbox_session_id = code_runtime_service._encode_acp_key(
         server_id=str(upstream.get("serverId") or server_id),
         session_id=str(upstream.get("sessionId") or ""),
     )
@@ -249,7 +249,7 @@ async def _bootstrap_session(
         clone_path = str(github_repo.get("clone_path") or f"/workspace/{name}").strip()
         if owner and name:
             try:
-                await sandbox_agent_service.clone_repo_for_session(
+                await code_runtime_service.clone_repo_for_session(
                     sandbox_session_id,
                     owner=owner,
                     name=name,
@@ -268,7 +268,7 @@ async def _execute_task_handoff(
 ) -> Dict[str, Any]:
     """Fire the task handoff prompt via ACP and collect the response.
 
-    All agents (opencode, claude-code, codex) run through sandbox-agent's ACP
+    All agents (opencode, claude-code, codex) run through code-runtime's ACP
     proxy. The agent was selected at session creation time via create_acp_session.
     """
     extracted = task_data.get("extracted_data") or {}
@@ -300,11 +300,11 @@ async def _execute_task_handoff(
         "github_repo": github_repo,
     }
 
-    prompt = sandbox_agent_service._build_task_handoff_prompt(handoff_params)
+    prompt = code_runtime_service._build_task_handoff_prompt(handoff_params)
     chunks: List[str] = []
 
     try:
-        async for event in sandbox_agent_service.iter_prompt_events(
+        async for event in code_runtime_service.iter_prompt_events(
             sandbox_session_id=sandbox_session_id,
             prompt=prompt,
             timeout_seconds=STEP_TIMEOUTS["execute"],
@@ -475,7 +475,7 @@ async def execute_engineering_task(ctx, step):
         )
         logger.info("engineering_choreo: task=%s agent=%s", task_id, agent)
 
-        # Step 3: Create ACP sandbox session (all agents go through sandbox-agent)
+        # Step 3: Create ACP sandbox session (all agents go through code-runtime)
         session_data = await _run_step(
             step, "create-session",
             lambda: _create_sandbox_session(task_id, business_profile_id, agent),
@@ -524,7 +524,7 @@ async def execute_engineering_task(ctx, step):
             "agent": agent,
         }
 
-    except SandboxAgentUnavailableError as exc:
+    except CodeRuntimeUnavailableError as exc:
         logger.warning("engineering_choreo: sandbox unavailable for task %s: %s", task_id, exc)
         await _release_lease(task_id)
         raise  # Choreo will retry

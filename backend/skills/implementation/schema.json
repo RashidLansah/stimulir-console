@@ -1,0 +1,16 @@
+{
+  "id": "implementation",
+  "name": "Implementation",
+  "domain": "engineering_workspace",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "implement this change",
+    "build the fix",
+    "wire this up",
+    "add this feature",
+    "patch this bug"
+  ],
+  "output_format": "prose",
+  "requires_data": [],
+  "inline": false
+}

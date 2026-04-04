@@ -3,7 +3,7 @@
 # - Core: backend, choreo, hybrie, execution-engine
 # - Execution engine: browser executor + embedded agent-ping daemon + embedded tool APIs (mailcli/accountingcli/doccli)
 # - Isolated auth engine: agent-auth-service
-# - Optional: sandbox-agent, workers profile, oasis simulation
+# - Optional: code-runtime, workers profile, oasis simulation
 
 services:
   # Choreo - Durable workflow orchestration
@@ -226,34 +226,26 @@ services:
     networks:
       - stimulir-network
 
-  # Optional Sandbox Agent (EngineeringOps developer worker)
-  sandbox-agent:
-    build:
-      context: ./docker/sandbox-agent
-      dockerfile: Dockerfile
+  # Optional Code Runtime (EngineeringOps developer worker)
+  code-runtime:
+    image: ghcr.io/tosi-n/code-runtime:${CODE_RUNTIME_IMAGE_TAG:-latest}
+    platform: linux/amd64
     environment:
-      - SANDBOX_AGENT_API_KEY=${SANDBOX_AGENT_API_KEY:-sandbox-agent-dev-token}
-      - HYBRIE_API_KEY=${HYBRIE_API_KEY:-hybrie}
-      - HYBRIE_API_URL=http://hybrie:8080
-      - HYBRIE_ENDPOINT=http://hybrie:8080
-      - AGENT_MODEL_BASE_URL=http://hybrie:8080/v1
-      - OPENCODE_CONFIG=/workspace/docker/sandbox-agent/opencode.json
-      - OPENCODE_COMPAT_PROXY_URL=http://127.0.0.1:3199
-      - SANDBOX_AGENT_LOG_STDOUT=1
-      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
-      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
-    command:
-      - sh
-      - -lc
-      - |
-        sandbox-agent install-agent opencode >/dev/null 2>&1 || true
-        ln -sf /root/.local/share/sandbox-agent/bin/opencode /usr/local/bin/opencode || true
-        ln -sf /root/.local/share/sandbox-agent/bin/agent_processes/opencode-acp /usr/local/bin/opencode-acp || true
-        opencode serve --hostname 127.0.0.1 --port 3199 --log-level INFO >/tmp/opencode-serve.log 2>&1 &
-        sandbox-agent server --token "${SANDBOX_AGENT_API_KEY:-sandbox-agent-dev-token}" --host 0.0.0.0 --port 2468
+      - CODE_RUNTIME_API_KEY=${CODE_RUNTIME_API_KEY:-code-runtime-dev-token}
+      - CODE_RUNTIME_HOST=0.0.0.0
+      - CODE_RUNTIME_PORT=2468
+      - CODE_RUNTIME_DEFAULT_AGENT=opencode
+      - CODE_RUNTIME_DEFAULT_MODEL=${CODE_RUNTIME_DEFAULT_MODEL:-hybrie-token-factory/moonshotai/Kimi-K2.5}
+      - CODE_RUNTIME_DEFAULT_PERMISSION_MODE=bypass
+      - CODE_RUNTIME_DEFAULT_AGENT_MODE=build
+      - CODE_RUNTIME_USE_REST_API=true
+      - CODING_RUNTIME_MODEL=${CODING_RUNTIME_MODEL:-moonshotai/Kimi-K2.5}
+      - OPENAI_API_KEY=${HYBRIE_API_KEY:-hybrie}
+      - OPENAI_BASE_URL=http://hybrie:8080/v1
+      - STIMULIR_BACKEND_INTERNAL_BASE_URL=http://backend:8000
+      - STIMULIR_BACKEND_INTERNAL_API_KEY=${CODE_RUNTIME_API_KEY:-code-runtime-dev-token}
     volumes:
       - ./:/workspace
-      - sandbox-agent-data:/root/.local/share/sandbox-agent
     ports:
       - "2468:2468"
     depends_on:
@@ -261,7 +253,7 @@ services:
     networks:
       - stimulir-network
     profiles:
-      - sandbox
+      - code-runtime
 
   # Backend API server
   backend:
@@ -356,12 +348,13 @@ services:
       - GROWTH_CHOREO_MAX_LEASES=${GROWTH_CHOREO_MAX_LEASES:-10}
       - GROWTH_WORKER_ENABLED=${GROWTH_WORKER_ENABLED:-true}
       - APP_ROLE=${APP_ROLE:-all}
-      - SANDBOX_AGENT_BASE_URL=http://sandbox-agent:2468
-      - SANDBOX_AGENT_API_KEY=${SANDBOX_AGENT_API_KEY:-sandbox-agent-dev-token}
-      - SANDBOX_AGENT_DEFAULT_AGENT=opencode
-      - SANDBOX_AGENT_DEFAULT_MODEL=hybrie-token-factory/moonshotai/Kimi-K2.5
-      - SANDBOX_AGENT_DEFAULT_PERMISSION_MODE=bypass
-      - SANDBOX_AGENT_DEFAULT_AGENT_MODE=build
+      - CODE_RUNTIME_BASE_URL=http://code-runtime:2468
+      - CODE_RUNTIME_API_KEY=${CODE_RUNTIME_API_KEY:-code-runtime-dev-token}
+      - CODE_RUNTIME_DEFAULT_AGENT=opencode
+      - CODE_RUNTIME_DEFAULT_MODEL=hybrie-token-factory/moonshotai/Kimi-K2.5
+      - CODE_RUNTIME_DEFAULT_PERMISSION_MODE=bypass
+      - CODE_RUNTIME_DEFAULT_AGENT_MODE=build
+      - CODE_RUNTIME_USE_REST_API=true
       - AGENT_PING_SERVER_URL=http://execution-engine:8091
       - AGENT_PING_TOKEN=${AGENT_PING_TOKEN:-agent-ping-dev-token}
       - VOICE_AGENT_API_BASE_URL=${VOICE_AGENT_API_BASE_URL:-}
@@ -530,4 +523,3 @@ volumes:
   choreo-data:
   agent-ping-data:
   execution-engine-tools-data:
-  sandbox-agent-data:

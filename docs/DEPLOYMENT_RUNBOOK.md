@@ -14,7 +14,7 @@ Backend process role is controlled with `APP_ROLE`:
 ## Local Full-Stack
 
 ```bash
-docker-compose up backend choreo agent-ping sandbox-agent
+docker-compose up backend choreo execution-engine code-runtime
 ```
 
 This uses `APP_ROLE=all` by default in the `backend` service.

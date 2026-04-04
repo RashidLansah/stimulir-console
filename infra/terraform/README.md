@@ -84,7 +84,7 @@ The backend reads `backend/finance` through `AWS_SECRETS_MANAGER_SECRET_IDS`, an
 
 - Fill in production values via `.tfvars` or CI variables before apply.
 - Internal service URLs are injected via Cloud Map:
-  - `SANDBOX_AGENT_BASE_URL` -> `http://stimulir-sandbox-agent.<namespace>:2468`
+  - `CODE_RUNTIME_BASE_URL` -> `http://stimulir-code-runtime.<namespace>:2468`
   - `CHOREO_SERVER_URL` -> `http://stimulir-choreo.<namespace>:8080`
   - `AGENT_PING_SERVER_URL` -> `http://stimulir-agent-ping.<namespace>:8091`
 - SNS APNS app creation is scaffolded and disabled by default (`create_platform_application=false`).

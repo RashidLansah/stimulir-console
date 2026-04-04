@@ -178,6 +178,66 @@ async def test_engineering_prompt_assembly_uses_tool_tags(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_engineering_prompt_assembly_switches_contract_for_workspace_mode(monkeypatch):
+    assemble_mock = AsyncMock(return_value="<stimulir_prompt>\neng\n</stimulir_prompt>")
+    monkeypatch.setattr("app.api.v1.engineering_chat.assemble_prompt", assemble_mock)
+
+    prompt = await _build_engineering_assembled_prompt(
+        db=AsyncMock(),
+        business_profile_id="bp-123",
+        context={"tools_intended": ["repo", "tests"]},
+        persona_selection=PersonaSelection(
+            mode="delivery_architect",
+            focus="focus",
+            goal="goal",
+            selection_reason="reason",
+        ),
+        chat_mode="workspace",
+        coding_intent="root_cause_analysis",
+    )
+
+    assert "repo-analysis or coding assistant" in prompt
+    assert "The business consequence with concrete numbers" not in prompt
+    assert "Current coding intent: root_cause_analysis" in prompt
+    kwargs = assemble_mock.await_args.kwargs
+    assert kwargs["variables"]["workspace_domain"] == "engineering_workspace"
+    assert kwargs["runtime_context"]["chat_mode"] == "workspace"
+    assert kwargs["runtime_context"]["coding_intent"] == "root_cause_analysis"
+
+
+@pytest.mark.asyncio
+async def test_engineering_workspace_prompt_includes_prefetched_task_context(monkeypatch):
+    assemble_mock = AsyncMock(return_value="<stimulir_prompt>\neng\n</stimulir_prompt>")
+    monkeypatch.setattr("app.api.v1.engineering_chat.assemble_prompt", assemble_mock)
+
+    prompt = await _build_engineering_assembled_prompt(
+        db=AsyncMock(),
+        business_profile_id="bp-123",
+        user_prompt="open the Code Runtime health indicator task and explain what files need to change",
+        context={
+            "workspace_task_reference_context": (
+                "Matched synced Linear issue:\n"
+                "- identifier: ENG-123\n"
+                "- title: Code Runtime health indicator\n"
+                "- url: https://linear.app/acme/issue/ENG-123\n"
+            )
+        },
+        persona_selection=PersonaSelection(
+            mode="delivery_architect",
+            focus="focus",
+            goal="goal",
+            selection_reason="reason",
+        ),
+        chat_mode="workspace",
+        coding_intent="connector_use",
+    )
+
+    assert "<workspace_task_reference" in prompt
+    assert "ENG-123" in prompt
+    assert "Code Runtime health indicator" in prompt
+
+
+@pytest.mark.asyncio
 async def test_engineering_prompt_assembly_includes_connected_provider_snapshot(monkeypatch):
     assemble_mock = AsyncMock(return_value="<stimulir_prompt>\neng\n</stimulir_prompt>")
     monkeypatch.setattr("app.api.v1.engineering_chat.assemble_prompt", assemble_mock)

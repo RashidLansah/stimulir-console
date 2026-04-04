@@ -1,0 +1,19 @@
+{
+  "id": "growth_task_status",
+  "name": "Growth Task Status",
+  "domain": "growth_ops",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "task status", "what's pending", "my tasks", "pipeline status",
+    "what needs attention", "overview of tasks", "growth activity",
+    "lead status", "signal status", "what's in progress",
+    "experiment status", "campaign status", "growth summary",
+    "what's the status", "how are my tasks", "show me the pipeline",
+    "whats pending", "task progress", "growth overview"
+  ],
+  "output_format": "inline_widget",
+  "requires_data": ["workspace_tasks"],
+  "widget_type": "application/vnd.stimulir.widget+html",
+  "inline": true,
+  "max_widget_chars": 2000
+}

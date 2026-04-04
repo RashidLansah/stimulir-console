@@ -1,12 +1,12 @@
-# Sandbox Agent Ext-App Architecture
+# Code Runtime Ext-App Architecture
 
 ## Goal
 
-Use `sandbox-agent` as the orchestration and event-stream layer mounted under a Stimulir ext-app chat surface.
+Use `code-runtime` as the orchestration and event-stream layer mounted under a Stimulir ext-app chat surface.
 
 This document is the recommended integration plan when the product needs Claude/Codex-style interleaved chat behavior without letting the browser talk directly to agent runtimes.
 
-## What `sandbox-agent` should own
+## What `code-runtime` should own
 
 - Remote agent session lifecycle
 - Session resume and upstream health recovery
@@ -24,7 +24,7 @@ This document is the recommended integration plan when the product needs Claude/
 
 ## Control Plane
 
-The browser should not call `sandbox-agent` directly in production.
+The browser should not call `code-runtime` directly in production.
 
 Recommended topology:
 
@@ -43,7 +43,7 @@ Stimulir backend
   - SSE/WebSocket relay
         |
         v
-sandbox-agent
+code-runtime
   - session runtime
   - event stream
   - provider adapters
@@ -56,14 +56,14 @@ This matches the current Stimulir pattern where backend services proxy and norma
 
 ## Current Repo Touchpoints
 
-- `backend/app/services/sandbox_agent_service.py`
-  - current backend wrapper around remote `sandbox-agent` sessions
+- `backend/app/services/code_runtime_service.py`
+  - current backend wrapper around remote `code-runtime` sessions
   - already handles session creation, resume, prompt event iteration, and question/permission replies
 - `backend/app/api/v1/developer_worker.py`
   - current WebSocket stream endpoint for developer-worker sessions
   - already relays backend-managed session events to the client
 - `backend/app/api/v1/context.py`
-  - already relays human responses from Context Requests back to upstream `sandbox-agent` question and permission requests
+  - already relays human responses from Context Requests back to upstream `code-runtime` question and permission requests
 
 These files show the correct boundary: backend-managed orchestration with client-facing relay APIs.
 
@@ -72,7 +72,7 @@ These files show the correct boundary: backend-managed orchestration with client
 Recommended default for ext-app chat mode:
 
 - One Stimulir ext-app thread maps to one backend conversation id
-- One backend conversation id maps to one `sandbox-agent` session id
+- One backend conversation id maps to one `code-runtime` session id
 - The mapping is stored in Stimulir database state, not only in client memory
 - The client resumes from the last acknowledged event `sequence`
 
@@ -95,14 +95,14 @@ Suggested persistence fields:
 
 - User opens the ext-app inside chat mode
 - Backend resolves or creates the Stimulir conversation record
-- Backend resolves or creates the `sandbox-agent` session
+- Backend resolves or creates the `code-runtime` session
 - Backend loads prior transcript state and last seen event sequence
 - Client hydrates transcript before live streaming begins
 
 ### 2. Start streaming
 
 - Client connects to backend relay using SSE or WebSocket
-- Backend subscribes to `sandbox-agent` events from the saved offset
+- Backend subscribes to `code-runtime` events from the saved offset
 - Backend forwards normalized events to the ext-app UI
 - Client deduplicates by `event_id` or `sequence`
 
@@ -110,7 +110,7 @@ Suggested persistence fields:
 
 - Client posts a user turn to backend
 - Backend records the local user message and associated ext-app context
-- Backend forwards the prompt to `sandbox-agent`
+- Backend forwards the prompt to `code-runtime`
 - Backend relays streaming item events until `turn.ended`
 
 ### 4. Resolve HITL
@@ -119,7 +119,7 @@ Suggested persistence fields:
 - If `question.requested` arrives, backend records a pending question request
 - Ext-app renders approval or answer UI
 - User response goes back to backend
-- Backend replies upstream to `sandbox-agent`
+- Backend replies upstream to `code-runtime`
 
 ### 5. Resume after disconnect
 
@@ -136,13 +136,13 @@ Suggested persistence fields:
 
 Why SSE first:
 
-- matches `sandbox-agent`'s streaming shape well
+- matches `code-runtime`'s streaming shape well
 - simpler reconnect story with sequence offsets
 - easier to debug through backend logs and reverse proxies
 
 ## Event Mapping Contract
 
-The safest frontend contract is not raw provider events. It is a thin Stimulir event adapter built on top of `sandbox-agent` universal events.
+The safest frontend contract is not raw provider events. It is a thin Stimulir event adapter built on top of `code-runtime` universal events.
 
 ### Session-level events
 
@@ -235,7 +235,7 @@ This keeps the transcript readable while preserving the full event graph underne
 
 ## Backend API Shape
 
-For ext-app chat mode, the backend should expose its own stable contract even if upstream `sandbox-agent` endpoints change.
+For ext-app chat mode, the backend should expose its own stable contract even if upstream `code-runtime` endpoints change.
 
 Recommended backend endpoints:
 
@@ -252,7 +252,7 @@ Recommended backend endpoints:
 - `POST /api/v1/ext-app/conversations/{id}/questions/{id}/reply`
   - answer question request
 
-The browser only needs to understand this contract, not raw `sandbox-agent` routing details.
+The browser only needs to understand this contract, not raw `code-runtime` routing details.
 
 ## Stimulir-Specific Recommendation
 
@@ -265,7 +265,7 @@ Within this repo, the ext-app implementation should follow the same boundary alr
 
 If the first rollout lives inside Context Studio, reuse existing patterns from:
 
-- `backend/app/services/sandbox_agent_service.py`
+- `backend/app/services/code_runtime_service.py`
 - `backend/app/api/v1/developer_worker.py`
 - `backend/app/api/v1/context.py`
 
@@ -275,7 +275,7 @@ instead of inventing a direct browser-to-sandbox path.
 
 First implementation should include only:
 
-- one `sandbox-agent` session per ext-app conversation
+- one `code-runtime` session per ext-app conversation
 - backend-proxied SSE relay
 - assistant text streaming
 - tool cards
@@ -287,7 +287,7 @@ First implementation should include only:
 Avoid in v1:
 
 - multiple concurrent sandbox sessions inside one thread
-- direct browser auth to `sandbox-agent`
+- direct browser auth to `code-runtime`
 - provider-specific rendering contracts
 - rich artifact side panes unless the product already has a clear destination for them
 
@@ -314,12 +314,12 @@ After MVP works reliably, add:
 
 1. Lock the backend conversation-to-session mapping model
 2. Add backend relay endpoints for stream, message send, permission reply, and question reply
-3. Define a frontend `ExtAppTranscriptEntry` adapter type derived from `sandbox-agent` events
+3. Define a frontend `ExtAppTranscriptEntry` adapter type derived from `code-runtime` events
 4. Build the grouped interleaved transcript renderer
 5. Add resume, reconnect, and pending-request restoration
 
 ## Summary
 
-For Stimulir ext-app chat mode, `sandbox-agent` is best treated as the orchestration and streaming substrate mounted underneath a backend-managed ext-app contract.
+For Stimulir ext-app chat mode, `code-runtime` is best treated as the orchestration and streaming substrate mounted underneath a backend-managed ext-app contract.
 
 That gives us Claude/Codex-style interleaved behavior without coupling the UI directly to provider-specific runtimes or to raw upstream protocol details.

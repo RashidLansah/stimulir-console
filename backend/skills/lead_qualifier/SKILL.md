@@ -13,6 +13,8 @@
 - "Tell me about this lead"
 - "What do we know about [company/person]?"
 - "Advance this lead"
+- "Advance [lead] to next stage"
+- "Move this lead to contacted"
 - "Move to contacted"
 
 ## What you need

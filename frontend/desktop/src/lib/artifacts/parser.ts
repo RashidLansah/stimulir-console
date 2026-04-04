@@ -423,11 +423,69 @@ function splitFusedMarkdownSections(lines: string[]): string[] {
   return output;
 }
 
+function stripThinkBlocks(content: string): string {
+  return String(content || '')
+    .replace(/<think\b[^>]*>[\s\S]*?<\/think>/gi, '')
+    .replace(/<think\b[^>]*>[\s\S]*$/gi, '')
+    .replace(/<\/think>/gi, '')
+    .replace(/<think\b[^>]*>/gi, '');
+}
+
+function isExplicitDiffLine(line: string): boolean {
+  const trimmed = String(line || '').trim();
+  return /^(diff --git|index\s|@@\s|---\s|\+\+\+\s)/.test(trimmed);
+}
+
+function isBareDiffLine(line: string): boolean {
+  const trimmed = String(line || '').trim();
+  if (!trimmed) return false;
+  return isExplicitDiffLine(trimmed) || /^[+-](?!\s)/.test(trimmed);
+}
+
+function wrapBareDiffBlocks(lines: string[]): string[] {
+  const wrapped: string[] = [];
+  let index = 0;
+
+  while (index < lines.length) {
+    if (!isBareDiffLine(lines[index])) {
+      wrapped.push(lines[index]);
+      index += 1;
+      continue;
+    }
+
+    const block: string[] = [];
+    let hasExplicitDiffSignal = false;
+    while (index < lines.length && isBareDiffLine(lines[index])) {
+      const line = String(lines[index] || '');
+      if (isExplicitDiffLine(line)) hasExplicitDiffSignal = true;
+      block.push(line);
+      index += 1;
+    }
+
+    if (!hasExplicitDiffSignal && block.length < 2) {
+      wrapped.push(...block);
+      continue;
+    }
+
+    if (wrapped.length > 0 && String(wrapped[wrapped.length - 1] || '').trim() !== '') {
+      wrapped.push('');
+    }
+    wrapped.push('```diff');
+    wrapped.push(...block);
+    wrapped.push('```');
+    if (index < lines.length && String(lines[index] || '').trim() !== '') {
+      wrapped.push('');
+    }
+  }
+
+  return wrapped;
+}
+
 // Render-only markdown normalization.
 // Keeps content mostly intact while repairing a known provider failure mode where
 // an entire markdown table is collapsed onto one line.
 export function normalizeMarkdownForDisplay(content: string): string {
-  const normalized = String(content || '')
+  const normalized = stripThinkBlocks(String(content || ''))
     .replace(/\r\n/g, '\n')
     // Strip orphan tool_intents JSON code fences that leak into visible text
     .replace(/```(?:json)?\s*\n?\s*\{\s*"tool_intents"\s*:[\s\S]*?\}\s*\n?\s*```/gi, '')
@@ -454,7 +512,11 @@ export function normalizeMarkdownForDisplay(content: string): string {
     repaired.push(...expanded);
   }
   return ensureMarkdownBlockSpacing(
-    promoteBareSectionHeadings(splitFusedMarkdownSections(repairMultilineMarkdownTables(injectMissingSeparatorRows(repaired))))
+    wrapBareDiffBlocks(
+      promoteBareSectionHeadings(
+        splitFusedMarkdownSections(repairMultilineMarkdownTables(injectMissingSeparatorRows(repaired)))
+      )
+    )
   )
     .join('\n')
     .replace(/\n{3,}/g, '\n\n')

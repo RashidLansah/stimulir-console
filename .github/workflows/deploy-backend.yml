@@ -64,6 +64,14 @@ jobs:
           aws-region: ${{ env.AWS_REGION }}
           role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
 
+      - name: Log in to GHCR for upstream mirrors
+        if: ${{ secrets.GHCR_READ_TOKEN != '' }}
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ secrets.GHCR_USERNAME != '' && secrets.GHCR_USERNAME || github.repository_owner }}
+          password: ${{ secrets.GHCR_READ_TOKEN }}
+
       - name: Bootstrap Terraform backend (S3 + DynamoDB)
         run: |
           set -euo pipefail
@@ -145,6 +153,54 @@ jobs:
             echo "RELEASE_COMMIT=${GITHUB_SHA}"
           } >> "$GITHUB_ENV"
 
+      - name: Resolve code-runtime release tag
+        run: |
+          set -euo pipefail
+
+          CODE_RUNTIME_VERSION="$(python3 - <<'PY'
+import json
+import re
+import urllib.parse
+import urllib.request
+
+scope = "repository:tosi-n/code-runtime:pull"
+token_url = "https://ghcr.io/token?" + urllib.parse.urlencode({"scope": scope})
+
+with urllib.request.urlopen(token_url, timeout=20) as response:
+    token_payload = json.load(response)
+
+token = token_payload.get("token") or token_payload.get("access_token")
+if not token:
+    raise SystemExit("could not resolve anonymous GHCR token for code-runtime")
+
+request = urllib.request.Request(
+    "https://ghcr.io/v2/tosi-n/code-runtime/tags/list",
+    headers={"Authorization": f"Bearer {token}"},
+)
+with urllib.request.urlopen(request, timeout=20) as response:
+    payload = json.load(response)
+
+pattern = re.compile(r"^(\d+)\.(\d+)\.(\d+)(-ci)?$")
+tags = []
+for raw_tag in payload.get("tags", []):
+    tag = str(raw_tag).strip()
+    match = pattern.fullmatch(tag)
+    if not match:
+        continue
+    major, minor, patch, suffix = match.groups()
+    tags.append((int(major), int(minor), int(patch), 0 if suffix is None else -1, tag))
+
+if not tags:
+    raise SystemExit("could not resolve latest code-runtime tag from GHCR")
+
+tags.sort(reverse=True)
+print(tags[0][4], end="")
+PY
+          )"
+
+          echo "CODE_RUNTIME_RELEASE_VERSION=${CODE_RUNTIME_VERSION}" >> "$GITHUB_ENV"
+          echo "Resolved CODE_RUNTIME_RELEASE_VERSION=${CODE_RUNTIME_VERSION}"
+
       - name: Build and push backend images
         env:
           REGISTRY: ${{ steps.login-ecr.outputs.registry }}
@@ -152,6 +208,7 @@ jobs:
           set -euo pipefail
           REPO_PREFIX="stimulir-${TARGET_ENV}"
           CHOREO_SOURCE_IMAGE="ghcr.io/tosi-n/choreo:0.1.2"
+          CODE_RUNTIME_SOURCE_IMAGE="ghcr.io/tosi-n/code-runtime:${CODE_RUNTIME_RELEASE_VERSION:?}"
 
           image_tag_exists() {
             local service_name="$1"
@@ -219,7 +276,6 @@ jobs:
           build_and_push_multi backend backend/Dockerfile \
             stimulir-api
 
-          build_and_push_one "stimulir-sandbox-agent" . docker/sandbox-agent/Dockerfile
           build_and_push_one "stimulir-agent-auth-service" docker/agent-auth-service docker/agent-auth-service/Dockerfile
 
           # Choreo is a separate upstream image; mirror it into ECR so ECS can pull without GHCR dependencies.
@@ -233,6 +289,16 @@ jobs:
             docker pull --platform linux/amd64 "$CHOREO_SOURCE_IMAGE"
             docker tag "$CHOREO_SOURCE_IMAGE" "$REGISTRY/$REPO_PREFIX/stimulir-choreo:$IMAGE_TAG"
             docker push "$REGISTRY/$REPO_PREFIX/stimulir-choreo:$IMAGE_TAG"
+          fi
+
+          # Code Runtime is published from the standalone repo. Mirror the released GHCR image
+          # into env-specific ECR so ECS can keep using the single immutable `image_tag`.
+          if image_tag_exists "stimulir-code-runtime"; then
+            echo "Skipping $REGISTRY/$REPO_PREFIX/stimulir-code-runtime:$IMAGE_TAG because immutable tag already exists"
+          else
+            docker pull --platform linux/amd64 "$CODE_RUNTIME_SOURCE_IMAGE"
+            docker tag "$CODE_RUNTIME_SOURCE_IMAGE" "$REGISTRY/$REPO_PREFIX/stimulir-code-runtime:$IMAGE_TAG"
+            docker push "$REGISTRY/$REPO_PREFIX/stimulir-code-runtime:$IMAGE_TAG"
           fi
 
           # Browser service: execution engine now uses only the consolidated agent browser image.

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from datetime import datetime
 from typing import Optional
 from uuid import UUID
 
@@ -99,7 +98,7 @@ async def enqueue_linear_sync_for_task_status_change(
     dedupe_key = f"linear:task_status:{task.id}:{prev}:{new_status}:{seq}"
 
     _COMMENT_TEMPLATES = {
-        ("pending", "leased"): "🤖 Stimulir: Developer worker (sandbox agent) has started working on this issue.",
+        ("pending", "leased"): "🤖 Stimulir: Developer worker (code-runtime) has started working on this issue.",
         ("leased", "needs_context"): "👀 Stimulir: Work complete — moved to Human Review. Please review the PR and approve or request changes.",
         ("needs_context", "approved"): "✅ Stimulir: Approved in Stimulir Console. Marking as done.",
         ("leased", "approved"): "✅ Stimulir: Approved in Stimulir Console.",
