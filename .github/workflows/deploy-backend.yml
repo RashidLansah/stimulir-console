@@ -163,46 +163,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          CODE_RUNTIME_VERSION="$(python3 - <<'PY'
-import json
-import re
-import urllib.parse
-import urllib.request
-
-scope = "repository:tosi-n/code-runtime:pull"
-token_url = "https://ghcr.io/token?" + urllib.parse.urlencode({"scope": scope})
-
-with urllib.request.urlopen(token_url, timeout=20) as response:
-    token_payload = json.load(response)
-
-token = token_payload.get("token") or token_payload.get("access_token")
-if not token:
-    raise SystemExit("could not resolve anonymous GHCR token for code-runtime")
-
-request = urllib.request.Request(
-    "https://ghcr.io/v2/tosi-n/code-runtime/tags/list",
-    headers={"Authorization": f"Bearer {token}"},
-)
-with urllib.request.urlopen(request, timeout=20) as response:
-    payload = json.load(response)
-
-pattern = re.compile(r"^(\d+)\.(\d+)\.(\d+)(-ci)?$")
-tags = []
-for raw_tag in payload.get("tags", []):
-    tag = str(raw_tag).strip()
-    match = pattern.fullmatch(tag)
-    if not match:
-        continue
-    major, minor, patch, suffix = match.groups()
-    tags.append((int(major), int(minor), int(patch), 0 if suffix is None else -1, tag))
-
-if not tags:
-    raise SystemExit("could not resolve latest code-runtime tag from GHCR")
-
-tags.sort(reverse=True)
-print(tags[0][4], end="")
-PY
-          )"
+          CODE_RUNTIME_VERSION="$(python3 -c 'import json,re,urllib.parse,urllib.request; scope="repository:tosi-n/code-runtime:pull"; token_payload=json.load(urllib.request.urlopen("https://ghcr.io/token?" + urllib.parse.urlencode({"scope": scope}), timeout=20)); token=token_payload.get("token") or token_payload.get("access_token") or (_ for _ in ()).throw(SystemExit("could not resolve anonymous GHCR token for code-runtime")); payload=json.load(urllib.request.urlopen(urllib.request.Request("https://ghcr.io/v2/tosi-n/code-runtime/tags/list", headers={"Authorization": f"Bearer {token}"}), timeout=20)); pattern=re.compile(r"^(\d+)\.(\d+)\.(\d+)(-ci)?$"); tags=sorted(((int(m.group(1)), int(m.group(2)), int(m.group(3)), 0 if m.group(4) is None else -1, tag) for raw in payload.get("tags", []) for tag in [str(raw).strip()] for m in [pattern.fullmatch(tag)] if m), reverse=True) or (_ for _ in ()).throw(SystemExit("could not resolve latest code-runtime tag from GHCR")); print(tags[0][4], end="")')"
 
           echo "CODE_RUNTIME_RELEASE_VERSION=${CODE_RUNTIME_VERSION}" >> "$GITHUB_ENV"
           echo "Resolved CODE_RUNTIME_RELEASE_VERSION=${CODE_RUNTIME_VERSION}"
