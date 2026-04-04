@@ -4,8 +4,8 @@
  */
 
 import { useState, useCallback, useEffect, useRef } from 'react';
-import { agentChatApi, createChatStream, simpleChatApi, growthSimpleChatApi, financeChatApi, financeActionChatApi, actionChatApi, autoModeApi, browserModeApi, codeModeApi, SimpleChatMessage } from '../api/agent-chat';
-import { capabilitiesApi, mergeRuntimeExtAppCards, toRuntimeExtAppCards, type RuntimeExtAppCard } from '../api/capabilities';
+import { agentChatApi, chatSessionsApi, createChatStream, simpleChatApi, growthSimpleChatApi, financeChatApi, financeActionChatApi, actionChatApi, autoModeApi, browserModeApi, codeModeApi, SimpleChatMessage } from '../api/agent-chat';
+import { capabilitiesApi, mergeRuntimeExtAppCards, toRuntimeExtAppCards, type RuntimeExtAppCard, type SessionCardRecord } from '../api/capabilities';
 import { formatNotionTargetScope, notionToolsApi, type NotionTarget, type OpsDomainTag } from '../api/notion-tools';
 import { buildChatCapabilityScopeFromMetadata } from '../capabilities/scope';
 import type { AutoModeActionProposal, AutoModeResponse, BrowserExecuteResponse, BrowserVncUrlResponse, CodeExecuteResponse } from '../api/agent-chat';
@@ -25,6 +25,7 @@ import type {
 import { parseSessionSummaryResponse } from '../agent-chat/session-summary';
 import { stripArtifactMarkupFromText } from '../artifacts/parser';
 import type { ContextPack } from '../agent-chat/context-pack';
+import { hydrateMessageTranscript } from '../agent-chat/transcript-parts';
 import { GRID_ARTIFACT_MIME } from '../types/grid-artifacts';
 import { emitLocalChatHistoryChanged } from '../agent-chat/history';
 
@@ -69,6 +70,127 @@ export function parseStoredArray<T>(stored: string | null): T[] {
   }
 }
 
+function hasVisibleReasoningPart(parts?: ChatMessage['contentParts']): boolean {
+  return Boolean(
+    (parts || []).some(
+      (part) => part.type === 'reasoning' && String(part.text || '').trim().length > 0
+    )
+  );
+}
+
+function removeAnalysisParts(parts?: ChatMessage['contentParts']): NonNullable<ChatMessage['contentParts']> {
+  return [...(parts || [])].filter((part) => part.type !== 'analysis');
+}
+
+function normalizeAnalysisLine(line: string): string {
+  const collapsed = String(line || '').replace(/\s+/g, ' ').trim();
+  if (!collapsed) return '';
+  return /[.!?]$/.test(collapsed) ? collapsed : `${collapsed}.`;
+}
+
+function appendAnalysisLine(
+  parts: ChatMessage['contentParts'] | undefined,
+  line: string,
+): NonNullable<ChatMessage['contentParts']> {
+  const normalizedLine = normalizeAnalysisLine(line);
+  if (!normalizedLine) return [...(parts || [])];
+  if (hasVisibleReasoningPart(parts)) return removeAnalysisParts(parts);
+
+  const nextParts = [...(parts || [])];
+  const analysisIndex = nextParts.findLastIndex((part) => part.type === 'analysis');
+  if (analysisIndex >= 0) {
+    const existingPart = nextParts[analysisIndex] as { type: 'analysis'; text: string; streaming?: boolean };
+    const lastLine = existingPart.text
+      .split('\n')
+      .map((entry) => entry.trim())
+      .filter(Boolean)
+      .at(-1);
+    if (lastLine === normalizedLine) {
+      return nextParts;
+    }
+    nextParts[analysisIndex] = {
+      ...existingPart,
+      text: existingPart.text ? `${existingPart.text}\n${normalizedLine}` : normalizedLine,
+      streaming: true,
+    };
+    return nextParts;
+  }
+
+  nextParts.push({ type: 'analysis', text: normalizedLine, streaming: true });
+  return nextParts;
+}
+
+function describeAnalysisPhase(phase: string): string {
+  const normalized = String(phase || '').trim().toLowerCase();
+  switch (normalized) {
+    case 'preparing_runtime':
+      return 'Preparing the code runtime and workspace context';
+    case 'analyzing':
+      return 'Understanding the request and gathering relevant context';
+    case 'tooling':
+      return 'Exploring the codebase and collecting evidence';
+    case 'writing':
+      return 'Synthesizing the findings into a response';
+    case 'validating_artifact':
+      return 'Validating the generated artifact';
+    case 'finalizing':
+      return 'Finalizing the response';
+    default:
+      return '';
+  }
+}
+
+function describeAnalysisStatus(label: string, detail?: string): string {
+  const safeLabel = String(label || '').trim();
+  const safeDetail = String(detail || '').trim();
+  if (!safeLabel) return '';
+  if (!safeDetail) return safeLabel;
+  if (safeLabel.toLowerCase() === 'using tool') return safeDetail;
+  if (safeDetail.toLowerCase().includes(safeLabel.toLowerCase())) return safeDetail;
+  return `${safeLabel}: ${safeDetail}`;
+}
+
+function describeAnalysisToolStart(name: string, args?: Record<string, unknown>): string {
+  const safeName = String(name || '').trim() || 'tool';
+  const path = typeof args?.path === 'string' ? args.path : '';
+  const pattern = typeof args?.pattern === 'string' ? args.pattern : '';
+  switch (safeName) {
+    case 'grep_search':
+      return pattern ? `Searching the repo for "${pattern}"` : 'Searching the repo for matching code';
+    case 'read_file':
+      return path ? `Inspecting ${path}` : 'Inspecting a file from the repo';
+    case 'list_dir':
+      return path ? `Listing ${path}` : 'Listing the current directory';
+    case 'glob_search':
+      return pattern ? `Scanning paths matching "${pattern}"` : 'Scanning the repository paths';
+    default:
+      return `Running ${safeName}`;
+  }
+}
+
+function describeAnalysisToolResult(name: string): string {
+  const safeName = String(name || '').trim();
+  if (!safeName) return '';
+  switch (safeName) {
+    case 'grep_search':
+      return 'Reviewing the matching code references';
+    case 'read_file':
+      return 'Reviewing the file contents';
+    case 'list_dir':
+      return 'Reviewing the directory structure';
+    default:
+      return `Reviewing the results from ${safeName}`;
+  }
+}
+
+function describeAnalysisToolError(name: string, error?: string): string {
+  const safeName = String(name || '').trim() || 'tool';
+  const safeError = String(error || '').trim();
+  return safeError
+    ? `${safeName} ran into an issue: ${safeError}`
+    : `${safeName} ran into an issue`;
+}
+
 // Helper to get sessions from local storage
 function getStoredSessions(): StoredSession[] {
   return parseStoredArray<StoredSession>(localStorage.getItem(CHAT_SESSIONS_KEY));
@@ -89,11 +211,7 @@ function saveStoredSessions(sessions: StoredSession[]): boolean {
 // Helper to get messages for a session
 function getStoredMessages(sessionId: string): ChatMessage[] {
   const messages = parseStoredArray<ChatMessage>(localStorage.getItem(`${CHAT_MESSAGES_KEY}_${sessionId}`));
-  // Sanitize: fix messages with literal "undefined" or "null" content
-  return messages.map((m) => ({
-    ...m,
-    content: m.content === 'undefined' || m.content === 'null' ? '' : (m.content || ''),
-  }));
+  return messages.map((message) => hydrateMessageTranscript(message));
 }
 
 // Helper to save messages for a session
@@ -135,6 +253,79 @@ function deleteStoredExtAppCards(sessionId: string) {
   localStorage.removeItem(`${EXT_APP_CARDS_KEY}_${sessionId}`);
 }
 
+export function extractExtAppCardsFromMessages(
+  sessionId: string,
+  messages: ChatMessage[],
+  metadata?: Record<string, unknown> | null,
+): RuntimeExtAppCard[] {
+  const scope = buildChatCapabilityScopeFromMetadata({
+    ...(metadata || {}),
+    sessionId: String((metadata as Record<string, unknown> | undefined)?.sessionId || (metadata as Record<string, unknown> | undefined)?.session_id || sessionId).trim() || sessionId,
+  });
+
+  let restoredCards: RuntimeExtAppCard[] = [];
+  for (const message of messages || []) {
+    for (const tool of message.toolCalls || []) {
+      const output = tool.output;
+      if (!output || typeof output !== 'object') continue;
+      const outputRecord = output as Record<string, any>;
+      const rawCards = Array.isArray(outputRecord._extAppCards)
+        ? outputRecord._extAppCards
+        : Array.isArray(outputRecord.cards)
+          ? outputRecord.cards
+          : [];
+      if (rawCards.length === 0) continue;
+      const invocationId = String(outputRecord._invocationId || outputRecord.invocationId || tool.id || '').trim();
+      const runtimeCards: RuntimeExtAppCard[] = rawCards.map((card: any) => ({
+        ...card,
+        invocationId: String(card?.invocationId || invocationId).trim(),
+        scope: card?.scope || scope,
+      }));
+      restoredCards = mergeRuntimeExtAppCards(restoredCards, runtimeCards);
+    }
+  }
+  return restoredCards;
+}
+
+export function restorePersistentExtAppCards(
+  sessionId: string,
+  messages: ChatMessage[],
+  metadata?: Record<string, unknown> | null,
+): RuntimeExtAppCard[] {
+  const derivedCards = extractExtAppCardsFromMessages(sessionId, messages, metadata);
+  const storedCards = getStoredExtAppCards(sessionId);
+  const merged = mergeRuntimeExtAppCards(derivedCards, storedCards);
+  if (merged.length > 0) {
+    saveStoredExtAppCards(sessionId, merged);
+  }
+  return merged;
+}
+
+export function extractExtAppCardsFromSessionRecords(
+  sessionId: string,
+  records: SessionCardRecord[],
+  metadata?: Record<string, unknown> | null,
+): RuntimeExtAppCard[] {
+  const scope = buildChatCapabilityScopeFromMetadata({
+    ...(metadata || {}),
+    sessionId: String((metadata as Record<string, unknown> | undefined)?.sessionId || (metadata as Record<string, unknown> | undefined)?.session_id || sessionId).trim() || sessionId,
+  });
+
+  let restoredCards: RuntimeExtAppCard[] = [];
+  for (const record of records || []) {
+    const invocationId = String(record?.invocationId || '').trim();
+    if (!invocationId || !Array.isArray(record?.cards)) continue;
+    const runtimeCards = record.cards.map((card) => ({
+      ...card,
+      invocationId,
+      scope,
+      chainId: null,
+    }));
+    restoredCards = mergeRuntimeExtAppCards(restoredCards, runtimeCards);
+  }
+  return restoredCards;
+}
+
 // Helper to get pending actions for a session
 function getStoredPendingActions(sessionId: string): ActionProposal[] {
   return parseStoredArray<ActionProposal>(localStorage.getItem(`${PENDING_ACTIONS_KEY}_${sessionId}`));
@@ -170,6 +361,9 @@ function sanitizeSessionTitle(title: string): string {
     .trim();
 }
 
+const HIDDEN_TOOL_INTENTS_MARKER = '<!--tool_intents_hidden-->';
+const HIDDEN_THINK_MARKER = '<!--think_hidden-->';
+
 function stripHiddenPlanningMarkup(content: string, trimEdges = true): string {
   if (!content) return '';
 
@@ -178,6 +372,7 @@ function stripHiddenPlanningMarkup(content: string, trimEdges = true): string {
     /<tool_intent_schema\b[^>]*>[\s\S]*?<\/tool_intent_schema>/gi,
     /<tool_intents\b[^>]*>[\s\S]*?<\/tool_intents>/gi,
     /<available_capabilities\b[^>]*>[\s\S]*?<\/available_capabilities>/gi,
+    /<think\b[^>]*>[\s\S]*?<\/think>/gi,
     /```(?:json)?\s*\{\s*"tool_intents"\s*:\s*\[[\s\S]*?\]\s*\}\s*```/gi,
     /(?:^|\n)\s*\{\s*"tool_intents"\s*:\s*\[[\s\S]*?\]\s*\}\s*(?=\n|$)/gi,
   ];
@@ -192,13 +387,40 @@ function stripHiddenPlanningMarkup(content: string, trimEdges = true): string {
     '</tool_intents',
     '<available_capabilities',
     '</available_capabilities',
+    '<think',
+    '</think',
   ];
   const lowered = cleaned.toLowerCase();
   const lastLt = lowered.lastIndexOf('<');
   if (lastLt >= 0) {
     const tail = lowered.slice(lastLt);
     if (partialTagCandidates.some((candidate) => candidate.startsWith(tail))) {
-      cleaned = cleaned.slice(0, lastLt);
+      const marker = tail.startsWith('<think') || tail.startsWith('</think')
+        ? trimEdges
+          ? ''
+          : HIDDEN_THINK_MARKER
+        : '';
+      cleaned = `${cleaned.slice(0, lastLt)}${marker}`;
+    }
+  }
+
+  const lastThinkStart = cleaned.toLowerCase().lastIndexOf('<think');
+  const lastThinkClose = cleaned.toLowerCase().lastIndexOf('</think>');
+  if (lastThinkStart >= 0 && lastThinkStart > lastThinkClose) {
+    cleaned = `${cleaned.slice(0, lastThinkStart)}${trimEdges ? '' : HIDDEN_THINK_MARKER}`;
+  }
+
+  const toolIntentBlockStarts = Array.from(
+    cleaned.matchAll(/```(?:json)?\s*\{\s*"tool_intents"\s*:|(?:^|\n)\s*\{\s*"tool_intents"\s*:/gi)
+  );
+  const lastToolIntentStart = toolIntentBlockStarts.at(-1);
+  const lastToolIntentIndex = typeof lastToolIntentStart?.index === 'number' ? lastToolIntentStart.index : -1;
+  if (lastToolIntentIndex >= 0) {
+    const trailing = cleaned.slice(lastToolIntentIndex);
+    const hasClosedFencedBlock = /```(?:json)?\s*\{\s*"tool_intents"\s*:\s*\[[\s\S]*?\]\s*\}\s*```/i.test(trailing);
+    const hasClosedBareBlock = /\{\s*"tool_intents"\s*:\s*\[[\s\S]*?\]\s*\}\s*$/i.test(trailing);
+    if (!hasClosedFencedBlock && !hasClosedBareBlock) {
+      cleaned = `${cleaned.slice(0, lastToolIntentIndex)}${trimEdges ? '' : HIDDEN_TOOL_INTENTS_MARKER}`;
     }
   }
 
@@ -206,7 +428,13 @@ function stripHiddenPlanningMarkup(content: string, trimEdges = true): string {
     .replace(/<\/?tool_intent_schema[^>]*>/gi, '')
     .replace(/<\/?tool_intents[^>]*>/gi, '')
     .replace(/<\/?available_capabilities[^>]*>/gi, '')
+    .replace(/<\/?think[^>]*>/gi, '')
     .replace(/\n{3,}/g, '\n\n');
+
+  if (trimEdges) {
+    cleaned = cleaned.replaceAll(HIDDEN_TOOL_INTENTS_MARKER, '');
+    cleaned = cleaned.replaceAll(HIDDEN_THINK_MARKER, '');
+  }
 
   return trimEdges ? cleaned.trim() : cleaned;
 }
@@ -270,6 +498,15 @@ function slugifyArtifactIdentifier(value: string): string {
 function appendStreamChunk(accumulated: string, incoming: string): string {
   const next = String(incoming || '');
   if (!next) return accumulated;
+  if (accumulated.includes(HIDDEN_TOOL_INTENTS_MARKER)) {
+    const markerIndex = accumulated.indexOf(HIDDEN_TOOL_INTENTS_MARKER);
+    const visiblePrefix = accumulated.slice(0, markerIndex);
+    const closingMatch = next.match(/^[\s\S]*?\]\s*\}\s*```?\s*([\s\S]*)$/i);
+    if (closingMatch) {
+      return stripHiddenPlanningMarkup(visiblePrefix + (closingMatch[1] || ''), false);
+    }
+    return `${visiblePrefix}${HIDDEN_TOOL_INTENTS_MARKER}`;
+  }
   if (!accumulated) return stripHiddenPlanningMarkup(next, false);
   if (next.startsWith(accumulated)) return stripHiddenPlanningMarkup(next, false);
   if (accumulated.endsWith(next)) return stripHiddenPlanningMarkup(accumulated, false);
@@ -600,7 +837,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
   const [error, setError] = useState<string | null>(null);
   const [streamingMessageId, setStreamingMessageId] = useState<string | null>(null);
   const [useSimpleMode, setUseSimpleMode] = useState(true); // Use simple API by default
-  const [useStreaming, setUseStreaming] = useState(() => transport !== 'engineering');
+  const [useStreaming, setUseStreaming] = useState(true);
   const [pendingActions, _setPendingActions] = useState<ActionProposal[]>([]); // Proposed actions awaiting confirmation
   const [extAppCards, _setExtAppCards] = useState<RuntimeExtAppCard[]>([]);
 
@@ -676,9 +913,8 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
       case 'message_start':
         setIsStreaming(true);
         setStreamingMessageId(event.messageId || null);
-        if (event.data.content) {
-          const initialContent = stripHiddenPlanningMarkup(event.data.content);
-          // Add initial assistant message
+        {
+          const initialContent = stripHiddenPlanningMarkup(event.data.content || '');
           const newMessage: ChatMessage = {
             id: event.messageId || `msg-${Date.now()}`,
             sessionId: event.sessionId,
@@ -686,6 +922,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
             content: initialContent,
             status: 'streaming',
             createdAt: event.timestamp,
+            contentParts: initialContent ? [{ type: 'text', text: initialContent, streaming: true }] : [],
           };
           setMessages(prev => [...prev, newMessage]);
           onMessage?.(newMessage);
@@ -693,13 +930,20 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
         break;
 
       case 'message_delta':
-        // Append content to streaming message
         if (event.messageId && event.data.content) {
-          setMessages(prev => prev.map(msg =>
-            msg.id === event.messageId
-              ? { ...msg, content: appendStreamChunk(String(msg.content || ''), String(event.data.content || '')) }
-              : msg
-          ));
+          setMessages(prev => prev.map(msg => {
+            if (msg.id !== event.messageId) return msg;
+            const newContent = appendStreamChunk(String(msg.content || ''), String(event.data.content || ''));
+            // Also update contentParts — append to last text part or create one
+            const parts = [...(msg.contentParts || [])];
+            const lastPart = parts[parts.length - 1];
+            if (lastPart && lastPart.type === 'text') {
+              parts[parts.length - 1] = { ...lastPart, text: newContent, streaming: true };
+            } else {
+              parts.push({ type: 'text', text: String(event.data.content || ''), streaming: true });
+            }
+            return { ...msg, content: newContent, contentParts: parts };
+          }));
         }
         break;
 
@@ -707,18 +951,213 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
         setIsStreaming(false);
         setStreamingMessageId(null);
         if (event.messageId) {
+          const completedAtMs = event.timestamp ? Date.parse(event.timestamp) : Date.now();
+          setMessages(prev => prev.map(msg => {
+            if (msg.id !== event.messageId) return msg;
+            const sanitizedContent = stripHiddenPlanningMarkup(String(msg.content || ''));
+            // Mark all streaming parts as complete
+            const parts = (msg.contentParts || []).map(p =>
+              p.type === 'text'
+                ? { ...p, text: sanitizedContent, streaming: false }
+                : ('streaming' in p ? { ...p, streaming: false } : p)
+            );
+            return {
+              ...msg,
+              content: sanitizedContent,
+              status: 'complete' as MessageStatus,
+              completedAt: event.timestamp,
+              thinkingDurationMs:
+                msg.thinkingStartedAt
+                  ? Math.max(0, completedAtMs - Date.parse(msg.thinkingStartedAt))
+                  : msg.thinkingDurationMs,
+              contentParts: parts,
+            };
+          }));
+        }
+        break;
+
+      case 'runtime_selected': {
+        const runtimeLabel = String(event.runtime_label || event.data?.runtime_label || '').trim();
+        const runtimeLane = String(event.runtime_lane || event.data?.runtime_lane || '').trim();
+        if (event.messageId && (runtimeLabel || runtimeLane)) {
           setMessages(prev => prev.map(msg =>
             msg.id === event.messageId
-              ? { ...msg, status: 'complete' as MessageStatus, completedAt: event.timestamp }
+              ? {
+                  ...msg,
+                  runtimeLabel: runtimeLabel || msg.runtimeLabel,
+                  runtimeLane: runtimeLane || msg.runtimeLane,
+                }
               : msg
           ));
+        }
+        break;
+      }
+
+      case 'skill_matched':
+      case 'skill_activated': {
+        const skillName = String(event.skill_name || event.skill_id || '').trim();
+        if (event.messageId && skillName) {
+          setMessages(prev => prev.map(msg =>
+            msg.id === event.messageId
+              ? {
+                  ...msg,
+                  skillName,
+                }
+              : msg
+          ));
+        }
+        break;
+      }
+
+      case 'reasoning_start':
+        // Wait for actual reasoning deltas before rendering a reasoning block.
+        break;
+
+      case 'reasoning_delta':
+        if (event.messageId && (event.data?.reasoning || event.reasoning)) {
+          setMessages(prev => prev.map(msg => {
+            if (msg.id !== event.messageId) return msg;
+            const delta = String(event.data?.reasoning || event.reasoning || '');
+            const reasoning = (msg.reasoning || '') + delta;
+            // Update contentParts — append to last reasoning part
+            const parts = removeAnalysisParts(msg.contentParts || []);
+            const lastReasoning = parts.findLastIndex(p => p.type === 'reasoning');
+            if (lastReasoning >= 0) {
+              const rp = parts[lastReasoning] as { type: 'reasoning'; text: string; streaming?: boolean };
+              parts[lastReasoning] = { ...rp, text: rp.text + delta };
+            } else {
+              parts.push({ type: 'reasoning', text: delta, streaming: true });
+            }
+            return { ...msg, reasoning, contentParts: parts };
+          }));
+        }
+        break;
+
+      case 'reasoning_done':
+        if (event.messageId) {
+          setMessages(prev => prev.map(msg => {
+            if (msg.id !== event.messageId) return msg;
+            const parts = (msg.contentParts || [])
+              .filter((part) => !(part.type === 'reasoning' && !String(part.text || '').trim()))
+              .map((p) => (p.type === 'reasoning' ? { ...p, streaming: false } : p));
+            return { ...msg, contentParts: parts };
+          }));
+        }
+        break;
+
+      case 'tool_call_start':
+        if (event.messageId && event.data?.toolCall) {
+          const nowIso = new Date().toISOString();
+          setMessages(prev => prev.map(msg => {
+            if (msg.id !== event.messageId) return msg;
+            const tc = event.data.toolCall!;
+            const toolCalls = [...(msg.toolCalls || [])];
+            const existingIdx = toolCalls.findIndex(t => t.id === tc.id);
+            if (existingIdx >= 0) {
+              toolCalls[existingIdx] = tc;
+            } else {
+              toolCalls.push(tc);
+            }
+            // Add to contentParts
+            const parts = appendAnalysisLine(
+              [...(msg.contentParts || [])],
+              describeAnalysisToolStart(tc.name, tc.arguments || {}),
+            );
+            parts.push({
+              type: 'tool_call',
+              toolCallId: tc.id,
+              name: tc.name,
+              args: tc.arguments || {},
+              status: tc.status || 'running',
+            });
+            return {
+              ...msg,
+              toolCalls,
+              contentParts: parts,
+              thinkingStartedAt: msg.thinkingStartedAt || nowIso,
+            };
+          }));
+        }
+        break;
+
+      case 'tool_call_result':
+        if (event.messageId && event.data?.toolCall) {
+          const nowIso = new Date().toISOString();
+          setMessages(prev => prev.map(msg => {
+            if (msg.id !== event.messageId) return msg;
+            const tc = event.data.toolCall!;
+            const toolCalls = [...(msg.toolCalls || [])];
+            const existingIdx = toolCalls.findIndex(t => t.id === tc.id);
+            if (existingIdx >= 0) {
+              toolCalls[existingIdx] = tc;
+            } else {
+              toolCalls.push(tc);
+            }
+            // Update contentParts — find matching tool_call part and update
+            const parts = appendAnalysisLine(
+              (msg.contentParts || []).map(p =>
+              p.type === 'tool_call' && p.toolCallId === tc.id
+                ? { ...p, status: tc.status || 'completed', result: tc.output, error: tc.error }
+                : p
+              ),
+              describeAnalysisToolResult(tc.name),
+            );
+            return {
+              ...msg,
+              toolCalls,
+              contentParts: parts,
+              thinkingStartedAt: msg.thinkingStartedAt || nowIso,
+            };
+          }));
+        }
+        break;
+
+      case 'file_change':
+        if (event.messageId && event.data.path) {
+          setMessages(prev => prev.map(msg => {
+            if (msg.id !== event.messageId) return msg;
+            const parts = [...(msg.contentParts || [])];
+            parts.push({
+              type: 'file_ref',
+              path: String(event.data.path || ''),
+              action: String(event.data.action || 'modify'),
+              diff: event.data.diff,
+            });
+            return { ...msg, contentParts: parts };
+          }));
+        }
+        break;
+
+      case 'status_update':
+        if (event.messageId) {
+          const nowIso = new Date().toISOString();
+          setMessages(prev => prev.map(msg => {
+            if (msg.id !== event.messageId) return msg;
+            const parts = appendAnalysisLine(
+              [...(msg.contentParts || [])],
+              describeAnalysisStatus(
+                String(event.data.label || ''),
+                typeof event.data.detail === 'string' ? event.data.detail : undefined,
+              ),
+            );
+            parts.push({
+              type: 'status',
+              label: String(event.data.label || ''),
+              detail: event.data.detail,
+            });
+            return {
+              ...msg,
+              contentParts: parts,
+              thinkingStartedAt: msg.thinkingStartedAt || nowIso,
+            };
+          }));
         }
         break;
 
       case 'tool_start':
       case 'tool_progress':
       case 'tool_complete':
-        // Update tool calls on the message
+        // Legacy tool events (non-interleaved path)
         if (event.messageId && event.data.toolCall) {
           setMessages(prev => prev.map(msg => {
             if (msg.id !== event.messageId) return msg;
@@ -906,7 +1345,11 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
         setSession(localSession);
         setMessages(storedMessages);
         // Restore ext-app cards synchronously to avoid flash of empty state
-        const restoredCards = getStoredExtAppCards(sessionId);
+        const restoredCards = restorePersistentExtAppCards(
+          sessionId,
+          storedMessages,
+          (storedSession.metadata || {}) as Record<string, unknown>,
+        );
         if (restoredCards.length > 0) {
           _setExtAppCards(restoredCards);
         }
@@ -924,15 +1367,70 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
         setIsConnected(true);
         onSessionChange?.(localSession);
         setIsLoading(false);
+        void (async () => {
+          try {
+            const persistedSession = await chatSessionsApi.getByKey(sessionId);
+            const hydratedMessages = (persistedSession.messages || []).map((message) => hydrateMessageTranscript(message));
+            const mergedMetadata = {
+              ...((storedSession.metadata || {}) as Record<string, unknown>),
+              ...((persistedSession.context?.metadata || {}) as Record<string, unknown>),
+            };
+            const mergedSession: ChatSession = {
+              ...persistedSession,
+              context: {
+                ...(persistedSession.context || {}),
+                metadata: mergedMetadata,
+              },
+              messages: hydratedMessages,
+            };
+            if (sessionRef.current?.id !== sessionId) return;
+            sessionRef.current = mergedSession;
+            setSession(mergedSession);
+            setMessages(hydratedMessages);
+            conversationRef.current = hydratedMessages.map((m) => ({
+              role: m.role as 'user' | 'assistant' | 'system',
+              content: m.content,
+            }));
+            const backendCards = restorePersistentExtAppCards(
+              sessionId,
+              hydratedMessages,
+              mergedMetadata,
+            );
+            _setExtAppCards(backendCards);
+            saveConversationToStorage(sessionId, hydratedMessages, {
+              title: mergedSession.title,
+              summary: String(mergedMetadata.summary || ''),
+            });
+            onSessionChange?.(mergedSession);
+          } catch (error) {
+            console.debug('[useAgentChat] Backend session rehydrate unavailable', error);
+          }
+        })();
         return;
       }
     }
 
     try {
-      const loadedSession = await agentChatApi.sessions.get(sessionId);
-      sessionRef.current = loadedSession;
-      setSession(loadedSession);
-      setMessages(loadedSession.messages || []);
+      let loadedSession: ChatSession;
+      try {
+        loadedSession = await chatSessionsApi.getByKey(sessionId);
+      } catch {
+        loadedSession = await agentChatApi.sessions.get(sessionId);
+      }
+      const hydratedMessages = (loadedSession.messages || []).map((message) => hydrateMessageTranscript(message));
+      const hydratedSession: ChatSession = {
+        ...loadedSession,
+        messages: hydratedMessages,
+      };
+      sessionRef.current = hydratedSession;
+      setSession(hydratedSession);
+      setMessages(hydratedMessages);
+      const restoredCards = restorePersistentExtAppCards(
+        sessionId,
+        hydratedMessages,
+        (loadedSession.context?.metadata || {}) as Record<string, unknown>,
+      );
+      _setExtAppCards(restoredCards);
       pinnedAttachmentsHashRef.current = null;
       systemPreambleHashRef.current = null;
 
@@ -1342,7 +1840,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
       let accumulatedReasoning = '';
       let currentPhase = '';
       let currentActivityLabel = '';
-      let activeSkillLabel = '';
+      let transientSkillActivityLabel: string | null = null;
       let latestStreamTraceId = '';
       let latestStreamErrorMessage = '';
       let streamingArtifact: {
@@ -1977,17 +2475,42 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
       } else if (useStreaming) {
         // Use streaming API (no attachments)
         try {
+          const isSkillPreflightPhase = (value: string): boolean => {
+            const normalized = String(value || '').trim().toLowerCase();
+            return normalized === 'analyzing' || normalized === 'preparing_runtime';
+          };
+
+          const setStreamingActivity = (nextActivity: string): void => {
+            const label = String(nextActivity || '').trim();
+            if (!label) return;
+            const changed = currentActivityLabel !== label;
+            if (changed) currentActivityLabel = label;
+            const nowIso = new Date().toISOString();
+            setMessages(prev => prev.map(msg =>
+              msg.id === assistantMsgId
+                ? {
+                    ...msg,
+                    activity: label,
+                    activityStartedAt: changed ? nowIso : (msg.activityStartedAt || nowIso),
+                  }
+                : msg
+            ));
+          };
+
+          const releaseTransientSkillActivity = (): void => {
+            transientSkillActivityLabel = null;
+          };
+
           const streamStartIso = new Date().toISOString();
-          currentActivityLabel = 'Reasoning';
           // -- Typed chunk tracking (StreamChunker protocol) --
           let activeChunkId: string | null = null;
           setMessages(prev => prev.map(msg =>
             msg.id === assistantMsgId
               ? {
                   ...msg,
-                  activity: currentActivityLabel,
-                  activityStartedAt: streamStartIso,
-                  thinkingStartedAt: msg.thinkingStartedAt || streamStartIso,
+                  activity: undefined,
+                  activityStartedAt: undefined,
+                  thinkingStartedAt: msg.thinkingStartedAt,
                 }
               : msg
           ));
@@ -2022,6 +2545,18 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                       : c
                   );
                 }
+                const parts = [...(msg.contentParts || [])];
+                const lastPart = parts[parts.length - 1];
+                if (lastPart && lastPart.type === 'text') {
+                  parts[parts.length - 1] = {
+                    ...lastPart,
+                    text: appendStreamChunk(String(lastPart.text || ''), chunkText),
+                    streaming: true,
+                  };
+                } else if (chunkText) {
+                  parts.push({ type: 'text', text: chunkText, streaming: true });
+                }
+                updated.contentParts = parts;
                 return updated as typeof msg;
               }));
             },
@@ -2074,6 +2609,19 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                     activity: undefined,
                     activityStartedAt: undefined,
                     completedAt,
+                    contentParts: (() => {
+                      const nextParts = (msg.contentParts || [])
+                        .filter((part) => !(part.type === 'reasoning' && !String(part.text || '').trim()))
+                        .map((part) =>
+                          part.type === 'text'
+                            ? { ...part, streaming: false }
+                            : ('streaming' in part ? { ...part, streaming: false } : part)
+                        );
+                      if (!nextParts.some((part) => part.type === 'text') && finalRenderedContent.trim()) {
+                        nextParts.push({ type: 'text', text: finalRenderedContent, streaming: false });
+                      }
+                      return nextParts;
+                    })(),
                   };
                   completedAssistantMessage = updated;
                   return updated;
@@ -2180,13 +2728,14 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
             // onEvent
             (event: Record<string, any>) => {
               const eventType = String(event.type || '').trim();
+              const eventData = event.data && typeof event.data === 'object' ? event.data : {};
               const phaseText = String(event.phase || '').trim();
               if (eventType === 'error' || eventType === 'artifact_error') {
-                latestStreamTraceId = String(event.trace_id || '').trim();
-                latestStreamErrorMessage = String(event.error || '').trim();
+                latestStreamTraceId = String(event.trace_id || eventData.trace_id || '').trim();
+                latestStreamErrorMessage = String(event.error || eventData.error || '').trim();
               }
-              const toolCallId = String(event.tool_call_id || event.toolCall?.id || '').trim();
-              const toolCallName = String(event.tool_name || event.toolCall?.name || 'tool').trim() || 'tool';
+              const toolCallId = String(event.tool_call_id || eventData.tool_call_id || event.toolCall?.id || '').trim();
+              const toolCallName = String(event.tool_name || eventData.tool_name || event.toolCall?.name || 'tool').trim() || 'tool';
               const formatPhase = (value: string): string => {
                 if (!value) return '';
                 const normalized = value.trim().toLowerCase();
@@ -2230,22 +2779,61 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                   } else {
                     existing.push(updated);
                   }
+                  const parts = [...(msg.contentParts || [])];
+                  const partIndex = parts.findIndex(
+                    (part) => part.type === 'tool_call' && part.toolCallId === toolCallId
+                  );
+                  const basePart = {
+                    type: 'tool_call' as const,
+                    toolCallId,
+                    name: toolCallName,
+                    args: updated.arguments || {},
+                    status,
+                    result: updated.output,
+                    error: updated.error,
+                  };
+                  if (partIndex >= 0) {
+                    parts[partIndex] = {
+                      ...parts[partIndex],
+                      ...basePart,
+                    };
+                  } else {
+                    parts.push(basePart);
+                  }
                   return {
                     ...msg,
                     toolCalls: existing,
+                    contentParts: parts,
                   };
                 }));
               };
 
-              if (eventType === 'skill_activated') {
+              if (eventType === 'skill_matched' || eventType === 'skill_activated') {
                 const skillName = String(event.skill_name || event.skill_id || '').trim();
                 if (skillName) {
-                  activeSkillLabel = skillName;
-                  currentActivityLabel = skillName;
-                  const nowIso = new Date().toISOString();
                   setMessages(prev => prev.map(msg =>
                     msg.id === assistantMsgId
-                      ? { ...msg, activity: skillName, activityStartedAt: nowIso }
+                      ? { ...msg, skillName }
+                      : msg
+                  ));
+                  if (!currentPhase || isSkillPreflightPhase(currentPhase)) {
+                    transientSkillActivityLabel = skillName;
+                    setStreamingActivity(skillName);
+                  }
+                }
+              }
+
+              if (eventType === 'runtime_selected') {
+                const runtimeLabel = String(event.runtime_label || event.data?.runtime_label || '').trim();
+                const runtimeLane = String(event.runtime_lane || event.data?.runtime_lane || '').trim();
+                if (runtimeLabel || runtimeLane) {
+                  setMessages(prev => prev.map(msg =>
+                    msg.id === assistantMsgId
+                      ? {
+                          ...msg,
+                          runtimeLabel: runtimeLabel || msg.runtimeLabel,
+                          runtimeLane: runtimeLane || msg.runtimeLane,
+                        }
                       : msg
                   ));
                 }
@@ -2277,18 +2865,35 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
               }
 
               if (eventType === 'phase') {
-                currentPhase = phaseText || currentPhase;
+                currentPhase = phaseText || String(eventData.phase || '') || currentPhase;
+                const nowIso = new Date().toISOString();
+                if (transientSkillActivityLabel && isSkillPreflightPhase(currentPhase)) {
+                  setStreamingActivity(transientSkillActivityLabel);
+                  const analysisLine = describeAnalysisPhase(currentPhase);
+                  if (analysisLine) {
+                    setMessages(prev => prev.map(msg =>
+                      msg.id === assistantMsgId
+                        ? {
+                            ...msg,
+                            contentParts: appendAnalysisLine(msg.contentParts || [], analysisLine),
+                            thinkingStartedAt: msg.thinkingStartedAt || nowIso,
+                          }
+                        : msg
+                    ));
+                  }
+                  return;
+                }
+                releaseTransientSkillActivity();
                 const phaseLabel = formatPhase(currentPhase);
-                if (phaseLabel) {
-                  const changed = currentActivityLabel !== phaseLabel;
-                  if (changed) currentActivityLabel = phaseLabel;
-                  const nowIso = new Date().toISOString();
+                if (phaseLabel) setStreamingActivity(phaseLabel);
+                const analysisLine = describeAnalysisPhase(currentPhase);
+                if (analysisLine) {
                   setMessages(prev => prev.map(msg =>
                     msg.id === assistantMsgId
                       ? {
                           ...msg,
-                          activity: phaseLabel,
-                          activityStartedAt: changed ? nowIso : (msg.activityStartedAt || nowIso),
+                          contentParts: appendAnalysisLine(msg.contentParts || [], analysisLine),
+                          thinkingStartedAt: msg.thinkingStartedAt || nowIso,
                         }
                       : msg
                   ));
@@ -2304,34 +2909,45 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                   streamingArtifact = null;
                   setMessages(prev => prev.map(msg =>
                     msg.id === assistantMsgId
-                      ? { ...msg, content: completedContent }
+                      ? {
+                          ...msg,
+                          content: completedContent,
+                          contentParts: (() => {
+                            const nextParts = [...(msg.contentParts || [])];
+                            const textPartIndex = nextParts.findIndex((part) => part.type === 'text');
+                            if (textPartIndex >= 0) {
+                              nextParts[textPartIndex] = {
+                                ...nextParts[textPartIndex],
+                                type: 'text',
+                                text: completedContent,
+                                streaming: false,
+                              };
+                            } else {
+                              nextParts.push({ type: 'text', text: completedContent, streaming: false });
+                            }
+                            return nextParts;
+                          })(),
+                        }
                       : msg
                   ));
                 }
               }
 
               if (eventType === 'reasoning_start' && !accumulatedReasoning) {
-                const nowIso = new Date().toISOString();
-                currentActivityLabel = 'Reasoning';
-                setMessages(prev => prev.map(msg =>
-                  msg.id === assistantMsgId
-                    ? {
-                        ...msg,
-                        thinkingStartedAt: msg.thinkingStartedAt || nowIso,
-                        activity: currentActivityLabel,
-                        activityStartedAt: msg.activityStartedAt || nowIso,
-                      }
-                    : msg
-                ));
+                // Do not render an empty reasoning block/timer until we have
+                // actual reasoning text. Some providers emit reasoning_start
+                // without any subsequent reasoning tokens.
+                releaseTransientSkillActivity();
               }
 
               if (eventType === 'reasoning_delta') {
-                const reasoningDelta = String(event.reasoning || event.content || '');
+                const reasoningDelta = String(event.reasoning || event.content || eventData.reasoning || eventData.content || '');
                 if (!reasoningDelta) return;
                 // Preserve provider-emitted whitespace/newlines so tokenized reasoning
                 // does not collapse into unreadable text in the ThinkingBlock.
                 if (!accumulatedReasoning && !reasoningDelta.trim()) return;
                 const nowIso = new Date().toISOString();
+                releaseTransientSkillActivity();
                 if (currentActivityLabel !== 'Reasoning') {
                   currentActivityLabel = 'Reasoning';
                 }
@@ -2344,32 +2960,81 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                         thinkingStartedAt: msg.thinkingStartedAt || nowIso,
                         activity: currentActivityLabel,
                         activityStartedAt: msg.activityStartedAt || nowIso,
+                        contentParts: (() => {
+                          const parts = removeAnalysisParts(msg.contentParts || []);
+                          const lastReasoning = parts.findLastIndex((part) => part.type === 'reasoning');
+                          if (lastReasoning >= 0) {
+                            const reasoningPart = parts[lastReasoning] as { type: 'reasoning'; text: string; streaming?: boolean };
+                            parts[lastReasoning] = {
+                              ...reasoningPart,
+                              text: appendStreamChunk(String(reasoningPart.text || ''), reasoningDelta),
+                              streaming: true,
+                            };
+                          } else {
+                            parts.push({ type: 'reasoning', text: reasoningDelta, streaming: true });
+                          }
+                          return parts;
+                        })(),
                       }
                     : msg
                 ));
               }
 
+              if (eventType === 'reasoning_done') {
+                setMessages(prev => prev.map(msg => {
+                  if (msg.id !== assistantMsgId) return msg;
+                  const nextParts = (msg.contentParts || [])
+                    .filter((part) => !(part.type === 'reasoning' && !String(part.text || '').trim()))
+                    .map((part) =>
+                      part.type === 'reasoning' ? { ...part, streaming: false } : part
+                    );
+                  return { ...msg, contentParts: nextParts };
+                }));
+              }
+
               if (eventType === 'tool_call_start') {
                 nonTextOutputSeen = true;
+                releaseTransientSkillActivity();
                 const nextActivity = `Using Tool: ${toolCallName}`;
-                const changed = currentActivityLabel !== nextActivity;
-                if (changed) currentActivityLabel = nextActivity;
+                setStreamingActivity(nextActivity);
                 const nowIso = new Date().toISOString();
+                const toolArgs =
+                  (event.arguments && typeof event.arguments === 'object')
+                    ? event.arguments
+                    : (eventData.arguments && typeof eventData.arguments === 'object')
+                      ? eventData.arguments
+                      : {};
                 setMessages(prev => prev.map(msg =>
                   msg.id === assistantMsgId
                     ? {
                         ...msg,
-                        activity: nextActivity,
-                        activityStartedAt: changed ? nowIso : (msg.activityStartedAt || nowIso),
+                        contentParts: appendAnalysisLine(
+                          msg.contentParts || [],
+                          describeAnalysisToolStart(toolCallName, toolArgs as Record<string, unknown>),
+                        ),
+                        thinkingStartedAt: msg.thinkingStartedAt || nowIso,
                       }
                     : msg
                 ));
                 upsertToolCall('running', {
-                  arguments: (event.arguments && typeof event.arguments === 'object') ? event.arguments : {},
+                  arguments: toolArgs,
                 });
               } else if (eventType === 'tool_call_result') {
                 nonTextOutputSeen = true;
-                const toolResultPayload = (event.result ?? event.output ?? null) as Record<string, any> | null;
+                const nowIso = new Date().toISOString();
+                const toolResultPayload = (event.result ?? event.output ?? eventData.result ?? eventData.output ?? null) as Record<string, any> | null;
+                setMessages(prev => prev.map(msg =>
+                  msg.id === assistantMsgId
+                    ? {
+                        ...msg,
+                        contentParts: appendAnalysisLine(
+                          msg.contentParts || [],
+                          describeAnalysisToolResult(toolCallName),
+                        ),
+                        thinkingStartedAt: msg.thinkingStartedAt || nowIso,
+                      }
+                    : msg
+                ));
                 upsertToolCall('completed', {
                   output: toolResultPayload,
                 });
@@ -2413,9 +3078,51 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                   });
                 }
               } else if (eventType === 'tool_call_error') {
+                const toolError = String(event.error || eventData.error || 'Tool call failed');
+                const nowIso = new Date().toISOString();
+                setMessages(prev => prev.map(msg =>
+                  msg.id === assistantMsgId
+                    ? {
+                        ...msg,
+                        contentParts: appendAnalysisLine(
+                          msg.contentParts || [],
+                          describeAnalysisToolError(toolCallName, toolError),
+                        ),
+                        thinkingStartedAt: msg.thinkingStartedAt || nowIso,
+                      }
+                    : msg
+                ));
                 upsertToolCall('error', {
-                  error: String(event.error || 'Tool call failed'),
+                  error: toolError,
                 });
+              }
+
+              if (eventType === 'status_update') {
+                nonTextOutputSeen = true;
+                releaseTransientSkillActivity();
+                const label = String(event.label || eventData.label || '').trim();
+                const detail = String(event.detail || eventData.detail || '').trim();
+                const nowIso = new Date().toISOString();
+                if (label) {
+                  setStreamingActivity(label);
+                  setMessages(prev => prev.map(msg => {
+                    if (msg.id !== assistantMsgId) return msg;
+                    const nextParts = appendAnalysisLine(
+                      [...(msg.contentParts || [])],
+                      describeAnalysisStatus(label, detail || undefined),
+                    );
+                    nextParts.push({
+                      type: 'status',
+                      label,
+                      detail: detail || undefined,
+                    });
+                    return {
+                      ...msg,
+                      contentParts: nextParts,
+                      thinkingStartedAt: msg.thinkingStartedAt || nowIso,
+                    };
+                  }));
+                }
               }
 
               // Handle ext-app cards delivered as a separate SSE event
@@ -2436,6 +3143,33 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                 }));
                 if (incomingCards.length > 0) {
                   setExtAppCards((prev) => mergeRuntimeExtAppCards(prev, incomingCards));
+                  setMessages(prev => prev.map(msg => {
+                    if (msg.id !== assistantMsgId) return msg;
+                    const nextParts = (msg.contentParts || []).map((part) => {
+                      if (part.type !== 'tool_call') return part;
+                      const existingResult =
+                        typeof part.result === 'object' && part.result
+                          ? (part.result as Record<string, unknown>)
+                          : {};
+                      const partInvocationId = String(
+                        existingResult._invocationId || existingResult.invocationId || ''
+                      ).trim();
+                      const matchesTool =
+                        (toolCallId && part.toolCallId === toolCallId)
+                        || partInvocationId === extInvocationId
+                        || String(part.toolCallId || '').includes(extInvocationId);
+                      if (!matchesTool) return part;
+                      return {
+                        ...part,
+                        result: {
+                          ...existingResult,
+                          _extAppCards: event.cards,
+                          _invocationId: extInvocationId,
+                        },
+                      };
+                    });
+                    return { ...msg, contentParts: nextParts };
+                  }));
                   // Embed into the matching tool call output for persistence across refreshes
                   if (toolCallId) {
                     upsertToolCall('completed', {
@@ -2467,6 +3201,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
 
               if (eventType === 'artifact_complete' && event.artifact?.content) {
                 nonTextOutputSeen = true;
+                releaseTransientSkillActivity();
                 const artifact = {
                   ...(event.artifact || {}),
                   content: String(event.artifact?.content || streamingArtifact?.content || ''),
@@ -2478,37 +3213,21 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                 );
                 trailingContentAfterArtifact = '';
                 artifactStreamStarted = false;
-                const nextActivity = 'Finalizing';
-                const changed = currentActivityLabel !== nextActivity;
-                if (changed) currentActivityLabel = nextActivity;
-                const nowIso = new Date().toISOString();
                 setMessages(prev => prev.map(msg =>
                   msg.id === assistantMsgId
                     ? {
                         ...msg,
                         content: accumulatedContent,
-                        activity: nextActivity,
-                        activityStartedAt: changed ? nowIso : (msg.activityStartedAt || nowIso),
                       }
                     : msg
                 ));
+                setStreamingActivity('Finalizing');
                 streamingArtifact = null;
               } else if (eventType === 'artifact_start') {
                 nonTextOutputSeen = true;
+                releaseTransientSkillActivity();
                 artifactStreamStarted = true;
-                const nextActivity = 'Generating Artifact';
-                const changed = currentActivityLabel !== nextActivity;
-                if (changed) currentActivityLabel = nextActivity;
-                const nowIso = new Date().toISOString();
-                setMessages(prev => prev.map(msg =>
-                  msg.id === assistantMsgId
-                    ? {
-                        ...msg,
-                        activity: nextActivity,
-                        activityStartedAt: changed ? nowIso : (msg.activityStartedAt || nowIso),
-                      }
-                    : msg
-                ));
+                setStreamingActivity('Generating Artifact');
                 streamingArtifact = {
                   id: event.artifact?.id,
                   identifier: event.artifact?.identifier || event.artifact?.id,
@@ -2549,6 +3268,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                 ));
               } else if (eventType === 'agent_input_request') {
                 awaitingAgentInput = true;
+                releaseTransientSkillActivity();
                 const note = String(event.message || event.content || 'Agent requested additional input.');
                 const nowIso = new Date().toISOString();
                 setMessages(prev => prev.map(msg =>
@@ -2563,15 +3283,8 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                 ));
               } else if (eventType === 'agent_input_resolved') {
                 awaitingAgentInput = false;
-                setMessages(prev => prev.map(msg =>
-                  msg.id === assistantMsgId
-                    ? {
-                        ...msg,
-                        activity: 'Resuming',
-                        activityStartedAt: new Date().toISOString(),
-                      }
-                    : msg
-                ));
+                releaseTransientSkillActivity();
+                setStreamingActivity('Resuming');
               }
 
               const eventToolCall: ToolCall | undefined =
@@ -2599,14 +3312,15 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                   content: event.content,
                   toolCall: eventToolCall,
                   error: event.error,
+                  detail: event.detail,
                   artifact: event.artifact,
                   error_code: event.error_code,
                   trace_id: event.trace_id,
                   provider: event.provider,
                   model: event.model,
                   quality_failures: event.quality_failures,
-                  reasoning: event.reasoning,
-                  phase: event.phase,
+                  reasoning: event.reasoning || eventData.reasoning,
+                  phase: event.phase || eventData.phase,
                   request_id: event.request_id,
                   chat_session_id: event.chat_session_id,
                   task_id: event.task_id,
@@ -2801,7 +3515,11 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
   // Restore ext-app cards and pending actions when session changes
   useEffect(() => {
     if (session?.id) {
-      const restoredCards = getStoredExtAppCards(session.id);
+      const restoredCards = restorePersistentExtAppCards(
+        session.id,
+        messages.length > 0 ? messages : (session.messages || []),
+        (session.context?.metadata || {}) as Record<string, unknown>,
+      );
       const restoredActions = getStoredPendingActions(session.id);
       // Use the raw setters to avoid re-persisting what we just loaded
       _setExtAppCards(restoredCards);
@@ -2811,6 +3529,28 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
       _setPendingActions([]);
     }
   }, [session?.id]);
+
+  useEffect(() => {
+    if (!session?.id) return;
+    let cancelled = false;
+    const sessionId = session.id;
+    const metadata = (session.context?.metadata || {}) as Record<string, unknown>;
+
+    void capabilitiesApi.getSessionCards(sessionId)
+      .then(({ records }) => {
+        if (cancelled || !Array.isArray(records) || records.length === 0) return;
+        const runtimeCards = extractExtAppCardsFromSessionRecords(sessionId, records, metadata);
+        if (runtimeCards.length === 0) return;
+        setExtAppCards((prev) => mergeRuntimeExtAppCards(prev, runtimeCards));
+      })
+      .catch(() => {
+        // Best-effort rehydration. Missing server state should not block chat.
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [session?.id, setExtAppCards]);
 
   useEffect(() => {
     pendingActionsRef.current = pendingActions;

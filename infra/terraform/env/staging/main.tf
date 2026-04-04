@@ -26,7 +26,7 @@ locals {
   downloads_domain                = "downloads.${var.root_domain}"
   service_discovery_namespace     = trimspace(var.service_discovery_namespace) != "" ? trimspace(var.service_discovery_namespace) : "${var.environment}.stimulir.internal"
   api_internal_url                = "http://stimulir-api.${local.service_discovery_namespace}:8000"
-  sandbox_agent_internal_url      = "http://stimulir-sandbox-agent.${local.service_discovery_namespace}:2468"
+  code_runtime_internal_url       = "http://stimulir-code-runtime.${local.service_discovery_namespace}:2468"
   choreo_internal_url             = "http://stimulir-choreo.${local.service_discovery_namespace}:8080"
   execution_engine_internal_host  = "stimulir-execution-engine.${local.service_discovery_namespace}"
   execution_engine_internal_url   = "http://${local.execution_engine_internal_host}"
@@ -44,7 +44,7 @@ locals {
     "stimulir-worker-bookkeeper",
     "stimulir-worker-growth",
     "stimulir-scheduler",
-    "stimulir-sandbox-agent",
+    "stimulir-code-runtime",
     "stimulir-choreo",
     "stimulir-growth-browser-service",
     "stimulir-agent-browser-service",
@@ -91,10 +91,16 @@ locals {
     PLAID_SYNC_SCHEDULER_ENABLED                  = var.enable_plaid_sync_scheduler ? "true" : "false"
     TRUELAYER_CONSENT_REMINDER_ENABLED            = var.enable_truelayer_consent_reminder ? "true" : "false"
     ENGINEERING_OPS_ENABLED                       = "true"
+    CODE_RUNTIME_DEFAULT_AGENT                    = "opencode"
+    CODE_RUNTIME_DEFAULT_MODEL                    = "hybrie-token-factory/moonshotai/Kimi-K2.5"
+    CODE_RUNTIME_DEFAULT_PERMISSION_MODE          = "bypass"
+    CODE_RUNTIME_DEFAULT_AGENT_MODE               = "build"
+    CODE_RUNTIME_TIMEOUT_SECONDS                  = "90"
     MEMORY_PROJECTION_DISPATCHER_ENABLED          = "true"
     FINANCE_MEMORY_SCHEDULER_ENABLED              = "true"
     HYBRIE_MEMORY_URL                             = ""
-    SANDBOX_AGENT_BASE_URL                        = local.sandbox_agent_internal_url
+    CODE_RUNTIME_BASE_URL                         = local.code_runtime_internal_url
+    CODE_RUNTIME_USE_REST_API                     = "true"
     HYBRIE_API_URL                                = local.hybrie_internal_url
     HYBRIE_ENDPOINT                               = local.hybrie_internal_url
     GROWTH_BROWSER_SERVICE_URL                    = local.execution_engine_browser_url
@@ -191,17 +197,17 @@ locals {
         NOTIFICATION_DISPATCHER_ENABLED = "true"
       })
     }
-    "stimulir-sandbox-agent" = {
-      image         = "${try(module.ecr.repository_urls["stimulir-sandbox-agent"], "")}:${var.image_tag}"
+    "stimulir-code-runtime" = {
+      image         = "${try(module.ecr.repository_urls["stimulir-code-runtime"], "")}:${var.image_tag}"
       cpu           = 1024
       memory        = 2048
       port          = 2468
-      desired_count = var.sandbox_agent_desired_count
+      desired_count = var.code_runtime_desired_count
       environment = merge(local.runtime_env_base, {
         APP_ROLE = "api"
       })
       secrets = {
-        SANDBOX_AGENT_API_KEY = "${try(module.secrets_manager.secret_arns["backend/notification"], "")}:SANDBOX_AGENT_API_KEY::"
+        CODE_RUNTIME_API_KEY = "${try(module.secrets_manager.secret_arns["backend/notification"], "")}:CODE_RUNTIME_API_KEY::"
       }
     }
     "stimulir-execution-engine" = {
@@ -790,9 +796,9 @@ resource "aws_security_group_rule" "ecs_to_ecs_browser_service" {
   source_security_group_id = module.ecs.service_security_group_id
 }
 
-resource "aws_security_group_rule" "ecs_to_ecs_sandbox_agent" {
+resource "aws_security_group_rule" "ecs_to_ecs_code_runtime" {
   type                     = "ingress"
-  description              = "Allow ECS tasks to reach sandbox-agent (2468)"
+  description              = "Allow ECS tasks to reach code-runtime (2468)"
   from_port                = 2468
   to_port                  = 2468
   protocol                 = "tcp"

@@ -1,6 +1,4 @@
 from __future__ import annotations
-
-import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -10,10 +8,10 @@ import httpx
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
 from app.models.finance_oauth import FinanceOAuthConnection
 from app.models.integration import ConnectionStatus
-from app.services.business_oauth_secrets import get_secret_payload
-from app.services.integration_crypto import decrypt_secret
+from app.services.finance_integrations.token_reader import get_connection_token_payload
 
 STRIPE_API_BASE = "https://api.stripe.com/v1"
 
@@ -62,9 +60,16 @@ class StripeBalanceSnapshot:
 
 
 class BusinessStripeClient:
-    def __init__(self, *, access_token: str, connected_account_id: str | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        access_token: str,
+        connected_account_id: str | None = None,
+        use_connected_account_header: bool = False,
+    ) -> None:
         self._access_token = access_token
         self._connected_account_id = connected_account_id
+        self._use_connected_account_header = use_connected_account_header
 
     async def list_recent_charges(
         self,
@@ -201,10 +206,13 @@ class BusinessStripeClient:
 
     @property
     def _headers(self) -> dict[str, str]:
-        return {
+        headers = {
             "Authorization": f"Bearer {self._access_token}",
             "Accept": "application/json",
         }
+        if self._use_connected_account_header and self._connected_account_id:
+            headers["Stripe-Account"] = self._connected_account_id
+        return headers
 
 
 async def get_business_stripe_client(
@@ -224,30 +232,27 @@ async def get_business_stripe_client(
     if connection is None:
         raise StripeDataClientError("Stripe is not connected for this business", status_code=400)
 
-    # Try encrypted-in-DB first (new path)
-    if connection.token_data_encrypted:
-        try:
-            payload = json.loads(decrypt_secret(connection.token_data_encrypted))
-        except Exception:
-            raise StripeDataClientError("Failed to decrypt Stripe token data", status_code=500)
-    # Backward compatibility: fall back to AWS Secrets Manager
-    elif connection.secret_name:
-        payload = get_secret_payload(secret_name=connection.secret_name)
-    else:
-        raise StripeDataClientError("Stripe connection is missing token data", status_code=400)
-
-    access_token = str(payload.get("access_token") or "").strip()
-    if not access_token:
-        raise StripeDataClientError("Stripe connection is missing an access token", status_code=400)
-
+    payload = get_connection_token_payload(connection)
     connected_account_id = (
         str(payload.get("stripe_user_id") or "").strip()
         or str(connection.external_account_id or "").strip()
         or None
     )
+    access_token = str(payload.get("access_token") or "").strip()
+    use_connected_account_header = False
+    if not access_token:
+        access_token = (
+            str(settings.STRIPE_API_KEY or "").strip()
+            or str(settings.STRIPE_CONNECT_SECRET_API_KEY or "").strip()
+        )
+        use_connected_account_header = bool(access_token and connected_account_id)
+    if not access_token:
+        raise StripeDataClientError("Stripe connection is missing an access token", status_code=400)
+
     return BusinessStripeClient(
         access_token=access_token,
         connected_account_id=connected_account_id,
+        use_connected_account_header=use_connected_account_header,
     )
 
 

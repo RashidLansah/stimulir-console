@@ -17,6 +17,7 @@ Agent-Ping integration API.
 """
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, UploadFile, File, Form, Request
 from fastapi.responses import RedirectResponse
+from starlette.responses import Response
 from typing import Any, Dict, Optional
 import logging
 import os
@@ -245,6 +246,49 @@ class SlackInstallationOut(BaseModel):
     ownership_scope: str = "workspace"
     user_id: Optional[str] = None
     connected_by_email: Optional[str] = None
+
+
+@router.post("/channels/slack/events")
+async def proxy_slack_events(request: Request):
+    """Proxy Slack event subscriptions to the execution engine.
+
+    This allows a single ngrok tunnel on the backend port to handle
+    both API requests and Slack events. In production, Slack events
+    go directly to the execution engine.
+    """
+    import httpx
+
+    body = await request.body()
+    content_type = request.headers.get("content-type", "application/json")
+
+    # Handle Slack URL verification challenge
+    if content_type == "application/json":
+        try:
+            payload = await request.json()
+            if payload.get("type") == "url_verification":
+                return {"challenge": payload.get("challenge", "")}
+        except Exception:
+            pass
+
+    # Forward to execution engine
+    execution_engine_url = str(
+        getattr(settings, "EXECUTION_ENGINE_BASE_URL", "") or "http://execution-engine:8091"
+    ).rstrip("/")
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.post(
+                f"{execution_engine_url}/v1/channels/slack/events",
+                content=body,
+                headers={
+                    "content-type": content_type,
+                    "x-slack-signature": request.headers.get("x-slack-signature", ""),
+                    "x-slack-request-timestamp": request.headers.get("x-slack-request-timestamp", ""),
+                },
+            )
+        return Response(content=resp.content, status_code=resp.status_code, media_type=resp.headers.get("content-type"))
+    except Exception as exc:
+        logger.error("Failed to proxy Slack event to execution engine: %s", exc)
+        return {"ok": False, "error": str(exc)[:200]}
 
 
 @router.post("/commands/slack")

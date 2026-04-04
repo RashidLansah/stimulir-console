@@ -1,0 +1,19 @@
+{
+  "id": "finance_task_status",
+  "name": "Finance Task Status",
+  "domain": "finance_ops",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "task status", "what's pending", "my tasks", "finance activity",
+    "what needs attention", "overview of tasks", "finance overview",
+    "what's in progress", "blocked tasks", "failed tasks",
+    "approval queue", "month end status", "close status",
+    "whats pending", "task progress", "show me the queue",
+    "finance pipeline", "approvals status"
+  ],
+  "output_format": "inline_widget",
+  "requires_data": ["workspace_tasks", "live_finance_snapshot"],
+  "widget_type": "application/vnd.stimulir.widget+html",
+  "inline": true,
+  "max_widget_chars": 2000
+}

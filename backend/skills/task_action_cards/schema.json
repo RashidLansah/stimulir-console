@@ -4,7 +4,8 @@
   "domain": "finance_ops",
   "version": "1.0.0",
   "trigger_patterns": [
-    "approve", "reject", "delete task", "batch approve",
+    "approve", "reject", "review", "review task", "show details", "details for",
+    "delete task", "batch approve",
     "approve all", "reject all", "yes", "do it", "go ahead"
   ],
   "output_format": "tool_intents",

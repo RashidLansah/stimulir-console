@@ -2052,6 +2052,18 @@ export async function updateEngineeringIntegration(params: {
   );
 }
 
+export async function disconnectEngineeringIntegration(params: {
+  businessProfileId: string;
+  provider: EngineeringIntegrationProvider;
+}): Promise<EngineeringIntegrationConfig> {
+  return authFetch(
+    `/api/v1/engineering-integrations/${encodeURIComponent(params.businessProfileId)}/${encodeURIComponent(params.provider)}`,
+    {
+      method: 'DELETE',
+    }
+  );
+}
+
 export async function validateEngineeringIntegration(params: {
   businessProfileId: string;
   provider: EngineeringIntegrationProvider;

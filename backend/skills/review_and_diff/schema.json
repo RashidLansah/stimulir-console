@@ -1,0 +1,16 @@
+{
+  "id": "review_and_diff",
+  "name": "Review And Diff",
+  "domain": "engineering_workspace",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "review this diff",
+    "do a code review",
+    "compare these changes",
+    "explain the diff",
+    "find the risky part"
+  ],
+  "output_format": "prose",
+  "requires_data": [],
+  "inline": false
+}

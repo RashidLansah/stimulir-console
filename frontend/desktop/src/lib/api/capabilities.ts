@@ -19,7 +19,11 @@ export type ExtAppCardType =
   | 'task_detail_edit'
   | 'batch_approval_summary'
   | 'sync_status'
-  | 'worker_dispatch_progress';
+  | 'worker_dispatch_progress'
+  | 'engineering_integration_summary'
+  | 'engineering_pull_request_summary'
+  | 'engineering_linear_issue_summary'
+  | 'growth_lead_summary';
 export type ExtAppCardStatus =
   | 'pending'
   | 'active'

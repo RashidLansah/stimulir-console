@@ -2,8 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
-import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 from uuid import UUID
 
 import httpx
@@ -13,10 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.models.engineering_ops import EngineeringIntegrationConfig
-from app.services.github_app import get_installation_token
 from app.services.integration_crypto import decrypt_secret, has_configured_key
-from app.services.sandbox_agent_service import sandbox_agent_service
-
 logger = logging.getLogger(__name__)
 
 
@@ -83,10 +79,6 @@ async def bootstrap_engineering_ops_mcp_files(
     for r in rows:
         if not r.enabled:
             continue
-        # GitHub can be configured via App installation id (no stored token required).
-        if r.provider == "github_mcp" and isinstance(r.config, dict) and r.config.get("installation_id"):
-            enabled.append(r)
-            continue
         if r.token_encrypted:
             enabled.append(r)
     if not enabled:
@@ -95,21 +87,10 @@ async def bootstrap_engineering_ops_mcp_files(
     servers: Dict[str, Any] = {}
     for row in enabled:
         token: Optional[str] = None
-
-        # GitHub App path: derive a short-lived installation token from the app credentials.
-        if row.provider == "github_mcp" and isinstance(row.config, dict) and row.config.get("installation_id"):
-            try:
-                tok = await get_installation_token(installation_id=str(row.config.get("installation_id")))
-                token = str(tok.get("token") or "").strip() or None
-            except Exception:
-                token = None
-
-        # Token path (PAT / Linear API key / Notion token).
-        if not token:
-            try:
-                token = decrypt_secret(row.token_encrypted)
-            except Exception:
-                continue
+        try:
+            token = decrypt_secret(row.token_encrypted)
+        except Exception:
+            continue
 
         if row.provider == "github_mcp":
             servers["github"] = {
@@ -146,8 +127,8 @@ async def bootstrap_engineering_ops_mcp_files(
     )
 
     # Prefer filesystem API over "run python3" prompts.
-    base_url = (getattr(settings, "SANDBOX_AGENT_BASE_URL", "") or "").strip().rstrip("/")
-    token = (getattr(settings, "SANDBOX_AGENT_API_KEY", "") or "").strip()
+    base_url = (getattr(settings, "CODE_RUNTIME_BASE_URL", "") or "").strip().rstrip("/")
+    token = (getattr(settings, "CODE_RUNTIME_API_KEY", "") or "").strip()
     if not base_url:
         return
     headers = {}

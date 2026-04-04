@@ -1,0 +1,279 @@
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from typing import Any, Dict, Iterable, Optional, cast
+
+from app.services.coding_runtime_contract import ChatMode, CodingIntent
+
+
+_REPO_ANALYSIS_PATTERNS = (
+    re.compile(r"\b(read|inspect|analy[sz]e|trace|debug|walk\s+through|explain)\b.*\b(repo|repository|codebase|code|source|pipeline|component|file|files)\b", re.IGNORECASE),
+    re.compile(r"\b(by file|code path|root cause by file|trace .* code path|read the .* pipeline)\b", re.IGNORECASE),
+    re.compile(r"\b(fix|patch|implement|refactor|edit|modify)\b.*\b(bug|issue|component|file|tests?|typecheck|pipeline|renderer|hook)\b", re.IGNORECASE),
+    re.compile(r"\b(run|execute)\b.*\b(test|tests|typecheck|lint|pytest|vitest|tsc)\b", re.IGNORECASE),
+)
+
+_DIRECT_CODING_TERMS = {
+    "repo",
+    "repository",
+    "codebase",
+    "code path",
+    "source file",
+    "source files",
+    "patch this",
+    "fix this bug",
+    "run tests",
+    "typecheck",
+    "trace the pipeline",
+    "explain by file",
+    "read the context studio chat pipeline",
+}
+
+_FILE_PATH_HINT_PATTERN = re.compile(
+    r"(^|[\s`'\"/(])[\w./-]+\.(md|tsx|ts|js|jsx|py|rs|go|json|ya?ml|toml|css|html)\b",
+    re.IGNORECASE,
+)
+
+_CONNECTOR_PATTERNS = (
+    re.compile(r"\b(mcp|connector|integration|github|linear|notion|slack|jira)\b", re.IGNORECASE),
+    re.compile(r"\b(connect|use|query|read|sync|inspect)\b.*\b(github|linear|notion|jira|slack)\b", re.IGNORECASE),
+)
+
+_GIT_DELIVERY_PATTERNS = (
+    re.compile(r"\b(commit|push|branch|pr|pull request|publish|ship|release)\b", re.IGNORECASE),
+    re.compile(r"\b(diff|review|compare)\b.*\b(commit|branch|pr|pull request)\b", re.IGNORECASE),
+)
+
+_WORKSPACE_GIT_ACTION_PATTERNS = (
+    re.compile(r"\b(commit|push|stage|stash|rebase|amend)\b", re.IGNORECASE),
+    re.compile(r"\b(open|create|raise)\b.*\b(pr|pull request|branch)\b", re.IGNORECASE),
+    re.compile(r"\b(show|prepare)\b.*\b(diff|commit|pr|pull request)\b", re.IGNORECASE),
+)
+
+_TEST_VERIFY_PATTERNS = (
+    re.compile(r"\b(run|execute|fix)\b.*\b(test|tests|pytest|vitest|typecheck|lint|tsc)\b", re.IGNORECASE),
+    re.compile(r"\b(test|tests|verify|verification|regression)\b", re.IGNORECASE),
+)
+
+_REFACTOR_PATTERNS = (
+    re.compile(r"\brefactor\b", re.IGNORECASE),
+    re.compile(r"\b(clean up|cleanup|simplify|reshape|restructure)\b.*\b(code|component|module|hook|service)\b", re.IGNORECASE),
+)
+
+_REVIEW_PATTERNS = (
+    re.compile(r"\b(review|diff|compare)\b", re.IGNORECASE),
+    re.compile(r"\b(root cause by file|explain by file|trace .* code path)\b", re.IGNORECASE),
+)
+
+_IMPLEMENTATION_PATTERNS = (
+    re.compile(r"\b(implement|build|add|wire|integrate|patch|fix)\b", re.IGNORECASE),
+    re.compile(r"\b(create|update)\b.*\b(component|hook|service|endpoint|route|test)\b", re.IGNORECASE),
+)
+
+_ROOT_CAUSE_PATTERNS = (
+    re.compile(r"\b(root cause|debug|diagnose|trace|why\b|inspect|analy[sz]e|walk through)\b", re.IGNORECASE),
+    re.compile(r"\b(read|explain)\b.*\b(file|files|pipeline|renderer|hook|service|code path)\b", re.IGNORECASE),
+)
+
+_REPO_ORIENTATION_PATTERNS = (
+    re.compile(r"\b(repo|repository|codebase|workspace|project)\b", re.IGNORECASE),
+    re.compile(r"\b(show|inspect|list|orient)\b.*\b(root|top[- ]level|directories|structure)\b", re.IGNORECASE),
+)
+
+_WORKSPACE_SKILLS_DIR = Path(__file__).resolve().parent.parent.parent / "skills"
+
+_DEFAULT_WORKSPACE_CODING_PROMPT_PACKS: dict[CodingIntent, str] = {
+    "repo_orientation": (
+        "- Start by orienting yourself in the repository before drawing conclusions.\n"
+        "- Identify the relevant top-level directories, entry points, and code owners implied by structure.\n"
+        "- Summarize the concrete files and folders that matter first, then drill into implementation details.\n"
+        "- Prefer commands and file references that establish the repo shape quickly."
+    ),
+    "root_cause_analysis": (
+        "- Trace the execution path that explains the bug or behavior.\n"
+        "- Identify the exact file, symbol, branch, or state transition that causes the issue.\n"
+        "- Distinguish confirmed evidence from inference.\n"
+        "- End with the smallest credible fix or next inspection step."
+    ),
+    "implementation": (
+        "- Implement the requested change with minimal scope and repo-native conventions.\n"
+        "- Prefer the smallest coherent edit set over speculative refactors.\n"
+        "- Call out any prerequisite files, types, or tests that must move with the implementation.\n"
+        "- Verify the change with the narrowest relevant command set."
+    ),
+    "refactor": (
+        "- Improve structure while preserving behavior.\n"
+        "- Separate cleanup from functional change; do not smuggle in product behavior changes.\n"
+        "- Explain what duplication, coupling, or complexity is being reduced.\n"
+        "- Verify no behavioral regression with focused checks."
+    ),
+    "test_and_verify": (
+        "- Focus on reproducing, testing, and verification quality.\n"
+        "- Run the most targeted tests, typechecks, or lint commands first.\n"
+        "- Report what passed, what failed, and what remains unverified.\n"
+        "- If a test cannot be run, say exactly why."
+    ),
+    "review_and_diff": (
+        "- Review with a code-review mindset: bugs, regressions, missing tests, and risky assumptions first.\n"
+        "- Ground comments in specific files and code paths.\n"
+        "- Keep summaries secondary to findings.\n"
+        "- If there are no findings, say so explicitly and mention residual risk."
+    ),
+    "git_delivery": (
+        "- Treat delivery tasks as repo change management work.\n"
+        "- Keep track of branch, diff scope, and verification before describing readiness.\n"
+        "- Prefer intentional commits and clearly scoped change summaries.\n"
+        "- If the request references a Linear issue key like `STM-12`, derive branch and PR naming from that key.\n"
+        "- Prefer branch names like `stm-12-short-slug`; do not invent agent-prefixed branches such as `codex/...` unless explicitly requested.\n"
+        "- Keep the issue key in the PR title/body so Linear tracking remains intact.\n"
+        "- Flag anything that is not ready to ship."
+    ),
+    "connector_use": (
+        "- Use connected MCPs, integrations, or external tools only when they materially help the coding task.\n"
+        "- Be explicit about which connector data was consulted and why.\n"
+        "- Do not replace repo inspection with connector summaries when the answer depends on local code.\n"
+        "- Preserve workspace context while bringing external evidence in."
+    ),
+}
+
+
+def looks_like_engineering_workspace_prompt(user_message: str) -> bool:
+    text = str(user_message or "").strip()
+    if not text:
+        return False
+
+    normalized = re.sub(r"\s+", " ", text.lower())
+    if any(term in normalized for term in _DIRECT_CODING_TERMS):
+        return True
+
+    if any(pattern.search(text) for pattern in _REPO_ANALYSIS_PATTERNS):
+        return True
+
+    has_file_hint = bool(_FILE_PATH_HINT_PATTERN.search(text))
+    has_connector = any(pattern.search(text) for pattern in _CONNECTOR_PATTERNS)
+    has_git_delivery = any(pattern.search(text) for pattern in _GIT_DELIVERY_PATTERNS)
+    has_workspace_git_action = any(pattern.search(text) for pattern in _WORKSPACE_GIT_ACTION_PATTERNS)
+    has_implementation = any(pattern.search(text) for pattern in _IMPLEMENTATION_PATTERNS)
+    has_test_verify = any(pattern.search(text) for pattern in _TEST_VERIFY_PATTERNS)
+    has_review = any(pattern.search(text) for pattern in _REVIEW_PATTERNS)
+
+    if has_workspace_git_action:
+        return True
+    if has_file_hint and (has_implementation or has_git_delivery or has_test_verify or has_review):
+        return True
+    if has_git_delivery and (has_implementation or has_file_hint or has_test_verify):
+        return True
+    if has_connector and (has_implementation or has_git_delivery or has_file_hint):
+        return True
+
+    return False
+
+
+def resolve_engineering_chat_mode(
+    user_message: str,
+    *,
+    explicit_mode: Optional[str] = None,
+) -> ChatMode:
+    raw_mode = str(explicit_mode or "").strip().lower()
+    if raw_mode in {"ops", "workspace"}:
+        return cast(ChatMode, raw_mode)
+    if looks_like_engineering_workspace_prompt(user_message):
+        return "workspace"
+    return "ops"
+
+
+def infer_engineering_coding_intent(user_message: str) -> CodingIntent:
+    text = str(user_message or "").strip()
+    if not text:
+        return "repo_orientation"
+    if any(pattern.search(text) for pattern in _GIT_DELIVERY_PATTERNS):
+        return "git_delivery"
+    if any(pattern.search(text) for pattern in _TEST_VERIFY_PATTERNS):
+        return "test_and_verify"
+    if any(pattern.search(text) for pattern in _REFACTOR_PATTERNS):
+        return "refactor"
+    if any(pattern.search(text) for pattern in _IMPLEMENTATION_PATTERNS):
+        return "implementation"
+    if any(pattern.search(text) for pattern in _REVIEW_PATTERNS):
+        return "review_and_diff"
+    if any(pattern.search(text) for pattern in _REPO_ORIENTATION_PATTERNS):
+        return "repo_orientation"
+    if any(pattern.search(text) for pattern in _ROOT_CAUSE_PATTERNS):
+        return "root_cause_analysis"
+    if any(pattern.search(text) for pattern in _CONNECTOR_PATTERNS):
+        return "connector_use"
+    return "root_cause_analysis"
+
+
+def _load_workspace_prompt_pack(intent: CodingIntent) -> str:
+    skill_md_path = _WORKSPACE_SKILLS_DIR / intent / "SKILL.md"
+    if skill_md_path.exists():
+        text = skill_md_path.read_text(encoding="utf-8").strip()
+        if text:
+            return text
+    return _DEFAULT_WORKSPACE_CODING_PROMPT_PACKS[intent]
+
+
+def build_workspace_coding_prompt_pack(coding_intent: CodingIntent | None) -> str:
+    resolved_intent: CodingIntent = coding_intent or "root_cause_analysis"
+    if resolved_intent not in _DEFAULT_WORKSPACE_CODING_PROMPT_PACKS:
+        resolved_intent = "root_cause_analysis"
+    body = _load_workspace_prompt_pack(resolved_intent)
+    return f"<workspace_prompt_pack name=\"{resolved_intent}\">\n{body}\n</workspace_prompt_pack>"
+
+
+def resolve_workspace_root(context: Dict[str, Any] | None = None) -> Path:
+    ctx = context or {}
+    raw = str(ctx.get("sandbox_workspace_path") or "").strip()
+    if raw:
+        return Path(raw).expanduser()
+    return Path(__file__).resolve().parents[3]
+
+
+def build_workspace_runtime_identity_block(
+    *,
+    context: Dict[str, Any] | None = None,
+) -> str:
+    workspace_root = resolve_workspace_root(context)
+    repo_root = workspace_root
+    skills_dir = repo_root / "backend" / "skills"
+    alt_skills_dir = repo_root / ".claude" / "skills"
+    chat_history_dir = repo_root / ".code-runtime" / "web-chat"
+
+    skill_paths: list[str] = []
+    for path in (skills_dir, alt_skills_dir):
+        if path.exists():
+            skill_paths.append(str(path))
+
+    chat_history_line = (
+        f"- If chat run history exists at `{chat_history_dir}`, you may inspect it for prior agent context.\n"
+        if chat_history_dir.exists()
+        else "- Rely on the supplied session transcript as the primary chat history source.\n"
+    )
+
+    scan_lines = _format_scan_lines(skill_paths)
+
+    return (
+        "<workspace_runtime_identity>\n"
+        "You are operating in workspace mode for an engineering repo/code task.\n"
+        "- Treat this as a repository, filesystem, debugging, or implementation request; do NOT answer as an engineering overview bot.\n"
+        f"- Workspace root: `{repo_root}`\n"
+        f"{scan_lines}"
+        "- Use the available coding/runtime tools exposed by the workspace runtime.\n"
+        "- Use connected MCP/apps/integrations when they are surfaced to the runtime; do not invent tools that are not exposed.\n"
+        f"{chat_history_line}"
+        "- If the runtime exposes delegation/session tools such as `sessions_spawn`, use them for bounded side investigations; otherwise continue in the current session.\n"
+        "- Ground answers in concrete files, code paths, commands, diffs, and verification steps.\n"
+        "- Do not pivot to GitHub/Linear ops summaries unless the user explicitly asks for them.\n"
+        "</workspace_runtime_identity>"
+    )
+
+
+def _format_scan_lines(skill_paths: Iterable[str]) -> str:
+    entries = [f"`{path}`" for path in skill_paths if path]
+    if not entries:
+        return "- No local skill directories were detected in the workspace root; rely on exposed runtime tools instead.\n"
+    if len(entries) == 1:
+        return f"- Scan the local skill directory when it is useful: {entries[0]}\n"
+    return f"- Scan the local skill directories when they are useful: {', '.join(entries)}\n"

@@ -37,6 +37,7 @@ export interface BusinessProfile {
   approval_workflows: {
     threshold?: number;
     requires_approval?: boolean;
+    requires_mfa?: boolean;
     approvers?: string[];
     auto_approve_categories?: string[];
   };

@@ -53,19 +53,37 @@ export interface SimpleChatResponse {
   quality_failures?: string[] | null;
 }
 
-function formatStrictErrorPayload(payload: Record<string, any>): string {
-  const message = String(payload?.error || 'Unknown error');
-  const code = String(payload?.error_code || '').trim();
-  const traceId = String(payload?.trace_id || '').trim();
-  const failures = Array.isArray(payload?.quality_failures)
-    ? payload.quality_failures.map((v: any) => String(v)).filter(Boolean)
+export function formatStrictErrorPayload(payload: Record<string, any>): string {
+  const nested = payload?.data && typeof payload.data === 'object' ? payload.data : {};
+  const message = String(payload?.error || nested?.error || 'Unknown error');
+  const code = String(payload?.error_code || nested?.error_code || '').trim();
+  const traceId = String(payload?.trace_id || nested?.trace_id || '').trim();
+  const failuresSource = Array.isArray(payload?.quality_failures)
+    ? payload.quality_failures
+    : Array.isArray(nested?.quality_failures)
+    ? nested.quality_failures
     : [];
+  const failures = failuresSource.map((v: any) => String(v)).filter(Boolean);
 
   const lines = [message];
   if (code) lines.push(`code: ${code}`);
   if (traceId) lines.push(`trace: ${traceId}`);
   if (failures.length > 0) lines.push(`quality: ${failures.join(', ')}`);
   return lines.join('\n');
+}
+
+function extractStreamText(data: Record<string, any>): string {
+  const nested = data?.data && typeof data.data === 'object' ? data.data : {};
+  const topLevel = typeof data.content === 'string' ? data.content : typeof data.delta === 'string' ? data.delta : '';
+  if (topLevel) return topLevel;
+  if (typeof nested.content === 'string') return nested.content;
+  if (typeof nested.delta === 'string') return nested.delta;
+  return '';
+}
+
+function extractStreamContentKind(data: Record<string, any>): string {
+  const nested = data?.data && typeof data.data === 'object' ? data.data : {};
+  return String(data.content_kind || nested.content_kind || '');
 }
 
 type SseDispatchResult = 'continue' | 'done' | 'error';
@@ -245,9 +263,10 @@ export const simpleChatApi = {
               ? { ...(parsed as Record<string, any>), type: eventName }
               : parsed;
 
-          if ((data.type === 'content' || data.type === 'message_delta') && (data.content || data.delta)) {
-            const text = data.content || data.delta || '';
-            if (data.content_kind === 'reasoning') {
+          if (data.type === 'content' || data.type === 'message_delta' || data.type === 'item.delta') {
+            const text = extractStreamText(data);
+            if (!text) return 'continue';
+            if (extractStreamContentKind(data) === 'reasoning') {
               onEvent?.({ type: 'reasoning_delta', reasoning: text });
               return 'continue';
             }
@@ -394,9 +413,10 @@ export const growthSimpleChatApi = {
             eventName && (!parsed || typeof parsed !== 'object' || !String((parsed as Record<string, any>).type || '').trim())
               ? { ...(parsed as Record<string, any>), type: eventName }
               : parsed;
-          if ((data.type === 'content' || data.type === 'message_delta') && (data.content || data.delta)) {
-            const text = data.content || data.delta || '';
-            if (data.content_kind === 'reasoning') {
+          if (data.type === 'content' || data.type === 'message_delta' || data.type === 'item.delta') {
+            const text = extractStreamText(data);
+            if (!text) return 'continue';
+            if (extractStreamContentKind(data) === 'reasoning') {
               onEvent?.({ type: 'reasoning_delta', reasoning: text });
               return 'continue';
             }
@@ -489,6 +509,16 @@ export const financeChatApi = {
 // =============================================================================
 
 export const chatSessionsApi = {
+  /**
+   * Load a persisted Context Studio session by the external chat session key.
+   * This is the durable trace-backed restore path for simple-mode local sessions.
+   */
+  getByKey: async (sessionKey: string): Promise<ChatSession> => {
+    const encoded = encodeURIComponent(sessionKey);
+    const res = await apiClient.get(`/api/v1/chat-sessions/by-key/${encoded}`);
+    return res.data;
+  },
+
   /**
    * List all chat sessions for the current user
    */

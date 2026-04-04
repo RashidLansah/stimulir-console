@@ -1,0 +1,16 @@
+{
+  "id": "root_cause_analysis",
+  "name": "Root Cause Analysis",
+  "domain": "engineering_workspace",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "root cause by file",
+    "trace this code path",
+    "debug this issue",
+    "why is this happening",
+    "read the pipeline and explain"
+  ],
+  "output_format": "prose",
+  "requires_data": [],
+  "inline": false
+}

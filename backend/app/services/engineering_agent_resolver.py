@@ -1,12 +1,12 @@
 """
 Engineering Agent Resolver
 
-Resolves which sandbox agent to use for an engineering task.
+Resolves which coding agent to use for an engineering task.
 
 Priority cascade:
 1. Task-level override  (task.extracted_data.agent_preference)
 2. Business-level override  (business_settings.ai_workspace_overrides.engineering_agent)
-3. Platform default  (settings.SANDBOX_AGENT_DEFAULT_AGENT)
+3. Platform default  (settings.CODE_RUNTIME_DEFAULT_AGENT)
 """
 from __future__ import annotations
 
@@ -26,8 +26,8 @@ logger = logging.getLogger(__name__)
 SUPPORTED_AGENTS = {"opencode", "claude", "codex"}
 DEFAULT_AGENT = "opencode"
 
-# Maps agent name → sandbox-agent naming convention
-# API keys are configured on the sandbox-agent server via env vars
+# Maps agent name → code-runtime naming convention
+# API keys are configured on the code-runtime server via env vars
 # (ANTHROPIC_API_KEY, OPENAI_API_KEY), not in Stimulir.
 AGENT_DISPLAY_NAMES = {
     "opencode": "OpenCode",
@@ -38,7 +38,7 @@ AGENT_DISPLAY_NAMES = {
 
 def _normalize_agent(value: Any) -> Optional[str]:
     raw = str(value or "").strip().lower()
-    # Normalize aliases to sandbox-agent naming
+    # Normalize aliases to code-runtime naming
     if raw == "claude-code":
         raw = "claude"
     if raw in SUPPORTED_AGENTS:
@@ -77,7 +77,7 @@ def resolve_agent_from_settings(business_settings: Optional[BusinessSettings]) -
 
 
 def resolve_platform_default() -> str:
-    return _normalize_agent(getattr(settings, "SANDBOX_AGENT_DEFAULT_AGENT", None)) or DEFAULT_AGENT
+    return _normalize_agent(getattr(settings, "CODE_RUNTIME_DEFAULT_AGENT", None)) or DEFAULT_AGENT
 
 
 async def resolve_agent_for_task(

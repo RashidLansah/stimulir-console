@@ -1,0 +1,18 @@
+{
+  "id": "engineering_linear_sync",
+  "name": "Engineering Linear Sync",
+  "domain": "engineering_ops",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "sync linear",
+    "refresh linear",
+    "sync linear issues",
+    "refresh linear issues",
+    "refresh the linear backlog",
+    "pull the latest issues from linear",
+    "run a linear sync"
+  ],
+  "output_format": "tool_intents",
+  "requires_data": [],
+  "inline": false
+}

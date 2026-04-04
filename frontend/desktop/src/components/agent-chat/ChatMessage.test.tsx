@@ -1,10 +1,22 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/react';
 import { ChatMessage } from './ChatMessage';
 import type { ChatMessage as ChatMessageType } from '@/lib/types/agent-chat';
 
 vi.mock('./ThinkingBlock', () => ({
   ThinkingBlock: () => <div data-testid="thinking-block" />,
+}));
+
+vi.mock('./ExtAppCardHost', () => ({
+  ExtAppCardHost: ({
+    cards,
+  }: {
+    cards: Array<{ title: string; invocationId: string }>;
+  }) => (
+    <div data-testid="ext-app-host">
+      {cards.map((card) => `${card.title}:${card.invocationId}`).join(', ')}
+    </div>
+  ),
 }));
 
 function makeMessage(overrides: Partial<ChatMessageType> = {}): ChatMessageType {
@@ -20,6 +32,10 @@ function makeMessage(overrides: Partial<ChatMessageType> = {}): ChatMessageType 
 }
 
 describe('ChatMessage', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   describe('layout and structure', () => {
     it('renders assistant message with Stimulir label', () => {
       render(<ChatMessage message={makeMessage()} />);
@@ -69,18 +85,42 @@ describe('ChatMessage', () => {
       expect(inner).toBeTruthy();
     });
 
-    it('renders thinking block before message content when both are present', () => {
+    it('renders the canonical reasoning block before message content when both are present', () => {
       const { container } = render(
         <ChatMessage
           message={makeMessage({ content: 'Body text', thinking: 'Analyzing context' })}
         />
       );
-      const thinking = screen.getByTestId('thinking-block');
+      const thinking = screen.getByText('Reasoning');
       const prose = container.querySelector('.chat-prose');
       expect(prose).toBeTruthy();
       expect(
         Boolean(thinking.compareDocumentPosition(prose as Node) & Node.DOCUMENT_POSITION_FOLLOWING)
       ).toBe(true);
+    });
+
+    it('does not render a skill badge when skillName is present', () => {
+      render(<ChatMessage message={makeMessage({ skillName: 'Finance Close Tracker' })} />);
+      expect(screen.queryByText('Finance Close Tracker')).toBeNull();
+    });
+
+    it('keeps the runtime badge without rendering the skill badge', () => {
+      render(
+        <ChatMessage
+          message={makeMessage({
+            skillName: 'Root Cause Analysis',
+            runtimeLabel: 'Code Runtime',
+            runtimeLane: 'code-runtime',
+          })}
+        />
+      );
+      expect(screen.queryByText('Root Cause Analysis')).toBeNull();
+      expect(screen.getByText('Code Runtime')).toBeTruthy();
+    });
+
+    it('renders a runtime badge when runtimeLabel is present', () => {
+      render(<ChatMessage message={makeMessage({ runtimeLabel: 'Code Runtime', runtimeLane: 'code-runtime' })} />);
+      expect(screen.getByText('Code Runtime')).toBeTruthy();
     });
   });
 
@@ -123,7 +163,7 @@ describe('ChatMessage', () => {
           isStreaming
         />
       );
-      const thinking = screen.getByTestId('thinking-block');
+      const thinking = screen.getByText('Reasoning');
       const prose = container.querySelector('.chat-prose');
       const activity = screen.getByText('Retrieving Data...');
       expect(prose).toBeTruthy();
@@ -242,6 +282,8 @@ describe('ChatMessage', () => {
       const { container } = render(<ChatMessage message={makeMessage()} />);
       const prose = container.querySelector('.chat-prose');
       expect(prose).toBeTruthy();
+      expect(prose?.className).toContain('break-words');
+      expect(prose?.className).toContain('min-w-0');
     });
 
     it('repairs collapsed table rows before rendering markdown', () => {
@@ -263,6 +305,48 @@ describe('ChatMessage', () => {
       expect(screen.getByText('Vendor')).toBeTruthy();
       expect(screen.getByText('Apple (LinkedIn Premium)')).toBeTruthy();
       expect(screen.getByText('Supabase')).toBeTruthy();
+    });
+
+    it('renders inline widgets embedded in contentParts text', () => {
+      const widgetHtml = '<div style="font-family:system-ui,-apple-system,sans-serif;max-width:100%;padding:12px 14px;background:#fffaf5;border:1px solid #e5d4c7;border-radius:12px;"><div style="display:flex;align-items:center;justify-content:space-between;gap:12px;"><div style="font-size:18px;font-weight:700;color:#0f172a;">Month Close</div><button onclick="sendPrompt(\'Review pending tasks\')" style="padding:8px 12px;border-radius:8px;border:1px solid #c9a07a;background:#fdf5ee;color:#8b5e34;font-size:12px;font-weight:600;cursor:pointer;">Review pending tasks</button></div><div style="margin-top:10px;font-size:13px;color:#475569;">6 pending · 1 approved · 9 need context</div></div>';
+      render(
+        <ChatMessage
+          message={makeMessage({
+            content: `Here is the current close view.\n\n${widgetHtml}\n\nReview the flagged queue next.`,
+            contentParts: [
+              {
+                type: 'text',
+                text: `Here is the current close view.\n\n${widgetHtml}\n\nReview the flagged queue next.`,
+              },
+            ],
+          })}
+        />
+      );
+      expect(screen.getByTitle('Interactive widget')).toBeTruthy();
+      expect(screen.getByText('Here is the current close view.')).toBeTruthy();
+      expect(screen.getByText('Review the flagged queue next.')).toBeTruthy();
+    });
+
+    it('renders visible prose when legacy content exists but contentParts only contains an empty reasoning placeholder', () => {
+      render(
+        <ChatMessage
+          message={makeMessage({
+            content: 'Inspecting the repo now.',
+            status: 'streaming',
+            contentParts: [
+              {
+                type: 'reasoning',
+                text: '',
+                streaming: true,
+              },
+            ],
+          })}
+          isStreaming
+        />
+      );
+
+      expect(screen.getByText('Inspecting the repo now.')).toBeTruthy();
+      expect(screen.queryByText('Thinking')).toBeNull();
     });
   });
 
@@ -355,7 +439,124 @@ describe('ChatMessage', () => {
       );
       fireEvent.click(screen.getByText('search'));
       expect(screen.getByText('Arguments')).toBeTruthy();
-      expect(screen.getByText('Output')).toBeTruthy();
+      expect(screen.getByText('Result')).toBeTruthy();
+    });
+
+    it('renders ext-app cards inline for tool calls in content parts', () => {
+      render(
+        <ChatMessage
+          message={makeMessage({
+            contentParts: [
+              { type: 'text', text: 'Pulling the current engineering state.' },
+              {
+                type: 'tool_call',
+                toolCallId: 'list_linear_issues:inv-123',
+                name: 'list_linear_issues',
+                args: { sort: 'updated_desc' },
+                status: 'completed',
+                result: {
+                  _invocationId: 'inv-123',
+                  _extAppCards: [
+                    {
+                      cardId: 'linear-connect',
+                      type: 'integration_connect',
+                      status: 'awaiting_external',
+                      title: 'Connect Linear',
+                      payload: { provider: 'linear' },
+                    },
+                  ],
+                },
+              },
+            ],
+          })}
+          extAppCards={[
+            {
+              cardId: 'linear-connect',
+              type: 'integration_connect',
+              status: 'awaiting_external',
+              title: 'Connect Linear',
+              payload: { provider: 'linear' },
+              invocationId: 'inv-123',
+              scope: {
+                businessProfileId: 'bp-1',
+                opsDomain: 'engineering_ops',
+                mode: 'chat',
+              },
+            },
+          ]}
+        />
+      );
+
+      expect(screen.getByTestId('ext-app-host').textContent).toContain('Connect Linear:inv-123');
+      expect(screen.queryByText('Result')).toBeNull();
+    });
+
+    it('does not render the same tool call twice when content parts already include it', () => {
+      render(
+        <ChatMessage
+          message={makeMessage({
+            contentParts: [
+              {
+                type: 'tool_call',
+                toolCallId: 'list_linear_issues:inv-123',
+                name: 'list_linear_issues',
+                args: { sort: 'updated_desc' },
+                status: 'completed',
+                result: {
+                  _invocationId: 'inv-123',
+                  _extAppCards: [
+                    {
+                      cardId: 'linear-connect',
+                      type: 'integration_connect',
+                      status: 'awaiting_external',
+                      title: 'Connect Linear',
+                      payload: { provider: 'linear' },
+                    },
+                  ],
+                },
+              },
+            ],
+            toolCalls: [
+              {
+                id: 'list_linear_issues:inv-123',
+                name: 'list_linear_issues',
+                arguments: { sort: 'updated_desc' },
+                status: 'completed',
+                output: {
+                  _invocationId: 'inv-123',
+                  _extAppCards: [
+                    {
+                      cardId: 'linear-connect',
+                      type: 'integration_connect',
+                      status: 'awaiting_external',
+                      title: 'Connect Linear',
+                      payload: { provider: 'linear' },
+                    },
+                  ],
+                },
+              },
+            ],
+          })}
+          extAppCards={[
+            {
+              cardId: 'linear-connect',
+              type: 'integration_connect',
+              status: 'awaiting_external',
+              title: 'Connect Linear',
+              payload: { provider: 'linear' },
+              invocationId: 'inv-123',
+              scope: {
+                businessProfileId: 'bp-1',
+                opsDomain: 'engineering_ops',
+                mode: 'chat',
+              },
+            },
+          ]}
+        />
+      );
+
+      expect(screen.getAllByText('list_linear_issues')).toHaveLength(1);
+      expect(screen.getAllByTestId('ext-app-host')).toHaveLength(1);
     });
   });
 
@@ -389,11 +590,77 @@ describe('ChatMessage', () => {
   });
 
   describe('thinking block', () => {
-    it('renders ThinkingBlock when thinking is present', () => {
+    it('renders the canonical reasoning block when thinking is present', () => {
       render(
         <ChatMessage message={makeMessage({ thinking: 'Let me analyze...' })} />
       );
-      expect(screen.getByTestId('thinking-block')).toBeTruthy();
+      expect(screen.queryByTestId('thinking-block')).toBeNull();
+      expect(screen.getByText('Reasoning')).toBeTruthy();
+    });
+
+    it('suppresses ThinkingBlock when canonical reasoning parts already exist', () => {
+      render(
+        <ChatMessage
+          message={makeMessage({
+            thinking: 'Legacy thinking text',
+            contentParts: [
+              {
+                type: 'reasoning',
+                text: 'Canonical reasoning text',
+                streaming: false,
+              },
+            ],
+          })}
+        />
+      );
+      expect(screen.queryByTestId('thinking-block')).toBeNull();
+      expect(screen.getByText('Reasoning')).toBeTruthy();
+    });
+
+    it('shows the live elapsed seconds on the visible reasoning block while streaming', () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-02-10T12:00:07Z'));
+
+      render(
+        <ChatMessage
+          message={makeMessage({
+            thinkingStartedAt: '2026-02-10T12:00:00Z',
+            contentParts: [
+              {
+                type: 'reasoning',
+                text: 'Inspecting the request.',
+                streaming: true,
+              },
+            ],
+          })}
+          isStreaming
+        />
+      );
+
+      expect(screen.getByText('Reasoning')).toBeTruthy();
+      expect(screen.getByText(/7s/)).toBeTruthy();
+      expect(screen.queryByTestId('thinking-block')).toBeNull();
+    });
+
+    it('keeps the elapsed seconds visible on the reasoning block after completion', () => {
+      render(
+        <ChatMessage
+          message={makeMessage({
+            thinkingDurationMs: 7000,
+            contentParts: [
+              {
+                type: 'reasoning',
+                text: 'Inspecting the request.',
+                streaming: false,
+              },
+            ],
+          })}
+        />
+      );
+
+      expect(screen.getByText('Reasoning')).toBeTruthy();
+      expect(screen.getByText(/7s/)).toBeTruthy();
+      expect(screen.queryByTestId('thinking-block')).toBeNull();
     });
 
     it('renders ThinkingBlock when browser steps are present', () => {

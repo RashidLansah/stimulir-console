@@ -8,7 +8,8 @@
     "add as lead", "create lead", "convert to lead",
     "enrich", "enrich lead", "enrich this",
     "tell me about this lead", "lead detail", "lead info",
-    "who is", "what do we know about"
+    "who is", "what do we know about",
+    "advance", "advance this lead", "next stage", "move to", "move this lead"
   ],
   "output_format": "tool_intents",
   "requires_data": ["growth_signals", "growth_leads"],

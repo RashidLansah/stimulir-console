@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import logging
 from datetime import datetime
 from typing import Any, Dict, List, Literal, Optional
@@ -8,18 +9,18 @@ from uuid import UUID
 import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import deps
 from app.api.business_scope import resolve_authorized_business_scope
+from app.core.config import settings
 from app.core.database import get_db
-from app.models.engineering_ops import EngineeringIntegrationConfig
+from app.models.engineering_ops import EngineeringIntegrationConfig, LinearIssue, LinearSyncState
 from app.services.integration_crypto import decrypt_secret, encrypt_secret, has_configured_key
 from app.services.linear_api import validate_linear_token
 from app.services.linear_ingestion_worker import sync_linear_for_business
 from app.services.notion_mcp import NotionMCPClient
-from app.services.github_app import get_installation_token
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -55,6 +56,106 @@ class EngineeringIntegrationValidateOut(BaseModel):
     validated_at: datetime
     details: Optional[Dict[str, Any]] = None
     error: Optional[str] = None
+
+
+async def _revoke_github_oauth_token(token: str) -> None:
+    client_id = str(settings.GITHUB_OAUTH_CLIENT_ID or "").strip()
+    client_secret = str(settings.GITHUB_OAUTH_CLIENT_SECRET or "").strip()
+    if not client_id or not client_secret:
+        raise ValueError("GitHub OAuth client not configured")
+
+    basic = base64.b64encode(f"{client_id}:{client_secret}".encode("utf-8")).decode("utf-8")
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "Authorization": f"Basic {basic}",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "stimulir-console",
+        "Content-Type": "application/json",
+    }
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        resp = await client.request(
+            "DELETE",
+            f"https://api.github.com/applications/{client_id}/grant",
+            headers=headers,
+            json={"access_token": token},
+        )
+    if resp.status_code not in {204, 404}:
+        raise ValueError(f"GitHub revoke failed: HTTP {resp.status_code}: {resp.text[:300]}")
+
+
+async def _revoke_linear_oauth_token(token: str) -> None:
+    client_id = str(settings.LINEAR_OAUTH_CLIENT_ID or "").strip()
+    client_secret = str(settings.LINEAR_OAUTH_CLIENT_SECRET or "").strip()
+    if not client_id or not client_secret:
+        raise ValueError("Linear OAuth client not configured")
+
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        resp = await client.post(
+            "https://api.linear.app/oauth/revoke",
+            data={
+                "token": token,
+                "token_type_hint": "access_token",
+                "client_id": client_id,
+                "client_secret": client_secret,
+            },
+            headers={"Accept": "application/json"},
+        )
+    if resp.status_code not in {200, 400}:
+        raise ValueError(f"Linear revoke failed: HTTP {resp.status_code}: {resp.text[:300]}")
+
+
+async def _revoke_notion_oauth_token(token: str) -> None:
+    client_id = str(settings.NOTION_OAUTH_CLIENT_ID or "").strip()
+    client_secret = str(settings.NOTION_OAUTH_CLIENT_SECRET or "").strip()
+    if not client_id or not client_secret:
+        raise ValueError("Notion OAuth client not configured")
+
+    basic = base64.b64encode(f"{client_id}:{client_secret}".encode("utf-8")).decode("utf-8")
+    headers = {
+        "Authorization": f"Basic {basic}",
+        "Content-Type": "application/json",
+        "Notion-Version": "2026-03-11",
+    }
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        resp = await client.post(
+            "https://api.notion.com/v1/oauth/revoke",
+            headers=headers,
+            json={"token": token},
+        )
+    if resp.status_code not in {200, 400}:
+        raise ValueError(f"Notion revoke failed: HTTP {resp.status_code}: {resp.text[:300]}")
+
+
+async def _revoke_provider_token(provider: str, token: str) -> None:
+    provider = str(provider or "").strip().lower()
+    if provider == "github_mcp":
+        await _revoke_github_oauth_token(token)
+        return
+    if provider == "linear_mcp":
+        await _revoke_linear_oauth_token(token)
+        return
+    if provider == "notion_mcp":
+        await _revoke_notion_oauth_token(token)
+        return
+    raise ValueError(f"Unsupported provider for revoke: {provider}")
+
+
+async def _cleanup_provider_state(
+    db: AsyncSession,
+    *,
+    business_profile_id: UUID,
+    provider: str,
+) -> None:
+    if provider == "linear_mcp":
+        await db.execute(
+            delete(LinearIssue).where(LinearIssue.business_profile_id == business_profile_id)
+        )
+        await db.execute(
+            delete(LinearSyncState).where(
+                LinearSyncState.business_profile_id == business_profile_id,
+                LinearSyncState.provider == "linear_mcp",
+            )
+        )
 
 
 async def _resolve_required_business_profile_id(
@@ -247,6 +348,77 @@ async def upsert_engineering_integration(
     )
 
 
+@router.delete("/{business_profile_id}/{provider}", response_model=EngineeringIntegrationOut)
+async def disconnect_engineering_integration(
+    business_profile_id: UUID,
+    provider: Provider,
+    request: Request,
+    x_business_profile_id: str | None = Header(default=None, alias="X-Business-Profile-Id"),
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+):
+    if provider not in ALLOWED_PROVIDERS:
+        raise HTTPException(status_code=400, detail=f"Unsupported provider: {provider}")
+
+    resolved_business_profile_id = await _resolve_required_business_profile_id(
+        request=request,
+        x_business_profile_id=x_business_profile_id,
+        business_profile_id=business_profile_id,
+        db=db,
+        current_user=current_user,
+        context=f"engineering integration disconnect for {provider}",
+    )
+    owner_user_id = _current_user_uuid(current_user)
+    result = await db.execute(
+        select(EngineeringIntegrationConfig).where(
+            EngineeringIntegrationConfig.business_profile_id == resolved_business_profile_id,
+            EngineeringIntegrationConfig.provider == provider,
+            EngineeringIntegrationConfig.owner_user_id == owner_user_id,
+        )
+    )
+    row = result.scalar_one_or_none()
+    if not row:
+        raise HTTPException(status_code=404, detail="Integration not configured")
+
+    token = decrypt_secret(row.token_encrypted) if row.token_encrypted else ""
+    if row.auth_type == "oauth" and token:
+        try:
+            await _revoke_provider_token(provider, token)
+        except Exception as exc:
+            logger.warning("Engineering integration revoke failed for %s/%s: %s", resolved_business_profile_id, provider, exc)
+            raise HTTPException(status_code=502, detail=f"Failed to revoke {provider} access upstream: {exc}") from exc
+
+    row.enabled = False
+    row.token_encrypted = None
+    row.last_error = None
+    row.last_validated_at = None
+    config = row.config if isinstance(row.config, dict) else {}
+    oauth_config = dict(config.get("oauth") or {}) if isinstance(config.get("oauth"), dict) else {}
+    oauth_config["disconnected_at"] = datetime.utcnow().isoformat()
+    oauth_config.pop("raw", None)
+    config["oauth"] = oauth_config
+    row.config = config
+    row.updated_at = datetime.utcnow()
+    await _cleanup_provider_state(
+        db,
+        business_profile_id=resolved_business_profile_id,
+        provider=provider,
+    )
+    await db.commit()
+    await db.refresh(row)
+
+    return EngineeringIntegrationOut(
+        provider=row.provider,
+        enabled=bool(row.enabled),
+        auth_type=row.auth_type,
+        has_token=False,
+        config=row.config or {},
+        last_validated_at=row.last_validated_at,
+        last_error=row.last_error,
+        updated_at=row.updated_at,
+    )
+
+
 async def _validate_github_pat(token: str) -> Dict[str, Any]:
     headers = {
         "Authorization": token if token.lower().startswith("bearer ") else f"Bearer {token}",
@@ -326,18 +498,10 @@ async def validate_engineering_integration(
             ok = bool(details.get("ok"))
         elif provider == "github_mcp":
             github_token = token
-            if isinstance(row.config, dict) and row.config.get("installation_id"):
-                tok = await get_installation_token(installation_id=str(row.config.get("installation_id")))
-                github_token = str(tok.get("token") or "").strip() or ""
-                if not github_token:
-                    raise ValueError("GitHub App installation token unavailable")
-                details = {"ok": True, "installation": await _validate_github_installation_token(github_token)}
-                ok = True
-            else:
-                if not github_token:
-                    raise ValueError("GitHub token not configured")
-                details = {"ok": True, "user": await _validate_github_pat(github_token)}
-                ok = True
+            if not github_token:
+                raise ValueError("GitHub token not configured")
+            details = {"ok": True, "user": await _validate_github_pat(github_token)}
+            ok = True
         elif provider == "notion_mcp":
             if not token:
                 raise ValueError("Notion token not configured")

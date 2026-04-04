@@ -29,7 +29,7 @@ Deferred until later:
 
 - PostgreSQL in `stimulir-console` remains the source of truth for business state, ledger state, approvals, and audit.
 - `hybrie-memory` remains a derived semantic system for retrieval, relationships, similarity, and compact summaries.
-- `sandbox-agent` remains the execution/orchestration substrate for interactive agent sessions.
+- `code-runtime` remains the execution/orchestration substrate for interactive agent sessions.
 - Heartbeat is a backend scheduler and decision layer, not a free-form autonomous agent loop.
 
 ## Why this is needed
@@ -221,7 +221,7 @@ This lets the worker panel surface meaningful diagnostics like:
 - daily note semantic summaries
 - nightly knowledge materialization for retrieval
 
-### `sandbox-agent` owns
+### `code-runtime` owns
 
 - session lifecycle
 - event streaming
@@ -815,5 +815,5 @@ Later, integrate with:
 
 ## Related docs
 
-- `docs/SANDBOX_AGENT_EXT_APP_ARCHITECTURE.md`
+- `docs/CODE_RUNTIME_EXT_APP_ARCHITECTURE.md`
 - `docs/AGENT_PING_INTEGRATION.md`

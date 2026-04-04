@@ -1,0 +1,16 @@
+{
+  "id": "refactor",
+  "name": "Refactor",
+  "domain": "engineering_workspace",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "refactor this",
+    "clean up this code",
+    "simplify this module",
+    "restructure this component",
+    "reduce duplication here"
+  ],
+  "output_format": "prose",
+  "requires_data": [],
+  "inline": false
+}

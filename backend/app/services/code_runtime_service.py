@@ -59,10 +59,10 @@ FILE_ACTIONS = {
     "search_files",
 }
 
-UNSUPPORTED_MESSAGE = "File operations are disabled for Sandbox Agent sessions in this release."
+UNSUPPORTED_MESSAGE = "File operations are disabled for Code Runtime sessions in this release."
 
 
-class SandboxAgentUnavailableError(RuntimeError):
+class CodeRuntimeUnavailableError(RuntimeError):
     def __init__(
         self,
         message: str,
@@ -91,10 +91,10 @@ class SandboxAgentUnavailableError(RuntimeError):
         }
 
 
-class _SandboxSessionAdapter:
-    name = "engineeringops-sandbox-adapter"
+class _CodeRuntimeSessionAdapter:
+    name = "engineeringops-code-runtime-adapter"
 
-    def __init__(self, service: "SandboxAgentService") -> None:
+    def __init__(self, service: "CodeRuntimeService") -> None:
         self._service = service
 
     async def health(self, force: bool = False) -> UpstreamHealth:
@@ -162,11 +162,11 @@ class _SandboxSessionAdapter:
             )
 
 
-class SandboxAgentService:
-    """Developer worker service backed by sandbox-agent remote sessions."""
+class CodeRuntimeService:
+    """Developer worker service backed by code-runtime remote sessions."""
 
     def __init__(self) -> None:
-        self._session_adapter = _SandboxSessionAdapter(self)
+        self._session_adapter = _CodeRuntimeSessionAdapter(self)
         self._session_runtime = InteractiveSessionRuntime(self._session_adapter)
         self._sessions = self._session_runtime.sessions
         self._actions = self._session_runtime.actions
@@ -314,11 +314,11 @@ class SandboxAgentService:
     ) -> Dict[str, Any]:
         """Create a session with the specified agent.
 
-        Routes through REST API when SANDBOX_USE_REST_API=true,
+        Routes through REST API when CODE_RUNTIME_USE_REST_API=true,
         falls back to ACP protocol otherwise.
         """
-        use_rest = getattr(settings, "SANDBOX_USE_REST_API", False)
-        effective_agent = (agent or "").strip() or getattr(settings, "SANDBOX_AGENT_DEFAULT_AGENT", "opencode")
+        use_rest = getattr(settings, "CODE_RUNTIME_USE_REST_API", False)
+        effective_agent = (agent or "").strip() or getattr(settings, "CODE_RUNTIME_DEFAULT_AGENT", "opencode")
         sid = (server_id or "").strip()
         if not sid:
             raise ValueError("server_id is required")
@@ -364,7 +364,7 @@ class SandboxAgentService:
         cwd: str,
         mcp_servers: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
-        use_rest = getattr(settings, "SANDBOX_USE_REST_API", False)
+        use_rest = getattr(settings, "CODE_RUNTIME_USE_REST_API", False)
         if use_rest:
             result = await self._create_upstream_session(
                 server_id,
@@ -376,7 +376,7 @@ class SandboxAgentService:
         return await self.create_acp_session(server_id=server_id, cwd=cwd, agent="opencode", mcp_servers=mcp_servers)
 
     # =====================================================================
-    # REST API methods (sandbox-agent /v1/sessions — replaces ACP protocol)
+    # REST API methods (code-runtime /v1/sessions — replaces ACP protocol)
     # =====================================================================
 
     async def _create_upstream_session(
@@ -400,14 +400,14 @@ class SandboxAgentService:
         if not sid:
             raise ValueError("session_id is required")
 
-        effective_agent = (agent or "").strip() or getattr(settings, "SANDBOX_AGENT_DEFAULT_AGENT", "opencode")
+        effective_agent = (agent or "").strip() or getattr(settings, "CODE_RUNTIME_DEFAULT_AGENT", "opencode")
         body: Dict[str, Any] = {"agent": effective_agent}
         if agent_mode:
             body["agentMode"] = agent_mode
         if permission_mode:
             body["permissionMode"] = permission_mode
-        elif getattr(settings, "SANDBOX_AGENT_DEFAULT_PERMISSION_MODE", ""):
-            body["permissionMode"] = settings.SANDBOX_AGENT_DEFAULT_PERMISSION_MODE
+        elif getattr(settings, "CODE_RUNTIME_DEFAULT_PERMISSION_MODE", ""):
+            body["permissionMode"] = settings.CODE_RUNTIME_DEFAULT_PERMISSION_MODE
         if model:
             body["model"] = model
         if cwd:
@@ -456,15 +456,15 @@ class SandboxAgentService:
             raise ValueError("session_id is required")
         if not self._base_url:
             raise self._unavailable_error(
-                message="Missing SANDBOX_AGENT_BASE_URL",
-                raw_detail="Missing SANDBOX_AGENT_BASE_URL",
+                message="Missing CODE_RUNTIME_BASE_URL",
+                raw_detail="Missing CODE_RUNTIME_BASE_URL",
             )
 
         url = f"{self._base_url}/v1/sessions/{quote(sid)}/events/sse"
         effective_timeout = float(timeout_seconds if timeout_seconds is not None else self._timeout_seconds)
         timeout = httpx.Timeout(effective_timeout, connect=min(10.0, effective_timeout))
         headers: Dict[str, str] = {"Accept": "text/event-stream"}
-        api_key = (getattr(settings, "SANDBOX_AGENT_API_KEY", "") or "").strip()
+        api_key = (getattr(settings, "CODE_RUNTIME_API_KEY", "") or "").strip()
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
 
@@ -506,23 +506,32 @@ class SandboxAgentService:
         This replaces iter_prompt_events (ACP) with the simpler REST flow:
         1. POST /v1/sessions/{id}/messages — send prompt
         2. GET /v1/sessions/{id}/events/sse — stream universal events
+        3. Map universal events to frontend-typed events
 
         No JSON-RPC, no envelope parsing, no deduplication needed —
-        sandbox-agent normalizes events across all agents.
+        code-runtime normalizes events across all agents.
         """
+        from app.services.stream_event_mapper import map_universal_to_stream_events
+
         sid = (session_id or "").strip()
         if not sid:
             raise ValueError("session_id is required")
 
+        msg_id = f"msg-{sid}-{int(_now().timestamp() * 1000) % 1_000_000_000}"
+
         # Send the prompt
         await self.send_message(sid, prompt)
 
-        # Stream events
+        # Stream events and map to frontend types
         async for event in self.stream_events(sid, offset=0, timeout_seconds=timeout_seconds):
             event_type = str(event.get("type") or "")
 
-            # Yield all events — callers filter what they need
-            yield event
+            for mapped in map_universal_to_stream_events(
+                event,
+                session_id=sid,
+                message_id=msg_id,
+            ):
+                yield mapped
 
             # Stop streaming after turn ends
             if event_type == "turn.ended" or event_type == "session.ended":
@@ -753,16 +762,16 @@ class SandboxAgentService:
         workspace_domain: Optional[str] = None,
         task_id: Optional[UUID | str] = None,
     ) -> AsyncIterator[Dict[str, Any]]:
-        """Stream raw sandbox-agent events for a prompt.
+        """Stream events for a prompt.
 
-        Routes through the REST API when SANDBOX_USE_REST_API=true,
-        otherwise falls back to the legacy ACP protocol.
+        Routing:
+        - Uses the configured code-runtime transport.
+        - REST API (CODE_RUNTIME_USE_REST_API=true) or ACP protocol (default).
         """
-        use_rest = getattr(settings, "SANDBOX_USE_REST_API", False)
+        use_rest = getattr(settings, "CODE_RUNTIME_USE_REST_API", False)
 
         if use_rest:
-            # REST path: session_id is used directly (no ACP encoding)
-            # For backward compat, strip ACP prefix if present
+            # REST path
             sid = sandbox_session_id
             if sid.startswith("acp:"):
                 parts = sid.split(":", 2)
@@ -793,14 +802,14 @@ class SandboxAgentService:
 
     @property
     def _base_url(self) -> str:
-        return (getattr(settings, "SANDBOX_AGENT_BASE_URL", "") or "").strip().rstrip("/")
+        return (getattr(settings, "CODE_RUNTIME_BASE_URL", "") or "").strip().rstrip("/")
 
     @property
     def _timeout_seconds(self) -> float:
-        return float(max(5, int(getattr(settings, "SANDBOX_AGENT_TIMEOUT_SECONDS", 90) or 90)))
+        return float(max(5, int(getattr(settings, "CODE_RUNTIME_TIMEOUT_SECONDS", 90) or 90)))
 
     def _headers(self) -> Dict[str, str]:
-        api_key = (getattr(settings, "SANDBOX_AGENT_API_KEY", "") or "").strip()
+        api_key = (getattr(settings, "CODE_RUNTIME_API_KEY", "") or "").strip()
         headers = {"Content-Type": "application/json"}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
@@ -808,7 +817,7 @@ class SandboxAgentService:
 
     def _classify_unavailable_error(self, message: str) -> tuple[str, bool]:
         text = (message or "").lower()
-        if "missing sandbox_agent_base_url" in text or "missing config" in text:
+        if "missing code_runtime_base_url" in text or "missing config" in text:
             return "MISSING_CONFIG", False
         if "mode not supported" in text:
             return "UPSTREAM_MODE_NOT_SUPPORTED", False
@@ -873,7 +882,7 @@ class SandboxAgentService:
         message: str,
         raw_detail: Optional[str] = None,
         status_code: int = 503,
-    ) -> SandboxAgentUnavailableError:
+    ) -> CodeRuntimeUnavailableError:
         detail = (raw_detail or "").strip()
         detail = self._extract_upstream_error_detail(detail) if detail else detail
         source = f"{message} {detail}".strip()
@@ -883,7 +892,7 @@ class SandboxAgentService:
             combined_message = f"{message}: {detail}"
         else:
             combined_message = message
-        return SandboxAgentUnavailableError(
+        return CodeRuntimeUnavailableError(
             combined_message[:800],
             error_code=error_code,
             retryable=retryable,
@@ -910,7 +919,7 @@ class SandboxAgentService:
         is_enabled = enabled and upstream.healthy
         required_config: List[str] = []
         if enabled and not self._base_url:
-            required_config.append("SANDBOX_AGENT_BASE_URL")
+            required_config.append("CODE_RUNTIME_BASE_URL")
         availability_state = upstream.availability_state
         if not enabled:
             availability_state = "offline"
@@ -920,7 +929,7 @@ class SandboxAgentService:
             availability_state = "offline"
         else:
             availability_state = "degraded"
-        error_message = None if upstream.healthy else (upstream.reason or "Sandbox Agent unavailable")
+        error_message = None if upstream.healthy else (upstream.reason or "Code Runtime unavailable")
         error_code = None if upstream.healthy else (upstream.error_code or "UPSTREAM_UNAVAILABLE")
         last_checked_at = upstream.checked_at or self._health_checked_at
 
@@ -942,12 +951,12 @@ class SandboxAgentService:
             "lastCheckedAt": _iso(last_checked_at),
             "requiredConfig": required_config,
             "defaults": {
-                "agent": getattr(settings, "SANDBOX_AGENT_DEFAULT_AGENT", "opencode"),
-                "agentMode": getattr(settings, "SANDBOX_AGENT_DEFAULT_AGENT_MODE", "build"),
-                "permissionMode": getattr(settings, "SANDBOX_AGENT_DEFAULT_PERMISSION_MODE", "bypass"),
+                "agent": getattr(settings, "CODE_RUNTIME_DEFAULT_AGENT", "opencode"),
+                "agentMode": getattr(settings, "CODE_RUNTIME_DEFAULT_AGENT_MODE", "build"),
+                "permissionMode": getattr(settings, "CODE_RUNTIME_DEFAULT_PERMISSION_MODE", "bypass"),
                 "model": getattr(
                     settings,
-                    "SANDBOX_AGENT_DEFAULT_MODEL",
+                    "CODE_RUNTIME_DEFAULT_MODEL",
                     "hybrie-token-factory/moonshotai/Kimi-K2.5",
                 ),
             },
@@ -1000,7 +1009,7 @@ class SandboxAgentService:
         workspace = self._normalize_workspace_path(working_directory or "/workspace")
         default_model = getattr(
             settings,
-            "SANDBOX_AGENT_DEFAULT_MODEL",
+            "CODE_RUNTIME_DEFAULT_MODEL",
             "hybrie-token-factory/moonshotai/Kimi-K2.5",
         )
 
@@ -1021,11 +1030,11 @@ class SandboxAgentService:
             environment={
                 "workingDirectory": workspace,
                 "runtimes": {},
-                "provider": "sandbox-agent",
+                "provider": "code-runtime",
                 "executionTarget": execution_target,
                 "permissionProfile": permission_profile,
                 "clientPlatform": client_platform,
-                "agent": str((upstream or {}).get("agent") or getattr(settings, "SANDBOX_AGENT_DEFAULT_AGENT", "opencode")),
+                "agent": str((upstream or {}).get("agent") or getattr(settings, "CODE_RUNTIME_DEFAULT_AGENT", "opencode")),
                 "model": str((upstream or {}).get("model") or default_model),
                 "providerID": str((upstream or {}).get("providerID") or ""),
                 "permissionMode": permission_mode,
@@ -1225,7 +1234,7 @@ class SandboxAgentService:
         return (
             "<developer_worker_request>\n"
             "  <mode>run_command</mode>\n"
-            "  <instruction>Execute exactly one shell command in the sandbox workspace.</instruction>\n"
+            "  <instruction>Execute exactly one shell command in the code runtime workspace.</instruction>\n"
             "  <command><![CDATA[" + command + "]]></command>\n"
             "  <cwd>" + cwd + "</cwd>\n"
             "  <timeout_seconds>" + str(safe_timeout) + "</timeout_seconds>\n"
@@ -1301,7 +1310,7 @@ class SandboxAgentService:
             + "  <instructions>\n"
             "    <instruction>You are the EngineeringOps Developer Worker.</instruction>\n"
             + repo_instruction
-            + "    <instruction>Start executing this task in the sandbox and propose the first concrete steps.</instruction>\n"
+            + "    <instruction>Start executing this task in the code runtime and propose the first concrete steps.</instruction>\n"
             "    <instruction>If details are missing, ask concise clarifying questions tied to the task id.</instruction>\n"
             "    <instruction>Keep the response concise and terminal-friendly.</instruction>\n"
             "  </instructions>\n"
@@ -1329,7 +1338,7 @@ class SandboxAgentService:
         timeout_seconds: int = 60,
     ) -> None:
         """
-        Best-effort: clone or fast-forward pull the GitHub repo into the sandbox workspace.
+        Best-effort: clone or fast-forward pull the GitHub repo into the code runtime workspace.
         Failures are logged but do not raise — the handoff continues regardless.
         """
         clone_url = f"https://github.com/{owner}/{name}.git"
@@ -1435,7 +1444,7 @@ class SandboxAgentService:
 
     async def _ensure_upstream_available(self) -> None:
         if not getattr(settings, "ENGINEERING_OPS_ENABLED", False):
-            raise SandboxAgentUnavailableError(
+            raise CodeRuntimeUnavailableError(
                 "EngineeringOps is disabled",
                 error_code="ENGINEERING_OPS_DISABLED",
                 retryable=False,
@@ -1444,8 +1453,8 @@ class SandboxAgentService:
             )
         health = await self._check_upstream_health(force=False)
         if not health.healthy:
-            raise SandboxAgentUnavailableError(
-                health.reason or "Sandbox Agent unavailable",
+            raise CodeRuntimeUnavailableError(
+                health.reason or "Code Runtime unavailable",
                 error_code=health.error_code or "UPSTREAM_UNAVAILABLE",
                 retryable=health.retryable,
                 availability_state=health.availability_state,
@@ -1464,7 +1473,7 @@ class SandboxAgentService:
         if not self._base_url:
             health = UpstreamHealth(
                 healthy=False,
-                reason="Missing SANDBOX_AGENT_BASE_URL",
+                reason="Missing CODE_RUNTIME_BASE_URL",
                 error_code="MISSING_CONFIG",
                 retryable=False,
                 availability_state="offline",
@@ -1493,7 +1502,7 @@ class SandboxAgentService:
                 checked_at=now,
             )
         except Exception as exc:
-            if isinstance(exc, SandboxAgentUnavailableError):
+            if isinstance(exc, CodeRuntimeUnavailableError):
                 health = UpstreamHealth(
                     healthy=False,
                     reason=str(exc),
@@ -1513,7 +1522,7 @@ class SandboxAgentService:
                     checked_at=now,
                 )
             logger.warning(
-                "Sandbox Agent health check failed (code=%s retryable=%s): %s",
+                "Code Runtime health check failed (code=%s retryable=%s): %s",
                 health.error_code,
                 health.retryable,
                 health.reason,
@@ -1549,7 +1558,7 @@ class SandboxAgentService:
         ]
 
     async def list_agents(self) -> List[Dict[str, Any]]:
-        """List available agents with credential status from sandbox-agent."""
+        """List available agents with credential status from code-runtime."""
         await self._ensure_upstream_available()
         payload = await self._request_json(
             method="GET",
@@ -1572,8 +1581,8 @@ class SandboxAgentService:
     ) -> Any:
         if not self._base_url:
             raise self._unavailable_error(
-                message="Missing SANDBOX_AGENT_BASE_URL",
-                raw_detail="Missing SANDBOX_AGENT_BASE_URL",
+                message="Missing CODE_RUNTIME_BASE_URL",
+                raw_detail="Missing CODE_RUNTIME_BASE_URL",
             )
 
         url = f"{self._base_url}{path}"
@@ -1588,13 +1597,13 @@ class SandboxAgentService:
                 )
         except httpx.RequestError as exc:
             raise self._unavailable_error(
-                message="Sandbox Agent request failed",
+                message="Code Runtime request failed",
                 raw_detail=str(exc),
             ) from exc
 
         if response.status_code not in expected_statuses:
             detail = response.text.strip() or f"HTTP {response.status_code}"
-            message = f"Sandbox Agent returned {response.status_code}"
+            message = f"Code Runtime returned {response.status_code}"
             if response.status_code >= 500:
                 raise self._unavailable_error(
                     message=message,
@@ -1622,13 +1631,13 @@ class SandboxAgentService:
     ) -> AsyncIterator[Dict[str, Any]]:
         if not self._base_url:
             raise self._unavailable_error(
-                message="Missing SANDBOX_AGENT_BASE_URL",
-                raw_detail="Missing SANDBOX_AGENT_BASE_URL",
+                message="Missing CODE_RUNTIME_BASE_URL",
+                raw_detail="Missing CODE_RUNTIME_BASE_URL",
             )
 
         key = self._decode_session_key(sandbox_session_id)
         if key.get("kind") != "acp":
-            raise ValueError("Sandbox session key must be ACP encoded (acp:<server_id>:<session_id>)")
+            raise ValueError("Code runtime session key must be ACP encoded (acp:<server_id>:<session_id>)")
 
         server_id = str(key.get("server_id") or "").strip()
         session_id = str(key.get("session_id") or "").strip()
@@ -1865,7 +1874,7 @@ class SandboxAgentService:
         def _iter_acp_envelopes(root: Any) -> List[Dict[str, Any]]:
             """Extract candidate JSON-RPC envelopes from ACP SSE payloads.
 
-            sandbox-agent's ACP SSE stream may wrap JSON-RPC messages in one or more
+            code-runtime's ACP SSE stream may wrap JSON-RPC messages in one or more
             transport envelopes (e.g. {"type": "message", "data": {...}}).
             We normalize by walking the payload and returning any dicts that look like
             JSON-RPC objects (contain jsonrpc/method or jsonrpc/result/error).
@@ -2028,7 +2037,7 @@ class SandboxAgentService:
         def _extract_stream_deltas(envelope: Dict[str, Any]) -> tuple[List[str], List[str]]:
             method = str(envelope.get("method") or "")
             method_l = method.lower()
-            # Keep this permissive: sandbox-agent frequently emits text via session/update.
+            # Keep this permissive: code-runtime frequently emits text via session/update.
             if method and not any(k in method_l for k in ("message", "update", "output", "assistant")):
                 return [], []
             text_out: List[str] = []
@@ -2335,7 +2344,7 @@ class SandboxAgentService:
                                                 # silently returning an empty turn).
                                                 if isinstance(env2.get("error"), dict):
                                                     err = env2.get("error") or {}
-                                                    msg = str(err.get("message") or "Sandbox Agent prompt failed")
+                                                    msg = str(err.get("message") or "Code Runtime prompt failed")
                                                     yield {"type": "error", "data": {"message": msg, "raw": err}}
                                                     raise StopAsyncIteration
 
@@ -2380,12 +2389,12 @@ class SandboxAgentService:
 
         except httpx.ReadTimeout as exc:
             raise self._unavailable_error(
-                message="Sandbox Agent ACP stream timed out waiting for events",
+                message="Code Runtime ACP stream timed out waiting for events",
                 raw_detail=str(exc),
             ) from exc
         except httpx.RequestError as exc:
             raise self._unavailable_error(
-                message="Sandbox Agent ACP stream request failed",
+                message="Code Runtime ACP stream request failed",
                 raw_detail=str(exc),
             ) from exc
 
@@ -2440,4 +2449,4 @@ class SandboxAgentService:
         return "".join(parts)
 
 
-sandbox_agent_service = SandboxAgentService()
+code_runtime_service = CodeRuntimeService()

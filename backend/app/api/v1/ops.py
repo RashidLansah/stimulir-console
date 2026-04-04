@@ -177,7 +177,7 @@ DEFAULT_EMPTY_STATE_PROMPTS: dict[str, list[dict[str, str]]] = {
         {
             "key": "engineering-overview",
             "label": "Engineering overview",
-            "prompt": "Give me a quick overview of engineering activity — open PRs, recent deploys, and any incidents.",
+            "prompt": "Give me a quick overview of engineering activity — open PRs and the current Linear backlog.",
         },
     ],
 }

@@ -7,7 +7,7 @@
 Implementation follow-up:
 - Embedded execution-engine adapter plan: `docs/AGENT_PING_EMBEDDED_CHAT_SDK_PLAN.md`
 - Execution-engine chat adapter secrets: `docs/EXECUTION_ENGINE_CHAT_ADAPTER_SECRETS.md`
-- Sandbox-agent ext-app orchestration plan: `docs/SANDBOX_AGENT_EXT_APP_ARCHITECTURE.md`
+- Code Runtime ext-app orchestration plan: `docs/CODE_RUNTIME_EXT_APP_ARCHITECTURE.md`
 - Finance memory and autonomy plan: `docs/FINANCE_MEMORY_ARCHITECTURE.md`
 
 It is responsible for:

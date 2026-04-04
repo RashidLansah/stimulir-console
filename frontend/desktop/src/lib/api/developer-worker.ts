@@ -41,8 +41,8 @@ export interface DispatchTaskResponse {
 
 export const devDispatchApi = {
   /**
-   * Dispatch a pending engineering_linear_issue task to the sandbox agent (opencode).
-   * Atomically moves the task from pending → leased and bootstraps the sandbox session.
+   * Dispatch a pending engineering_linear_issue task to the code-runtime agent (opencode).
+   * Atomically moves the task from pending → leased and bootstraps the runtime session.
    */
   dispatchTask: async (taskId: string, businessProfileId: string): Promise<DispatchTaskResponse> => {
     const res = await apiClient.post(`${DEV_WORKER_BASE}/dispatch-task`, {
@@ -388,10 +388,10 @@ export function createDevStream(options: DevStreamOptions): {
 
   const connect = () => {
     if (ws?.readyState === WebSocket.OPEN) return;
-    
+
     intentionalClose = false;
     sawSocketError = false;
-    
+
     try {
       ws = new WebSocket(getWebSocketUrl());
 
@@ -405,11 +405,11 @@ export function createDevStream(options: DevStreamOptions): {
           ws?.send('pong');
           return;
         }
-        
+
         try {
           const streamEvent: DevStreamEvent = JSON.parse(event.data);
           onEvent(streamEvent);
-          
+
           // Extract output if present
           if (streamEvent.data.output) {
             onOutput?.(streamEvent.data.output);

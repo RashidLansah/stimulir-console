@@ -805,6 +805,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [bankStatementUploadBusy, setBankStatementUploadBusy] = useState(false);
   const [leasedLaneSyncing, setLeasedLaneSyncing] = useState(false);
+  const [engineeringLinearSyncing, setEngineeringLinearSyncing] = useState(false);
   const [keyboardHintPhase, setKeyboardHintPhase] = useState<'show' | 'fade' | 'hidden'>('show');
   const lastVisibleFetchAtRef = useRef(0);
   const didKickoffInitialFetchRef = useRef(false);
@@ -1551,6 +1552,31 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
       setLeasedLaneSyncing(false);
     }
   }, [activeProfile?.id, addToast, fetchTasks, leasedLaneSyncing, monthKey, opsDomain]);
+
+  const handleEngineeringLinearSync = useCallback(async () => {
+    if (opsDomain !== 'engineering') return;
+    if (!activeProfile?.id) {
+      addToast('Select a business profile before syncing Linear.', 'warning');
+      return;
+    }
+    if (engineeringLinearSyncing) return;
+
+    setEngineeringLinearSyncing(true);
+    try {
+      const response = await apiClient.post(`/api/v1/engineering-integrations/${activeProfile.id}/linear_mcp/sync`);
+      const synced = Number(response.data?.synced || 0);
+      addToast(
+        synced === 1 ? 'Linear sync completed. Pulled 1 issue.' : `Linear sync completed. Pulled ${synced} issues.`,
+        'success',
+      );
+      await fetchTasks(true, 'ui.engineering-linear-sync');
+    } catch (error: any) {
+      const detail = error?.response?.data?.detail || error?.message || 'Failed to sync Linear issues';
+      addToast(String(detail), 'error');
+    } finally {
+      setEngineeringLinearSyncing(false);
+    }
+  }, [activeProfile?.id, addToast, engineeringLinearSyncing, fetchTasks, opsDomain]);
 
 
 
@@ -2996,7 +3022,14 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
                   {kanbanLanes.map((lane) => {
                     const laneTasks = kanbanGroups[lane.id] || [];
                     const isDragTarget = dragOverLane === lane.id;
-                    const showLeasedSyncAction = opsDomain === 'finance' && lane.id === 'leased';
+                    const showLaneSyncAction =
+                      (opsDomain === 'finance' && lane.id === 'leased') ||
+                      (opsDomain === 'engineering' && lane.id === 'pending');
+                    const laneSyncing = opsDomain === 'engineering' ? engineeringLinearSyncing : leasedLaneSyncing;
+                    const laneSyncTitle =
+                      opsDomain === 'engineering'
+                        ? 'Sync Linear issues'
+                        : `Sync bank feed tasks for ${monthKey}`;
                     const draggedTask = draggedTaskId
                       ? allTasks.find(task => task.id === draggedTaskId) || null
                       : null;
@@ -3039,19 +3072,19 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
                               {laneTasks.length}
                             </span>
                           </div>
-                          {showLeasedSyncAction ? (
+                          {showLaneSyncAction ? (
                             <button
                               type="button"
                               data-kanban-interactive
                               onPointerDown={(event) => event.stopPropagation()}
-                              onClick={() => void handleLeasedLaneSync()}
-                              disabled={leasedLaneSyncing}
-                              title={`Sync bank feed tasks for ${monthKey}`}
-                              aria-label={`Sync leased lane tasks for ${monthKey}`}
+                              onClick={() => void (opsDomain === 'engineering' ? handleEngineeringLinearSync() : handleLeasedLaneSync())}
+                              disabled={laneSyncing}
+                              title={laneSyncTitle}
+                              aria-label={laneSyncTitle}
                               className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-border bg-card text-muted-foreground transition-colors hover:bg-secondary/60 disabled:cursor-not-allowed disabled:opacity-60"
                             >
                               <span className="relative inline-flex h-4 w-4 items-center justify-center">
-                                <RefreshCw className={cn('h-4 w-4', leasedLaneSyncing && 'animate-spin')} />
+                                <RefreshCw className={cn('h-4 w-4', laneSyncing && 'animate-spin')} />
                                 <Zap className="absolute h-2.5 w-2.5" />
                               </span>
                             </button>

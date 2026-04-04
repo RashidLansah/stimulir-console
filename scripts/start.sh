@@ -35,7 +35,7 @@ ACCOUNTINGCLI_PORT=8002
 DOCCLI_PORT=8003
 AGENT_PING_PORT=8091
 CHOREO_PORT=8080
-SANDBOX_AGENT_PORT=2468
+CODE_RUNTIME_PORT=2468
 HYBRIE_INFERENCE_PORT=8001
 
 is_port_listening() {
@@ -197,11 +197,11 @@ verify_internal_service_routing() {
     esac
 }
 
-maybe_start_default_sandbox() {
-    if is_true "${STIMULIR_START_SANDBOX:-true}"; then
-        start_sandbox_agent
+maybe_start_default_code_runtime() {
+    if is_true "${STIMULIR_START_CODE_RUNTIME:-true}"; then
+        start_code_runtime
     else
-        log_info "Skipping sandbox-agent (set STIMULIR_START_SANDBOX=true to auto-start)"
+        log_info "Skipping code-runtime (set STIMULIR_START_CODE_RUNTIME=true to auto-start)"
     fi
 }
 
@@ -210,7 +210,7 @@ compose_down_all() {
     if ! docker-compose \
         --profile tools \
         --profile workers \
-        --profile sandbox \
+        --profile code-runtime \
         --profile simulation \
         down --remove-orphans; then
         log_warn "Profile-aware compose down failed, retrying default down"
@@ -229,6 +229,69 @@ resolve_hybrie_server_image_tag() {
             | tr -d '\r' \
             | grep -E '^[0-9]+\\.[0-9]+\\.[0-9]+(-ci)?$' \
             | grep -v '^latest$' \
+            | head -n1 \
+            || true
+        )"
+    fi
+
+    printf '%s' "$tag"
+}
+
+resolve_code_runtime_image_tag() {
+    local tag=""
+
+    if command -v python3 > /dev/null 2>&1; then
+        tag="$(
+            python3 - <<'PY' 2>/dev/null
+import json
+import re
+import urllib.parse
+import urllib.request
+
+scope = "repository:tosi-n/code-runtime:pull"
+token_url = "https://ghcr.io/token?" + urllib.parse.urlencode({"scope": scope})
+
+with urllib.request.urlopen(token_url, timeout=20) as response:
+    token_payload = json.load(response)
+
+token = token_payload.get("token") or token_payload.get("access_token")
+if not token:
+    raise SystemExit(0)
+
+request = urllib.request.Request(
+    "https://ghcr.io/v2/tosi-n/code-runtime/tags/list",
+    headers={"Authorization": f"Bearer {token}"},
+)
+with urllib.request.urlopen(request, timeout=20) as response:
+    payload = json.load(response)
+
+pattern = re.compile(r"^(\d+)\.(\d+)\.(\d+)(-ci)?$")
+tags = []
+for raw_tag in payload.get("tags", []):
+    tag = str(raw_tag).strip()
+    match = pattern.fullmatch(tag)
+    if not match:
+        continue
+    major, minor, patch, suffix = match.groups()
+    tags.append((int(major), int(minor), int(patch), 0 if suffix is None else -1, tag))
+
+if not tags:
+    raise SystemExit(0)
+
+tags.sort(reverse=True)
+print(tags[0][4], end="")
+PY
+        )"
+    fi
+
+    if [ -z "$tag" ] && command -v gh > /dev/null 2>&1; then
+        tag="$(
+            gh api -H "Accept: application/vnd.github+json" \
+                "repos/tosi-n/code-runtime/releases?per_page=20" \
+                --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' 2>/dev/null \
+            | tr -d '\r' \
+            | sed 's/^v//' \
+            | grep -E '^[0-9]+\\.[0-9]+\\.[0-9]+(-ci)?$' \
             | head -n1 \
             || true
         )"
@@ -466,6 +529,18 @@ load_env() {
         fi
     fi
 
+    if [ -z "${CODE_RUNTIME_IMAGE_TAG:-}" ] || [ "${CODE_RUNTIME_IMAGE_TAG:-}" = "auto" ]; then
+        local resolved_code_runtime_tag
+        resolved_code_runtime_tag="$(resolve_code_runtime_image_tag)"
+        if [ -n "$resolved_code_runtime_tag" ]; then
+            export CODE_RUNTIME_IMAGE_TAG="$resolved_code_runtime_tag"
+            log_info "Resolved CODE_RUNTIME_IMAGE_TAG=${CODE_RUNTIME_IMAGE_TAG} from GitHub releases"
+        else
+            export CODE_RUNTIME_IMAGE_TAG="${CODE_RUNTIME_IMAGE_TAG_FALLBACK:-0.1.6}"
+            log_info "Defaulting CODE_RUNTIME_IMAGE_TAG=${CODE_RUNTIME_IMAGE_TAG}"
+        fi
+    fi
+
     if [ -z "${CONSOLE_PUBLIC_ORIGIN:-}" ] || [ "${CONSOLE_PUBLIC_ORIGIN:-}" = "REPLACE_ME" ]; then
         export CONSOLE_PUBLIC_ORIGIN="http://${FRONTEND_HOST}:${FRONTEND_PORT}"
     fi
@@ -560,9 +635,9 @@ load_env() {
         log_info "Using host-hydrated secrets; disabled in-container AWS Secrets Manager lookups (set STIMULIR_KEEP_CONTAINER_AWS_SECRETS=true to keep runtime fetch)"
     fi
 
-    if [ -z "${SANDBOX_AGENT_BASE_URL:-}" ]; then
-        export SANDBOX_AGENT_BASE_URL="http://localhost:${SANDBOX_AGENT_PORT}"
-        log_info "Defaulting SANDBOX_AGENT_BASE_URL=${SANDBOX_AGENT_BASE_URL}"
+    if [ -z "${CODE_RUNTIME_BASE_URL:-}" ]; then
+        export CODE_RUNTIME_BASE_URL="http://localhost:${CODE_RUNTIME_PORT}"
+        log_info "Defaulting CODE_RUNTIME_BASE_URL=${CODE_RUNTIME_BASE_URL}"
     fi
 
     verify_oauth_secret_coverage
@@ -808,31 +883,31 @@ start_mailcli() {
     start_execution_tools
 }
 
-start_sandbox_agent() {
-    log_section "Sandbox Agent (EngineeringOps)"
-    log_info "Starting sandbox-agent service..."
+start_code_runtime() {
+    log_section "Code Runtime (EngineeringOps)"
+    log_info "Starting code-runtime service..."
     cd "$PROJECT_ROOT"
 
-    export SANDBOX_AGENT_API_KEY HYBRIE_API_KEY OPENAI_API_KEY ANTHROPIC_API_KEY
+    export CODE_RUNTIME_API_KEY CODE_RUNTIME_IMAGE_TAG HYBRIE_API_KEY OPENAI_API_KEY ANTHROPIC_API_KEY
 
-    docker-compose --profile sandbox build sandbox-agent
-    docker-compose --profile sandbox up -d sandbox-agent
+    docker-compose --profile code-runtime pull code-runtime
+    docker-compose --profile code-runtime up -d code-runtime
 
-    log_info "Waiting for sandbox-agent to be ready..."
+    log_info "Waiting for code-runtime to be ready..."
     local max_attempts=30
     local attempt=0
-    local token="${SANDBOX_AGENT_API_KEY:-sandbox-agent-dev-token}"
+    local token="${CODE_RUNTIME_API_KEY:-code-runtime-dev-token}"
     while [ $attempt -lt $max_attempts ]; do
-        if curl -fsS -H "Authorization: Bearer ${token}" "http://localhost:${SANDBOX_AGENT_PORT}/v1/agents" > /dev/null 2>&1; then
-            log_success "sandbox-agent is ready (API: http://localhost:${SANDBOX_AGENT_PORT})"
+        if curl -fsS -H "Authorization: Bearer ${token}" "http://localhost:${CODE_RUNTIME_PORT}/health" > /dev/null 2>&1; then
+            log_success "code-runtime is ready (API: http://localhost:${CODE_RUNTIME_PORT})"
             return 0
         fi
         attempt=$((attempt + 1))
         sleep 2
     done
 
-    log_error "sandbox-agent failed to start within 60 seconds"
-    log_info "Check logs with: docker-compose --profile sandbox logs sandbox-agent"
+    log_error "code-runtime failed to start within 60 seconds"
+    log_info "Check logs with: docker-compose --profile code-runtime logs code-runtime"
     return 1
 }
 
@@ -1058,11 +1133,11 @@ show_status() {
         echo -e "  Agent-Ping (embedded):  ${YELLOW}NOT RUNNING${NC}"
     fi
 
-    local sandbox_token="${SANDBOX_AGENT_API_KEY:-sandbox-agent-dev-token}"
-    if curl -fsS -H "Authorization: Bearer ${sandbox_token}" "http://localhost:${SANDBOX_AGENT_PORT}/v1/agents" > /dev/null 2>&1; then
-        echo -e "  Sandbox Agent:          ${GREEN}RUNNING${NC} (http://localhost:${SANDBOX_AGENT_PORT})"
+    local code_runtime_token="${CODE_RUNTIME_API_KEY:-code-runtime-dev-token}"
+    if curl -fsS -H "Authorization: Bearer ${code_runtime_token}" "http://localhost:${CODE_RUNTIME_PORT}/health" > /dev/null 2>&1; then
+        echo -e "  Code Runtime:           ${GREEN}RUNNING${NC} (http://localhost:${CODE_RUNTIME_PORT})"
     else
-        echo -e "  Sandbox Agent:          ${YELLOW}OPTIONAL/OFF${NC}"
+        echo -e "  Code Runtime:           ${YELLOW}OPTIONAL/OFF${NC}"
     fi
 
     if curl -fsS "http://localhost:9010/health" > /dev/null 2>&1; then
@@ -1128,9 +1203,9 @@ usage() {
     echo "Usage: $0 [command]"
     echo ""
     echo "Commands:"
-    echo "  start         Start core services (default; includes sandbox unless STIMULIR_START_SANDBOX=false)"
+    echo "  start         Start core services (default; includes code-runtime unless STIMULIR_START_CODE_RUNTIME=false)"
     echo "  stop          Stop all services"
-    echo "  restart       Restart core services (includes sandbox unless STIMULIR_START_SANDBOX=false)"
+    echo "  restart       Restart core services (includes code-runtime unless STIMULIR_START_CODE_RUNTIME=false)"
     echo "  status        Show status of all services"
     echo "  logs          Show logs (add service name to filter)"
     echo ""
@@ -1139,7 +1214,7 @@ usage() {
     echo "  choreo        Start Choreo orchestration server"
     echo "  execution     Start execution-engine core (browser + agent-ping)"
     echo "  tools         Enable embedded tool APIs (mail/accounting/doc)"
-    echo "  sandbox       Start sandbox-agent service (optional)"
+    echo "  code-runtime  Start code-runtime service (optional)"
     echo "  oasis         Start oasis simulation service (optional)"
     echo "  backend       Start only backend API"
     echo "  frontend      Start only frontend dev server"
@@ -1165,7 +1240,7 @@ main() {
             start_hybrie_memory
             start_choreo
             start_execution_engine
-            maybe_start_default_sandbox
+            maybe_start_default_code_runtime
             start_oasis_simulation_service
             start_backend
             start_frontend
@@ -1185,7 +1260,7 @@ main() {
             start_hybrie_memory
             start_choreo
             start_execution_engine
-            maybe_start_default_sandbox
+            maybe_start_default_code_runtime
             start_oasis_simulation_service
             start_backend
             start_frontend
@@ -1225,10 +1300,10 @@ main() {
             start_execution_tools
             show_status
             ;;
-        sandbox)
+        code-runtime)
             check_docker
             load_env
-            start_sandbox_agent
+            start_code_runtime
             show_status
             ;;
         oasis)

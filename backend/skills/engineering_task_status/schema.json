@@ -1,0 +1,19 @@
+{
+  "id": "engineering_task_status",
+  "name": "Engineering Task Status",
+  "domain": "engineering_ops",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "task status", "what's pending", "my tasks", "backlog status",
+    "what needs attention", "overview of tasks",
+    "what's in progress", "executing tasks", "blocked tasks",
+    "failed tasks", "task summary", "sprint status", "issue status",
+    "how are my tasks", "show me the backlog", "whats pending",
+    "task progress", "engineering backlog", "stimulir tasks"
+  ],
+  "output_format": "inline_widget",
+  "requires_data": ["workspace_tasks"],
+  "widget_type": "application/vnd.stimulir.widget+html",
+  "inline": true,
+  "max_widget_chars": 2000
+}
