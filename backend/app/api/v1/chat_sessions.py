@@ -169,14 +169,14 @@ def _sort_messages(messages: List[AgentMessage]) -> List[AgentMessage]:
     )
 
 
-def _to_summary(chat: AgentChat) -> ChatSessionSummaryOut:
+def _to_summary(chat: AgentChat, *, session_key: Optional[str] = None) -> ChatSessionSummaryOut:
     messages = _sort_messages(list(chat.messages or []))
     non_system_count = sum(1 for m in messages if _role_value(m) in {"user", "assistant"})
     updated_at = getattr(messages[-1], "created_at", None) if messages else None
     operation = getattr(chat, "business_operation", None)
 
     return ChatSessionSummaryOut(
-        id=str(chat.id),
+        id=str(session_key or chat.id),
         title=_title_for_chat(chat, messages),
         summary=_summary_for_chat(messages),
         domain=_infer_domain(chat),
@@ -365,6 +365,7 @@ async def list_chat_sessions(
     db_user=Depends(rbac.get_db_user),
 ):
     user_id = UUID(current_user["id"])
+    raw_user_id = str(current_user["id"])
     is_superadmin = bool(getattr(db_user, "is_superadmin", False))
     memberships = await _member_profile_ids(db, user_id)
 
@@ -419,7 +420,16 @@ async def list_chat_sessions(
         stmt = stmt.where(*filters)
 
     rows = (await db.execute(stmt)).scalars().unique().all()
-    return [_to_summary(chat) for chat in rows]
+    summaries: List[ChatSessionSummaryOut] = []
+    for chat in rows:
+        internal_key = str(chat.communication_session_key or "").strip()
+        external_key = (
+            externalize_chat_session_key(user_id=raw_user_id, internal_key=internal_key)
+            if internal_key
+            else str(chat.id)
+        )
+        summaries.append(_to_summary(chat, session_key=external_key))
+    return summaries
 
 
 @router.get("/{session_id}", response_model=ChatSessionDetailOut)
@@ -447,3 +457,34 @@ async def get_chat_session(
                 raise HTTPException(status_code=403, detail="Not a member of this business profile")
 
     return _to_detail(chat)
+
+
+@router.delete("/by-key/{session_key:path}")
+async def delete_chat_session_by_key(
+    session_key: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+    db_user=Depends(rbac.get_db_user),
+):
+    raw_user_id = str(current_user.get("id") or "").strip()
+    try:
+        user_id = UUID(raw_user_id)
+    except Exception as exc:
+        raise HTTPException(status_code=401, detail="Invalid authenticated user") from exc
+
+    internal_key = build_internal_chat_session_key(user_id=raw_user_id, session_key=session_key)
+    stmt = select(AgentChat).where(AgentChat.communication_session_key == internal_key)
+    chat = (await db.execute(stmt)).scalar_one_or_none()
+    if chat is None:
+        raise HTTPException(status_code=404, detail="Chat session not found")
+
+    if chat.business_profile_id:
+        is_superadmin = bool(getattr(db_user, "is_superadmin", False))
+        if not is_superadmin:
+            memberships = await _member_profile_ids(db, user_id)
+            if chat.business_profile_id not in memberships:
+                raise HTTPException(status_code=403, detail="Not a member of this business profile")
+
+    await db.delete(chat)
+    await db.commit()
+    return {"success": True}

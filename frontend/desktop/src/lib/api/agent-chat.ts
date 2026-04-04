@@ -26,6 +26,7 @@ const AGENT_CHAT_BASE = '/api/v1/agent-chat';
 const GROWTH_CHAT_BASE = '/api/v1/growth';
 const FINANCE_CHAT_BASE = '/api/v1/finance-chat';
 const ENGINEERING_CHAT_BASE = '/api/v1/engineering-chat';
+const CHAT_SESSIONS_BASE = '/api/v1/chat-sessions';
 
 // =============================================================================
 // SIMPLE CHAT API (uses /api/v1/finance-chat/chat)
@@ -523,19 +524,31 @@ export const chatSessionsApi = {
    * List all chat sessions for the current user
    */
   list: async (params?: {
-    mode?: AgentMode;
+    domain?: string;
+    business_profile_id?: string;
+    month_key?: string;
     limit?: number;
     offset?: number;
   }): Promise<ChatSessionSummary[]> => {
-    const res = await apiClient.get(`${AGENT_CHAT_BASE}/sessions`, { params });
-    return res.data;
+    const res = await apiClient.get(CHAT_SESSIONS_BASE, { params });
+    return (res.data || []).map((row: any) => ({
+      id: String(row.id || ''),
+      mode: 'chat' as AgentMode,
+      title: String(row.title || 'AI Chat'),
+      status: 'active',
+      messageCount: Number(row.message_count || row.messageCount || 0),
+      lastMessage: String(row.summary || '').trim() || undefined,
+      createdAt: String(row.created_at || row.createdAt || new Date().toISOString()),
+      updatedAt: String(row.updated_at || row.updatedAt || row.created_at || new Date().toISOString()),
+    }));
   },
 
   /**
    * Get a specific chat session with messages
    */
   get: async (sessionId: string): Promise<ChatSession> => {
-    const res = await apiClient.get(`${AGENT_CHAT_BASE}/sessions/${sessionId}`);
+    const encoded = encodeURIComponent(sessionId);
+    const res = await apiClient.get(`${CHAT_SESSIONS_BASE}/by-key/${encoded}`);
     return res.data;
   },
 
@@ -559,7 +572,8 @@ export const chatSessionsApi = {
    * Delete a chat session
    */
   delete: async (sessionId: string): Promise<void> => {
-    await apiClient.delete(`${AGENT_CHAT_BASE}/sessions/${sessionId}`);
+    const encoded = encodeURIComponent(sessionId);
+    await apiClient.delete(`${CHAT_SESSIONS_BASE}/by-key/${encoded}`);
   },
 
   /**

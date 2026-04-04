@@ -60,6 +60,14 @@ interface StoredSession {
   };
 }
 
+function createSimpleSessionKey(): string {
+  const randomId =
+    typeof globalThis.crypto?.randomUUID === 'function'
+      ? globalThis.crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  return `chat-${randomId}`;
+}
+
 export function parseStoredArray<T>(stored: string | null): T[] {
   if (!stored) return [];
   try {
@@ -836,7 +844,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
   const [isStreaming, setIsStreaming] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [streamingMessageId, setStreamingMessageId] = useState<string | null>(null);
-  const [useSimpleMode, setUseSimpleMode] = useState(true); // Use simple API by default
+  const [useSimpleMode, setUseSimpleMode] = useState(true); // Active streaming path with DB-backed session restore
   const [useStreaming, setUseStreaming] = useState(true);
   const [pendingActions, _setPendingActions] = useState<ActionProposal[]>([]); // Proposed actions awaiting confirmation
   const [extAppCards, _setExtAppCards] = useState<RuntimeExtAppCard[]>([]);
@@ -1234,9 +1242,9 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
     setIsLoading(true);
     setError(null);
 
-    // In simple mode, create a local session and persist to localStorage
+    // In simple mode, create a stable external session key and persist to localStorage
     if (useSimpleMode) {
-      const sessionId = `local-${Date.now()}`;
+      const sessionId = createSimpleSessionKey();
       const now = new Date().toISOString();
       const localSession: ChatSession = {
         id: sessionId,
@@ -1411,12 +1419,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
     }
 
     try {
-      let loadedSession: ChatSession;
-      try {
-        loadedSession = await chatSessionsApi.getByKey(sessionId);
-      } catch {
-        loadedSession = await agentChatApi.sessions.get(sessionId);
-      }
+      const loadedSession = await chatSessionsApi.getByKey(sessionId);
       const hydratedMessages = (loadedSession.messages || []).map((message) => hydrateMessageTranscript(message));
       const hydratedSession: ChatSession = {
         ...loadedSession,
@@ -1969,7 +1972,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
             }
 
             // Save to localStorage
-            if (sessionId && sessionId.startsWith('local-') && useSimpleMode) {
+            if (sessionId && useSimpleMode) {
               const existingMessages = getStoredMessages(sessionId);
               const isFirstResponse = existingMessages.filter(m => m.role === 'assistant').length === 0;
               const allMessagesToSave = [...existingMessages, userMessage, completedAssistantMessage];
@@ -2078,7 +2081,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
             }
 
             // Save to localStorage
-            if (sessionId && sessionId.startsWith('local-') && useSimpleMode) {
+            if (sessionId && useSimpleMode) {
               const existingMessages = getStoredMessages(sessionId);
               const isFirstResponse = existingMessages.filter(m => m.role === 'assistant').length === 0;
               const allMessagesToSave = [...existingMessages, userMessage, completedAssistantMessage];
@@ -2208,7 +2211,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
             }
 
             // Save to localStorage if we have a session
-            if (sessionId && sessionId.startsWith('local-') && useSimpleMode) {
+            if (sessionId && useSimpleMode) {
               const existingMessages = getStoredMessages(sessionId);
               const isFirstResponse = existingMessages.filter(m => m.role === 'assistant').length === 0;
               const allMessagesToSave = [...existingMessages, userMessage, completedAssistantMessage];
@@ -2359,7 +2362,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
               conversationRef.current.push({ role: 'assistant', content: accumulatedContent });
             }
 
-            if (sessionId && sessionId.startsWith('local-') && useSimpleMode) {
+            if (sessionId && useSimpleMode) {
               const existingMessages = getStoredMessages(sessionId);
               const isFirstResponse = existingMessages.filter((m) => m.role === 'assistant').length === 0;
               const allMessagesToSave = [...existingMessages, userMessage, completedAssistantMessage];
@@ -2437,7 +2440,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
             }
 
             // Save to localStorage if we have a session
-            if (sessionId && sessionId.startsWith('local-') && useSimpleMode) {
+            if (sessionId && useSimpleMode) {
               const existingMessages = getStoredMessages(sessionId);
               const isFirstResponse = existingMessages.filter(m => m.role === 'assistant').length === 0;
               const allMessagesToSave = [...existingMessages, userMessage, completedAssistantMessage];
@@ -2668,7 +2671,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
               }
 
                 // Do not block input re-enable on title/summary generation.
-                if (sessionId && sessionId.startsWith('local-') && useSimpleMode) {
+                if (sessionId && useSimpleMode) {
                   const existingMessages = getStoredMessages(sessionId);
                   const isFirstResponse = existingMessages.filter(m => m.role === 'assistant').length === 0;
                   const allMessagesToSave = [...existingMessages, userMessage, finalizedAssistantMessage];
@@ -3430,16 +3433,37 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
 
   // List sessions
   const listSessions = useCallback(async (): Promise<ChatSessionSummary[]> => {
-    // In simple mode, return sessions from local storage
+    // In simple mode, use the persisted chat session index first and merge any
+    // unsent local drafts as a fallback.
     if (useSimpleMode) {
       const stored = getStoredSessions();
-      // Sort by updatedAt descending (most recently used first)
-      // Also prioritize sessions with messages over empty ones
+      try {
+        const persisted = await chatSessionsApi.list();
+        const persistedIds = new Set(persisted.map((row) => row.id));
+        const localDrafts = stored
+          .filter((row) => !persistedIds.has(row.id))
+          .map((row) => ({
+            id: row.id,
+            mode: row.mode,
+            title: row.title,
+            status: 'active' as const,
+            messageCount: row.messageCount,
+            lastMessage: row.metadata?.summary,
+            createdAt: row.createdAt,
+            updatedAt: row.updatedAt,
+          }));
+        const merged = [...persisted, ...localDrafts];
+        return merged.sort((a, b) => {
+          if (a.messageCount > 0 && b.messageCount === 0) return -1;
+          if (b.messageCount > 0 && a.messageCount === 0) return 1;
+          return new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime();
+        });
+      } catch (err: any) {
+        console.warn('Persisted chat sessions unavailable, falling back to local cache:', err?.message || err);
+      }
       const sorted = [...stored].sort((a, b) => {
-        // First, prioritize sessions with messages
         if (a.messageCount > 0 && b.messageCount === 0) return -1;
         if (b.messageCount > 0 && a.messageCount === 0) return 1;
-        // Then sort by updatedAt descending
         return new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime();
       });
       return sorted.map(s => ({
@@ -3448,6 +3472,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
         title: s.title,
         status: 'active' as const,
         messageCount: s.messageCount,
+        lastMessage: s.metadata?.summary,
         createdAt: s.createdAt,
         updatedAt: s.updatedAt,
       }));
@@ -3463,8 +3488,14 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
 
   // Delete session
   const deleteSession = useCallback(async (sessionId: string): Promise<void> => {
-    // In simple mode, delete from local storage
-    if (useSimpleMode && sessionId.startsWith('local-')) {
+    // In simple mode, persisted chat state lives in Postgres but we still keep
+    // a local cache for resume and offline fallback.
+    if (useSimpleMode) {
+      try {
+        await chatSessionsApi.delete(sessionId);
+      } catch (err) {
+        console.debug('[useAgentChat] Persisted delete unavailable', err);
+      }
       const sessions = getStoredSessions();
       const filtered = sessions.filter(s => s.id !== sessionId);
       saveStoredSessions(filtered);
