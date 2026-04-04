@@ -14,6 +14,10 @@ on:
     secrets:
       AWS_DEPLOY_ROLE_ARN:
         required: true
+      GHCR_READ_TOKEN:
+        required: false
+      GHCR_USERNAME:
+        required: false
   workflow_dispatch:
     inputs:
       environment:
@@ -39,6 +43,8 @@ jobs:
       TF_IN_AUTOMATION: "true"
       TF_STATE_BUCKET: stimulir-terraform-state-231127565109-eu-west-2
       TF_LOCK_TABLE: stimulir-terraform-locks
+      GHCR_READ_TOKEN: ${{ secrets.GHCR_READ_TOKEN }}
+      GHCR_USERNAME: ${{ secrets.GHCR_USERNAME }}
 
     steps:
       - uses: actions/checkout@v4
@@ -65,11 +71,11 @@ jobs:
           role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
 
       - name: Log in to GHCR for upstream mirrors
-        if: ${{ secrets.GHCR_READ_TOKEN != '' }}
+        if: ${{ env.GHCR_READ_TOKEN != '' }}
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
-          username: ${{ secrets.GHCR_USERNAME != '' && secrets.GHCR_USERNAME || github.repository_owner }}
+          username: ${{ env.GHCR_USERNAME != '' && env.GHCR_USERNAME || github.repository_owner }}
           password: ${{ secrets.GHCR_READ_TOKEN }}
 
       - name: Bootstrap Terraform backend (S3 + DynamoDB)
