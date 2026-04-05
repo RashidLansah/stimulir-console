@@ -285,11 +285,14 @@ locals {
       desired_count = var.code_runtime_desired_count
       environment = merge(local.runtime_env_base, {
         APP_ROLE                           = "api"
+        CODING_RUNTIME_MODEL               = "moonshotai/Kimi-K2.5"
+        OPENAI_BASE_URL                    = "${local.hybrie_internal_url}/v1"
         STIMULIR_BACKEND_INTERNAL_BASE_URL = local.api_internal_url
       })
       secrets = {
         # Compatibility bridge: notification secret still stores the old key name.
         CODE_RUNTIME_API_KEY              = "${try(module.secrets_manager.secret_arns["backend/notification"], "")}:SANDBOX_AGENT_API_KEY::"
+        OPENAI_API_KEY                    = "${try(module.secrets_manager.secret_arns["backend/hybrie"], "")}:HYBRIE_API_KEY::"
         STIMULIR_BACKEND_INTERNAL_API_KEY = "${try(module.secrets_manager.secret_arns["backend/notification"], "")}:SANDBOX_AGENT_API_KEY::"
       }
       autoscaling = {
