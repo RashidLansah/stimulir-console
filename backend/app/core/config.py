@@ -263,19 +263,22 @@ class Settings(BaseSettings):
     GITHUB_OAUTH_CLIENT_ID: str = ""
     GITHUB_OAUTH_CLIENT_SECRET: str = ""
     GITHUB_OAUTH_SCOPES: str = "repo,read:org"
+    GITHUB_OAUTH_REDIRECT_URI: str = ""
 
     # Linear OAuth App (for linear_mcp token acquisition)
     LINEAR_OAUTH_CLIENT_ID: str = ""
     LINEAR_OAUTH_CLIENT_SECRET: str = ""
     LINEAR_OAUTH_SCOPES: str = "read,write"
+    LINEAR_OAUTH_REDIRECT_URI: str = ""
 
     # Notion OAuth App (for notion_mcp token acquisition)
     NOTION_OAUTH_CLIENT_ID: str = ""
     NOTION_OAUTH_CLIENT_SECRET: str = ""
+    NOTION_OAUTH_REDIRECT_URI: str = ""
 
     # AI Provider OAuth — reserved for when Anthropic/OpenAI offer third-party
     # OAuth app registration. Until then, credentials are managed on the
-    # sandbox-agent side via CLI login (claude auth login / codex auth login).
+    # code-runtime side via CLI login (claude auth login / codex auth login).
     ANTHROPIC_OAUTH_CLIENT_ID: str = ""
     ANTHROPIC_OAUTH_CLIENT_SECRET: str = ""
     OPENAI_OAUTH_CLIENT_ID: str = ""
@@ -290,12 +293,14 @@ class Settings(BaseSettings):
     ATTIO_OAUTH_CLIENT_ID: str = ""
     ATTIO_OAUTH_CLIENT_SECRET: str = ""
     ATTIO_OAUTH_SCOPES: str = ""
+    ATTIO_API_KEY: str = ""
 
     STRIPE_CONNECT_CLIENT_ID: str = ""
     # Deprecated name retained for backward compatibility with existing secrets.
     STRIPE_CONNECT_CLIENT_SECRET: str = ""
     STRIPE_CONNECT_SECRET_API_KEY: str = ""
     STRIPE_CONNECT_SCOPES: str = ""
+    STRIPE_API_KEY: str = ""
 
     # ============================================
     # Voice Agent (LiveKit session runtime)
@@ -346,7 +351,15 @@ class Settings(BaseSettings):
             return ""
         return s.rstrip("/")
 
-    @field_validator("TRUELAYER_AUTH_BASE_URL", "TRUELAYER_API_BASE_URL", "TRUELAYER_REDIRECT_URI", mode="before")
+    @field_validator(
+        "TRUELAYER_AUTH_BASE_URL",
+        "TRUELAYER_API_BASE_URL",
+        "TRUELAYER_REDIRECT_URI",
+        "GITHUB_OAUTH_REDIRECT_URI",
+        "LINEAR_OAUTH_REDIRECT_URI",
+        "NOTION_OAUTH_REDIRECT_URI",
+        mode="before",
+    )
     @classmethod
     def _normalize_optional_url(cls, v: object) -> str:
         s = ("" if v is None else str(v)).strip()
@@ -453,6 +466,7 @@ class Settings(BaseSettings):
     # ============================================
     AGENT_PING_ENABLED: bool = False
     AGENT_PING_SERVER_URL: str = "http://localhost:8091"
+    AGENT_PING_ADAPTER_RUNTIME_URL: str = ""
     AGENT_PING_TOKEN: str = ""
 
     # ============================================
@@ -570,14 +584,15 @@ class Settings(BaseSettings):
     ENGINEERING_OPS_ENABLED: bool = True
     ENGINEERING_OPS_FILES_ENABLED: bool = False
     ENGINEERING_OPS_WORKSPACE_ROOT: str = ""
-    SANDBOX_AGENT_BASE_URL: str = ""
-    SANDBOX_AGENT_API_KEY: str = ""
-    SANDBOX_AGENT_DEFAULT_AGENT: str = "opencode"
-    SANDBOX_AGENT_DEFAULT_MODEL: str = "hybrie-token-factory/moonshotai/Kimi-K2.5"
-    SANDBOX_AGENT_DEFAULT_PERMISSION_MODE: str = "bypass"
-    SANDBOX_USE_REST_API: bool = True  # REST API is the default; set False only to fallback to legacy ACP
-    SANDBOX_AGENT_DEFAULT_AGENT_MODE: str = "build"
-    SANDBOX_AGENT_TIMEOUT_SECONDS: int = 90
+    CODE_RUNTIME_BASE_URL: str = ""
+    CODE_RUNTIME_API_KEY: str = ""
+    CODE_RUNTIME_DEFAULT_AGENT: str = "opencode"
+    CODE_RUNTIME_DEFAULT_MODEL: str = "hybrie-token-factory/moonshotai/Kimi-K2.5"
+    CODE_RUNTIME_DEFAULT_PERMISSION_MODE: str = "bypass"
+    CODE_RUNTIME_USE_REST_API: bool = True  # REST API is the default for code-runtime.
+    CODE_RUNTIME_DEFAULT_AGENT_MODE: str = "build"
+    CODE_RUNTIME_TIMEOUT_SECONDS: int = 90
+
     # Per-event idle guard for chat streaming. Set > 0 to enable, 0 to disable.
     SANDBOX_CHAT_STREAM_IDLE_TIMEOUT_SECONDS: int = 0
     # Abort or fall back when the sandbox keeps emitting internal events
@@ -592,10 +607,6 @@ class Settings(BaseSettings):
     # Agent SDK keys (for claude-code and codex agent runtimes)
     ANTHROPIC_API_KEY: str = ""
     OPENAI_API_KEY: str = ""
-
-    # GitHub App (EngineeringOps write access)
-    GITHUB_APP_ID: str = ""
-    GITHUB_APP_PRIVATE_KEY_BASE64: str = ""
 
     # ============================================
     # Engineering Ops Integrations (MCP) + Ingestion

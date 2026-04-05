@@ -3,25 +3,25 @@ import asyncio
 import pytest
 
 from app.core.config import settings
-from app.services.sandbox_agent_service import (
+from app.services.code_runtime_service import (
     DevActionState,
     DevSessionState,
-    SandboxAgentService,
-    SandboxAgentUnavailableError,
+    CodeRuntimeService,
+    CodeRuntimeUnavailableError,
     UpstreamHealth,
 )
 
 
 @pytest.mark.asyncio
 async def test_create_session_sends_default_sandbox_payload(monkeypatch):
-    service = SandboxAgentService()
+    service = CodeRuntimeService()
 
     monkeypatch.setattr(settings, "ENGINEERING_OPS_ENABLED", True)
-    monkeypatch.setattr(settings, "SANDBOX_AGENT_BASE_URL", "http://sandbox-agent:2468")
-    monkeypatch.setattr(settings, "SANDBOX_AGENT_DEFAULT_AGENT", "opencode")
-    monkeypatch.setattr(settings, "SANDBOX_AGENT_DEFAULT_MODEL", "hybrie-token-factory/moonshotai/Kimi-K2.5")
-    monkeypatch.setattr(settings, "SANDBOX_AGENT_DEFAULT_PERMISSION_MODE", "bypass")
-    monkeypatch.setattr(settings, "SANDBOX_AGENT_DEFAULT_AGENT_MODE", "build")
+    monkeypatch.setattr(settings, "CODE_RUNTIME_BASE_URL", "http://code-runtime:2468")
+    monkeypatch.setattr(settings, "CODE_RUNTIME_DEFAULT_AGENT", "opencode")
+    monkeypatch.setattr(settings, "CODE_RUNTIME_DEFAULT_MODEL", "hybrie-token-factory/moonshotai/Kimi-K2.5")
+    monkeypatch.setattr(settings, "CODE_RUNTIME_DEFAULT_PERMISSION_MODE", "bypass")
+    monkeypatch.setattr(settings, "CODE_RUNTIME_DEFAULT_AGENT_MODE", "build")
 
     calls: list[dict] = []
 
@@ -56,10 +56,10 @@ async def test_create_session_sends_default_sandbox_payload(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_run_command_stream_maps_to_output_and_completion_events(monkeypatch):
-    service = SandboxAgentService()
+    service = CodeRuntimeService()
 
     monkeypatch.setattr(settings, "ENGINEERING_OPS_ENABLED", True)
-    monkeypatch.setattr(settings, "SANDBOX_AGENT_BASE_URL", "http://sandbox-agent:2468")
+    monkeypatch.setattr(settings, "CODE_RUNTIME_BASE_URL", "http://code-runtime:2468")
 
     async def fake_health(force: bool) -> UpstreamHealth:
         return UpstreamHealth(healthy=True, agents=["opencode"])
@@ -127,17 +127,17 @@ async def test_run_command_stream_maps_to_output_and_completion_events(monkeypat
 
 @pytest.mark.asyncio
 async def test_create_session_fails_fast_when_upstream_unavailable(monkeypatch):
-    service = SandboxAgentService()
+    service = CodeRuntimeService()
 
     monkeypatch.setattr(settings, "ENGINEERING_OPS_ENABLED", True)
-    monkeypatch.setattr(settings, "SANDBOX_AGENT_BASE_URL", "http://sandbox-agent:2468")
+    monkeypatch.setattr(settings, "CODE_RUNTIME_BASE_URL", "http://code-runtime:2468")
 
     async def fake_health(force: bool) -> UpstreamHealth:
         return UpstreamHealth(healthy=False, reason="upstream offline")
 
     monkeypatch.setattr(service, "_check_upstream_health", fake_health)
 
-    with pytest.raises(SandboxAgentUnavailableError):
+    with pytest.raises(CodeRuntimeUnavailableError):
         await service.create_session(
             user_id="user-1",
             chat_session_id="chat-1",
@@ -147,9 +147,9 @@ async def test_create_session_fails_fast_when_upstream_unavailable(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_capabilities_reports_missing_config_as_offline(monkeypatch):
-    service = SandboxAgentService()
+    service = CodeRuntimeService()
     monkeypatch.setattr(settings, "ENGINEERING_OPS_ENABLED", True)
-    monkeypatch.setattr(settings, "SANDBOX_AGENT_BASE_URL", "")
+    monkeypatch.setattr(settings, "CODE_RUNTIME_BASE_URL", "")
 
     capabilities = await service.get_capabilities()
 
@@ -161,10 +161,10 @@ async def test_capabilities_reports_missing_config_as_offline(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_task_handoff_action_executes_and_completes(monkeypatch):
-    service = SandboxAgentService()
+    service = CodeRuntimeService()
 
     monkeypatch.setattr(settings, "ENGINEERING_OPS_ENABLED", True)
-    monkeypatch.setattr(settings, "SANDBOX_AGENT_BASE_URL", "http://sandbox-agent:2468")
+    monkeypatch.setattr(settings, "CODE_RUNTIME_BASE_URL", "http://code-runtime:2468")
 
     async def fake_health(force: bool) -> UpstreamHealth:
         return UpstreamHealth(healthy=True, agents=["opencode"])
@@ -222,7 +222,7 @@ async def test_task_handoff_action_executes_and_completes(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_stream_turn_handles_top_level_delta_and_turn_end() -> None:
-    service = SandboxAgentService()
+    service = CodeRuntimeService()
     session = DevSessionState(
         id="dev-test-session",
         user_id="user-1",
@@ -259,10 +259,9 @@ async def test_stream_turn_handles_top_level_delta_and_turn_end() -> None:
     assert "COMMAND:" in action.output
     assert "EXIT_CODE" in action.output
 
-
 @pytest.mark.asyncio
 async def test_stream_turn_requires_completion_or_output() -> None:
-    service = SandboxAgentService()
+    service = CodeRuntimeService()
     session = DevSessionState(
         id="dev-test-session-2",
         user_id="user-2",
@@ -292,8 +291,8 @@ async def test_stream_turn_requires_completion_or_output() -> None:
 
 @pytest.mark.asyncio
 async def test_acp_stream_classifies_reasoning_content_without_text_leak(monkeypatch):
-    service = SandboxAgentService()
-    monkeypatch.setattr(settings, "SANDBOX_AGENT_BASE_URL", "http://sandbox-agent:2468")
+    service = CodeRuntimeService()
+    monkeypatch.setattr(settings, "CODE_RUNTIME_BASE_URL", "http://code-runtime:2468")
 
     async def fake_acp_call(*args, **kwargs):
         return {"jsonrpc": "2.0", "id": 1, "result": {}}
@@ -341,7 +340,7 @@ async def test_acp_stream_classifies_reasoning_content_without_text_leak(monkeyp
         def stream(self, *args, **kwargs):
             return _FakeStreamResponse()
 
-    monkeypatch.setattr("app.services.sandbox_agent_service.httpx.AsyncClient", _FakeAsyncClient)
+    monkeypatch.setattr("app.services.code_runtime_service.httpx.AsyncClient", _FakeAsyncClient)
 
     events = [
         event
@@ -363,8 +362,8 @@ async def test_acp_stream_classifies_reasoning_content_without_text_leak(monkeyp
 
 @pytest.mark.asyncio
 async def test_acp_stream_classifies_root_wrapped_reasoning_without_text_leak(monkeypatch):
-    service = SandboxAgentService()
-    monkeypatch.setattr(settings, "SANDBOX_AGENT_BASE_URL", "http://sandbox-agent:2468")
+    service = CodeRuntimeService()
+    monkeypatch.setattr(settings, "CODE_RUNTIME_BASE_URL", "http://code-runtime:2468")
 
     async def fake_acp_call(*args, **kwargs):
         return {"jsonrpc": "2.0", "id": 1, "result": {}}
@@ -406,7 +405,7 @@ async def test_acp_stream_classifies_root_wrapped_reasoning_without_text_leak(mo
         def stream(self, *args, **kwargs):
             return _FakeStreamResponse()
 
-    monkeypatch.setattr("app.services.sandbox_agent_service.httpx.AsyncClient", _FakeAsyncClient)
+    monkeypatch.setattr("app.services.code_runtime_service.httpx.AsyncClient", _FakeAsyncClient)
 
     events = [
         event
@@ -427,8 +426,8 @@ async def test_acp_stream_classifies_root_wrapped_reasoning_without_text_leak(mo
 
 @pytest.mark.asyncio
 async def test_acp_stream_dedupes_text_deltas_from_nested_envelope_paths(monkeypatch):
-    service = SandboxAgentService()
-    monkeypatch.setattr(settings, "SANDBOX_AGENT_BASE_URL", "http://sandbox-agent:2468")
+    service = CodeRuntimeService()
+    monkeypatch.setattr(settings, "CODE_RUNTIME_BASE_URL", "http://code-runtime:2468")
 
     async def fake_acp_call(*args, **kwargs):
         return {"jsonrpc": "2.0", "id": 1, "result": {}}
@@ -476,7 +475,7 @@ async def test_acp_stream_dedupes_text_deltas_from_nested_envelope_paths(monkeyp
         def stream(self, *args, **kwargs):
             return _FakeStreamResponse()
 
-    monkeypatch.setattr("app.services.sandbox_agent_service.httpx.AsyncClient", _FakeAsyncClient)
+    monkeypatch.setattr("app.services.code_runtime_service.httpx.AsyncClient", _FakeAsyncClient)
 
     events = [
         event
@@ -494,8 +493,8 @@ async def test_acp_stream_dedupes_text_deltas_from_nested_envelope_paths(monkeyp
 
 @pytest.mark.asyncio
 async def test_acp_stream_ignores_non_stream_prompt_payload_echo(monkeypatch):
-    service = SandboxAgentService()
-    monkeypatch.setattr(settings, "SANDBOX_AGENT_BASE_URL", "http://sandbox-agent:2468")
+    service = CodeRuntimeService()
+    monkeypatch.setattr(settings, "CODE_RUNTIME_BASE_URL", "http://code-runtime:2468")
 
     async def fake_acp_call(*args, **kwargs):
         return {"jsonrpc": "2.0", "id": 1, "result": {}}
@@ -543,7 +542,7 @@ async def test_acp_stream_ignores_non_stream_prompt_payload_echo(monkeypatch):
         def stream(self, *args, **kwargs):
             return _FakeStreamResponse()
 
-    monkeypatch.setattr("app.services.sandbox_agent_service.httpx.AsyncClient", _FakeAsyncClient)
+    monkeypatch.setattr("app.services.code_runtime_service.httpx.AsyncClient", _FakeAsyncClient)
 
     events = [
         event
@@ -562,8 +561,8 @@ async def test_acp_stream_ignores_non_stream_prompt_payload_echo(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_acp_stream_filters_reasoning_text_when_replayed_as_content(monkeypatch):
-    service = SandboxAgentService()
-    monkeypatch.setattr(settings, "SANDBOX_AGENT_BASE_URL", "http://sandbox-agent:2468")
+    service = CodeRuntimeService()
+    monkeypatch.setattr(settings, "CODE_RUNTIME_BASE_URL", "http://code-runtime:2468")
 
     async def fake_acp_call(*args, **kwargs):
         return {"jsonrpc": "2.0", "id": 1, "result": {}}
@@ -616,7 +615,7 @@ async def test_acp_stream_filters_reasoning_text_when_replayed_as_content(monkey
         def stream(self, *args, **kwargs):
             return _FakeStreamResponse()
 
-    monkeypatch.setattr("app.services.sandbox_agent_service.httpx.AsyncClient", _FakeAsyncClient)
+    monkeypatch.setattr("app.services.code_runtime_service.httpx.AsyncClient", _FakeAsyncClient)
 
     events = [
         event
@@ -636,8 +635,8 @@ async def test_acp_stream_filters_reasoning_text_when_replayed_as_content(monkey
 
 @pytest.mark.asyncio
 async def test_acp_stream_trims_leading_reasoning_prefix_from_content_snapshot(monkeypatch):
-    service = SandboxAgentService()
-    monkeypatch.setattr(settings, "SANDBOX_AGENT_BASE_URL", "http://sandbox-agent:2468")
+    service = CodeRuntimeService()
+    monkeypatch.setattr(settings, "CODE_RUNTIME_BASE_URL", "http://code-runtime:2468")
 
     async def fake_acp_call(*args, **kwargs):
         return {"jsonrpc": "2.0", "id": 1, "result": {}}
@@ -690,7 +689,7 @@ async def test_acp_stream_trims_leading_reasoning_prefix_from_content_snapshot(m
         def stream(self, *args, **kwargs):
             return _FakeStreamResponse()
 
-    monkeypatch.setattr("app.services.sandbox_agent_service.httpx.AsyncClient", _FakeAsyncClient)
+    monkeypatch.setattr("app.services.code_runtime_service.httpx.AsyncClient", _FakeAsyncClient)
 
     events = [
         event
@@ -710,8 +709,8 @@ async def test_acp_stream_trims_leading_reasoning_prefix_from_content_snapshot(m
 
 @pytest.mark.asyncio
 async def test_acp_stream_preserves_markdown_newlines_when_trimming_reasoning_prefix(monkeypatch):
-    service = SandboxAgentService()
-    monkeypatch.setattr(settings, "SANDBOX_AGENT_BASE_URL", "http://sandbox-agent:2468")
+    service = CodeRuntimeService()
+    monkeypatch.setattr(settings, "CODE_RUNTIME_BASE_URL", "http://code-runtime:2468")
 
     async def fake_acp_call(*args, **kwargs):
         return {"jsonrpc": "2.0", "id": 1, "result": {}}
@@ -759,7 +758,7 @@ async def test_acp_stream_preserves_markdown_newlines_when_trimming_reasoning_pr
         def stream(self, *args, **kwargs):
             return _FakeStreamResponse()
 
-    monkeypatch.setattr("app.services.sandbox_agent_service.httpx.AsyncClient", _FakeAsyncClient)
+    monkeypatch.setattr("app.services.code_runtime_service.httpx.AsyncClient", _FakeAsyncClient)
 
     events = [
         event
@@ -779,8 +778,8 @@ async def test_acp_stream_preserves_markdown_newlines_when_trimming_reasoning_pr
 
 @pytest.mark.asyncio
 async def test_acp_stream_completed_snapshot_keeps_richer_markdown_structure(monkeypatch):
-    service = SandboxAgentService()
-    monkeypatch.setattr(settings, "SANDBOX_AGENT_BASE_URL", "http://sandbox-agent:2468")
+    service = CodeRuntimeService()
+    monkeypatch.setattr(settings, "CODE_RUNTIME_BASE_URL", "http://code-runtime:2468")
 
     async def fake_acp_call(*args, **kwargs):
         return {"jsonrpc": "2.0", "id": 1, "result": {}}
@@ -828,7 +827,7 @@ async def test_acp_stream_completed_snapshot_keeps_richer_markdown_structure(mon
         def stream(self, *args, **kwargs):
             return _FakeStreamResponse()
 
-    monkeypatch.setattr("app.services.sandbox_agent_service.httpx.AsyncClient", _FakeAsyncClient)
+    monkeypatch.setattr("app.services.code_runtime_service.httpx.AsyncClient", _FakeAsyncClient)
 
     events = [
         event
@@ -851,8 +850,8 @@ async def test_acp_stream_completed_snapshot_keeps_richer_markdown_structure(mon
 
 @pytest.mark.asyncio
 async def test_acp_stream_preserves_quoted_prefix_as_content_when_not_explicit_reasoning(monkeypatch):
-    service = SandboxAgentService()
-    monkeypatch.setattr(settings, "SANDBOX_AGENT_BASE_URL", "http://sandbox-agent:2468")
+    service = CodeRuntimeService()
+    monkeypatch.setattr(settings, "CODE_RUNTIME_BASE_URL", "http://code-runtime:2468")
 
     async def fake_acp_call(*args, **kwargs):
         return {"jsonrpc": "2.0", "id": 1, "result": {}}
@@ -900,7 +899,7 @@ async def test_acp_stream_preserves_quoted_prefix_as_content_when_not_explicit_r
         def stream(self, *args, **kwargs):
             return _FakeStreamResponse()
 
-    monkeypatch.setattr("app.services.sandbox_agent_service.httpx.AsyncClient", _FakeAsyncClient)
+    monkeypatch.setattr("app.services.code_runtime_service.httpx.AsyncClient", _FakeAsyncClient)
 
     events = [
         event
@@ -924,8 +923,8 @@ async def test_acp_stream_preserves_quoted_prefix_as_content_when_not_explicit_r
 
 @pytest.mark.asyncio
 async def test_acp_stream_preserves_tokenized_prefix_as_content_when_not_explicit_reasoning(monkeypatch):
-    service = SandboxAgentService()
-    monkeypatch.setattr(settings, "SANDBOX_AGENT_BASE_URL", "http://sandbox-agent:2468")
+    service = CodeRuntimeService()
+    monkeypatch.setattr(settings, "CODE_RUNTIME_BASE_URL", "http://code-runtime:2468")
 
     async def fake_acp_call(*args, **kwargs):
         return {"jsonrpc": "2.0", "id": 1, "result": {}}
@@ -983,7 +982,7 @@ async def test_acp_stream_preserves_tokenized_prefix_as_content_when_not_explici
         def stream(self, *args, **kwargs):
             return _FakeStreamResponse()
 
-    monkeypatch.setattr("app.services.sandbox_agent_service.httpx.AsyncClient", _FakeAsyncClient)
+    monkeypatch.setattr("app.services.code_runtime_service.httpx.AsyncClient", _FakeAsyncClient)
 
     events = [
         event
@@ -1003,8 +1002,8 @@ async def test_acp_stream_preserves_tokenized_prefix_as_content_when_not_explici
 
 @pytest.mark.asyncio
 async def test_acp_stream_preserves_short_prefix_when_not_explicit_reasoning(monkeypatch):
-    service = SandboxAgentService()
-    monkeypatch.setattr(settings, "SANDBOX_AGENT_BASE_URL", "http://sandbox-agent:2468")
+    service = CodeRuntimeService()
+    monkeypatch.setattr(settings, "CODE_RUNTIME_BASE_URL", "http://code-runtime:2468")
 
     async def fake_acp_call(*args, **kwargs):
         return {"jsonrpc": "2.0", "id": 1, "result": {}}
@@ -1047,7 +1046,7 @@ async def test_acp_stream_preserves_short_prefix_when_not_explicit_reasoning(mon
         def stream(self, *args, **kwargs):
             return _FakeStreamResponse()
 
-    monkeypatch.setattr("app.services.sandbox_agent_service.httpx.AsyncClient", _FakeAsyncClient)
+    monkeypatch.setattr("app.services.code_runtime_service.httpx.AsyncClient", _FakeAsyncClient)
 
     events = [
         event
@@ -1067,8 +1066,8 @@ async def test_acp_stream_preserves_short_prefix_when_not_explicit_reasoning(mon
 
 @pytest.mark.asyncio
 async def test_acp_stream_emits_short_non_reasoning_prefix_without_extra_delay(monkeypatch):
-    service = SandboxAgentService()
-    monkeypatch.setattr(settings, "SANDBOX_AGENT_BASE_URL", "http://sandbox-agent:2468")
+    service = CodeRuntimeService()
+    monkeypatch.setattr(settings, "CODE_RUNTIME_BASE_URL", "http://code-runtime:2468")
 
     async def fake_acp_call(*args, **kwargs):
         return {"jsonrpc": "2.0", "id": 1, "result": {}}
@@ -1116,7 +1115,7 @@ async def test_acp_stream_emits_short_non_reasoning_prefix_without_extra_delay(m
         def stream(self, *args, **kwargs):
             return _FakeStreamResponse()
 
-    monkeypatch.setattr("app.services.sandbox_agent_service.httpx.AsyncClient", _FakeAsyncClient)
+    monkeypatch.setattr("app.services.code_runtime_service.httpx.AsyncClient", _FakeAsyncClient)
 
     events = [
         event

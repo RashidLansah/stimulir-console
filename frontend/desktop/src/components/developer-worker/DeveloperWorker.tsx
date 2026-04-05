@@ -820,7 +820,7 @@ export function DeveloperWorker({
                   {!autoStart && !manualStartRequested
                     ? 'Worker auto-start is paused until a task enters Executing. You can connect manually anytime.'
                     : autoRetryExhausted
-                    ? 'Auto-retry is paused after repeated failures. Retry manually when the sandbox agent is healthy.'
+                    ? 'Auto-retry is paused after repeated failures. Retry manually when code-runtime is healthy.'
                     : 'Preparing developer environment...'}
                 </p>
                 {autoRetryAttempts > 0 ? (

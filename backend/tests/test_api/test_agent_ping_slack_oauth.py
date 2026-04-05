@@ -42,12 +42,33 @@ class _FakeDb:
     def __init__(self):
         self.added = []
         self.commits = 0
+        self.route = None
 
     def add(self, row):
         self.added.append(row)
 
     async def commit(self):
         self.commits += 1
+
+    async def execute(self, *_args, **_kwargs):
+        return _FakeScalarResult(self.route)
+
+    async def get(self, *_args, **_kwargs):
+        return self.route
+
+
+class _FakeScalarResult:
+    def __init__(self, row):
+        self.row = row
+
+    def scalar_one_or_none(self):
+        return self.row
+
+    def scalars(self):
+        return self
+
+    def all(self):
+        return [self.row] if self.row is not None else []
 
 
 class _FakeResponse:
@@ -285,3 +306,106 @@ def test_slack_oauth_callback_rejects_workspace_conflict(monkeypatch):
     assert "workspace_already_linked_to_another_business" in location
     assert upsert_state.await_count == 1
     assert upsert_route.await_count == 0
+
+
+def test_slack_domain_command_upserts_scoped_route(monkeypatch):
+    from app.api.v1 import agent_ping
+
+    fake_db = _FakeDb()
+    fake_db.route = SimpleNamespace(
+        id=UUID("33333333-3333-3333-3333-333333333333"),
+        business_profile_id=UUID(TEST_BP_ID),
+        user_id=UUID(TEST_USER_ID),
+        agent_id="main",
+        priority=10,
+        ops_domain="finance_ops",
+    )
+    upsert_route = AsyncMock()
+    monkeypatch.setattr(
+        agent_ping,
+        "resolve_communication_route",
+        AsyncMock(
+            return_value=SimpleNamespace(
+                business_profile_id=TEST_BP_ID,
+                user_id=TEST_USER_ID,
+                agent_id="main",
+                route_link_id=None,
+            )
+        ),
+    )
+    monkeypatch.setattr(agent_ping, "upsert_communication_route_link", upsert_route)
+
+    app = _build_app(agent_ping, fake_db)
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/v1/agent-ping/commands/slack",
+            data={
+                "command": "/domain",
+                "text": "engineering",
+                "team_id": "T999",
+                "channel_id": "C123",
+                "thread_ts": "171111.222",
+            },
+        )
+
+    assert response.status_code == 200
+    assert "Switched to *Engineering*" in response.json()["text"]
+    assert upsert_route.await_count == 1
+    kwargs = upsert_route.await_args.kwargs
+    assert kwargs["provider"] == "slack"
+    assert str(kwargs["business_profile_id"]) == TEST_BP_ID
+    assert kwargs["account_id"] == "T999"
+    assert kwargs["peer_id"] == "C123"
+    assert kwargs["thread_id"] == "171111.222"
+    assert kwargs["ops_domain"] == "engineering_ops"
+
+
+def test_slack_events_url_verification_returns_challenge(monkeypatch):
+    from app.api.v1 import agent_ping
+
+    forward = AsyncMock()
+    monkeypatch.setattr(agent_ping, "_forward_slack_event_to_runtime_background", forward)
+
+    app = _build_app(agent_ping)
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/v1/agent-ping/channels/slack/events",
+            headers={"content-type": "application/json"},
+            json={"type": "url_verification", "challenge": "challenge-token"},
+        )
+
+    assert response.status_code == 200
+    assert response.json() == {"challenge": "challenge-token"}
+    assert forward.await_count == 0
+
+
+def test_slack_events_acknowledge_json_event_and_handoff_in_background(monkeypatch):
+    from app.api.v1 import agent_ping
+
+    forward = AsyncMock()
+    monkeypatch.setattr(agent_ping, "_forward_slack_event_to_runtime_background", forward)
+
+    app = _build_app(agent_ping)
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/v1/agent-ping/channels/slack/events",
+            headers={
+                "content-type": "application/json",
+                "x-slack-signature": "v0=test",
+                "x-slack-request-timestamp": "123",
+            },
+            json={
+                "type": "event_callback",
+                "team_id": "T999",
+                "event": {
+                    "type": "message",
+                    "channel": "D123",
+                    "user": "U123",
+                    "text": "hey there",
+                },
+            },
+        )
+
+    assert response.status_code == 200
+    assert response.json() == {"ok": True}
+    assert forward.await_count == 1

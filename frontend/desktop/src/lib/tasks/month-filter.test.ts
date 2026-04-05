@@ -43,9 +43,10 @@ describe('filterTasksByMonth', () => {
     expect(result[0].id).toBe('1');
   });
 
-  it('does not apply month scope to engineering tasks', () => {
+  it('applies month scope to engineering tasks', () => {
     const tasks: Task[] = [
-      { id: '1', type: 'developer_task', summary: 'Current sprint', confidence: 80, status: 'pending', createdAt: '2026-01-10T12:00:00Z' },
+      { id: '1', type: 'developer_task', summary: 'Current sprint', confidence: 80, status: 'pending', createdAt: '2026-03-10T12:00:00Z' },
+      { id: '2', type: 'developer_task', summary: 'Old sprint', confidence: 80, status: 'pending', createdAt: '2026-01-10T12:00:00Z' },
     ];
 
     const result = applyMonthScopeToTasks(tasks, { year: 2026, month: 3 }, 'engineering');

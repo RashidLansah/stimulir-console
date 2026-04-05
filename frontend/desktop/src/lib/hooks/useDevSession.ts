@@ -33,7 +33,7 @@ function parseDevWorkerError(error: any, fallback: string): DevWorkerErrorDetail
     const rawMessage = detail.trim();
     if (statusCode === 404 && /^not found$/i.test(rawMessage)) {
       return {
-        message: 'Developer worker API is unavailable. Restart backend and sandbox-agent services.',
+        message: 'Developer worker API is unavailable. Restart backend and code-runtime services.',
         errorCode: 'DEVELOPER_WORKER_ROUTE_MISSING',
         retryable: false,
         availabilityState: 'offline',
@@ -63,7 +63,7 @@ function parseDevWorkerError(error: any, fallback: string): DevWorkerErrorDetail
   const message = String(error?.message || fallback).trim();
   if (statusCode === 404) {
     return {
-      message: 'Developer worker API is unavailable. Restart backend and sandbox-agent services.',
+      message: 'Developer worker API is unavailable. Restart backend and code-runtime services.',
       errorCode: 'DEVELOPER_WORKER_ROUTE_MISSING',
       retryable: false,
       availabilityState: 'offline',

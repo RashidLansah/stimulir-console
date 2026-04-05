@@ -163,7 +163,7 @@ variable "api_desired_count" {
   default = 1
 }
 
-variable "sandbox_agent_desired_count" {
+variable "code_runtime_desired_count" {
   type    = number
   default = 1
 }

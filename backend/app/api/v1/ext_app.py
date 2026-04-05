@@ -20,7 +20,7 @@ from app.models.engineering_ops import EngineeringSandboxSession
 from app.models.task import BusinessProfile
 from app.services.business_provider_context import augment_business_provider_prompt_context
 from app.services.persona_router import select_persona
-from app.services.sandbox_agent_service import sandbox_agent_service
+from app.services.code_runtime_service import code_runtime_service
 
 router = APIRouter()
 
@@ -188,7 +188,7 @@ def _adapt_sandbox_event(conversation_id: str, event: Dict[str, Any]) -> Dict[st
             "id": str(event.get("event_id") or "") or f"error-{uuid4().hex[:8]}",
             "kind": "error",
             "status": "failed",
-            "message": str(data.get("message") or "Sandbox Agent error"),
+            "message": str(data.get("message") or "Code Runtime error"),
             "code": str(data.get("code") or "") or None,
             "details": data.get("details"),
         }
@@ -423,8 +423,8 @@ async def _ensure_sandbox_mapping(
 
     if mapping is None:
         server_id = f"extapp-{uuid4().hex[:12]}"
-        upstream = await sandbox_agent_service.create_acp_opencode_session(server_id=server_id, cwd=workspace)
-        upstream_id = sandbox_agent_service._encode_acp_key(
+        upstream = await code_runtime_service.create_acp_opencode_session(server_id=server_id, cwd=workspace)
+        upstream_id = code_runtime_service._encode_acp_key(
             server_id=str(upstream.get("serverId") or server_id),
             session_id=str(upstream.get("sessionId") or ""),
         )
@@ -444,12 +444,12 @@ async def _ensure_sandbox_mapping(
     await db.commit()
 
     try:
-        await sandbox_agent_service.ensure_remote_session(str(mapping.sandbox_session_id or ""))
+        await code_runtime_service.ensure_remote_session(str(mapping.sandbox_session_id or ""))
         return mapping
     except Exception:
         server_id = f"extapp-{uuid4().hex[:12]}"
-        upstream = await sandbox_agent_service.create_acp_opencode_session(server_id=server_id, cwd=workspace)
-        upstream_id = sandbox_agent_service._encode_acp_key(
+        upstream = await code_runtime_service.create_acp_opencode_session(server_id=server_id, cwd=workspace)
+        upstream_id = code_runtime_service._encode_acp_key(
             server_id=str(upstream.get("serverId") or server_id),
             session_id=str(upstream.get("sessionId") or ""),
         )
@@ -597,7 +597,7 @@ async def send_ext_app_message(
 
     assistant_chunks: List[str] = []
     event_count = 0
-    async for event in sandbox_agent_service.iter_prompt_events(
+    async for event in code_runtime_service.iter_prompt_events(
         sandbox_session_id=str(mapping.sandbox_session_id or ""),
         prompt=composed_prompt,
         timeout_seconds=120,
@@ -699,7 +699,7 @@ async def stream_ext_app_message(
                     "content": content,
                 }
             )
-            async for event in sandbox_agent_service.iter_prompt_events(
+            async for event in code_runtime_service.iter_prompt_events(
                 sandbox_session_id=str(mapping.sandbox_session_id or ""),
                 prompt=composed_prompt,
                 timeout_seconds=120,
@@ -771,15 +771,15 @@ async def reply_ext_app_permission(
         raise HTTPException(status_code=400, detail="decision must be accept, accept_for_session, or reject")
     chat = await _ensure_conversation_access(db, current_user, conversation_id)
     mapping = await _ensure_sandbox_mapping(db, current_user=current_user, chat=chat)
-    key = sandbox_agent_service._decode_session_key(str(mapping.sandbox_session_id or ""))
+    key = code_runtime_service._decode_session_key(str(mapping.sandbox_session_id or ""))
     if key.get("kind") == "acp":
-        await sandbox_agent_service.reply_acp_permission(
+        await code_runtime_service.reply_acp_permission(
             server_id=str(key.get("server_id") or ""),
             permission_id=permission_id,
             decision=request.decision,
         )
     else:
-        await sandbox_agent_service.reply_opencode_permission(permission_id=permission_id, decision=request.decision)
+        await code_runtime_service.reply_opencode_permission(permission_id=permission_id, decision=request.decision)
     return {"success": True}
 
 
@@ -796,13 +796,13 @@ async def reply_ext_app_question(
         raise HTTPException(status_code=400, detail="response is required")
     chat = await _ensure_conversation_access(db, current_user, conversation_id)
     mapping = await _ensure_sandbox_mapping(db, current_user=current_user, chat=chat)
-    key = sandbox_agent_service._decode_session_key(str(mapping.sandbox_session_id or ""))
+    key = code_runtime_service._decode_session_key(str(mapping.sandbox_session_id or ""))
     if key.get("kind") == "acp":
-        await sandbox_agent_service.reply_acp_question(
+        await code_runtime_service.reply_acp_question(
             server_id=str(key.get("server_id") or ""),
             question_id=question_id,
             response=response,
         )
     else:
-        await sandbox_agent_service.reply_opencode_question(question_id=question_id, response=response)
+        await code_runtime_service.reply_opencode_question(question_id=question_id, response=response)
     return {"success": True}

@@ -1,0 +1,15 @@
+{
+  "id": "engineering_overview",
+  "name": "Engineering Overview",
+  "domain": "engineering_ops",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "engineering overview", "engineering activity", "what's going on in engineering",
+    "show me github and linear", "github and linear", "open prs and issues",
+    "prs and backlog", "linear backlog", "linear status", "what issues are open",
+    "engineering backlog overview", "team engineering status"
+  ],
+  "output_format": "tool_intents",
+  "requires_data": [],
+  "inline": false
+}

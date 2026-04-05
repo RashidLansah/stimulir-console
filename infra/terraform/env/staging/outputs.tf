@@ -79,7 +79,7 @@ output "service_discovery_namespace" {
 
 output "internal_service_urls" {
   value = {
-    sandbox_agent     = local.sandbox_agent_internal_url
+    code_runtime      = local.code_runtime_internal_url
     choreo            = local.choreo_internal_url
     execution_engine  = local.execution_engine_internal_url
     execution_browser = local.execution_engine_browser_url

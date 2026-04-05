@@ -440,6 +440,7 @@ async def match_skill(
 def get_skill_context_block(
     skill: SkillDefinition,
     runtime_context: dict[str, Any] | None = None,
+    response_surface: str | None = None,
 ) -> str:
     """Format a skill for injection into the system prompt as an XML block.
 
@@ -460,11 +461,47 @@ def get_skill_context_block(
         for var_name, value in replacements.items():
             content = content.replace(f"{{{var_name}}}", value)
 
-    return (
+    surface = str(response_surface or "").strip().lower()
+
+    # Inline widget skills are useful on desktop/web, but channels like Slack,
+    # WhatsApp, and Telegram need concise channel-native text instead.
+    if surface in {"slack", "whatsapp", "telegram"} and skill.output_format == "inline_widget":
+        label = {
+            "slack": "Slack",
+            "whatsapp": "WhatsApp",
+            "telegram": "Telegram",
+        }.get(surface, surface.title() or "Chat")
+        return (
+            f'<active_skill id="{skill.id}" name="{skill.name}" format="{surface}_text">\n'
+            f'Apply the analytical intent of the "{skill.name}" skill, but render it for {label}.\n'
+            "Important output rules:\n"
+            "- Do NOT output HTML, SVG, XML, JSON artifacts, antArtifact tags, code fences, or widget markup.\n"
+            "- Summarize the same insight in natural language with a short opening sentence and 3-6 flat bullets.\n"
+            "- Include the key numbers, risks, and one clear recommended next action.\n"
+            "- If the desktop skill would show interactive controls or batch actions, describe the recommended action in plain text instead.\n"
+            "</active_skill>"
+        )
+
+    block = (
         f'<active_skill id="{skill.id}" name="{skill.name}" format="{skill.output_format}">\n'
         f"{content}\n"
         f"</active_skill>"
     )
+
+    # For inline_widget skills, add explicit enforcement so the LLM doesn't
+    # fall back to plain text or artifact output.
+    if skill.output_format == "inline_widget" and skill.inline:
+        block += (
+            "\n\n<widget_output_enforcement>\n"
+            "CRITICAL: The matched skill requires inline HTML widget output.\n"
+            "You MUST embed at least one raw HTML <div> widget in your response.\n"
+            "Write the widget HTML on a single line between blank lines.\n"
+            "Do NOT use antArtifact tags. Do NOT output only plain text.\n"
+            "Pattern: prose paragraph, then blank line, then <div>widget</div>, then blank line, then prose.\n"
+            "</widget_output_enforcement>"
+        )
+
+    return block
 
 
 async def match_and_format_skill(
@@ -472,6 +509,7 @@ async def match_and_format_skill(
     domain: str = "",
     threshold: float = 0.25,
     runtime_context: dict[str, Any] | None = None,
+    response_surface: str | None = None,
 ) -> tuple[Optional[str], Optional[dict[str, Any]]]:
     """Match a skill and return (formatted_context_block, skill_metadata) or (None, None).
 
@@ -484,10 +522,15 @@ async def match_and_format_skill(
     if not skill:
         return None, None
 
-    context_block = get_skill_context_block(skill, runtime_context=runtime_context)
+    context_block = get_skill_context_block(
+        skill,
+        runtime_context=runtime_context,
+        response_surface=response_surface,
+    )
     metadata = {
         "skill_id": skill.id,
         "skill_name": skill.name,
+        "skill_version": skill.version,
         "output_format": skill.output_format,
         "inline": skill.inline,
         "widget_type": skill.widget_type,
@@ -522,3 +565,10 @@ def list_skills() -> list[dict[str, Any]]:
         }
         for s in skills.values()
     ]
+
+
+def get_skill_definition(skill_id: str) -> Optional[SkillDefinition]:
+    """Return a loaded skill definition by id, if present."""
+    if not skill_id:
+        return None
+    return _load_all_skills().get(str(skill_id).strip())

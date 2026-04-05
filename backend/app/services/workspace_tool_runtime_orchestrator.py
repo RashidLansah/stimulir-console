@@ -39,9 +39,15 @@ from app.services.context_studio_artifacts import (
     truncate_visible_at_first_angle_bracket,
     wrap_bare_html_as_artifact,
 )
+from app.services.coding_runtime_client import CodingRuntimeClient, CodingRuntimeClientError
+from app.services.coding_runtime_contract import (
+    ChatMode,
+    CodingRuntimeMessageRequest,
+    CodingRuntimeSessionRequest,
+)
 from app.services.growth_llm import get_growth_llm
 from app.services.llm_runtime import redact_reasoning_text
-from app.services.sandbox_agent_service import SandboxAgentUnavailableError, sandbox_agent_service
+from app.services.code_runtime_service import CodeRuntimeUnavailableError, code_runtime_service
 from app.services.tool_runtime import (
     AccountingToolAdapter,
     BrowserToolAdapter,
@@ -273,6 +279,7 @@ class WorkspaceToolRuntimeOrchestrator:
 
     def __init__(self) -> None:
         self.registry = ToolRuntimeRegistry()
+        self.coding_runtime = CodingRuntimeClient()
         self.registry.register(AccountingToolAdapter(), "xero", "quickbooks", "freeagent", "free_agent")
         self.registry.register(NotionToolAdapter())
         self.registry.register(MailToolAdapter(), "mailcli")
@@ -337,6 +344,25 @@ class WorkspaceToolRuntimeOrchestrator:
         ctx = context or {}
         workspace = str(ctx.get("sandbox_workspace_path") or "/workspace").strip()
         return workspace or "/workspace"
+
+    @staticmethod
+    def _resolve_chat_mode(context: Optional[Dict[str, Any]]) -> ChatMode:
+        raw = str((context or {}).get("chat_mode") or (context or {}).get("chatMode") or "").strip().lower()
+        if raw == "workspace":
+            return "workspace"
+        return "ops"
+
+    def _runtime_selected_event(self, *, lane: str, label: str) -> str:
+        payload = {
+            "type": "runtime_selected",
+            "runtime_lane": lane,
+            "runtime_label": label,
+            "data": {
+                "runtime_lane": lane,
+                "runtime_label": label,
+            },
+        }
+        return self._sse(payload)
 
     async def _assert_business_scope_access(
         self,
@@ -419,11 +445,11 @@ class WorkspaceToolRuntimeOrchestrator:
 
         if not mapping:
             server_id = f"{domain}-chat-{uuid4().hex[:12]}"
-            upstream = await sandbox_agent_service.create_acp_opencode_session(
+            upstream = await code_runtime_service.create_acp_opencode_session(
                 server_id=server_id,
                 cwd=workspace_path,
             )
-            upstream_id = sandbox_agent_service._encode_acp_key(
+            upstream_id = code_runtime_service._encode_acp_key(
                 server_id=str(upstream.get("serverId") or server_id),
                 session_id=str(upstream.get("sessionId") or ""),
             )
@@ -749,6 +775,76 @@ class WorkspaceToolRuntimeOrchestrator:
         if reasoning_started:
             yield {"type": "reasoning_done", "data": {}}
         yield {"type": "turn.ended", "data": {}}
+
+    async def _iter_coding_runtime_events(
+        self,
+        *,
+        prompt: str,
+        system_prompt: Optional[str],
+        domain: str,
+        context: Optional[Dict[str, Any]],
+        current_user: Dict[str, Any],
+    ) -> AsyncGenerator[Dict[str, Any], None]:
+        chat_mode = self._resolve_chat_mode(context)
+        business_profile_id = self._resolve_business_profile_id(context)
+        if business_profile_id is None:
+            yield {
+                "type": "error",
+                "data": {"message": "Workspace coding runtime requires a business_profile_id."},
+            }
+            return
+        raw_user_id = str(current_user.get("id") or "").strip()
+        if not raw_user_id:
+            yield {
+                "type": "error",
+                "data": {"message": "Workspace coding runtime requires an authenticated user id."},
+            }
+            return
+
+        session_id = self._resolve_chat_session_id(context, domain=domain)
+        workspace_path = self._resolve_workspace_path(context)
+        permission_mode = str(
+            (context or {}).get("permission_mode")
+            or (context or {}).get("permissionMode")
+            or getattr(settings, "CODE_RUNTIME_DEFAULT_PERMISSION_MODE", "")
+            or "prompt"
+        ).strip() or "prompt"
+        coding_intent = str((context or {}).get("coding_intent") or "").strip() or None
+        session_request = CodingRuntimeSessionRequest(
+            session_id=session_id,
+            chat_mode=chat_mode,
+            ops_domain=str(domain or "").strip().lower() or "engineering",
+            cwd=workspace_path,
+            user_id=raw_user_id,
+            business_profile_id=str(business_profile_id),
+            permission_mode=permission_mode,
+            coding_intent=coding_intent,
+            metadata={
+                "surfaceMode": str((context or {}).get("surface_mode") or "chat"),
+                "threadType": str((context or {}).get("thread_type") or (context or {}).get("threadType") or ""),
+            },
+        )
+        message_request = CodingRuntimeMessageRequest(
+            message=prompt,
+            system_prompt=system_prompt,
+            metadata={
+                "chatMode": chat_mode,
+                "codingIntent": coding_intent,
+                "opsDomain": str(domain or "").strip().lower() or "engineering",
+            },
+        )
+
+        try:
+            await self.coding_runtime.create_session(session_request)
+            await self.coding_runtime.send_message(session_id, message_request)
+            async for event in self.coding_runtime.stream_events(session_id):
+                yield event
+        except CodingRuntimeClientError as exc:
+            yield {
+                "type": "error",
+                "data": {"message": str(exc) or "Workspace coding runtime failed"},
+            }
+            return
 
     async def _run_deterministic_tools(
         self,
@@ -1318,24 +1414,49 @@ class WorkspaceToolRuntimeOrchestrator:
         http_request: Optional[Request] = None,
     ) -> AsyncGenerator[str, None]:
         decision = self.resolve_lane(domain=domain, context=context)
+        chat_mode = self._resolve_chat_mode(context)
+        use_workspace_coding_runtime = chat_mode == "workspace"
 
         # ── Resolve skill metadata for SSE emission ─────
         _active_skill = (context or {}).get("_active_skill")
+        _skill_activation_emitted = False
+        _active_skill_id = str((_active_skill or {}).get("skill_id") or "").strip() if isinstance(_active_skill, dict) else ""
+        _active_skill_name = str((_active_skill or {}).get("skill_name") or _active_skill_id).strip() if isinstance(_active_skill, dict) else ""
 
-        if not decision.use_sandbox:
-            # ----------------------------------------------------------
-            # Direct lane (non-sandbox): use streaming direct LLM as the
-            # default path. The native tool loop (_native_tool_loop) is
-            # available for explicit tool-mode requests but does NOT
-            # intercept normal chat turns — it uses non-streaming calls
-            # which degrades UX (no reasoning display, no incremental
-            # content). The existing streaming path already handles
-            # tool_intents via the prompt assembly's capability manifest.
-            # ----------------------------------------------------------
-            yield self._sse({"type": "phase", "phase": "analyzing"})
-            # Emit skill_activated AFTER the initial phase so it overrides the activity label
+        def _build_skill_event(event_type: str) -> Optional[str]:
             if _active_skill and isinstance(_active_skill, dict):
-                yield self._sse({"type": "skill_activated", **_active_skill})
+                return self._sse({"type": event_type, **_active_skill})
+            return None
+
+        if use_workspace_coding_runtime or not decision.use_sandbox:
+            # ----------------------------------------------------------
+            # Chat runtime lane:
+            # - coding runtime for workspace/code mode
+            # - OpenClaw when explicitly enabled for the domain
+            # - otherwise the existing streaming direct LLM path
+            #
+            # Both routes share the same assembled prompt, skill blocks,
+            # capability manifest, widget/artifact contracts, and
+            # post-stream tool_intent interception.
+            # ----------------------------------------------------------
+            lane_label = "code-runtime" if use_workspace_coding_runtime else "direct"
+            active_stream_lane = lane_label
+            active_runtime_kind = "coding_runtime" if use_workspace_coding_runtime else lane_label
+            yield self._runtime_selected_event(
+                lane=lane_label,
+                label="Code Runtime" if use_workspace_coding_runtime else "Direct",
+            )
+            yield self._sse({"type": "phase", "phase": "analyzing"})
+            _skill_matched_event = _build_skill_event("skill_matched")
+            if _skill_matched_event:
+                logger.info(
+                    "[skill-flow] matched skill=%s name=%s lane=%s domain=%s",
+                    _active_skill_id or "?",
+                    _active_skill_name or "?",
+                    lane_label,
+                    domain,
+                )
+                yield _skill_matched_event
             prompt = self._build_prompt(messages=messages, system_prompt=system_prompt)
             if not prompt:
                 yield self._sse({"type": "error", "error": "No prompt content provided", "error_code": "invalid_request"})
@@ -1363,97 +1484,169 @@ class WorkspaceToolRuntimeOrchestrator:
                 return bool(tail) and marker.startswith(tail)
 
             try:
-                async for event in self._iter_direct_llm_events(prompt=prompt, system_prompt=system_prompt):
-                    if not isinstance(event, dict):
-                        continue
-                    event_type = str(event.get("type") or "").strip()
-                    data = event.get("data") if isinstance(event.get("data"), dict) else {}
-
-                    if event_type == "item.delta":
-                        delta = str(data.get("delta") or event.get("delta") or "")
-                        if delta:
-                            streamed_text_accumulated, _ = self._merge_stream_chunk(
-                                streamed_text_accumulated, delta,
-                            )
-
-                            # Handle <think> tags — redirect to reasoning, don't show in content
-                            visible_delta = delta
-                            if "<think>" in delta:
-                                inside_think_tag = True
-                                if not reasoning_phase_emitted:
-                                    reasoning_phase_emitted = True
-                                    yield self._sse({"type": "phase", "phase": "reasoning"})
-                                # Split: content before <think> is visible, rest is reasoning
-                                parts = delta.split("<think>", 1)
-                                visible_delta = parts[0]
-                                reasoning_text = parts[1] if len(parts) > 1 else ""
-                                if reasoning_text:
-                                    yield self._sse({"type": "reasoning_delta", "reasoning": reasoning_text})
-                            elif "</think>" in delta:
-                                inside_think_tag = False
-                                parts = delta.split("</think>", 1)
-                                reasoning_text = parts[0]
-                                visible_delta = parts[1] if len(parts) > 1 else ""
-                                if reasoning_text:
-                                    yield self._sse({"type": "reasoning_delta", "reasoning": reasoning_text})
-                            elif inside_think_tag:
-                                # All content inside think tags goes to reasoning
-                                yield self._sse({"type": "reasoning_delta", "reasoning": delta})
-                                visible_delta = ""
-
-                            if visible_delta.strip():
-                                probe = f"{artifact_marker_window}{visible_delta}".lower()
-                                artifact_marker_window = probe[-256:]
-                                if (not artifact_phase_emitted) and ("<antartifact" in probe):
-                                    artifact_phase_emitted = True
-                                    yield self._sse({"type": "phase", "phase": "validating_artifact"})
-                                marker_pending = _is_artifact_marker_pending(artifact_marker_window)
-                                if (not artifact_phase_emitted) and (not writing_phase_emitted) and (not marker_pending):
-                                    writing_phase_emitted = True
-                                    yield self._sse({"type": "phase", "phase": "writing"})
-                                content_emitted = True
-                                for _evt in chunker.feed(visible_delta):
-                                    yield _evt
-                        continue
-
-                    if event_type == "item.completed":
-                        item = data.get("item") if isinstance(data.get("item"), dict) else event.get("item")
-                        completed_text = ""
-                        if isinstance(item, dict):
-                            item_content = item.get("content")
-                            if isinstance(item_content, list):
-                                for part in item_content:
-                                    if isinstance(part, dict) and str(part.get("type") or "") == "text":
-                                        text = part.get("text")
-                                        if isinstance(text, str):
-                                            completed_text += text
-                        if completed_text:
-                            if not content_emitted:
-                                if not writing_phase_emitted and not artifact_phase_emitted:
-                                    writing_phase_emitted = True
-                                    yield self._sse({"type": "phase", "phase": "writing"})
-                                content_emitted = True
-                                streamed_text_accumulated = completed_text
-                                for _evt in chunker.feed(completed_text):
-                                    yield _evt
-                        continue
-
-                    if event_type in {"reasoning_start", "reasoning_delta", "reasoning_done"}:
-                        if event_type in {"reasoning_start", "reasoning_delta"}:
-                            if not reasoning_phase_emitted:
-                                reasoning_phase_emitted = True
-                                yield self._sse({"type": "phase", "phase": "reasoning"})
-                        payload: Dict[str, Any] = {"type": event_type}
-                        if event_type == "reasoning_delta":
-                            payload["reasoning"] = str(data.get("reasoning") or event.get("reasoning") or "")
-                        yield self._sse(payload)
-                        continue
-
-                    if event_type == "error":
-                        message = str(data.get("message") or event.get("error") or "LLM generation failed")
-                        yield self._sse({"type": "error", "error": message, "error_code": "llm_generation_failed"})
+                if use_workspace_coding_runtime:
+                    if self.coding_runtime.is_configured():
+                        event_source = self._iter_coding_runtime_events(
+                            prompt=prompt,
+                            system_prompt=system_prompt,
+                            domain=domain,
+                            context=context,
+                            current_user=current_user,
+                        )
+                    else:
+                        yield self._sse({
+                            "type": "error",
+                            "error": "Workspace coding runtime is not configured.",
+                            "error_code": "coding_runtime_unavailable",
+                        })
                         yield self._sse({"type": "done"})
                         return
+                else:
+                    event_source = self._iter_direct_llm_events(
+                        prompt=prompt,
+                        system_prompt=system_prompt,
+                    )
+
+                while True:
+                    fallback_to_direct = False
+                    try:
+                        async for event in event_source:
+                            if not isinstance(event, dict):
+                                continue
+                            event_type = str(event.get("type") or "").strip()
+                            data = event.get("data") if isinstance(event.get("data"), dict) else {}
+
+                            if event_type == "item.delta":
+                                delta = str(data.get("delta") or event.get("delta") or "")
+                                if delta:
+                                    streamed_text_accumulated, _ = self._merge_stream_chunk(
+                                        streamed_text_accumulated, delta,
+                                    )
+
+                                    # Handle <think> tags — redirect to reasoning, don't show in content
+                                    visible_delta = delta
+                                    if "<think>" in delta:
+                                        inside_think_tag = True
+                                        if not reasoning_phase_emitted:
+                                            reasoning_phase_emitted = True
+                                            yield self._sse({"type": "phase", "phase": "reasoning"})
+                                        # Split: content before <think> is visible, rest is reasoning
+                                        parts = delta.split("<think>", 1)
+                                        visible_delta = parts[0]
+                                        reasoning_text = parts[1] if len(parts) > 1 else ""
+                                        if reasoning_text:
+                                            yield self._sse({"type": "reasoning_delta", "reasoning": reasoning_text})
+                                    elif "</think>" in delta:
+                                        inside_think_tag = False
+                                        parts = delta.split("</think>", 1)
+                                        reasoning_text = parts[0]
+                                        visible_delta = parts[1] if len(parts) > 1 else ""
+                                        if reasoning_text:
+                                            yield self._sse({"type": "reasoning_delta", "reasoning": reasoning_text})
+                                    elif inside_think_tag:
+                                        # All content inside think tags goes to reasoning
+                                        yield self._sse({"type": "reasoning_delta", "reasoning": delta})
+                                        visible_delta = ""
+
+                                    if visible_delta.strip():
+                                        probe = f"{artifact_marker_window}{visible_delta}".lower()
+                                        artifact_marker_window = probe[-256:]
+                                        if (not artifact_phase_emitted) and ("<antartifact" in probe):
+                                            artifact_phase_emitted = True
+                                            yield self._sse({"type": "phase", "phase": "validating_artifact"})
+                                        marker_pending = _is_artifact_marker_pending(artifact_marker_window)
+                                        if (not artifact_phase_emitted) and (not writing_phase_emitted) and (not marker_pending):
+                                            writing_phase_emitted = True
+                                            yield self._sse({"type": "phase", "phase": "writing"})
+                                        content_emitted = True
+                                        for _evt in chunker.feed(visible_delta):
+                                            yield _evt
+                                continue
+
+                            if event_type == "item.completed":
+                                item = data.get("item") if isinstance(data.get("item"), dict) else event.get("item")
+                                completed_text = ""
+                                if isinstance(item, dict):
+                                    item_content = item.get("content")
+                                    if isinstance(item_content, list):
+                                        for part in item_content:
+                                            if isinstance(part, dict) and str(part.get("type") or "") == "text":
+                                                text = part.get("text")
+                                                if isinstance(text, str):
+                                                    completed_text += text
+                                if completed_text:
+                                    if not content_emitted:
+                                        if not writing_phase_emitted and not artifact_phase_emitted:
+                                            writing_phase_emitted = True
+                                            yield self._sse({"type": "phase", "phase": "writing"})
+                                        content_emitted = True
+                                        streamed_text_accumulated = completed_text
+                                        for _evt in chunker.feed(completed_text):
+                                            yield _evt
+                                continue
+
+                            if event_type in {"reasoning_start", "reasoning_delta", "reasoning_done"}:
+                                if event_type in {"reasoning_start", "reasoning_delta"}:
+                                    if not reasoning_phase_emitted:
+                                        reasoning_phase_emitted = True
+                                        yield self._sse({"type": "phase", "phase": "reasoning"})
+                                payload: Dict[str, Any] = {"type": event_type}
+                                if event_type == "reasoning_delta":
+                                    payload["reasoning"] = str(data.get("reasoning") or event.get("reasoning") or "")
+                                yield self._sse(payload)
+                                continue
+
+                            if event_type == "status_update":
+                                non_text_output_emitted = True
+                                payload = {"type": "status_update"}
+                                payload.update(data)
+                                yield self._sse(payload)
+                                continue
+
+                            if event_type in {"tool_call_start", "tool_call_result", "tool_call_error"}:
+                                non_text_output_emitted = True
+                                payload = {"type": event_type}
+                                payload.update(data)
+                                if event_type == "tool_call_error":
+                                    payload["error"] = str(data.get("error") or event.get("error") or "Tool call failed")
+                                yield self._sse(payload)
+                                continue
+
+                            if event_type == "error":
+                                message = str(data.get("message") or event.get("error") or "LLM generation failed")
+                                if active_runtime_kind == "coding_runtime" and not content_emitted:
+                                    yield self._sse({
+                                        "type": "error",
+                                        "error": f"Workspace coding runtime unavailable: {message}",
+                                        "error_code": "coding_runtime_unavailable",
+                                    })
+                                    yield self._sse({"type": "done"})
+                                    return
+                                yield self._sse({"type": "error", "error": message, "error_code": "llm_generation_failed"})
+                                yield self._sse({"type": "done"})
+                                return
+                    except Exception as exc:
+                        if active_runtime_kind == "coding_runtime" and not content_emitted:
+                            yield self._sse({
+                                "type": "error",
+                                "error": f"Workspace coding runtime unavailable: {exc}",
+                                "error_code": "coding_runtime_unavailable",
+                            })
+                            yield self._sse({"type": "done"})
+                            return
+                        else:
+                            raise
+
+                    if fallback_to_direct:
+                        active_stream_lane = "direct"
+                        active_runtime_kind = "direct"
+                        yield self._runtime_selected_event(lane="direct", label="Direct")
+                        event_source = self._iter_direct_llm_events(
+                            prompt=prompt,
+                            system_prompt=system_prompt,
+                        )
+                        continue
+                    break
 
             except Exception as exc:
                 yield self._sse({"type": "error", "error": str(exc), "error_code": "llm_stream_error"})
@@ -1497,10 +1690,11 @@ class WorkspaceToolRuntimeOrchestrator:
                     })
                 yield self._sse({"type": "phase", "phase": "finalizing"})
 
-            # ── Post-stream action interceptor ────────────────────────────
+            # ── Post-stream capability interceptor ───────────────────────
             # Scan the streamed text for tool_intents JSON blocks. If found,
-            # execute ACTION capabilities and emit ext-app cards as SSE events.
-            # This preserves the streaming UX while enabling inline cards.
+            # execute deterministic capabilities and surface the raw results
+            # as tool_call_result events. This keeps the streaming UX intact
+            # for runtimes that do not run a full multi-turn tool loop.
             if content_emitted and streamed_text_accumulated:
                 try:
                     import re as _re
@@ -1513,6 +1707,19 @@ class WorkspaceToolRuntimeOrchestrator:
                         _parsed = json.loads(_intent_match.group())
                         _intents = _parsed.get("tool_intents") or []
                         if _intents:
+                            if not _skill_activation_emitted:
+                                _skill_activated_event = _build_skill_event("skill_activated")
+                                if _skill_activated_event:
+                                    logger.info(
+                                        "[skill-flow] activated skill=%s name=%s lane=%s domain=%s intents=%d",
+                                        _active_skill_id or "?",
+                                        _active_skill_name or "?",
+                                        active_stream_lane,
+                                        domain,
+                                        len(_intents),
+                                    )
+                                    yield _skill_activated_event
+                                _skill_activation_emitted = True
                             from app.services.capabilities_gateway import (
                                 execute_capability,
                                 get_capability_definition,
@@ -1549,10 +1756,6 @@ class WorkspaceToolRuntimeOrchestrator:
                                 _args = _intent.get("args") or {}
                                 try:
                                     _defn = get_capability_definition(_key)
-                                    # Execute action/ui capabilities and query capabilities
-                                    # that return ext-app cards (e.g. search_growth_signals).
-                                    if _defn.kind not in ("action", "ui") and not _defn.ext_app_supported:
-                                        continue
 
                                     yield self._sse({
                                         "type": "tool_call_start",
@@ -1620,14 +1823,30 @@ class WorkspaceToolRuntimeOrchestrator:
                 except (json.JSONDecodeError, ValueError):
                     pass  # No valid tool_intents in response — normal prose
 
+            if _active_skill_id and not _skill_activation_emitted:
+                logger.info(
+                    "[skill-flow] no_tool_intent skill=%s name=%s lane=%s domain=%s",
+                    _active_skill_id or "?",
+                    _active_skill_name or "?",
+                    active_stream_lane,
+                    domain,
+                )
+
             yield self._sse({"type": "done"})
             return
 
         # Emit an immediate user-facing progress phase while preflight checks run.
+        yield self._runtime_selected_event(lane="sandbox", label="Sandbox")
         yield self._sse({"type": "phase", "phase": "analyzing"})
-        # Emit skill_activated AFTER the initial phase so it overrides the activity label
-        if _active_skill and isinstance(_active_skill, dict):
-            yield self._sse({"type": "skill_activated", **_active_skill})
+        _skill_matched_event = _build_skill_event("skill_matched")
+        if _skill_matched_event:
+            logger.info(
+                "[skill-flow] matched skill=%s name=%s lane=sandbox domain=%s",
+                _active_skill_id or "?",
+                _active_skill_name or "?",
+                domain,
+            )
+            yield _skill_matched_event
 
         try:
             tool_intents = self._extract_tool_intents(context)
@@ -1648,11 +1867,30 @@ class WorkspaceToolRuntimeOrchestrator:
         )
 
         if tool_intents:
+            if not _skill_activation_emitted:
+                _skill_activated_event = _build_skill_event("skill_activated")
+                if _skill_activated_event:
+                    logger.info(
+                        "[skill-flow] activated skill=%s name=%s lane=sandbox domain=%s intents=%d",
+                        _active_skill_id or "?",
+                        _active_skill_name or "?",
+                        domain,
+                        len(tool_intents),
+                    )
+                    yield _skill_activated_event
+                _skill_activation_emitted = True
             async for line in self._run_deterministic_tools(
                 intents=tool_intents,
                 actor_user_id=str(current_user.get("id") or ""),
             ):
                 yield line
+        elif _active_skill_id:
+            logger.info(
+                "[skill-flow] no_tool_intent skill=%s name=%s lane=sandbox domain=%s",
+                _active_skill_id or "?",
+                _active_skill_name or "?",
+                domain,
+            )
 
         business_profile_id = self._resolve_business_profile_id(context)
         if should_use_sandbox_stream and business_profile_id is None:
@@ -1769,9 +2007,10 @@ class WorkspaceToolRuntimeOrchestrator:
             return "".join(parts)
 
         try:
-            sandbox_timeout_seconds = max(
+            code_runtime_timeout_seconds = max(
                 15,
-                int(getattr(settings, "SANDBOX_AGENT_TIMEOUT_SECONDS", 90) or 90),
+                int(getattr(settings, "CODE_RUNTIME_TIMEOUT_SECONDS", 0) or 0)
+                or int(getattr(settings, "CODE_RUNTIME_TIMEOUT_SECONDS", 90) or 90),
             )
             idle_timeout_seconds = int(
                 getattr(settings, "SANDBOX_CHAT_STREAM_IDLE_TIMEOUT_SECONDS", 0) or 0
@@ -1782,9 +2021,9 @@ class WorkspaceToolRuntimeOrchestrator:
                     getattr(
                         settings,
                         "SANDBOX_CHAT_NO_VISIBLE_OUTPUT_TIMEOUT_SECONDS",
-                        min(45, sandbox_timeout_seconds),
+                        min(45, code_runtime_timeout_seconds),
                     )
-                    or min(45, sandbox_timeout_seconds)
+                    or min(45, code_runtime_timeout_seconds)
                 ),
             )
             content_emitted = False
@@ -1823,7 +2062,7 @@ class WorkspaceToolRuntimeOrchestrator:
                         domain=domain,
                         workspace_path=workspace_path,
                     )
-                except SandboxAgentUnavailableError as exc:
+                except CodeRuntimeUnavailableError as exc:
                     yield self._sse(
                         {
                             "type": "error",
@@ -1844,10 +2083,10 @@ class WorkspaceToolRuntimeOrchestrator:
                     yield self._sse({"type": "done"})
                     return
 
-                source = sandbox_agent_service.iter_prompt_events(
+                source = code_runtime_service.iter_prompt_events(
                     sandbox_session_id=sandbox_session_id,
                     prompt=prompt,
-                    timeout_seconds=sandbox_timeout_seconds,
+                    timeout_seconds=code_runtime_timeout_seconds,
                     chat_session_id=chat_session_id,
                     business_profile_id=str(business_profile_id),
                     workspace_domain=domain,
@@ -2172,6 +2411,147 @@ class WorkspaceToolRuntimeOrchestrator:
                 )
             if not finalizing_phase_emitted:
                 yield self._sse({"type": "phase", "phase": "finalizing"})
+
+            # ── Post-stream capability interceptor ───────────────────────
+            # Some runtimes stream plain text containing tool_intents without
+            # running a full multi-turn tool loop. Execute those deterministic
+            # capabilities here so the chat can still surface live tool results.
+            if streamed_text_accumulated:
+                try:
+                    import re as _re
+
+                    _intent_match = _re.search(
+                        r'\{[^{}]*"tool_intents"\s*:\s*\[.*?\]\s*\}',
+                        streamed_text_accumulated,
+                        _re.DOTALL,
+                    )
+                    if _intent_match:
+                        _parsed = json.loads(_intent_match.group())
+                        _intents = _parsed.get("tool_intents") or []
+                        if _intents:
+                            if not _skill_activation_emitted:
+                                _skill_activated_event = _build_skill_event("skill_activated")
+                                if _skill_activated_event:
+                                    logger.info(
+                                        "[skill-flow] activated skill=%s name=%s lane=%s domain=%s intents=%d",
+                                        _active_skill_id or "?",
+                                        _active_skill_name or "?",
+                                        active_source_kind,
+                                        domain,
+                                        len(_intents),
+                                    )
+                                    yield _skill_activated_event
+                                _skill_activation_emitted = True
+
+                            from app.api.business_scope import BusinessScope, authorize_business_profile_access_or_superadmin
+                            from app.services.capabilities_gateway import (
+                                CapabilityExecutionError,
+                                execute_capability,
+                                get_capability_definition,
+                            )
+                            from app.services.chat_capability_manifest import build_capability_scope
+
+                            _DOMAIN_TO_OPS = {"finance": "finance_ops", "growth": "growth_ops", "engineering": "engineering_ops"}
+                            _ops = _DOMAIN_TO_OPS.get(domain.strip().lower(), domain) if domain else "finance_ops"
+                            _cap_scope = build_capability_scope(
+                                context=context or {},
+                                business_profile_id=str((context or {}).get("business_profile_id") or ""),
+                                ops_domain=_ops,
+                                mode="chat",
+                            )
+
+                            _auth_scope = None
+                            _bp_id = self._resolve_business_profile_id(context)
+                            if _bp_id:
+                                try:
+                                    _profile = await authorize_business_profile_access_or_superadmin(
+                                        db=db,
+                                        business_profile_id=_bp_id,
+                                        current_user=current_user,
+                                    )
+                                    _auth_scope = BusinessScope(business_profile_id=_bp_id, profile=_profile)
+                                except Exception:
+                                    pass
+
+                            for _intent in _intents:
+                                if not isinstance(_intent, dict) or not _intent.get("tool"):
+                                    continue
+                                _key = str(_intent["tool"]).strip()
+                                _args = _intent.get("args") or {}
+                                try:
+                                    get_capability_definition(_key)
+                                    runtime_tool_action_count += 1
+                                    yield self._sse(
+                                        {
+                                            "type": "tool_call_start",
+                                            "tool_name": _key,
+                                            "tool_call_id": f"post_stream_{_key}",
+                                        }
+                                    )
+
+                                    _inv, _result = await execute_capability(
+                                        db=db,
+                                        request=http_request,
+                                        current_user=current_user,
+                                        key=_key,
+                                        scope=_cap_scope,
+                                        args=_args,
+                                        authorized_scope=_auth_scope,
+                                        confirmed=False,
+                                    )
+                                    await db.commit()
+
+                                    _cards = _result.get("cards") or [] if isinstance(_result, dict) else []
+                                    if _cards:
+                                        yield self._sse(
+                                            {
+                                                "type": "ext_app_cards",
+                                                "invocationId": str(_inv.id),
+                                                "cards": _cards,
+                                                "capability": _key,
+                                            }
+                                        )
+
+                                    _ui_actions = _result.get("uiActions") or [] if isinstance(_result, dict) else []
+                                    if _ui_actions:
+                                        yield self._sse({"type": "ui_actions", "actions": _ui_actions})
+
+                                    _invocation_id = str(_inv.id) if _inv else ""
+                                    _result_with_cards = dict(_result) if isinstance(_result, dict) else {"success": True}
+                                    if _cards:
+                                        _result_with_cards["_extAppCards"] = _cards
+                                        _result_with_cards["_invocationId"] = _invocation_id
+                                    yield self._sse(
+                                        {
+                                            "type": "tool_call_result",
+                                            "tool_name": _key,
+                                            "tool_call_id": f"post_stream_{_key}",
+                                            "result": _result_with_cards,
+                                            "success": bool(_result.get("success")) if isinstance(_result, dict) else True,
+                                        }
+                                    )
+                                except CapabilityExecutionError as _exc:
+                                    yield self._sse(
+                                        {
+                                            "type": "tool_call_error",
+                                            "tool_name": _key,
+                                            "tool_call_id": f"post_stream_{_key}",
+                                            "error": _exc.message if hasattr(_exc, "message") else str(_exc),
+                                        }
+                                    )
+                                except Exception as _exc:
+                                    logger.error("Post-stream capability failed for %s: %s", _key, _exc, exc_info=True)
+                                    yield self._sse(
+                                        {
+                                            "type": "tool_call_error",
+                                            "tool_name": _key,
+                                            "tool_call_id": f"post_stream_{_key}",
+                                            "error": f"Action failed: {_exc}",
+                                        }
+                                    )
+                except (json.JSONDecodeError, ValueError):
+                    pass
+
             run_duration_seconds = max(time.monotonic() - run_started_at, 0.0)
             total_tool_actions = deterministic_tool_action_count + runtime_tool_action_count
             run_cost = calculate_agent_run_credits(

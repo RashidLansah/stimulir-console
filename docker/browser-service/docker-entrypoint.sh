@@ -206,6 +206,66 @@ PY
 # Ensure embedded tool OAuth/client credentials are available after restarts.
 hydrate_runtime_secrets_from_aws
 
+normalize_agent_ping_database_url() {
+    local candidate_url="${AGENT_PING_DATABASE_URL:-}"
+
+    case "$candidate_url" in
+        ""|sqlite://*|sqlite:*)
+            if [ -n "${DATABASE_URL:-}" ]; then
+                candidate_url="${DATABASE_URL}"
+            fi
+            ;;
+    esac
+
+    if [ -z "$candidate_url" ]; then
+        return 0
+    fi
+
+    local normalized_url
+    normalized_url="$(
+        AGENT_PING_CANDIDATE_URL="$candidate_url" python3 <<'PY'
+import os
+
+url = (os.getenv("AGENT_PING_CANDIDATE_URL", "") or "").strip()
+if not url:
+    raise SystemExit(0)
+
+if (
+    (url.startswith('"') and url.endswith('"'))
+    or (url.startswith("'") and url.endswith("'"))
+):
+    url = url[1:-1]
+
+for old_prefix, new_prefix in (
+    ("postgresql+asyncpg://", "postgresql://"),
+    ("postgres+asyncpg://", "postgres://"),
+    ("postgresql+psycopg://", "postgresql://"),
+    ("postgres+psycopg://", "postgres://"),
+):
+    if url.startswith(old_prefix):
+        url = new_prefix + url[len(old_prefix):]
+        break
+
+print(url, end="")
+PY
+    )"
+
+    if [ -z "$normalized_url" ]; then
+        return 0
+    fi
+
+    export AGENT_PING_DATABASE_URL="$normalized_url"
+    case "$normalized_url" in
+        postgres://*|postgresql://*)
+            unset AGENT_PING_SQLITE_PATH || true
+            echo "INFO: configured agent-ping to use PostgreSQL via AGENT_PING_DATABASE_URL"
+            ;;
+        sqlite://*|sqlite:*)
+            echo "WARN: agent-ping is still using SQLite because no PostgreSQL database URL was available"
+            ;;
+    esac
+}
+
 # Start Xvfb (virtual framebuffer) in background
 Xvfb :99 -screen 0 1920x1080x24 -ac +extension GLX +render -noreset &
 XVFB_PID=$!
@@ -213,6 +273,8 @@ export DISPLAY=:99
 
 # Wait for Xvfb to start
 sleep 1
+
+normalize_agent_ping_database_url
 
 # Start noVNC if VNC_ENABLED is not explicitly false
 if [ "${VNC_ENABLED:-true}" = "true" ]; then

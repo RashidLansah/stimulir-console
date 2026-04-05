@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -15,6 +15,10 @@ from app.core.database import get_db
 from app.models.agent_trace import AgentChat, AgentMessage
 from app.models.business_operation import BusinessOperation
 from app.models.user import ProfileMember
+from app.services.context_studio_run_store import (
+    build_internal_chat_session_key,
+    externalize_chat_session_key,
+)
 
 router = APIRouter()
 
@@ -62,6 +66,38 @@ class ChatSessionSummaryOut(BaseModel):
 
 class ChatSessionDetailOut(ChatSessionSummaryOut):
     messages: List[ChatSessionMessageOut]
+
+
+class FrontendChatMessageOut(BaseModel):
+    id: str
+    sessionId: str
+    role: str
+    content: str
+    status: str
+    metadata: Optional[Dict[str, Any]] = None
+    attachments: Optional[List[Dict[str, Any]]] = None
+    toolCalls: Optional[List[Dict[str, Any]]] = None
+    reasoning: Optional[str] = None
+    model: Optional[str] = None
+    createdAt: datetime
+    completedAt: Optional[datetime] = None
+    activity: Optional[str] = None
+    skillName: Optional[str] = None
+    runtimeLane: Optional[str] = None
+    runtimeLabel: Optional[str] = None
+    contentParts: Optional[List[Dict[str, Any]]] = None
+
+
+class FrontendChatSessionOut(BaseModel):
+    id: str
+    title: Optional[str] = None
+    mode: str = "chat"
+    status: str = "active"
+    messages: List[FrontendChatMessageOut]
+    context: Optional[Dict[str, Any]] = None
+    createdAt: datetime
+    updatedAt: datetime
+    lastMessageAt: Optional[datetime] = None
 
 
 def _normalize_domain(value: Optional[str]) -> Optional[str]:
@@ -133,14 +169,14 @@ def _sort_messages(messages: List[AgentMessage]) -> List[AgentMessage]:
     )
 
 
-def _to_summary(chat: AgentChat) -> ChatSessionSummaryOut:
+def _to_summary(chat: AgentChat, *, session_key: Optional[str] = None) -> ChatSessionSummaryOut:
     messages = _sort_messages(list(chat.messages or []))
     non_system_count = sum(1 for m in messages if _role_value(m) in {"user", "assistant"})
     updated_at = getattr(messages[-1], "created_at", None) if messages else None
     operation = getattr(chat, "business_operation", None)
 
     return ChatSessionSummaryOut(
-        id=str(chat.id),
+        id=str(session_key or chat.id),
         title=_title_for_chat(chat, messages),
         summary=_summary_for_chat(messages),
         domain=_infer_domain(chat),
@@ -170,9 +206,151 @@ def _to_detail(chat: AgentChat) -> ChatSessionDetailOut:
     return ChatSessionDetailOut(**summary.model_dump(), messages=message_rows)
 
 
+def _frontend_tool_calls(message: AgentMessage) -> List[Dict[str, Any]]:
+    rows = sorted(
+        list(message.tool_calls or []),
+        key=lambda row: (getattr(row, "created_at", datetime.min), str(getattr(row, "tool_call_id", "") or "")),
+    )
+    if rows:
+        return [
+            {
+                "id": str(row.tool_call_id or row.id),
+                "name": str(row.name or "tool"),
+                "arguments": row.arguments if isinstance(row.arguments, dict) else {},
+                "status": str(getattr(row.status, "value", row.status) or "completed"),
+                "output": row.output_data,
+                "error": row.error_message,
+                "durationMs": row.duration_ms,
+            }
+            for row in rows
+        ]
+
+    payload = message.json_response if isinstance(message.json_response, dict) else {}
+    raw_tool_calls = payload.get("toolCalls")
+    if isinstance(raw_tool_calls, list):
+        return [item for item in raw_tool_calls if isinstance(item, dict)]
+    return []
+
+
+def _frontend_message_status(chat: AgentChat, message: AgentMessage) -> str:
+    payload = message.json_response if isinstance(message.json_response, dict) else {}
+    error_code = str(payload.get("errorCode") or "").strip()
+    if error_code:
+        return "error"
+    if chat.status == "running":
+        return "streaming"
+    return "complete"
+
+
+def _frontend_message_reasoning(message: AgentMessage) -> Optional[str]:
+    payload = message.json_response if isinstance(message.json_response, dict) else {}
+    direct = str(payload.get("reasoning") or "").strip()
+    if direct:
+        return direct
+    parts = payload.get("contentParts")
+    if not isinstance(parts, list):
+        return None
+    collected = [
+        str(part.get("text") or "").strip()
+        for part in parts
+        if isinstance(part, dict) and str(part.get("type") or "") == "reasoning" and str(part.get("text") or "").strip()
+    ]
+    if not collected:
+        return None
+    return "\n".join(collected)
+
+
+def _to_frontend_message(chat: AgentChat, message: AgentMessage, *, session_key: str) -> FrontendChatMessageOut:
+    payload = message.json_response if isinstance(message.json_response, dict) else {}
+    content_parts = payload.get("contentParts") if isinstance(payload.get("contentParts"), list) else None
+    return FrontendChatMessageOut(
+        id=str(message.id),
+        sessionId=session_key,
+        role=_role_value(message),
+        content=str(message.content or ""),
+        status=_frontend_message_status(chat, message),
+        metadata=payload or None,
+        attachments=None,
+        toolCalls=_frontend_tool_calls(message) or None,
+        reasoning=_frontend_message_reasoning(message),
+        model=str(chat.model_name or "") or None,
+        createdAt=getattr(message, "created_at", None) or chat.created_at or datetime.utcnow(),
+        completedAt=chat.completed_at if _role_value(message) == "assistant" else None,
+        activity=str(payload.get("phase") or "").strip() or None,
+        skillName=str(payload.get("skillName") or "").strip() or None,
+        runtimeLane=str(payload.get("runtimeLane") or "").strip() or None,
+        runtimeLabel=str(payload.get("runtimeLabel") or "").strip() or None,
+        contentParts=content_parts,
+    )
+
+
+def _to_frontend_session(chat: AgentChat, *, session_key: str) -> FrontendChatSessionOut:
+    ordered_messages = _sort_messages(list(chat.messages or []))
+    updated_at = getattr(ordered_messages[-1], "created_at", None) if ordered_messages else None
+    summary = _summary_for_chat(ordered_messages)
+    operation = getattr(chat, "business_operation", None)
+    metadata: Dict[str, Any] = {
+        "sessionId": session_key,
+        "summary": summary or None,
+        "domain": _infer_domain(chat),
+        "businessProfileId": str(chat.business_profile_id) if chat.business_profile_id else None,
+        "businessOperationId": str(chat.business_operation_id) if chat.business_operation_id else None,
+        "monthKey": str(getattr(operation, "month_key", "") or "") or None,
+    }
+    cleaned_metadata = {key: value for key, value in metadata.items() if value is not None}
+    return FrontendChatSessionOut(
+        id=session_key,
+        title=_title_for_chat(chat, ordered_messages),
+        mode="chat",
+        status="active" if chat.status == "running" else "closed",
+        messages=[_to_frontend_message(chat, message, session_key=session_key) for message in ordered_messages],
+        context={"metadata": cleaned_metadata},
+        createdAt=chat.created_at or datetime.utcnow(),
+        updatedAt=updated_at or chat.completed_at or chat.created_at or datetime.utcnow(),
+        lastMessageAt=updated_at or chat.completed_at or chat.created_at or datetime.utcnow(),
+    )
+
+
 async def _member_profile_ids(db: AsyncSession, user_id: UUID) -> List[UUID]:
     result = await db.execute(select(ProfileMember.profile_id).where(ProfileMember.user_id == user_id))
     return list(result.scalars().all())
+
+
+@router.get("/by-key/{session_key:path}", response_model=FrontendChatSessionOut)
+async def get_chat_session_by_key(
+    session_key: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+    db_user=Depends(rbac.get_db_user),
+):
+    raw_user_id = str(current_user.get("id") or "").strip()
+    try:
+        user_id = UUID(raw_user_id)
+    except Exception as exc:
+        raise HTTPException(status_code=401, detail="Invalid authenticated user") from exc
+
+    internal_key = build_internal_chat_session_key(user_id=raw_user_id, session_key=session_key)
+    stmt = (
+        select(AgentChat)
+        .where(AgentChat.communication_session_key == internal_key)
+        .options(
+            selectinload(AgentChat.messages).selectinload(AgentMessage.tool_calls),
+            selectinload(AgentChat.business_operation),
+        )
+    )
+    chat = (await db.execute(stmt)).scalar_one_or_none()
+    if chat is None:
+        raise HTTPException(status_code=404, detail="Chat session not found")
+
+    if chat.business_profile_id:
+        is_superadmin = bool(getattr(db_user, "is_superadmin", False))
+        if not is_superadmin:
+            memberships = await _member_profile_ids(db, user_id)
+            if chat.business_profile_id not in memberships:
+                raise HTTPException(status_code=403, detail="Not a member of this business profile")
+
+    external_key = externalize_chat_session_key(user_id=raw_user_id, internal_key=str(chat.communication_session_key or session_key))
+    return _to_frontend_session(chat, session_key=external_key)
 
 
 @router.get("/", response_model=List[ChatSessionSummaryOut])
@@ -187,6 +365,7 @@ async def list_chat_sessions(
     db_user=Depends(rbac.get_db_user),
 ):
     user_id = UUID(current_user["id"])
+    raw_user_id = str(current_user["id"])
     is_superadmin = bool(getattr(db_user, "is_superadmin", False))
     memberships = await _member_profile_ids(db, user_id)
 
@@ -241,7 +420,16 @@ async def list_chat_sessions(
         stmt = stmt.where(*filters)
 
     rows = (await db.execute(stmt)).scalars().unique().all()
-    return [_to_summary(chat) for chat in rows]
+    summaries: List[ChatSessionSummaryOut] = []
+    for chat in rows:
+        internal_key = str(chat.communication_session_key or "").strip()
+        external_key = (
+            externalize_chat_session_key(user_id=raw_user_id, internal_key=internal_key)
+            if internal_key
+            else str(chat.id)
+        )
+        summaries.append(_to_summary(chat, session_key=external_key))
+    return summaries
 
 
 @router.get("/{session_id}", response_model=ChatSessionDetailOut)
@@ -269,3 +457,34 @@ async def get_chat_session(
                 raise HTTPException(status_code=403, detail="Not a member of this business profile")
 
     return _to_detail(chat)
+
+
+@router.delete("/by-key/{session_key:path}")
+async def delete_chat_session_by_key(
+    session_key: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+    db_user=Depends(rbac.get_db_user),
+):
+    raw_user_id = str(current_user.get("id") or "").strip()
+    try:
+        user_id = UUID(raw_user_id)
+    except Exception as exc:
+        raise HTTPException(status_code=401, detail="Invalid authenticated user") from exc
+
+    internal_key = build_internal_chat_session_key(user_id=raw_user_id, session_key=session_key)
+    stmt = select(AgentChat).where(AgentChat.communication_session_key == internal_key)
+    chat = (await db.execute(stmt)).scalar_one_or_none()
+    if chat is None:
+        raise HTTPException(status_code=404, detail="Chat session not found")
+
+    if chat.business_profile_id:
+        is_superadmin = bool(getattr(db_user, "is_superadmin", False))
+        if not is_superadmin:
+            memberships = await _member_profile_ids(db, user_id)
+            if chat.business_profile_id not in memberships:
+                raise HTTPException(status_code=403, detail="Not a member of this business profile")
+
+    await db.delete(chat)
+    await db.commit()
+    return {"success": True}

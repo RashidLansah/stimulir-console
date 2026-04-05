@@ -17,6 +17,7 @@ Agent-Ping integration API.
 """
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, UploadFile, File, Form, Request
 from fastapi.responses import RedirectResponse
+from starlette.responses import Response
 from typing import Any, Dict, Optional
 import logging
 import os
@@ -247,6 +248,161 @@ class SlackInstallationOut(BaseModel):
     connected_by_email: Optional[str] = None
 
 
+@router.post("/channels/slack/events")
+async def proxy_slack_events(request: Request, background_tasks: BackgroundTasks):
+    """Proxy Slack event subscriptions to the embedded agent-ping runtime.
+
+    Slack should target the backend public webhook. The backend then forwards
+    the verified payload to the internal agent-ping server URL configured for
+    the current environment.
+    """
+    body = await request.body()
+    content_type = request.headers.get("content-type", "application/json")
+    signature = request.headers.get("x-slack-signature", "")
+    timestamp = request.headers.get("x-slack-request-timestamp", "")
+
+    logger.info(
+        "Slack webhook received content_type=%s signature_present=%s timestamp_present=%s body_bytes=%s",
+        content_type,
+        bool(signature),
+        bool(timestamp),
+        len(body),
+    )
+
+    is_json = "application/json" in content_type.lower()
+
+    # Handle Slack URL verification challenge
+    if is_json:
+        try:
+            payload = await request.json()
+            event_type = payload.get("type")
+            inner_event = payload.get("event") or {}
+            logger.info(
+                "Slack webhook payload type=%s event_type=%s team_id=%s channel=%s user=%s",
+                event_type,
+                inner_event.get("type"),
+                payload.get("team_id"),
+                inner_event.get("channel"),
+                inner_event.get("user"),
+            )
+            if payload.get("type") == "url_verification":
+                return {"challenge": payload.get("challenge", "")}
+        except Exception:
+            pass
+
+    # Slack event callbacks must be acknowledged quickly or Slack retries.
+    # We only keep synchronous behavior for non-JSON interactive payloads.
+    if is_json:
+        background_tasks.add_task(
+            _forward_slack_event_to_runtime_background,
+            body,
+            content_type,
+            signature,
+            timestamp,
+        )
+        return {"ok": True}
+
+    # Forward interactive payloads to the internal agent-ping runtime synchronously.
+    try:
+        resp, runtime_payload = await _forward_slack_event_to_runtime(
+            body=body,
+            content_type=content_type,
+            signature=signature,
+            timestamp=timestamp,
+        )
+        await _schedule_runtime_captured_messages(runtime_payload, background_tasks=background_tasks)
+        if isinstance(runtime_payload, dict):
+            inner_body = runtime_payload.get("body")
+            inner_status = runtime_payload.get("status")
+            inner_content_type = runtime_payload.get("content_type") or "application/json"
+            if isinstance(inner_body, str) and isinstance(inner_status, int):
+                return Response(
+                    content=inner_body,
+                    status_code=inner_status,
+                    media_type=inner_content_type,
+                )
+        return Response(content=resp.content, status_code=resp.status_code, media_type=resp.headers.get("content-type"))
+    except Exception as exc:
+        logger.error("Failed to proxy Slack event to execution engine: %s", exc)
+        return {"ok": False, "error": str(exc)[:200]}
+
+
+async def _forward_slack_event_to_runtime(
+    *,
+    body: bytes,
+    content_type: str,
+    signature: str,
+    timestamp: str,
+) -> tuple[httpx.Response, Dict[str, Any] | None]:
+    execution_engine_url = str(settings.AGENT_PING_SERVER_URL or "http://execution-engine:8091").rstrip("/")
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        resp = await client.post(
+            f"{execution_engine_url}/v1/channels/slack/events",
+            content=body,
+            headers={
+                "content-type": content_type,
+                "x-slack-signature": signature,
+                "x-slack-request-timestamp": timestamp,
+            },
+        )
+    logger.info(
+        "Slack webhook proxied to agent-ping runtime status=%s content_type=%s",
+        resp.status_code,
+        resp.headers.get("content-type"),
+    )
+    runtime_payload: Dict[str, Any] | None = None
+    runtime_content_type = str(resp.headers.get("content-type") or "").lower()
+    if "application/json" in runtime_content_type:
+        try:
+            candidate = resp.json()
+            if isinstance(candidate, dict):
+                runtime_payload = candidate
+        except Exception:
+            runtime_payload = None
+    return resp, runtime_payload
+
+
+async def _schedule_runtime_captured_messages(
+    runtime_payload: Dict[str, Any] | None,
+    *,
+    background_tasks: BackgroundTasks | None = None,
+) -> None:
+    if not isinstance(runtime_payload, dict):
+        return
+    captured_messages = runtime_payload.get("messages") or []
+    if not isinstance(captured_messages, list) or not captured_messages:
+        return
+    logger.info(
+        "Slack webhook extracted %s captured inbound message(s) from runtime response",
+        len(captured_messages),
+    )
+    for message in captured_messages:
+        if not isinstance(message, dict):
+            continue
+        if background_tasks is not None:
+            background_tasks.add_task(_handle_inbound_async, message)
+        else:
+            await _handle_inbound_async(message)
+
+
+async def _forward_slack_event_to_runtime_background(
+    body: bytes,
+    content_type: str,
+    signature: str,
+    timestamp: str,
+) -> None:
+    try:
+        _resp, runtime_payload = await _forward_slack_event_to_runtime(
+            body=body,
+            content_type=content_type,
+            signature=signature,
+            timestamp=timestamp,
+        )
+        await _schedule_runtime_captured_messages(runtime_payload)
+    except Exception as exc:
+        logger.error("Background Slack runtime handoff failed: %s", exc)
+
+
 @router.post("/commands/slack")
 async def handle_slack_slash_command(
     request: Request,
@@ -264,25 +420,73 @@ async def handle_slack_slash_command(
     command = str(form.get("command") or "").strip().lower()
     text = str(form.get("text") or "").strip()
     team_id = str(form.get("team_id") or "").strip()
+    channel_id = str(form.get("channel_id") or "").strip() or None
+    thread_ts = str(form.get("thread_ts") or "").strip() or None
 
     from app.services.agent_ping_bridge import (
         DOMAIN_ALIASES,
         DOMAIN_LABELS,
+        derive_session_key,
         parse_command,
         _list_recent_sessions,
     )
 
-    # Resolve business profile from team_id
-    from app.models.communication import CommunicationRouteLink
-    route_result = await db.execute(
-        select(CommunicationRouteLink).where(
-            CommunicationRouteLink.provider == "slack",
-            CommunicationRouteLink.account_id == team_id,
-            CommunicationRouteLink.enabled.is_(True),
-        ).limit(1)
+    resolved = await resolve_communication_route(
+        db,
+        provider="slack",
+        account_id=team_id,
+        peer_id=channel_id,
+        thread_id=thread_ts,
+        text=text,
     )
-    route = route_result.scalar_one_or_none()
-    bp_id = route.business_profile_id if route else None
+    route: CommunicationRouteLink | None = None
+    if resolved.route_link_id:
+        try:
+            route = await db.get(CommunicationRouteLink, UUID(str(resolved.route_link_id)))
+        except Exception:
+            route = None
+    if route is None:
+        route_result = await db.execute(
+            select(CommunicationRouteLink).where(
+                CommunicationRouteLink.provider == "slack",
+                CommunicationRouteLink.account_id == team_id,
+                CommunicationRouteLink.enabled.is_(True),
+            ).limit(1)
+        )
+        route = route_result.scalar_one_or_none()
+    bp_id = route.business_profile_id if route else (UUID(str(resolved.business_profile_id)) if resolved.business_profile_id else None)
+
+    async def _persist_scoped_domain(domain_key: str) -> None:
+        if not bp_id:
+            return
+        await upsert_communication_route_link(
+            db,
+            provider="slack",
+            business_profile_id=bp_id,
+            account_id=team_id,
+            peer_id=channel_id,
+            thread_id=thread_ts,
+            user_id=(str(route.user_id) if route and route.user_id else resolved.user_id),
+            ops_domain=domain_key,
+            agent_id=((route.agent_id if route and route.agent_id else resolved.agent_id) or "main"),
+            priority=(route.priority if route else 25 if thread_ts else 20 if channel_id else 10),
+            enabled=True,
+            metadata={
+                "source": "slack_slash_command",
+                "team_id": team_id,
+                "channel_id": channel_id,
+                "thread_ts": thread_ts,
+                "ops_domain": domain_key,
+            },
+        )
+
+    session_key = derive_session_key(
+        provider="slack",
+        peer_id=channel_id,
+        peer_kind="dm" if channel_id and channel_id.startswith("D") else "channel",
+        thread_id=thread_ts,
+        agent_id=((route.agent_id if route and route.agent_id else resolved.agent_id) or "main"),
+    )
 
     # Handle /stimulir as a catch-all: "/stimulir domain finance" → command="/domain", arg="finance"
     if command == "/stimulir":
@@ -296,18 +500,11 @@ async def handle_slack_slash_command(
         if not domain_key:
             return {"response_type": "ephemeral", "text": f"Unknown domain '{text}'. Valid: finance, engineering, growth"}
 
-        # Update route link domain
-        if route:
-            try:
-                from sqlalchemy import update
-                await db.execute(
-                    update(CommunicationRouteLink).where(
-                        CommunicationRouteLink.id == route.id,
-                    ).values(ops_domain=domain_key)
-                )
-                await db.commit()
-            except Exception:
-                pass
+        try:
+            await _persist_scoped_domain(domain_key)
+            await db.commit()
+        except Exception as exc:
+            logger.warning("Failed to persist scoped Slack slash route domain: %s", exc)
 
         label = DOMAIN_LABELS.get(domain_key, domain_key)
         return {
@@ -319,29 +516,24 @@ async def handle_slack_slash_command(
         domain_key = DOMAIN_ALIASES.get(text.lower()) if text else None
         label = DOMAIN_LABELS.get(domain_key, "current") if domain_key else "current"
 
-        # Close running sessions for this team+channel
-        if bp_id:
+        # Close the current scoped session only.
+        if session_key:
             try:
                 from app.models.agent_trace import AgentChat
                 old_result = await db.execute(
                     select(AgentChat).where(
                         AgentChat.communication_provider == "slack",
-                        AgentChat.business_profile_id == bp_id,
+                        AgentChat.communication_session_key == session_key,
                         AgentChat.status == "running",
                     )
                 )
                 for old_chat in old_result.scalars().all():
                     old_chat.complete(success=True)
-                if domain_key and route:
-                    from sqlalchemy import update
-                    await db.execute(
-                        update(CommunicationRouteLink).where(
-                            CommunicationRouteLink.id == route.id,
-                        ).values(ops_domain=domain_key)
-                    )
+                if domain_key:
+                    await _persist_scoped_domain(domain_key)
                 await db.commit()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Failed to reset scoped Slack session during /new: %s", exc)
 
         return {
             "response_type": "in_channel",
@@ -392,6 +584,16 @@ async def inbound_message(request: Request, background_tasks: BackgroundTasks):
 async def _handle_inbound_async(payload: Dict[str, Any]) -> None:
     async with get_async_session() as db:
         try:
+            logger.info(
+                "Agent-Ping inbound accepted channel=%s account_id=%s peer_id=%s thread_id=%s text_present=%s attachments=%s session_key=%s",
+                payload.get("channel") or payload.get("provider"),
+                payload.get("account_id"),
+                payload.get("peer_id") or payload.get("channel_id"),
+                payload.get("thread_id"),
+                bool((payload.get("text") or "").strip()),
+                len(payload.get("attachments") or []),
+                payload.get("session_key"),
+            )
             await handle_inbound(db, payload)
         except Exception as e:
             logger.exception(f"Agent-Ping inbound handling failed: {e}")
@@ -895,6 +1097,7 @@ async def send_message(request: Request, current_user: dict = Depends(deps.get_c
         channel=payload.get("channel"),
         account_id=payload.get("account_id"),
         peer_id=payload.get("peer_id"),
+        thread_id=payload.get("thread_id"),
         reply_to=payload.get("reply_to"),
     )
 

@@ -31,7 +31,7 @@ from typing import Any, Dict, List, Optional
 import re
 
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.models.agent_trace import (
     AgentChat,
@@ -87,6 +87,8 @@ class ChatTraceLogger:
         business_operation_month_key: str = None,
         business_operation_mode_context: str = None,
         created_by: uuid.UUID = None,
+        existing_chat: AgentChat | None = None,
+        close_chat_on_complete: bool = True,
     ):
         self.db = db
         self.task_id = task_id
@@ -100,8 +102,9 @@ class ChatTraceLogger:
         self.business_operation_month_key = business_operation_month_key
         self.business_operation_mode_context = business_operation_mode_context
         self.created_by = created_by
+        self.close_chat_on_complete = close_chat_on_complete
 
-        self.chat: Optional[AgentChat] = None
+        self.chat: Optional[AgentChat] = existing_chat
         self._sequence_number = 0
         self._started = False
 
@@ -120,6 +123,14 @@ class ChatTraceLogger:
     async def start(self) -> "ChatTraceLogger":
         """Initialize the chat session."""
         if self._started:
+            return self
+
+        if self.chat is not None:
+            result = await self.db.execute(
+                select(func.max(AgentMessage.sequence_number)).where(AgentMessage.chat_id == self.chat.id)
+            )
+            self._sequence_number = result.scalar_one_or_none() or 0
+            self._started = True
             return self
 
         self.chat = AgentChat(
@@ -209,6 +220,10 @@ class ChatTraceLogger:
     async def complete(self, success: bool = True, error: str = None):
         """Mark the chat session as completed."""
         if not self.chat:
+            return
+
+        if not self.close_chat_on_complete:
+            await self.db.commit()
             return
 
         # If provider/model doesn't report usage (common in browser-use / Kimi), estimate tokens

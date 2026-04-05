@@ -5,7 +5,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.api.v1 import developer_worker
-from app.services.sandbox_agent_service import SandboxAgentUnavailableError
+from app.services.code_runtime_service import CodeRuntimeUnavailableError
 
 
 @pytest.fixture
@@ -25,12 +25,12 @@ def developer_worker_client(monkeypatch):
     app.dependency_overrides.clear()
 
 
-def test_create_session_returns_503_when_sandbox_agent_unavailable(developer_worker_client):
+def test_create_session_returns_503_when_code_runtime_unavailable(developer_worker_client):
     with patch.object(
-        developer_worker.sandbox_agent_service,
+        developer_worker.code_runtime_service,
         "create_session",
-        side_effect=SandboxAgentUnavailableError(
-            "sandbox unavailable",
+        side_effect=CodeRuntimeUnavailableError(
+            "code-runtime unavailable",
             error_code="UPSTREAM_UNREACHABLE",
             retryable=True,
         ),
@@ -45,13 +45,13 @@ def test_create_session_returns_503_when_sandbox_agent_unavailable(developer_wor
 
     assert response.status_code == 503
     payload = response.json()["detail"]
-    assert payload["message"] == "sandbox unavailable"
+    assert payload["message"] == "code-runtime unavailable"
     assert payload["errorCode"] == "UPSTREAM_UNREACHABLE"
     assert payload["retryable"] is True
 
 
 def test_create_session_rejects_local_project_for_web_client(developer_worker_client):
-    with patch.object(developer_worker.sandbox_agent_service, "create_session") as mocked_create:
+    with patch.object(developer_worker.code_runtime_service, "create_session") as mocked_create:
         response = developer_worker_client.post(
             "/api/v1/developer-worker/sessions",
             json={
@@ -72,7 +72,7 @@ def test_create_session_rejects_local_project_for_web_client(developer_worker_cl
 
 def test_create_session_for_desktop_local_project_passes_execution_fields(developer_worker_client):
     with patch.object(
-        developer_worker.sandbox_agent_service,
+        developer_worker.code_runtime_service,
         "create_session",
         return_value={"session": {"id": "dev-123"}},
     ) as mocked_create:
@@ -102,7 +102,7 @@ def test_create_session_for_desktop_local_project_passes_execution_fields(develo
 
 def test_create_session_cloud_runtime_uses_full_access_policy(developer_worker_client):
     with patch.object(
-        developer_worker.sandbox_agent_service,
+        developer_worker.code_runtime_service,
         "create_session",
         return_value={"session": {"id": "dev-456"}},
     ) as mocked_create:

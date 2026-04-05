@@ -33,9 +33,16 @@ Only these engineering integrations are currently supported:
 For connection actions: emit tool_intents to trigger the connection capability.
 The ext-app card handles the OAuth flow interactively.
 
-For status questions: emit a tool_intent to list connected providers.
+For status questions: emit a tool_intent to list connected engineering providers.
 
 ## Available capabilities
+
+### list_engineering_integrations
+List the connected engineering integrations for the current workspace.
+
+```json
+{"tool_intents": [{"tool": "list_engineering_integrations", "args": {}}]}
+```
 
 ### connect_integration
 Start the OAuth connection flow for an engineering provider.
@@ -61,13 +68,14 @@ For connection requests:
 3. Brief note about the OAuth flow
 
 For status questions:
-1. Summary: "GitHub is connected. Linear is available."
-2. Recommendation for what to connect next
+1. One short sentence saying you're checking the current engineering integrations
+2. The tool_intents JSON block
+3. One short note about what GitHub and Linear enable
 
 ## Behavioral notes
 - Map natural language: "my repo" → github, "issues" / "project board" / "sprint" → linear
 - If user says "connect my tools" without naming one, list both and ask which
-- GitHub enables: PR data for pr_triage + code_review skills, deploy webhooks for deploy_tracker
+- GitHub enables: PR data for pr_triage + code_review skills
 - Linear enables: issue/sprint data for engineering task management, background ingestion
 - If GitHub is connected but Linear isn't, suggest Linear for full workflow coverage
 - GitHub uses GitHub OAuth App credentials (GITHUB_OAUTH_CLIENT_ID/SECRET)

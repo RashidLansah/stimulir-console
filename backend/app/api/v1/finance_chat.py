@@ -74,6 +74,7 @@ from app.services.llm_runtime import (
     redact_reasoning_text,
 )
 from app.services.workspace_tool_runtime_orchestrator import workspace_tool_runtime_orchestrator
+from app.services.context_studio_run_store import persist_context_studio_stream
 from app.services.credit_meter import (
     guard_cloud_query_credits,
     prepare_cloud_query_charge,
@@ -4060,6 +4061,7 @@ async def finance_chat_stream(
 
     # ── Skill matching and injection ──────────────────────────────────
     _active_skill_meta: Optional[Dict[str, Any]] = None
+    _skill_block: Optional[str] = None
     try:
         from app.services.skill_loader import match_and_format_skill
         # Build runtime context for skill variable interpolation
@@ -4103,6 +4105,24 @@ async def finance_chat_stream(
             )
         if _skill_block:
             chat_system_prompt = f"{chat_system_prompt}\n\n{_skill_block}"
+            if _active_skill_meta and str(_active_skill_meta.get("output_format") or "").strip() == "tool_intents":
+                chat_system_prompt += (
+                    "\n\n<matched_skill_tool_intent_instruction>\n"
+                    "IMPORTANT: A tool-oriented skill matched this request. "
+                    "If the answer requires fetching data or taking an action, you MUST emit a valid JSON "
+                    "tool_intents block instead of only describing what you would do. "
+                    "Do not claim the tool was used unless you actually output the tool_intents block.\n"
+                    "</matched_skill_tool_intent_instruction>"
+                )
+            if _active_skill_meta and str(_active_skill_meta.get("output_format") or "").strip() == "inline_widget":
+                chat_system_prompt += (
+                    "\n\n<matched_skill_inline_widget_instruction>\n"
+                    "IMPORTANT: An inline-widget skill matched this request. "
+                    "You MUST answer with the widget format required by the matched skill. "
+                    "Do not fall back to prose-only output when the needed task data is already present in context. "
+                    "If you include prose, keep it brief and surround the widget exactly as the skill requires.\n"
+                    "</matched_skill_inline_widget_instruction>"
+                )
             # For intent-forced skills, add a hard instruction to guarantee tool_intent output
             if _forced_skill_id:
                 chat_system_prompt += (
@@ -4113,7 +4133,7 @@ async def finance_chat_stream(
                     "Write a brief confirmation sentence, then output the tool_intents block.\n"
                     "</forced_tool_intent_instruction>"
                 )
-            logger.info("[skill] Activated: %s for message: %s", _active_skill_meta.get("skill_id"), last_user_message[:60])
+            logger.info("[skill] Matched: %s for message: %s", _active_skill_meta.get("skill_id"), last_user_message[:60])
             # Record skill execution for the feedback loop
             try:
                 from app.services.skill_feedback import record_skill_execution
@@ -4134,7 +4154,13 @@ async def finance_chat_stream(
     except Exception as _skill_exc:
         logger.debug("Skill matching failed: %s", _skill_exc)
 
-    if require_artifact:
+    # Skip the artifact contract when a matched skill uses inline_widget output —
+    # the skill's own output format takes priority over the generic artifact contract.
+    _skill_uses_inline_widget = (
+        _active_skill_meta
+        and str(_active_skill_meta.get("output_format") or "").strip() == "inline_widget"
+    )
+    if require_artifact and not _skill_uses_inline_widget:
         chat_system_prompt = (
             f"{chat_system_prompt}\n\n"
             "<stream_delivery_contract>\n"
@@ -4154,13 +4180,22 @@ async def finance_chat_stream(
         _stream_context["_active_skill"] = _active_skill_meta
 
     if lane_decision.use_sandbox:
+        stream = workspace_tool_runtime_orchestrator.stream_chat_turn(
+            domain="finance",
+            context=_stream_context,
+            messages=[message.model_dump() for message in request.messages],
+            system_prompt=chat_system_prompt,
+            db=db,
+            current_user=current_user,
+            http_request=http_request,
+        )
         return StreamingResponse(
-            workspace_tool_runtime_orchestrator.stream_chat_turn(
+            persist_context_studio_stream(
+                source=stream,
                 domain="finance",
                 context=_stream_context,
                 messages=[message.model_dump() for message in request.messages],
                 system_prompt=chat_system_prompt,
-                db=db,
                 current_user=current_user,
             ),
             media_type="text/event-stream",
@@ -4168,15 +4203,23 @@ async def finance_chat_stream(
         )
     # Direct LLM path: sandbox not available — stream via orchestrator's
     # direct LLM lane (and eventually the native tool loop when B2+R1 lands).
+    stream = workspace_tool_runtime_orchestrator.stream_chat_turn(
+        domain="finance",
+        context={**_stream_context, "sandbox_enabled": False, "sandbox_mode": "off"},
+        messages=[message.model_dump() for message in request.messages],
+        system_prompt=chat_system_prompt,
+        db=db,
+        current_user=current_user,
+        http_request=http_request,
+    )
     return StreamingResponse(
-        workspace_tool_runtime_orchestrator.stream_chat_turn(
+        persist_context_studio_stream(
+            source=stream,
             domain="finance",
             context={**_stream_context, "sandbox_enabled": False, "sandbox_mode": "off"},
             messages=[message.model_dump() for message in request.messages],
             system_prompt=chat_system_prompt,
-            db=db,
             current_user=current_user,
-            http_request=http_request,
         ),
         media_type="text/event-stream",
         headers=sse_headers,

@@ -6,6 +6,7 @@
 import React, { useEffect, useMemo, useState, memo } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import { ContentParts } from './ContentParts';
 import { cn } from '@/lib/utils';
 import {
   Copy,
@@ -34,6 +35,7 @@ import { StimulirLogo } from '@/components/brand/StimulirLogo';
 import { coalesceFinanceParsedArtifacts } from '@/lib/types/finance-artifacts';
 import { buildWidgetSrcDoc } from './InlineArtifactWidget';
 import type { RuntimeExtAppCard } from '@/lib/api/capabilities';
+import { normalizeMessageContentParts } from '@/lib/agent-chat/transcript-parts';
 
 type SyntaxHighlighterModule = {
   SyntaxHighlighter: typeof import('react-syntax-highlighter/dist/esm/prism-light')['default'];
@@ -184,13 +186,25 @@ export function ChatMessage({
     const out = tool.output as Record<string, any>;
     return Array.isArray(out._extAppCards) || Array.isArray(out.cards);
   };
+  const resolveToolInvocationId = (tool: ToolCall): string => {
+    if (tool.output && typeof tool.output === 'object') {
+      const out = tool.output as Record<string, any>;
+      const directInvocationId = String(out._invocationId || out.invocationId || '').trim();
+      if (directInvocationId) return directInvocationId;
+    }
+    const toolId = String(tool.id || '').trim();
+    const separatorIndex = toolId.lastIndexOf(':');
+    if (separatorIndex > 0 && separatorIndex < toolId.length - 1) {
+      return toolId.slice(separatorIndex + 1).trim();
+    }
+    return toolId;
+  };
   const getToolCards = (tool: ToolCall): RuntimeExtAppCard[] => {
-    if (!tool.output || typeof tool.output !== 'object') return [];
-    const out = tool.output as Record<string, any>;
-    const cards = out._extAppCards || out.cards || [];
-    if (!Array.isArray(cards)) return [];
-    const invocationId = String(out._invocationId || '').trim();
-    return cards.map((c: any) => ({ ...c, invocationId }));
+    const invocationId = resolveToolInvocationId(tool);
+    if (!invocationId) return [];
+    return extAppCards.filter(
+      (card) => card.invocationId === invocationId || String(tool.id || '').includes(card.invocationId),
+    );
   };
   // Auto-expand tool calls that have ext-app cards
   const [expandedTools, setExpandedTools] = useState<Set<string>>(() => {
@@ -207,6 +221,17 @@ export function ChatMessage({
   const isError = message.status === 'error';
   const userAvatarText = (userInitials || 'U').trim().slice(0, 2).toUpperCase() || 'U';
   const activityLabel = String(message.activity || '').trim();
+  const runtimeLabel = String(message.runtimeLabel || '').trim();
+  const runtimeBadgeClassName = (() => {
+    const lane = String(message.runtimeLane || '').trim().toLowerCase();
+    if (lane === 'code-runtime') {
+      return 'border-emerald-200 bg-emerald-50 text-emerald-700';
+    }
+    if (lane === 'sandbox') {
+      return 'border-sky-200 bg-sky-50 text-sky-700';
+    }
+    return 'border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] text-[hsl(var(--chat-muted,30_10%_55%))]';
+  })();
   const inlineArtifacts = useMemo(() => {
     if (!isAssistant) return [];
     const parsed = coalesceFinanceParsedArtifacts(parseArtifactsFromText(message.content || ''));
@@ -227,6 +252,10 @@ export function ChatMessage({
   }, [isAssistant, isStreaming, message.activity, message.content]);
   const rawContent = message.content === 'undefined' || message.content === 'null' ? '' : (message.content || '');
   const visibleContent = isAssistant ? stripArtifactMarkupFromText(rawContent) : rawContent;
+  const normalizedContentParts = useMemo(() => normalizeMessageContentParts(message), [message]);
+  const hasInterleavedToolCalls = Boolean(
+    normalizedContentParts.some((part) => part.type === 'tool_call')
+  );
 
   // ── Typed chunks (new StreamChunker path) ──────────────────────────
   // When the backend emits chunk_start/chunk_end events, message.chunks
@@ -270,6 +299,16 @@ export function ChatMessage({
     return Math.max(0, Math.floor((nowMs - startMs) / 1000));
   }, [message.thinkingStartedAt, nowMs]);
 
+  const visibleReasoningDurationSeconds = useMemo(() => {
+    if (isStreaming) {
+      return thinkingElapsedSeconds ?? undefined;
+    }
+    if (typeof message.thinkingDurationMs === 'number' && Number.isFinite(message.thinkingDurationMs)) {
+      return Math.max(0, Math.floor(message.thinkingDurationMs / 1000));
+    }
+    return undefined;
+  }, [isStreaming, message.thinkingDurationMs, thinkingElapsedSeconds]);
+
   useEffect(() => {
     if (!isStreaming) return;
     const hasLiveLatency = Boolean(message.activityStartedAt || message.thinkingStartedAt);
@@ -286,18 +325,25 @@ export function ChatMessage({
     if (normalized.includes('analyz') || normalized.includes('retriev') || normalized.includes('validat')) return Database;
     return Sparkles;
   })();
+  const hasBrowserSteps = Boolean(message.browserSteps && message.browserSteps.length > 0);
+  const hasVisibleReasoningParts = normalizedContentParts.some(
+    (part) =>
+      (part.type === 'reasoning' || part.type === 'analysis') &&
+      String(part.text || '').trim().length > 0
+  );
   const hasThinkingContent = Boolean(message.thinking && message.thinking.trim().length > 0);
   const hasThinkingBlock =
     hasThinkingContent ||
-    Boolean(message.browserSteps && message.browserSteps.length > 0) ||
+    hasBrowserSteps ||
     typeof message.thinkingDurationMs === 'number' ||
     Boolean(message.thinkingStartedAt);
+  const shouldRenderThinkingBlock = hasBrowserSteps || (!hasVisibleReasoningParts && hasThinkingBlock);
   const shouldRenderActivityRow =
     isAssistant &&
     isStreaming &&
     activityLabel &&
     activityIcon &&
-    !(hasThinkingBlock && activityLabel.toLowerCase().includes('reasoning'));
+    !(shouldRenderThinkingBlock && activityLabel.toLowerCase().includes('reasoning'));
   const handleCopy = async () => {
     try {
       await writeTextToClipboard(message.content || '');
@@ -366,6 +412,11 @@ export function ChatMessage({
             <span className="text-[11px] font-medium text-[hsl(var(--chat-muted,30_10%_55%))]/60">
               {new Date(message.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
             </span>
+            {isAssistant && runtimeLabel && (
+              <span className={cn('rounded-full border px-2 py-0.5 text-[10px] font-medium', runtimeBadgeClassName)}>
+                {runtimeLabel}
+              </span>
+            )}
             {/* Browser View Toggle */}
             {isBrowserMode && onToggleBrowserView && (
               <button
@@ -403,7 +454,7 @@ export function ChatMessage({
             </div>
           )}
 
-          {hasThinkingBlock && (
+          {shouldRenderThinkingBlock && (
             <ThinkingBlock
               thinking={message.thinking}
               thinkingDurationMs={message.thinkingDurationMs}
@@ -415,12 +466,20 @@ export function ChatMessage({
           )}
 
           {/* Message content — interleaved text + inline HTML widgets */}
-          {hasTypedChunks ? (
+          {normalizedContentParts.length > 0 ? (
+            /* ── Interleaved content parts (DenchClaw-quality rendering) ─── */
+            <ContentParts
+              parts={normalizedContentParts}
+              onSendPrompt={onSendPrompt}
+              extAppCards={extAppCards}
+              reasoningDurationSeconds={visibleReasoningDurationSeconds}
+            />
+          ) : hasTypedChunks ? (
             /* ── Primary path: typed chunks from StreamChunker ─────── */
             message.chunks!.map((chunk, idx) =>
               chunk.type === 'prose' ? (
                 chunk.content.trim() ? (
-                  <div key={chunk.id} className="chat-prose prose prose-neutral max-w-none prose-headings:mb-2 prose-headings:mt-6 prose-headings:font-semibold prose-headings:tracking-tight prose-p:my-3 prose-p:leading-[1.75] prose-ul:my-3 prose-ol:my-3 prose-li:my-1 prose-li:marker:text-[hsl(var(--chat-muted,30_10%_55%))]/40 prose-strong:font-semibold prose-code:rounded-md prose-code:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] prose-code:px-1.5 prose-code:py-0.5 prose-code:text-[0.875em] prose-code:font-medium prose-code:before:content-none prose-code:after:content-none prose-pre:my-4 prose-pre:overflow-x-auto prose-pre:rounded-xl prose-pre:border prose-pre:border-[hsl(var(--chat-border,30_15%_90%))] prose-a:text-[hsl(var(--chat-accent,27_55%_63%))] prose-a:no-underline hover:prose-a:underline prose-blockquote:border-l-[hsl(var(--chat-accent,27_55%_63%))]/30">
+                  <div key={chunk.id} className="chat-prose prose prose-neutral min-w-0 max-w-none break-words prose-headings:mb-2 prose-headings:mt-6 prose-headings:font-semibold prose-headings:tracking-tight prose-p:my-3 prose-p:leading-[1.75] prose-ul:my-3 prose-ol:my-3 prose-li:my-1 prose-li:marker:text-[hsl(var(--chat-muted,30_10%_55%))]/40 prose-strong:font-semibold prose-code:rounded-md prose-code:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] prose-code:px-1.5 prose-code:py-0.5 prose-code:text-[0.875em] prose-code:font-medium prose-code:before:content-none prose-code:after:content-none prose-pre:my-4 prose-pre:overflow-x-auto prose-pre:rounded-xl prose-pre:border prose-pre:border-[hsl(var(--chat-border,30_15%_90%))] prose-a:text-[hsl(var(--chat-accent,27_55%_63%))] prose-a:no-underline hover:prose-a:underline prose-blockquote:border-l-[hsl(var(--chat-accent,27_55%_63%))]/30">
                     <MarkdownContent content={chunk.content} />
                   </div>
                 ) : null
@@ -439,7 +498,7 @@ export function ChatMessage({
             /* ── Fallback: parser-based detection for old messages ── */
             inlineBlocks.map((block, idx) =>
               block.kind === 'text' ? (
-                <div key={`ib-text-${idx}`} className="chat-prose prose prose-neutral max-w-none prose-headings:mb-2 prose-headings:mt-6 prose-headings:font-semibold prose-headings:tracking-tight prose-p:my-3 prose-p:leading-[1.75] prose-ul:my-3 prose-ol:my-3 prose-li:my-1 prose-li:marker:text-[hsl(var(--chat-muted,30_10%_55%))]/40 prose-strong:font-semibold prose-code:rounded-md prose-code:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] prose-code:px-1.5 prose-code:py-0.5 prose-code:text-[0.875em] prose-code:font-medium prose-code:before:content-none prose-code:after:content-none prose-pre:my-4 prose-pre:overflow-x-auto prose-pre:rounded-xl prose-pre:border prose-pre:border-[hsl(var(--chat-border,30_15%_90%))] prose-a:text-[hsl(var(--chat-accent,27_55%_63%))] prose-a:no-underline hover:prose-a:underline prose-blockquote:border-l-[hsl(var(--chat-accent,27_55%_63%))]/30">
+                <div key={`ib-text-${idx}`} className="chat-prose prose prose-neutral min-w-0 max-w-none break-words prose-headings:mb-2 prose-headings:mt-6 prose-headings:font-semibold prose-headings:tracking-tight prose-p:my-3 prose-p:leading-[1.75] prose-ul:my-3 prose-ol:my-3 prose-li:my-1 prose-li:marker:text-[hsl(var(--chat-muted,30_10%_55%))]/40 prose-strong:font-semibold prose-code:rounded-md prose-code:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] prose-code:px-1.5 prose-code:py-0.5 prose-code:text-[0.875em] prose-code:font-medium prose-code:before:content-none prose-code:after:content-none prose-pre:my-4 prose-pre:overflow-x-auto prose-pre:rounded-xl prose-pre:border prose-pre:border-[hsl(var(--chat-border,30_15%_90%))] prose-a:text-[hsl(var(--chat-accent,27_55%_63%))] prose-a:no-underline hover:prose-a:underline prose-blockquote:border-l-[hsl(var(--chat-accent,27_55%_63%))]/30">
                   <MarkdownContent content={block.content} />
                 </div>
               ) : block.kind === 'html_widget' ? (
@@ -452,7 +511,7 @@ export function ChatMessage({
               )
             )
           ) : (
-            <div className="chat-prose prose prose-neutral max-w-none prose-headings:mb-2 prose-headings:mt-6 prose-headings:font-semibold prose-headings:tracking-tight prose-p:my-3 prose-p:leading-[1.75] prose-ul:my-3 prose-ol:my-3 prose-li:my-1 prose-li:marker:text-[hsl(var(--chat-muted,30_10%_55%))]/40 prose-strong:font-semibold prose-code:rounded-md prose-code:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] prose-code:px-1.5 prose-code:py-0.5 prose-code:text-[0.875em] prose-code:font-medium prose-code:before:content-none prose-code:after:content-none prose-pre:my-4 prose-pre:overflow-x-auto prose-pre:rounded-xl prose-pre:border prose-pre:border-[hsl(var(--chat-border,30_15%_90%))] prose-a:text-[hsl(var(--chat-accent,27_55%_63%))] prose-a:no-underline hover:prose-a:underline prose-blockquote:border-l-[hsl(var(--chat-accent,27_55%_63%))]/30">
+            <div className="chat-prose prose prose-neutral min-w-0 max-w-none break-words prose-headings:mb-2 prose-headings:mt-6 prose-headings:font-semibold prose-headings:tracking-tight prose-p:my-3 prose-p:leading-[1.75] prose-ul:my-3 prose-ol:my-3 prose-li:my-1 prose-li:marker:text-[hsl(var(--chat-muted,30_10%_55%))]/40 prose-strong:font-semibold prose-code:rounded-md prose-code:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] prose-code:px-1.5 prose-code:py-0.5 prose-code:text-[0.875em] prose-code:font-medium prose-code:before:content-none prose-code:after:content-none prose-pre:my-4 prose-pre:overflow-x-auto prose-pre:rounded-xl prose-pre:border prose-pre:border-[hsl(var(--chat-border,30_15%_90%))] prose-a:text-[hsl(var(--chat-accent,27_55%_63%))] prose-a:no-underline hover:prose-a:underline prose-blockquote:border-l-[hsl(var(--chat-accent,27_55%_63%))]/30">
               {visibleContent ? (
                 <MarkdownContent content={visibleContent} />
               ) : isArtifactStreaming ? (
@@ -506,15 +565,15 @@ export function ChatMessage({
           )}
 
           {/* Tool Calls */}
-          {message.toolCalls && message.toolCalls.length > 0 && (
+          {!hasInterleavedToolCalls && message.toolCalls && message.toolCalls.length > 0 && (
             <div className="space-y-2 mt-3">
               {message.toolCalls.map((tool) => {
-                const cards = toolHasCards(tool) ? getToolCards(tool) : extAppCards.filter(c => c.invocationId && tool.id.includes(c.invocationId));
+                const cards = getToolCards(tool);
                 return (
                   <ToolCallDisplay
                     key={tool.id}
                     tool={tool}
-                    expanded={expandedTools.has(tool.id) || cards.length > 0}
+                    expanded={expandedTools.has(tool.id) || toolHasCards(tool) || cards.length > 0}
                     onToggle={() => toggleToolExpanded(tool.id)}
                     inlineCards={cards.length > 0 ? cards : undefined}
                   />
@@ -759,7 +818,7 @@ const MarkdownContent = memo(function MarkdownContent({ content }: { content: st
           if (isInline) {
             return (
               <code
-                className="px-1.5 py-0.5 bg-[hsl(var(--chat-accent-soft,27_40%_94%))] rounded-md text-sm font-mono"
+                className="break-words whitespace-pre-wrap px-1.5 py-0.5 bg-[hsl(var(--chat-accent-soft,27_40%_94%))] rounded-md text-sm font-mono"
                 {...props}
               >
                 {children}
@@ -773,7 +832,7 @@ const MarkdownContent = memo(function MarkdownContent({ content }: { content: st
               language={match ? match[1] : 'text'}
               className="rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] text-sm !my-3"
               customStyle={{ background: 'hsl(30, 25%, 98%)', borderRadius: '12px' }}
-              fallbackClassName="my-3 overflow-x-auto rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-bg,30_25%_98%))] p-3 text-sm"
+              fallbackClassName="my-3 overflow-x-auto whitespace-pre-wrap break-words rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-bg,30_25%_98%))] p-3 text-sm"
             />
           );
         },
@@ -792,7 +851,7 @@ const MarkdownContent = memo(function MarkdownContent({ content }: { content: st
         },
         p({ children, ...props }) {
           return (
-            <p className="my-2 leading-relaxed first:mt-0 last:mb-0" {...props}>
+            <p className="my-2 break-words leading-relaxed first:mt-0 last:mb-0" {...props}>
               {children}
             </p>
           );
@@ -813,7 +872,7 @@ const MarkdownContent = memo(function MarkdownContent({ content }: { content: st
         },
         li({ children, ...props }) {
           return (
-            <li className="leading-relaxed" {...props}>
+            <li className="break-words leading-relaxed" {...props}>
               {children}
             </li>
           );
@@ -846,7 +905,7 @@ const MarkdownContent = memo(function MarkdownContent({ content }: { content: st
         },
         td({ children, ...props }) {
           return (
-            <td className="border border-[hsl(var(--chat-border,30_15%_90%))] px-3 py-2" {...props}>
+            <td className="border border-[hsl(var(--chat-border,30_15%_90%))] break-words px-3 py-2" {...props}>
               {children}
             </td>
           );

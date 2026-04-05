@@ -52,6 +52,7 @@ from app.services.response_quality_gate import (
     enforce_quality,
 )
 from app.services.workspace_tool_runtime_orchestrator import workspace_tool_runtime_orchestrator
+from app.services.context_studio_run_store import persist_context_studio_stream
 from app.services.credit_meter import (
     guard_cloud_query_credits,
     prepare_cloud_query_charge,
@@ -8504,7 +8505,42 @@ async def chat_completion_stream(
         )
         if _skill_block:
             chat_system_prompt = f"{chat_system_prompt}\n\n{_skill_block}"
-            logger.info("[skill] Activated: %s for message: %s", _active_skill_meta.get("skill_id") if _active_skill_meta else "?", last_user_message[:60])
+            if _active_skill_meta and str(_active_skill_meta.get("output_format") or "").strip() == "tool_intents":
+                chat_system_prompt += (
+                    "\n\n<matched_skill_tool_intent_instruction>\n"
+                    "IMPORTANT: A tool-oriented skill matched this request. "
+                    "If the answer requires fetching data or taking an action, you MUST emit a valid JSON "
+                    "tool_intents block instead of only describing what you would do. "
+                    "Do not claim the tool was used unless you actually output the tool_intents block.\n"
+                    "</matched_skill_tool_intent_instruction>"
+                )
+            if _active_skill_meta and str(_active_skill_meta.get("output_format") or "").strip() == "inline_widget":
+                chat_system_prompt += (
+                    "\n\n<matched_skill_inline_widget_instruction>\n"
+                    "IMPORTANT: An inline-widget skill matched this request. "
+                    "You MUST answer with the widget format required by the matched skill. "
+                    "Do not fall back to prose-only output when the needed data is already present in context. "
+                    "If you include prose, keep it brief and surround the widget exactly as the skill requires.\n"
+                    "</matched_skill_inline_widget_instruction>"
+                )
+            logger.info("[skill] Matched: %s for message: %s", _active_skill_meta.get("skill_id") if _active_skill_meta else "?", last_user_message[:60])
+            try:
+                from app.services.skill_feedback import record_skill_execution
+
+                _skill_exec = await record_skill_execution(
+                    db,
+                    business_profile_id=scope.business_profile_id,
+                    skill_id=_active_skill_meta.get("skill_id", ""),
+                    skill_version=_active_skill_meta.get("skill_version"),
+                    match_tier=None,
+                    match_score=None,
+                    user_message=last_user_message,
+                    ops_domain="growth_ops",
+                    chat_session_id=str((request.context or {}).get("sessionId", "") or ""),
+                )
+                billing_context["_skill_execution_id"] = str(_skill_exec.id)
+            except Exception as _rec_exc:
+                logger.debug("Skill execution recording failed: %s", _rec_exc)
     except Exception as _skill_exc:
         logger.debug("Skill matching failed: %s", _skill_exc)
 
@@ -8517,13 +8553,22 @@ async def chat_completion_stream(
         context=_stream_context,
     )
     if lane_decision.use_sandbox:
+        stream = workspace_tool_runtime_orchestrator.stream_chat_turn(
+            domain="growth",
+            context=_stream_context,
+            messages=[message.model_dump() for message in request.messages],
+            system_prompt=chat_system_prompt,
+            db=db,
+            current_user=current_user,
+            http_request=http_request,
+        )
         return StreamingResponse(
-            workspace_tool_runtime_orchestrator.stream_chat_turn(
+            persist_context_studio_stream(
+                source=stream,
                 domain="growth",
                 context=_stream_context,
                 messages=[message.model_dump() for message in request.messages],
                 system_prompt=chat_system_prompt,
-                db=db,
                 current_user=current_user,
             ),
             media_type="text/event-stream",
@@ -8531,15 +8576,23 @@ async def chat_completion_stream(
         )
     # Direct LLM path: sandbox not available — stream via orchestrator's
     # direct LLM lane with native tool loop.
+    stream = workspace_tool_runtime_orchestrator.stream_chat_turn(
+        domain="growth",
+        context={**(_stream_context or {}), "sandbox_enabled": False, "sandbox_mode": "off"},
+        messages=[message.model_dump() for message in request.messages],
+        system_prompt=chat_system_prompt,
+        db=db,
+        current_user=current_user,
+        http_request=http_request,
+    )
     return StreamingResponse(
-        workspace_tool_runtime_orchestrator.stream_chat_turn(
+        persist_context_studio_stream(
+            source=stream,
             domain="growth",
             context={**(_stream_context or {}), "sandbox_enabled": False, "sandbox_mode": "off"},
             messages=[message.model_dump() for message in request.messages],
             system_prompt=chat_system_prompt,
-            db=db,
             current_user=current_user,
-            http_request=http_request,
         ),
         media_type="text/event-stream",
         headers=sse_headers,

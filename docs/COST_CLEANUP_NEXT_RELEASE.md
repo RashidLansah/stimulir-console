@@ -11,12 +11,12 @@ Runtime target is 6 ECS services:
 - `stimulir-choreo`
 - `stimulir-hybrie`
 - `stimulir-agent-auth-service`
-- `stimulir-sandbox-agent`
+- `stimulir-code-runtime`
 
 ## Changes Prepared Locally
 
 1. Added ECS autoscaling configs for always-on services that were previously fixed-size:
-- `stimulir-sandbox-agent` (min 1, max 2)
+- `stimulir-code-runtime` (min 1, max 2)
 - `stimulir-choreo` (min 1, max 2)
 - `stimulir-hybrie` (min 1, max 2)
 - `stimulir-agent-auth-service` (min 1, max 2)

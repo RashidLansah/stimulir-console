@@ -7,19 +7,27 @@ import { createSlackAdapter } from "@chat-adapter/slack";
 import { createTeamsAdapter } from "@chat-adapter/teams";
 import { createTelegramAdapter } from "@chat-adapter/telegram";
 import { createWhatsAppAdapter } from "@chat-adapter/whatsapp";
-import { Chat, Card, CardText, Section, Fields, Field, Divider } from "chat";
+import { Chat, Card, CardText, Section, Fields, Field, Divider, ThreadImpl } from "chat";
 import { createWhatsAppBaileysRuntime } from "./whatsapp-baileys.mjs";
 import { createHybridState } from "./hybrid-state.mjs";
 
-const HOST = process.env.CHAT_ADAPTER_HOST || "127.0.0.1";
+const HOST = process.env.CHAT_ADAPTER_BIND_HOST || process.env.CHAT_ADAPTER_HOST || "127.0.0.1";
 const PORT = Number(process.env.CHAT_ADAPTER_PORT || "8092");
-const PUBLIC_BASE_URL = `http://${HOST}:${PORT}`;
+const PUBLIC_BASE_URL =
+  (process.env.CHAT_ADAPTER_PUBLIC_BASE_URL || `http://${process.env.CHAT_ADAPTER_HOST || HOST}:${PORT}`)
+    .replace(/\/$/, "");
 const BOT_NAME = process.env.CHAT_ADAPTER_BOT_NAME || "agent-ping";
 const MEDIA_TTL_MS = Number(process.env.CHAT_ADAPTER_MEDIA_TTL_MS || "900000");
+const SLACK_FALLBACK_EVENT_TTL_MS = Number(
+  process.env.CHAT_ADAPTER_SLACK_FALLBACK_EVENT_TTL_MS || "120000"
+);
 const WHATSAPP_PROVIDER_MODE = (process.env.WHATSAPP_PROVIDER_MODE || "").trim().toLowerCase();
+const BACKEND_INTERNAL_BASE_URL = (process.env.STIMULIR_BACKEND_INTERNAL_BASE_URL || "").trim().replace(/\/$/, "");
+const AGENT_PING_TOKEN = (process.env.AGENT_PING_TOKEN || "").trim();
 
 const requestContext = new AsyncLocalStorage();
 const mediaCache = new Map();
+const recentSlackFallbackEvents = new Map();
 
 function hasSlackConfig() {
   const hasSigningSecret = Boolean(process.env.SLACK_SIGNING_SECRET);
@@ -217,20 +225,128 @@ function inferAttachmentType(mimeType) {
 }
 
 function extractSlackTeamId(rawPayload) {
+  const parsed = extractSlackPayload(rawPayload);
+  return (
+    parsed?.team_id ||
+    parsed?.authorizations?.[0]?.team_id ||
+    parsed?.event?.team ||
+    null
+  );
+}
+
+function extractSlackPayload(rawPayload) {
   try {
-    const parsed =
-      typeof rawPayload?.body === "string" && rawPayload.body.trim()
-        ? JSON.parse(rawPayload.body)
-        : null;
-    return (
-      parsed?.team_id ||
-      parsed?.authorizations?.[0]?.team_id ||
-      parsed?.event?.team ||
-      null
-    );
+    return typeof rawPayload?.body === "string" && rawPayload.body.trim()
+      ? JSON.parse(rawPayload.body)
+      : null;
   } catch {
     return null;
   }
+}
+
+function extractSlackThreadTs(rawPayload) {
+  const parsed = extractSlackPayload(rawPayload);
+  const event = parsed?.event;
+  return (
+    event?.thread_ts ||
+    event?.message?.thread_ts ||
+    null
+  );
+}
+
+function slackInstallationStateKey(teamId) {
+  const normalized = String(teamId || "").trim().toLowerCase();
+  if (!normalized) {
+    return null;
+  }
+  return `slack:installation:${normalized}`;
+}
+
+function cleanupRecentSlackFallbackEvents() {
+  const now = Date.now();
+  for (const [key, expiresAt] of recentSlackFallbackEvents.entries()) {
+    if (expiresAt <= now) {
+      recentSlackFallbackEvents.delete(key);
+    }
+  }
+}
+
+function rememberSlackFallbackEvent(key) {
+  cleanupRecentSlackFallbackEvents();
+  if (!key) {
+    return false;
+  }
+  if (recentSlackFallbackEvents.has(key)) {
+    return true;
+  }
+  recentSlackFallbackEvents.set(key, Date.now() + SLACK_FALLBACK_EVENT_TTL_MS);
+  return false;
+}
+
+function isSlackHumanAuthoredEvent(event) {
+  if (!event || event.type !== "message") {
+    return false;
+  }
+  if (event.subtype || event.message?.subtype === "assistant_app_thread") {
+    return false;
+  }
+  if (event.bot_id || event.app_id || event.bot_profile) {
+    return false;
+  }
+  if (event.message?.bot_id || event.message?.app_id || event.message?.bot_profile) {
+    return false;
+  }
+  if (!event.client_msg_id) {
+    return false;
+  }
+  if (!event.channel || !event.user || typeof event.text !== "string" || !event.text.trim()) {
+    return false;
+  }
+  return true;
+}
+
+async function isSlackSelfAuthoredMessage(message, rawPayload) {
+  if (message.author?.isMe) {
+    return true;
+  }
+
+  const parsed = extractSlackPayload(rawPayload);
+  const event = parsed?.event;
+  if (!event || event.type !== "message") {
+    return false;
+  }
+
+  if (
+    event.bot_id ||
+    event.app_id ||
+    event.bot_profile ||
+    event.message?.bot_id ||
+    event.message?.app_id ||
+    event.message?.bot_profile
+  ) {
+    return true;
+  }
+
+  const teamId = extractSlackTeamId(rawPayload);
+  const stateKey = slackInstallationStateKey(teamId);
+  if (!stateKey) {
+    return false;
+  }
+
+  try {
+    const installation = await bot?._stateAdapter?.get?.(stateKey);
+    const botUserId =
+      String(installation?.botUserId || installation?.connected_identity || "").trim() || null;
+    if (botUserId && event.user === botUserId) {
+      return true;
+    }
+  } catch (error) {
+    console.warn(
+      `[chat-adapter] failed to resolve slack installation for self-check team=${teamId || "-"}: ${String(error)}`
+    );
+  }
+
+  return false;
 }
 
 /**
@@ -292,12 +408,36 @@ function blocksToCard(blocks, fallbackText) {
   });
 }
 
-function buildMessagePayload(text, attachments) {
+function markdownLinksToSlack(text) {
+  return text.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, "<$2|$1>");
+}
+
+function markdownToSlackMrkdwn(text) {
+  let value = String(text || "");
+  if (!value.trim()) {
+    return "";
+  }
+
+  value = markdownLinksToSlack(value);
+
+  value = value.replace(/^#{1,6}\s+(.+)$/gm, (_, heading) => `*${heading.trim()}*`);
+  value = value.replace(/\*\*([^*\n][\s\S]*?)\*\*/g, "*$1*");
+  value = value.replace(/__([^_\n][\s\S]*?)__/g, "*$1*");
+  value = value.replace(/^\s*[-*]\s+\*\*([^*\n]+)\*\*\s*$/gm, "• *$1*");
+  value = value.replace(/^\s*[-*]\s+/gm, "• ");
+
+  return value.trim();
+}
+
+function buildMessagePayload(channel, text, attachments) {
+  const normalizedText =
+    channel === "slack" ? markdownToSlackMrkdwn(text ?? "") : (text ?? "");
+
   if (attachments.length === 0) {
-    return text ?? "";
+    return normalizedText;
   }
   return {
-    raw: text ?? "",
+    raw: normalizedText,
     attachments: attachments.map((attachment) => ({
       type: inferAttachmentType(attachment.mime_type),
       url: attachment.url,
@@ -316,7 +456,7 @@ function normalizeThreadRoute(channel, thread) {
         accountId: null,
         peerId: decoded.channel,
         peerKind: thread.isDM ? "dm" : "channel",
-        threadId: thread.isDM ? null : thread.id,
+        threadId: decoded.threadTs || null,
       };
     }
     case "telegram": {
@@ -356,6 +496,42 @@ function normalizeThreadRoute(channel, thread) {
   }
 }
 
+function extractSlackFallbackMessages(payload) {
+  const parsed = extractSlackPayload(payload);
+  if (!parsed) {
+    return [];
+  }
+
+  const event = parsed?.event;
+  if (!isSlackHumanAuthoredEvent(event)) {
+    return [];
+  }
+
+  const teamId = parsed?.team_id || parsed?.authorizations?.[0]?.team_id || null;
+  const channelType = event.channel_type || "im";
+  const threadTs = event.thread_ts || null;
+  const dedupeKey = [teamId || "-", event.channel, event.user, event.client_msg_id].join(":");
+  if (rememberSlackFallbackEvent(dedupeKey)) {
+    return [];
+  }
+
+  return [
+    {
+      inbound_id: event.client_msg_id,
+      channel: "slack",
+      account_id: teamId,
+      peer_id: event.channel,
+      peer_kind: channelType === "im" || channelType === "app_home" ? "dm" : "channel",
+      thread_id: threadTs,
+      message_id: event.ts || null,
+      sender_name: null,
+      text: event.text,
+      attachments: [],
+      timestamp: event.event_ts || event.ts || null,
+    },
+  ];
+}
+
 async function serializeAttachment(attachment) {
   if (attachment.fetchData || attachment.data) {
     const mediaId = randomUUID();
@@ -390,16 +566,19 @@ async function serializeAttachment(attachment) {
 }
 
 async function captureInboundMessage(thread, message) {
-  if (message.author?.isMe) {
-    return;
-  }
-
   const store = currentCaptureStore();
   if (!store) {
     return;
   }
 
   const channel = thread.adapter.name;
+  if (channel === "slack" && await isSlackSelfAuthoredMessage(message, store.rawPayload)) {
+    console.log(
+      `[chat-adapter] ignored slack self-message message=${message.id || "-"} text=${JSON.stringify((message.text || "").slice(0, 120))}`
+    );
+    return;
+  }
+
   const dedupeKey = `${channel}:${message.id}`;
   if (store.ids.has(dedupeKey)) {
     return;
@@ -410,6 +589,15 @@ async function captureInboundMessage(thread, message) {
   if (channel === "slack" && !route.accountId) {
     route.accountId = extractSlackTeamId(store.rawPayload);
   }
+  if (channel === "slack" && !route.threadId) {
+    const threadTs = extractSlackThreadTs(store.rawPayload);
+    if (threadTs && route.peerId) {
+      route.threadId = threadTs;
+    }
+  }
+  console.log(
+    `[chat-adapter] captured inbound channel=${channel} account=${route.accountId || "-"} peer=${route.peerId || "-"} thread=${route.threadId || "-"} message=${message.id || "-"} author=${message.author?.userName || message.author?.fullName || "-"} text=${JSON.stringify((message.text || "").slice(0, 120))}`
+  );
   const attachments = [];
   for (const attachment of message.attachments || []) {
     const normalized = await serializeAttachment(attachment);
@@ -454,6 +642,34 @@ bot.onSubscribedMessage(async (thread, message) => {
   await captureInboundMessage(thread, message);
 });
 
+async function ensureAssistantThreadSubscribed(event) {
+  try {
+    const thread = new ThreadImpl({
+      id: event.threadId,
+      channelId: event.channelId,
+      adapter: event.adapter,
+      stateAdapter: bot._stateAdapter,
+      isDM: event.adapter.isDM?.(event.threadId) ?? false,
+    });
+    await thread.subscribe();
+    console.log(
+      `[chat-adapter] assistant thread subscribed channel=${event.adapter.name} thread=${event.threadId} user=${event.userId}`
+    );
+  } catch (error) {
+    console.warn(
+      `[chat-adapter] failed to subscribe assistant thread ${event.threadId}: ${String(error)}`
+    );
+  }
+}
+
+bot.onAssistantThreadStarted(async (event) => {
+  await ensureAssistantThreadSubscribed(event);
+});
+
+bot.onAssistantContextChanged(async (event) => {
+  await ensureAssistantThreadSubscribed(event);
+});
+
 await bot.initialize();
 if (whatsappBaileys?.isConfigured()) {
   void whatsappBaileys.initialize();
@@ -466,6 +682,44 @@ function jsonResponse(response, status = 200) {
     headers: {
       "content-type": "application/json",
     },
+  });
+}
+
+async function forwardCapturedMessages(messages) {
+  if (!Array.isArray(messages) || messages.length === 0) {
+    return;
+  }
+  if (!(BACKEND_INTERNAL_BASE_URL && AGENT_PING_TOKEN)) {
+    console.warn(
+      `[chat-adapter] backend forwarding skipped: backend_url_configured=${Boolean(BACKEND_INTERNAL_BASE_URL)} token_configured=${Boolean(AGENT_PING_TOKEN)}`
+    );
+    return;
+  }
+
+  await Promise.allSettled(
+    messages.map(async (message) => {
+      const response = await fetch(`${BACKEND_INTERNAL_BASE_URL}/api/v1/agent-ping/inbound`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-agent-ping-token": AGENT_PING_TOKEN,
+        },
+        body: JSON.stringify(message),
+      });
+      if (!response.ok) {
+        const detail = await response.text().catch(() => "");
+        throw new Error(`backend inbound failed status=${response.status} detail=${detail.slice(0, 200)}`);
+      }
+    })
+  ).then((results) => {
+    const failures = results.filter((result) => result.status === "rejected");
+    if (failures.length > 0) {
+      for (const failure of failures) {
+        console.warn(`[chat-adapter] backend inbound forward failed: ${String(failure.reason)}`);
+      }
+    } else {
+      console.log(`[chat-adapter] forwarded ${messages.length} inbound message(s) to backend`);
+    }
   });
 }
 
@@ -515,18 +769,47 @@ async function handleAdapterIngest(channel, payload) {
 
   const store = { ids: new Set(), messages: [], rawPayload: payload };
   const response = await requestContext.run(store, async () => {
+    const backgroundTasks = [];
+    const webhookOptions = {
+      waitUntil(task) {
+        backgroundTasks.push(
+          Promise.resolve(task).catch((error) => {
+            console.warn(
+              `[chat-adapter] background task failed channel=${channel}: ${String(error)}`
+            );
+          })
+        );
+      },
+    };
     if (channel === "whatsapp") {
-      return whatsappAdapter.handleWebhook(request);
+      const response = await whatsappAdapter.handleWebhook(request, webhookOptions);
+      await Promise.allSettled(backgroundTasks);
+      return response;
     }
 
     const handler = bot.webhooks[channel];
     if (typeof handler !== "function") {
       return new Response("Not Found", { status: 404 });
     }
-    return handler(request);
+    const response = await handler(request, webhookOptions);
+    await Promise.allSettled(backgroundTasks);
+    return response;
   });
 
   const body = await response.text();
+  if (channel === "slack" && store.messages.length === 0) {
+    const fallbackMessages = extractSlackFallbackMessages(payload);
+    if (fallbackMessages.length > 0) {
+      store.messages.push(...fallbackMessages);
+      console.log(
+        `[chat-adapter] fallback-captured slack assistant/user message channel=${fallbackMessages[0].peer_id} thread=${fallbackMessages[0].thread_id || "-"}`
+      );
+    }
+  }
+  await forwardCapturedMessages(store.messages);
+  console.log(
+    `[chat-adapter] ingest complete channel=${channel} status=${response.status} captured_messages=${store.messages.length}`
+  );
   return jsonResponse({
     body,
     content_type: response.headers.get("content-type"),
@@ -540,6 +823,15 @@ async function deriveThreadId(channel, payload) {
     case "slack":
       if (!payload.peer_id) {
         return null;
+      }
+      if (payload.thread_id) {
+        if (String(payload.thread_id).startsWith("slack:")) {
+          return payload.thread_id;
+        }
+        return slackAdapter.encodeThreadId({
+          channel: payload.peer_id,
+          threadTs: payload.thread_id,
+        });
       }
       if (payload.reply_to) {
         return slackAdapter.encodeThreadId({
@@ -595,7 +887,10 @@ async function handleAdapterSend(channel, payload) {
     return jsonResponse({ error: `adapter not configured for ${channel}` }, 404);
   }
 
-  const threadId = payload.thread_id || (await deriveThreadId(channel, payload));
+  const threadId =
+    channel === "slack"
+      ? await deriveThreadId(channel, payload)
+      : payload.thread_id || (await deriveThreadId(channel, payload));
   if (!threadId) {
     return jsonResponse({ error: `unable to resolve thread for ${channel}` }, 400);
   }
@@ -624,7 +919,7 @@ async function handleAdapterSend(channel, payload) {
     return jsonResponse({ message_id: sent.id || null });
   }
 
-  const message = buildMessagePayload(payload.text ?? null, payload.attachments || []);
+  const message = buildMessagePayload(channel, payload.text ?? null, payload.attachments || []);
   let sent;
   if (channel === "slack" && payload.account_id) {
     const installation = await slackAdapter.getInstallation(payload.account_id);

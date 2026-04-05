@@ -32,6 +32,7 @@ import {
   createBusinessProfile,
   disconnectLedger,
   disconnectFinanceOAuth,
+  disconnectEngineeringIntegration,
   fetchAgentPingMessages,
   fetchAgentPingSessions,
   disconnectMailOAuth,
@@ -2741,7 +2742,7 @@ function BusinessProfileEditorModal({
 
   const isMcpConnectedRow = (row?: EngineeringIntegrationConfig | null): boolean => {
     if (!row) return false;
-    if (!row.has_token && !(row.config as any)?.installation_id) return false;
+    if (!row.has_token) return false;
     if (row.last_error) return false;
     return true;
   };
@@ -3732,11 +3733,9 @@ function BusinessProfileEditorModal({
   const disconnectMcpProvider = async (provider: McpProvider) => {
     if (!profile?.id || fixturesEnabled) return;
     try {
-      await updateEngineeringIntegration({
+      await disconnectEngineeringIntegration({
         businessProfileId: profile.id,
         provider,
-        enabled: false,
-        token: '',
       });
       await loadMcpIntegrationData();
       Alert.alert('Disconnected', 'MCP integration disconnected.');

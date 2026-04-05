@@ -209,4 +209,34 @@ describe('artifact parser', () => {
     const output = normalizeMarkdownForDisplay(input);
     expect(output).toContain('| --- | --- | --- |');
   });
+
+  it('strips hidden think blocks from visible markdown', () => {
+    const input = [
+      'Let me check the branch status.',
+      '<think>I should inspect git history before creating the PR.</think>',
+      'The branch is ready.',
+    ].join('\n');
+
+    const output = normalizeMarkdownForDisplay(input);
+    expect(output).toContain('Let me check the branch status.');
+    expect(output).toContain('The branch is ready.');
+    expect(output).not.toContain('<think>');
+    expect(output).not.toContain('inspect git history');
+  });
+
+  it('wraps bare diff-like lines in fenced diff blocks', () => {
+    const input = [
+      'Here is the committed diff:',
+      '+## Code Runtime',
+      '+',
+      '+The engineering workspace includes a **Code Runtime** lane.',
+      '+- **Sandbox Environment**: Isolated code execution.',
+    ].join('\n');
+
+    const output = normalizeMarkdownForDisplay(input);
+    expect(output).toContain('```diff');
+    expect(output).toContain('+## Code Runtime');
+    expect(output).toContain('+- **Sandbox Environment**: Isolated code execution.');
+    expect(output).toContain('```');
+  });
 });

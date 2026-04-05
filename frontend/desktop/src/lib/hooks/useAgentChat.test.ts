@@ -5,18 +5,42 @@ let capturedRequests: any[] = [];
 let streamMode: 'immediate' | 'manual' = 'immediate';
 let pendingComplete: (() => Promise<void>) | null = null;
 let streamEvents: Array<Record<string, any>> = [];
+let persistedSessionResponse: any = null;
 
 vi.mock('../api/agent-chat', async () => {
   const actual = await vi.importActual<any>('../api/agent-chat');
   return {
     ...actual,
+    chatSessionsApi: {
+      ...actual.chatSessionsApi,
+      getByKey: vi.fn(async () => {
+        if (!persistedSessionResponse) {
+          throw new Error('not found');
+        }
+        return persistedSessionResponse;
+      }),
+    },
     simpleChatApi: {
       ...actual.simpleChatApi,
       chatStream: vi.fn(async (request: any, onChunk: any, onDone: any, onError: any, onEvent: any) => {
         capturedRequests.push(request);
         for (const event of streamEvents) {
-          if (event.type === 'content' && event.content) {
-            onChunk(event.content);
+          const eventText =
+            typeof event.content === 'string'
+              ? event.content
+              : typeof event.delta === 'string'
+                ? event.delta
+                : typeof event.data?.content === 'string'
+                  ? event.data.content
+                  : typeof event.data?.delta === 'string'
+                    ? event.data.delta
+                    : '';
+          if (
+            (event.type === 'content' || event.type === 'message_delta' || event.type === 'item.delta') &&
+            eventText
+          ) {
+            onChunk(eventText);
+            onEvent?.(event);
           } else if (event.type === 'error') {
             onEvent?.(event);
             onError?.(event.error || 'stream error');
@@ -41,7 +65,18 @@ vi.mock('../api/agent-chat', async () => {
   };
 });
 
-import { parseStoredArray, useAgentChat } from './useAgentChat';
+vi.mock('../api/capabilities', async () => {
+  const actual = await vi.importActual<any>('../api/capabilities');
+  return {
+    ...actual,
+    capabilitiesApi: {
+      ...actual.capabilitiesApi,
+      getSessionCards: vi.fn(async () => ({ records: [] })),
+    },
+  };
+});
+
+import { extractExtAppCardsFromSessionRecords, parseStoredArray, restorePersistentExtAppCards, useAgentChat } from './useAgentChat';
 
 describe('useAgentChat pinned attachments', () => {
   beforeEach(() => {
@@ -49,6 +84,7 @@ describe('useAgentChat pinned attachments', () => {
     streamMode = 'immediate';
     pendingComplete = null;
     streamEvents = [];
+    persistedSessionResponse = null;
     localStorage.clear();
   });
 
@@ -148,7 +184,7 @@ describe('useAgentChat pinned attachments', () => {
     expect(parseStoredArray(JSON.stringify(['ok']))).toEqual(['ok']);
   });
 
-  it('sets initial streaming activity immediately before first stream event', async () => {
+  it('does not create a fake reasoning state before the first stream event', async () => {
     streamMode = 'manual';
 
     const { result } = renderHook(() =>
@@ -171,9 +207,9 @@ describe('useAgentChat pinned attachments', () => {
       (m) => m.role === 'assistant' && m.status === 'streaming'
     );
     expect(inFlightAssistant).toBeTruthy();
-    expect(inFlightAssistant?.activity).toBe('Reasoning');
-    expect(inFlightAssistant?.activityStartedAt).toBeTruthy();
-    expect(inFlightAssistant?.thinkingStartedAt).toBeTruthy();
+    expect(inFlightAssistant?.activity).toBeUndefined();
+    expect(inFlightAssistant?.activityStartedAt).toBeUndefined();
+    expect(inFlightAssistant?.thinkingStartedAt).toBeUndefined();
 
     await act(async () => {
       await pendingComplete?.();
@@ -210,6 +246,504 @@ describe('useAgentChat pinned attachments', () => {
     expect(assistant?.thinking).toContain('Check totals.');
     expect(assistant?.thinking).toContain('\n');
     expect(assistant?.thinking).toContain('Validate confidence bounds.');
+  });
+
+  it('does not create a visible reasoning timer when reasoning_start has no deltas', async () => {
+    streamEvents = [
+      { type: 'phase', phase: 'reasoning' },
+      { type: 'reasoning_start' },
+      { type: 'item.delta', data: { delta: 'Working through the repository now.' } },
+    ];
+
+    const { result } = renderHook(() =>
+      useAgentChat({
+        mode: 'chat',
+        transport: 'engineering',
+        autoConnect: false,
+      })
+    );
+
+    await act(async () => {
+      await result.current.sendMessage('Inspect the repo');
+    });
+
+    const assistant = result.current.messages.find((m) => m.role === 'assistant');
+    expect(assistant?.thinking).toBeUndefined();
+    expect(assistant?.thinkingStartedAt).toBeUndefined();
+    expect(assistant?.content).toContain('Working through the repository now.');
+  });
+
+  it('strips inline think markup from visible streamed content', async () => {
+    streamEvents = [
+      {
+        type: 'item.delta',
+        data: {
+          delta: 'Let me verify the branch. <think>I should inspect git history first.</think> The branch is ready.',
+        },
+      },
+    ];
+
+    const { result } = renderHook(() =>
+      useAgentChat({
+        mode: 'chat',
+        transport: 'engineering',
+        autoConnect: false,
+      })
+    );
+
+    await act(async () => {
+      await result.current.sendMessage('create a draft pr');
+    });
+
+    const assistant = result.current.messages.find((m) => m.role === 'assistant');
+    expect(assistant?.content).toContain('Let me verify the branch.');
+    expect(assistant?.content).toContain('The branch is ready.');
+    expect(assistant?.content).not.toContain('<think>');
+    expect(assistant?.content).not.toContain('inspect git history');
+  });
+
+  it('hydrates tool call and status parts from nested code-runtime event payloads', async () => {
+    streamEvents = [
+      { type: 'phase', phase: 'analyzing' },
+      {
+        type: 'tool_call_start',
+        data: {
+          tool_call_id: 'functions.grep_search:0',
+          tool_name: 'grep_search',
+          arguments: { pattern: 'chat pipeline' },
+        },
+      },
+      {
+        type: 'status_update',
+        data: {
+          label: 'Using Tool',
+          detail: 'Running grep_search',
+        },
+      },
+      {
+        type: 'tool_call_result',
+        data: {
+          tool_call_id: 'functions.grep_search:0',
+          tool_name: 'grep_search',
+          result: { matches: ['frontend/desktop/src/lib/hooks/useAgentChat.ts'] },
+        },
+      },
+      { type: 'item.delta', data: { delta: 'The main files are in the desktop chat pipeline.' } },
+    ];
+
+    const { result } = renderHook(() =>
+      useAgentChat({
+        mode: 'chat',
+        transport: 'engineering',
+        autoConnect: false,
+      })
+    );
+
+    await act(async () => {
+      await result.current.sendMessage('Read the Context Studio chat pipeline and identify the root cause by file.');
+    });
+
+    const assistant = result.current.messages.find((m) => m.role === 'assistant');
+    expect(assistant?.toolCalls?.[0]?.id).toBe('functions.grep_search:0');
+    expect(assistant?.contentParts?.some((part: any) => part.type === 'tool_call' && part.toolCallId === 'functions.grep_search:0')).toBe(true);
+    expect(assistant?.contentParts?.some((part: any) => part.type === 'status' && part.label === 'Using Tool')).toBe(true);
+    const analysisPart = assistant?.contentParts?.find((part: any) => part.type === 'analysis') as any;
+    expect(analysisPart?.text).toContain('Understanding the request and gathering relevant context.');
+    expect(analysisPart?.text).toContain('Searching the repo for "chat pipeline".');
+    expect(analysisPart?.text).toContain('Running grep_search.');
+    expect(typeof assistant?.thinkingDurationMs).toBe('number');
+  });
+
+  it('replaces retrieving data with the matched skill during preflight', async () => {
+    streamMode = 'manual';
+    streamEvents = [
+      { type: 'phase', phase: 'analyzing' },
+      { type: 'skill_matched', skill_name: 'Finance Close Tracker', output_format: 'inline_widget' },
+    ];
+
+    const { result } = renderHook(() =>
+      useAgentChat({
+        mode: 'chat',
+        transport: 'finance',
+        autoConnect: false,
+      })
+    );
+
+    let sendPromise!: Promise<void>;
+    act(() => {
+      sendPromise = result.current.sendMessage('What is the status of my tasks this month?');
+    });
+
+    await waitFor(() => {
+      expect(pendingComplete).not.toBeNull();
+    });
+
+    const inFlightAssistant = result.current.messages.find(
+      (m) => m.role === 'assistant' && m.status === 'streaming'
+    );
+    expect(inFlightAssistant?.skillName).toBe('Finance Close Tracker');
+    expect(inFlightAssistant?.activity).toBe('Finance Close Tracker');
+
+    await act(async () => {
+      await pendingComplete?.();
+    });
+    await act(async () => {
+      await sendPromise;
+    });
+  });
+
+  it('keeps matched skill visible without blocking later phase activity updates', async () => {
+    streamMode = 'manual';
+    streamEvents = [
+      { type: 'phase', phase: 'analyzing' },
+      { type: 'skill_matched', skill_name: 'Finance Close Tracker', output_format: 'inline_widget' },
+      { type: 'phase', phase: 'writing' },
+      { type: 'content', content: 'Your close status is loading.' },
+      { type: 'phase', phase: 'finalizing' },
+    ];
+
+    const { result } = renderHook(() =>
+      useAgentChat({
+        mode: 'chat',
+        transport: 'finance',
+        autoConnect: false,
+      })
+    );
+
+    let sendPromise!: Promise<void>;
+    act(() => {
+      sendPromise = result.current.sendMessage('What is the status of my tasks this month?');
+    });
+
+    await waitFor(() => {
+      expect(pendingComplete).not.toBeNull();
+    });
+
+    const inFlightAssistant = result.current.messages.find(
+      (m) => m.role === 'assistant' && m.status === 'streaming'
+    );
+    expect(inFlightAssistant?.skillName).toBe('Finance Close Tracker');
+    expect(inFlightAssistant?.activity).toBe('Finalizing');
+
+    await act(async () => {
+      await pendingComplete?.();
+    });
+    await act(async () => {
+      await sendPromise;
+    });
+  });
+
+  it('stores the selected runtime lane on the assistant message', async () => {
+    streamEvents = [
+      { type: 'runtime_selected', runtime_lane: 'code-runtime', runtime_label: 'Code Runtime' },
+      { type: 'content', content: 'Inspecting the repo now.' },
+    ];
+
+    const { result } = renderHook(() =>
+      useAgentChat({
+        mode: 'chat',
+        transport: 'engineering',
+        autoConnect: false,
+      })
+    );
+
+    await act(async () => {
+      await result.current.sendMessage('Read the Context Studio chat pipeline');
+    });
+
+    const assistant = result.current.messages.find((m) => m.role === 'assistant');
+    expect(assistant?.runtimeLane).toBe('code-runtime');
+    expect(assistant?.runtimeLabel).toBe('Code Runtime');
+  });
+
+  it('keeps streamed prose visible when contentParts already contain reasoning metadata', async () => {
+    streamEvents = [
+      { type: 'runtime_selected', runtime_lane: 'code-runtime', runtime_label: 'Code Runtime' },
+      { type: 'reasoning_start' },
+      { type: 'item.delta', data: { item_id: 'assistant', delta: 'Inspecting the repo now.' } },
+      { type: 'reasoning_done' },
+    ];
+
+    const { result } = renderHook(() =>
+      useAgentChat({
+        mode: 'chat',
+        transport: 'engineering',
+        autoConnect: false,
+      })
+    );
+
+    await act(async () => {
+      await result.current.sendMessage('Read the Context Studio chat pipeline');
+    });
+
+    const assistant = result.current.messages.find((m) => m.role === 'assistant');
+    expect(assistant?.content).toContain('Inspecting the repo now.');
+    expect(assistant?.contentParts?.some((part: any) => part.type === 'text' && part.text.includes('Inspecting the repo now.'))).toBe(true);
+    expect(assistant?.contentParts?.some((part: any) => part.type === 'reasoning')).toBe(false);
+  });
+
+  it('replaces synthetic analysis with real reasoning when reasoning tokens arrive', async () => {
+    streamEvents = [
+      { type: 'phase', phase: 'analyzing' },
+      {
+        type: 'tool_call_start',
+        data: {
+          tool_call_id: 'functions.grep_search:0',
+          tool_name: 'grep_search',
+          arguments: { pattern: 'runtime health' },
+        },
+      },
+      { type: 'reasoning_delta', reasoning: 'I should inspect the desktop chat types first.' },
+      { type: 'item.delta', data: { delta: 'The likely files live in desktop chat rendering.' } },
+    ];
+
+    const { result } = renderHook(() =>
+      useAgentChat({
+        mode: 'chat',
+        transport: 'engineering',
+        autoConnect: false,
+      })
+    );
+
+    await act(async () => {
+      await result.current.sendMessage('Find the files for the Code Runtime health indicator.');
+    });
+
+    const assistant = result.current.messages.find((m) => m.role === 'assistant');
+    expect(assistant?.contentParts?.some((part: any) => part.type === 'analysis')).toBe(false);
+    const reasoningPart = assistant?.contentParts?.find((part: any) => part.type === 'reasoning') as any;
+    expect(reasoningPart?.text).toContain('inspect the desktop chat types first');
+  });
+
+  it('restores ext-app cards from persisted message tool outputs when the card cache is empty', async () => {
+    const sessionId = 'local-ext-app-session';
+    const messages = [
+      {
+        id: 'user-1',
+        sessionId,
+        role: 'user',
+        content: 'Give me an engineering overview',
+        status: 'complete',
+        createdAt: '2026-04-02T18:00:00.000Z',
+      },
+      {
+        id: 'assistant-1',
+        sessionId,
+        role: 'assistant',
+        content: 'Connect GitHub to continue.',
+        status: 'complete',
+        createdAt: '2026-04-02T18:00:05.000Z',
+        toolCalls: [
+          {
+            id: 'tool-1',
+            name: 'list_pull_requests',
+            arguments: { status: 'open' },
+            status: 'completed',
+            output: {
+              _invocationId: 'inv-1',
+              _extAppCards: [
+                {
+                  cardId: 'integration:github_mcp:inv-1',
+                  type: 'integration_connect',
+                  status: 'awaiting_external',
+                  title: 'Connect GitHub',
+                  payload: {
+                    provider: 'github_mcp',
+                    authUrl: 'https://example.test/oauth',
+                    businessProfileId: 'bp-123',
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      },
+    ] as any;
+
+    const restored = restorePersistentExtAppCards(sessionId, messages, {
+      domain: 'engineering_ops',
+      businessProfileId: 'bp-123',
+    });
+
+    expect(restored).toHaveLength(1);
+    expect(restored[0].type).toBe('integration_connect');
+    expect(restored[0].invocationId).toBe('inv-1');
+    expect(restored[0].scope?.opsDomain).toBe('engineering_ops');
+    expect(restored[0].scope?.businessProfileId).toBe('bp-123');
+  });
+
+  it('restores latest ext-app cards from persisted session records', () => {
+    const restored = extractExtAppCardsFromSessionRecords(
+      'local-ext-app-session',
+      [
+        {
+          invocationId: 'inv-2',
+          capabilityKey: 'list_linear_issues',
+          status: 'completed',
+          createdAt: '2026-04-02T18:01:00.000Z',
+          cards: [
+            {
+              cardId: 'integration:linear_mcp:inv-2',
+              type: 'integration_connect',
+              status: 'complete',
+              title: 'Connect Linear',
+              payload: {
+                provider: 'linear_mcp',
+                businessProfileId: 'bp-123',
+                connectionId: 'conn-123',
+              },
+            },
+          ],
+        },
+      ] as any,
+      {
+        domain: 'engineering_ops',
+        businessProfileId: 'bp-123',
+      },
+    );
+
+    expect(restored).toHaveLength(1);
+    expect(restored[0].status).toBe('complete');
+    expect(restored[0].payload.connectionId).toBe('conn-123');
+    expect(restored[0].scope?.opsDomain).toBe('engineering_ops');
+  });
+
+  it('rehydrates a local simple-mode session from backend traces when available', async () => {
+    const sessionId = 'local-restore-1';
+    localStorage.setItem(
+      'stimulir_chat_sessions',
+      JSON.stringify([
+        {
+          id: sessionId,
+          mode: 'chat',
+          title: 'Local session',
+          createdAt: '2026-04-03T09:00:00.000Z',
+          updatedAt: '2026-04-03T09:00:00.000Z',
+          messageCount: 2,
+          metadata: {
+            domain: 'engineering_ops',
+            summary: 'Local summary',
+          },
+        },
+      ]),
+    );
+    localStorage.setItem(
+      `stimulir_chat_messages_${sessionId}`,
+      JSON.stringify([
+        {
+          id: 'user-1',
+          sessionId,
+          role: 'user',
+          content: 'Read the pipeline',
+          status: 'complete',
+          createdAt: '2026-04-03T09:00:00.000Z',
+        },
+        {
+          id: 'assistant-1',
+          sessionId,
+          role: 'assistant',
+          content: 'Local cached answer',
+          status: 'complete',
+          createdAt: '2026-04-03T09:00:01.000Z',
+        },
+      ]),
+    );
+
+    persistedSessionResponse = {
+      id: sessionId,
+      mode: 'chat',
+      status: 'closed',
+      title: 'Persisted session',
+      createdAt: '2026-04-03T09:00:00.000Z',
+      updatedAt: '2026-04-03T09:00:05.000Z',
+      lastMessageAt: '2026-04-03T09:00:05.000Z',
+      context: {
+        metadata: {
+          domain: 'engineering_ops',
+          summary: 'Persisted backend summary',
+        },
+      },
+      messages: [
+        {
+          id: 'user-1',
+          sessionId,
+          role: 'user',
+          content: 'Read the pipeline',
+          status: 'complete',
+          createdAt: '2026-04-03T09:00:00.000Z',
+        },
+        {
+          id: 'assistant-2',
+          sessionId,
+          role: 'assistant',
+          content: 'Persisted backend answer',
+          status: 'complete',
+          runtimeLane: 'code-runtime',
+          runtimeLabel: 'Code Runtime',
+          contentParts: [
+            {
+              type: 'text',
+              text: 'Persisted backend answer',
+              streaming: false,
+            },
+          ],
+          createdAt: '2026-04-03T09:00:05.000Z',
+        },
+      ],
+    };
+
+    const { result } = renderHook(() =>
+      useAgentChat({
+        mode: 'chat',
+        autoConnect: false,
+        sessionId,
+      }),
+    );
+
+    await waitFor(() => {
+      expect(result.current.messages.at(-1)?.content).toBe('Persisted backend answer');
+    });
+
+    expect(result.current.session?.title).toBe('Persisted session');
+    expect(result.current.messages.at(-1)?.runtimeLane).toBe('code-runtime');
+  });
+
+  it('attaches separate ext-app card events to matching content-parts tool calls', async () => {
+    streamEvents = [
+      { type: 'content', content: 'Checking engineering state.' },
+      { type: 'tool_call_start', tool_call_id: 'call-1', tool_name: 'list_pull_requests', arguments: { status: 'open' } },
+      {
+        type: 'ext_app_cards',
+        tool_call_id: 'call-1',
+        invocationId: 'inv-1',
+        cards: [
+          {
+            cardId: 'integration:github_mcp:inv-1',
+            type: 'integration_connect',
+            status: 'awaiting_external',
+            title: 'Connect GitHub',
+            payload: { provider: 'github_mcp' },
+          },
+        ],
+      },
+    ];
+
+    const { result } = renderHook(() =>
+      useAgentChat({
+        mode: 'chat',
+        autoConnect: false,
+      })
+    );
+
+    await act(async () => {
+      await result.current.sendMessage('Give me an engineering overview');
+    });
+
+    const assistant = result.current.messages.find((m) => m.role === 'assistant');
+    const toolPart = assistant?.contentParts?.find((part: any) => part.type === 'tool_call') as any;
+    expect(toolPart).toBeTruthy();
+    expect(toolPart.result?._invocationId).toBe('inv-1');
+    expect(Array.isArray(toolPart.result?._extAppCards)).toBe(true);
   });
 
   it('preserves streamed chat content when artifact lane fails', async () => {
@@ -271,6 +805,31 @@ describe('useAgentChat pinned attachments', () => {
     expect(assistant).toBeTruthy();
     expect(assistant?.content).toContain('| Metric | Value |\n| --- | --- |');
     expect(assistant?.content).toContain('| Total Exposure | £267.11 |');
+  });
+
+  it('hides partial tool_intents JSON while keeping the visible preamble', async () => {
+    streamEvents = [
+      { type: 'content', content: 'Pulling the current engineering state.\n```json\n{"tool_intents": [' },
+      { type: 'content', content: '{"tool":"list_pull_requests","args":{"status":"open"}}' },
+      { type: 'content', content: ']}\n```' },
+    ];
+
+    const { result } = renderHook(() =>
+      useAgentChat({
+        mode: 'chat',
+        autoConnect: false,
+      })
+    );
+
+    await act(async () => {
+      await result.current.sendMessage('Give me an engineering overview');
+    });
+
+    const assistant = result.current.messages.find((m) => m.role === 'assistant');
+    expect(assistant).toBeTruthy();
+    expect(assistant?.content).toContain('Pulling the current engineering state.');
+    expect(assistant?.content).not.toContain('"tool_intents"');
+    expect(assistant?.content).not.toContain('list_pull_requests');
   });
 
   it('does not hardcode finance artifact contract in the browser for chart asks', async () => {

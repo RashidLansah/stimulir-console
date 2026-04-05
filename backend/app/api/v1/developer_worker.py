@@ -24,9 +24,9 @@ from app.services.mcp_bootstrap import (
     get_repo_for_linear_team,
     try_extract_business_profile_id_from_engineering_dev_chat_session_id,
 )
-from app.services.sandbox_agent_service import (
-    SandboxAgentUnavailableError,
-    sandbox_agent_service,
+from app.services.code_runtime_service import (
+    CodeRuntimeUnavailableError,
+    code_runtime_service,
 )
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -35,7 +35,7 @@ logger = logging.getLogger(__name__)
 
 
 def _service_error(exc: Exception) -> HTTPException:
-    if isinstance(exc, SandboxAgentUnavailableError):
+    if isinstance(exc, CodeRuntimeUnavailableError):
         logger.warning(
             "Developer worker unavailable (code=%s retryable=%s status=%s): %s",
             exc.error_code,
@@ -109,16 +109,16 @@ def _map_permission_mode(permission_profile: str) -> str:
 async def get_capabilities(
     _: str = Depends(_require_engineering_ops_user_id),
 ):
-    return await sandbox_agent_service.get_capabilities()
+    return await code_runtime_service.get_capabilities()
 
 
 @router.get("/agents")
 async def list_agents(
     _: str = Depends(_require_engineering_ops_user_id),
 ):
-    """List available agents with credential/installation status from sandbox-agent."""
+    """List available agents with credential/installation status from code-runtime."""
     try:
-        return await sandbox_agent_service.list_agents()
+        return await code_runtime_service.list_agents()
     except Exception as exc:
         raise _service_error(exc)
 
@@ -129,18 +129,18 @@ async def refresh_agent_credentials(
     current_user: dict = Depends(deps.get_current_user),
 ):
     """
-    Trigger credential refresh on sandbox-agent.
+    Trigger credential refresh on code-runtime.
 
-    This calls sandbox-agent's credential re-scan so it picks up tokens
+    This calls code-runtime's credential re-scan so it picks up tokens
     from CLI logins (claude auth login / codex auth login) without a
     server restart.
 
     Superadmin only — run after authenticating via CLI on the sandbox host.
     """
     try:
-        # POST /v1/credentials/refresh triggers sandbox-agent to re-scan
+        # POST /v1/credentials/refresh triggers code-runtime to re-scan
         # config files (~/.claude.json, ~/.codex/auth.json, etc.)
-        await sandbox_agent_service._request_json(
+        await code_runtime_service._request_json(
             method="POST",
             path="/v1/credentials/refresh",
             payload={},
@@ -148,7 +148,7 @@ async def refresh_agent_credentials(
             allow_empty=True,
         )
         # Re-fetch agent list to confirm updated credential status
-        agents = await sandbox_agent_service.list_agents()
+        agents = await code_runtime_service.list_agents()
         return {
             "success": True,
             "agents": agents,
@@ -157,11 +157,11 @@ async def refresh_agent_credentials(
     except Exception:
         # Fallback: if /v1/credentials/refresh doesn't exist, just re-fetch agents
         try:
-            agents = await sandbox_agent_service.list_agents()
+            agents = await code_runtime_service.list_agents()
             return {
                 "success": True,
                 "agents": agents,
-                "message": "Agent status refreshed (credential re-scan not supported on this sandbox-agent version).",
+                "message": "Agent status refreshed (credential re-scan not supported on this code-runtime version).",
             }
         except Exception as exc:
             raise _service_error(exc)
@@ -175,7 +175,7 @@ async def list_sessions(
     user_id: str = Depends(_require_engineering_ops_user_id),
 ):
     try:
-        return await sandbox_agent_service.list_sessions(user_id, chat_session_id, status_filter, limit)
+        return await code_runtime_service.list_sessions(user_id, chat_session_id, status_filter, limit)
     except Exception as exc:
         raise _service_error(exc)
 
@@ -216,7 +216,7 @@ async def create_session(
         request.chat_session_id,
     )
     try:
-        res = await sandbox_agent_service.create_session(
+        res = await code_runtime_service.create_session(
             user_id=user_id,
             chat_session_id=request.chat_session_id,
             working_directory=working_directory,
@@ -252,7 +252,7 @@ async def get_session(
     user_id: str = Depends(_require_engineering_ops_user_id),
 ):
     try:
-        return await sandbox_agent_service.get_session(user_id, session_id)
+        return await code_runtime_service.get_session(user_id, session_id)
     except Exception as exc:
         raise _service_error(exc)
 
@@ -263,7 +263,7 @@ async def terminate_session(
     user_id: str = Depends(_require_engineering_ops_user_id),
 ):
     try:
-        await sandbox_agent_service.terminate(user_id, session_id)
+        await code_runtime_service.terminate(user_id, session_id)
         return {"success": True}
     except Exception as exc:
         raise _service_error(exc)
@@ -275,7 +275,7 @@ async def keepalive_session(
     user_id: str = Depends(_require_engineering_ops_user_id),
 ):
     try:
-        return await sandbox_agent_service.keepalive(user_id, session_id)
+        return await code_runtime_service.keepalive(user_id, session_id)
     except Exception as exc:
         raise _service_error(exc)
 
@@ -286,7 +286,7 @@ async def get_session_environment(
     user_id: str = Depends(_require_engineering_ops_user_id),
 ):
     try:
-        return await sandbox_agent_service.get_environment(user_id, session_id)
+        return await code_runtime_service.get_environment(user_id, session_id)
     except Exception as exc:
         raise _service_error(exc)
 
@@ -300,7 +300,7 @@ async def execute_action(
     action_type = str(action.get("type") or "").strip()
     params = action.get("params") or {}
     try:
-        return await sandbox_agent_service.execute_action(
+        return await code_runtime_service.execute_action(
             user_id=user_id,
             session_id=request.session_id,
             action_type=action_type,
@@ -316,7 +316,7 @@ async def get_action(
     user_id: str = Depends(_require_engineering_ops_user_id),
 ):
     try:
-        return await sandbox_agent_service.get_action(user_id, action_id)
+        return await code_runtime_service.get_action(user_id, action_id)
     except Exception as exc:
         raise _service_error(exc)
 
@@ -327,7 +327,7 @@ async def cancel_action(
     user_id: str = Depends(_require_engineering_ops_user_id),
 ):
     try:
-        await sandbox_agent_service.cancel_action(user_id, action_id)
+        await code_runtime_service.cancel_action(user_id, action_id)
         return {"success": True}
     except Exception as exc:
         raise _service_error(exc)
@@ -340,7 +340,7 @@ async def get_action_output(
     user_id: str = Depends(_require_engineering_ops_user_id),
 ):
     try:
-        return await sandbox_agent_service.get_action_output(user_id, action_id, offset)
+        return await code_runtime_service.get_action_output(user_id, action_id, offset)
     except Exception as exc:
         raise _service_error(exc)
 
@@ -354,7 +354,7 @@ async def list_files(
     if not getattr(settings, "ENGINEERING_OPS_FILES_ENABLED", False):
         raise HTTPException(status_code=400, detail="File browsing is disabled")
     try:
-        return await sandbox_agent_service.list_files(user_id, session_id, path)
+        return await code_runtime_service.list_files(user_id, session_id, path)
     except Exception as exc:
         raise _service_error(exc)
 
@@ -368,7 +368,7 @@ async def read_file_content(
     if not getattr(settings, "ENGINEERING_OPS_FILES_ENABLED", False):
         raise HTTPException(status_code=400, detail="File browsing is disabled")
     try:
-        return await sandbox_agent_service.read_file(user_id, session_id, path)
+        return await code_runtime_service.read_file(user_id, session_id, path)
     except Exception as exc:
         raise _service_error(exc)
 
@@ -384,7 +384,7 @@ async def search_files(
     if not getattr(settings, "ENGINEERING_OPS_FILES_ENABLED", False):
         raise HTTPException(status_code=400, detail="File search is disabled")
     try:
-        return await sandbox_agent_service.search_files(user_id, session_id, pattern, path, include)
+        return await code_runtime_service.search_files(user_id, session_id, pattern, path, include)
     except Exception as exc:
         raise _service_error(exc)
 
@@ -422,7 +422,7 @@ async def dispatch_task(
     db: AsyncSession = Depends(get_db),
 ):
     """
-    Dispatch a pending engineering_linear_issue task to the sandbox agent (opencode).
+    Dispatch a pending engineering_linear_issue task to the code-runtime agent (opencode).
 
     Steps:
     1. Atomically lease the task (pending → leased)
@@ -470,7 +470,7 @@ async def dispatch_task(
     previous_status = str(task.status)
     now = datetime.utcnow()
     task.status = TaskStatus.LEASED.value
-    task.leased_by = "sandbox-agent"
+    task.leased_by = "code-runtime"
     task.leased_at = now
     task.lease_expires_at = now + timedelta(seconds=600)
     task.attempt_count = (task.attempt_count or 0) + 1
@@ -511,11 +511,11 @@ async def dispatch_task(
     is_new_session = False
     if not mapping:
         server_id = f"engdev-{uuid4().hex[:12]}"
-        upstream = await sandbox_agent_service.create_acp_opencode_session(
+        upstream = await code_runtime_service.create_acp_opencode_session(
             server_id=server_id,
             cwd="/workspace",
         )
-        upstream_id = sandbox_agent_service._encode_acp_key(
+        upstream_id = code_runtime_service._encode_acp_key(
             server_id=str(upstream.get("serverId") or server_id),
             session_id=str(upstream.get("sessionId") or ""),
         )
@@ -536,10 +536,10 @@ async def dispatch_task(
 
     sandbox_session_id = mapping.sandbox_session_id
 
-    # 6. Ensure sandbox-agent session exists (may have expired upstream)
+    # 6. Ensure code-runtime session exists (may have expired upstream)
     try:
-        await sandbox_agent_service.ensure_remote_session(sandbox_session_id)
-    except SandboxAgentUnavailableError as exc:
+        await code_runtime_service.ensure_remote_session(sandbox_session_id)
+    except CodeRuntimeUnavailableError as exc:
         # Roll back lease so task returns to pending
         task.status = TaskStatus.PENDING.value
         task.leased_by = None
@@ -549,11 +549,11 @@ async def dispatch_task(
         raise HTTPException(status_code=503, detail=exc.to_payload())
     except Exception:
         server_id = f"engdev-{uuid4().hex[:12]}"
-        upstream = await sandbox_agent_service.create_acp_opencode_session(
+        upstream = await code_runtime_service.create_acp_opencode_session(
             server_id=server_id,
             cwd="/workspace",
         )
-        upstream_id = sandbox_agent_service._encode_acp_key(
+        upstream_id = code_runtime_service._encode_acp_key(
             server_id=str(upstream.get("serverId") or server_id),
             session_id=str(upstream.get("sessionId") or ""),
         )
@@ -579,7 +579,7 @@ async def dispatch_task(
         name = str(github_repo.get("name") or "").strip()
         clone_path = str(github_repo.get("clone_path") or f"/workspace/{name}").strip()
         if owner and name:
-            await sandbox_agent_service.clone_repo_for_session(
+            await code_runtime_service.clone_repo_for_session(
                 sandbox_session_id,
                 owner=owner,
                 name=name,
@@ -602,9 +602,9 @@ async def dispatch_task(
     try:
         from app.services.trace_logger import trace_chat
 
-        prompt = sandbox_agent_service._build_task_handoff_prompt(handoff_params)
+        prompt = code_runtime_service._build_task_handoff_prompt(handoff_params)
         chunks: List[str] = []
-        async for event in sandbox_agent_service.iter_prompt_events(
+        async for event in code_runtime_service.iter_prompt_events(
             sandbox_session_id=sandbox_session_id,
             prompt=prompt,
             timeout_seconds=90,
@@ -624,8 +624,8 @@ async def dispatch_task(
             created_by=UUID(user_id),
         ) as trace:
             trace.set_model(
-                getattr(settings, "SANDBOX_AGENT_DEFAULT_MODEL", "hybrie-token-factory/moonshotai/Kimi-K2.5"),
-                "sandbox-agent/opencode",
+                getattr(settings, "CODE_RUNTIME_DEFAULT_MODEL", "hybrie-token-factory/moonshotai/Kimi-K2.5"),
+                "code-runtime/opencode",
             )
             trace.set_title(f"EngineeringOps: {str(task.summary or '')[:72]}")
             await trace.log_user_message(f"Dispatched task {task.id}: {task.summary}")
@@ -692,7 +692,7 @@ async def stream_session(
     await websocket.accept()
     queue: Optional[asyncio.Queue] = None
     try:
-        queue = await sandbox_agent_service.subscribe(user_id, session_id)
+        queue = await code_runtime_service.subscribe(user_id, session_id)
         while True:
             try:
                 event = await asyncio.wait_for(queue.get(), timeout=20)
@@ -714,4 +714,4 @@ async def stream_session(
     finally:
         if queue is not None:
             with contextlib.suppress(Exception):
-                await sandbox_agent_service.unsubscribe(user_id, session_id, queue)
+                await code_runtime_service.unsubscribe(user_id, session_id, queue)

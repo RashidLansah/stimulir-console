@@ -8,6 +8,11 @@ interface RequireMFAProps {
   children: ReactNode
   className?: string
   /**
+   * When false, bypass MFA enforcement entirely for the current surface.
+   * Defaults to true.
+   */
+  enabled?: boolean
+  /**
    * When true, users without MFA enrolled will be blocked and shown a message
    * instead of being let through. Defaults to false (MFA optional if not enrolled).
    */
@@ -27,6 +32,7 @@ interface RequireMFAProps {
 export function RequireMFA({
   children,
   className,
+  enabled = true,
   requireEnrollment = false,
 }: RequireMFAProps) {
   const [status, setStatus] = useState<
@@ -74,6 +80,10 @@ export function RequireMFA({
   useEffect(() => {
     void checkMFA()
   }, [checkMFA])
+
+  if (!enabled) {
+    return <>{children}</>
+  }
 
   if (status === 'loading') {
     return (

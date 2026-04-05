@@ -293,7 +293,7 @@ export function WorkerStatusPopover({
         }
       })
       .catch(() => {});
-    // Fetch credential status from sandbox-agent
+    // Fetch credential status from code-runtime
     apiClient
       .get('/api/v1/developer-worker/agents')
       .then((res) => {
@@ -1000,9 +1000,9 @@ export function WorkerStatusPopover({
                 {agentSaving ? (
                   <span className="text-[9px] text-muted-foreground">saving...</span>
                 ) : agentCredentials[selectedAgent] === true ? (
-                  <span className="h-2 w-2 rounded-full bg-green-500" title="Credentials available on sandbox-agent" />
+                  <span className="h-2 w-2 rounded-full bg-green-500" title="Credentials available on code-runtime" />
                 ) : agentCredentials[selectedAgent] === false ? (
-                  <span className="h-2 w-2 rounded-full bg-amber-500" title="No credentials — run CLI auth on sandbox host" />
+                  <span className="h-2 w-2 rounded-full bg-amber-500" title="No credentials — run CLI auth on the code-runtime host" />
                 ) : (
                   <span className="h-2 w-2 rounded-full bg-gray-300" title="Credential status unknown — click refresh" />
                 )}
@@ -1020,7 +1020,7 @@ export function WorkerStatusPopover({
                     } catch { /* best-effort */ }
                   }}
                   className="rounded-md border border-border bg-card px-1.5 py-0.5 text-[9px] font-medium text-muted-foreground hover:bg-secondary/60 transition-colors"
-                  title="Re-scan credentials on sandbox-agent (after CLI login)"
+                  title="Re-scan credentials on code-runtime (after CLI login)"
                 >
                   <RefreshCw className="inline h-2.5 w-2.5" />
                 </button>
@@ -1034,7 +1034,7 @@ export function WorkerStatusPopover({
                   {selectedAgent === 'claude' ? 'Claude Code' : selectedAgent === 'codex' ? 'Codex' : 'OpenCode'} needs authentication
                 </p>
                 <p className="text-[11px] text-amber-800/80 mb-2">
-                  Run this on the sandbox-agent host, then click refresh:
+                  Run this on the code-runtime host, then click refresh:
                 </p>
                 <div className="flex items-center gap-1.5">
                   <code className="flex-1 rounded-md bg-amber-100/80 px-2 py-1 text-[11px] font-mono text-amber-900 select-all">
@@ -1080,7 +1080,7 @@ export function WorkerStatusPopover({
                   </button>
                 </div>
                 <p className="mt-1.5 text-[10px] text-amber-700/70">
-                  Or extract existing tokens: <code className="bg-amber-100/80 px-1 rounded text-[10px]">sandbox-agent credentials extract-env --export</code>
+                  Or extract existing tokens: <code className="bg-amber-100/80 px-1 rounded text-[10px]">code-runtime credentials extract-env --export</code>
                 </p>
               </div>
             )}

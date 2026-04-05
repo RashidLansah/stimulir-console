@@ -36,9 +36,16 @@ from app.services.response_quality_gate import (
     enforce_quality,
 )
 from app.services.growth_llm import get_growth_llm
-from app.services.sandbox_agent_service import sandbox_agent_service
+from app.services.code_runtime_service import code_runtime_service
 from app.services.mcp_bootstrap import bootstrap_engineering_ops_mcp_files
 from app.services.workspace_tool_runtime_orchestrator import workspace_tool_runtime_orchestrator
+from app.services.workspace_runtime_identity import (
+    build_workspace_coding_prompt_pack,
+    build_workspace_runtime_identity_block,
+    infer_engineering_coding_intent,
+    resolve_engineering_chat_mode,
+)
+from app.services.context_studio_run_store import persist_context_studio_stream
 from app.services.credit_meter import (
     guard_cloud_query_credits,
     prepare_cloud_query_charge,
@@ -57,6 +64,33 @@ from app.services.context_studio_artifacts import (
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
+
+_WORKSPACE_TASK_REFERENCE_RE = re.compile(r"\b(task|issue|ticket|pr|pull request)\b", re.IGNORECASE)
+_WORKSPACE_QUERY_STOPWORDS = {
+    "the",
+    "and",
+    "for",
+    "with",
+    "that",
+    "this",
+    "from",
+    "into",
+    "what",
+    "need",
+    "needs",
+    "change",
+    "changes",
+    "open",
+    "explain",
+    "please",
+    "stimulir",
+    "console",
+    "code",
+    "runtime",
+    "task",
+    "issue",
+    "ticket",
+}
 
 
 class ChatMessage(BaseModel):
@@ -88,7 +122,7 @@ class PromptDebugResponse(BaseModel):
     evidence_xml: Optional[str] = None
 
 
-DEFAULT_PROVIDER = "sandbox-agent/opencode"
+DEFAULT_PROVIDER = "code-runtime/opencode"
 # Match current HybrIE catalog for MiniMaxAI/MiniMax-M2.1.
 MAX_CONTEXT_WINDOW_TOKENS = 256_000
 MAX_CONTEXT_PROMPT_CHARS = MAX_CONTEXT_WINDOW_TOKENS * 4  # rough char->token budget
@@ -275,25 +309,210 @@ def _build_run_command_prompt(command: str, cwd: str, timeout_seconds: int) -> s
     )
 
 
+def _extract_workspace_query_terms(text: str) -> list[str]:
+    normalized = re.sub(r"[^a-z0-9]+", " ", str(text or "").lower())
+    return [
+        token
+        for token in normalized.split()
+        if len(token) >= 3 and token not in _WORKSPACE_QUERY_STOPWORDS
+    ]
+
+
+def _workspace_match_score(
+    *,
+    prompt: str,
+    title: str,
+    identifier: str = "",
+    description: str = "",
+    extras: Optional[list[str]] = None,
+) -> int:
+    prompt_lower = str(prompt or "").strip().lower()
+    title_lower = str(title or "").strip().lower()
+    identifier_lower = str(identifier or "").strip().lower()
+    haystack = " ".join(
+        part for part in [identifier_lower, title_lower, str(description or "").lower(), *(extras or [])] if part
+    )
+    score = 0
+    if identifier_lower and identifier_lower in prompt_lower:
+        score += 20
+    if title_lower and title_lower in prompt_lower:
+        score += 18
+    for term in _extract_workspace_query_terms(prompt_lower):
+        if term in haystack:
+            score += 3 if len(term) >= 6 else 2
+    if title_lower and prompt_lower.startswith(("open ", "show ", "inspect ")) and title_lower:
+        title_tokens = [t for t in _extract_workspace_query_terms(title_lower) if t not in {"health"}]
+        if title_tokens and all(token in prompt_lower for token in title_tokens[:3]):
+            score += 6
+    return score
+
+
+def _trim_text(value: Any, limit: int = 320) -> str:
+    text = str(value or "").strip()
+    if len(text) <= limit:
+        return text
+    return f"{text[: limit - 1].rstrip()}…"
+
+
+async def _resolve_workspace_task_reference_context(
+    *,
+    db: AsyncSession,
+    business_profile_id: UUID,
+    user_prompt: str,
+) -> Optional[str]:
+    prompt = str(user_prompt or "").strip()
+    if not prompt or not _WORKSPACE_TASK_REFERENCE_RE.search(prompt):
+        return None
+
+    from app.models.engineering_ops import LinearIssue
+    from app.models.task import Task
+    from app.services.audit_mode import infer_task_audit_domain
+
+    issue_result = await db.execute(
+        select(LinearIssue)
+        .where(LinearIssue.business_profile_id == business_profile_id)
+        .order_by(LinearIssue.updated_at_remote.desc().nullslast(), LinearIssue.last_synced_at.desc())
+        .limit(100)
+    )
+    issues = issue_result.scalars().all()
+
+    best_issue = None
+    best_issue_score = 0
+    for issue in issues:
+        score = _workspace_match_score(
+            prompt=prompt,
+            title=str(issue.title or ""),
+            identifier=str(issue.identifier or ""),
+            description=str(issue.description or ""),
+            extras=[
+                str(issue.team_name or "").lower(),
+                str(issue.project_name or "").lower(),
+                str(issue.assignee_name or "").lower(),
+            ],
+        )
+        if score > best_issue_score:
+            best_issue = issue
+            best_issue_score = score
+
+    task_result = await db.execute(
+        select(Task)
+        .where(
+            Task.business_profile_id == business_profile_id,
+            Task.deleted_at.is_(None),
+        )
+        .order_by(Task.created_at.desc())
+        .limit(100)
+    )
+    tasks = [
+        task
+        for task in task_result.scalars().all()
+        if infer_task_audit_domain(
+            task.task_type,
+            task.extracted_data if isinstance(task.extracted_data, dict) else {},
+        ) == "engineering"
+    ]
+
+    best_task = None
+    best_task_score = 0
+    for task in tasks:
+        extracted = task.extracted_data if isinstance(task.extracted_data, dict) else {}
+        linear_meta = extracted.get("linear") if isinstance(extracted.get("linear"), dict) else {}
+        score = _workspace_match_score(
+            prompt=prompt,
+            title=str(task.summary or ""),
+            identifier=str(linear_meta.get("identifier") or linear_meta.get("issue_id") or ""),
+            description=str(linear_meta.get("description") or ""),
+            extras=[
+                str(task.status or "").lower(),
+                str(task.task_type or "").lower(),
+            ],
+        )
+        if score > best_task_score:
+            best_task = task
+            best_task_score = score
+
+    if best_issue_score <= 0 and best_task_score <= 0:
+        return (
+            "The operator referenced an external engineering task, but no matching synced Linear issue or "
+            "local engineering task could be resolved from the current workspace data. Do not spend tool "
+            "iterations trying to browse remote task systems from inside Code Runtime. State that the remote "
+            "task context is unavailable, then answer from the local repository evidence only."
+        )
+
+    lines: List[str] = [
+        "Stimulir shell resolved external engineering task context before Code Runtime execution.",
+        "Use this as the authoritative remote-task context for the turn. Do not use TaskList/Todo tools as a substitute for Linear or GitHub issues.",
+    ]
+    if best_issue is not None and best_issue_score > 0:
+        lines.extend(
+            [
+                "Matched synced Linear issue:",
+                f"- identifier: {best_issue.identifier}",
+                f"- title: {best_issue.title}",
+                f"- state: {best_issue.state or 'unknown'} ({best_issue.state_type or 'unknown'})",
+                f"- team: {best_issue.team_name or best_issue.team_id or 'unknown'}",
+                f"- project: {best_issue.project_name or best_issue.project_id or 'none'}",
+                f"- assignee: {best_issue.assignee_name or 'unassigned'}",
+                f"- url: {best_issue.url}",
+            ]
+        )
+        description = _trim_text(best_issue.description, 400)
+        if description:
+            lines.append(f"- description: {description}")
+    if best_task is not None and best_task_score > 0:
+        lines.extend(
+            [
+                "Matched local engineering task mirror:",
+                f"- task_id: {best_task.id}",
+                f"- status: {best_task.status}",
+                f"- summary: {_trim_text(best_task.summary, 220)}",
+            ]
+        )
+        extracted = best_task.extracted_data if isinstance(best_task.extracted_data, dict) else {}
+        linear_meta = extracted.get("linear") if isinstance(extracted.get("linear"), dict) else {}
+        if linear_meta.get("url"):
+            lines.append(f"- mirrored Linear URL: {linear_meta['url']}")
+
+    lines.append(
+        "Now inspect the repository and answer which files need to change, grounding the answer in local code."
+    )
+    return "\n".join(lines)
+
+
 def _engineering_response_augmentation(
     *,
     require_artifact: bool,
     preferred_artifact_type: str,
     visualization_required: bool,
+    chat_mode: str = "ops",
+    coding_intent: Optional[str] = None,
 ) -> str:
+    workspace_mode = str(chat_mode or "").strip().lower() == "workspace"
     parts: List[str] = []
 
-    parts.append(
-        "<engagement_contract>\n"
-        "Voice and engagement requirements:\n"
-        "- Sound like a principal engineer in incident/delivery review, not a status template.\n"
-        "- Lead with the operating call (ship, hold, escalate, unblock) in natural language.\n"
-        "- Name the business stake explicitly (delivery risk, incident impact, SLA/customer exposure).\n"
-        "- Use expressive markdown structure (section labels, bold highlights, readable spacing).\n"
-        "- Keep cadence human and decisive: diagnosis first, then the move.\n"
-        "- Be as detailed as needed; do not compress useful analysis just to be brief.\n"
-        "</engagement_contract>"
-    )
+    if workspace_mode:
+        parts.append(
+            "<engagement_contract>\n"
+            "Voice and engagement requirements:\n"
+            "- Operate as a coding/workspace agent inside the repo, not as a delivery-status summarizer.\n"
+            "- Lead with the concrete code path, root cause, implementation step, or verification result.\n"
+            "- Cite files, symbols, commands, and observed behavior directly.\n"
+            "- Use readable markdown sections when helpful, but optimize for precise technical clarity.\n"
+            "- Do not force business-stake framing, GitHub/Linear overview language, or executive-summary structure onto repo-analysis turns.\n"
+            "</engagement_contract>"
+        )
+    else:
+        parts.append(
+            "<engagement_contract>\n"
+            "Voice and engagement requirements:\n"
+            "- Sound like a principal engineer in delivery review, not a status template.\n"
+            "- Lead with the operating call (ship, hold, escalate, unblock) in natural language.\n"
+            "- Name the business stake explicitly (delivery risk, customer exposure, resourcing tradeoff).\n"
+            "- Use expressive markdown structure (section labels, bold highlights, readable spacing).\n"
+            "- Keep cadence human and decisive: diagnosis first, then the move.\n"
+            "- Be as detailed as needed; do not compress useful analysis just to be brief.\n"
+            "</engagement_contract>"
+        )
 
     if preferred_artifact_type == GRID_ARTIFACT_TYPE:
         artifact_wrapper = (
@@ -313,32 +532,54 @@ def _engineering_response_augmentation(
         )
 
     if require_artifact:
+        if workspace_mode:
+            artifact_chat_guidance = (
+                "- Use clear markdown sections and include: inspected scope, technical finding, confidence reason, next action.\n"
+                "- Keep the artifact grounded in the repo/workspace evidence for this turn.\n"
+            )
+        else:
+            artifact_chat_guidance = (
+                "- Use clear markdown sections and include: stance, business stake, confidence reason, next action.\n"
+                "- Include concrete engineering signals (counts of blockers/issues/PRs, severity/status).\n"
+            )
         parts.append(
             "<artifact_contract>\n"
             "This request requires an artifact in your response.\n"
             "- Primary deliverable: one canonical artifact block.\n"
             "- Chat commentary is mandatory and must be streamed before artifact output.\n"
-            "- Use clear markdown sections and include: stance, business stake, confidence reason, next action.\n"
-            "- Include concrete engineering signals (counts of blockers/issues/PRs, severity/status).\n"
+            f"{artifact_chat_guidance}"
             f"{artifact_wrapper}"
             "- The artifact IS the deliverable. Do not duplicate full artifact content in chat.\n"
             "- Never output text after </antArtifact>.\n"
             "</artifact_contract>"
         )
     else:
-        parts.append(
-            "<artifact_contract>\n"
-            "Default to normal chat for this turn.\n"
-            "- Artifact output is disallowed unless this turn explicitly requires it.\n"
-            "- Do NOT emit <antArtifact> markup, HTML artifact wrappers, or artifact-only payloads.\n"
-            "- For engineering chat answers, cover these in natural prose (do NOT use them as literal labels):\n"
-            "  - Your verdict or call on the situation\n"
-            "  - The business consequence with concrete numbers\n"
-            "  - Why you're confident (or not), based on the data\n"
-            "  - A concrete next move\n"
-            "- Prefer bullets over markdown tables. If you include a table, each row must be on its own line using valid markdown pipe syntax. Never use uppercase I as a separator.\n"
-            "</artifact_contract>"
-        )
+        if workspace_mode:
+            parts.append(
+                "<artifact_contract>\n"
+                "Default to normal chat for this turn.\n"
+                "- Artifact output is disallowed unless this turn explicitly requires it.\n"
+                "- Do NOT emit <antArtifact> markup, HTML artifact wrappers, or artifact-only payloads.\n"
+                "- Answer as a repo-analysis or coding assistant.\n"
+                "- Ground the answer in inspected files, code paths, commands, diffs, and verification steps.\n"
+                "- Prefer concise sections or bullets over narrative status templates.\n"
+                "- Prefer bullets over markdown tables. If you include a table, each row must be on its own line using valid markdown pipe syntax. Never use uppercase I as a separator.\n"
+                "</artifact_contract>"
+            )
+        else:
+            parts.append(
+                "<artifact_contract>\n"
+                "Default to normal chat for this turn.\n"
+                "- Artifact output is disallowed unless this turn explicitly requires it.\n"
+                "- Do NOT emit <antArtifact> markup, HTML artifact wrappers, or artifact-only payloads.\n"
+                "- For engineering chat answers, cover these in natural prose (do NOT use them as literal labels):\n"
+                "  - Your verdict or call on the situation\n"
+                "  - The business consequence with concrete numbers\n"
+                "  - Why you're confident (or not), based on the data\n"
+                "  - A concrete next move\n"
+                "- Prefer bullets over markdown tables. If you include a table, each row must be on its own line using valid markdown pipe syntax. Never use uppercase I as a separator.\n"
+                "</artifact_contract>"
+            )
 
     if visualization_required:
         parts.append(
@@ -346,13 +587,23 @@ def _engineering_response_augmentation(
             "Keep the answer in message order: short intro, one visual artifact, short follow-through."
         )
 
-    parts.append(
-        "<business_provider_contract>\n"
-        "- When `connected_business_providers` lists Stripe or Attio as connected, treat those providers as available.\n"
-        "- Use `live_business_provider_snapshot` as the authoritative source for provider-backed revenue or CRM facts when it is present.\n"
-        "- Do not tell the operator to reconnect Stripe or Attio unless `live_business_provider_snapshot_status` explicitly reports an availability error.\n"
-        "</business_provider_contract>"
-    )
+    if coding_intent and workspace_mode:
+        parts.append(
+            "<workspace_intent>\n"
+            f"- Current coding intent: {coding_intent}\n"
+            "- Let that intent shape the level of orientation, debugging, implementation, verification, or delivery detail.\n"
+            "</workspace_intent>"
+        )
+        parts.append(build_workspace_coding_prompt_pack(coding_intent))
+
+    if not workspace_mode:
+        parts.append(
+            "<business_provider_contract>\n"
+            "- When `connected_business_providers` lists Stripe or Attio as connected, treat those providers as available.\n"
+            "- Use `live_business_provider_snapshot` as the authoritative source for provider-backed revenue or CRM facts when it is present.\n"
+            "- Do not tell the operator to reconnect Stripe or Attio unless `live_business_provider_snapshot_status` explicitly reports an availability error.\n"
+            "</business_provider_contract>"
+        )
 
     return "\n\n".join(parts)
 
@@ -376,14 +627,18 @@ async def _build_engineering_assembled_prompt(
     db: AsyncSession,
     *,
     business_profile_id: str,
+    user_prompt: str = "",
     context: Optional[Dict[str, Any]] = None,
     persona_selection: PersonaSelection,
     current_user: Optional[dict[str, Any]] = None,
     profile_name: Optional[str] = None,
     profile_industry: Optional[str] = None,
+    chat_mode: str = "ops",
+    coding_intent: Optional[str] = None,
 ) -> str:
     """Build engineering system prompt using modular assembly."""
     ctx = context or {}
+    workspace_mode = str(chat_mode or "").strip().lower() == "workspace"
     require_artifact = _explicit_artifact_required(ctx)
     preferred_artifact_type = _preferred_artifact_type(ctx)
     visualization_required = bool(ctx.get("visualization_required")) or (
@@ -404,11 +659,27 @@ async def _build_engineering_assembled_prompt(
         profile_industry=profile_industry,
     )
     behavioral_vars = build_behavioral_prompt_variables(ctx)
+    if workspace_mode:
+        quality_requirements = (
+            "Answer as a repo-analysis and coding agent: ground the response in files, code paths, concrete findings, implementation steps, and verification. "
+            "Reject generic phrasing and duplicated artifact/chat bodies. "
+            "Use readable markdown structure for substantive responses."
+        )
+        artifact_policy = "Artifact only when explicitly requested; default to normal technical chat for repo-analysis turns."
+    else:
+        quality_requirements = (
+            "Convey your verdict, consequence, confidence basis, and next move naturally in prose. "
+            "Reject generic phrasing and duplicated artifact/chat bodies. "
+            "Use readable markdown structure for substantive responses."
+        )
+        artifact_policy = (
+            "Artifact only when explicitly requested or required by operation context. "
+            "Chat provides interpretation/recommendation; artifact provides reusable deliverable."
+        )
 
     variables = {
         "business_profile_id": business_profile_id,
         "tool_tags": tool_tags_line,
-        "workspace_domain": "engineering_ops",
         "require_artifact": str(require_artifact),
         "preferred_artifact_type": preferred_artifact_type,
         "visualization_required": str(visualization_required),
@@ -417,19 +688,14 @@ async def _build_engineering_assembled_prompt(
         "persona_goal": persona_selection.goal,
         "persona_selection_reason": persona_selection.selection_reason,
         **behavioral_vars,
-        "quality_requirements": (
-            "Convey your verdict, consequence, confidence basis, and next move naturally in prose. "
-            "Reject generic phrasing and duplicated artifact/chat bodies. "
-            "Use readable markdown structure for substantive responses."
-        ),
-        "artifact_policy": (
-            "Artifact only when explicitly requested or required by operation context. "
-            "Chat provides interpretation/recommendation; artifact provides reusable deliverable."
-        ),
+        "quality_requirements": quality_requirements,
+        "artifact_policy": artifact_policy,
         **calibration_vars,
+        "workspace_domain": "engineering_workspace" if workspace_mode else "engineering_ops",
     }
     runtime_context = {
         "domain": "engineering_ops",
+        "chat_mode": "workspace" if workspace_mode else "ops",
         "operation_type": str(ctx.get("operation_type") or ""),
         "surface_mode": behavioral_vars["surface_mode"],
         "workflow_state": behavioral_vars["workflow_state"],
@@ -442,6 +708,8 @@ async def _build_engineering_assembled_prompt(
         "tool_tags": tool_tags_line,
         "persona_mode": persona_selection.mode,
     }
+    if coding_intent:
+        runtime_context["coding_intent"] = coding_intent
     for key in ("company_name", "industry", "primary_objective", "urgency_window", "decision_style"):
         value = str(calibration_vars.get(key) or "").strip()
         if value and value.lower() != "unspecified":
@@ -457,7 +725,7 @@ async def _build_engineering_assembled_prompt(
     if live_business_provider_snapshot_status:
         runtime_context["live_business_provider_snapshot_status"] = live_business_provider_snapshot_status
     # Inject capability manifest so the model knows available tools
-    if current_user:
+    if current_user and not workspace_mode:
         from app.services.chat_capability_manifest import build_capability_scope, render_capability_manifest
         cap_scope = build_capability_scope(
             context=ctx,
@@ -481,6 +749,8 @@ async def _build_engineering_assembled_prompt(
         require_artifact=require_artifact,
         preferred_artifact_type=preferred_artifact_type,
         visualization_required=visualization_required,
+        chat_mode=chat_mode,
+        coding_intent=coding_intent,
     )
     evidence_sections: Dict[str, Any] = {}
 
@@ -533,6 +803,16 @@ async def _build_engineering_assembled_prompt(
             snapshot_status_value=live_business_provider_snapshot_status or None,
         )
     )
+    workspace_task_context = str(ctx.get("workspace_task_reference_context") or "").strip()
+    if workspace_task_context and workspace_mode:
+        evidence_sections["workspace_task_reference"] = (
+            workspace_task_context,
+            {
+                "domain": "engineering_workspace",
+                "source": "stimulir_shell",
+                "user_prompt": _trim_text(user_prompt, 180),
+            },
+        )
     return append_evidence_to_prompt(assembled, evidence_sections, augmentation=augmentation)
 
 
@@ -541,6 +821,7 @@ async def _augment_engineering_prompt_context(
     db: AsyncSession,
     business_profile_id: UUID,
     user_id: Optional[UUID],
+    user_prompt: str,
     context: Optional[Dict[str, Any]],
 ) -> Dict[str, Any]:
     """Enrich the prompt context with live engineering workspace data.
@@ -615,6 +896,20 @@ async def _augment_engineering_prompt_context(
     if task_summary:
         summary_parts.append(task_summary)
 
+    try:
+        task_reference_context = await _resolve_workspace_task_reference_context(
+            db=db,
+            business_profile_id=business_profile_id,
+            user_prompt=user_prompt,
+        )
+        if task_reference_context:
+            ctx["workspace_task_reference_context"] = task_reference_context
+    except Exception as _reference_exc:
+        logger.debug(
+            "_augment_engineering_prompt_context: task reference resolution failed: %s",
+            _reference_exc,
+        )
+
     ctx["engineering_workspace_summary"] = "\n".join(summary_parts)
     return ctx
 
@@ -656,7 +951,7 @@ async def engineering_chat(
         return _build_chat_error(
             error="No user message provided",
             error_code="invalid_request",
-            model=getattr(settings, "SANDBOX_AGENT_DEFAULT_MODEL", None),
+            model=getattr(settings, "CODE_RUNTIME_DEFAULT_MODEL", None),
             trace_id=None,
         )
     last_user_message = user_messages[-1].content
@@ -673,6 +968,7 @@ async def engineering_chat(
         db=db,
         business_profile_id=scope.business_profile_id,
         user_id=UUID(str(current_user.get("id", ""))) if current_user.get("id") else None,
+        user_prompt=last_user_message,
         context=ctx,
     )
 
@@ -699,12 +995,23 @@ async def engineering_chat(
     if billing_error:
         return billing_error
 
-    model_name = getattr(settings, "SANDBOX_AGENT_DEFAULT_MODEL", None)
+    model_name = getattr(settings, "CODE_RUNTIME_DEFAULT_MODEL", None)
     persona_selection = select_persona(
         "engineering_ops",
         user_prompt=last_user_message,
         context=ctx,
     )
+    chat_mode = resolve_engineering_chat_mode(
+        last_user_message,
+        explicit_mode=str(ctx.get("chat_mode") or ctx.get("chatMode") or ""),
+    )
+    workspace_mode = chat_mode == "workspace"
+    coding_intent = infer_engineering_coding_intent(last_user_message) if workspace_mode else None
+    ctx["chat_mode"] = chat_mode
+    if workspace_mode:
+        ctx["sandbox_workspace_path"] = "/workspace"
+    if coding_intent:
+        ctx["coding_intent"] = coding_intent
     allow_sandbox_chat_execution = bool(ctx.get("sandbox_chat_execution"))
 
     if allow_sandbox_chat_execution:
@@ -726,11 +1033,14 @@ async def engineering_chat(
         assembled_system = await _build_engineering_assembled_prompt(
             db,
             business_profile_id=str(scope.business_profile_id),
+            user_prompt=last_user_message,
             context=ctx,
             persona_selection=persona_selection,
             current_user=current_user,
             profile_name=str(profile.name or ""),
             profile_industry=str(profile.industry or ""),
+            chat_mode=chat_mode,
+            coding_intent=coding_intent,
         )
         prompt = _build_prompt_from_messages(request.messages) or last_user_message
 
@@ -858,7 +1168,7 @@ async def engineering_chat_stream(
         "Connection": "keep-alive",
         "X-Accel-Buffering": "no",
     }
-    model_name = getattr(settings, "SANDBOX_AGENT_DEFAULT_MODEL", None)
+    model_name = getattr(settings, "CODE_RUNTIME_DEFAULT_MODEL", None)
     logger.info(
         "engineering_chat_stream start mode=%s message_count=%s",
         request.mode,
@@ -913,6 +1223,7 @@ async def engineering_chat_stream(
         db=db,
         business_profile_id=scope.business_profile_id,
         user_id=UUID(str(current_user.get("id", ""))) if current_user.get("id") else None,
+        user_prompt=user_messages[-1].content if user_messages else "",
         context=ctx,
     )
     last_user_message = user_messages[-1].content
@@ -921,50 +1232,129 @@ async def engineering_chat_stream(
         user_prompt=last_user_message,
         context=ctx,
     )
-    use_unified_runtime = bool(getattr(settings, "ENGINEERING_SANDBOX_CHAT_ENABLED", True))
-    if not use_unified_runtime:
-        # Direct LLM path: sandbox disabled — stream via orchestrator's
-        # direct LLM lane with native tool loop.
-        assembled_system_direct = await _build_engineering_assembled_prompt(
-            db,
-            business_profile_id=str(scope.business_profile_id),
-            context=ctx,
-            persona_selection=persona_selection,
-            current_user=current_user,
-            profile_name=str(scope.profile.name or "") if scope.profile else "",
-            profile_industry=str(scope.profile.industry or "") if scope.profile else "",
-        )
-        return StreamingResponse(
-            workspace_tool_runtime_orchestrator.stream_chat_turn(
-                domain="engineering",
-                context={**ctx, "sandbox_enabled": False, "sandbox_mode": "off"},
-                messages=[message.model_dump() for message in request.messages],
-                system_prompt=assembled_system_direct,
-                db=db,
-                current_user=current_user,
-                http_request=http_request,
-            ),
-            media_type="text/event-stream",
-            headers=sse_headers,
-        )
+    chat_mode = resolve_engineering_chat_mode(
+        last_user_message,
+        explicit_mode=str(ctx.get("chat_mode") or ctx.get("chatMode") or ""),
+    )
+    workspace_mode = chat_mode == "workspace"
+    coding_intent = infer_engineering_coding_intent(last_user_message) if workspace_mode else None
+    ctx["chat_mode"] = chat_mode
+    if workspace_mode:
+        ctx["sandbox_workspace_path"] = "/workspace"
+    if coding_intent:
+        ctx["coding_intent"] = coding_intent
     profile = scope.profile
     assembled_system = await _build_engineering_assembled_prompt(
         db,
         business_profile_id=str(scope.business_profile_id),
+        user_prompt=last_user_message,
         context=ctx,
         persona_selection=persona_selection,
         current_user=current_user,
         profile_name=str(profile.name or ""),
         profile_industry=str(profile.industry or ""),
+        chat_mode=chat_mode,
+        coding_intent=coding_intent,
     )
+    _stream_context = dict(ctx)
 
+    # ── Skill matching and injection ──────────────────────────────────
+    _active_skill_meta: Optional[Dict[str, Any]] = None
+    try:
+        from app.services.skill_loader import (
+            match_and_format_skill,
+        )
+
+        _skill_block: Optional[str] = None
+        if not workspace_mode:
+            _skill_block, _active_skill_meta = await match_and_format_skill(
+                user_message=last_user_message,
+                domain="engineering_ops",
+            )
+        if _skill_block:
+            assembled_system = f"{assembled_system}\n\n{_skill_block}"
+            if _active_skill_meta and str(_active_skill_meta.get("output_format") or "").strip() == "tool_intents":
+                assembled_system += (
+                    "\n\n<matched_skill_tool_intent_instruction>\n"
+                    "IMPORTANT: A tool-oriented skill matched this request. "
+                    "If the answer requires fetching data or taking an action, you MUST emit a valid JSON "
+                    "tool_intents block instead of only describing what you would do. "
+                    "Do not claim the tool was used unless you actually output the tool_intents block.\n"
+                    "</matched_skill_tool_intent_instruction>"
+                )
+            if _active_skill_meta and str(_active_skill_meta.get("output_format") or "").strip() == "inline_widget":
+                assembled_system += (
+                    "\n\n<matched_skill_inline_widget_instruction>\n"
+                    "IMPORTANT: An inline-widget skill matched this request. "
+                    "You MUST answer with the widget format required by the matched skill. "
+                    "Do not fall back to prose-only output when the needed data is already present in context. "
+                    "If you include prose, keep it brief and surround the widget exactly as the skill requires.\n"
+                    "</matched_skill_inline_widget_instruction>"
+                )
+            logger.info(
+                "[skill] Matched: %s for message: %s",
+                _active_skill_meta.get("skill_id") if _active_skill_meta else "?",
+                last_user_message[:60],
+            )
+            try:
+                from app.services.skill_feedback import record_skill_execution
+
+                _skill_exec = await record_skill_execution(
+                    db,
+                    business_profile_id=scope.business_profile_id,
+                    skill_id=_active_skill_meta.get("skill_id", ""),
+                    skill_version=_active_skill_meta.get("skill_version"),
+                    match_tier=None,
+                    match_score=None,
+                    user_message=last_user_message,
+                    ops_domain="engineering_ops",
+                    chat_session_id=str((request.context or {}).get("sessionId", "") or ""),
+                )
+                _stream_context["_skill_execution_id"] = str(_skill_exec.id)
+            except Exception as _rec_exc:
+                logger.debug("Skill execution recording failed: %s", _rec_exc)
+    except Exception as _skill_exc:
+        logger.debug("Skill matching failed: %s", _skill_exc)
+
+    if workspace_mode:
+        assembled_system = (
+            f"{assembled_system}\n\n"
+            f"{build_workspace_runtime_identity_block(context=_stream_context)}"
+        )
+        _stream_context["chat_mode"] = "workspace"
+        if coding_intent:
+            _stream_context["coding_intent"] = coding_intent
+    else:
+        _stream_context["chat_mode"] = "ops"
+
+    if _active_skill_meta:
+        _stream_context["_active_skill"] = _active_skill_meta
+
+    use_unified_runtime = bool(getattr(settings, "ENGINEERING_SANDBOX_CHAT_ENABLED", True))
+
+    if workspace_mode:
+        _stream_context["sandbox_enabled"] = False
+        _stream_context["sandbox_mode"] = "off"
+    elif not use_unified_runtime:
+        _stream_context["sandbox_enabled"] = False
+        _stream_context["sandbox_mode"] = "off"
+
+    stream = workspace_tool_runtime_orchestrator.stream_chat_turn(
+        domain="engineering",
+        context=_stream_context,
+        messages=[message.model_dump() for message in request.messages],
+        system_prompt=assembled_system,
+        db=db,
+        current_user=current_user,
+        http_request=http_request,
+    )
     return StreamingResponse(
-        workspace_tool_runtime_orchestrator.stream_chat_turn(
+        persist_context_studio_stream(
+            source=stream,
             domain="engineering",
-            context=ctx,
+            context=_stream_context,
             messages=[message.model_dump() for message in request.messages],
             system_prompt=assembled_system,
-            db=db,
             current_user=current_user,
         ),
         media_type="text/event-stream",
@@ -1015,11 +1405,11 @@ async def _engineering_chat_stream_impl(
     created = False
     if not mapping:
         server_id = f"engchat-{uuid4().hex[:12]}"
-        upstream = await sandbox_agent_service.create_acp_opencode_session(
+        upstream = await code_runtime_service.create_acp_opencode_session(
             server_id=server_id,
             cwd="/workspace",
         )
-        upstream_id = sandbox_agent_service._encode_acp_key(
+        upstream_id = code_runtime_service._encode_acp_key(
             server_id=str(upstream.get("serverId") or server_id),
             session_id=str(upstream.get("sessionId") or ""),
         )
@@ -1040,15 +1430,15 @@ async def _engineering_chat_stream_impl(
 
     sandbox_session_id = mapping.sandbox_session_id
     try:
-        await sandbox_agent_service.ensure_remote_session(sandbox_session_id)
+        await code_runtime_service.ensure_remote_session(sandbox_session_id)
     except Exception:
         # Session may have expired upstream; recreate and persist.
         server_id = f"engchat-{uuid4().hex[:12]}"
-        upstream = await sandbox_agent_service.create_acp_opencode_session(
+        upstream = await code_runtime_service.create_acp_opencode_session(
             server_id=server_id,
             cwd="/workspace",
         )
-        upstream_id = sandbox_agent_service._encode_acp_key(
+        upstream_id = code_runtime_service._encode_acp_key(
             server_id=str(upstream.get("serverId") or server_id),
             session_id=str(upstream.get("sessionId") or ""),
         )
@@ -1064,32 +1454,74 @@ async def _engineering_chat_stream_impl(
             owner_user_id=user_id,
         )
 
+    user_messages = [m for m in request.messages if m.role == "user"]
+    last_user_message = user_messages[-1].content if user_messages else ""
+    chat_mode = resolve_engineering_chat_mode(
+        last_user_message,
+        explicit_mode=str(ctx.get("chat_mode") or ctx.get("chatMode") or ""),
+    )
+    workspace_mode = chat_mode == "workspace"
+    coding_intent = infer_engineering_coding_intent(last_user_message) if workspace_mode else None
+    ctx["chat_mode"] = chat_mode
+    if workspace_mode:
+        ctx["sandbox_workspace_path"] = "/workspace"
+    if coding_intent:
+        ctx["coding_intent"] = coding_intent
+
     assembled_system = await _build_engineering_assembled_prompt(
         db,
         business_profile_id=str(business_profile_id),
+        user_prompt=last_user_message,
         context=ctx,
         persona_selection=persona_selection,
         current_user=current_user,
         profile_name=str(profile.name or ""),
         profile_industry=str(profile.industry or ""),
+        chat_mode=chat_mode,
+        coding_intent=coding_intent,
     )
 
     # ── Skill matching and injection ──────────────────────────────────
-    user_messages = [m for m in request.messages if m.role == "user"]
-    last_user_message = user_messages[-1].content if user_messages else ""
     try:
         from app.services.skill_loader import match_and_format_skill
-        _skill_block, _active_skill_meta = await match_and_format_skill(
-            user_message=last_user_message,
-            domain="engineering_ops",
-        )
+        _skill_block = None
+        _active_skill_meta = None
+        if not workspace_mode:
+            _skill_block, _active_skill_meta = await match_and_format_skill(
+                user_message=last_user_message,
+                domain="engineering_ops",
+            )
         if _skill_block:
             assembled_system = f"{assembled_system}\n\n{_skill_block}"
-            logger.info("[skill] Activated: %s for message: %s",
+            if _active_skill_meta and str(_active_skill_meta.get("output_format") or "").strip() == "tool_intents":
+                assembled_system += (
+                    "\n\n<matched_skill_tool_intent_instruction>\n"
+                    "IMPORTANT: A tool-oriented skill matched this request. "
+                    "If the answer requires fetching data or taking an action, you MUST emit a valid JSON "
+                    "tool_intents block instead of only describing what you would do. "
+                    "Do not claim the tool was used unless you actually output the tool_intents block.\n"
+                    "</matched_skill_tool_intent_instruction>"
+                )
+            if _active_skill_meta and str(_active_skill_meta.get("output_format") or "").strip() == "inline_widget":
+                assembled_system += (
+                    "\n\n<matched_skill_inline_widget_instruction>\n"
+                    "IMPORTANT: An inline-widget skill matched this request. "
+                    "You MUST answer with the widget format required by the matched skill. "
+                    "Do not fall back to prose-only output when the needed data is already present in context. "
+                    "If you include prose, keep it brief and surround the widget exactly as the skill requires.\n"
+                    "</matched_skill_inline_widget_instruction>"
+                )
+            logger.info("[skill] Matched: %s for message: %s",
                         _active_skill_meta.get("skill_id") if _active_skill_meta else "?",
                         last_user_message[:60])
     except Exception as _skill_exc:
         logger.debug("Skill matching failed: %s", _skill_exc)
+
+    if workspace_mode:
+        assembled_system = (
+            f"{assembled_system}\n\n"
+            f"{build_workspace_runtime_identity_block(context=ctx)}"
+        )
 
     prompt = assembled_system + "\n\n" + _build_prompt_from_messages(request.messages)
 
@@ -1109,8 +1541,8 @@ async def _engineering_chat_stream_impl(
         )
         trace = await trace_cm.__aenter__()
         trace.set_model(
-            getattr(settings, "SANDBOX_AGENT_DEFAULT_MODEL", "hybrie-token-factory/moonshotai/Kimi-K2.5"),
-            "sandbox-agent/opencode",
+            getattr(settings, "CODE_RUNTIME_DEFAULT_MODEL", "hybrie-token-factory/moonshotai/Kimi-K2.5"),
+            "code-runtime/opencode",
         )
         trace.set_title("EngineeringOps Chat")
         if trace.chat is not None:
@@ -1123,7 +1555,7 @@ async def _engineering_chat_stream_impl(
         trace = None
         trace_cm = None
 
-    async for event in sandbox_agent_service.iter_prompt_events(
+    async for event in code_runtime_service.iter_prompt_events(
         sandbox_session_id=sandbox_session_id,
         prompt=prompt,
         timeout_seconds=120,
@@ -1183,15 +1615,29 @@ async def engineering_chat_prompt_debug(
         db=db,
         business_profile_id=business_profile_id,
         user_id=UUID(str(current_user.get("id", ""))) if current_user.get("id") else None,
+        user_prompt=last_user_message,
         context=augmented,
     )
+    chat_mode = resolve_engineering_chat_mode(
+        last_user_message,
+        explicit_mode=str(augmented.get("chat_mode") or augmented.get("chatMode") or ""),
+    )
+    coding_intent = infer_engineering_coding_intent(last_user_message) if chat_mode == "workspace" else None
+    augmented["chat_mode"] = chat_mode
+    if chat_mode == "workspace":
+        augmented["sandbox_workspace_path"] = "/workspace"
+    if coding_intent:
+        augmented["coding_intent"] = coding_intent
     persona_selection = select_persona("engineering_ops", user_prompt=last_user_message, context=augmented)
     system_prompt = await _build_engineering_assembled_prompt(
         db,
         business_profile_id=str(business_profile_id),
+        user_prompt=last_user_message,
         context=augmented,
         persona_selection=persona_selection,
         current_user=current_user,
+        chat_mode=chat_mode,
+        coding_intent=coding_intent,
     )
     evidence = build_provider_evidence_bundle(
         connected_tag="connected_business_providers",

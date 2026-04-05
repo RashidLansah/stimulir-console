@@ -14,6 +14,8 @@ from app.models.communication import CommunicationChannelState, CommunicationRou
 from app.models.task import BusinessProfile
 from app.services.integration_crypto import decrypt_secret, encrypt_secret
 
+_UNSET = object()  # Sentinel for "parameter not passed"
+
 
 @dataclass
 class ResolvedCommunicationRoute:
@@ -241,8 +243,14 @@ async def get_channel_state(
     *,
     provider: str,
     account_key: str,
-    user_id: str | UUID | None = None,
+    user_id: str | UUID | None = _UNSET,
 ) -> CommunicationChannelState | None:
+    """Get a channel state row.
+
+    - user_id=<UUID>: match that specific user's connection
+    - user_id=None: match workspace-level (user_id IS NULL)
+    - user_id not passed (_UNSET): match ANY row (first connected, then any)
+    """
     provider_norm = _normalize_token(provider)
     account_norm = _normalize_token(account_key)
     if not provider_norm or not account_norm:
@@ -252,12 +260,19 @@ async def get_channel_state(
         CommunicationChannelState.provider == provider_norm,
         CommunicationChannelState.account_key == account_norm,
     )
-    if user_id is not None:
-        query = query.where(CommunicationChannelState.user_id == UUID(str(user_id)))
-    else:
-        query = query.where(CommunicationChannelState.user_id.is_(None))
+    if user_id is not _UNSET:
+        if user_id is not None:
+            query = query.where(CommunicationChannelState.user_id == UUID(str(user_id)))
+        else:
+            query = query.where(CommunicationChannelState.user_id.is_(None))
 
-    result = await db.execute(query)
+    # Prefer connected rows over disconnected
+    result = await db.execute(
+        query.order_by(
+            (CommunicationChannelState.status == "connected").desc(),
+            CommunicationChannelState.updated_at.desc(),
+        ).limit(1)
+    )
     return result.scalar_one_or_none()
 
 
@@ -266,7 +281,7 @@ async def read_channel_state_payload(
     *,
     provider: str,
     account_key: str,
-    user_id: str | UUID | None = None,
+    user_id: str | UUID | None = _UNSET,
 ) -> dict[str, Any]:
     row = await get_channel_state(db, provider=provider, account_key=account_key, user_id=user_id)
     state_payload: dict[str, Any] | None = None
@@ -368,6 +383,7 @@ async def upsert_communication_route_link(
     peer_id: str | None = None,
     thread_id: str | None = None,
     user_id: str | UUID | None = None,
+    ops_domain: str | None = None,
     agent_id: str | None = None,
     priority: int = 0,
     enabled: bool = True,
@@ -403,6 +419,7 @@ async def upsert_communication_route_link(
         db.add(row)
 
     row.user_id = user_uuid
+    row.ops_domain = str(ops_domain or "").strip() or row.ops_domain
     row.agent_id = str(agent_id or "").strip() or None
     row.priority = int(priority)
     row.enabled = bool(enabled)

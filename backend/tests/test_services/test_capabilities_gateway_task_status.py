@@ -8,6 +8,8 @@ import types
 
 import pytest
 
+from app.models.engineering_ops import LinearIssue
+from app.models.growth import GrowthLead
 from app.models.task import Task, TaskStatus
 
 
@@ -50,6 +52,23 @@ def _make_task() -> Task:
     )
     task.created_at = datetime.utcnow()
     return task
+
+
+def _make_growth_lead() -> GrowthLead:
+    lead = GrowthLead(
+        id=uuid4(),
+        business_profile_id=uuid4(),
+        name="Taylor CFO",
+        company_name="Acme Corp",
+        job_title="CFO",
+        email="taylor@acme.test",
+        stage="qualified",
+        enrichment_status="pending",
+        next_action="Send intro",
+    )
+    lead.created_at = datetime.utcnow()
+    lead.updated_at = datetime.utcnow()
+    return lead
 
 
 @pytest.mark.asyncio
@@ -118,6 +137,77 @@ async def test_handle_reject_task_delegates_to_tasks_api(monkeypatch):
     assert kwargs["current_user"] == current_user
     assert kwargs["task_update"].status == TaskStatus.REJECTED.value
     assert kwargs["task_update"].verified_at is not None
+
+
+@pytest.mark.asyncio
+async def test_get_task_in_scope_accepts_short_id_prefix():
+    task = _make_task()
+
+    class _Result:
+        def scalars(self):
+            return self
+
+        def all(self):
+            return [task]
+
+    db = AsyncMock()
+    db.execute.return_value = _Result()
+
+    resolved = await cg._get_task_in_scope(
+        db=db,
+        task_id=str(task.id)[:8],
+        authorized_scope=SimpleNamespace(business_profile_id=task.business_profile_id),
+    )
+
+    assert resolved.id == task.id
+
+
+@pytest.mark.asyncio
+async def test_handle_get_task_returns_detail_card(monkeypatch):
+    task = _make_task()
+    task.extracted_data = {
+        "vendor_name": "Anthropic, PBC",
+        "amount": "90.00",
+        "currency": "GBP",
+    }
+    monkeypatch.setattr(cg, "_get_task_in_scope", AsyncMock(return_value=task))
+
+    result = await cg._handle_get_task(
+        db=AsyncMock(),
+        args={"taskId": str(task.id)},
+        authorized_scope=SimpleNamespace(business_profile_id=task.business_profile_id),
+    )
+
+    assert result["success"] is True
+    assert result["cards"][0]["type"] == "task_detail_edit"
+    assert result["cards"][0]["payload"]["taskId"] == str(task.id)
+    assert any(field["label"] == "Vendor" for field in result["cards"][0]["payload"]["fields"])
+
+
+@pytest.mark.asyncio
+async def test_handle_sync_linear_issues_returns_sync_card(monkeypatch):
+    business_profile_id = uuid4()
+    current_user = {"id": str(uuid4()), "email": "eng@example.com"}
+    config_row = SimpleNamespace(provider="linear_mcp")
+
+    monkeypatch.setattr(cg, "_get_engineering_integration_config", AsyncMock(return_value=config_row))
+    sync_mock = AsyncMock(return_value=SimpleNamespace(synced=7, business_profile_id=str(business_profile_id)))
+    monkeypatch.setattr(cg.engineering_integrations_api, "sync_linear_issues", sync_mock)
+
+    result = await cg._handle_sync_linear_issues(
+        db=AsyncMock(),
+        current_user=current_user,
+        request=SimpleNamespace(),
+        authorized_scope=SimpleNamespace(business_profile_id=business_profile_id),
+        invocation=SimpleNamespace(id=uuid4()),
+    )
+
+    assert result["success"] is True
+    assert result["data"]["synced"] == 7
+    assert result["cards"][0]["type"] == "sync_status"
+    assert result["cards"][0]["payload"]["provider"] == "linear_mcp"
+    assert result["cards"][0]["payload"]["progress"] == 100
+    sync_mock.assert_awaited_once()
 
 
 def test_enrich_result_cards_adds_embedded_runtime_metadata():
@@ -263,3 +353,370 @@ async def test_handle_ui_event_persists_ext_app_draft_state():
     card = result["cards"][0]
     assert card["payload"]["draftValues"]["provider"] == "xero"
     assert card["serverState"]["lastActionId"] == "field:provider"
+
+
+@pytest.mark.asyncio
+async def test_handle_ui_event_retry_reconciles_engineering_connect_card(monkeypatch):
+    invocation_id = uuid4()
+    business_profile_id = uuid4()
+    config_id = uuid4()
+    invocation = SimpleNamespace(
+        id=invocation_id,
+        status="running",
+        completed_at=None,
+        error=None,
+        scope={"businessProfileId": str(business_profile_id)},
+        args={},
+        result={
+            "success": True,
+            "cards": [
+                {
+                    "cardId": "integration:linear_mcp",
+                    "type": "integration_connect",
+                    "status": "awaiting_external",
+                    "title": "Connect Linear",
+                    "payload": {
+                        "provider": "linear_mcp",
+                        "businessProfileId": str(business_profile_id),
+                        "authUrl": "https://linear.test/oauth",
+                    },
+                }
+            ],
+        },
+        ui_state={},
+        step_number=0,
+    )
+    db = AsyncMock()
+    db.execute.return_value = SimpleNamespace(scalar_one_or_none=lambda: invocation)
+    monkeypatch.setattr(
+        cg,
+        "_get_engineering_integration_config",
+        AsyncMock(
+            return_value=SimpleNamespace(
+                id=config_id,
+                token_encrypted="encrypted",
+                config={"oauth": {"connected_at": "2026-04-02T19:20:00Z"}},
+            )
+        ),
+    )
+
+    _, result = await cg.handle_ui_event(
+        db=db,
+        current_user={"id": str(uuid4())},
+        invocation_id=invocation_id,
+        event_type="retry",
+        card_id="integration:linear_mcp",
+        action_id="refresh_status",
+        instance_id=f"{invocation_id}:integration:linear_mcp",
+        payload={},
+    )
+
+    card = result["cards"][0]
+    assert invocation.status == "completed"
+    assert card["status"] == "complete"
+    assert card["payload"]["connectionId"] == str(config_id)
+    assert result["data"]["oauth"]["provider"] == "linear_mcp"
+
+
+@pytest.mark.asyncio
+async def test_handle_list_engineering_integrations_returns_connected_providers():
+    business_profile_id = uuid4()
+    github_row = SimpleNamespace(
+        provider="github_mcp",
+        enabled=True,
+        token_encrypted="encrypted",
+        auth_type="oauth",
+        config={"repos": [{"owner": "acme", "name": "backend"}]},
+        updated_at=datetime.utcnow(),
+        last_validated_at=None,
+        last_error=None,
+    )
+    linear_row = SimpleNamespace(
+        provider="linear_mcp",
+        enabled=True,
+        token_encrypted="encrypted",
+        auth_type="oauth",
+        config={},
+        updated_at=datetime.utcnow(),
+        last_validated_at=None,
+        last_error=None,
+    )
+
+    class _Result:
+        def scalars(self):
+            return self
+
+        def all(self):
+            return [github_row, linear_row]
+
+    db = AsyncMock()
+    db.execute.return_value = _Result()
+
+    result = await cg._handle_list_engineering_integrations(
+        db=db,
+        current_user={"id": str(uuid4())},
+        authorized_scope=SimpleNamespace(business_profile_id=business_profile_id),
+        args={},
+    )
+
+    integrations = result["data"]["integrations"]
+    github = next(item for item in integrations if item["provider"] == "github_mcp")
+    linear = next(item for item in integrations if item["provider"] == "linear_mcp")
+    assert github["status"] == "connected"
+    assert github["repos"] == ["acme/backend"]
+    assert linear["status"] == "connected"
+    assert result["cards"][0]["type"] == "engineering_integration_summary"
+
+
+@pytest.mark.asyncio
+async def test_handle_list_pull_requests_filters_review_requested(monkeypatch):
+    config_row = SimpleNamespace(
+        config={"repos": [{"owner": "acme", "name": "backend"}]},
+        token_encrypted="encrypted",
+    )
+    monkeypatch.setattr(cg, "_get_engineering_integration_config", AsyncMock(return_value=config_row))
+    monkeypatch.setattr(cg, "_resolve_github_access_token", AsyncMock(return_value="gh-token"))
+
+    async def _fake_github_api_request(*, token, method, path, params=None, json_body=None):
+        assert token == "gh-token"
+        assert method == "GET"
+        assert path == "/repos/acme/backend/pulls"
+        return [
+            {
+                "id": 1,
+                "number": 101,
+                "title": "Payments retry fix",
+                "html_url": "https://github.test/acme/backend/pull/101",
+                "state": "open",
+                "draft": False,
+                "requested_reviewers": [{"login": "tosi"}],
+                "requested_teams": [],
+                "labels": [{"name": "backend"}],
+                "user": {"login": "maria"},
+                "base": {"ref": "main", "repo": {"full_name": "acme/backend"}},
+                "head": {"ref": "feature/retries"},
+                "created_at": "2026-04-02T10:00:00Z",
+                "updated_at": "2026-04-02T11:00:00Z",
+                "additions": 20,
+                "deletions": 4,
+                "changed_files": 2,
+            },
+            {
+                "id": 2,
+                "number": 102,
+                "title": "Draft change",
+                "html_url": "https://github.test/acme/backend/pull/102",
+                "state": "open",
+                "draft": True,
+                "requested_reviewers": [],
+                "requested_teams": [],
+                "labels": [{"name": "backend"}],
+                "user": {"login": "alex"},
+                "base": {"ref": "main", "repo": {"full_name": "acme/backend"}},
+                "head": {"ref": "feature/draft"},
+                "created_at": "2026-04-02T09:00:00Z",
+                "updated_at": "2026-04-02T09:10:00Z",
+                "additions": 10,
+                "deletions": 1,
+                "changed_files": 1,
+            },
+        ]
+
+    monkeypatch.setattr(cg, "_github_api_request", _fake_github_api_request)
+
+    result = await cg._handle_list_pull_requests(
+        db=AsyncMock(),
+        current_user={"id": str(uuid4())},
+        authorized_scope=SimpleNamespace(business_profile_id=uuid4()),
+        args={"status": "review_requested", "limit": 10},
+    )
+
+    pull_requests = result["data"]["pullRequests"]
+    assert result["data"]["count"] == 1
+    assert pull_requests[0]["number"] == 101
+    assert pull_requests[0]["status"] == "review_requested"
+    assert result["cards"][0]["type"] == "engineering_pull_request_summary"
+
+
+@pytest.mark.asyncio
+async def test_handle_list_pull_requests_returns_connect_card_when_github_missing(monkeypatch):
+    invocation = SimpleNamespace(id=uuid4(), resume_token=None)
+    oauth_start = AsyncMock(return_value=SimpleNamespace(auth_url="https://github.test/oauth", state="oauth-state"))
+    monkeypatch.setattr(cg, "_get_engineering_integration_config", AsyncMock(return_value=None))
+    monkeypatch.setattr(cg.engineering_oauth_api, "start_oauth", oauth_start)
+
+    business_profile_id = uuid4()
+    result = await cg._handle_list_pull_requests(
+        db=AsyncMock(),
+        current_user={"id": str(uuid4())},
+        request=SimpleNamespace(headers={}),
+        authorized_scope=SimpleNamespace(business_profile_id=business_profile_id),
+        args={"status": "open", "limit": 5},
+        invocation=invocation,
+    )
+
+    assert result["success"] is True
+    assert result["data"]["provider"] == "github_mcp"
+    assert result["cards"][0]["type"] == "integration_connect"
+    assert result["cards"][0]["payload"]["provider"] == "github_mcp"
+    assert invocation.resume_token
+    oauth_start.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_handle_review_pull_request_submits_github_review(monkeypatch):
+    config_row = SimpleNamespace(
+        config={"repos": [{"owner": "acme", "name": "backend"}]},
+        token_encrypted="encrypted",
+    )
+    monkeypatch.setattr(cg, "_get_engineering_integration_config", AsyncMock(return_value=config_row))
+    monkeypatch.setattr(cg, "_resolve_github_access_token", AsyncMock(return_value="gh-token"))
+
+    captured: dict[str, object] = {}
+
+    async def _fake_github_api_request(*, token, method, path, params=None, json_body=None):
+        captured["method"] = method
+        captured["path"] = path
+        captured["json_body"] = json_body
+        return {"id": 555, "state": "APPROVED", "submitted_at": "2026-04-02T12:00:00Z"}
+
+    monkeypatch.setattr(cg, "_github_api_request", _fake_github_api_request)
+
+    result = await cg._handle_review_pull_request(
+        db=AsyncMock(),
+        current_user={"id": str(uuid4())},
+        authorized_scope=SimpleNamespace(business_profile_id=uuid4()),
+        args={"repo": "backend", "pr_id": "42", "verdict": "approved"},
+    )
+
+    assert captured["method"] == "POST"
+    assert captured["path"] == "/repos/acme/backend/pulls/42/reviews"
+    assert captured["json_body"] == {"event": "APPROVE", "body": None}
+    assert result["data"]["review"]["verdict"] == "approved"
+    assert result["cards"][0]["type"] == "engineering_pull_request_summary"
+
+
+@pytest.mark.asyncio
+async def test_handle_list_linear_issues_returns_connect_card_when_linear_missing(monkeypatch):
+    invocation = SimpleNamespace(id=uuid4(), resume_token=None)
+    oauth_start = AsyncMock(return_value=SimpleNamespace(auth_url="https://linear.test/oauth", state="oauth-state"))
+    monkeypatch.setattr(cg, "_get_engineering_integration_config", AsyncMock(return_value=None))
+    monkeypatch.setattr(cg.engineering_oauth_api, "start_oauth", oauth_start)
+
+    business_profile_id = uuid4()
+    result = await cg._handle_list_linear_issues(
+        db=AsyncMock(),
+        current_user={"id": str(uuid4())},
+        request=SimpleNamespace(headers={}),
+        authorized_scope=SimpleNamespace(business_profile_id=business_profile_id),
+        args={"limit": 10},
+        invocation=invocation,
+    )
+
+    assert result["success"] is True
+    assert result["data"]["provider"] == "linear_mcp"
+    assert result["cards"][0]["type"] == "integration_connect"
+    assert result["cards"][0]["payload"]["provider"] == "linear_mcp"
+    assert invocation.resume_token
+    oauth_start.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_handle_list_linear_issues_filters_and_sorts(monkeypatch):
+    business_profile_id = uuid4()
+    old_issue = LinearIssue(
+        business_profile_id=business_profile_id,
+        linear_issue_id="lin-1",
+        identifier="ENG-1",
+        title="Triage auth failures",
+        description="Customer reports blocked login",
+        url="https://linear.test/ENG-1",
+        state="Backlog",
+        state_type="unstarted",
+        priority=2,
+        team_name="Platform",
+        project_name="Auth",
+        assignee_name="Sam",
+        labels=["blocked"],
+    )
+    old_issue.updated_at_remote = datetime(2026, 4, 1, 10, 0, 0)
+
+    new_issue = LinearIssue(
+        business_profile_id=business_profile_id,
+        linear_issue_id="lin-2",
+        identifier="ENG-2",
+        title="Improve billing retries",
+        description="Retry job tuning",
+        url="https://linear.test/ENG-2",
+        state="In Progress",
+        state_type="started",
+        priority=1,
+        team_name="Platform",
+        project_name="Billing",
+        assignee_name="Rina",
+        labels=["payments"],
+    )
+    new_issue.updated_at_remote = datetime(2026, 4, 2, 9, 0, 0)
+
+    class _Result:
+        def scalars(self):
+            return self
+
+        def all(self):
+            return [old_issue, new_issue]
+
+    db = AsyncMock()
+    db.execute.return_value = _Result()
+    monkeypatch.setattr(cg, "_get_engineering_integration_config", AsyncMock(return_value=SimpleNamespace(enabled=True)))
+
+    result = await cg._handle_list_linear_issues(
+        db=db,
+        current_user={"id": str(uuid4())},
+        authorized_scope=SimpleNamespace(business_profile_id=business_profile_id),
+        args={"team": "platform", "sort": "updated_desc", "limit": 10},
+    )
+
+    issues = result["data"]["issues"]
+    assert result["data"]["count"] == 2
+    assert issues[0]["identifier"] == "ENG-2"
+    assert issues[1]["identifier"] == "ENG-1"
+    assert result["cards"][0]["type"] == "engineering_linear_issue_summary"
+
+
+@pytest.mark.asyncio
+async def test_handle_get_growth_lead_returns_summary_card(monkeypatch):
+    lead = _make_growth_lead()
+    monkeypatch.setattr(cg, "_get_growth_lead_in_scope", AsyncMock(return_value=lead))
+
+    result = await cg._handle_get_growth_lead(
+        db=AsyncMock(),
+        args={"leadId": str(lead.id)},
+        authorized_scope=SimpleNamespace(business_profile_id=lead.business_profile_id),
+    )
+
+    assert result["success"] is True
+    assert result["data"]["lead"]["id"] == str(lead.id)
+    assert result["cards"][0]["type"] == "growth_lead_summary"
+
+
+@pytest.mark.asyncio
+async def test_handle_connect_integration_supports_engineering_provider(monkeypatch):
+    invocation = SimpleNamespace(id=uuid4(), ui_state={}, resume_token=None)
+    oauth_start = AsyncMock(return_value=SimpleNamespace(auth_url="https://github.test/oauth", state="oauth-state"))
+    monkeypatch.setattr(cg.engineering_oauth_api, "start_oauth", oauth_start)
+
+    business_profile_id = uuid4()
+    result = await cg._handle_connect_integration(
+        db=AsyncMock(),
+        args={"provider": "github"},
+        current_user={"id": str(uuid4())},
+        request=SimpleNamespace(headers={}),
+        authorized_scope=SimpleNamespace(business_profile_id=business_profile_id),
+        invocation=invocation,
+    )
+
+    assert result["success"] is True
+    assert result["data"]["provider"] == "github_mcp"
+    assert result["cards"][0]["type"] == "integration_connect"
+    assert result["cards"][0]["title"] == "Connect GitHub"
+    oauth_start.assert_awaited_once()

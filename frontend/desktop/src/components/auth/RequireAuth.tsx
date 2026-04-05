@@ -21,7 +21,7 @@ function AuthGateFallback() {
 
 export function RequireAuth({ children }: { children: ReactNode }) {
   const { user, loading, isSynced } = useAuth();
-  const { profiles, loading: businessLoading } = useBusiness();
+  const { activeProfile, profiles, loading: businessLoading } = useBusiness();
   const location = useLocation();
   const isMobile = useIsMobile();
   const chatFirstOnboarding = isChatFirstOnboardingEnabled();
@@ -93,5 +93,8 @@ export function RequireAuth({ children }: { children: ReactNode }) {
     return <Navigate to="/signup/plan" state={{ from: location }} replace />;
   }
 
-  return <RequireMFA>{children}</RequireMFA>;
+  const mfaProfile = activeProfile ?? profiles[0] ?? null;
+  const businessRequiresMfa = Boolean(mfaProfile?.approval_workflows?.requires_mfa);
+
+  return <RequireMFA enabled={businessRequiresMfa} requireEnrollment={businessRequiresMfa}>{children}</RequireMFA>;
 }

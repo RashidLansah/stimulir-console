@@ -1261,7 +1261,7 @@ export function BusinessProfileEditor({
   const disconnectMcp = async (provider: McpProvider) => {
     if (!profile) return;
     try {
-      const res = await apiClient.put(`/api/v1/engineering-integrations/${profile.id}/${provider}`, { enabled: false, token: '' });
+      const res = await apiClient.delete(`/api/v1/engineering-integrations/${profile.id}/${provider}`);
       const row = res.data as McpConfig;
       setMcpIntegrations((prev) => (prev ? { ...prev, [provider]: row } : prev));
       addToast('Disconnected', 'success');
@@ -1309,7 +1309,7 @@ export function BusinessProfileEditor({
       let settled = false;
       const isConnectedRow = (row: McpConfig | undefined | null) => {
         if (!row) return false;
-        if (!row.has_token && !(row.config as any)?.installation_id) return false;
+        if (!row.has_token) return false;
         return !row.last_error;
       };
 
@@ -3012,8 +3012,7 @@ export function BusinessProfileEditor({
 
   const mcpStatusLabel = (row: McpConfig | undefined | null) => {
     if (!row) return 'Not connected';
-    // GitHub App support can be configured without an OAuth token (installation id).
-    if (!row.has_token && !(row.config as any)?.installation_id) return 'Not connected';
+    if (!row.has_token) return 'Not connected';
     if (row.last_error) return 'Error';
     return 'Connected';
   };
@@ -5396,7 +5395,7 @@ export function BusinessProfileEditor({
                                     <button
                                       type="button"
                                       onClick={() => validateMcp(item.key)}
-                                      disabled={loadingMcpIntegrations || Boolean(connectingMcpProvider) || (!row?.has_token && !(row?.config as any)?.installation_id)}
+                                      disabled={loadingMcpIntegrations || Boolean(connectingMcpProvider) || !row?.has_token}
                                     className="w-full sm:w-auto px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-50"
                                   >
                                     Verify
@@ -5404,7 +5403,7 @@ export function BusinessProfileEditor({
                                     <button
                                       type="button"
                                       onClick={() => disconnectMcp(item.key)}
-                                      disabled={loadingMcpIntegrations || Boolean(connectingMcpProvider) || (!row?.has_token && !(row?.config as any)?.installation_id)}
+                                      disabled={loadingMcpIntegrations || Boolean(connectingMcpProvider) || !row?.has_token}
                                     className="w-full sm:w-auto flex items-center justify-center gap-2 px-4 py-2 bg-secondary text-muted-foreground rounded-lg font-medium hover:bg-red-100 hover:text-red-700 dark:hover:bg-red-900/30 dark:hover:text-red-400 transition-all disabled:opacity-50"
                                   >
                                     <Link2Off className="w-4 h-4" />
@@ -5436,7 +5435,7 @@ export function BusinessProfileEditor({
                     <div className="mb-3">
                       <h3 className="text-sm font-semibold text-foreground">AI Providers</h3>
                       <p className="text-xs text-muted-foreground">
-                        Connect your Anthropic or OpenAI account via OAuth. Credentials are passed to sandbox-agent for Claude Code and Codex agents.
+                        Connect your Anthropic or OpenAI account via OAuth. Credentials are passed to code-runtime for Claude Code and Codex agents.
                       </p>
                     </div>
 
@@ -5490,7 +5489,7 @@ export function BusinessProfileEditor({
                                 </div>
                                 <p className="text-xs text-muted-foreground">{item.blurb}</p>
                                 <p className="mt-1 text-[10px] text-muted-foreground/70">
-                                  Agent: <span className="font-medium">{item.agent}</span> — sandbox-agent receives the OAuth token at session creation
+                                  Agent: <span className="font-medium">{item.agent}</span> — code-runtime receives the OAuth token at session creation
                                 </p>
                                 {row?.last_error ? (
                                   <p className="mt-1 text-[10px] text-red-600">{row.last_error}</p>

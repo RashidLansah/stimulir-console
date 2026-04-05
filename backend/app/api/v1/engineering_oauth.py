@@ -19,6 +19,7 @@ from app.api import deps
 from app.api.business_scope import resolve_authorized_business_scope
 from app.core.config import settings
 from app.core.database import get_db
+from app.models.capability_invocation import CapabilityInvocation
 from app.models.engineering_oauth import EngineeringOAuthState
 from app.models.engineering_ops import EngineeringIntegrationConfig
 from app.services.integration_crypto import encrypt_secret, has_configured_key
@@ -106,12 +107,178 @@ def _callback_url(provider: str) -> str:
     return f"{origin}/api/v1/engineering-oauth/callback/{provider}"
 
 
-def _frontend_callback_redirect(provider: str, ok: bool, error: Optional[str] = None) -> str:
+def _provider_redirect_uri(provider: str) -> str:
+    provider = str(provider or "").strip().lower()
+    explicit_redirect_uri = ""
+    if provider == "github_mcp":
+        explicit_redirect_uri = str(settings.GITHUB_OAUTH_REDIRECT_URI or "").strip()
+    elif provider == "linear_mcp":
+        explicit_redirect_uri = str(settings.LINEAR_OAUTH_REDIRECT_URI or "").strip()
+    elif provider == "notion_mcp":
+        explicit_redirect_uri = str(settings.NOTION_OAUTH_REDIRECT_URI or "").strip()
+
+    return explicit_redirect_uri or _callback_url(provider)
+
+
+def _frontend_callback_redirect(
+    provider: str,
+    ok: bool,
+    error: Optional[str] = None,
+    *,
+    source: str | None = None,
+    business_profile_id: UUID | str | None = None,
+    connection_id: UUID | str | None = None,
+) -> str:
     origin = (getattr(settings, "CONSOLE_PUBLIC_ORIGIN", "") or "http://localhost:5174").rstrip("/")
     params = {"provider": provider, "status": "success" if ok else "error"}
     if error:
         params["error"] = error[:200]
+    if source:
+        params["source"] = str(source).strip()
+    if business_profile_id:
+        params["business_profile_id"] = str(business_profile_id).strip()
+    if connection_id:
+        params["connection_id"] = str(connection_id).strip()
     return f"{origin}/integrations/callback?{urlencode(params)}"
+
+
+def _business_profile_id_from_invocation(invocation: CapabilityInvocation) -> str:
+    scope = invocation.scope if isinstance(invocation.scope, dict) else {}
+    args = invocation.args if isinstance(invocation.args, dict) else {}
+    return str(
+        scope.get("businessProfileId")
+        or scope.get("business_profile_id")
+        or args.get("business_profile_id")
+        or args.get("businessProfileId")
+        or ""
+    ).strip()
+
+
+def _update_invocation_cards(
+    cards: Any,
+    *,
+    provider: str,
+    next_status: str,
+    business_profile_id: str | None = None,
+    connection_id: str | None = None,
+) -> list[dict[str, Any]]:
+    updated_cards: list[dict[str, Any]] = []
+    matched = False
+    normalized_provider = str(provider or "").strip().lower()
+    for item in cards or []:
+        if not isinstance(item, dict):
+            continue
+        next_card = dict(item)
+        payload_obj = next_card.get("payload")
+        payload = dict(payload_obj) if isinstance(payload_obj, dict) else {}
+        card_provider = str(payload.get("provider") or "").strip().lower()
+        if next_card.get("type") == "integration_connect" and (
+            not normalized_provider or not card_provider or card_provider == normalized_provider
+        ):
+            next_card["status"] = next_status
+            if business_profile_id:
+                payload["businessProfileId"] = business_profile_id
+            if connection_id:
+                payload["connectionId"] = connection_id
+            next_card["payload"] = payload
+            next_card["sections"] = []
+            matched = True
+        updated_cards.append(next_card)
+    if not matched and len(updated_cards) == 1:
+        updated_cards[0]["status"] = next_status
+    return updated_cards
+
+
+async def _find_pending_invocation_by_oauth_state(
+    db: AsyncSession,
+    *,
+    provider: str,
+    oauth_state: str,
+) -> CapabilityInvocation | None:
+    normalized_state = str(oauth_state or "").strip()
+    normalized_provider = str(provider or "").strip().lower()
+    if not normalized_state or not normalized_provider:
+        return None
+
+    result = await db.execute(
+        select(CapabilityInvocation)
+        .where(
+            CapabilityInvocation.status.in_(("pending", "running", "pending_confirmation")),
+            CapabilityInvocation.ui_state["oauthState"].astext == normalized_state,
+        )
+        .order_by(CapabilityInvocation.created_at.desc())
+    )
+
+    for invocation in result.scalars().all():
+        args = invocation.args if isinstance(invocation.args, dict) else {}
+        arg_provider = str(args.get("provider") or "").strip().lower()
+        if arg_provider == normalized_provider:
+            return invocation
+        result_payload = invocation.result if isinstance(invocation.result, dict) else {}
+        for card in result_payload.get("cards") or []:
+            if not isinstance(card, dict):
+                continue
+            if str(card.get("type") or "").strip() != "integration_connect":
+                continue
+            payload = dict(card.get("payload") or {})
+            card_provider = str(payload.get("provider") or "").strip().lower()
+            if not card_provider or card_provider == normalized_provider:
+                return invocation
+    return None
+
+
+async def _finalize_invocation_from_oauth_callback(
+    db: AsyncSession,
+    *,
+    invocation: CapabilityInvocation,
+    provider: str,
+    success: bool,
+    source: str,
+    business_profile_id: str | None = None,
+    connection_id: str | None = None,
+    error: str | None = None,
+) -> None:
+    result_payload = invocation.result if isinstance(invocation.result, dict) else {}
+    effective_business_profile_id = str(
+        business_profile_id or _business_profile_id_from_invocation(invocation) or ""
+    ).strip()
+    invocation.status = "completed" if success else "failed"
+    invocation.completed_at = datetime.utcnow()
+    invocation.error = None if success else (str(error or "OAuth failed").strip() or "OAuth failed")
+    invocation.result = {
+        **result_payload,
+        "success": success,
+        "data": {
+            **dict(result_payload.get("data") or {}),
+            "oauth": {
+                key: value
+                for key, value in {
+                    "provider": provider,
+                    "source": source,
+                    "businessProfileId": effective_business_profile_id or None,
+                    "connectionId": str(connection_id or "").strip() or None,
+                }.items()
+                if value not in (None, "")
+            },
+        },
+        "error": None if success else invocation.error,
+        "cards": _update_invocation_cards(
+            result_payload.get("cards"),
+            provider=provider,
+            next_status="complete" if success else "failed",
+            business_profile_id=effective_business_profile_id or None,
+            connection_id=str(connection_id or "").strip() or None,
+        ),
+        "uiActions": [
+            {"type": "refresh", "targets": ["integrations", "setup"]},
+            {
+                "type": "toast",
+                "tone": "success" if success else "error",
+                "message": "OAuth flow completed." if success else invocation.error,
+            },
+        ],
+    }
+    await db.flush()
 
 
 @router.post("/{business_profile_id}/{provider}/start", response_model=OAuthStartResponse)
@@ -153,7 +320,7 @@ async def start_oauth(
     db.add(row)
     await db.commit()
 
-    redirect_uri = _callback_url(provider)
+    redirect_uri = _provider_redirect_uri(provider)
 
     if provider == "github_mcp":
         if not settings.GITHUB_OAUTH_CLIENT_ID or not settings.GITHUB_OAUTH_CLIENT_SECRET:
@@ -176,6 +343,7 @@ async def start_oauth(
             "state": state_token,
             "response_type": "code",
             "scope": scopes,
+            "prompt": "consent",
         }
         auth_url = f"https://linear.app/oauth/authorize?{urlencode(q)}"
     elif provider == "notion_mcp":
@@ -249,23 +417,66 @@ async def oauth_callback(
 ):
     # Provider error short-circuit.
     if error:
-        return RedirectResponse(_frontend_callback_redirect(provider, ok=False, error=error_description or error))
+        return RedirectResponse(
+            _frontend_callback_redirect(
+                provider,
+                ok=False,
+                error=error_description or error,
+                source="engineering_oauth",
+            )
+        )
     if not code:
-        return RedirectResponse(_frontend_callback_redirect(provider, ok=False, error="missing_code"))
+        return RedirectResponse(
+            _frontend_callback_redirect(
+                provider,
+                ok=False,
+                error="missing_code",
+                source="engineering_oauth",
+            )
+        )
+
+    pending_invocation: CapabilityInvocation | None = None
 
     try:
         st = await _consume_state(db, provider, state or "")
         business_profile_id = st.business_profile_id
         owner_user_id = st.created_by
         if not owner_user_id:
-            return RedirectResponse(_frontend_callback_redirect(provider, ok=False, error="invalid_state_owner"))
+            return RedirectResponse(
+                _frontend_callback_redirect(
+                    provider,
+                    ok=False,
+                    error="invalid_state_owner",
+                    source="engineering_oauth",
+                )
+            )
+        pending_invocation = await _find_pending_invocation_by_oauth_state(
+            db,
+            provider=provider,
+            oauth_state=state or "",
+        )
     except Exception as exc:
-        return RedirectResponse(_frontend_callback_redirect(provider, ok=False, error=str(exc)))
+        return RedirectResponse(
+            _frontend_callback_redirect(
+                provider,
+                ok=False,
+                error=str(exc),
+                source="engineering_oauth",
+            )
+        )
 
     if not has_configured_key():
-        return RedirectResponse(_frontend_callback_redirect(provider, ok=False, error="missing_encryption_key"))
+        return RedirectResponse(
+            _frontend_callback_redirect(
+                provider,
+                ok=False,
+                error="missing_encryption_key",
+                source="engineering_oauth",
+                business_profile_id=business_profile_id,
+            )
+        )
 
-    redirect_uri = _callback_url(provider)
+    redirect_uri = _provider_redirect_uri(provider)
 
     access_token = ""
     token_payload: Dict[str, Any] = {}
@@ -363,10 +574,54 @@ async def oauth_callback(
             exc,
             resp_body,
         )
-        return RedirectResponse(_frontend_callback_redirect(provider, ok=False, error="token_exchange_failed"))
+        if pending_invocation is not None:
+            try:
+                await _finalize_invocation_from_oauth_callback(
+                    db,
+                    invocation=pending_invocation,
+                    provider=provider,
+                    success=False,
+                    source="engineering_oauth",
+                    business_profile_id=str(business_profile_id),
+                    error="token_exchange_failed",
+                )
+                await db.commit()
+            except Exception:
+                await db.rollback()
+        return RedirectResponse(
+            _frontend_callback_redirect(
+                provider,
+                ok=False,
+                error="token_exchange_failed",
+                source="engineering_oauth",
+                business_profile_id=business_profile_id,
+            )
+        )
 
     if not access_token:
-        return RedirectResponse(_frontend_callback_redirect(provider, ok=False, error="missing_access_token"))
+        if pending_invocation is not None:
+            try:
+                await _finalize_invocation_from_oauth_callback(
+                    db,
+                    invocation=pending_invocation,
+                    provider=provider,
+                    success=False,
+                    source="engineering_oauth",
+                    business_profile_id=str(business_profile_id),
+                    error="missing_access_token",
+                )
+                await db.commit()
+            except Exception:
+                await db.rollback()
+        return RedirectResponse(
+            _frontend_callback_redirect(
+                provider,
+                ok=False,
+                error="missing_access_token",
+                source="engineering_oauth",
+                business_profile_id=business_profile_id,
+            )
+        )
 
     # Persist onto EngineeringIntegrationConfig
     result = await db.execute(
@@ -404,6 +659,24 @@ async def oauth_callback(
     cfg.config = config
     cfg.last_error = None
     cfg.updated_at = datetime.utcnow()
+    if pending_invocation is not None:
+        await _finalize_invocation_from_oauth_callback(
+            db,
+            invocation=pending_invocation,
+            provider=provider,
+            success=True,
+            source="engineering_oauth",
+            business_profile_id=str(business_profile_id),
+            connection_id=str(cfg.id),
+        )
     await db.commit()
 
-    return RedirectResponse(_frontend_callback_redirect(provider, ok=True))
+    return RedirectResponse(
+        _frontend_callback_redirect(
+            provider,
+            ok=True,
+            source="engineering_oauth",
+            business_profile_id=business_profile_id,
+            connection_id=cfg.id,
+        )
+    )

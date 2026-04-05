@@ -7,7 +7,7 @@
 Implementation follow-up:
 - Embedded execution-engine adapter plan: `docs/AGENT_PING_EMBEDDED_CHAT_SDK_PLAN.md`
 - Execution-engine chat adapter secrets: `docs/EXECUTION_ENGINE_CHAT_ADAPTER_SECRETS.md`
-- Sandbox-agent ext-app orchestration plan: `docs/SANDBOX_AGENT_EXT_APP_ARCHITECTURE.md`
+- Code Runtime ext-app orchestration plan: `docs/CODE_RUNTIME_EXT_APP_ARCHITECTURE.md`
 - Finance memory and autonomy plan: `docs/FINANCE_MEMORY_ARCHITECTURE.md`
 
 It is responsible for:
@@ -101,7 +101,9 @@ To move a provider card from `Awaiting first session` to an active inbox:
 1. Enable the provider in Admin platform toggles.
 2. Populate the provider credentials in AWS Secrets Manager.
 3. Set `AGENT_PING_BINDINGS_JSON` for the target business profile.
-4. Register the provider webhook against `execution-engine`.
+4. Register the provider webhook against the backend public endpoint:
+   - `POST /api/v1/agent-ping/channels/slack/events`
+   - the backend forwards inbound traffic to the internal execution-engine `agent-ping` runtime
 5. Send a real inbound message on that channel.
 6. Refresh the Integrations tab.
 
@@ -111,4 +113,5 @@ If step 5 succeeds but the card still does not move, the failure is usually the 
 
 - Browser should not call `agent-ping` directly.
 - Backend proxies sessions/messages to UI.
-- SQLite is default in daemon; Postgres can be enabled by `AGENT_PING_DATABASE_URL`.
+- `agent-ping` should use the shared Postgres database via `AGENT_PING_DATABASE_URL` (or `DATABASE_URL` as the source of truth when the entrypoint derives the runtime DSN).
+- SQLite should only be used as an explicit fallback in isolated local development.

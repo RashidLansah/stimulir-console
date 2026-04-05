@@ -1,0 +1,68 @@
+from __future__ import annotations
+
+from app.services.workspace_runtime_identity import (
+    build_workspace_coding_prompt_pack,
+    build_workspace_runtime_identity_block,
+    infer_engineering_coding_intent,
+    looks_like_engineering_workspace_prompt,
+    resolve_engineering_chat_mode,
+)
+
+
+def test_workspace_prompt_detection_prefers_repo_analysis_requests():
+    assert looks_like_engineering_workspace_prompt(
+        "Read the Context Studio chat pipeline and identify the root cause by file."
+    )
+    assert looks_like_engineering_workspace_prompt(
+        "Patch this bug in the renderer and run the relevant tests."
+    )
+    assert looks_like_engineering_workspace_prompt(
+        "Open the Linear task STM-12, implement it in README.md only, show me the diff, commit only the README change, and open a draft PR."
+    )
+    assert looks_like_engineering_workspace_prompt(
+        "Commit the PR please."
+    )
+    assert not looks_like_engineering_workspace_prompt(
+        "Give me an engineering overview of GitHub and Linear."
+    )
+
+
+def test_workspace_identity_block_includes_real_skill_path():
+    block = build_workspace_runtime_identity_block(context={})
+    assert "workspace mode" in block
+    assert "backend/skills" in block
+    assert "sessions_spawn" in block
+
+
+def test_workspace_mode_resolution_and_coding_intent_inference():
+    assert resolve_engineering_chat_mode("Read the repo and explain the root cause by file.") == "workspace"
+    assert (
+        resolve_engineering_chat_mode(
+            "Open the Linear task STM-12, implement it in README.md only, show me the diff, commit only the README change, and open a draft PR."
+        )
+        == "workspace"
+    )
+    assert resolve_engineering_chat_mode("Commit the PR please.") == "workspace"
+    assert resolve_engineering_chat_mode("Give me an engineering overview.") == "ops"
+    assert resolve_engineering_chat_mode("Give me an engineering overview.", explicit_mode="workspace") == "workspace"
+    assert infer_engineering_coding_intent("Run the relevant tests and verify the fix.") == "test_and_verify"
+    assert infer_engineering_coding_intent("Refactor the renderer state machine.") == "refactor"
+    assert infer_engineering_coding_intent("Inspect the repo root and orient me.") == "repo_orientation"
+    assert (
+        infer_engineering_coding_intent(
+            "Open the Linear task STM-12, implement it in README.md only, show me the diff, commit only the README change, and open a draft PR."
+        )
+        == "git_delivery"
+    )
+    assert infer_engineering_coding_intent("Commit the PR please.") == "git_delivery"
+
+
+def test_workspace_prompt_pack_selection_matches_coding_intent():
+    assert "name=\"root_cause_analysis\"" in build_workspace_coding_prompt_pack("root_cause_analysis")
+    assert "name=\"repo_orientation\"" in build_workspace_coding_prompt_pack("repo_orientation")
+    assert "name=\"implementation\"" in build_workspace_coding_prompt_pack("implementation")
+    assert "name=\"refactor\"" in build_workspace_coding_prompt_pack("refactor")
+    assert "name=\"test_and_verify\"" in build_workspace_coding_prompt_pack("test_and_verify")
+    assert "name=\"review_and_diff\"" in build_workspace_coding_prompt_pack("review_and_diff")
+    assert "name=\"git_delivery\"" in build_workspace_coding_prompt_pack("git_delivery")
+    assert "name=\"connector_use\"" in build_workspace_coding_prompt_pack("connector_use")

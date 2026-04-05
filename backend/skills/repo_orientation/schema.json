@@ -1,0 +1,16 @@
+{
+  "id": "repo_orientation",
+  "name": "Repo Orientation",
+  "domain": "engineering_workspace",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "inspect repo root",
+    "orient me in the repo",
+    "show top-level directories",
+    "understand the codebase structure",
+    "list the important files first"
+  ],
+  "output_format": "prose",
+  "requires_data": [],
+  "inline": false
+}

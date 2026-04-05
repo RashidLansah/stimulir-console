@@ -1,0 +1,434 @@
+/**
+ * ContentParts — Interleaved content part renderer
+ *
+ * Renders an ordered list of content parts (text, reasoning, tool calls,
+ * file changes, status) in the order they arrived during streaming.
+ *
+ * This is the DenchClaw-quality interleaved rendering pattern:
+ * reasoning → text → tool call → text → file change → text
+ * all displayed inline in arrival order.
+ */
+
+import React from 'react';
+import { cn } from '@/lib/utils';
+import type { RuntimeExtAppCard } from '@/lib/api/capabilities';
+import type { AnalysisPart, ContentPart, FileRefPart, ReasoningPart, StatusPart, TextPart, ToolCallPart, WidgetPart } from '@/lib/types/agent-chat';
+import {
+  Wrench,
+  FileCode2,
+  CheckCircle,
+  XCircle,
+  Loader2,
+  ChevronDown,
+  ChevronRight,
+  Info,
+  Sparkles,
+} from 'lucide-react';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
+import { normalizeMarkdownForDisplay, parseInlineContentBlocks, stripArtifactMarkupFromText } from '@/lib/artifacts/parser';
+import { buildWidgetSrcDoc } from './InlineArtifactWidget';
+import { ExtAppCardHost } from './ExtAppCardHost';
+
+// ─── Sub-components ──────────────────────────────────────────────────
+
+function ThoughtBlock({
+  part,
+  label,
+  durationSeconds,
+}: {
+  part: ReasoningPart | AnalysisPart;
+  label: 'Reasoning';
+  durationSeconds?: number;
+}) {
+  const [expanded, setExpanded] = React.useState(false);
+
+  if (!part.text) return null;
+
+  return (
+    <div className="my-2 rounded-lg border border-primary/15 bg-[hsl(var(--chat-accent-soft,27_40%_94%))]">
+      <button
+        type="button"
+        onClick={() => setExpanded(!expanded)}
+        className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs font-medium text-muted-foreground hover:text-foreground transition-colors"
+      >
+        {expanded ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
+        <Sparkles className="h-3 w-3 text-[hsl(var(--chat-accent,27_55%_63%))]" />
+        <span>{label}</span>
+        {typeof durationSeconds === 'number' && (
+          <span className="text-[11px] text-muted-foreground/70">&middot; {durationSeconds}s</span>
+        )}
+        {part.streaming && <Loader2 className="h-3 w-3 animate-spin text-primary/60" />}
+      </button>
+      {expanded && (
+        <div className="border-t border-primary/10 px-3 py-2">
+          <pre className="whitespace-pre-wrap text-xs text-muted-foreground font-mono leading-relaxed">
+            {part.text}
+          </pre>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ToolCallBlock({
+  part,
+  inlineCards,
+  onSendPrompt,
+}: {
+  part: ToolCallPart;
+  inlineCards?: RuntimeExtAppCard[];
+  onSendPrompt?: (prompt: string) => void;
+}) {
+  const hasInlineCards = Array.isArray(inlineCards) && inlineCards.length > 0;
+  const [expanded, setExpanded] = React.useState(hasInlineCards);
+
+  React.useEffect(() => {
+    if (hasInlineCards) {
+      setExpanded(true);
+    }
+  }, [hasInlineCards]);
+
+  const statusIcon =
+    part.status === 'completed' ? (
+      <CheckCircle className="h-3.5 w-3.5 text-emerald-600" />
+    ) : part.status === 'error' ? (
+      <XCircle className="h-3.5 w-3.5 text-red-600" />
+    ) : part.status === 'running' ? (
+      <Loader2 className="h-3.5 w-3.5 animate-spin text-primary/60" />
+    ) : (
+      <Wrench className="h-3.5 w-3.5 text-muted-foreground" />
+    );
+
+  return (
+    <div
+      className={cn(
+        'my-2 rounded-lg border',
+        part.status === 'error' ? 'border-red-200 bg-red-50/50' : 'border-border bg-secondary/20',
+      )}
+    >
+      <button
+        type="button"
+        onClick={() => setExpanded(!expanded)}
+        className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs hover:bg-secondary/30 transition-colors"
+      >
+        {statusIcon}
+        <code className="font-mono font-medium text-foreground">{part.name}</code>
+        {part.durationMs != null && (
+          <span className="text-muted-foreground">({Math.round(part.durationMs)}ms)</span>
+        )}
+        <span className="ml-auto">
+          {expanded ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
+        </span>
+      </button>
+      {expanded && hasInlineCards ? (
+        <div className="border-t border-border/60 p-2">
+          <ExtAppCardHost cards={inlineCards!} onSendPrompt={onSendPrompt} />
+        </div>
+      ) : expanded ? (
+        <div className="border-t border-border/60 px-3 py-2 space-y-2">
+          {Object.keys(part.args || {}).length > 0 && (
+            <div>
+              <p className="text-[10px] uppercase text-muted-foreground font-medium mb-1">Arguments</p>
+              <pre className="rounded-md bg-background px-2 py-1.5 text-[11px] font-mono text-muted-foreground overflow-x-auto">
+                {JSON.stringify(part.args, null, 2)}
+              </pre>
+            </div>
+          )}
+          {part.result != null && (
+            <div>
+              <p className="text-[10px] uppercase text-muted-foreground font-medium mb-1">Result</p>
+              <pre className="rounded-md bg-background px-2 py-1.5 text-[11px] font-mono text-muted-foreground overflow-x-auto max-h-48 overflow-y-auto">
+                {typeof part.result === 'string' ? part.result : JSON.stringify(part.result, null, 2)}
+              </pre>
+            </div>
+          )}
+          {part.error && (
+            <div>
+              <p className="text-[10px] uppercase text-red-600 font-medium mb-1">Error</p>
+              <pre className="rounded-md bg-red-50 px-2 py-1.5 text-[11px] font-mono text-red-700 overflow-x-auto">
+                {part.error}
+              </pre>
+            </div>
+          )}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function FileRefBlock({ part }: { part: FileRefPart }) {
+  const [expanded, setExpanded] = React.useState(false);
+  const actionLabel =
+    part.action === 'create' ? 'Created' : part.action === 'delete' ? 'Deleted' : 'Modified';
+  const actionColor =
+    part.action === 'create'
+      ? 'text-emerald-700 bg-emerald-50'
+      : part.action === 'delete'
+        ? 'text-red-700 bg-red-50'
+        : 'text-blue-700 bg-blue-50';
+
+  return (
+    <div className="my-2 rounded-lg border border-border bg-secondary/20">
+      <button
+        type="button"
+        onClick={() => setExpanded(!expanded)}
+        className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs hover:bg-secondary/30 transition-colors"
+      >
+        <FileCode2 className="h-3.5 w-3.5 text-muted-foreground" />
+        <code className="font-mono font-medium text-foreground">{part.path}</code>
+        <span className={cn('rounded-md px-1.5 py-0.5 text-[10px] font-medium', actionColor)}>
+          {actionLabel}
+        </span>
+        {part.diff && (
+          <span className="ml-auto">
+            {expanded ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
+          </span>
+        )}
+      </button>
+      {expanded && part.diff && (
+        <div className="border-t border-border/60 px-3 py-2">
+          <pre className="rounded-md bg-background px-2 py-1.5 text-[11px] font-mono text-muted-foreground overflow-x-auto max-h-64 overflow-y-auto">
+            {part.diff}
+          </pre>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function StatusBlock({ part }: { part: StatusPart }) {
+  return (
+    <div className="my-1.5 flex items-center gap-2 text-xs text-muted-foreground">
+      <Info className="h-3 w-3" />
+      <span className="font-medium">{part.label}</span>
+      {part.detail && <span>— {part.detail}</span>}
+    </div>
+  );
+}
+
+function InlineHtmlWidgetFrame({
+  html,
+  widgetKey,
+  onSendPrompt,
+}: {
+  html: string;
+  widgetKey: string;
+  onSendPrompt?: (prompt: string) => void;
+}) {
+  const widgetId = `content-parts-widget-${widgetKey}`;
+  const [height, setHeight] = React.useState(0);
+  const srcDoc = React.useMemo(
+    () => buildWidgetSrcDoc(html, 'Interactive widget', widgetId),
+    [html, widgetId]
+  );
+
+  React.useEffect(() => {
+    const handleMessage = (event: MessageEvent) => {
+      const data = event.data || {};
+      if (data.widgetId !== widgetId) return;
+      if (data.type === 'stimulir.widget.resize') {
+        const nextHeight = Number(data.height || 0);
+        if (Number.isFinite(nextHeight) && nextHeight > 20) {
+          setHeight(Math.min(nextHeight + 4, 2000));
+        }
+      }
+      if (data.type === 'stimulir.widget.prompt' && typeof data.text === 'string' && data.text.trim()) {
+        onSendPrompt?.(data.text.trim());
+      }
+    };
+
+    window.addEventListener('message', handleMessage);
+    return () => window.removeEventListener('message', handleMessage);
+  }, [onSendPrompt, widgetId]);
+
+  return (
+    <div className="my-3 overflow-hidden rounded-2xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] shadow-[var(--chat-shadow-sm)]">
+      <iframe
+        title="Interactive widget"
+        srcDoc={srcDoc}
+        sandbox="allow-scripts"
+        className="block w-full border-0 bg-transparent"
+        style={{ height }}
+      />
+    </div>
+  );
+}
+
+function TextBlock({
+  part,
+  partIndex,
+  onSendPrompt,
+}: {
+  part: TextPart;
+  partIndex: number;
+  onSendPrompt?: (prompt: string) => void;
+}) {
+  const sanitizedText = React.useMemo(() => stripArtifactMarkupFromText(part.text), [part.text]);
+  const blocks = React.useMemo(
+    () => parseInlineContentBlocks(sanitizedText, Boolean(part.streaming)),
+    [part.streaming, sanitizedText]
+  );
+
+  if (!blocks.length) {
+    return null;
+  }
+
+  return (
+    <div className="space-y-2">
+      {blocks.map((block, blockIndex) => {
+        const key = `text-part-${partIndex}-${blockIndex}`;
+        if (block.kind === 'html_widget') {
+          return (
+            <InlineHtmlWidgetFrame
+              key={key}
+              html={block.html}
+              widgetKey={key}
+              onSendPrompt={onSendPrompt}
+            />
+          );
+        }
+        if (block.kind === 'html_widget_loading') {
+          return (
+            <div
+              key={key}
+              className="my-3 rounded-2xl border border-dashed border-border bg-secondary/20 px-4 py-3 text-sm text-muted-foreground"
+            >
+              Rendering interactive widget...
+            </div>
+          );
+        }
+        const showCursor = Boolean(part.streaming && blockIndex === blocks.length - 1);
+        return (
+          <div key={key} className="chat-prose prose-sm min-w-0 max-w-none break-words">
+            <ReactMarkdown remarkPlugins={[remarkGfm]}>
+              {normalizeMarkdownForDisplay(block.content)}
+            </ReactMarkdown>
+            {showCursor && (
+              <span className="ml-0.5 inline-block h-3 w-1 animate-pulse bg-foreground/60" />
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function WidgetBlock({
+  part,
+  partIndex,
+  onSendPrompt,
+}: {
+  part: WidgetPart;
+  partIndex: number;
+  onSendPrompt?: (prompt: string) => void;
+}) {
+  if (!part.html.trim()) {
+    if (!part.streaming) return null;
+    return (
+      <div className="my-3 rounded-2xl border border-dashed border-border bg-secondary/20 px-4 py-3 text-sm text-muted-foreground">
+        Rendering interactive widget...
+      </div>
+    );
+  }
+
+  return (
+    <InlineHtmlWidgetFrame
+      html={part.html}
+      widgetKey={part.widgetId || `widget-part-${partIndex}`}
+      onSendPrompt={onSendPrompt}
+    />
+  );
+}
+
+// ─── Main Component ──────────────────────────────────────────────────
+
+interface ContentPartsProps {
+  parts: ContentPart[];
+  className?: string;
+  onSendPrompt?: (prompt: string) => void;
+  extAppCards?: RuntimeExtAppCard[];
+  reasoningDurationSeconds?: number;
+}
+
+function resolveToolInvocationId(part: ToolCallPart): string {
+  if (part.result && typeof part.result === 'object') {
+    const resultRecord = part.result as Record<string, unknown>;
+    const directInvocationId = String(
+      resultRecord._invocationId || resultRecord.invocationId || '',
+    ).trim();
+    if (directInvocationId) return directInvocationId;
+  }
+  const toolCallId = String(part.toolCallId || '').trim();
+  const separatorIndex = toolCallId.lastIndexOf(':');
+  if (separatorIndex > 0 && separatorIndex < toolCallId.length - 1) {
+    return toolCallId.slice(separatorIndex + 1).trim();
+  }
+  return toolCallId;
+}
+
+export function ContentParts({
+  parts,
+  className,
+  onSendPrompt,
+  extAppCards = [],
+  reasoningDurationSeconds,
+}: ContentPartsProps) {
+  if (!parts || parts.length === 0) return null;
+
+  return (
+    <div className={cn('space-y-0', className)}>
+      {parts.map((part, index) => {
+        const key = `part-${index}-${part.type}`;
+        switch (part.type) {
+          case 'text':
+            return <TextBlock key={key} part={part} partIndex={index} onSendPrompt={onSendPrompt} />;
+          case 'widget':
+            return <WidgetBlock key={key} part={part} partIndex={index} onSendPrompt={onSendPrompt} />;
+          case 'reasoning':
+            return (
+              <ThoughtBlock
+                key={key}
+                part={part}
+                label="Reasoning"
+                durationSeconds={reasoningDurationSeconds}
+              />
+            );
+          case 'analysis':
+            return (
+              <ThoughtBlock
+                key={key}
+                part={part}
+                label="Reasoning"
+                durationSeconds={reasoningDurationSeconds}
+              />
+            );
+          case 'tool_call': {
+            const invocationId = resolveToolInvocationId(part);
+            const inlineCards = invocationId
+              ? extAppCards.filter(
+                  (card) =>
+                    card.invocationId === invocationId ||
+                    String(part.toolCallId || '').includes(card.invocationId),
+                )
+              : [];
+            return (
+              <ToolCallBlock
+                key={key}
+                part={part}
+                inlineCards={inlineCards.length > 0 ? inlineCards : undefined}
+                onSendPrompt={onSendPrompt}
+              />
+            );
+          }
+          case 'file_ref':
+            return <FileRefBlock key={key} part={part} />;
+          case 'status':
+            return <StatusBlock key={key} part={part} />;
+          default:
+            return null;
+        }
+      })}
+    </div>
+  );
+}

@@ -1,0 +1,16 @@
+{
+  "id": "connector_use",
+  "name": "Connector Use",
+  "domain": "engineering_workspace",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "use github connector",
+    "query linear from code task",
+    "use notion in this implementation",
+    "inspect connected integrations",
+    "bring connector context into this task"
+  ],
+  "output_format": "prose",
+  "requires_data": [],
+  "inline": false
+}

@@ -1,0 +1,16 @@
+{
+  "id": "git_delivery",
+  "name": "Git Delivery",
+  "domain": "engineering_workspace",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "commit and push",
+    "prepare a pr",
+    "ship this change",
+    "what is ready to deliver",
+    "review branch readiness"
+  ],
+  "output_format": "prose",
+  "requires_data": [],
+  "inline": false
+}
