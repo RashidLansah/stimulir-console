@@ -92,6 +92,8 @@ locals {
     "stimulir-worker-growth",
     "stimulir-scheduler",
     "stimulir-code-runtime",
+    # Keep repository while historical images remain; can delete after explicit purge.
+    "stimulir-sandbox-agent",
     "stimulir-choreo",
     # Keep repository while historical images remain; can delete after explicit purge.
     "stimulir-agent-ping",

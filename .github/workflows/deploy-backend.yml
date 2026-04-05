@@ -353,6 +353,18 @@ jobs:
         run: |
           set -euo pipefail
           terraform -chdir="infra/terraform/env/${TARGET_ENV}" init -reconfigure
+          CODE_RUNTIME_REPO_ADDR='module.ecr.aws_ecr_repository.repos["stimulir-code-runtime"]'
+          CODE_RUNTIME_REPO_NAME="stimulir-${TARGET_ENV}/stimulir-code-runtime"
+          if aws ecr describe-repositories \
+            --repository-names "${CODE_RUNTIME_REPO_NAME}" \
+            >/dev/null 2>&1; then
+            if ! terraform -chdir="infra/terraform/env/${TARGET_ENV}" state show "${CODE_RUNTIME_REPO_ADDR}" >/dev/null 2>&1; then
+              echo "Importing existing ECR repository ${CODE_RUNTIME_REPO_NAME} into Terraform state"
+              terraform -chdir="infra/terraform/env/${TARGET_ENV}" import \
+                "${CODE_RUNTIME_REPO_ADDR}" \
+                "${CODE_RUNTIME_REPO_NAME}"
+            fi
+          fi
           EXTRA_ARGS=()
           if [ "${TARGET_ENV}" = "prod" ]; then
             EXTRA_ARGS+=(-var "execution_engine_enable_tool_sidecars=true")
