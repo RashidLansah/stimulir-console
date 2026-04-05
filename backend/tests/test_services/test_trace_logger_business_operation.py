@@ -1,14 +1,24 @@
 """Tests for finance business operation binding in trace logger."""
 
 from uuid import uuid4
+from unittest.mock import MagicMock
 
 import pytest
 
+from app.models.agent_trace import AgentChat, AgentMessage
 from app.models.business_operation import BusinessOperation
 from app.services.trace_logger import ChatTraceLogger
 
 
 class _ScalarResult:
+    def __init__(self, value):
+        self._value = value
+
+    def scalar_one_or_none(self):
+        return self._value
+
+
+class _MaxScalarResult:
     def __init__(self, value):
         self._value = value
 
@@ -94,3 +104,31 @@ async def test_resolve_business_operation_uses_context_defaults(mock_db_session)
     assert op.operation_type == "month_end_close"
     assert op.thread_type == "task_thread"
     assert op.mode_context == "swipe"
+
+
+@pytest.mark.asyncio
+async def test_trace_logger_reuses_existing_chat_and_keeps_it_running(mock_db_session):
+    existing = AgentChat(id=uuid4(), status="running", title="Slack Chat")
+    mock_db_session.execute.return_value = _MaxScalarResult(3)
+
+    logger = ChatTraceLogger(
+        mock_db_session,
+        existing_chat=existing,
+        close_chat_on_complete=False,
+    )
+
+    await logger.start()
+    assert logger.chat is existing
+    assert logger._sequence_number == 3
+    assert not mock_db_session.add.called
+
+    await logger.log_user_message("hello")
+    added_message = mock_db_session.add.call_args.args[0]
+    assert isinstance(added_message, AgentMessage)
+    assert added_message.chat_id == existing.id
+    assert added_message.sequence_number == 4
+
+    existing.complete = MagicMock()
+    await logger.complete(success=True)
+    existing.complete.assert_not_called()
+    assert mock_db_session.commit.await_count == 1

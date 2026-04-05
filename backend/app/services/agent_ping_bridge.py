@@ -1,15 +1,23 @@
 import logging
+import re
+import html
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 from uuid import UUID
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.communication import CommunicationRouteLink
 from app.services.agent_ping_client import AgentPingClient
+from app.services.communication_channels import resolve_communication_route, upsert_communication_route_link
+from app.services.context_studio_artifacts import normalize_chat_markdown_content, strip_artifact_markup_for_stream
 from app.services.trace_logger import ChatTraceLogger
 from app.services.growth_llm import GrowthLLMClient
 
 logger = logging.getLogger(__name__)
+_THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_OPEN_THINK_TAG_RE = re.compile(r"<think>.*$", re.DOTALL | re.IGNORECASE)
 
 if TYPE_CHECKING:
     from app.models.agent_trace import AgentChat
@@ -53,6 +61,57 @@ def _build_prompt(
         if summary:
             parts.append("Attachments:\n" + summary)
     return "\n".join(parts) if parts else (text or "")
+
+
+def _strip_think_tags(content: Optional[str]) -> str:
+    value = str(content or "")
+    value = _THINK_TAG_RE.sub("", value)
+    value = _OPEN_THINK_TAG_RE.sub("", value)
+    return value.strip()
+
+
+async def _load_recent_comm_history(
+    db: AsyncSession,
+    chat: "AgentChat | None",
+    session_key: str,
+    limit: int = 10,
+) -> List[Dict[str, str]]:
+    history: List[Dict[str, str]] = []
+
+    if chat is not None and hasattr(db, "execute"):
+        from app.models.agent_trace import AgentMessage, MessageRole
+
+        result = await db.execute(
+            select(AgentMessage.role, AgentMessage.content)
+            .where(
+                AgentMessage.chat_id == chat.id,
+                AgentMessage.role.in_([MessageRole.USER, MessageRole.ASSISTANT]),
+            )
+            .order_by(AgentMessage.sequence_number.desc())
+            .limit(limit)
+        )
+        rows = list(reversed(result.all()))
+        for role, content in rows:
+            msg_content = _strip_think_tags(content or "")
+            if msg_content:
+                role_value = role.value if hasattr(role, "value") else str(role)
+                history.append({"role": str(role_value), "content": msg_content})
+
+    if history:
+        return history
+
+    try:
+        client = AgentPingClient()
+        messages = await client.get_messages(session_key)
+        for msg in reversed(messages[:limit]):
+            role = "assistant" if msg.get("direction") == "outbound" else "user"
+            msg_content = _strip_think_tags(msg.get("content") or "")
+            if msg_content:
+                history.append({"role": role, "content": msg_content})
+    except Exception as exc:
+        logger.warning("Failed to fetch AgentPing history: %s", exc)
+
+    return history
 
 
 async def _is_chase_reply_with_image(
@@ -351,6 +410,30 @@ DOMAIN_SYSTEM_PROMPTS: Dict[str, str] = {
     "growth_ops": "You are Stimulir's growth assistant. Focus on leads, signals, pipeline, outreach, and market intelligence.",
 }
 
+CHANNEL_RESPONSE_CONTRACTS: Dict[str, str] = {
+    "slack": (
+        "You are replying in Slack. Use only Slack-friendly chat text.\n"
+        "- Do NOT output HTML, SVG, XML, JSON artifacts, antArtifact tags, code fences, or inline widgets.\n"
+        "- Use a short opening sentence plus flat bullets.\n"
+        "- Use lightweight markdown only: *bold* labels and simple bullets.\n"
+        "- Never include raw <div>, <table>, sendPrompt(), or JavaScript.\n"
+        "- If the desktop/web experience would normally render a widget, summarize the same insight in prose and bullets."
+    ),
+    "whatsapp": (
+        "You are replying in WhatsApp. Use concise plain text only.\n"
+        "- Do NOT output HTML, SVG, XML, JSON artifacts, antArtifact tags, tables, or code fences.\n"
+        "- Keep replies short, scannable, and mobile-friendly.\n"
+        "- Use plain bullets and short paragraphs only.\n"
+        "- If a desktop/web skill would normally render a widget, convert it into a short textual summary."
+    ),
+    "telegram": (
+        "You are replying in Telegram. Use concise markdown-friendly chat text.\n"
+        "- Do NOT output HTML widgets, SVG, XML, JSON artifacts, antArtifact tags, tables, or code fences.\n"
+        "- Keep headings, bullets, and emphasis simple so the message remains Telegram-safe.\n"
+        "- If a desktop/web skill would normally render a widget, summarize it in prose and bullets."
+    ),
+}
+
 
 def parse_command(text: str) -> tuple[Optional[str], Optional[str], str]:
     """Parse a command from the first line of a message.
@@ -369,6 +452,109 @@ def parse_command(text: str) -> tuple[Optional[str], Optional[str], str]:
     command = "/" + parts[0].lstrip("!/").lower()
     arg = parts[1].strip() if len(parts) > 1 else None
     return command, arg, rest.strip()
+
+
+def derive_session_key(
+    *,
+    provider: str,
+    peer_id: str | None = None,
+    peer_kind: str | None = None,
+    thread_id: str | None = None,
+    agent_id: str | None = None,
+) -> str | None:
+    provider_norm = str(provider or "").strip().lower()
+    peer_norm = str(peer_id or "").strip()
+    thread_norm = str(thread_id or "").strip()
+    peer_kind_norm = str(peer_kind or "").strip().lower()
+    agent_norm = str(agent_id or "").strip() or "main"
+
+    if not provider_norm or not peer_norm:
+        return None
+
+    if provider_norm == "slack":
+        is_dm = peer_kind_norm == "dm" or peer_norm.startswith("D")
+        if is_dm:
+            if thread_norm:
+                return f"agent:{agent_norm}:slack:dm:{peer_norm}:thread:{thread_norm}"
+            return f"agent:{agent_norm}:slack:dm:{peer_norm}"
+        if thread_norm:
+            return f"agent:{agent_norm}:slack:channel:{peer_norm}:thread:{thread_norm}"
+        return f"agent:{agent_norm}:slack:channel:{peer_norm}"
+
+    parts = [provider_norm, peer_norm]
+    if thread_norm:
+        parts.append(thread_norm)
+    return "comm:" + ":".join(parts)
+
+
+async def _resolve_inbound_route_context(
+    db: AsyncSession,
+    *,
+    provider: str,
+    text: str | None,
+    business_profile_id: UUID | None,
+    account_id: str | None,
+    peer_id: str | None,
+    thread_id: str | None,
+) -> tuple[Any, CommunicationRouteLink | None, UUID | None]:
+    resolved = await resolve_communication_route(
+        db,
+        provider=provider,
+        account_id=account_id,
+        peer_id=peer_id,
+        thread_id=thread_id,
+        text=text,
+    )
+
+    profile_uuid = business_profile_id
+    if profile_uuid is None and resolved.business_profile_id:
+        try:
+            profile_uuid = UUID(str(resolved.business_profile_id))
+        except ValueError:
+            logger.warning("Invalid business_profile_id from resolved communication route")
+
+    route_link: CommunicationRouteLink | None = None
+    if resolved.route_link_id:
+        try:
+            route_link = await db.get(CommunicationRouteLink, UUID(str(resolved.route_link_id)))
+        except Exception:
+            route_link = None
+
+    return resolved, route_link, profile_uuid
+
+
+async def _ensure_scoped_route_link(
+    db: AsyncSession,
+    *,
+    provider: str,
+    business_profile_id: UUID | None,
+    account_id: str | None,
+    peer_id: str | None,
+    thread_id: str | None,
+    resolved: Any,
+    route_link: CommunicationRouteLink | None,
+    ops_domain: str,
+    source: str,
+) -> CommunicationRouteLink | None:
+    if business_profile_id is None:
+        return route_link
+    return await upsert_communication_route_link(
+        db,
+        provider=provider,
+        business_profile_id=business_profile_id,
+        account_id=account_id,
+        peer_id=peer_id,
+        thread_id=thread_id,
+        user_id=(str(route_link.user_id) if route_link and route_link.user_id else resolved.user_id),
+        ops_domain=ops_domain,
+        agent_id=((route_link.agent_id if route_link and route_link.agent_id else resolved.agent_id) or "main"),
+        priority=(route_link.priority if route_link is not None else 25 if thread_id else 20 if peer_id else 10),
+        enabled=True,
+        metadata={
+            "source": source,
+            "ops_domain": ops_domain,
+        },
+    )
 
 
 async def _find_or_create_comm_session(
@@ -445,12 +631,118 @@ def _format_command_response(command: str, arg: Optional[str], result: str, prov
     return result  # Plain text for all platforms; Slack blocks can be added later
 
 
+def _html_fragment_to_text(fragment: str) -> str:
+    text = re.sub(r"<\s*br\s*/?>", "\n", str(fragment or ""), flags=re.IGNORECASE)
+    text = re.sub(
+        r"</\s*(p|div|section|article|li|tr|h[1-6]|pre|blockquote|table|thead|tbody|tfoot|ul|ol)\s*>",
+        "\n",
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(r"<[^>]+>", "", text)
+    text = html.unescape(text)
+    lines = [re.sub(r"[ \t]+", " ", line).strip() for line in text.splitlines()]
+    out: List[str] = []
+    pending_blank = False
+    for line in lines:
+        if line:
+            if pending_blank and out:
+                out.append("")
+            out.append(line)
+            pending_blank = False
+        elif out:
+            pending_blank = True
+    return "\n".join(out).strip()
+
+
+def _rendered_html_to_markdownish(rendered_html: str) -> str:
+    source = str(rendered_html or "").strip()
+    if not source:
+        return ""
+
+    table_pattern = re.compile(r"<table\b[^>]*>[\s\S]*?</table>", flags=re.IGNORECASE)
+
+    def _table_to_markdown(match: re.Match[str]) -> str:
+        table_html = match.group(0)
+        row_matches = re.findall(r"<tr\b[^>]*>([\s\S]*?)</tr>", table_html, flags=re.IGNORECASE)
+        rows: List[List[str]] = []
+        for row_html in row_matches:
+            cells = re.findall(r"<t[hd]\b[^>]*>([\s\S]*?)</t[hd]>", row_html, flags=re.IGNORECASE)
+            parsed = [_html_fragment_to_text(cell) for cell in cells]
+            if parsed:
+                rows.append(parsed)
+        if not rows:
+            return "\n\n"
+        col_count = max(len(row) for row in rows)
+        lines = [
+            "| " + " | ".join((rows[0] + [""] * max(0, col_count - len(rows[0])))[:col_count]) + " |",
+            "| " + " | ".join(["---"] * col_count) + " |",
+        ]
+        for row in rows[1:]:
+            padded = (row + [""] * max(0, col_count - len(row)))[:col_count]
+            lines.append("| " + " | ".join(padded) + " |")
+        return "\n\n" + "\n".join(lines) + "\n\n"
+
+    with_tables = table_pattern.sub(_table_to_markdown, source)
+    with_headings = re.sub(
+        r"<h([1-6])\b[^>]*>([\s\S]*?)</h\1>",
+        lambda m: f"\n\n{'#' * int(m.group(1))} {_html_fragment_to_text(m.group(2))}\n\n",
+        with_tables,
+        flags=re.IGNORECASE,
+    )
+    with_lists = re.sub(
+        r"<li\b[^>]*>([\s\S]*?)</li>",
+        lambda m: f"\n- {_html_fragment_to_text(m.group(1))}\n",
+        with_headings,
+        flags=re.IGNORECASE,
+    )
+    return _html_fragment_to_text(with_lists)
+
+
+def _sanitize_channel_response(provider: str, content: str) -> str:
+    surface = str(provider or "").strip().lower()
+    cleaned = _strip_think_tags(content or "")
+    cleaned = strip_artifact_markup_for_stream(cleaned).strip()
+    if not cleaned:
+        return ""
+
+    if surface in {"slack", "whatsapp", "telegram"}:
+        if re.search(r"<\s*(div|section|table|style|svg|html|body|main|header|footer|article|aside|nav|h[1-6]|p|ul|ol|li)\b", cleaned, flags=re.IGNORECASE):
+            cleaned = _rendered_html_to_markdownish(cleaned)
+        cleaned = re.sub(r"(?i)^\s*```(?:html|xml|svg|jsx?|tsx?)?\s*$", "", cleaned, flags=re.MULTILINE)
+        cleaned = re.sub(r"(?i)^\s*```\s*$", "", cleaned, flags=re.MULTILINE)
+        cleaned = re.sub(r"(?im)^\s*<\s*/?\s*(script|style)\b[^>]*>.*$", "", cleaned)
+        cleaned = re.sub(r"(?im)^\s*function\s+\w+\s*\([^)]*\)\s*\{.*$", "", cleaned)
+        cleaned = re.sub(r"(?im)^\s*(const|let|var)\s+\w+\s*=.*$", "", cleaned)
+        cleaned = re.sub(r"(?im)\bsendPrompt\s*\([^)]*\)", "", cleaned)
+        cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+        cleaned = normalize_chat_markdown_content(cleaned)
+    return cleaned.strip()
+
+
 async def handle_inbound(db: AsyncSession, payload: Dict[str, Any]) -> None:
-    session_key = payload.get("session_key")
+    provider = payload.get("channel") or payload.get("provider") or "slack"
+    account_id = payload.get("account_id")
+    peer_id = payload.get("peer_id") or payload.get("channel_id")
+    thread_id = payload.get("thread_id")
+    peer_kind = payload.get("peer_kind")
     text = payload.get("text")
     attachments = payload.get("attachments") or []
     business_profile_id = payload.get("business_profile_id")
-    provider = payload.get("channel") or payload.get("provider") or "slack"
+    send_route = {
+        "channel": provider,
+        "account_id": account_id,
+        "peer_id": peer_id,
+        "thread_id": thread_id,
+    }
+
+    session_key = payload.get("session_key") or derive_session_key(
+        provider=provider,
+        peer_id=peer_id,
+        peer_kind=peer_kind,
+        thread_id=thread_id,
+        agent_id=payload.get("agent_id") or "main",
+    )
 
     if not session_key:
         logger.warning("AgentPing inbound missing session_key")
@@ -466,25 +758,22 @@ async def handle_inbound(db: AsyncSession, payload: Dict[str, Any]) -> None:
     # ── Parse commands (/domain, /new, /sessions, /help) ────────────
     command, arg, remaining_text = parse_command(text or "")
 
+    resolved_route, route_link, profile_uuid = await _resolve_inbound_route_context(
+        db,
+        provider=provider,
+        text=text,
+        business_profile_id=profile_uuid,
+        account_id=account_id,
+        peer_id=peer_id,
+        thread_id=thread_id,
+    )
+    payload["business_profile_id"] = str(profile_uuid) if profile_uuid else business_profile_id
+
     # Resolve ops_domain — from command, route link, or default
-    ops_domain = "finance_ops"  # Default
-    try:
-        from sqlalchemy import select
-        from app.models.communication import CommunicationRouteLink
-        route_result = await db.execute(
-            select(CommunicationRouteLink.ops_domain, CommunicationRouteLink.metadata_json).where(
-                CommunicationRouteLink.provider == provider,
-                CommunicationRouteLink.business_profile_id == profile_uuid,
-                CommunicationRouteLink.enabled.is_(True),
-            ).limit(1)
-        )
-        route_row = route_result.first()
-        if route_row:
-            route_domain = route_row[0]
-            route_metadata = route_row[1] or {}
-            ops_domain = route_domain or route_metadata.get("ops_domain") or ops_domain
-    except Exception:
-        pass
+    ops_domain = "finance_ops"
+    if route_link is not None:
+        route_metadata = dict(route_link.metadata_json or {})
+        ops_domain = str(route_link.ops_domain or route_metadata.get("ops_domain") or ops_domain)
 
     # Handle / commands
     if command == "/domain":
@@ -493,17 +782,19 @@ async def handle_inbound(db: AsyncSession, payload: Dict[str, Any]) -> None:
             valid = ", ".join(sorted(DOMAIN_ALIASES.keys()))
             response = f"Unknown domain '{arg}'. Valid options: {valid}"
         else:
-            # Update route link metadata with new domain
             ops_domain = new_domain
             try:
-                from sqlalchemy import update
-                from app.models.communication import CommunicationRouteLink
-                await db.execute(
-                    update(CommunicationRouteLink).where(
-                        CommunicationRouteLink.provider == provider,
-                        CommunicationRouteLink.business_profile_id == profile_uuid,
-                        CommunicationRouteLink.enabled.is_(True),
-                    ).values(ops_domain=new_domain)
+                route_link = await _ensure_scoped_route_link(
+                    db,
+                    provider=provider,
+                    business_profile_id=profile_uuid,
+                    account_id=account_id,
+                    peer_id=peer_id,
+                    thread_id=thread_id,
+                    resolved=resolved_route,
+                    route_link=route_link,
+                    ops_domain=new_domain,
+                    source="agent_ping_inbound_command",
                 )
                 await db.commit()
             except Exception as exc:
@@ -512,7 +803,7 @@ async def handle_inbound(db: AsyncSession, payload: Dict[str, Any]) -> None:
             response = f"Switched to {label} workspace. I'll now focus on {label.lower()} tasks and operations."
 
         client = AgentPingClient()
-        await client.send_message(session_key=session_key, text=response, attachments=[])
+        await client.send_message(session_key=session_key, text=response, attachments=[], **send_route)
         if not remaining_text:
             return
         text = remaining_text  # Process the rest of the message
@@ -521,10 +812,26 @@ async def handle_inbound(db: AsyncSession, payload: Dict[str, Any]) -> None:
         # Create a new session — update session_key with timestamp
         new_domain = DOMAIN_ALIASES.get((arg or "").lower().strip()) or ops_domain
         ops_domain = new_domain
+        try:
+            route_link = await _ensure_scoped_route_link(
+                db,
+                provider=provider,
+                business_profile_id=profile_uuid,
+                account_id=account_id,
+                peer_id=peer_id,
+                thread_id=thread_id,
+                resolved=resolved_route,
+                route_link=route_link,
+                ops_domain=new_domain,
+                source="agent_ping_inbound_command",
+            )
+            await db.commit()
+        except Exception as exc:
+            logger.warning("Failed to persist scoped route domain during /new: %s", exc)
         label = DOMAIN_LABELS.get(new_domain, new_domain)
         response = f"Started a new {label} session. What would you like to work on?"
         client = AgentPingClient()
-        await client.send_message(session_key=session_key, text=response, attachments=[])
+        await client.send_message(session_key=session_key, text=response, attachments=[], **send_route)
         # Close the old session and let the next message create a new one
         try:
             from sqlalchemy import select as _select
@@ -556,7 +863,7 @@ async def handle_inbound(db: AsyncSession, payload: Dict[str, Any]) -> None:
                 lines.append(f"{i}. {s['title']} — {s['id']}")
             response = "\n".join(lines)
         client = AgentPingClient()
-        await client.send_message(session_key=session_key, text=response, attachments=[])
+        await client.send_message(session_key=session_key, text=response, attachments=[], **send_route)
         return
 
     elif command == "/help":
@@ -569,21 +876,17 @@ async def handle_inbound(db: AsyncSession, payload: Dict[str, Any]) -> None:
             "Tip: Use ! prefix in Slack (/ is reserved for Slack commands)"
         )
         client = AgentPingClient()
-        await client.send_message(session_key=session_key, text=response, attachments=[])
+        await client.send_message(session_key=session_key, text=response, attachments=[], **send_route)
         return
 
-    # ── Fetch conversation history ───────────────────────────────────
-    history: List[Dict[str, str]] = []
-    try:
-        client = AgentPingClient()
-        messages = await client.get_messages(session_key)
-        for msg in reversed(messages[:10]):
-            role = "assistant" if msg.get("direction") == "outbound" else "user"
-            msg_content = msg.get("content") or ""
-            if msg_content:
-                history.append({"role": role, "content": msg_content})
-    except Exception as e:
-        logger.warning(f"Failed to fetch AgentPing history: {e}")
+    comm_chat = await _find_or_create_comm_session(
+        db,
+        session_key=session_key,
+        provider=provider,
+        business_profile_id=profile_uuid,
+        ops_domain=ops_domain,
+    )
+    history = await _load_recent_comm_history(db, comm_chat, session_key=session_key)
 
     # ── Chase session: receipt ingestion + LLM-driven conversation ────
     is_chase = session_key and session_key.startswith("chase:")
@@ -616,22 +919,22 @@ async def handle_inbound(db: AsyncSession, payload: Dict[str, Any]) -> None:
             "You are Stimulir's finance assistant in a Slack DM chase thread. "
             "You previously sent a chase message asking for a missing receipt/invoice. "
             "Respond naturally to the user's reply using the conversation history.\n\n"
+            f"{CHANNEL_RESPONSE_CONTRACTS.get(provider, '')}\n\n"
             f"{skill_block}"
         )
 
         llm = GrowthLLMClient()
         response = await llm.generate(prompt=chase_prompt, system_prompt=system_prompt)
-        content = response.get("content") if response.get("success") else "I ran into an error processing that."
-
-        # Reuse or create communication session
-        await _find_or_create_comm_session(
-            db, session_key=session_key, provider=provider,
-            business_profile_id=profile_uuid, ops_domain="finance_ops",
+        content = _sanitize_channel_response(
+            provider,
+            response.get("content") if response.get("success") else "I ran into an error processing that."
         )
 
         current_month_key = datetime.utcnow().strftime("%Y-%m")
         async with ChatTraceLogger(
             db,
+            existing_chat=comm_chat,
+            close_chat_on_complete=False,
             business_profile_id=profile_uuid,
             context_type="agent_ping_receipt" if task_ref else "agent_ping",
             business_operation_domain="finance_accounting",
@@ -658,17 +961,11 @@ async def handle_inbound(db: AsyncSession, payload: Dict[str, Any]) -> None:
         if content:
             reply_client = AgentPingClient()
             await reply_client.send_message(
-                session_key=session_key, text=content, attachments=[], reply_to=reply_to,
+                session_key=session_key, text=content, attachments=[], reply_to=reply_to, **send_route,
             )
         return
 
     # ── Default: domain-aware chat response ──────────────────────────
-
-    # Reuse or create communication session
-    await _find_or_create_comm_session(
-        db, session_key=session_key, provider=provider,
-        business_profile_id=profile_uuid, ops_domain=ops_domain,
-    )
 
     # Load domain-specific skill if relevant
     skill_block = ""
@@ -677,6 +974,7 @@ async def handle_inbound(db: AsyncSession, payload: Dict[str, Any]) -> None:
         matched_block, _ = await match_and_format_skill(
             user_message=text or "",
             domain=ops_domain,
+            response_surface=provider,
         )
         if matched_block:
             skill_block = matched_block
@@ -686,11 +984,20 @@ async def handle_inbound(db: AsyncSession, payload: Dict[str, Any]) -> None:
     prompt = _build_prompt(history, text, attachments)
 
     domain_system = DOMAIN_SYSTEM_PROMPTS.get(ops_domain, "You are Stimulir's assistant.")
-    system_prompt = f"{domain_system}\n\n{skill_block}" if skill_block else domain_system
+    channel_contract = CHANNEL_RESPONSE_CONTRACTS.get(provider, "")
+    prompt_parts = [domain_system]
+    if channel_contract:
+        prompt_parts.append(channel_contract)
+    if skill_block:
+        prompt_parts.append(skill_block)
+    system_prompt = "\n\n".join(part for part in prompt_parts if part)
 
     llm = GrowthLLMClient()
     response = await llm.generate(prompt=prompt, system_prompt=system_prompt)
-    content = response.get("content") if response.get("success") else "I ran into an error processing that."
+    content = _sanitize_channel_response(
+        provider,
+        response.get("content") if response.get("success") else "I ran into an error processing that."
+    )
 
     # Map ops_domain to business operation domain
     biz_op_domain = {
@@ -702,6 +1009,8 @@ async def handle_inbound(db: AsyncSession, payload: Dict[str, Any]) -> None:
     current_month_key = datetime.utcnow().strftime("%Y-%m")
     async with ChatTraceLogger(
         db,
+        existing_chat=comm_chat,
+        close_chat_on_complete=False,
         business_profile_id=profile_uuid,
         context_type="agent_ping",
         business_operation_domain=biz_op_domain,
@@ -716,4 +1025,4 @@ async def handle_inbound(db: AsyncSession, payload: Dict[str, Any]) -> None:
 
     if content:
         client = AgentPingClient()
-        await client.send_message(session_key=session_key, text=content, attachments=[])
+        await client.send_message(session_key=session_key, text=content, attachments=[], **send_route)

@@ -36,6 +36,7 @@ locals {
   execution_engine_accounting_url = "${local.execution_engine_internal_url}:8002"
   execution_engine_doccli_url     = "${local.execution_engine_internal_url}:8003"
   execution_engine_agent_ping_url = "${local.execution_engine_internal_url}:8091"
+  execution_engine_adapter_url    = "${local.execution_engine_internal_url}:8092"
   agent_auth_internal_url         = "http://stimulir-agent-auth-service.${local.service_discovery_namespace}:8888"
 
   repositories = [
@@ -89,6 +90,7 @@ locals {
     CHOREO_SERVER_URL                             = local.choreo_internal_url
     AGENT_PING_ENABLED                            = var.enable_agent_ping ? "true" : "false"
     AGENT_PING_SERVER_URL                         = local.execution_engine_agent_ping_url
+    AGENT_PING_ADAPTER_RUNTIME_URL                = local.execution_engine_adapter_url
     AGENT_PING_TOKEN                              = var.agent_ping_token
     BOOKKEEPER_ENABLED                            = var.enable_bookkeeper_worker ? "true" : "false"
     GROWTH_WORKER_ENABLED                         = var.enable_growth_worker ? "true" : "false"
@@ -237,31 +239,38 @@ locals {
           name  = "browser-executor"
           image = "${try(module.ecr.repository_urls["stimulir-agent-browser-service"], "")}:${var.image_tag}"
           environment = {
-            SERVICE_NAME                        = "execution-engine"
-            HEADLESS                            = "true"
-            ENABLE_WORKER_POOL                  = "true"
-            WORKER_POOL_MIN                     = "1"
-            WORKER_POOL_MAX                     = "10"
-            WORKER_IDLE_TIMEOUT                 = "300"
-            VNC_ENABLED                         = "false"
-            DEFAULT_AGENT_MODEL                 = "minimax-m2.1"
-            BOOKKEEPER_AGENT_1_MODEL            = "zai-org/GLM-5"
-            BOOKKEEPER_AGENT_2_MODEL            = "zai-org/GLM-5"
-            RUST_LOG                            = "info"
-            AGENT_PING_SQLITE_PATH              = "/tmp/agent-ping.sqlite"
-            AGENT_PING_DATABASE_URL             = "sqlite:///tmp/agent-ping.sqlite"
-            AGENT_PING_TOKEN                    = var.agent_ping_token
-            AGENT_PING_BACKEND_WEBHOOK_URL      = "${local.api_internal_url}/api/v1/agent-ping/inbound"
-            AGENT_PING_BACKEND_MEDIA_UPLOAD_URL = "${local.api_internal_url}/api/v1/agent-ping/media/upload"
-            AGENT_PING_BACKEND_TOKEN            = var.agent_ping_token
-            AGENT_MODEL_BASE_URL                = "${local.hybrie_internal_url}/v1"
+            SERVICE_NAME                                    = "execution-engine"
+            HEADLESS                                        = "true"
+            ENABLE_WORKER_POOL                              = "true"
+            WORKER_POOL_MIN                                 = "1"
+            WORKER_POOL_MAX                                 = "10"
+            WORKER_IDLE_TIMEOUT                             = "300"
+            VNC_ENABLED                                     = "false"
+            DEFAULT_AGENT_MODEL                             = "minimax-m2.1"
+            BOOKKEEPER_AGENT_1_MODEL                        = "zai-org/GLM-5"
+            BOOKKEEPER_AGENT_2_MODEL                        = "zai-org/GLM-5"
+            RUST_LOG                                        = "info"
+            AGENT_PING_TOKEN                                = var.agent_ping_token
+            AGENT_PING_BACKEND_WEBHOOK_URL                  = "${local.api_internal_url}/api/v1/agent-ping/inbound"
+            AGENT_PING_BACKEND_MEDIA_UPLOAD_URL             = "${local.api_internal_url}/api/v1/agent-ping/media/upload"
+            AGENT_PING_BACKEND_TOKEN                        = var.agent_ping_token
+            AGENT_MODEL_BASE_URL                            = "${local.hybrie_internal_url}/v1"
+            EXECUTION_ENGINE_ENABLE_CHAT_ADAPTER_RUNTIME    = "true"
+            EXECUTION_ENGINE_ENABLE_AWS_SECRET_HYDRATION    = "true"
+            EXECUTION_ENGINE_AWS_SECRETS_MANAGER_SECRET_IDS = try(module.secrets_manager.secret_arns["execution-engine/chat-adapters"], "")
+            CHAT_ADAPTER_HOST                               = local.execution_engine_internal_host
+            CHAT_ADAPTER_BIND_HOST                          = "0.0.0.0"
+            CHAT_ADAPTER_PORT                               = "8092"
+            CHAT_ADAPTER_PUBLIC_BASE_URL                    = local.execution_engine_adapter_url
           }
           secrets = {
             HYBRIE_API_KEY = "${try(module.secrets_manager.secret_arns["backend/hybrie"], "")}:HYBRIE_API_KEY::"
+            DATABASE_URL   = "${try(module.secrets_manager.secret_arns["backend/supabase"], "")}:DATABASE_URL::"
           }
           port_mappings = [
             { containerPort = 8888, protocol = "tcp" },
             { containerPort = 8091, protocol = "tcp" },
+            { containerPort = 8092, protocol = "tcp" },
           ]
         },
         {
@@ -828,6 +837,16 @@ resource "aws_security_group_rule" "ecs_to_ecs_agent_ping" {
   description              = "Allow ECS tasks to reach agent-ping (8091)"
   from_port                = 8091
   to_port                  = 8091
+  protocol                 = "tcp"
+  security_group_id        = module.ecs.service_security_group_id
+  source_security_group_id = module.ecs.service_security_group_id
+}
+
+resource "aws_security_group_rule" "ecs_to_ecs_chat_adapter" {
+  type                     = "ingress"
+  description              = "Allow ECS tasks to reach embedded chat adapter (8092)"
+  from_port                = 8092
+  to_port                  = 8092
   protocol                 = "tcp"
   security_group_id        = module.ecs.service_security_group_id
   source_security_group_id = module.ecs.service_security_group_id

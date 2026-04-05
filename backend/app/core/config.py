@@ -466,6 +466,7 @@ class Settings(BaseSettings):
     # ============================================
     AGENT_PING_ENABLED: bool = False
     AGENT_PING_SERVER_URL: str = "http://localhost:8091"
+    AGENT_PING_ADAPTER_RUNTIME_URL: str = ""
     AGENT_PING_TOKEN: str = ""
 
     # ============================================

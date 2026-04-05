@@ -383,6 +383,7 @@ async def upsert_communication_route_link(
     peer_id: str | None = None,
     thread_id: str | None = None,
     user_id: str | UUID | None = None,
+    ops_domain: str | None = None,
     agent_id: str | None = None,
     priority: int = 0,
     enabled: bool = True,
@@ -418,6 +419,7 @@ async def upsert_communication_route_link(
         db.add(row)
 
     row.user_id = user_uuid
+    row.ops_domain = str(ops_domain or "").strip() or row.ops_domain
     row.agent_id = str(agent_id or "").strip() or None
     row.priority = int(priority)
     row.enabled = bool(enabled)
