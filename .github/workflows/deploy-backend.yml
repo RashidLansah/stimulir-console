@@ -177,8 +177,26 @@ jobs:
           CHOREO_SOURCE_IMAGE="ghcr.io/tosi-n/choreo:0.1.2"
           CODE_RUNTIME_SOURCE_IMAGE="ghcr.io/tosi-n/code-runtime:${CODE_RUNTIME_RELEASE_VERSION:?}"
 
+          ensure_repository_exists() {
+            local service_name="$1"
+            local repo_name="$REPO_PREFIX/$service_name"
+            if aws ecr describe-repositories \
+              --repository-names "$repo_name" \
+              >/dev/null 2>&1; then
+              return 0
+            fi
+
+            echo "Creating missing ECR repository $repo_name"
+            aws ecr create-repository \
+              --repository-name "$repo_name" \
+              --image-tag-mutability IMMUTABLE \
+              --image-scanning-configuration scanOnPush=true \
+              >/dev/null
+          }
+
           image_tag_exists() {
             local service_name="$1"
+            ensure_repository_exists "$service_name"
             aws ecr describe-images \
               --repository-name "$REPO_PREFIX/$service_name" \
               --image-ids imageTag="$IMAGE_TAG" \
