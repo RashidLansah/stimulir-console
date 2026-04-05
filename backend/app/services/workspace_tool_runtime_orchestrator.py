@@ -1186,6 +1186,7 @@ class WorkspaceToolRuntimeOrchestrator:
             if text_content:
                 try:
                     import re as _re
+                    from app.services.capabilities_gateway import normalize_capability_key
                     # Look for {"tool_intents": [...]} in the text
                     json_match = _re.search(r'\{[^{}]*"tool_intents"\s*:\s*\[.*?\]\s*\}', text_content, _re.DOTALL)
                     if json_match:
@@ -1193,9 +1194,10 @@ class WorkspaceToolRuntimeOrchestrator:
                         raw_intents = parsed.get("tool_intents") or []
                         for idx, intent in enumerate(raw_intents):
                             if isinstance(intent, dict) and intent.get("tool"):
+                                raw_tool_name = str(intent["tool"]).strip()
                                 tool_calls.append({
                                     "id": f"call_{tool_turn_count}_{idx}",
-                                    "name": str(intent["tool"]).strip(),
+                                    "name": normalize_capability_key(raw_tool_name) or raw_tool_name,
                                     "arguments": intent.get("args") or {},
                                 })
                         # Strip the JSON block from visible text if tools were found
@@ -1724,6 +1726,7 @@ class WorkspaceToolRuntimeOrchestrator:
                                 execute_capability,
                                 get_capability_definition,
                                 CapabilityExecutionError,
+                                normalize_capability_key,
                             )
                             from app.services.chat_capability_manifest import build_capability_scope
                             from app.api.business_scope import BusinessScope, authorize_business_profile_access_or_superadmin
@@ -1752,7 +1755,8 @@ class WorkspaceToolRuntimeOrchestrator:
                             for _intent in _intents:
                                 if not isinstance(_intent, dict) or not _intent.get("tool"):
                                     continue
-                                _key = str(_intent["tool"]).strip()
+                                _raw_key = str(_intent["tool"]).strip()
+                                _key = normalize_capability_key(_raw_key) or _raw_key
                                 _args = _intent.get("args") or {}
                                 try:
                                     _defn = get_capability_definition(_key)
@@ -2448,6 +2452,7 @@ class WorkspaceToolRuntimeOrchestrator:
                                 CapabilityExecutionError,
                                 execute_capability,
                                 get_capability_definition,
+                                normalize_capability_key,
                             )
                             from app.services.chat_capability_manifest import build_capability_scope
 
@@ -2476,7 +2481,8 @@ class WorkspaceToolRuntimeOrchestrator:
                             for _intent in _intents:
                                 if not isinstance(_intent, dict) or not _intent.get("tool"):
                                     continue
-                                _key = str(_intent["tool"]).strip()
+                                _raw_key = str(_intent["tool"]).strip()
+                                _key = normalize_capability_key(_raw_key) or _raw_key
                                 _args = _intent.get("args") or {}
                                 try:
                                     get_capability_definition(_key)

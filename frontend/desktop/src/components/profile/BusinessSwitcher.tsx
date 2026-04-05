@@ -103,17 +103,6 @@ export function BusinessSwitcher({
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
-  if (loading && !activeProfile) {
-    return (
-      <div
-        className={cn(
-          'animate-pulse bg-secondary/50',
-          variant === 'header' ? 'h-11 w-56 rounded-xl' : 'h-10 w-48 rounded-lg'
-        )}
-      />
-    );
-  }
-
   const isHeader = variant === 'header';
   const headerStyles = HEADER_DENSITY_STYLES[density];
   const resolvedSubtitle = subtitle ?? activeProfile?.industry ?? 'Accounting';
@@ -150,6 +139,17 @@ export function BusinessSwitcher({
         };
       });
   }, [availableWorkspaceDomains, getWorkspace]);
+
+  if (loading && !activeProfile) {
+    return (
+      <div
+        className={cn(
+          'animate-pulse bg-secondary/50',
+          variant === 'header' ? 'h-11 w-56 rounded-xl' : 'h-10 w-48 rounded-lg'
+        )}
+      />
+    );
+  }
 
   const activeOp = (() => {
     const fromPath = location.pathname.match(/^\/(?:ops|mobile)\/(finance|engineering|growth)(?:\/|$)/)?.[1];

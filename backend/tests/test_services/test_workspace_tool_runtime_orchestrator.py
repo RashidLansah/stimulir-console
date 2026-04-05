@@ -399,6 +399,67 @@ async def test_stream_chat_turn_executes_query_tool_intent_from_stream(monkeypat
 
 
 @pytest.mark.asyncio
+async def test_stream_chat_turn_normalizes_misspelled_capability_name_from_stream(monkeypatch):
+    orchestrator = WorkspaceToolRuntimeOrchestrator()
+
+    async def fake_iter_direct_llm_events(*, prompt: str, system_prompt: str | None):
+        yield {
+            "type": "item.delta",
+            "data": {
+                "delta": "Checking engineering state.\n```json\n{\"tool_intents\":[{\"tool\":\"list_enginering_integrations\",\"operation\":\"query\",\"args\":{}}]}\n```"
+            },
+        }
+        yield {"type": "turn.ended", "data": {}}
+
+    execute_capability_mock = AsyncMock(
+        return_value=(
+            SimpleNamespace(id=str(uuid4())),
+            {"success": True, "data": {"integrations": [{"provider": "linear_mcp", "status": "connected"}]}},
+        )
+    )
+
+    monkeypatch.setattr(orchestrator, "_iter_direct_llm_events", fake_iter_direct_llm_events)
+    monkeypatch.setattr(
+        "app.api.business_scope.authorize_business_profile_access_or_superadmin",
+        AsyncMock(return_value=SimpleNamespace(id=str(uuid4()))),
+    )
+    monkeypatch.setattr(
+        "app.services.capabilities_gateway.execute_capability",
+        execute_capability_mock,
+    )
+
+    payloads: list[dict] = []
+    async for line in orchestrator.stream_chat_turn(
+        domain="engineering",
+        context={
+            "business_profile_id": str(uuid4()),
+            "_active_skill": {"skill_id": "engineering_integrations", "skill_name": "Engineering Integrations", "output_format": "tool_intents"},
+        },
+        messages=[{"role": "user", "content": "Is Linear connected?"}],
+        system_prompt=None,
+        db=AsyncMock(),
+        current_user={"id": str(uuid4())},
+        http_request=SimpleNamespace(),
+    ):
+        payloads.append(_parse_sse_line(line))
+
+    execute_kwargs = execute_capability_mock.await_args.kwargs
+    assert execute_kwargs["key"] == "list_engineering_integrations"
+    assert any(
+        p.get("type") == "tool_call_start" and p.get("tool_name") == "list_engineering_integrations"
+        for p in payloads
+    )
+    assert any(
+        p.get("type") == "tool_call_result" and p.get("tool_name") == "list_engineering_integrations"
+        for p in payloads
+    )
+    assert not any(
+        p.get("type") == "tool_call_error" and "Unknown capability" in str(p.get("error") or "")
+        for p in payloads
+    )
+
+
+@pytest.mark.asyncio
 async def test_stream_chat_turn_keeps_sandbox_error_in_force_mode(monkeypatch):
     orchestrator = WorkspaceToolRuntimeOrchestrator()
 
