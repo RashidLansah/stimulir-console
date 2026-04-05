@@ -225,11 +225,13 @@ locals {
       port          = 2468
       desired_count = var.code_runtime_desired_count
       environment = merge(local.runtime_env_base, {
-        APP_ROLE = "api"
+        APP_ROLE                           = "api"
+        STIMULIR_BACKEND_INTERNAL_BASE_URL = local.api_internal_url
       })
       secrets = {
         # Compatibility bridge: notification secret still stores the old key name.
-        CODE_RUNTIME_API_KEY = "${try(module.secrets_manager.secret_arns["backend/notification"], "")}:SANDBOX_AGENT_API_KEY::"
+        CODE_RUNTIME_API_KEY              = "${try(module.secrets_manager.secret_arns["backend/notification"], "")}:SANDBOX_AGENT_API_KEY::"
+        STIMULIR_BACKEND_INTERNAL_API_KEY = "${try(module.secrets_manager.secret_arns["backend/notification"], "")}:SANDBOX_AGENT_API_KEY::"
       }
     }
     "stimulir-execution-engine" = {
