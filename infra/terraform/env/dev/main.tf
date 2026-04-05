@@ -161,6 +161,8 @@ locals {
       secrets = {
         EXA_API_KEY       = "${try(module.secrets_manager.secret_arns["backend/growth"], "")}:EXA_API_KEY::"
         AUTUMN_SECRET_KEY = "${try(module.secrets_manager.secret_arns["backend/billing"], "")}:AUTUMN_SECRET_KEY::"
+        # Compatibility bridge: notification secret still stores the old key name.
+        CODE_RUNTIME_API_KEY = "${try(module.secrets_manager.secret_arns["backend/notification"], "")}:SANDBOX_AGENT_API_KEY::"
         # Engineering OAuth
         GITHUB_OAUTH_CLIENT_ID     = "${try(module.secrets_manager.secret_arns["backend/engineering"], "")}:GITHUB_OAUTH_CLIENT_ID::"
         GITHUB_OAUTH_CLIENT_SECRET = "${try(module.secrets_manager.secret_arns["backend/engineering"], "")}:GITHUB_OAUTH_CLIENT_SECRET::"
@@ -226,7 +228,8 @@ locals {
         APP_ROLE = "api"
       })
       secrets = {
-        CODE_RUNTIME_API_KEY = "${try(module.secrets_manager.secret_arns["backend/notification"], "")}:CODE_RUNTIME_API_KEY::"
+        # Compatibility bridge: notification secret still stores the old key name.
+        CODE_RUNTIME_API_KEY = "${try(module.secrets_manager.secret_arns["backend/notification"], "")}:SANDBOX_AGENT_API_KEY::"
       }
     }
     "stimulir-execution-engine" = {

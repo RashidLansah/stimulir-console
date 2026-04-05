@@ -158,6 +158,8 @@ locals {
       })
       secrets = {
         EXA_API_KEY = "${try(module.secrets_manager.secret_arns["backend/growth"], "")}:EXA_API_KEY::"
+        # Compatibility bridge: notification secret still stores the old key name.
+        CODE_RUNTIME_API_KEY = "${try(module.secrets_manager.secret_arns["backend/notification"], "")}:SANDBOX_AGENT_API_KEY::"
       }
     }
     "stimulir-worker-research" = {
@@ -210,7 +212,8 @@ locals {
         APP_ROLE = "api"
       })
       secrets = {
-        CODE_RUNTIME_API_KEY = "${try(module.secrets_manager.secret_arns["backend/notification"], "")}:CODE_RUNTIME_API_KEY::"
+        # Compatibility bridge: notification secret still stores the old key name.
+        CODE_RUNTIME_API_KEY = "${try(module.secrets_manager.secret_arns["backend/notification"], "")}:SANDBOX_AGENT_API_KEY::"
       }
     }
     "stimulir-execution-engine" = {
