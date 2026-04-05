@@ -263,6 +263,9 @@ export const PROVIDER_ICONS: Record<string, string> = {
   stripe: '/assets/integrations/stripe.svg',
   gmail: '/assets/integrations/gmail.svg',
   outlook: '/assets/integrations/outlook.svg',
+  github_mcp: '/assets/integrations/github.svg',
+  linear_mcp: '/assets/integrations/linear.svg',
+  notion_mcp: '/assets/integrations/notion.svg',
 };
 
 // Status display helpers
