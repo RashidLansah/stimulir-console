@@ -33,6 +33,7 @@ import {
   readOAuthEvent,
 } from '@/lib/integrations/oauth-events';
 import { storeReturnTo } from '@/lib/navigation/continuity';
+import apiClient from '@/lib/api/client';
 
 export type SetupFlowState = {
   status: 'draft' | 'ready';
@@ -732,13 +733,23 @@ export function SetupFlowCards({
         stimulir_setup_version: 'chat-first-v1',
         stimulir_onboarding_stage: 'ready',
       });
+      if (profile?.id) {
+        try {
+          await apiClient.post(`/api/v1/business-profiles/${profile.id}/onboarding-complete`, {
+            source: 'chat_first_onboarding',
+            default_ops_domain: defaultDomain,
+          });
+        } catch (error) {
+          console.warn('Failed to record onboarding completion:', error);
+        }
+      }
       await onEnterWorkspace(defaultDomain);
     } catch (error: any) {
       addToast(error?.message || 'Failed to enter workspace.', 'error');
     } finally {
       setEnteringWorkspace(false);
     }
-  }, [addToast, defaultDomain, onEnterWorkspace, setupReady, updateUserMetadata]);
+  }, [addToast, defaultDomain, onEnterWorkspace, profile?.id, setupReady, updateUserMetadata]);
 
   return (
     <div className="mx-auto w-full max-w-3xl px-6 pb-3 pt-4">

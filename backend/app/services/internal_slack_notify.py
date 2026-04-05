@@ -100,7 +100,7 @@ async def notify_new_business_onboarded(
     business_id: str,
     industry: str | None = None,
     job_role: str | None = None,
-    source: str = "admin_console",
+    source: str = "chat_first_onboarding",
 ) -> bool:
     """Notify #customer-success when a new business + owner is onboarded."""
     name = user_name or user_email or "Unknown"
