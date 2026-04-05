@@ -1242,7 +1242,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
     setIsLoading(true);
     setError(null);
 
-    // In simple mode, create a local session and persist to localStorage
+    // In simple mode, create a stable external session key and persist to localStorage
     if (useSimpleMode) {
       const sessionId = createSimpleSessionKey();
       const now = new Date().toISOString();
@@ -1418,11 +1418,11 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
       }
     }
 
-      try {
-        const loadedSession = await chatSessionsApi.getByKey(sessionId);
-        const hydratedMessages = (loadedSession.messages || []).map((message) => hydrateMessageTranscript(message));
-        const hydratedSession: ChatSession = {
-          ...loadedSession,
+    try {
+      const loadedSession = await chatSessionsApi.getByKey(sessionId);
+      const hydratedMessages = (loadedSession.messages || []).map((message) => hydrateMessageTranscript(message));
+      const hydratedSession: ChatSession = {
+        ...loadedSession,
         messages: hydratedMessages,
       };
       sessionRef.current = hydratedSession;
