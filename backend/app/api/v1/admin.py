@@ -1621,21 +1621,6 @@ async def _apply_signup_approval(
     except Exception:
         logger.debug("PostHog capture failed in _apply_signup_approval", exc_info=True)
 
-    # Notify #customer-success in Stimulir Slack
-    try:
-        from app.services.internal_slack_notify import notify_new_business_onboarded
-        await notify_new_business_onboarded(
-            user_email=getattr(user, "email", None),
-            user_name=getattr(user, "full_name", None),
-            business_name=profile_name,
-            business_id=str(profile.id),
-            industry=getattr(user, "signup_industry", None),
-            job_role=getattr(user, "signup_job_role", None),
-            source=source,
-        )
-    except Exception:
-        logger.debug("Internal Slack notification failed in _apply_signup_approval", exc_info=True)
-
     return {
         "status": "approved",
         "user_id": str(user.id),

@@ -324,6 +324,29 @@ jobs:
           require_secret_version "${REPO_PREFIX}/backend/notification"
           require_secret_version "${REPO_PREFIX}/execution-engine/chat-adapters"
 
+          require_any_secret_key() {
+            local secret_name="$1"
+            shift
+            local key_name
+            for key_name in "$@"; do
+              if aws secretsmanager get-secret-value \
+                --region "${AWS_REGION}" \
+                --secret-id "${secret_name}" \
+                --query 'SecretString' \
+                --output text | jq -e --arg key_name "${key_name}" '
+                  (if type == "string" then (try fromjson catch .) else . end) as $secret
+                  | ($secret | type) == "object"
+                  | if . then $secret else empty end
+                  | has($key_name)
+                ' >/dev/null; then
+                echo "OK: ${secret_name} contains ${key_name}"
+                return 0
+              fi
+            done
+            echo "Missing required key(s) $* in secret: ${secret_name}"
+            exit 1
+          }
+
           require_secret_key() {
             local secret_name="$1"
             local key_name="$2"
@@ -348,6 +371,7 @@ jobs:
           require_secret_key "${CHAT_ADAPTERS_SECRET}" "SLACK_CLIENT_SECRET"
           require_secret_key "${CHAT_ADAPTERS_SECRET}" "SLACK_SIGNING_SECRET"
           require_secret_key "${CHAT_ADAPTERS_SECRET}" "SLACK_BOT_TOKEN"
+          require_any_secret_key "${REPO_PREFIX}/backend/notification" "CODE_RUNTIME_API_KEY" "SANDBOX_AGENT_API_KEY"
 
       - name: Roll ECS services to immutable image tag
         run: |

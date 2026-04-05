@@ -231,6 +231,8 @@ locals {
           secrets = {
             EXA_API_KEY       = "${try(module.secrets_manager.secret_arns["backend/growth"], "")}:EXA_API_KEY::"
             AUTUMN_SECRET_KEY = "${try(module.secrets_manager.secret_arns["backend/billing"], "")}:AUTUMN_SECRET_KEY::"
+            # Compatibility bridge: notification secret still stores the old key name.
+            CODE_RUNTIME_API_KEY = "${try(module.secrets_manager.secret_arns["backend/notification"], "")}:SANDBOX_AGENT_API_KEY::"
             # Engineering OAuth
             GITHUB_OAUTH_CLIENT_ID     = "${try(module.secrets_manager.secret_arns["backend/engineering"], "")}:GITHUB_OAUTH_CLIENT_ID::"
             GITHUB_OAUTH_CLIENT_SECRET = "${try(module.secrets_manager.secret_arns["backend/engineering"], "")}:GITHUB_OAUTH_CLIENT_SECRET::"
@@ -282,10 +284,16 @@ locals {
       port          = 2468
       desired_count = var.code_runtime_desired_count
       environment = merge(local.runtime_env_base, {
-        APP_ROLE = "api"
+        APP_ROLE                           = "api"
+        CODING_RUNTIME_MODEL               = "moonshotai/Kimi-K2.5"
+        OPENAI_BASE_URL                    = "${local.hybrie_internal_url}/v1"
+        STIMULIR_BACKEND_INTERNAL_BASE_URL = local.api_internal_url
       })
       secrets = {
-        CODE_RUNTIME_API_KEY = "${try(module.secrets_manager.secret_arns["backend/notification"], "")}:CODE_RUNTIME_API_KEY::"
+        # Compatibility bridge: notification secret still stores the old key name.
+        CODE_RUNTIME_API_KEY              = "${try(module.secrets_manager.secret_arns["backend/notification"], "")}:SANDBOX_AGENT_API_KEY::"
+        OPENAI_API_KEY                    = "${try(module.secrets_manager.secret_arns["backend/hybrie"], "")}:HYBRIE_API_KEY::"
+        STIMULIR_BACKEND_INTERNAL_API_KEY = "${try(module.secrets_manager.secret_arns["backend/notification"], "")}:SANDBOX_AGENT_API_KEY::"
       }
       autoscaling = {
         min_capacity       = 1

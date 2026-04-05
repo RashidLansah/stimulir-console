@@ -4,7 +4,10 @@ from unittest.mock import AsyncMock
 import pytest
 
 from app.api.v1.finance_chat import _build_finance_assembled_prompt
-from app.api.v1.engineering_chat import _build_engineering_assembled_prompt
+from app.api.v1.engineering_chat import (
+    _build_engineering_assembled_prompt,
+    _build_forced_engineering_tool_intent_instruction,
+)
 from app.services.persona_router import PersonaSelection
 
 
@@ -324,3 +327,25 @@ async def test_engineering_prompt_assembly_fails_fast_when_assembly_is_empty(mon
                 selection_reason="reason",
             ),
         )
+
+
+def test_engineering_forced_tool_intent_instruction_targets_linear_integration_queries():
+    instruction = _build_forced_engineering_tool_intent_instruction("what of linear integration")
+
+    assert instruction is not None
+    assert "list_engineering_integrations" in instruction
+    assert '"provider": "linear_mcp"' in instruction
+
+
+def test_engineering_forced_tool_intent_instruction_targets_linear_issue_queries():
+    instruction = _build_forced_engineering_tool_intent_instruction("show me the linear backlog")
+
+    assert instruction is not None
+    assert "list_linear_issues" in instruction
+
+
+def test_engineering_forced_tool_intent_instruction_targets_github_pr_queries():
+    instruction = _build_forced_engineering_tool_intent_instruction("what github prs need review")
+
+    assert instruction is not None
+    assert "list_pull_requests" in instruction

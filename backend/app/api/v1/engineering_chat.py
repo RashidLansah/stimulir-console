@@ -92,6 +92,53 @@ _WORKSPACE_QUERY_STOPWORDS = {
     "ticket",
 }
 
+_ENGINEERING_PROVIDER_HINTS: tuple[tuple[str, str], ...] = (
+    ("github", "github_mcp"),
+    ("linear", "linear_mcp"),
+    ("notion", "notion_mcp"),
+)
+
+_ENGINEERING_INTEGRATION_STATUS_TERMS: tuple[str, ...] = (
+    "integration",
+    "integrations",
+    "connected",
+    "connect",
+    "connection",
+    "configured",
+    "status",
+    "oauth",
+    "auth",
+    "setup",
+    "set up",
+    "installed",
+    "available",
+)
+
+_ENGINEERING_LINEAR_ISSUE_TERMS: tuple[str, ...] = (
+    "issue",
+    "issues",
+    "backlog",
+    "ticket",
+    "tickets",
+    "triage",
+    "sprint",
+    "project",
+    "assignee",
+)
+
+_ENGINEERING_GITHUB_PR_TERMS: tuple[str, ...] = (
+    "pr",
+    "prs",
+    "pull request",
+    "pull requests",
+    "review",
+    "reviews",
+    "repo",
+    "repos",
+    "branch",
+    "branches",
+)
+
 
 class ChatMessage(BaseModel):
     role: str
@@ -178,6 +225,64 @@ def _build_sse_error_payload(
 
 def _clean_text(value: str) -> str:
     return (value or "").strip()
+
+
+def _extract_engineering_provider_hint(user_message: str) -> Optional[str]:
+    text = _clean_text(user_message).lower()
+    if not text:
+        return None
+    for needle, provider in _ENGINEERING_PROVIDER_HINTS:
+        if needle in text:
+            return provider
+    return None
+
+
+def _build_forced_engineering_tool_intent_instruction(user_message: str) -> Optional[str]:
+    text = _clean_text(user_message).lower()
+    if not text:
+        return None
+
+    provider = _extract_engineering_provider_hint(text)
+    if not provider:
+        return None
+
+    tool: str | None = None
+    args: dict[str, Any] = {}
+
+    if provider == "linear_mcp" and any(term in text for term in _ENGINEERING_LINEAR_ISSUE_TERMS):
+        tool = "list_linear_issues"
+    elif provider == "github_mcp" and any(term in text for term in _ENGINEERING_GITHUB_PR_TERMS):
+        tool = "list_pull_requests"
+    elif any(term in text for term in _ENGINEERING_INTEGRATION_STATUS_TERMS) or text.startswith("what about") or text.startswith("what of"):
+        tool = "list_engineering_integrations"
+        args = {"provider": provider}
+
+    if not tool:
+        return None
+
+    example_block = json.dumps(
+        {
+            "tool_intents": [
+                {
+                    "tool": tool,
+                    "operation": "query",
+                    "args": args,
+                }
+            ]
+        },
+        ensure_ascii=True,
+    )
+
+    return (
+        "\n\n<forced_tool_intent_instruction>\n"
+        "IMPORTANT: This engineering chat request needs live capability data. "
+        "You MUST output a valid JSON tool_intents block instead of prose-only 'checking' language.\n"
+        f"Use capability `{tool}`"
+        f"{' with args ' + json.dumps(args, ensure_ascii=True) if args else ''}.\n"
+        "Write a brief confirmation sentence, then output the JSON block exactly in this shape:\n"
+        f"{example_block}\n"
+        "</forced_tool_intent_instruction>"
+    )
 
 
 def redact_reasoning_text(value: str) -> str:
@@ -1313,6 +1418,10 @@ async def engineering_chat_stream(
                 _stream_context["_skill_execution_id"] = str(_skill_exec.id)
             except Exception as _rec_exc:
                 logger.debug("Skill execution recording failed: %s", _rec_exc)
+        elif not workspace_mode:
+            _forced_instruction = _build_forced_engineering_tool_intent_instruction(last_user_message)
+            if _forced_instruction:
+                assembled_system += _forced_instruction
     except Exception as _skill_exc:
         logger.debug("Skill matching failed: %s", _skill_exc)
 
@@ -1514,6 +1623,10 @@ async def _engineering_chat_stream_impl(
             logger.info("[skill] Matched: %s for message: %s",
                         _active_skill_meta.get("skill_id") if _active_skill_meta else "?",
                         last_user_message[:60])
+        elif not workspace_mode:
+            _forced_instruction = _build_forced_engineering_tool_intent_instruction(last_user_message)
+            if _forced_instruction:
+                assembled_system += _forced_instruction
     except Exception as _skill_exc:
         logger.debug("Skill matching failed: %s", _skill_exc)
 

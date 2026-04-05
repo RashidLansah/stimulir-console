@@ -27,6 +27,7 @@ from app.services.autumn_customer_provisioning import (
     is_autumn_not_configured_error,
 )
 from app.services.posthog_client import get_posthog_client, identify_context, new_context
+from app.services.internal_slack_notify import notify_new_business_onboarded
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -443,6 +444,17 @@ class LearnFromVerificationRequest(BaseModel):
     context_provided: Optional[dict] = None  # Additional context the user provided
 
 
+class OnboardingCompleteRequest(BaseModel):
+    source: Optional[str] = "chat_first_onboarding"
+    default_ops_domain: Optional[str] = None
+
+
+class OnboardingCompleteResponse(BaseModel):
+    status: str
+    business_profile_id: str
+    notified: bool
+
+
 # Routes
 @router.post("/", response_model=BusinessProfileOut)
 async def create_business_profile(
@@ -607,6 +619,100 @@ async def update_business_profile(
     await db.commit()
     await db.refresh(db_profile)
     return _serialize_business_profile(db_profile)
+
+
+@router.post("/{profile_id}/onboarding-complete", response_model=OnboardingCompleteResponse)
+async def record_onboarding_complete(
+    profile_id: str,
+    payload: OnboardingCompleteRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+):
+    """Record real onboarding completion and notify internal Slack once."""
+    profile_uuid = uuid.UUID(profile_id)
+    db_profile, role = await _get_member_profile_or_403(profile_uuid, current_user, db)
+    _require_role(role, [UserRole.OWNER.value, UserRole.ACCOUNTANT.value])
+
+    metadata = dict(db_profile.metadata_ or {})
+    if metadata.get("setup_draft") is True or str(metadata.get("onboarding_status") or "").strip().lower() == "draft":
+        return {
+            "status": "not_ready",
+            "business_profile_id": str(db_profile.id),
+            "notified": False,
+        }
+
+    source = str(payload.source or "chat_first_onboarding").strip() or "chat_first_onboarding"
+    default_ops_domain = str(payload.default_ops_domain or "").strip() or None
+    now_iso = datetime.utcnow().isoformat()
+    metadata_changed = False
+
+    if not str(metadata.get("stimulir_onboarding_completed_at") or "").strip():
+        metadata["stimulir_onboarding_completed_at"] = now_iso
+        metadata_changed = True
+    if not str(metadata.get("stimulir_onboarding_completion_source") or "").strip():
+        metadata["stimulir_onboarding_completion_source"] = source
+        metadata_changed = True
+    if default_ops_domain and not str(metadata.get("stimulir_onboarding_default_ops_domain") or "").strip():
+        metadata["stimulir_onboarding_default_ops_domain"] = default_ops_domain
+        metadata_changed = True
+
+    if str(metadata.get("customer_success_onboarded_notified_at") or "").strip():
+        if metadata_changed:
+            db_profile.metadata_ = metadata
+            db_profile.version += 0.1
+            await db.commit()
+            await db.refresh(db_profile)
+        return {
+            "status": "already_notified",
+            "business_profile_id": str(db_profile.id),
+            "notified": False,
+        }
+
+    user_email = str(current_user.get("email") or "").strip() or None
+    metadata_claims = current_user.get("metadata") if isinstance(current_user.get("metadata"), dict) else {}
+    user_name = str(metadata_claims.get("full_name") or metadata_claims.get("name") or "").strip() or None
+    user_role = str(metadata_claims.get("signup_job_role") or "").strip() or None
+    if not user_name or not user_role:
+        local_user_id = await _resolve_current_user_id(current_user, db)
+        local_user_result = await db.execute(select(User).where(User.id == local_user_id))
+        local_user = local_user_result.scalar_one_or_none()
+        if local_user is not None:
+            user_name = user_name or (str(local_user.full_name or "").strip() or None)
+            user_role = user_role or (str(local_user.signup_job_role or "").strip() or None)
+            user_email = user_email or (str(local_user.email or "").strip() or None)
+
+    notified = False
+    try:
+        notified = await notify_new_business_onboarded(
+            user_email=user_email,
+            user_name=user_name,
+            business_name=db_profile.name,
+            business_id=str(db_profile.id),
+            industry=db_profile.industry,
+            job_role=user_role,
+            source=source,
+        )
+    except Exception:
+        logger.debug("Internal Slack notification failed in record_onboarding_complete", exc_info=True)
+
+    if notified:
+        metadata["customer_success_onboarded_notified_at"] = now_iso
+        metadata["customer_success_onboarded_source"] = source
+        if default_ops_domain:
+            metadata["customer_success_onboarded_default_ops_domain"] = default_ops_domain
+        metadata_changed = True
+
+    if metadata_changed:
+        db_profile.metadata_ = metadata
+        db_profile.version += 0.1
+        await db.commit()
+        await db.refresh(db_profile)
+
+    return {
+        "status": "notified" if notified else "recorded",
+        "business_profile_id": str(db_profile.id),
+        "notified": notified,
+    }
 
 @router.delete("/{profile_id}")
 async def delete_business_profile(
