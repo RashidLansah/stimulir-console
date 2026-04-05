@@ -259,6 +259,18 @@ def test_result_has_pending_cards_treats_awaiting_external_as_pending():
     ) is True
 
 
+def test_get_capability_definition_normalizes_common_engineering_integration_typo():
+    definition = cg.get_capability_definition("list_enginering_integrations")
+
+    assert definition.key == "list_engineering_integrations"
+
+
+def test_get_capability_definition_normalizes_capability_separators():
+    definition = cg.get_capability_definition(" list-engineering-integrations ")
+
+    assert definition.key == "list_engineering_integrations"
+
+
 @pytest.mark.asyncio
 async def test_handle_set_onboarding_goal_returns_ext_app_card(monkeypatch):
     invocation_id = uuid4()

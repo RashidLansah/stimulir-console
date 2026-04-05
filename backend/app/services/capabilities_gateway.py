@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import secrets
 import urllib.parse
 from dataclasses import dataclass
@@ -1549,8 +1550,26 @@ CAPABILITY_REGISTRY: dict[str, CapabilityDefinition] = {
 }
 
 
+_CAPABILITY_KEY_SEPARATOR_RE = re.compile(r"[\s\-]+")
+
+CAPABILITY_KEY_ALIASES: dict[str, str] = {
+    # Common LLM misspelling observed in direct engineering chat.
+    "list_enginering_integrations": "list_engineering_integrations",
+}
+
+
+def normalize_capability_key(key: str) -> str:
+    raw_key = str(key or "").strip().lower()
+    if not raw_key:
+        return ""
+    canonical_key = _CAPABILITY_KEY_SEPARATOR_RE.sub("_", raw_key)
+    canonical_key = re.sub(r"_+", "_", canonical_key).strip("_")
+    canonical_key = CAPABILITY_KEY_ALIASES.get(canonical_key, canonical_key)
+    return canonical_key
+
+
 def get_capability_definition(key: str) -> CapabilityDefinition:
-    definition = CAPABILITY_REGISTRY.get(str(key or "").strip())
+    definition = CAPABILITY_REGISTRY.get(normalize_capability_key(key))
     if definition is None:
         raise CapabilityExecutionError(f"Unknown capability: {key}", status_code=404)
     return definition
