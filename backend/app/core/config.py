@@ -151,6 +151,13 @@ class Settings(BaseSettings):
     LLM_RUNTIME_ADAPTER: str = "inference_router"
     # Keep Vercel bridge mapping available for stream normalization/debug.
     LLM_RUNTIME_VERCEL_BRIDGE_ENABLED: bool = True
+    # Adaptive execution uses tenant-scoped D2L adapters on the local HybrIE runtime.
+    # This remains opt-in until activation policies/manifests are populated.
+    ADAPTIVE_EXECUTION_ENABLED: bool = False
+    ADAPTIVE_EXECUTION_BASE_MODEL_ID: str = "Qwen/Qwen3-4B-Instruct-2507"
+    ADAPTIVE_EXECUTION_RUNTIME_MODE: str = "local_gpu"
+    ADAPTIVE_EXECUTION_AUTO_SELECT_SKILL_ADAPTERS: bool = True
+    ADAPTIVE_EXECUTION_AUTO_SELECT_BUSINESS_PATTERNS: bool = True
 
     # ============================================
     # Browser-Use / noVNC Configuration

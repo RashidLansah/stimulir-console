@@ -68,6 +68,28 @@ from app.models.platform_access import PlatformAIAccessSetting
 from app.models.capability_invocation import CapabilityInvocation
 from app.models.scheduled_chat import ScheduledChat
 from app.models.skill_execution import SkillExecution
+from app.models.adaptive_execution import (
+    AdapterGenerationJob,
+    AdapterGenerationJobStatus,
+    AdapterManifest,
+    AdapterManifestStatus,
+    AdapterSourceLink,
+    AdapterValidation,
+    AdapterValidationKind,
+    AdapterValidationStatus,
+    InternalizationPack,
+    InternalizationPackScopeType,
+    InternalizationPackSourceKind,
+    InternalizationPackStatus,
+    RuntimeActivation,
+    RuntimeActivationPolicy,
+    RuntimeActivationPolicyStatus,
+    RuntimeActivationSelectionMode,
+    RuntimeActivationStatus,
+    RuntimeMode,
+    SkillOverlay,
+    SkillOverlayStatus,
+)
 from app.models.daily_memory import (
     BusinessPattern,
     DailyNote,

@@ -85,6 +85,9 @@ class GrowthLLMClient:
         temperature: float = 0.7,
         max_tokens: Optional[int] = DEFAULT_MAX_OUTPUT_TOKENS,
         response_format: Optional[str] = None,  # "json" for JSON mode
+        *,
+        model: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         Generate content using the LLM.
@@ -112,11 +115,12 @@ class GrowthLLMClient:
             RuntimeCompletionRequest(
                 prompt=prompt,
                 system_prompt=system_prompt,
-                model=self.model,
+                model=model or self.model,
                 provider_hint=self.provider_hint,
                 max_tokens=max_tokens,
                 temperature=temperature,
                 response_format=response_format,
+                metadata=metadata or {},
             )
         )
 
@@ -151,6 +155,8 @@ class GrowthLLMClient:
         temperature: float = 0.7,
         max_tokens: int = 4096,
         response_format: Optional[str] = None,
+        *,
+        metadata: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Alias kept for backward compatibility; delegates to analyze_image."""
         if not image_payload:
@@ -168,6 +174,7 @@ class GrowthLLMClient:
             image_base64=image_base64,
             temperature=temperature,
             max_tokens=max_tokens,
+            metadata=metadata,
         )
 
 
@@ -179,6 +186,7 @@ class GrowthLLMClient:
         system_prompt: Optional[str] = None,
         temperature: float = 0.7,
         max_tokens: int = 4096,
+        metadata: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         Analyze an image using the vision model (Qwen2.5-VL).
@@ -245,6 +253,7 @@ class GrowthLLMClient:
             max_tokens=max_tokens,
             temperature=temperature,
             features=["vision"],
+            metadata=metadata or {},
         )
 
         response = await self._router.chat(request)
@@ -273,6 +282,9 @@ class GrowthLLMClient:
         system_prompt: Optional[str] = None,
         temperature: float = 0.7,
         max_tokens: Optional[int] = DEFAULT_MAX_OUTPUT_TOKENS,
+        *,
+        model: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
     ):
         """
         Generate content using the LLM with streaming.
@@ -301,10 +313,11 @@ class GrowthLLMClient:
         request = RuntimeStreamRequest(
             prompt=prompt,
             system_prompt=system_prompt,
-            model=self.model,
+            model=model or self.model,
             provider_hint=self.provider_hint,
             max_tokens=max_tokens,
             temperature=temperature,
+            metadata=metadata or {},
         )
 
         async for event in self._runtime.stream(request):

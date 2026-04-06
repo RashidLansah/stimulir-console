@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Optional
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
 from app.services.prompt_manager import PromptManager
 from app.services.context_studio_prompts import _render_template
 from app.services.memory_query_service import MemoryQueryService
@@ -435,6 +436,10 @@ class PromptAssembly:
         ctx = dict(runtime_context or {})
         if domain != "finance_ops":
             return ctx
+        if bool(getattr(settings, "ADAPTIVE_EXECUTION_ENABLED", False)):
+            return ctx
+        if self._is_adaptive_execution_context(ctx):
+            return ctx
         business_profile_id = str(ctx.get("business_profile_id") or "").strip()
         if not business_profile_id:
             return ctx
@@ -444,6 +449,37 @@ class PromptAssembly:
         if finance_memory_context:
             ctx.update(finance_memory_context)
         return ctx
+
+    @staticmethod
+    def _is_adaptive_execution_context(runtime_context: Optional[Dict[str, Any]]) -> bool:
+        ctx = runtime_context or {}
+        if not ctx:
+            return False
+        adaptive_metadata = ctx.get("_adaptive_execution")
+        if isinstance(adaptive_metadata, dict):
+            return True
+        for key in ("adaptive_execution", "no_fallback", "strict_no_fallback", "fail_closed"):
+            value = ctx.get(key)
+            if isinstance(value, bool):
+                if value:
+                    return True
+            elif str(value or "").strip().lower() in {"1", "true", "yes", "on"}:
+                return True
+        if str(ctx.get("runtime_mode") or "").strip().lower() == "local_gpu":
+            return True
+        if any(
+            str(ctx.get(key) or "").strip()
+            for key in (
+                "adapter_id",
+                "adapter_manifest_id",
+                "activation_policy_id",
+                "internalization_pack_id",
+                "scope_type",
+                "scope_key",
+            )
+        ):
+            return True
+        return False
 
     @staticmethod
     def _render_runtime_context(
