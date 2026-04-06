@@ -225,14 +225,6 @@ AI_WORKER_DEFAULTS: Dict[str, Dict[str, Any]] = {
 
 AI_FEATURE_DEFAULTS: Dict[str, Dict[str, Any]] = {
     "workspace_audit": {"label": "Workspace Audit", "enabled": True, "is_preview": False, "superadmin_only": False},
-    "knowledge_memory": {
-        "label": "Memory",
-        "workspace": "finance",
-        "enabled": True,
-        "is_preview": False,
-        "superadmin_only": False,
-        "business_admin_toggleable": False,
-    },
     "quick_validation": {
         "label": "Quick Validation",
         "enabled": False,

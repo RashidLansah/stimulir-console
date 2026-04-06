@@ -124,7 +124,6 @@ def _ensure_shared_choreo_functions_loaded() -> None:
     if getattr(settings, "ENGINEERING_OPS_ENABLED", False):
         try:
             from app.services import engineering_choreo_worker  # noqa: F401
-            from app.services import engineering_memory_scheduler  # noqa: F401
         except Exception as e:
             logger.warning("Failed to import engineering choreo function modules: %s", e)
 
@@ -145,8 +144,6 @@ def _ensure_shared_choreo_functions_loaded() -> None:
     if not getattr(settings, "BOOKKEEPER_ENABLED", False):
         return
     try:
-        from app.services import finance_memory_scheduler  # noqa: F401
-        from app.services import memory_projection_dispatcher  # noqa: F401
         from app.services import accounting_publish_worker  # noqa: F401
         from app.services import bookkeeper_worker  # noqa: F401
     except Exception as e:

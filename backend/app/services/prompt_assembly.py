@@ -16,10 +16,8 @@ from typing import Any, Dict, List, Optional
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import settings
 from app.services.prompt_manager import PromptManager
 from app.services.context_studio_prompts import _render_template
-from app.services.memory_query_service import MemoryQueryService
 
 logger = logging.getLogger(__name__)
 
@@ -428,27 +426,13 @@ class PromptAssembly:
             return None
         return mode, content
 
-    async def _augment_runtime_context_with_finance_memory(
+    async def _finalize_runtime_context(
         self,
         domain: str,
         runtime_context: Optional[Dict[str, Any]],
     ) -> Dict[str, Any]:
-        ctx = dict(runtime_context or {})
-        if domain != "finance_ops":
-            return ctx
-        if bool(getattr(settings, "ADAPTIVE_EXECUTION_ENABLED", False)):
-            return ctx
-        if self._is_adaptive_execution_context(ctx):
-            return ctx
-        business_profile_id = str(ctx.get("business_profile_id") or "").strip()
-        if not business_profile_id:
-            return ctx
-        finance_memory_context = await MemoryQueryService().get_finance_prompt_context(
-            business_profile_id=business_profile_id,
-        )
-        if finance_memory_context:
-            ctx.update(finance_memory_context)
-        return ctx
+        _ = domain
+        return dict(runtime_context or {})
 
     @staticmethod
     def _is_adaptive_execution_context(runtime_context: Optional[Dict[str, Any]]) -> bool:
@@ -546,7 +530,7 @@ class PromptAssembly:
         """
         vars_ = dict(variables or {})
         parts: List[str] = []
-        runtime_ctx = await self._augment_runtime_context_with_finance_memory(domain, runtime_context)
+        runtime_ctx = await self._finalize_runtime_context(domain, runtime_context)
 
         # ── 1. Load core blocks ───────────────────────────────────────────
         loaded_blocks: Dict[str, str] = {}
@@ -658,7 +642,7 @@ class PromptAssembly:
         """
         vars_ = dict(variables or {})
         parts: List[str] = []
-        runtime_ctx = await self._augment_runtime_context_with_finance_memory(domain, runtime_context)
+        runtime_ctx = await self._finalize_runtime_context(domain, runtime_context)
 
         # ── 1. Load planner blocks ───────────────────────────────────────
         loaded_blocks: Dict[str, str] = {}
@@ -736,7 +720,7 @@ class PromptAssembly:
         """
         vars_ = dict(variables or {})
         parts: List[str] = []
-        runtime_ctx = await self._augment_runtime_context_with_finance_memory(domain, runtime_context)
+        runtime_ctx = await self._finalize_runtime_context(domain, runtime_context)
 
         # ── 1. Load response blocks ──────────────────────────────────────
         loaded_blocks: Dict[str, str] = {}

@@ -96,11 +96,6 @@ from app.models.daily_memory import (
     DailyNoteEntry,
     DailyNoteFreshness,
     DailyNoteSeverity,
-    KnowledgeSnapshot,
-    KnowledgeSnapshotItem,
-    KnowledgeSnapshotStatus,
-    MemoryProjectionOutbox,
-    MemoryProjectionStatus,
     PatternObservation,
 )
 from app.models.autonomy import (

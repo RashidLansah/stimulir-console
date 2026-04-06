@@ -18,13 +18,9 @@ from app.models.autonomy import (
     HeartbeatRunStatus,
     HeartbeatSeverity,
 )
-from app.models.daily_memory import KnowledgeSnapshot, KnowledgeSnapshotStatus
 from app.models.ledger import JournalProposal, LedgerDriftItem, LedgerDriftStatus, SourceObject
 from app.models.task import Task, TaskStatus
-from app.core.config import settings
 from app.services.daily_notes_service import DailyNotesService
-from app.services.memory_projector import enqueue_memory_projection
-from app.services.memory_projection_dispatcher import emit_memory_projection_dispatch_event
 
 logger = logging.getLogger(__name__)
 
@@ -36,7 +32,6 @@ class FinanceHeartbeatSnapshot:
     needs_context_queue: int
     stale_source_streams: int
     open_drift_items: int
-    stale_knowledge_snapshots: int
 
 
 @dataclass(frozen=True)
@@ -136,20 +131,6 @@ def build_finance_heartbeat_checks(snapshot: FinanceHeartbeatSnapshot) -> list[F
             payload={"count": close_blockers},
         )
     )
-    checks.append(
-        FinanceHeartbeatCheckDraft(
-            check_type="knowledge_freshness",
-            status=HeartbeatCheckStatus.WARN.value if snapshot.stale_knowledge_snapshots else HeartbeatCheckStatus.OK.value,
-            severity=HeartbeatSeverity.WARN.value if snapshot.stale_knowledge_snapshots else HeartbeatSeverity.INFO.value,
-            detail=(
-                "Finance knowledge snapshots look stale."
-                if snapshot.stale_knowledge_snapshots
-                else "Finance knowledge snapshots are fresh enough."
-            ),
-            recommended_action="run finance knowledge rebuild" if snapshot.stale_knowledge_snapshots else None,
-            payload={"count": snapshot.stale_knowledge_snapshots},
-        )
-    )
     return checks
 
 
@@ -197,25 +178,6 @@ class AutonomyHeartbeatService:
             )
             self.db.add(check)
             await self.db.flush()
-            check_created_at = check.created_at or datetime.utcnow()
-            await enqueue_memory_projection(
-                self.db,
-                entity_type="heartbeat_check",
-                entity_id=str(check.id),
-                event_type="upsert",
-                idempotency_key=f"heartbeat_check:{check.id}:{int(check_created_at.timestamp())}",
-                payload={
-                    "id": str(check.id),
-                    "business_profile_id": str(business_profile_id),
-                    "check_type": check.check_type,
-                    "status": check.status,
-                    "severity": check.severity,
-                    "detail": check.detail,
-                    "recommended_action": check.recommended_action,
-                    "affected_entities": [],
-                },
-                business_profile_id=business_profile_id,
-            )
             if draft.status in {HeartbeatCheckStatus.WARN.value, HeartbeatCheckStatus.ACTION_NEEDED.value}:
                 intent = AutonomyIntent(
                     business_profile_id=business_profile_id,
@@ -230,22 +192,6 @@ class AutonomyHeartbeatService:
                 )
                 self.db.add(intent)
                 await self.db.flush()
-                intent_created_at = intent.created_at or datetime.utcnow()
-                await enqueue_memory_projection(
-                    self.db,
-                    entity_type="autonomy_intent",
-                    entity_id=str(intent.id),
-                    event_type="upsert",
-                    idempotency_key=f"autonomy_intent:{intent.id}:{int(intent_created_at.timestamp())}",
-                    payload={
-                        "id": str(intent.id),
-                        "business_profile_id": str(business_profile_id),
-                        "intent_type": intent.intent_type,
-                        "status": intent.status,
-                        "summary": intent.summary,
-                    },
-                    business_profile_id=business_profile_id,
-                )
 
         run.summary = build_finance_heartbeat_summary(drafts)
         run.status = HeartbeatRunStatus.COMPLETED.value
@@ -257,18 +203,11 @@ class AutonomyHeartbeatService:
             note_date=run.completed_at.date(),
         )
         await self.db.commit()
-        if settings.CHOREO_ENABLED:
-            try:
-                await emit_memory_projection_dispatch_event(batch_size=10)
-            except Exception:
-                logger.debug("Failed to emit memory projection dispatch after finance pulse", exc_info=True)
         return run
 
     async def _load_snapshot(self, *, business_profile_id: UUID) -> FinanceHeartbeatSnapshot:
         stale_before = datetime.utcnow() - timedelta(hours=6)
         source_stale_before = datetime.utcnow() - timedelta(days=2)
-        knowledge_stale_before = datetime.utcnow() - timedelta(days=1)
-
         pending_approvals = await self._count(
             select(func.count()).select_from(JournalProposal).where(
                 JournalProposal.business_profile_id == business_profile_id,
@@ -302,21 +241,12 @@ class AutonomyHeartbeatService:
                 LedgerDriftItem.status == LedgerDriftStatus.OPEN.value,
             )
         )
-        fresh_knowledge = await self._count(
-            select(func.count()).select_from(KnowledgeSnapshot).where(
-                KnowledgeSnapshot.business_profile_id == business_profile_id,
-                KnowledgeSnapshot.status == KnowledgeSnapshotStatus.COMPLETED.value,
-                KnowledgeSnapshot.created_at >= knowledge_stale_before,
-            )
-        )
-
         return FinanceHeartbeatSnapshot(
             pending_approvals=pending_approvals,
             stale_bookkeeping_tasks=stale_bookkeeping_tasks,
             needs_context_queue=needs_context_queue,
             stale_source_streams=0 if recent_source_objects else 1,
             open_drift_items=open_drift_items,
-            stale_knowledge_snapshots=0 if fresh_knowledge else 1,
         )
 
     async def _count(self, stmt) -> int:

@@ -4,7 +4,6 @@ import { cn } from '@/lib/utils';
 import apiClient from '@/lib/api/client';
 import { useAuth } from '@/lib/auth/auth-context';
 import { useBusiness } from '@/lib/business-context';
-import { financeMemoryApi, type KnowledgeSummaryResponse, type ProfilePattern } from '@/lib/api/finance-memory';
 import { useLocation } from 'react-router-dom';
 import { DeveloperWorker } from '@/components/developer-worker/DeveloperWorker';
 import { DemandRadar } from '@/components/growth/DemandRadar';
@@ -156,60 +155,6 @@ interface IngestionStatus {
     started_at?: string | null;
     attempt?: number | null;
   } | null;
-  finance_memory?: {
-    daily_brief?: {
-      id?: string | null;
-      title?: string;
-      summary?: string | null;
-      freshness_status?: string;
-      updated_at?: string | null;
-    };
-    finance_pulse?: {
-      id?: string | null;
-      status?: string;
-      summary?: string | null;
-      started_at?: string | null;
-      completed_at?: string | null;
-      checks?: Array<{
-        check_type: string;
-        status: string;
-        detail: string;
-        recommended_action?: string;
-      }>;
-    };
-    projection_queue?: {
-      pending?: number;
-      sent?: number;
-      dead?: number;
-    };
-    choreo?: {
-      enabled?: boolean;
-      worker_running?: boolean;
-      last_heartbeat?: string | null;
-      last_error?: string | null;
-    };
-    daily_brief_worker?: {
-      name?: string;
-      worker_running?: boolean;
-      last_heartbeat?: string | null;
-      status?: string;
-      summary?: string | null;
-    };
-    finance_pulse_worker?: {
-      name?: string;
-      worker_running?: boolean;
-      last_heartbeat?: string | null;
-      status?: string;
-      summary?: string | null;
-    };
-    memory_projection_worker?: {
-      name?: string;
-      worker_running?: boolean;
-      last_heartbeat?: string | null;
-      status?: string;
-      summary?: string | null;
-    };
-  } | null;
 }
 
 const EMPTY_INGESTION_STATUS: IngestionStatus = {
@@ -224,9 +169,9 @@ const EMPTY_INGESTION_STATUS: IngestionStatus = {
   currently_executing: null,
 };
 
-type WorkerTab = 'daily_brief' | 'ingestion' | 'research' | 'bookkeeper' | 'finance_pulse';
+type WorkerTab = 'ingestion' | 'research' | 'bookkeeper';
 type GrowthWorkerTab = 'overview' | 'radar' | 'simulation' | 'leads' | 'playbook';
-const WORKER_TABS: WorkerTab[] = ['daily_brief', 'ingestion', 'research', 'bookkeeper', 'finance_pulse'];
+const WORKER_TABS: WorkerTab[] = ['ingestion', 'research', 'bookkeeper'];
 const VIEW_MODES: ViewMode[] = ['overview', 'researched', 'failed', 'task-detail'];
 
 export function WorkerStatusPopover({
@@ -258,10 +203,6 @@ export function WorkerStatusPopover({
   const [bookkeeperStatus, setBookkeeperStatus] = useState<BookkeeperStatus | null>(null);
   const [bookkeeperLoading, setBookkeeperLoading] = useState(true);
   const [bookkeeperError, setBookkeeperError] = useState<string | null>(null);
-  const [briefRefreshing, setBriefRefreshing] = useState(false);
-  const [pulseRunning, setPulseRunning] = useState(false);
-  const [knowledgeSummary, setKnowledgeSummary] = useState<KnowledgeSummaryResponse | null>(null);
-  const [profilePatterns, setProfilePatterns] = useState<ProfilePattern[]>([]);
   const [handoffNonce, setHandoffNonce] = useState(0);
   const [selectedAgent, setSelectedAgent] = useState<'opencode' | 'claude' | 'codex'>('opencode');
   const [agentSaving, setAgentSaving] = useState(false);
@@ -594,38 +535,6 @@ export function WorkerStatusPopover({
     }
   };
 
-  const fetchNamedFinanceWorkerStatus = async (workerName: string, isManualRefresh = false) => {
-    if (!session?.access_token || !activeProfile?.id) return;
-    if (isManualRefresh) setRefreshing(true);
-    try {
-      const response = await fetchWithTimeout(
-        `${import.meta.env.VITE_API_URL || 'http://localhost:8000'}/api/v1/worker/finance/${workerName}/status?business_profile_id=${activeProfile.id}`,
-        session.access_token,
-      );
-      if (response.ok) {
-        const data = await response.json();
-        setIngestionStatus((prev) => {
-          const base = prev ?? EMPTY_INGESTION_STATUS;
-          const fm = base.finance_memory ?? {};
-          if (workerName === 'daily-brief') {
-            return { ...base, finance_memory: { ...fm, daily_brief_worker: data.worker } };
-          }
-          if (workerName === 'pulse') {
-            return { ...base, finance_memory: { ...fm, finance_pulse_worker: data.worker } };
-          }
-          if (workerName === 'memory-projection') {
-            return { ...base, finance_memory: { ...fm, memory_projection_worker: data.worker } };
-          }
-          return base;
-        });
-      }
-    } catch {
-      // silently fail
-    } finally {
-      if (isManualRefresh) setRefreshing(false);
-    }
-  };
-
   const fetchGrowthStatus = async (isManualRefresh = false) => {
     if (growthStatusInFlightRef.current) return;
     growthStatusInFlightRef.current = true;
@@ -758,29 +667,6 @@ export function WorkerStatusPopover({
       return () => clearInterval(interval);
     }
 
-    if (activeTab === 'daily_brief') {
-      void fetchNamedFinanceWorkerStatus('daily-brief');
-      if (activeProfile?.id) {
-        financeMemoryApi.getKnowledgeSummary(activeProfile.id).then(setKnowledgeSummary).catch(() => {});
-        financeMemoryApi.getProfilePatterns(activeProfile.id, { limit: 5 }).then(r => setProfilePatterns(r.patterns || [])).catch(() => {});
-      }
-      const interval = setInterval(() => void fetchNamedFinanceWorkerStatus('daily-brief'), 5000);
-      return () => clearInterval(interval);
-    }
-
-    if (activeTab === 'finance_pulse') {
-      void Promise.all([
-        fetchNamedFinanceWorkerStatus('pulse'),
-        fetchNamedFinanceWorkerStatus('memory-projection'),
-      ]);
-      const interval = setInterval(() => {
-        void Promise.all([
-          fetchNamedFinanceWorkerStatus('pulse'),
-          fetchNamedFinanceWorkerStatus('memory-projection'),
-        ]);
-      }, 5000);
-      return () => clearInterval(interval);
-    }
   }, [activeProfile?.id, activeTab, isEngineeringOps, isGrowthOps, isOpen, session?.access_token]);
 
 
@@ -1335,11 +1221,7 @@ export function WorkerStatusPopover({
                     )
 	                  : activeTab === 'research'
 	                    ? (isExecuting ? "bg-green-500 animate-pulse" : hasQueued ? "bg-yellow-500" : "bg-gray-400")
-	                    : activeTab === 'bookkeeper'
-	                      ? (bookkeeperStatus?.worker_running ? "bg-green-500 animate-pulse" : "bg-gray-400")
-	                      : activeTab === 'daily_brief'
-	                        ? (effectiveIngestionStatus.finance_memory?.daily_brief_worker?.worker_running ? 'bg-green-500 animate-pulse' : 'bg-gray-400')
-	                        : (effectiveIngestionStatus.finance_memory?.finance_pulse_worker?.worker_running ? 'bg-green-500 animate-pulse' : 'bg-gray-400')
+	                    : (bookkeeperStatus?.worker_running ? "bg-green-500 animate-pulse" : "bg-gray-400")
 	              )} />
 		              <span className="text-sm font-semibold text-foreground">Finance Worker</span>
 	            </div>
@@ -1352,13 +1234,6 @@ export function WorkerStatusPopover({
                     } else if (activeTab === 'research') {
                       setLoading(true);
                       fetchStatus(true);
-                    } else if (activeTab === 'daily_brief') {
-                      void fetchNamedFinanceWorkerStatus('daily-brief', true);
-                    } else if (activeTab === 'finance_pulse') {
-                      void Promise.all([
-                        fetchNamedFinanceWorkerStatus('pulse', true),
-                        fetchNamedFinanceWorkerStatus('memory-projection', false),
-                      ]);
                     } else {
                       setBookkeeperLoading(true);
                       fetchBookkeeperStatus(true);
@@ -1381,17 +1256,6 @@ export function WorkerStatusPopover({
 	            </div>
 	          </div>
 	          <div className="flex gap-1 rounded-xl border border-border bg-card p-1">
-	            <button
-	              onClick={() => setActiveTab('daily_brief')}
-	              className={cn(
-	                "flex-1 px-3 py-1.5 text-xs font-medium rounded-lg transition-colors",
-	                activeTab === 'daily_brief'
-	                  ? "bg-[hsl(var(--accent,28_30%_95%))] text-foreground ring-1 ring-[hsl(var(--primary,28_41%_63%)/0.25)]"
-	                  : "text-muted-foreground hover:text-foreground hover:bg-secondary/50"
-	              )}
-	            >
-	              Brief
-	            </button>
 	            <button
 	              onClick={() => setActiveTab('ingestion')}
 	              className={cn(
@@ -1424,17 +1288,6 @@ export function WorkerStatusPopover({
 	              )}
 	            >
 	              Bookkeeper
-	            </button>
-	            <button
-	              onClick={() => setActiveTab('finance_pulse')}
-	              className={cn(
-	                "flex-1 px-3 py-1.5 text-xs font-medium rounded-lg transition-colors",
-	                activeTab === 'finance_pulse'
-	                  ? "bg-[hsl(var(--accent,28_30%_95%))] text-foreground ring-1 ring-[hsl(var(--primary,28_41%_63%)/0.25)]"
-	                  : "text-muted-foreground hover:text-foreground hover:bg-secondary/50"
-	              )}
-	            >
-	              Pulse
 	            </button>
 	          </div>
 	        </div>
@@ -2199,235 +2052,13 @@ export function WorkerStatusPopover({
           </>
         )}
 
-        {activeTab === 'daily_brief' && (
-          <div className="max-h-[70vh] overflow-y-auto">
-            <div className="p-4 grid grid-cols-2 gap-2">
-              <div className="text-center p-3 rounded-lg border border-primary/25 bg-[hsl(var(--accent,28_30%_95%))]">
-                <div className="text-lg font-bold text-primary capitalize">
-                  {effectiveIngestionStatus.finance_memory?.daily_brief_worker?.status || 'idle'}
-                </div>
-                <div className="text-[10px] text-primary/70 uppercase font-medium">Status</div>
-              </div>
-              <div className="text-center p-3 rounded-lg border border-emerald-200 bg-emerald-100/35">
-                <div className="text-lg font-bold text-emerald-700">
-                  {effectiveIngestionStatus.finance_memory?.daily_brief_worker?.last_heartbeat
-                    ? formatTimeAgo(effectiveIngestionStatus.finance_memory.daily_brief_worker.last_heartbeat)
-                    : 'never'}
-                </div>
-                <div className="text-[10px] text-emerald-800/70 uppercase font-medium">Last refresh</div>
-              </div>
-            </div>
-            <div className="px-4 pb-4 space-y-3">
-              {activeProfile?.id && (
-                <button
-                  onClick={async () => {
-                    if (!activeProfile?.id || briefRefreshing) return;
-                    setBriefRefreshing(true);
-                    try {
-                      await financeMemoryApi.refreshDailyBrief(activeProfile.id);
-                      void fetchNamedFinanceWorkerStatus('daily-brief', true);
-                      financeMemoryApi.getKnowledgeSummary(activeProfile.id).then(setKnowledgeSummary).catch(() => {});
-                      financeMemoryApi.getProfilePatterns(activeProfile.id, { limit: 5 }).then(r => setProfilePatterns(r.patterns || [])).catch(() => {});
-                    } catch { /* silently fail */ }
-                    setBriefRefreshing(false);
-                  }}
-                  disabled={briefRefreshing}
-                  className="w-full py-2 px-3 rounded-lg border border-primary/30 bg-primary/5 hover:bg-primary/10 transition-colors text-sm font-medium text-primary flex items-center justify-center gap-2 disabled:opacity-50"
-                >
-                  <RefreshCw className={cn('w-3.5 h-3.5', briefRefreshing && 'animate-spin')} />
-                  {briefRefreshing ? 'Refreshing...' : 'Refresh Daily Brief'}
-                </button>
-              )}
-              <div className="rounded-lg bg-secondary/20 p-3">
-                <div className="text-[10px] font-medium text-muted-foreground uppercase mb-2">Daily Brief Worker</div>
-                <div className="flex items-center justify-between gap-3">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <FileText className="w-3.5 h-3.5 text-primary" />
-                    <div className="min-w-0">
-                      <div className="text-sm font-medium text-foreground">{effectiveIngestionStatus.finance_memory?.daily_brief_worker?.name || 'Daily Brief'}</div>
-                      <div className="text-xs text-muted-foreground truncate">
-                        {effectiveIngestionStatus.finance_memory?.daily_brief_worker?.last_heartbeat
-                          ? `Last heartbeat ${formatTimeAgo(effectiveIngestionStatus.finance_memory.daily_brief_worker.last_heartbeat)}`
-                          : 'No heartbeat yet'}
-                      </div>
-                    </div>
-                  </div>
-                  <span className={cn('text-xs font-semibold capitalize', effectiveIngestionStatus.finance_memory?.daily_brief_worker?.worker_running ? 'text-green-600' : 'text-muted-foreground')}>
-                    {effectiveIngestionStatus.finance_memory?.daily_brief_worker?.worker_running ? 'Running' : 'Idle'}
-                  </span>
-                </div>
-              </div>
-              <div className="rounded-lg bg-secondary/20 p-3">
-                <div className="text-[10px] font-medium text-muted-foreground uppercase mb-2">Summary</div>
-                <div className="text-sm text-foreground leading-relaxed">
-                  {effectiveIngestionStatus.finance_memory?.daily_brief_worker?.summary || 'No Daily Brief generated yet.'}
-                </div>
-              </div>
-              {knowledgeSummary && knowledgeSummary.total_nodes > 0 && (
-                <div className="rounded-lg bg-secondary/20 p-3">
-                  <div className="text-[10px] font-medium text-muted-foreground uppercase mb-2">Knowledge Graph</div>
-                  <div className="grid grid-cols-2 gap-2 mb-2">
-                    <div className="text-center p-2 rounded bg-background/60">
-                      <div className="text-base font-bold text-foreground">{knowledgeSummary.total_nodes}</div>
-                      <div className="text-[9px] text-muted-foreground uppercase">Nodes</div>
-                    </div>
-                    <div className="text-center p-2 rounded bg-background/60">
-                      <div className="text-base font-bold text-foreground">{knowledgeSummary.total_edges}</div>
-                      <div className="text-[9px] text-muted-foreground uppercase">Edges</div>
-                    </div>
-                  </div>
-                  <div className="flex flex-wrap gap-1">
-                    {Object.entries(knowledgeSummary.node_types || {}).filter(([k]) => k !== 'BusinessProfile').map(([type, count]) => (
-                      <span key={type} className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] bg-primary/10 text-primary/80 font-medium">
-                        {type} <span className="opacity-60">{count}</span>
-                      </span>
-                    ))}
-                  </div>
-                </div>
-              )}
-              {profilePatterns.length > 0 && (
-                <div className="rounded-lg bg-secondary/20 p-3">
-                  <div className="text-[10px] font-medium text-muted-foreground uppercase mb-2">Learned Patterns</div>
-                  <div className="space-y-2">
-                    {profilePatterns.map((pattern) => (
-                      <div key={pattern.id} className="flex items-start gap-2 p-2 rounded bg-background/60">
-                        <Brain className="w-3.5 h-3.5 text-primary mt-0.5 shrink-0" />
-                        <div className="min-w-0 flex-1">
-                          <div className="text-xs font-medium text-foreground leading-tight">{pattern.summary}</div>
-                          <div className="flex items-center gap-2 mt-1">
-                            <span className="text-[10px] text-muted-foreground">{pattern.pattern_type}/{pattern.pattern_key}</span>
-                            <span className="text-[10px] text-emerald-600 font-medium">{Math.round((pattern.confidence || 0) * 100)}%</span>
-                            <span className="text-[10px] text-muted-foreground">{pattern.evidence_count} obs</span>
-                          </div>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </div>
-          </div>
-        )}
-
-        {activeTab === 'finance_pulse' && (
-          <div className="max-h-[70vh] overflow-y-auto">
-            <div className="p-4 grid grid-cols-3 gap-2">
-              <div className="text-center p-3 rounded-lg border border-primary/25 bg-[hsl(var(--accent,28_30%_95%))]">
-                <div className="text-lg font-bold text-primary capitalize">
-                  {effectiveIngestionStatus.finance_memory?.finance_pulse_worker?.status || 'idle'}
-                </div>
-                <div className="text-[10px] text-primary/70 uppercase font-medium">Status</div>
-              </div>
-              <div className="text-center p-3 rounded-lg border border-yellow-200 bg-yellow-100/40">
-                <div className="text-lg font-bold text-yellow-700">
-                  {effectiveIngestionStatus.finance_memory?.projection_queue?.pending || 0}
-                </div>
-                <div className="text-[10px] text-yellow-800/70 uppercase font-medium">Pending</div>
-              </div>
-              {(effectiveIngestionStatus.finance_memory?.projection_queue?.dead || 0) > 0 ? (
-                <div className="text-center p-3 rounded-lg border border-red-200 bg-red-100/40">
-                  <div className="text-lg font-bold text-red-700">
-                    {effectiveIngestionStatus.finance_memory?.projection_queue?.dead || 0}
-                  </div>
-                  <div className="text-[10px] text-red-800/70 uppercase font-medium">Dead</div>
-                </div>
-              ) : (
-              <div className="text-center p-3 rounded-lg border border-emerald-200 bg-emerald-100/35">
-                <div className="text-lg font-bold text-emerald-700">
-                  {effectiveIngestionStatus.finance_memory?.finance_pulse_worker?.last_heartbeat
-                    ? formatTimeAgo(effectiveIngestionStatus.finance_memory.finance_pulse_worker.last_heartbeat)
-                    : 'never'}
-                </div>
-                <div className="text-[10px] text-emerald-800/70 uppercase font-medium">Last run</div>
-              </div>
-              )}
-            </div>
-            <div className="px-4 pb-4 space-y-3">
-              {activeProfile?.id && (
-                <button
-                  onClick={async () => {
-                    if (!activeProfile?.id || pulseRunning) return;
-                    setPulseRunning(true);
-                    try {
-                      await financeMemoryApi.runFinancePulse(activeProfile.id);
-                      void Promise.all([
-                        fetchNamedFinanceWorkerStatus('pulse', true),
-                        fetchNamedFinanceWorkerStatus('memory-projection', false),
-                      ]);
-                    } catch { /* silently fail */ }
-                    setPulseRunning(false);
-                  }}
-                  disabled={pulseRunning}
-                  className="w-full py-2 px-3 rounded-lg border border-emerald-300/50 bg-emerald-50/50 hover:bg-emerald-50 transition-colors text-sm font-medium text-emerald-700 flex items-center justify-center gap-2 disabled:opacity-50"
-                >
-                  <Zap className={cn('w-3.5 h-3.5', pulseRunning && 'animate-pulse')} />
-                  {pulseRunning ? 'Running...' : 'Run Finance Pulse'}
-                </button>
-              )}
-              <div className="rounded-lg bg-secondary/20 p-3">
-                <div className="text-[10px] font-medium text-muted-foreground uppercase mb-2">Finance Pulse Worker</div>
-                <div className="flex items-center justify-between gap-3">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <Activity className="w-3.5 h-3.5 text-emerald-600" />
-                    <div className="min-w-0">
-                      <div className="text-sm font-medium text-foreground">{effectiveIngestionStatus.finance_memory?.finance_pulse_worker?.name || 'Finance Pulse'}</div>
-                      <div className="text-xs text-muted-foreground truncate">
-                        {effectiveIngestionStatus.finance_memory?.finance_pulse_worker?.last_heartbeat
-                          ? `Last heartbeat ${formatTimeAgo(effectiveIngestionStatus.finance_memory.finance_pulse_worker.last_heartbeat)}`
-                          : 'No heartbeat yet'}
-                      </div>
-                    </div>
-                  </div>
-                  <span className={cn('text-xs font-semibold capitalize', effectiveIngestionStatus.finance_memory?.finance_pulse_worker?.worker_running ? 'text-green-600' : 'text-muted-foreground')}>
-                    {effectiveIngestionStatus.finance_memory?.finance_pulse_worker?.worker_running ? 'Running' : 'Idle'}
-                  </span>
-                </div>
-              </div>
-              <div className="rounded-lg bg-secondary/20 p-3">
-                <div className="text-[10px] font-medium text-muted-foreground uppercase mb-2">Pulse Summary</div>
-                <div className="text-sm text-foreground leading-relaxed">
-                  {effectiveIngestionStatus.finance_memory?.finance_pulse_worker?.summary || 'No Finance Pulse run recorded yet.'}
-                </div>
-              </div>
-              {effectiveIngestionStatus.finance_memory?.finance_pulse?.checks && effectiveIngestionStatus.finance_memory.finance_pulse.checks.length > 0 && (
-                <div className="rounded-lg bg-secondary/20 p-3">
-                  <div className="text-[10px] font-medium text-muted-foreground uppercase mb-2">Health Checks</div>
-                  <div className="space-y-1.5">
-                    {effectiveIngestionStatus.finance_memory.finance_pulse.checks.map((check, i) => (
-                      <div key={i} className="flex items-start gap-2 p-1.5 rounded bg-background/60">
-                        {check.status === 'ok' ? (
-                          <CheckCircle className="w-3.5 h-3.5 text-emerald-500 mt-0.5 shrink-0" />
-                        ) : check.status === 'action_needed' ? (
-                          <AlertTriangle className="w-3.5 h-3.5 text-red-500 mt-0.5 shrink-0" />
-                        ) : (
-                          <AlertTriangle className="w-3.5 h-3.5 text-yellow-500 mt-0.5 shrink-0" />
-                        )}
-                        <div className="min-w-0 flex-1">
-                          <div className="text-xs text-foreground leading-tight">{check.detail}</div>
-                          {check.recommended_action && check.status !== 'ok' && (
-                            <div className="text-[10px] text-primary mt-0.5">{check.recommended_action}</div>
-                          )}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </div>
-          </div>
-        )}
-
         {/* Footer */}
         <div className="px-4 py-2 border-t border-border bg-secondary/20 text-center">
           <span className="text-[10px] text-muted-foreground">
-            {activeTab === 'daily_brief'
-              ? 'Daily Brief keeps the finance operator aligned on active context and blockers'
-              : activeTab === 'ingestion'
+            {activeTab === 'ingestion'
               ? 'Ingestion prepares finance inputs before research'
               : activeTab === 'research'
               ? 'Research improves confidence | Human review required for approval'
-              : activeTab === 'finance_pulse'
-              ? 'Finance Pulse monitors finance health, schedules checks, and raises follow-up actions'
               : 'Bookkeeper syncs verified tasks to your systems automatically'}
           </span>
         </div>

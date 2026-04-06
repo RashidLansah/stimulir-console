@@ -20,9 +20,7 @@ from app.api.v1 import (
     engineering_oauth,
     ext_app,
     finance_chat,
-    finance_memory,
     finance_oauth,
-    link,
     growth,
     growth_bulk_upload,
     integrations,
@@ -76,8 +74,6 @@ api_router.include_router(growth.router, prefix="/growth", tags=["growth"])
 api_router.include_router(ops.router, prefix="/ops", tags=["ops"])
 api_router.include_router(agent_ping.router, prefix="/agent-ping", tags=["agent-ping"])
 api_router.include_router(finance_chat.router, prefix="/finance-chat", tags=["finance-chat"])
-api_router.include_router(finance_memory.router, prefix="/finance-memory", tags=["finance-memory"])
-api_router.include_router(link.router, prefix="/link", tags=["link"])
 api_router.include_router(finance_oauth.router, prefix="/finance-oauth", tags=["finance-oauth"])
 api_router.include_router(developer_worker.router, prefix="/developer-worker", tags=["developer-worker"])
 api_router.include_router(ext_app.router, prefix="/ext-app", tags=["ext-app"])

@@ -39,7 +39,6 @@ class Settings(BaseSettings):
     # HybrIE
     # Local dev default points to docker-compose port mapping (hybrie:8080 -> localhost:8001).
     HYBRIE_ENDPOINT: str = "http://localhost:8001"
-    HYBRIE_MEMORY_URL: str = "http://localhost:3000"
 
     # Supabase Auth
     SUPABASE_URL: str
