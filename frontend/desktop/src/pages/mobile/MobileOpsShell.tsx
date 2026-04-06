@@ -10,7 +10,7 @@ import { MobileTaskDetail } from './screens/MobileTaskDetail';
 import { MobileNavProvider } from './MobileNavContext';
 import { workerApi } from '@/lib/api/growth';
 import { useAuth } from '@/lib/auth/auth-context';
-import { useBusiness } from '@/lib/business-context';
+import { publishOpsDomainContext, useBusiness } from '@/lib/business-context';
 
 export type OpsDomain = 'finance' | 'engineering' | 'growth';
 const VISIBILITY_RESUME_REFRESH_MS = 60_000;
@@ -29,20 +29,8 @@ export function MobileOpsShell({ opsDomain, basePath }: { opsDomain: OpsDomain; 
   const base = basePath || `/ops/${opsDomain}`;
 
   useEffect(() => {
-    try {
-      localStorage.setItem('stimulir_last_ops_domain', opsDomain);
-    } catch {
-      // ignore
-    }
-  }, [opsDomain]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem('stimulir_last_ops_base', base);
-    } catch {
-      // ignore
-    }
-  }, [base]);
+    publishOpsDomainContext(opsDomain, { basePath: base });
+  }, [base, opsDomain]);
 
   useEffect(() => {
     // Mobile app shell should not trigger browser pull-to-refresh.

@@ -119,6 +119,31 @@ async def test_finance_prompt_assembly_includes_connected_provider_snapshot(monk
 
 
 @pytest.mark.asyncio
+async def test_finance_prompt_assembly_includes_orchestrator_contract(monkeypatch):
+    assemble_mock = AsyncMock(return_value="<stimulir_prompt>\nfinance\n</stimulir_prompt>")
+    monkeypatch.setattr("app.api.v1.finance_chat.assemble_prompt", assemble_mock)
+
+    prompt = await _build_finance_assembled_prompt(
+        db=AsyncMock(),
+        context={"operation_type": "collections", "tools_intended": ["invoices", "collections"]},
+        require_artifact=False,
+        preferred_artifact_type="text/markdown",
+        visualization_required=False,
+        persona_selection=PersonaSelection(
+            mode="close_controller",
+            focus="focus",
+            goal="goal",
+            selection_reason="reason",
+        ),
+        user_prompt="Who owes us money right now and which invoices should I chase first?",
+    )
+
+    assert "<finance_orchestrator_contract>" in prompt
+    assert "unpaid or overdue customer invoices are accounts-receivable chase work" in prompt
+    assert "emit tool_intents before the final answer" in prompt
+
+
+@pytest.mark.asyncio
 async def test_finance_prompt_assembly_uses_govern_surface_mode_for_capability_scope(monkeypatch):
     assemble_mock = AsyncMock(return_value="<stimulir_prompt>\nfinance\n</stimulir_prompt>")
     monkeypatch.setattr("app.api.v1.finance_chat.assemble_prompt", assemble_mock)
@@ -291,6 +316,30 @@ async def test_engineering_prompt_assembly_includes_lifecycle_summary_xml(monkey
     )
 
     assert "<integration_lifecycle_summary>" in prompt
+
+
+@pytest.mark.asyncio
+async def test_engineering_prompt_assembly_includes_orchestrator_contract(monkeypatch):
+    assemble_mock = AsyncMock(return_value="<stimulir_prompt>\neng\n</stimulir_prompt>")
+    monkeypatch.setattr("app.api.v1.engineering_chat.assemble_prompt", assemble_mock)
+
+    prompt = await _build_engineering_assembled_prompt(
+        db=AsyncMock(),
+        business_profile_id="bp-123",
+        user_prompt="Is Linear connected and what deploys are pending review?",
+        context={"operation_type": "integration_status", "tools_intended": ["linear", "deploys"]},
+        persona_selection=PersonaSelection(
+            mode="delivery_architect",
+            focus="focus",
+            goal="goal",
+            selection_reason="reason",
+        ),
+        chat_mode="ops",
+    )
+
+    assert "<engineering_orchestrator_contract>" in prompt
+    assert "Use the direct capability lane for current status, integration state, backlog, PR/review, deploy, and workflow questions." in prompt
+    assert "If the answer depends on current engineering state, emit tool_intents before giving a final answer." in prompt
 
 
 @pytest.mark.asyncio

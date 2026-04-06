@@ -119,7 +119,7 @@ function MobileAppRedirect() {
 
 function IndexRouteRedirect() {
   const { user, loading } = useAuth();
-  const { profiles, loading: businessLoading } = useBusiness();
+  const { activeProfile, profiles, loading: businessLoading } = useBusiness();
   const isMobile = useIsMobile();
   const chatFirstOnboarding = isChatFirstOnboardingEnabled();
 
@@ -148,7 +148,7 @@ function IndexRouteRedirect() {
         to={isMobile
           ? resolveMobileWorkspaceLaunchPath(defaultDomain)
           : resolveLastOpsLaunchPath(defaultDomain, {
-              businessProfileId: profiles?.[0]?.id ?? null,
+              businessProfileId: activeProfile?.id ?? profiles?.[0]?.id ?? null,
               forcePrimaryMode: 'chat',
             })}
         replace

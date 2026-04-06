@@ -158,10 +158,24 @@ function describeAnalysisStatus(label: string, detail?: string): string {
   return `${safeLabel}: ${safeDetail}`;
 }
 
+function normalizeStatusPartFields(event: Record<string, any>, eventData: Record<string, any>) {
+  const phase = String(event.phase || eventData.phase || '').trim();
+  const statusFamily = String(event.status_family || event.statusFamily || eventData.status_family || eventData.statusFamily || '').trim();
+  const workerType = String(event.worker_type || event.workerType || eventData.worker_type || eventData.workerType || '').trim();
+  const taskId = String(event.task_id || event.taskId || eventData.task_id || eventData.taskId || '').trim();
+  return {
+    phase: phase || undefined,
+    statusFamily: statusFamily || undefined,
+    workerType: workerType || undefined,
+    taskId: taskId || undefined,
+  };
+}
+
 function describeAnalysisToolStart(name: string, args?: Record<string, unknown>): string {
   const safeName = String(name || '').trim() || 'tool';
   const path = typeof args?.path === 'string' ? args.path : '';
   const pattern = typeof args?.pattern === 'string' ? args.pattern : '';
+  const query = typeof args?.query === 'string' ? args.query : '';
   switch (safeName) {
     case 'grep_search':
       return pattern ? `Searching the repo for "${pattern}"` : 'Searching the repo for matching code';
@@ -171,6 +185,24 @@ function describeAnalysisToolStart(name: string, args?: Record<string, unknown>)
       return path ? `Listing ${path}` : 'Listing the current directory';
     case 'glob_search':
       return pattern ? `Scanning paths matching "${pattern}"` : 'Scanning the repository paths';
+    case 'search_growth_signals':
+      return query ? `Searching live demand signals for "${query}"` : 'Searching live demand signals';
+    case 'list_growth_signals':
+      return 'Reviewing the recent demand-signal queue';
+    case 'get_growth_signal':
+      return 'Inspecting the selected growth signal';
+    case 'list_growth_leads':
+      return 'Reviewing the current lead pipeline';
+    case 'get_growth_lead':
+      return 'Inspecting the selected lead';
+    case 'qualify_growth_signal':
+      return 'Promoting the signal into the lead pipeline';
+    case 'dismiss_growth_signal':
+      return 'Clearing the signal from active review';
+    case 'run_growth_radar':
+      return 'Dispatching Demand Radar to gather fresh market evidence';
+    case 'run_growth_experiment':
+      return 'Dispatching the experiment runner';
     default:
       return `Running ${safeName}`;
   }
@@ -186,6 +218,21 @@ function describeAnalysisToolResult(name: string): string {
       return 'Reviewing the file contents';
     case 'list_dir':
       return 'Reviewing the directory structure';
+    case 'search_growth_signals':
+    case 'list_growth_signals':
+    case 'get_growth_signal':
+      return 'Reviewing the signal evidence';
+    case 'list_growth_leads':
+    case 'get_growth_lead':
+      return 'Reviewing the lead pipeline evidence';
+    case 'qualify_growth_signal':
+      return 'Reviewing the newly created lead';
+    case 'dismiss_growth_signal':
+      return 'Reviewing the updated signal queue';
+    case 'run_growth_radar':
+      return 'Waiting for Demand Radar to complete';
+    case 'run_growth_experiment':
+      return 'Waiting for the experiment runner to complete';
     default:
       return `Reviewing the results from ${safeName}`;
   }
@@ -307,6 +354,44 @@ export function restorePersistentExtAppCards(
     saveStoredExtAppCards(sessionId, merged);
   }
   return merged;
+}
+
+function getGrowthWorkerTaskId(card: RuntimeExtAppCard): string | null {
+  const taskId = String(card.payload?.taskId || '').trim();
+  return taskId || null;
+}
+
+function isGrowthWorkerCard(card: RuntimeExtAppCard): boolean {
+  return (
+    card.scope?.opsDomain === 'growth_ops'
+    && card.type === 'worker_dispatch_progress'
+    && Boolean(getGrowthWorkerTaskId(card))
+    && !isTerminalCardStatus(card.status)
+  );
+}
+
+function mergeGrowthWorkerCardUpdates(
+  current: RuntimeExtAppCard[],
+  updates: RuntimeExtAppCard[],
+): RuntimeExtAppCard[] {
+  if (updates.length === 0) return current;
+
+  let next = [...current];
+  for (const update of updates) {
+    const updateTaskId = getGrowthWorkerTaskId(update);
+    next = next.filter((card) => {
+      if (card.invocationId !== update.invocationId) return true;
+      const taskId = getGrowthWorkerTaskId(card);
+      if (!taskId || !updateTaskId) return true;
+      return taskId !== updateTaskId;
+    });
+    next = mergeRuntimeExtAppCards(next, [update]);
+  }
+  return next;
+}
+
+function isTerminalCardStatus(status: RuntimeExtAppCard['status']): boolean {
+  return status === 'complete' || status === 'failed' || status === 'dismissed';
 }
 
 export function extractExtAppCardsFromSessionRecords(
@@ -1152,6 +1237,25 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
               type: 'status',
               label: String(event.data.label || ''),
               detail: event.data.detail,
+              phase: typeof event.data.phase === 'string' ? event.data.phase : undefined,
+              statusFamily:
+                typeof (event.data as any).status_family === 'string'
+                  ? (event.data as any).status_family
+                  : typeof (event.data as any).statusFamily === 'string'
+                    ? (event.data as any).statusFamily
+                    : undefined,
+              workerType:
+                typeof (event.data as any).worker_type === 'string'
+                  ? (event.data as any).worker_type
+                  : typeof (event.data as any).workerType === 'string'
+                    ? (event.data as any).workerType
+                    : undefined,
+              taskId:
+                typeof (event.data as any).task_id === 'string'
+                  ? (event.data as any).task_id
+                  : typeof (event.data as any).taskId === 'string'
+                    ? (event.data as any).taskId
+                    : undefined,
             });
             return {
               ...msg,
@@ -3105,6 +3209,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                 releaseTransientSkillActivity();
                 const label = String(event.label || eventData.label || '').trim();
                 const detail = String(event.detail || eventData.detail || '').trim();
+                const statusFields = normalizeStatusPartFields(event as Record<string, any>, eventData as Record<string, any>);
                 const nowIso = new Date().toISOString();
                 if (label) {
                   setStreamingActivity(label);
@@ -3118,6 +3223,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                       type: 'status',
                       label,
                       detail: detail || undefined,
+                      ...statusFields,
                     });
                     return {
                       ...msg,
@@ -3316,6 +3422,8 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                   toolCall: eventToolCall,
                   error: event.error,
                   detail: event.detail,
+                  status_family: (event as any).status_family || (eventData as any).status_family,
+                  worker_type: (event as any).worker_type || (eventData as any).worker_type,
                   artifact: event.artifact,
                   error_code: event.error_code,
                   trace_id: event.trace_id,
@@ -3582,6 +3690,54 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
       cancelled = true;
     };
   }, [session?.id, setExtAppCards]);
+
+  useEffect(() => {
+    if (!session?.id || extAppCards.length === 0) return;
+
+    const pollableCards = extAppCards.filter(isGrowthWorkerCard);
+    if (pollableCards.length === 0) return;
+
+    let cancelled = false;
+    let timerId: number | null = null;
+
+    const poll = async () => {
+      try {
+        const updates = (
+          await Promise.all(
+            pollableCards.map(async (card) => {
+              const taskId = getGrowthWorkerTaskId(card);
+              if (!taskId) return null;
+              const response = await capabilitiesApi.getGrowthWorkerTaskCard(taskId);
+              if (!response?.success || !response.card) return null;
+              return {
+                ...response.card,
+                invocationId: card.invocationId,
+                scope: card.scope,
+                chainId: card.chainId ?? null,
+              } as RuntimeExtAppCard;
+            }),
+          )
+        ).filter((card): card is RuntimeExtAppCard => Boolean(card));
+
+        if (!cancelled && updates.length > 0) {
+          setExtAppCards((prev) => mergeGrowthWorkerCardUpdates(prev, updates));
+        }
+      } catch {
+        // Best-effort polling only.
+      } finally {
+        if (!cancelled) {
+          timerId = window.setTimeout(poll, 4000);
+        }
+      }
+    };
+
+    void poll();
+
+    return () => {
+      cancelled = true;
+      if (timerId != null) window.clearTimeout(timerId);
+    };
+  }, [session?.id, extAppCards, setExtAppCards]);
 
   useEffect(() => {
     pendingActionsRef.current = pendingActions;

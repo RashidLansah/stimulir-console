@@ -460,6 +460,152 @@ async def test_stream_chat_turn_normalizes_misspelled_capability_name_from_strea
 
 
 @pytest.mark.asyncio
+async def test_stream_chat_turn_emits_growth_worker_status_updates(monkeypatch):
+    orchestrator = WorkspaceToolRuntimeOrchestrator()
+
+    async def fake_iter_direct_llm_events(*, prompt: str, system_prompt: str | None):
+        yield {
+            "type": "item.delta",
+            "data": {
+                "delta": "Let me gather current signal evidence.\n```json\n{\"tool_intents\":[{\"tool\":\"search_growth_signals\",\"operation\":\"query\",\"args\":{\"query\":\"fintech CFO\",\"limit\":5}},{\"tool\":\"run_growth_radar\",\"operation\":\"action\",\"args\":{\"platforms\":[\"reddit\"]}}]}\n```"
+            },
+        }
+        yield {"type": "turn.ended", "data": {}}
+
+    execute_capability_mock = AsyncMock(
+        side_effect=[
+            (
+                SimpleNamespace(id=str(uuid4())),
+                {"success": True, "data": {"signals": [{"id": "sig-1"}], "count": 1}},
+            ),
+            (
+                SimpleNamespace(id=str(uuid4())),
+                {
+                    "success": True,
+                    "data": {
+                        "result": {
+                            "message": "Created 2 radar scan tasks",
+                            "task_count": 2,
+                            "task_ids": [str(uuid4()), str(uuid4())],
+                        }
+                    },
+                },
+            ),
+        ]
+    )
+
+    monkeypatch.setattr(orchestrator, "_iter_direct_llm_events", fake_iter_direct_llm_events)
+    monkeypatch.setattr(
+        "app.api.business_scope.authorize_business_profile_access_or_superadmin",
+        AsyncMock(return_value=SimpleNamespace(id=str(uuid4()))),
+    )
+    monkeypatch.setattr(
+        "app.services.capabilities_gateway.execute_capability",
+        execute_capability_mock,
+    )
+
+    payloads: list[dict] = []
+    async for line in orchestrator.stream_chat_turn(
+        domain="growth",
+        context={
+            "business_profile_id": str(uuid4()),
+            "_active_skill": {"skill_id": "market_simulation", "skill_name": "Market Simulation", "output_format": "tool_intents"},
+        },
+        messages=[{"role": "user", "content": "Find signals for fintech CFOs and run radar if the evidence is thin."}],
+        system_prompt=None,
+        db=AsyncMock(),
+        current_user={"id": str(uuid4())},
+        http_request=SimpleNamespace(),
+    ):
+        payloads.append(_parse_sse_line(line))
+
+    assert any(
+        p.get("type") == "status_update"
+        and p.get("label") == "Signal Analyst"
+        and "Searching live demand signals" in str(p.get("detail") or "")
+        for p in payloads
+    )
+    assert any(
+        p.get("type") == "status_update"
+        and p.get("label") == "Worker queued"
+        and "Created 2 radar scan tasks" in str(p.get("detail") or "")
+        for p in payloads
+    )
+    assert any(p.get("type") == "tool_call_start" and p.get("tool_name") == "run_growth_radar" for p in payloads)
+
+
+@pytest.mark.asyncio
+async def test_stream_chat_turn_emits_phase_metadata_for_growth_radar_search(monkeypatch):
+    orchestrator = WorkspaceToolRuntimeOrchestrator()
+    business_profile_id = str(uuid4())
+
+    async def fake_iter_direct_llm_events(*, prompt: str, system_prompt: str | None):
+        yield {
+            "type": "item.completed",
+            "data": {
+                "item": {
+                    "type": "message",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": (
+                                "Queued the search.\n"
+                                '{"tool_intents":[{"tool_name":"run_growth_radar_search","arguments":{"platform":"reddit","keywords":["month end close"],"subreddits":["accounting"],"lookbackWindow":"7d"}}]}'
+                            ),
+                        }
+                    ],
+                }
+            },
+        }
+        yield {"type": "turn.ended", "data": {}}
+
+    execute_capability_mock = AsyncMock(
+        return_value=(
+            SimpleNamespace(id=str(uuid4())),
+            {
+                "success": True,
+                "data": {
+                    "result": {
+                        "message": "Queued ad hoc radar search for Reddit",
+                        "task_ids": ["task-growth-1"],
+                    }
+                },
+                "cards": [],
+            },
+        )
+    )
+    monkeypatch.setattr(orchestrator, "_iter_direct_llm_events", fake_iter_direct_llm_events)
+    monkeypatch.setattr(
+        "app.services.capabilities_gateway.execute_capability",
+        execute_capability_mock,
+    )
+    db = AsyncMock()
+    db.execute = AsyncMock(return_value=_ScalarOneResult(SimpleNamespace(id=business_profile_id)))
+
+    payloads: list[dict] = []
+    async for line in orchestrator.stream_chat_turn(
+        domain="growth",
+        context={"business_profile_id": business_profile_id},
+        messages=[{"role": "user", "content": "Run a Reddit radar search for month end close."}],
+        system_prompt=None,
+        db=db,
+        current_user={"id": str(uuid4()), "is_superadmin": True},
+        http_request=SimpleNamespace(),
+    ):
+        payloads.append(_parse_sse_line(line))
+
+    assert any(
+        p.get("type") == "status_update"
+        and p.get("label") == "Worker queued"
+        and p.get("phase") == "queued"
+        and p.get("status_family") == "worker"
+        and p.get("worker_type") == "Demand Radar"
+        and p.get("task_id") == "task-growth-1"
+        for p in payloads
+    )
+
+
+@pytest.mark.asyncio
 async def test_stream_chat_turn_keeps_sandbox_error_in_force_mode(monkeypatch):
     orchestrator = WorkspaceToolRuntimeOrchestrator()
 

@@ -129,6 +129,19 @@ function writeSeenMap(map: SeenMap) {
   localStorage.setItem(CHAT_SEEN_KEY, JSON.stringify(map));
 }
 
+type HistoryDomainFilter = 'all' | 'finance_ops' | 'engineering_ops' | 'growth_ops';
+
+const HISTORY_DOMAIN_OPTIONS: Array<{
+  value: HistoryDomainFilter;
+  label: string;
+  domainKey?: 'finance_ops' | 'engineering_ops' | 'growth_ops';
+}> = [
+  { value: 'all', label: 'All ops' },
+  { value: 'finance_ops', label: 'Finance', domainKey: 'finance_ops' },
+  { value: 'engineering_ops', label: 'Engineering', domainKey: 'engineering_ops' },
+  { value: 'growth_ops', label: 'Growth', domainKey: 'growth_ops' },
+];
+
 function markHistorySessionSeen(
   sessionId: string,
   seenMap: SeenMap,
@@ -174,9 +187,7 @@ export function InboxPopover({
 
   // Chats
   const [historySessions, setHistorySessions] = useState<LocalChatHistorySession[]>([]);
-  const [historyOperationFilter, setHistoryOperationFilter] = useState<
-    'all' | 'month_end_close' | 'reporting' | 'forecasting' | 'board_updates'
-  >('all');
+  const [historyDomainFilter, setHistoryDomainFilter] = useState<HistoryDomainFilter>('all');
   const [historySearchQuery, setHistorySearchQuery] = useState('');
   const [notificationSearchQuery, setNotificationSearchQuery] = useState('');
   const [seenMap, setSeenMap] = useState<SeenMap>(() => readSeenMap());
@@ -185,7 +196,7 @@ export function InboxPopover({
     const persisted = readOverlayState<{
       is_open?: boolean;
       active_tab?: 'chats' | 'notifications';
-      history_operation_filter?: 'all' | 'month_end_close' | 'reporting' | 'forecasting' | 'board_updates';
+      history_domain_filter?: HistoryDomainFilter;
     }>(continuityKey);
 
     if (persisted) {
@@ -193,15 +204,14 @@ export function InboxPopover({
       if (persisted.active_tab === 'chats' || persisted.active_tab === 'notifications') {
         setActiveTab(persisted.active_tab);
       }
-      const nextFilter = persisted.history_operation_filter;
+      const nextFilter = persisted.history_domain_filter;
       if (
         nextFilter === 'all' ||
-        nextFilter === 'month_end_close' ||
-        nextFilter === 'reporting' ||
-        nextFilter === 'forecasting' ||
-        nextFilter === 'board_updates'
+        nextFilter === 'finance_ops' ||
+        nextFilter === 'engineering_ops' ||
+        nextFilter === 'growth_ops'
       ) {
-        setHistoryOperationFilter(nextFilter);
+        setHistoryDomainFilter(nextFilter);
       }
     }
 
@@ -213,20 +223,20 @@ export function InboxPopover({
     writeOverlayState(continuityKey, {
       is_open: isOpen,
       active_tab: activeTab,
-      history_operation_filter: historyOperationFilter,
+      history_domain_filter: historyDomainFilter,
     });
-  }, [activeTab, continuityKey, historyOperationFilter, isOpen]);
+  }, [activeTab, continuityKey, historyDomainFilter, isOpen]);
 
   const filteredHistorySessions = useMemo(() => {
-    const operationScoped =
-      historyOperationFilter === 'all'
+    const domainScoped =
+      historyDomainFilter === 'all'
         ? historySessions
-        : historySessions.filter((s) => s.metadata?.operationType === historyOperationFilter);
+        : historySessions.filter((s) => s.metadata?.domain === historyDomainFilter);
 
     const query = historySearchQuery.trim().toLowerCase();
-    if (!query) return operationScoped;
+    if (!query) return domainScoped;
 
-    return operationScoped.filter((session) => {
+    return domainScoped.filter((session) => {
       const haystack = [
         session.title,
         session.metadata?.summary,
@@ -237,7 +247,7 @@ export function InboxPopover({
         .toLowerCase();
       return haystack.includes(query);
     });
-  }, [historyOperationFilter, historySearchQuery, historySessions]);
+  }, [historyDomainFilter, historySearchQuery, historySessions]);
 
   const currentMode = useMemo<'chat' | 'govern'>(() => {
     if (location.pathname.includes('/setup/chat')) return 'chat';
@@ -735,20 +745,21 @@ export function InboxPopover({
                       New chat
                     </button>
                     <select
-                      value={historyOperationFilter}
-                      onChange={(e) =>
-                        setHistoryOperationFilter(
-                          e.target.value as 'all' | 'month_end_close' | 'reporting' | 'forecasting' | 'board_updates'
-                        )
-                      }
+                      value={historyDomainFilter}
+                      onChange={(e) => setHistoryDomainFilter(e.target.value as HistoryDomainFilter)}
                       className="rounded-lg border border-border bg-background px-2 py-1 text-[11px] text-foreground"
-                      aria-label="Filter chats by business operation"
+                      aria-label="Filter chats by workspace domain"
                     >
-                      <option value="all">All ops</option>
-                      <option value="month_end_close">Month-end close</option>
-                      <option value="reporting">Reporting</option>
-                      <option value="forecasting">Forecasting</option>
-                      <option value="board_updates">Board updates</option>
+                      {HISTORY_DOMAIN_OPTIONS.map((option) => {
+                        const disabled = option.domainKey
+                          ? !allowedDomains.includes(option.domainKey)
+                          : false;
+                        return (
+                          <option key={option.value} value={option.value} disabled={disabled}>
+                            {option.label}
+                          </option>
+                        );
+                      })}
                     </select>
                   </>
                 )}

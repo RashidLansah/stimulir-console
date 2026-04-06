@@ -2248,6 +2248,108 @@ def _build_prompt_from_messages(messages: List[ChatMessage]) -> str:
     return prompt[-MAX_CONTEXT_PROMPT_CHARS:] if len(prompt) > MAX_CONTEXT_PROMPT_CHARS else prompt
 
 
+def _finance_request_profile(user_prompt: str, context: Optional[Dict[str, Any]]) -> Dict[str, bool]:
+    ctx = context or {}
+    normalized = re.sub(
+        r"\s+",
+        " ",
+        " ".join(
+            part
+            for part in [
+                str(user_prompt or ""),
+                str(ctx.get("operation_type") or ""),
+                " ".join(str(item).strip() for item in (ctx.get("tools_intended") or []) if str(item).strip()),
+            ]
+            if str(part or "").strip()
+        ).lower(),
+    ).strip()
+    collections_heavy = any(
+        phrase in normalized
+        for phrase in (
+            "who owes us",
+            "outstanding invoice",
+            "unpaid invoice",
+            "overdue invoice",
+            "chase invoice",
+            "accounts receivable",
+            "collect cash",
+        )
+    )
+    expense_heavy = any(
+        phrase in normalized
+        for phrase in (
+            "missing receipt",
+            "missing bill",
+            "expense receipt",
+            "vendor receipt",
+            "business expense",
+            "categorize expense",
+            "employee expense",
+        )
+    )
+    reconciliation_heavy = any(
+        phrase in normalized
+        for phrase in (
+            "reconciliation",
+            "reconcile",
+            "bank match",
+            "match transaction",
+            "statement",
+            "ledger mismatch",
+        )
+    )
+    reporting_heavy = any(
+        phrase in normalized
+        for phrase in (
+            "report",
+            "forecast",
+            "board update",
+            "month end",
+            "p&l",
+            "cash flow",
+            "close progress",
+        )
+    )
+    multi_step = bool(re.search(r"\b(and|then|compare|prioritize|sequence|plan)\b", normalized))
+    return {
+        "collections_heavy": collections_heavy,
+        "expense_heavy": expense_heavy,
+        "reconciliation_heavy": reconciliation_heavy,
+        "reporting_heavy": reporting_heavy,
+        "multi_step": multi_step,
+    }
+
+
+def _build_finance_orchestrator_contract(*, user_prompt: str, context: Optional[Dict[str, Any]]) -> str:
+    profile = _finance_request_profile(user_prompt, context)
+    return "\n".join(
+        [
+            "<finance_orchestrator_contract>",
+            "Operate as a finance ops orchestrator, not a prose-only narrator.",
+            "Decision rules:",
+            "- Use current task data, connected-provider evidence, and live finance snapshots before giving a verdict.",
+            "- If the answer depends on current finance state or requires an action, emit tool_intents before the final answer. Do not narrate 'checking' or 'chasing' without dispatching the tool.",
+            "- Distinguish collections from expenses: unpaid or overdue customer invoices are accounts-receivable chase work; missing receipts or vendor bills are business-expense evidence work.",
+            "- For reconciliations, reports, and close status, prefer structured live evidence first and only then synthesize the operator-facing answer.",
+            "- When an operation queues follow-up work, say what was queued, why it matters, and what will come back later.",
+            "Specialist roster:",
+            "- Collections Operator: unpaid customer invoices, receivables, payment chase, overdue cash collection.",
+            "- Expense Operator: missing receipts, vendor bills, categorization, and employee expense follow-up.",
+            "- Reconciliation Operator: bank/ledger matching, exceptions, and close blockers.",
+            "- Reporting Operator: month-end progress, reporting, forecast framing, and board-ready summaries.",
+            (
+                "Current request profile: "
+                f"collections_heavy={str(profile['collections_heavy']).lower()}, "
+                f"expense_heavy={str(profile['expense_heavy']).lower()}, "
+                f"reconciliation_heavy={str(profile['reconciliation_heavy']).lower()}, "
+                f"reporting_heavy={str(profile['reporting_heavy']).lower()}, "
+                f"multi_step={str(profile['multi_step']).lower()}."
+            ),
+            "</finance_orchestrator_contract>",
+        ]
+    )
+
+
 def _slugify(value: str) -> str:
     slug = re.sub(r"[^a-zA-Z0-9]+", "-", (value or "artifact").strip().lower()).strip("-")
     return slug or "artifact"
@@ -2802,6 +2904,7 @@ async def _build_finance_assembled_prompt(
     preferred_artifact_type: str,
     visualization_required: bool,
     persona_selection: PersonaSelection,
+    user_prompt: str = "",
     current_user: Optional[dict[str, Any]] = None,
 ) -> str:
     """Build finance system prompt using modular assembly + artifact augmentation."""
@@ -2930,7 +3033,15 @@ async def _build_finance_assembled_prompt(
             snapshot_status_value=live_finance_snapshot_status or None,
         )
     )
-    return append_evidence_to_prompt(assembled, evidence_sections, augmentation=augmentation)
+    return append_evidence_to_prompt(
+        assembled,
+        evidence_sections,
+        augmentation=augmentation,
+        trailing=_build_finance_orchestrator_contract(
+            user_prompt=user_prompt,
+            context=ctx,
+        ),
+    )
 
 
 async def execute_finance_action_proposal(
@@ -3714,6 +3825,7 @@ async def finance_chat_completion(
         preferred_artifact_type=preferred_artifact_type,
         visualization_required=visualization_required,
         persona_selection=persona_selection,
+        user_prompt=last_user_message,
         current_user=current_user,
     )
 
@@ -4055,6 +4167,7 @@ async def finance_chat_stream(
         preferred_artifact_type=preferred_artifact_type,
         visualization_required=visualization_required,
         persona_selection=persona_selection,
+        user_prompt=last_user_message,
         current_user=current_user,
     )
     _stream_context = dict(request.context or {})
@@ -4287,6 +4400,7 @@ async def finance_chat_stream_vercel_debug(
         preferred_artifact_type=preferred_artifact_type,
         visualization_required=visualization_required,
         persona_selection=persona_selection,
+        user_prompt=last_user_message,
         current_user=current_user,
     )
 
@@ -4363,6 +4477,7 @@ async def finance_chat_prompt_debug(
         preferred_artifact_type=preferred_artifact_type,
         visualization_required=visualization_required,
         persona_selection=persona_selection,
+        user_prompt=last_user_message,
         current_user=current_user,
     )
     evidence_xml = render_xml_evidence_sections({

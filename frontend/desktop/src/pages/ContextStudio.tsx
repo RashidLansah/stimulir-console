@@ -7,7 +7,7 @@ import { WorkerStatusPopover } from '@/components/tasks/WorkerStatusPanel';
 import { InboxPopover } from '@/components/inbox/InboxPopover';
 import { UserProfile } from '@/components/auth/UserProfile';
 import { useScopeStore } from '@/lib/stores/scope-store';
-import { useBusiness } from '@/lib/business-context';
+import { publishOpsDomainContext, useBusiness } from '@/lib/business-context';
 import { readContextPack, type ContextPack } from '@/lib/agent-chat/context-pack';
 import type { ChatAttachment } from '@/lib/types/agent-chat';
 import { ContextStudio as WorkspaceContextStudio, type ContextStudioPinnedItem } from '@/components/context-studio/ContextStudio';
@@ -290,6 +290,13 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
       document.body.classList.remove('finance-ops-theme');
     };
   }, []);
+
+  useEffect(() => {
+    if (threadType === 'setup') return;
+    publishOpsDomainContext(opsDomain, {
+      basePath: `/ops/${opsDomain}`,
+    });
+  }, [opsDomain, threadType]);
 
   useEffect(() => {
     if (isSetupThread) return;

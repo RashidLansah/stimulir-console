@@ -793,6 +793,7 @@ class GrowthExperiment(Base):
 class GrowthTaskType(str, enum.Enum):
     """Types of growth worker tasks."""
     RADAR_SCAN = "radar_scan"  # Scan a topic for signals
+    ADHOC_RADAR_SEARCH = "adhoc_radar_search"  # Run a rich ad hoc radar search brief
     LEAD_ENRICHMENT = "lead_enrichment"  # Enrich a lead
     SIGNAL_ANALYSIS = "signal_analysis"  # Analyze a signal with LLM
     ARTIFACT_GENERATION = "artifact_generation"  # Generate an artifact

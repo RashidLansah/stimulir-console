@@ -4,6 +4,7 @@ import {
   getGovernRouteSegment,
   getGovernViewModeFromPathname,
   getGovernViewModeFromSegment,
+  getOpsChatPath,
   getOpsGovernPath,
   readLastOpsPrimaryMode,
   readLastOpsChatPath,
@@ -47,6 +48,15 @@ describe('ops routing helpers', () => {
         monthKey: '2026-03',
       })
     ).toBe('/ops/finance/govern/swipe?taskId=task-123&month=2026-03');
+  });
+
+  it('builds chat routes that can force a fresh workspace conversation', () => {
+    expect(
+      getOpsChatPath('growth', {
+        monthKey: '2026-03',
+        freshToken: 'switch-123',
+      }),
+    ).toBe('/ops/growth/chat?month=2026-03&fresh=switch-123');
   });
 
   it('persists and restores the last govern submode per domain/profile', () => {

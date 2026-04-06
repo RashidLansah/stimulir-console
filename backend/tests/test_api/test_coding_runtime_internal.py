@@ -115,3 +115,42 @@ async def test_create_github_draft_pr_uses_default_branch(monkeypatch):
     assert response["number"] == 42
     assert response["base_branch"] == "main"
     assert response["head_branch"] == "stm-12-readme"
+
+
+@pytest.mark.asyncio
+async def test_growth_run_radar_search_delegates_to_runtime_capability(monkeypatch):
+    monkeypatch.setattr(
+        coding_runtime_internal,
+        "_require_internal_runtime_key",
+        lambda _request: None,
+    )
+    execute_mock = AsyncMock(
+        return_value={
+            "invocation_id": str(uuid4()),
+            "success": True,
+            "cards": [{"cardId": "growth-signal:test", "type": "growth_signal_result"}],
+        }
+    )
+    monkeypatch.setattr(
+        coding_runtime_internal,
+        "_execute_runtime_growth_capability",
+        execute_mock,
+    )
+
+    response = await coding_runtime_internal.growth_run_radar_search(
+        payload=coding_runtime_internal.GrowthRadarSearchRuntimeRequest(
+            user_id=str(uuid4()),
+            business_profile_id=str(uuid4()),
+            platform="reddit",
+            keywords=["month end close"],
+            subreddits=["accounting"],
+            use_auth=False,
+            max_results=5,
+        ),
+        request=SimpleNamespace(headers={}),
+        db=AsyncMock(),
+    )
+
+    assert response["success"] is True
+    assert response["cards"][0]["type"] == "growth_signal_result"
+    execute_mock.assert_awaited_once()

@@ -20,22 +20,24 @@ const BusinessContext = createContext<BusinessContextType | undefined>(undefined
 const ACTIVE_PROFILE_STORAGE_KEY = 'stimulir_active_profile_id';
 const BUSINESS_CONTEXT_CACHE_PREFIX = 'stimulir:business_context:v1:';
 const BOOTSTRAP_QUERY_STALE_MS = 5 * 60_000;
+export const OPS_DOMAIN_CONTEXT_EVENT = 'stimulir:ops-domain-context-change';
 
 type CachedBusinessContext = {
   ts: number;
+  opsDomain: OpsDomain;
   profiles: BusinessProfile[];
   activeProfileId: string | null;
   emptyStatePrompts?: OpsEmptyStatePrompt[];
 };
 
-function businessContextCacheKey(userId: string): string {
-  return `${BUSINESS_CONTEXT_CACHE_PREFIX}${userId}`;
+function businessContextCacheKey(userId: string, opsDomain: OpsDomain): string {
+  return `${BUSINESS_CONTEXT_CACHE_PREFIX}${userId}:${opsDomain}`;
 }
 
-function readCachedBusinessContext(userId: string): CachedBusinessContext | null {
+function readCachedBusinessContext(userId: string, opsDomain: OpsDomain): CachedBusinessContext | null {
   if (!userId) return null;
   try {
-    const raw = localStorage.getItem(businessContextCacheKey(userId));
+    const raw = localStorage.getItem(businessContextCacheKey(userId, opsDomain));
     if (!raw) return null;
     const parsed = JSON.parse(raw) as CachedBusinessContext | null;
     if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.profiles)) return null;
@@ -47,6 +49,7 @@ function readCachedBusinessContext(userId: string): CachedBusinessContext | null
 
 function writeCachedBusinessContext(
   userId: string,
+  opsDomain: OpsDomain,
   profiles: BusinessProfile[],
   activeProfileId: string | null,
   emptyStatePrompts: OpsEmptyStatePrompt[]
@@ -54,9 +57,10 @@ function writeCachedBusinessContext(
   if (!userId) return;
   try {
     localStorage.setItem(
-      businessContextCacheKey(userId),
+      businessContextCacheKey(userId, opsDomain),
       JSON.stringify({
         ts: Date.now(),
+        opsDomain,
         profiles,
         activeProfileId,
         emptyStatePrompts,
@@ -84,11 +88,32 @@ function resolveCurrentOpsDomain(): OpsDomain {
   return 'finance';
 }
 
+export function publishOpsDomainContext(domain: OpsDomain, options?: { basePath?: string | null }) {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem('stimulir_last_ops_domain', domain);
+    if (options?.basePath) {
+      localStorage.setItem('stimulir_last_ops_base', options.basePath);
+    }
+  } catch {
+    // ignore
+  }
+  window.dispatchEvent(
+    new CustomEvent(OPS_DOMAIN_CONTEXT_EVENT, {
+      detail: {
+        domain,
+        basePath: options?.basePath || null,
+      },
+    })
+  );
+}
+
 export function BusinessProvider({ children }: { children: React.ReactNode }) {
   const [activeProfile, setActiveProfileState] = useState<BusinessProfile | null>(null);
   const [profiles, setProfiles] = useState<BusinessProfile[]>([]);
   const [emptyStatePrompts, setEmptyStatePrompts] = useState<OpsEmptyStatePrompt[]>([]);
   const [loading, setLoading] = useState(false);
+  const [currentOpsDomain, setCurrentOpsDomain] = useState<OpsDomain>(() => resolveCurrentOpsDomain());
   const [requestedProfileId, setRequestedProfileId] = useState<string | null>(() => {
     try {
       return String(localStorage.getItem(ACTIVE_PROFILE_STORAGE_KEY) || '').trim() || null;
@@ -127,21 +152,43 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
           localStorage.removeItem(ACTIVE_PROFILE_STORAGE_KEY);
         }
       }
-      writeCachedBusinessContext(userId, resolvedProfiles, nextProfileId, resolvedEmptyStatePrompts);
+      writeCachedBusinessContext(
+        userId,
+        currentOpsDomain,
+        resolvedProfiles,
+        nextProfileId,
+        resolvedEmptyStatePrompts
+      );
     },
-    [userId]
+    [currentOpsDomain, userId]
   );
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const syncDomain = () => {
+      const nextDomain = resolveCurrentOpsDomain();
+      setCurrentOpsDomain((current) => (current === nextDomain ? current : nextDomain));
+    };
+    window.addEventListener(OPS_DOMAIN_CONTEXT_EVENT, syncDomain);
+    window.addEventListener('popstate', syncDomain);
+    window.addEventListener('hashchange', syncDomain);
+    return () => {
+      window.removeEventListener(OPS_DOMAIN_CONTEXT_EVENT, syncDomain);
+      window.removeEventListener('popstate', syncDomain);
+      window.removeEventListener('hashchange', syncDomain);
+    };
+  }, []);
 
   const bootstrapParams = useMemo(() => {
     if (!user) return null;
     return {
-      ops_domain: resolveCurrentOpsDomain(),
+      ops_domain: currentOpsDomain,
       month: monthScopeKeyFromStorage(),
       business_profile_id: requestedProfileId,
       skip: 0,
       limit: 50,
     } as const;
-  }, [requestedProfileId, user]);
+  }, [currentOpsDomain, requestedProfileId, user]);
 
   const bootstrapQuery = useQuery({
     queryKey: [
@@ -223,7 +270,7 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     if (!userId) return;
-    const cached = readCachedBusinessContext(userId);
+    const cached = readCachedBusinessContext(userId, currentOpsDomain);
     if (!cached || cached.profiles.length === 0) return;
     setProfiles(cached.profiles);
     setEmptyStatePrompts(cached.emptyStatePrompts || []);
@@ -235,10 +282,15 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
     setLoading(false);
     traceLoad('business.cache.restore', {
       userId,
+      opsDomain: currentOpsDomain,
       profileCount: cached.profiles.length,
       activeProfileId: preferredProfile?.id || null,
     });
-  }, [applyResolvedActiveProfile, requestedProfileId, userId]);
+  }, [applyResolvedActiveProfile, currentOpsDomain, requestedProfileId, userId]);
+
+  useEffect(() => {
+    setEmptyStatePrompts([]);
+  }, [currentOpsDomain]);
 
   const setActiveProfile = (profile: BusinessProfile | null) => {
     applyResolvedActiveProfile(profile, profiles);

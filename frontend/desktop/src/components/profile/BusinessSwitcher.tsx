@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect, useMemo } from 'react';
-import { useBusiness } from '@/lib/business-context';
+import { publishOpsDomainContext, useBusiness } from '@/lib/business-context';
 import {
   Building2,
   ChevronDown,
@@ -17,6 +17,7 @@ import { useIsMobile } from '@/lib/hooks/useIsMobile';
 import { readOverlayState, writeOverlayState } from '@/lib/ui/popover-continuity';
 import { type OpsWorkspace, useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
 import { Badge } from '@/components/ui/badge';
+import { getOpsChatPath, writeLastOpsPrimaryMode } from '@/lib/ops/routing';
 
 type BusinessSwitcherVariant = 'default' | 'header';
 
@@ -182,7 +183,18 @@ export function BusinessSwitcher({
   const openOps = (domain: OpsWorkspace) => {
     const rootPrefix = location.pathname.startsWith('/mobile/') ? '/mobile' : '/ops';
     const month = new URLSearchParams(location.search).get('month');
-    const target = month ? `${rootPrefix}/${domain}?month=${month}` : `${rootPrefix}/${domain}`;
+    const basePath = `${rootPrefix}/${domain}`;
+    publishOpsDomainContext(domain, { basePath });
+    const target =
+      rootPrefix === '/mobile'
+        ? month
+          ? `${basePath}/inbox/new?month=${month}`
+          : `${basePath}/inbox/new`
+        : getOpsChatPath(domain, {
+            monthKey: month || undefined,
+            freshToken: '1',
+          });
+    writeLastOpsPrimaryMode(domain, 'chat', activeProfile?.id, month || undefined);
     setIsOpen(false);
     navigate(target);
   };

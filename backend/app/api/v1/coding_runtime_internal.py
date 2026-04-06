@@ -5,16 +5,20 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.business_scope import BusinessScope, authorize_business_profile_access_or_superadmin
 from app.core.config import settings
 from app.core.database import get_db
+from app.models.user import User
 from app.services.capabilities_gateway import (
     CapabilityExecutionError,
     _get_engineering_integration_config,
     _github_api_request,
     _resolve_github_access_token,
     _resolve_github_repo_targets,
+    execute_capability,
 )
 
 router = APIRouter()
@@ -48,6 +52,39 @@ class GitHubDraftPrRequest(BaseModel):
     body: str | None = None
     head_branch: str
     base_branch: str | None = None
+
+
+class GrowthRuntimeRequest(BaseModel):
+    user_id: str
+    business_profile_id: str
+
+
+class GrowthSignalsRuntimeRequest(GrowthRuntimeRequest):
+    query: str | None = None
+    source: str | None = None
+    stage: str | None = None
+    limit: int | None = None
+
+
+class GrowthLeadsRuntimeRequest(GrowthRuntimeRequest):
+    search: str | None = None
+    stage: str | None = None
+    enrichment_status: str | None = None
+    limit: int | None = None
+
+
+class GrowthRadarSearchRuntimeRequest(GrowthRuntimeRequest):
+    platform: str
+    keywords: list[str]
+    subreddits: list[str] | None = None
+    hashtags: list[str] | None = None
+    publications: list[str] | None = None
+    substack_publications: list[str] | None = None
+    linkedin_keywords: list[str] | None = None
+    lookback_window: str | None = None
+    use_auth: bool | None = None
+    max_results: int | None = None
+    exa_max_results: int | None = None
 
 
 async def _resolve_runtime_github_context(
@@ -95,6 +132,65 @@ async def _resolve_runtime_github_context(
         "token": token,
         "repo_full_name": repo_target["full_name"],
         "default_branch": default_branch,
+    }
+
+
+async def _resolve_runtime_growth_scope(
+    *,
+    db: AsyncSession,
+    user_id: str,
+    business_profile_id: str,
+) -> tuple[dict[str, Any], BusinessScope]:
+    try:
+        business_uuid = UUID(str(business_profile_id))
+        user_uuid = UUID(str(user_id))
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail="Invalid runtime growth identifiers") from exc
+
+    current_user = {"id": str(user_uuid)}
+    profile = await authorize_business_profile_access_or_superadmin(
+        db=db,
+        business_profile_id=business_uuid,
+        current_user=current_user,
+    )
+    user_result = await db.execute(select(User.is_superadmin).where(User.id == user_uuid))
+    current_user["is_superadmin"] = bool(user_result.scalar_one_or_none())
+    return current_user, BusinessScope(
+        business_profile_id=business_uuid,
+        profile=profile,
+    )
+
+
+async def _execute_runtime_growth_capability(
+    *,
+    db: AsyncSession,
+    request: Request,
+    payload: GrowthRuntimeRequest,
+    capability_key: str,
+    args: dict[str, Any],
+) -> dict[str, Any]:
+    current_user, authorized_scope = await _resolve_runtime_growth_scope(
+        db=db,
+        user_id=payload.user_id,
+        business_profile_id=payload.business_profile_id,
+    )
+    invocation, result = await execute_capability(
+        db=db,
+        request=request,
+        current_user=current_user,
+        key=capability_key,
+        scope={
+            "opsDomain": "growth_ops",
+            "businessProfileId": str(authorized_scope.business_profile_id),
+            "modeContext": "workspace",
+            "surfaceMode": "chat",
+        },
+        args=args,
+        authorized_scope=authorized_scope,
+    )
+    return {
+        "invocation_id": str(invocation.id),
+        **(result if isinstance(result, dict) else {"result": result}),
     }
 
 
@@ -159,3 +255,94 @@ async def create_github_draft_pr(
         "title": str((pr or {}).get("title") or payload.title).strip(),
         "draft": True,
     }
+
+
+@router.post("/growth/signals/list")
+async def growth_list_signals(
+    payload: GrowthSignalsRuntimeRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    _require_internal_runtime_key(request)
+    return await _execute_runtime_growth_capability(
+        db=db,
+        request=request,
+        payload=payload,
+        capability_key="list_growth_signals",
+        args={
+            "query": payload.query,
+            "source": payload.source,
+            "stage": payload.stage,
+            "limit": payload.limit,
+        },
+    )
+
+
+@router.post("/growth/signals/search")
+async def growth_search_signals(
+    payload: GrowthSignalsRuntimeRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    _require_internal_runtime_key(request)
+    return await _execute_runtime_growth_capability(
+        db=db,
+        request=request,
+        payload=payload,
+        capability_key="search_growth_signals",
+        args={
+            "query": payload.query,
+            "source": payload.source,
+            "stage": payload.stage,
+            "limit": payload.limit,
+        },
+    )
+
+
+@router.post("/growth/leads/list")
+async def growth_list_leads(
+    payload: GrowthLeadsRuntimeRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    _require_internal_runtime_key(request)
+    return await _execute_runtime_growth_capability(
+        db=db,
+        request=request,
+        payload=payload,
+        capability_key="list_growth_leads",
+        args={
+            "search": payload.search,
+            "stage": payload.stage,
+            "enrichmentStatus": payload.enrichment_status,
+            "limit": payload.limit,
+        },
+    )
+
+
+@router.post("/growth/radar/search")
+async def growth_run_radar_search(
+    payload: GrowthRadarSearchRuntimeRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    _require_internal_runtime_key(request)
+    return await _execute_runtime_growth_capability(
+        db=db,
+        request=request,
+        payload=payload,
+        capability_key="run_growth_radar_search",
+        args={
+            "platform": payload.platform,
+            "keywords": payload.keywords,
+            "subreddits": payload.subreddits,
+            "hashtags": payload.hashtags,
+            "publications": payload.publications,
+            "substackPublications": payload.substack_publications,
+            "linkedinKeywords": payload.linkedin_keywords,
+            "lookbackWindow": payload.lookback_window,
+            "useAuth": payload.use_auth,
+            "maxResults": payload.max_results,
+            "exaMaxResults": payload.exa_max_results,
+        },
+    )

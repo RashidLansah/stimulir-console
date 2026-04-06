@@ -198,10 +198,31 @@ function FileRefBlock({ part }: { part: FileRefPart }) {
 }
 
 function StatusBlock({ part }: { part: StatusPart }) {
+  const phaseLabel = String(part.phase || '').trim();
+  const phaseTone =
+    phaseLabel === 'completed'
+      ? 'bg-emerald-100 text-emerald-700'
+      : phaseLabel === 'failed'
+        ? 'bg-rose-100 text-rose-700'
+        : phaseLabel === 'queued'
+          ? 'bg-sky-100 text-sky-700'
+          : phaseLabel === 'leased'
+            ? 'bg-indigo-100 text-indigo-700'
+            : phaseLabel === 'partial_result'
+              ? 'bg-violet-100 text-violet-700'
+              : phaseLabel === 'synthesizing'
+                ? 'bg-amber-100 text-amber-700'
+                : 'bg-secondary text-muted-foreground';
   return (
-    <div className="my-1.5 flex items-center gap-2 text-xs text-muted-foreground">
+    <div className="my-1.5 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
       <Info className="h-3 w-3" />
       <span className="font-medium">{part.label}</span>
+      {phaseLabel ? (
+        <span className={cn('rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide', phaseTone)}>
+          {phaseLabel.replace(/_/g, ' ')}
+        </span>
+      ) : null}
+      {part.workerType ? <span>· {part.workerType}</span> : null}
       {part.detail && <span>— {part.detail}</span>}
     </div>
   );

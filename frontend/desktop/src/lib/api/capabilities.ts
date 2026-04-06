@@ -20,6 +20,10 @@ export type ExtAppCardType =
   | 'batch_approval_summary'
   | 'sync_status'
   | 'worker_dispatch_progress'
+  | 'growth_radar_results'
+  | 'growth_segment_compare'
+  | 'growth_experiment_summary'
+  | 'growth_analysis_report'
   | 'engineering_integration_summary'
   | 'engineering_pull_request_summary'
   | 'engineering_linear_issue_summary'
@@ -186,6 +190,13 @@ export interface InvocationStatusResponse {
   updatedAt: string;
   cards: ExtAppCard[];
   result?: Record<string, any> | null;
+}
+
+export interface GrowthWorkerTaskCardResponse {
+  success: boolean;
+  task_id: string;
+  task_status: string;
+  card?: ExtAppCard | null;
 }
 
 export interface RuntimeExtAppCard extends ExtAppCard {
@@ -371,6 +382,11 @@ export const capabilitiesApi = {
     const response = await apiClient.post('/api/v1/capabilities/invocations/batch-status', {
       invocationIds,
     });
+    return response.data;
+  },
+
+  getGrowthWorkerTaskCard: async (taskId: string): Promise<GrowthWorkerTaskCardResponse> => {
+    const response = await apiClient.get(`/api/v1/growth/worker/tasks/${taskId}/ext-card`);
     return response.data;
   },
 

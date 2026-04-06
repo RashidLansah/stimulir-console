@@ -13,11 +13,12 @@ Provides endpoints for:
 from __future__ import annotations
 
 import json
+import inspect
 import logging
 import re
 import uuid
 from datetime import date, datetime, timedelta
-from typing import Any, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Optional
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, BackgroundTasks, Body, Header, Request
@@ -35,7 +36,7 @@ from app.api.business_scope import (
 )
 from app.core.config import settings
 from app.core.tenant_scope import pop_growth_scope, push_growth_scope
-from app.core.database import get_db
+from app.core.database import get_async_session, get_db
 from app.services.persona_router import PersonaSelection, select_persona
 from app.services.business_provider_context import augment_business_provider_prompt_context
 from app.services.growth_prompt_context import augment_growth_prompt_context as _augment_growth_prompt_context
@@ -72,6 +73,8 @@ from app.models.growth import (
     GrowthExperiment,
     GrowthNotionConfig,
     GrowthWorkerTask,
+    GrowthTaskType,
+    GrowthTaskStatus,
     GrowthInsight,
     GrowthAnalysisConfig,
     GrowthAnalysisTask,
@@ -238,6 +241,24 @@ def normalize_lookback_window(value: Optional[str]) -> str:
             detail=f"Invalid lookback_window '{value}'. Allowed: 24h, 3d, 7d, 30d",
         )
     return raw
+
+
+def _lookback_label(lookback_window: str) -> str:
+    if lookback_window == "24h":
+        return "last 24 hours"
+    if lookback_window == "3d":
+        return "last 3 days"
+    if lookback_window == "7d":
+        return "last 7 days"
+    return "last 30 days"
+
+
+def _reddit_time_param(lookback_window: str) -> str:
+    if lookback_window == "24h":
+        return "day"
+    if lookback_window in {"3d", "7d"}:
+        return "week"
+    return "month"
 
 
 def normalize_people_filters(values: Optional[List[str]], *, default_all: bool = False) -> List[str]:
@@ -636,8 +657,18 @@ class PlatformSearchRequest(BaseModel):
     subreddits: Optional[List[str]] = Field(None, description="Subreddits to search (Reddit only)")
     hashtags: Optional[List[str]] = Field(None, description="Hashtags to include (Twitter/Instagram)")
     publications: Optional[List[str]] = Field(None, description="Substack publications to scope search")
+    substack_publications: Optional[List[str]] = Field(None, description="Alias for Substack publications")
+    linkedin_keywords: Optional[List[str]] = Field(None, description="LinkedIn-specific keywords")
+    lookback_window: Optional[str] = Field(None, description="Optional lookback hint such as 24h, 3d, 7d, or 30d")
+    exa_max_results: Optional[int] = Field(None, description="Optional Exa-specific result cap", ge=1, le=50)
     use_auth: bool = Field(False, description="Use authenticated browser context if available")
     max_results: int = Field(10, description="Maximum results to return", ge=1, le=50)
+
+
+RADAR_WORKER_TASK_TYPES = (
+    GrowthTaskType.RADAR_SCAN.value,
+    GrowthTaskType.ADHOC_RADAR_SEARCH.value,
+)
 
 class BrowserContextStatusResponse(BaseModel):
     """Response for browser context availability check."""
@@ -1818,6 +1849,765 @@ async def run_demand_radar(
     }
 
 
+async def queue_platform_search_request(
+    *,
+    request: PlatformSearchRequest,
+    business_profile_id: UUID,
+) -> dict[str, Any]:
+    """Queue a durable ad hoc radar search task using the shared platform search specification."""
+    from app.services.growth_worker_executor import create_adhoc_radar_search_task, start_growth_worker
+
+    platform = str(request.platform or "").strip().lower()
+    if platform not in VALID_PLATFORM_SEARCH_PLATFORMS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid platform. Must be one of: {', '.join(sorted(VALID_PLATFORM_SEARCH_PLATFORMS))}",
+        )
+
+    keywords = _normalized_platform_search_keywords(request)
+    if not keywords:
+        raise HTTPException(status_code=422, detail="At least one keyword is required")
+
+    task_info = await create_adhoc_radar_search_task(
+        request=request.model_copy(update={"platform": platform, "keywords": keywords}),
+        business_profile_id=business_profile_id,
+    )
+
+    try:
+        await start_growth_worker()
+        worker_started = True
+    except Exception as e:
+        logger.warning(f"Failed to start growth worker for ad hoc radar search: {e}")
+        worker_started = False
+
+    task_id = task_info.get("task_id")
+    keywords = [str(item).strip() for item in (task_info.get("keywords") or keywords) if str(item).strip()]
+    platform_label = str(task_info.get("platform") or platform).replace("_", " ").strip()
+    return {
+        "success": True,
+        "message": (
+            f"Queued ad hoc {platform_label or 'market'} radar search"
+            + (f" for {', '.join(keywords)}." if keywords else ".")
+        ),
+        "task_count": 1,
+        "task_ids": [str(task_id)] if task_id else [],
+        "worker_started": worker_started,
+        "platform": str(task_info.get("platform") or platform).strip().lower(),
+        "keywords": keywords,
+    }
+
+
+VALID_PLATFORM_SEARCH_PLATFORMS = {
+    "reddit",
+    "linkedin",
+    "web_search",
+    "twitter",
+    "hackernews",
+    "instagram",
+    "producthunt",
+    "substack",
+}
+
+
+def _normalized_platform_search_keywords(request: PlatformSearchRequest) -> List[str]:
+    keywords = [str(keyword).strip() for keyword in (request.keywords or []) if str(keyword).strip()]
+    if request.platform == "linkedin":
+        linkedin_keywords = [
+            str(keyword).strip()
+            for keyword in (request.linkedin_keywords or [])
+            if str(keyword).strip()
+        ]
+        if linkedin_keywords:
+            keywords = linkedin_keywords + [keyword for keyword in keywords if keyword not in linkedin_keywords]
+    return keywords[:5]
+
+
+def _normalized_substack_publications(request: PlatformSearchRequest) -> List[str]:
+    values = request.substack_publications or request.publications or []
+    publications: List[str] = []
+    for value in values:
+        cleaned = str(value).strip()
+        if cleaned:
+            publications.append(cleaned)
+    return publications[:5]
+
+
+def _extract_signal_entries(parsed: Any) -> List[dict[str, Any]]:
+    if isinstance(parsed, list):
+        return [item for item in parsed if isinstance(item, dict)]
+    if isinstance(parsed, dict):
+        for key in ("signals", "results", "posts", "items"):
+            values = parsed.get(key)
+            if isinstance(values, list):
+                return [item for item in values if isinstance(item, dict)]
+    return []
+
+
+async def execute_platform_search_request(
+    *,
+    request: PlatformSearchRequest,
+    business_profile_id: UUID | None,
+    db: AsyncSession | None = None,
+    progress_callback: Optional[Callable[[dict[str, Any]], Awaitable[None] | None]] = None,
+) -> dict[str, Any]:
+    """
+    Execute an ad hoc platform search and persist scoped signals.
+
+    This helper is shared by the public growth route, direct capabilities, and
+    the internal coding-runtime bridge so they all use the same search logic.
+    """
+    from app.models.growth import DemandSignal
+    from app.services.exa_search import exa_results_to_signal_payloads, search_exa
+    from app.services.growth_prompt_loader import get_prompt_loader
+    from app.services.growth_worker import execute_growth_browser_task, parse_browser_result
+
+    platform = str(request.platform or "").strip().lower()
+    if platform not in VALID_PLATFORM_SEARCH_PLATFORMS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid platform. Must be one of: {', '.join(sorted(VALID_PLATFORM_SEARCH_PLATFORMS))}",
+        )
+
+    keywords = _normalized_platform_search_keywords(request)
+    if not keywords:
+        raise HTTPException(status_code=422, detail="At least one keyword is required")
+
+    publications = _normalized_substack_publications(request)
+    lookback_window = normalize_lookback_window(request.lookback_window)
+    lookback_label = _lookback_label(lookback_window)
+    reddit_time = _reddit_time_param(lookback_window)
+    max_results = int(request.exa_max_results or request.max_results or 10)
+    max_results = max(1, min(max_results, 50))
+    loader = get_prompt_loader()
+    raw_results: List[dict[str, Any]] = []
+
+    async def _emit_progress(payload: dict[str, Any]) -> None:
+        if progress_callback is None:
+            return
+        try:
+            maybe_result = progress_callback(payload)
+            if inspect.isawaitable(maybe_result):
+                await maybe_result
+        except Exception:
+            logger.debug("Growth platform-search progress callback failed", exc_info=True)
+
+    def _raw_signal_count(payload: Any) -> int:
+        if isinstance(payload, dict):
+            rows = payload.get("signals")
+            if isinstance(rows, list):
+                return len(rows)
+        if isinstance(payload, list):
+            return len(payload)
+        return 0
+
+    for keyword in keywords:
+        if platform == "web_search":
+            try:
+                await _emit_progress(
+                    {
+                        "phase": "running",
+                        "platform": platform,
+                        "keyword": keyword,
+                        "status_text": f'Searching the web for "{keyword}"',
+                    }
+                )
+                people_results = await search_exa(
+                    query=keyword,
+                    category="people",
+                    num_results=max_results,
+                    search_type="auto",
+                )
+                company_results = await search_exa(
+                    query=keyword,
+                    category="company",
+                    num_results=max(5, min(max_results, 15)),
+                    search_type="auto",
+                )
+                people_signals = exa_results_to_signal_payloads(
+                    people_results,
+                    source="web_search",
+                    query=keyword,
+                )
+                company_signals = exa_results_to_signal_payloads(
+                    company_results,
+                    source="company",
+                    query=keyword,
+                )
+                web_signals = people_signals + company_signals
+                raw_results.append({"signals": web_signals})
+                await _emit_progress(
+                    {
+                        "phase": "partial_result",
+                        "platform": platform,
+                        "keyword": keyword,
+                        "result_count": len(web_signals),
+                        "status_text": f'Collected {len(web_signals)} web result(s) for "{keyword}"',
+                    }
+                )
+            except Exception as exc:
+                logger.error("Web search failed for keyword '%s': %s", keyword, exc)
+                raw_results.append({"error": f"web_search_failed:{exc}"})
+            continue
+
+        if platform == "reddit":
+            subreddits = [str(item).strip() for item in (request.subreddits or []) if str(item).strip()]
+            target_subreddits = subreddits[:3] or ["all"]
+            for subreddit in target_subreddits:
+                await _emit_progress(
+                    {
+                        "phase": "running",
+                        "platform": platform,
+                        "keyword": keyword,
+                        "subreddit": subreddit,
+                        "status_text": f'Scanning r/{subreddit} for "{keyword}" ({lookback_label})',
+                    }
+                )
+                prompt = loader.get_prompt(
+                    "reddit",
+                    "signal_search",
+                    subreddit=subreddit,
+                    keyword=keyword,
+                    lookback_reddit=reddit_time,
+                    lookback_label=lookback_label,
+                )
+                if not prompt:
+                    continue
+                result = await execute_growth_browser_task(
+                    prompt=prompt.prompt,
+                    task_name=prompt.name,
+                    platform="reddit",
+                    use_auth=False,
+                )
+                parsed_result = parse_browser_result(result)
+                raw_results.append(parsed_result)
+                await _emit_progress(
+                    {
+                        "phase": "partial_result",
+                        "platform": platform,
+                        "keyword": keyword,
+                        "subreddit": subreddit,
+                        "result_count": _raw_signal_count(parsed_result),
+                        "status_text": f'Finished r/{subreddit} sweep for "{keyword}"',
+                    }
+                )
+            continue
+
+        if platform == "linkedin":
+            await _emit_progress(
+                {
+                    "phase": "running",
+                    "platform": platform,
+                    "keyword": keyword,
+                    "status_text": f'Searching LinkedIn for "{keyword}" ({lookback_label})',
+                }
+            )
+            prompt = loader.get_prompt(
+                "linkedin",
+                "signal_search",
+                keyword=keyword,
+                lookback_label=lookback_label,
+            )
+            if prompt:
+                result = await execute_growth_browser_task(
+                    prompt=prompt.prompt,
+                    task_name=prompt.name,
+                    platform="linkedin",
+                    use_auth=request.use_auth,
+                )
+                parsed_result = parse_browser_result(result)
+                raw_results.append(parsed_result)
+                await _emit_progress(
+                    {
+                        "phase": "partial_result",
+                        "platform": platform,
+                        "keyword": keyword,
+                        "result_count": _raw_signal_count(parsed_result),
+                        "status_text": f'Finished LinkedIn search for "{keyword}"',
+                    }
+                )
+            continue
+
+        if platform == "twitter":
+            hashtags = " ".join(str(item).strip() for item in (request.hashtags or []) if str(item).strip())
+            prompt = loader.get_prompt("twitter", "signal_search", keyword=keyword, hashtags=hashtags)
+            if prompt:
+                result = await execute_growth_browser_task(
+                    prompt=prompt.prompt,
+                    task_name=prompt.name,
+                    platform="twitter",
+                    use_auth=request.use_auth,
+                )
+                raw_results.append(parse_browser_result(result))
+            continue
+
+        if platform == "hackernews":
+            prompt = loader.get_prompt("hackernews", "signal_search", keyword=keyword)
+            if prompt:
+                result = await execute_growth_browser_task(
+                    prompt=prompt.prompt,
+                    task_name=prompt.name,
+                    platform="hackernews",
+                    use_auth=False,
+                )
+                raw_results.append(parse_browser_result(result))
+            continue
+
+        if platform == "instagram":
+            hashtag = next((str(item).strip() for item in (request.hashtags or []) if str(item).strip()), keyword)
+            prompt = loader.get_prompt("instagram", "hashtag_search", hashtag=hashtag)
+            if prompt:
+                result = await execute_growth_browser_task(
+                    prompt=prompt.prompt,
+                    task_name=prompt.name,
+                    platform="instagram",
+                    use_auth=request.use_auth,
+                )
+                raw_results.append(parse_browser_result(result))
+            continue
+
+        if platform == "producthunt":
+            prompt = loader.get_prompt("producthunt", "signal_search", keyword=keyword, category="saas")
+            if prompt:
+                result = await execute_growth_browser_task(
+                    prompt=prompt.prompt,
+                    task_name=prompt.name,
+                    platform="producthunt",
+                    use_auth=False,
+                )
+                raw_results.append(parse_browser_result(result))
+            continue
+
+        if platform == "substack":
+            if publications:
+                for publication in publications[:3]:
+                    cleaned_publication = re.sub(r"^https?://", "", publication.strip().lower())
+                    cleaned_publication = cleaned_publication.split("/")[0]
+                    if cleaned_publication.endswith(".substack.com"):
+                        cleaned_publication = cleaned_publication[: -len(".substack.com")]
+                    cleaned_publication = cleaned_publication.strip(".")
+                    if not cleaned_publication:
+                        continue
+                    prompt = loader.get_prompt(
+                        "substack",
+                        "publication_search",
+                        publication=cleaned_publication,
+                        keyword=keyword,
+                    )
+                    if not prompt:
+                        continue
+                    result = await execute_growth_browser_task(
+                        prompt=prompt.prompt,
+                        task_name=prompt.name,
+                        platform="substack",
+                        use_auth=False,
+                    )
+                    raw_results.append(parse_browser_result(result))
+            else:
+                prompt = loader.get_prompt("substack", "signal_search", keyword=keyword)
+                if prompt:
+                    result = await execute_growth_browser_task(
+                        prompt=prompt.prompt,
+                        task_name=prompt.name,
+                        platform="substack",
+                        use_auth=False,
+                    )
+                    raw_results.append(parse_browser_result(result))
+
+    async def _store_results(session: AsyncSession) -> List[DemandSignal]:
+        stored_signals: List[DemandSignal] = []
+        for parsed in raw_results:
+            if isinstance(parsed, dict) and "error" in parsed:
+                continue
+            for signal_data in _extract_signal_entries(parsed)[:max_results]:
+                try:
+                    signal = DemandSignal(
+                        business_profile_id=business_profile_id,
+                        source=signal_data.get("source") or platform,
+                        source_url=signal_data.get("source_url"),
+                        source_id=signal_data.get("source_id"),
+                        title=signal_data.get("title"),
+                        content=signal_data.get("content"),
+                        author=signal_data.get("author"),
+                        author_profile_url=signal_data.get("author_profile_url"),
+                        author_title=signal_data.get("author_title"),
+                        author_company=signal_data.get("author_company"),
+                        author_bio=signal_data.get("author_bio"),
+                        pain_points=signal_data.get("pain_points", []),
+                        buying_triggers=signal_data.get("buying_triggers", []),
+                        sentiment=signal_data.get("sentiment"),
+                        urgency_score=signal_data.get("urgency_score"),
+                        captured_at=datetime.utcnow(),
+                        posted_ago=signal_data.get("posted_ago"),
+                        score=signal_data.get("score"),
+                        num_comments=signal_data.get("num_comments"),
+                    )
+                    session.add(signal)
+                    stored_signals.append(signal)
+                except Exception as exc:
+                    logger.error("Error storing signal from %s search: %s", platform, exc)
+                    continue
+        await session.commit()
+        return stored_signals
+
+    if db is None:
+        async with get_async_session() as session:
+            stored_signals = await _store_results(session)
+    else:
+        stored_signals = await _store_results(db)
+
+    await _emit_progress(
+        {
+            "phase": "synthesizing",
+            "platform": platform,
+            "stored_count": len(stored_signals),
+            "status_text": f"Persisted {len(stored_signals)} signal(s) and prepared the result summary",
+        }
+    )
+
+    serialized_signals = [
+        {
+            "id": str(signal.id),
+            "title": signal.title,
+            "source": signal.source,
+            "source_url": signal.source_url,
+            "author": signal.author,
+            "author_company": signal.author_company,
+            "author_title": signal.author_title,
+            "urgency_score": signal.urgency_score,
+            "sentiment": signal.sentiment,
+            "posted_ago": signal.posted_ago,
+            "stage": signal.stage,
+            "pain_points": list(signal.pain_points or []),
+        }
+        for signal in stored_signals
+    ]
+    return {
+        "success": True,
+        "platform": platform,
+        "keywords": keywords,
+        "use_auth": request.use_auth,
+        "max_results": max_results,
+        "lookback_window": lookback_window,
+        "stored_count": len(serialized_signals),
+        "signals": serialized_signals,
+        "signal_models": stored_signals,
+    }
+
+
+def _growth_worker_card_phase(task: GrowthWorkerTask) -> tuple[str, str]:
+    status = str(task.status or "").strip().lower()
+    result_payload = dict(task.result or {})
+    progress = result_payload.get("progress")
+    if status == GrowthTaskStatus.RUNNING.value and isinstance(progress, dict):
+        progress_phase = str(progress.get("phase") or "").strip().lower()
+        progress_status = str(progress.get("status_text") or "").strip()
+        if progress_phase in {"running", "partial_result", "synthesizing"}:
+            return progress_phase, progress_status or "Worker is actively running the search"
+    if status == GrowthTaskStatus.PENDING.value:
+        return "queued", "Queued for worker pickup"
+    if status == GrowthTaskStatus.LEASED.value:
+        return "leased", "Worker claimed the task and is preparing execution"
+    if status == GrowthTaskStatus.RUNNING.value:
+        return "running", "Worker is actively running the search"
+    if status == GrowthTaskStatus.COMPLETED.value:
+        return "completed", "Worker completed successfully"
+    if status == GrowthTaskStatus.CANCELLED.value:
+        return "failed", "Task was cancelled"
+    return "failed", str(task.last_error or "Task failed").strip() or "Task failed"
+
+
+def _truncate_card_text(value: str, limit: int = 120) -> str:
+    text = str(value or "").strip()
+    if len(text) <= limit:
+        return text
+    return f"{text[: max(limit - 1, 0)].rstrip()}…"
+
+
+def _format_metric_value(value: Any, *, percentage: bool = False) -> str:
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return "N/A"
+    if percentage:
+        return f"{numeric * 100:.0f}%"
+    if numeric.is_integer():
+        return str(int(numeric))
+    return f"{numeric:.2f}"
+
+
+def _growth_signal_highlights(signal_models: list[DemandSignal]) -> list[dict[str, Any]]:
+    highlights: list[dict[str, Any]] = []
+    ranked = sorted(
+        signal_models,
+        key=lambda item: (
+            float(item.urgency_score or 0),
+            str(item.posted_ago or ""),
+            str(item.created_at or ""),
+        ),
+        reverse=True,
+    )
+    for signal in ranked[:3]:
+        pain_points = [
+            str(item).strip()
+            for item in (signal.pain_points or [])
+            if str(item).strip()
+        ][:2]
+        highlights.append(
+            {
+                "id": str(signal.id),
+                "title": _truncate_card_text(
+                    str(
+                        signal.title
+                        or getattr(signal, "summary", None)
+                        or signal.content
+                        or "Untitled signal"
+                    ),
+                    90,
+                ),
+                "source": str(signal.source or "").replace("_", " ").strip().title() or "Unknown",
+                "sourceUrl": str(signal.source_url or "").strip() or None,
+                "stage": str(signal.stage or "").replace("_", " ").strip().title() or "Signal",
+                "urgencyLabel": _format_metric_value(signal.urgency_score, percentage=True),
+                "painPoints": pain_points,
+            }
+        )
+    return highlights
+
+
+def _growth_experiment_payload(task: GrowthWorkerTask, experiment: GrowthExperiment | None) -> dict[str, Any]:
+    experiment_result = dict((task.result or {}).get("result") or {})
+    aggregate = dict(experiment_result.get("aggregate") or {})
+    by_platform = dict(experiment_result.get("by_platform") or {})
+    by_region = dict(experiment_result.get("by_region") or {})
+    by_persona_type = dict(experiment_result.get("by_persona_type") or {})
+    insights = [
+        _truncate_card_text(str(item), 160)
+        for item in (experiment_result.get("insights") or [])
+        if str(item).strip()
+    ][:3]
+
+    def _best_segment_name(segments: dict[str, Any], metric_keys: tuple[str, ...]) -> str | None:
+        winner: tuple[str, float] | None = None
+        for name, payload in segments.items():
+            if not isinstance(payload, dict):
+                continue
+            for key in metric_keys:
+                raw = payload.get(key)
+                try:
+                    score = float(raw)
+                except (TypeError, ValueError):
+                    continue
+                if winner is None or score > winner[1]:
+                    winner = (str(name).replace("_", " ").strip().title(), score)
+                    break
+        return winner[0] if winner else None
+
+    return {
+        "taskId": str(task.id),
+        "experimentId": str(task.experiment_id) if task.experiment_id else None,
+        "experimentName": str(getattr(experiment, "name", "") or "Growth experiment").strip(),
+        "hypothesis": _truncate_card_text(str(getattr(experiment, "hypothesis", "") or ""), 220) or None,
+        "phase": "completed",
+        "conversionScore": aggregate.get("conversion_score"),
+        "openRate": aggregate.get("open_rate"),
+        "clickRate": aggregate.get("click_rate"),
+        "replyRate": aggregate.get("reply_rate"),
+        "topPlatform": _best_segment_name(by_platform, ("conversion_score", "engagement", "engagement_rate", "open_rate")),
+        "topRegion": _best_segment_name(by_region, ("conversion_score", "avg_score")),
+        "topPersona": _best_segment_name(by_persona_type, ("avg_score", "conversion_score")),
+        "insights": insights,
+    }
+
+
+def _growth_worker_runtime_card(
+    task: GrowthWorkerTask,
+    *,
+    signal_models: list[DemandSignal] | None = None,
+    experiment: GrowthExperiment | None = None,
+) -> dict[str, Any]:
+    phase, status_text = _growth_worker_card_phase(task)
+    config = dict(task.config or {})
+    result_payload = dict(task.result or {})
+    progress = result_payload.get("progress") if isinstance(result_payload.get("progress"), dict) else {}
+    keywords = [str(item).strip() for item in (config.get("keywords") or []) if str(item).strip()]
+    lookback_window = normalize_lookback_window(str(config.get("lookback_window") or "").strip() or "30d")
+    lookback_label = _lookback_label(lookback_window)
+    platform_label = str(task.platform or config.get("platform") or "market").replace("_", " ").strip().title()
+    task_id = str(task.id)
+    signal_count = int(task.signals_captured or progress.get("stored_count") or 0)
+    result_count = int(progress.get("result_count") or signal_count or 0)
+    signal_ids = [str(item).strip() for item in (result_payload.get("signal_ids") or []) if str(item).strip()]
+
+    if phase == "completed" and task.task_type == GrowthTaskType.ADHOC_RADAR_SEARCH.value:
+        signal_highlights = _growth_signal_highlights(signal_models or [])
+        return {
+            "cardId": f"growth-worker-progress:{task_id}",
+            "type": "growth_radar_results",
+            "status": "complete",
+            "title": "Ad hoc radar results ready",
+            "subtitle": "Demand Radar",
+            "description": (
+                f"Captured {signal_count} signal(s) from {platform_label} for "
+                f"{', '.join(keywords) if keywords else 'your search brief'}."
+            ),
+            "payload": {
+                "taskId": task_id,
+                "platform": str(task.platform or "").strip().lower(),
+                "keywords": keywords,
+                "lookbackWindow": lookback_window,
+                "lookbackLabel": lookback_label,
+                "phase": "completed",
+                "signalCount": signal_count,
+                "signalIds": signal_ids,
+                "signalHighlights": signal_highlights,
+            },
+            "sections": [
+                {
+                    "id": f"growth-radar-results-summary:{task_id}",
+                    "title": "Result summary",
+                    "kind": "summary",
+                    "items": [
+                        {"label": "Platform", "value": platform_label},
+                        {"label": "Signals captured", "value": str(signal_count)},
+                        {"label": "Lookback", "value": lookback_label},
+                        {"label": "Keywords", "value": ", ".join(keywords) if keywords else "N/A"},
+                    ],
+                },
+                *(
+                    [
+                        {
+                            "id": f"growth-radar-results-highlights:{task_id}",
+                            "title": "Top signals",
+                            "kind": "summary",
+                            "items": [
+                                {
+                                    "label": item["title"],
+                                    "value": " · ".join(
+                                        part
+                                        for part in [
+                                            item["source"],
+                                            item["stage"],
+                                            f"Urgency {item['urgencyLabel']}" if item.get("urgencyLabel") and item["urgencyLabel"] != "N/A" else "",
+                                            ", ".join(item.get("painPoints") or []),
+                                        ]
+                                        if part
+                                    ),
+                                }
+                                for item in signal_highlights
+                            ],
+                        }
+                    ]
+                    if signal_highlights
+                    else []
+                ),
+            ],
+            "actions": [],
+        }
+
+    if phase == "completed" and task.task_type == GrowthTaskType.EXPERIMENT_RUN.value:
+        experiment_payload = _growth_experiment_payload(task, experiment)
+        return {
+            "cardId": f"growth-worker-progress:{task_id}",
+            "type": "growth_experiment_summary",
+            "status": "complete",
+            "title": str(experiment_payload.get("experimentName") or "Experiment complete"),
+            "subtitle": "Experiment Runner",
+            "description": "Simulation completed and produced a summarized experiment readout.",
+            "payload": experiment_payload,
+            "sections": [
+                {
+                    "id": f"growth-experiment-summary:{task_id}",
+                    "title": "Experiment summary",
+                    "kind": "summary",
+                    "items": [
+                        {"label": "Conversion score", "value": _format_metric_value(experiment_payload.get("conversionScore"))},
+                        {"label": "Open rate", "value": _format_metric_value(experiment_payload.get("openRate"), percentage=True)},
+                        {"label": "Click rate", "value": _format_metric_value(experiment_payload.get("clickRate"), percentage=True)},
+                        {"label": "Reply rate", "value": _format_metric_value(experiment_payload.get("replyRate"), percentage=True)},
+                        {"label": "Best platform", "value": str(experiment_payload.get("topPlatform") or "N/A")},
+                        {"label": "Best persona", "value": str(experiment_payload.get("topPersona") or "N/A")},
+                    ],
+                },
+                *(
+                    [
+                        {
+                            "id": f"growth-experiment-insights:{task_id}",
+                            "title": "Top insights",
+                            "kind": "summary",
+                            "items": [
+                                {"label": f"Insight {index + 1}", "value": value}
+                                for index, value in enumerate(experiment_payload.get("insights") or [])
+                            ],
+                        }
+                    ]
+                    if experiment_payload.get("insights")
+                    else []
+                ),
+            ],
+            "actions": [],
+        }
+
+    card_status = "active"
+    if phase in {"leased", "running", "partial_result", "synthesizing"}:
+        card_status = "in_progress"
+    elif phase == "completed":
+        card_status = "complete"
+    elif phase == "failed":
+        card_status = "failed"
+
+    description = str(task.last_error or "").strip() if phase == "failed" else status_text
+    if phase != "failed" and keywords and description:
+        normalized_description = description.lower()
+        if not any(keyword.lower() in normalized_description for keyword in keywords):
+            description = f"{description} for {', '.join(keywords)}."
+
+    return {
+        "cardId": f"growth-worker-progress:{task_id}",
+        "type": "worker_dispatch_progress",
+        "status": card_status,
+        "title": "Ad hoc radar search dispatched",
+        "subtitle": "Growth worker",
+        "description": description,
+        "payload": {
+            "workerType": "Demand Radar",
+            "taskId": task_id,
+            "phase": phase,
+            "statusText": status_text,
+            "platform": str(task.platform or "").strip().lower(),
+            "keywords": keywords,
+            "lookbackWindow": lookback_window,
+            "lookbackLabel": lookback_label,
+            "attemptCount": int(task.attempt_count or 0),
+            "maxAttempts": int(task.max_attempts or 0),
+            "resultCount": result_count,
+            "signalCount": signal_count,
+            "output": str(task.last_error or "").strip() if phase == "failed" else "",
+        },
+        "sections": [
+            {
+                "id": f"growth-worker-progress-summary:{task_id}",
+                "title": "Worker status",
+                "kind": "summary",
+                "items": [
+                    {"label": "Platform", "value": platform_label},
+                    {"label": "Phase", "value": phase.replace("_", " ").title()},
+                    {"label": "Lookback", "value": lookback_label},
+                    {"label": "Results seen", "value": str(result_count)},
+                    {"label": "Attempt", "value": f"{int(task.attempt_count or 0)} / {int(task.max_attempts or 0)}"},
+                ],
+            }
+        ],
+        "actions": [],
+    }
+
+
+class GrowthWorkerTaskCardResponse(BaseModel):
+    success: bool
+    task_id: str
+    task_status: str
+    card: Optional[Dict[str, Any]] = None
+
+
 @router.post("/radar/search")
 async def search_platform_direct(
     background_tasks: BackgroundTasks,
@@ -1843,223 +2633,18 @@ async def search_platform_direct(
 
     The search runs in the background and results are stored as signals.
     """
-    from app.services.growth_worker import execute_growth_browser_task, parse_browser_result
-    from app.services.growth_prompt_loader import get_prompt_loader
+    business_profile_id = _resolved_growth_business_profile_id(
+        current_user,
+        None,
+        context="growth radar search",
+    )
 
-    valid_platforms = ['reddit', 'linkedin', 'web_search', 'twitter', 'hackernews', 'instagram', 'producthunt', 'substack']
-    if request.platform not in valid_platforms:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Invalid platform. Must be one of: {', '.join(valid_platforms)}"
+    async def run_search() -> None:
+        await execute_platform_search_request(
+            request=request,
+            business_profile_id=business_profile_id,
+            db=None,
         )
-
-    # Build the search task
-    loader = get_prompt_loader()
-
-    async def run_search():
-        from app.models.growth import DemandSignal
-        from app.core.database import get_async_session
-        from app.services.exa_search import exa_results_to_signal_payloads, search_exa
-
-        results = []
-
-        for keyword in request.keywords[:5]:  # Limit to 5 keywords
-            prompt = None
-
-            if request.platform == 'web_search':
-                try:
-                    people_results = await search_exa(
-                        query=keyword,
-                        category="people",
-                        num_results=request.max_results,
-                        search_type="auto",
-                    )
-                    company_results = await search_exa(
-                        query=keyword,
-                        category="company",
-                        num_results=max(5, min(request.max_results, 15)),
-                        search_type="auto",
-                    )
-                    people_signals = exa_results_to_signal_payloads(
-                        people_results,
-                        source="web_search",
-                        query=keyword,
-                    )
-                    company_signals = exa_results_to_signal_payloads(
-                        company_results,
-                        source="company",
-                        query=keyword,
-                    )
-                    results.append({"signals": people_signals + company_signals})
-                except Exception as e:
-                    logger.error("Web search failed for keyword '%s': %s", keyword, e)
-                    results.append({"error": f"web_search_failed:{e}"})
-
-            elif request.platform == 'reddit':
-                # Use subreddits if provided, otherwise search all
-                if request.subreddits:
-                    for subreddit in request.subreddits[:3]:
-                        prompt = loader.get_prompt('reddit', 'signal_search',
-                                                   subreddit=subreddit, keyword=keyword)
-                        if prompt:
-                            result = await execute_growth_browser_task(
-                                prompt=prompt.prompt,
-                                task_name=prompt.name,
-                                platform='reddit',
-                                use_auth=False,
-                            )
-                            results.append(parse_browser_result(result))
-                else:
-                    # General Reddit search
-                    prompt = loader.get_prompt('reddit', 'signal_search',
-                                               subreddit='all', keyword=keyword)
-                    if prompt:
-                        result = await execute_growth_browser_task(
-                            prompt=prompt.prompt,
-                            task_name=prompt.name,
-                            platform='reddit',
-                            use_auth=False,
-                        )
-                        results.append(parse_browser_result(result))
-
-            elif request.platform == 'linkedin':
-                prompt = loader.get_prompt('linkedin', 'signal_search', keyword=keyword)
-                if prompt:
-                    result = await execute_growth_browser_task(
-                        prompt=prompt.prompt,
-                        task_name=prompt.name,
-                        platform='linkedin',
-                        use_auth=request.use_auth,
-                    )
-                    results.append(parse_browser_result(result))
-
-            elif request.platform == 'twitter':
-                hashtags = ' '.join(request.hashtags) if request.hashtags else ''
-                prompt = loader.get_prompt('twitter', 'signal_search',
-                                           keyword=keyword, hashtags=hashtags)
-                if prompt:
-                    result = await execute_growth_browser_task(
-                        prompt=prompt.prompt,
-                        task_name=prompt.name,
-                        platform='twitter',
-                        use_auth=request.use_auth,
-                    )
-                    results.append(parse_browser_result(result))
-
-            elif request.platform == 'hackernews':
-                prompt = loader.get_prompt('hackernews', 'signal_search', keyword=keyword)
-                if prompt:
-                    result = await execute_growth_browser_task(
-                        prompt=prompt.prompt,
-                        task_name=prompt.name,
-                        platform='hackernews',
-                        use_auth=False,
-                    )
-                    results.append(parse_browser_result(result))
-
-            elif request.platform == 'instagram':
-                hashtag = request.hashtags[0] if request.hashtags else keyword
-                prompt = loader.get_prompt('instagram', 'hashtag_search', hashtag=hashtag)
-                if prompt:
-                    result = await execute_growth_browser_task(
-                        prompt=prompt.prompt,
-                        task_name=prompt.name,
-                        platform='instagram',
-                        use_auth=request.use_auth,
-                    )
-                    results.append(parse_browser_result(result))
-
-            elif request.platform == 'producthunt':
-                prompt = loader.get_prompt('producthunt', 'signal_search',
-                                           keyword=keyword, category='saas')
-                if prompt:
-                    result = await execute_growth_browser_task(
-                        prompt=prompt.prompt,
-                        task_name=prompt.name,
-                        platform='producthunt',
-                        use_auth=False,
-                    )
-                    results.append(parse_browser_result(result))
-
-            elif request.platform == 'substack':
-                publications = [str(p).strip() for p in (request.publications or []) if str(p).strip()]
-                if publications:
-                    for publication in publications[:3]:
-                        cleaned_publication = re.sub(r'^https?://', '', publication.strip().lower())
-                        cleaned_publication = cleaned_publication.split('/')[0]
-                        if cleaned_publication.endswith('.substack.com'):
-                            cleaned_publication = cleaned_publication[:-len('.substack.com')]
-                        cleaned_publication = cleaned_publication.strip('.')
-                        if not cleaned_publication:
-                            continue
-
-                        prompt = loader.get_prompt(
-                            'substack',
-                            'publication_search',
-                            publication=cleaned_publication,
-                            keyword=keyword,
-                        )
-                        if prompt:
-                            result = await execute_growth_browser_task(
-                                prompt=prompt.prompt,
-                                task_name=prompt.name,
-                                platform='substack',
-                                use_auth=False,
-                            )
-                            results.append(parse_browser_result(result))
-                else:
-                    prompt = loader.get_prompt('substack', 'signal_search', keyword=keyword)
-                    if prompt:
-                        result = await execute_growth_browser_task(
-                            prompt=prompt.prompt,
-                            task_name=prompt.name,
-                            platform='substack',
-                            use_auth=False,
-                        )
-                        results.append(parse_browser_result(result))
-
-        # Store results as signals
-        async with get_async_session() as session:
-            for parsed in results:
-                if "error" in parsed:
-                    continue
-
-                # Extract signals from parsed result
-                signal_list = []
-                if isinstance(parsed, list):
-                    signal_list = parsed
-                elif isinstance(parsed, dict):
-                    for key in ["signals", "results", "posts", "items"]:
-                        if key in parsed and isinstance(parsed[key], list):
-                            signal_list = parsed[key]
-                            break
-
-                for signal_data in signal_list[:request.max_results]:
-                    try:
-                        signal_source = signal_data.get("source") or request.platform
-                        signal = DemandSignal(
-                            source=signal_source,
-                            source_url=signal_data.get("source_url"),
-                            source_id=signal_data.get("source_id"),
-                            title=signal_data.get("title"),
-                            content=signal_data.get("content"),
-                            author=signal_data.get("author"),
-                            author_profile_url=signal_data.get("author_profile_url"),
-                            author_title=signal_data.get("author_title"),
-                            author_company=signal_data.get("author_company"),
-                            author_bio=signal_data.get("author_bio"),
-                            pain_points=signal_data.get("pain_points", []),
-                            buying_triggers=signal_data.get("buying_triggers", []),
-                            sentiment=signal_data.get("sentiment"),
-                            urgency_score=signal_data.get("urgency_score"),
-                            captured_at=datetime.utcnow(),
-                        )
-                        session.add(signal)
-                    except Exception as e:
-                        logger.error(f"Error storing signal: {e}")
-                        continue
-
-                await session.commit()
 
     background_tasks.add_task(run_search)
 
@@ -2069,6 +2654,7 @@ async def search_platform_direct(
         "platform": request.platform,
         "keywords": request.keywords,
         "use_auth": request.use_auth,
+        "business_profile_id": str(business_profile_id) if business_profile_id else None,
     }
 
 
@@ -5792,7 +6378,7 @@ async def get_growth_ops_status(
         select(func.count()).select_from(GrowthWorkerTask).where(
             and_(
                 GrowthWorkerTask.business_profile_id == business_profile_id,
-                GrowthWorkerTask.task_type == "radar_scan",
+                GrowthWorkerTask.task_type.in_(RADAR_WORKER_TASK_TYPES),
                 GrowthWorkerTask.status == "pending",
             )
         )
@@ -5801,7 +6387,7 @@ async def get_growth_ops_status(
         select(func.count()).select_from(GrowthWorkerTask).where(
             and_(
                 GrowthWorkerTask.business_profile_id == business_profile_id,
-                GrowthWorkerTask.task_type == "radar_scan",
+                GrowthWorkerTask.task_type.in_(RADAR_WORKER_TASK_TYPES),
                 GrowthWorkerTask.status.in_(["leased", "running"]),
             )
         )
@@ -5810,7 +6396,7 @@ async def get_growth_ops_status(
         select(func.count()).select_from(GrowthWorkerTask).where(
             and_(
                 GrowthWorkerTask.business_profile_id == business_profile_id,
-                GrowthWorkerTask.task_type == "radar_scan",
+                GrowthWorkerTask.task_type.in_(RADAR_WORKER_TASK_TYPES),
                 GrowthWorkerTask.status == "completed",
                 GrowthWorkerTask.updated_at >= since_24h,
             )
@@ -5820,7 +6406,7 @@ async def get_growth_ops_status(
         select(func.count()).select_from(GrowthWorkerTask).where(
             and_(
                 GrowthWorkerTask.business_profile_id == business_profile_id,
-                GrowthWorkerTask.task_type == "radar_scan",
+                GrowthWorkerTask.task_type.in_(RADAR_WORKER_TASK_TYPES),
                 GrowthWorkerTask.status == "failed",
                 GrowthWorkerTask.updated_at >= since_24h,
             )
@@ -5891,7 +6477,7 @@ async def get_growth_ops_status(
         .where(
             and_(
                 GrowthWorkerTask.business_profile_id == business_profile_id,
-                GrowthWorkerTask.task_type == "radar_scan",
+                GrowthWorkerTask.task_type.in_(RADAR_WORKER_TASK_TYPES),
                 GrowthWorkerTask.status.in_(["leased", "running"]),
             )
         )
@@ -5980,7 +6566,7 @@ async def get_growth_ops_status(
     recent_activity: List[GrowthOpsRecentActivityItem] = []
     for task in recent_tasks:
         source_worker = "monitor"
-        if task.task_type == "radar_scan":
+        if task.task_type in RADAR_WORKER_TASK_TYPES:
             source_worker = "radar"
         elif task.task_type == "experiment_run":
             source_worker = "experiment"
@@ -6040,7 +6626,7 @@ async def get_growth_ops_worker_tasks(
     worker_key = (worker or "").strip().lower()
     business_profile_id = _scoped_business_profile_id(current_user)
     task_type_map = {
-        "radar": ["radar_scan"],
+        "radar": list(RADAR_WORKER_TASK_TYPES),
         "experiment": ["experiment_run"],
         "monitor": ["growth_overview_update", "overview_update", "monitor_update"],
     }
@@ -6182,6 +6768,69 @@ async def list_growth_worker_tasks(
             for t in tasks
         ],
     }
+
+
+@router.get("/worker/tasks/{task_id}/ext-card", response_model=GrowthWorkerTaskCardResponse)
+async def get_growth_worker_task_card(
+    task_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(superadmin_only),
+):
+    business_profile_id = _scoped_business_profile_id(current_user)
+    result = await db.execute(
+        select(GrowthWorkerTask).where(
+            and_(
+                GrowthWorkerTask.id == task_id,
+                GrowthWorkerTask.business_profile_id == business_profile_id,
+            )
+        )
+    )
+    task = result.scalar_one_or_none()
+    if task is None:
+        raise HTTPException(status_code=404, detail="Growth worker task not found")
+
+    signal_models: list[DemandSignal] = []
+    experiment: GrowthExperiment | None = None
+    if str(task.status or "").strip().lower() == GrowthTaskStatus.COMPLETED.value:
+        result_payload = dict(task.result or {})
+        if task.task_type == GrowthTaskType.ADHOC_RADAR_SEARCH.value:
+            signal_ids: list[UUID] = []
+            for raw_id in result_payload.get("signal_ids") or []:
+                try:
+                    signal_ids.append(UUID(str(raw_id)))
+                except Exception:
+                    continue
+            if signal_ids:
+                signal_result = await db.execute(
+                    select(DemandSignal).where(
+                        and_(
+                            DemandSignal.id.in_(signal_ids),
+                            DemandSignal.business_profile_id == business_profile_id,
+                        )
+                    )
+                )
+                signal_models = list(signal_result.scalars().all())
+        elif task.task_type == GrowthTaskType.EXPERIMENT_RUN.value and task.experiment_id:
+            experiment_result = await db.execute(
+                select(GrowthExperiment).where(
+                    and_(
+                        GrowthExperiment.id == task.experiment_id,
+                        GrowthExperiment.business_profile_id == business_profile_id,
+                    )
+                )
+            )
+            experiment = experiment_result.scalar_one_or_none()
+
+    return GrowthWorkerTaskCardResponse(
+        success=True,
+        task_id=str(task.id),
+        task_status=str(task.status or ""),
+        card=_growth_worker_runtime_card(
+            task,
+            signal_models=signal_models,
+            experiment=experiment,
+        ),
+    )
 
 
 @router.post("/worker/tasks/{task_id}/retry")
@@ -8103,8 +8752,25 @@ async def get_context_studio_system_prompt(
         )
     )
     if not addendum:
-        return append_evidence_to_prompt(base, evidence_sections, augmentation=augmentation)
-    return append_evidence_to_prompt(base, evidence_sections, augmentation=augmentation, trailing=addendum)
+        return append_evidence_to_prompt(
+            base,
+            evidence_sections,
+            augmentation=augmentation,
+            trailing=_build_growth_orchestrator_contract(user_prompt=user_prompt, context=ctx),
+        )
+    return append_evidence_to_prompt(
+        base,
+        evidence_sections,
+        augmentation=augmentation,
+        trailing="\n\n".join(
+            part
+            for part in [
+                _build_growth_orchestrator_contract(user_prompt=user_prompt, context=ctx),
+                addendum,
+            ]
+            if str(part or "").strip()
+        ),
+    )
 
 
 def _build_prompt_from_messages(messages: List[ChatMessage]) -> str:
@@ -8131,6 +8797,215 @@ def _build_prompt_from_messages(messages: List[ChatMessage]) -> str:
 
     prompt = "\n\n".join(parts).strip()
     return prompt[-MAX_CONTEXT_PROMPT_CHARS:] if len(prompt) > MAX_CONTEXT_PROMPT_CHARS else prompt
+
+
+def _growth_context_tool_tags(context: Dict[str, Any] | None) -> List[str]:
+    raw = (
+        (context or {}).get("tools_intended")
+        or (context or {}).get("toolsIntended")
+        or (context or {}).get("tools")
+        or []
+    )
+    if not isinstance(raw, list):
+        return []
+    return [str(item).strip().lower() for item in raw if str(item).strip()]
+
+
+def _growth_request_profile(user_prompt: str, context: Dict[str, Any] | None) -> Dict[str, bool]:
+    ctx = context or {}
+    tool_tags = _growth_context_tool_tags(ctx)
+    operation_type = str(ctx.get("operation_type") or ctx.get("operationType") or "").strip().lower()
+    normalized = re.sub(
+        r"\s+",
+        " ",
+        " ".join(
+            part
+            for part in [
+                str(user_prompt or ""),
+                operation_type,
+                " ".join(tool_tags),
+            ]
+            if str(part or "").strip()
+        ).lower(),
+    ).strip()
+
+    search_heavy = any(
+        phrase in normalized
+        for phrase in (
+            "find ",
+            "search ",
+            "discover ",
+            "signals",
+            "signal",
+            "lead",
+            "leads",
+            "who should",
+            "what companies",
+            "what accounts",
+            "prospect",
+            "pipeline",
+        )
+    )
+    simulation_heavy = any(
+        phrase in normalized
+        for phrase in (
+            "simulate",
+            "simulation",
+            "forecast",
+            "what if",
+            "tam",
+            "sam",
+            "som",
+            "addressable market",
+            "market size",
+            "segment analysis",
+            "opportunity sizing",
+            "pipeline growth",
+        )
+    )
+    experiment_heavy = any(
+        phrase in normalized
+        for phrase in (
+            "experiment",
+            "hypothesis",
+            "test this",
+            "ab test",
+            "campaign test",
+            "run a test",
+        )
+    )
+    multi_step = (
+        search_heavy
+        or simulation_heavy
+        or experiment_heavy
+        or len([token for token in re.split(r"\s+", normalized) if token]) >= 22
+        or bool(re.search(r"\b(and|then|compare|prioritize|sequence|workflow|plan)\b", normalized))
+    )
+    fresh_discovery = any(
+        phrase in normalized
+        for phrase in (
+            "fresh signal",
+            "new signals",
+            "net new",
+            "new opportunities",
+            "radar",
+            "scan the market",
+            "market scan",
+        )
+    )
+
+    return {
+        "search_heavy": search_heavy,
+        "simulation_heavy": simulation_heavy,
+        "experiment_heavy": experiment_heavy,
+        "multi_step": multi_step,
+        "fresh_discovery": fresh_discovery,
+    }
+
+
+def _build_growth_orchestrator_contract(*, user_prompt: str, context: Dict[str, Any] | None) -> str:
+    profile = _growth_request_profile(user_prompt, context)
+    dispatch_bias: List[str] = []
+    if profile["search_heavy"]:
+        dispatch_bias.extend(
+            [
+                "run_growth_radar_search",
+                "search_growth_signals",
+                "list_growth_signals",
+                "list_growth_leads",
+            ]
+        )
+    if profile["simulation_heavy"] or profile["fresh_discovery"]:
+        dispatch_bias.extend(["run_growth_radar_search", "run_growth_radar"])
+    if profile["experiment_heavy"]:
+        dispatch_bias.append("run_growth_experiment")
+    if not dispatch_bias:
+        dispatch_bias.extend(["search_growth_signals", "list_growth_leads"])
+
+    return "\n".join(
+        [
+            "<growth_orchestrator_contract>",
+            "Operate as a growth orchestrator, not a prose-only narrator.",
+            "Prefer scoped capabilities whenever the answer depends on evidence, pipeline state, or worker-backed analysis.",
+            "Specialist roster:",
+            "- Signal Analyst: search_growth_signals, list_growth_signals, get_growth_signal, qualify_growth_signal, dismiss_growth_signal.",
+            "- Pipeline Operator: list_growth_leads, get_growth_lead.",
+            "- Experiment Runner: run_growth_experiment when it is present in the scoped capability manifest.",
+            "- Market Simulator: combine signal and lead evidence first; use run_growth_radar_search for ad hoc market discovery and run_growth_radar for saved-topic scans when they are available in the scoped capability manifest.",
+            "Dispatch rules:",
+            "- For search-heavy, evidence-heavy, or multi-step growth requests, emit tool_intents before giving a final recommendation.",
+            "- When the user asks for current state, query first and answer second.",
+            "- When the user asks for a simulation, forecast, or opportunity-sizing answer and evidence is thin, do not invent estimates. Use available capabilities, and prefer run_growth_radar_search for rich ad hoc search briefs.",
+            "- For worker-backed capabilities, tell the user clearly that the worker has been dispatched, what it is doing, and what result will come back later.",
+            (
+                "Current request profile: "
+                f"search_heavy={str(profile['search_heavy']).lower()}, "
+                f"simulation_heavy={str(profile['simulation_heavy']).lower()}, "
+                f"experiment_heavy={str(profile['experiment_heavy']).lower()}, "
+                f"multi_step={str(profile['multi_step']).lower()}, "
+                f"fresh_discovery={str(profile['fresh_discovery']).lower()}."
+            ),
+            f"Dispatch bias for this turn: {', '.join(dict.fromkeys(dispatch_bias))}.",
+            "</growth_orchestrator_contract>",
+        ]
+    )
+
+
+def _growth_requires_advanced_analysis_runtime(user_prompt: str, context: Dict[str, Any] | None) -> bool:
+    normalized = str(user_prompt or "").strip().lower()
+    if not normalized:
+        return False
+    profile = _growth_request_profile(user_prompt, context)
+    explicit_runtime_terms = (
+        "code runtime",
+        "python",
+        "pandas",
+        "data science",
+        "predictive",
+        "prediction",
+        "regression",
+        "classification",
+        "clustering",
+        "notebook",
+        "csv",
+        "dataset",
+        "dataframe",
+        "monte carlo",
+        "forecast",
+        "scenario model",
+        "sensitivity analysis",
+        "propensity",
+    )
+    rich_search_terms = (
+        "reddit",
+        "subreddit",
+        "subreddits",
+        "linkedin",
+        "hashtags",
+        "substack",
+        "publication",
+        "publications",
+        "lookback",
+        "max results",
+    )
+    explicit_runtime = any(term in normalized for term in explicit_runtime_terms)
+    rich_search = any(term in normalized for term in rich_search_terms)
+    return explicit_runtime or (profile["multi_step"] and rich_search)
+
+
+def _growth_analysis_runtime_contract() -> str:
+    return "\n".join(
+        [
+            "<growth_analysis_runtime_contract>",
+            "This turn may use the workspace coding runtime as a hybrid growth-analysis lane.",
+            "- Use growth_search_signals and growth_list_signals to inspect existing scoped evidence.",
+            "- Use growth_list_leads when the answer depends on current lead or pipeline state.",
+            "- Use growth_run_radar_search for ad hoc market discovery when the request specifies platforms, keywords, subreddits, hashtags, or publications.",
+            "- Use NotebookEdit or bash only when the user explicitly needs custom analysis, modeling, or transformation after evidence has been gathered.",
+            "- Prefer returning concrete evidence and ext-app cards over vague planning language.",
+            "</growth_analysis_runtime_contract>",
+        ]
+    )
 
 
 @router.post("/chat", response_model=ChatResponse)
@@ -8548,14 +9423,52 @@ async def chat_completion_stream(
     if _active_skill_meta:
         _stream_context["_active_skill"] = _active_skill_meta
 
+    use_growth_analysis_runtime = _growth_requires_advanced_analysis_runtime(
+        last_user_message,
+        _stream_context,
+    )
+    if use_growth_analysis_runtime and not workspace_tool_runtime_orchestrator.coding_runtime.is_configured():
+        use_growth_analysis_runtime = False
+    runtime_context = {
+        **(_stream_context or {}),
+        "sandbox_enabled": use_growth_analysis_runtime,
+        "sandbox_mode": "force" if use_growth_analysis_runtime else "off",
+        "chat_mode": "workspace" if use_growth_analysis_runtime else "ops",
+        "coding_intent": "growth_analysis" if use_growth_analysis_runtime else None,
+    }
+    runtime_system_prompt = chat_system_prompt
+    if use_growth_analysis_runtime:
+        runtime_system_prompt = f"{chat_system_prompt}\n\n{_growth_analysis_runtime_contract()}"
+        stream = workspace_tool_runtime_orchestrator.stream_chat_turn(
+            domain="growth",
+            context=runtime_context,
+            messages=[message.model_dump() for message in request.messages],
+            system_prompt=runtime_system_prompt,
+            db=db,
+            current_user=current_user,
+            http_request=http_request,
+        )
+        return StreamingResponse(
+            persist_context_studio_stream(
+                source=stream,
+                domain="growth",
+                context=runtime_context,
+                messages=[message.model_dump() for message in request.messages],
+                system_prompt=runtime_system_prompt,
+                current_user=current_user,
+            ),
+            media_type="text/event-stream",
+            headers=sse_headers,
+        )
+
     lane_decision = workspace_tool_runtime_orchestrator.resolve_lane(
         domain="growth",
-        context=_stream_context,
+        context=runtime_context,
     )
     if lane_decision.use_sandbox:
         stream = workspace_tool_runtime_orchestrator.stream_chat_turn(
             domain="growth",
-            context=_stream_context,
+            context=runtime_context,
             messages=[message.model_dump() for message in request.messages],
             system_prompt=chat_system_prompt,
             db=db,
@@ -8578,7 +9491,7 @@ async def chat_completion_stream(
     # direct LLM lane with native tool loop.
     stream = workspace_tool_runtime_orchestrator.stream_chat_turn(
         domain="growth",
-        context={**(_stream_context or {}), "sandbox_enabled": False, "sandbox_mode": "off"},
+        context=runtime_context,
         messages=[message.model_dump() for message in request.messages],
         system_prompt=chat_system_prompt,
         db=db,
@@ -8589,7 +9502,7 @@ async def chat_completion_stream(
         persist_context_studio_stream(
             source=stream,
             domain="growth",
-            context={**(_stream_context or {}), "sandbox_enabled": False, "sandbox_mode": "off"},
+            context=runtime_context,
             messages=[message.model_dump() for message in request.messages],
             system_prompt=chat_system_prompt,
             current_user=current_user,

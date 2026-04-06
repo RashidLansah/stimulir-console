@@ -48,9 +48,22 @@ interface Notification {
 
 type MobileInboxPersistedState = {
   tab?: Tab;
-  operationFilter?: 'all' | 'month_end_close' | 'reporting' | 'forecasting' | 'board_updates';
+  domainFilter?: 'all' | 'finance_ops' | 'engineering_ops' | 'growth_ops';
   search?: string;
 };
+
+type HistoryDomainFilter = 'all' | 'finance_ops' | 'engineering_ops' | 'growth_ops';
+
+const HISTORY_DOMAIN_OPTIONS: Array<{
+  value: HistoryDomainFilter;
+  label: string;
+  domainKey?: 'finance_ops' | 'engineering_ops' | 'growth_ops';
+}> = [
+  { value: 'all', label: 'All ops' },
+  { value: 'finance_ops', label: 'Finance', domainKey: 'finance_ops' },
+  { value: 'engineering_ops', label: 'Engineering', domainKey: 'engineering_ops' },
+  { value: 'growth_ops', label: 'Growth', domainKey: 'growth_ops' },
+];
 
 export function MobileInbox({ opsDomain }: { opsDomain: OpsDomain }) {
   const navigate = useNavigate();
@@ -63,18 +76,18 @@ export function MobileInbox({ opsDomain }: { opsDomain: OpsDomain }) {
   );
 
   const [tab, setTab] = useState<Tab>('chats');
-  const [operationFilter, setOperationFilter] = useState<'all' | 'month_end_close' | 'reporting' | 'forecasting' | 'board_updates'>('all');
+  const [domainFilter, setDomainFilter] = useState<HistoryDomainFilter>('all');
   const [sessions, setSessions] = useState<LocalChatHistorySession[]>([]);
   const [search, setSearch] = useState('');
 
   const filteredSessions = useMemo(() => {
-    const byOp = operationFilter === 'all'
+    const byDomain = domainFilter === 'all'
       ? sessions
-      : sessions.filter((s) => s.metadata?.operationType === operationFilter);
+      : sessions.filter((s) => s.metadata?.domain === domainFilter);
     const needle = search.trim().toLowerCase();
-    if (!needle) return byOp;
-    return byOp.filter((s) => (s.title || '').toLowerCase().includes(needle));
-  }, [operationFilter, search, sessions]);
+    if (!needle) return byDomain;
+    return byDomain.filter((s) => (s.title || '').toLowerCase().includes(needle));
+  }, [domainFilter, search, sessions]);
 
   // Notifications
   const [notifications, setNotifications] = useState<Notification[]>([]);
@@ -94,13 +107,12 @@ export function MobileInbox({ opsDomain }: { opsDomain: OpsDomain }) {
         setTab(parsed.tab);
       }
       if (
-        parsed.operationFilter === 'all' ||
-        parsed.operationFilter === 'month_end_close' ||
-        parsed.operationFilter === 'reporting' ||
-        parsed.operationFilter === 'forecasting' ||
-        parsed.operationFilter === 'board_updates'
+        parsed.domainFilter === 'all' ||
+        parsed.domainFilter === 'finance_ops' ||
+        parsed.domainFilter === 'engineering_ops' ||
+        parsed.domainFilter === 'growth_ops'
       ) {
-        setOperationFilter(parsed.operationFilter);
+        setDomainFilter(parsed.domainFilter);
       }
       if (typeof parsed.search === 'string') {
         setSearch(parsed.search);
@@ -111,13 +123,13 @@ export function MobileInbox({ opsDomain }: { opsDomain: OpsDomain }) {
   }, [inboxStateStorageKey]);
 
   useEffect(() => {
-    const next: MobileInboxPersistedState = { tab, operationFilter, search };
+    const next: MobileInboxPersistedState = { tab, domainFilter, search };
     try {
       localStorage.setItem(inboxStateStorageKey, JSON.stringify(next));
     } catch {
       // ignore
     }
-  }, [inboxStateStorageKey, operationFilter, search, tab]);
+  }, [domainFilter, inboxStateStorageKey, search, tab]);
 
   const fetchNotifications = useCallback(async () => {
     setLoadingNotifications(true);
@@ -210,15 +222,20 @@ export function MobileInbox({ opsDomain }: { opsDomain: OpsDomain }) {
               />
             </div>
             <select
-              value={operationFilter}
-              onChange={(e) => setOperationFilter(e.target.value as any)}
+              value={domainFilter}
+              onChange={(e) => setDomainFilter(e.target.value as HistoryDomainFilter)}
               className="rounded-xl border border-border bg-card px-3 py-2 text-sm font-semibold"
             >
-              <option value="all">All ops</option>
-              <option value="month_end_close">Month-end</option>
-              <option value="reporting">Reporting</option>
-              <option value="forecasting">Forecasting</option>
-              <option value="board_updates">Board</option>
+              {HISTORY_DOMAIN_OPTIONS.map((option) => {
+                const disabled = option.domainKey
+                  ? !allowedDomains.includes(option.domainKey)
+                  : false;
+                return (
+                  <option key={option.value} value={option.value} disabled={disabled}>
+                    {option.label}
+                  </option>
+                );
+              })}
             </select>
           </div>
         ) : null}

@@ -79,7 +79,7 @@ export function RequireAuth({ children }: { children: ReactNode }) {
         to={isMobile
           ? `/ops/${defaultDomain}/inbox/new`
           : resolveLastOpsLaunchPath(defaultDomain, {
-              businessProfileId: profiles?.[0]?.id ?? null,
+              businessProfileId: activeProfile?.id ?? profiles?.[0]?.id ?? null,
               chatSessionId: setupSessionId ?? undefined,
               forcePrimaryMode: 'chat',
             })}

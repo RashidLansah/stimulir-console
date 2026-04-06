@@ -16,27 +16,32 @@ export function SuggestedPrompts({
 }: SuggestedPromptsProps) {
   if (hasMessages || prompts.length === 0) return null;
 
+  const rows = [prompts.slice(0, 4), prompts.slice(4, 7)].filter((row) => row.length > 0);
+
   return (
-    <div
-      className={cn(
-        'mx-auto flex max-w-2xl flex-wrap items-center justify-center gap-2',
-        className
-      )}
-    >
-      {prompts.slice(0, 3).map((chip) => (
-        <button
-          key={chip.key || chip.label}
-          type="button"
-          onClick={() => onSelectPrompt(chip.prompt)}
-          className={cn(
-            'rounded-full border px-4 py-2.5 text-sm transition-colors',
-            chip.variant === 'accent'
-              ? 'border-primary/30 bg-primary/10 font-medium text-primary hover:bg-primary/20'
-              : 'border-border bg-card text-muted-foreground hover:bg-secondary hover:text-foreground'
-          )}
+    <div className={cn('mx-auto flex max-w-4xl flex-col items-center gap-3', className)}>
+      {rows.map((row, index) => (
+        <div
+          key={`prompt-row-${index}`}
+          data-testid="suggested-prompts-row"
+          className="flex flex-wrap items-center justify-center gap-x-2 gap-y-3"
         >
-          {chip.label}
-        </button>
+          {row.map((chip) => (
+            <button
+              key={chip.key || chip.label}
+              type="button"
+              onClick={() => onSelectPrompt(chip.prompt)}
+              className={cn(
+                'rounded-full border px-4 py-2.5 text-sm transition-colors',
+                chip.variant === 'accent'
+                  ? 'border-primary/30 bg-primary/10 font-medium text-primary hover:bg-primary/20'
+                  : 'border-border bg-card text-muted-foreground hover:bg-secondary hover:text-foreground'
+              )}
+            >
+              {chip.label}
+            </button>
+          ))}
+        </div>
       ))}
     </div>
   );

@@ -14,6 +14,7 @@ a reliable task queue pattern for Growth Engine operations:
 
 Task Types:
 - RADAR_SCAN: Search a platform for demand signals
+- ADHOC_RADAR_SEARCH: Run a rich ad hoc market search brief
 - LEAD_ENRICHMENT: Enrich a lead with browser research
 - SIGNAL_ANALYSIS: Analyze a signal with LLM
 - ARTIFACT_GENERATION: Generate GTM artifacts
@@ -653,6 +654,7 @@ class GrowthWorkerExecutor:
         """Map task type to trace context type."""
         mapping = {
             GrowthTaskType.RADAR_SCAN.value: GROWTH_RADAR_CONTEXT,
+            GrowthTaskType.ADHOC_RADAR_SEARCH.value: GROWTH_RADAR_CONTEXT,
             GrowthTaskType.LEAD_ENRICHMENT.value: GROWTH_LEAD_CONTEXT,
             GrowthTaskType.SIGNAL_ANALYSIS.value: GROWTH_SIGNAL_CONTEXT,
             GrowthTaskType.ARTIFACT_GENERATION.value: GROWTH_ARTIFACT_CONTEXT,
@@ -767,6 +769,9 @@ class GrowthWorkerExecutor:
 
         if task.task_type == GrowthTaskType.RADAR_SCAN.value:
             return await self._execute_radar_scan(db, task, trace, fork)
+
+        elif task.task_type == GrowthTaskType.ADHOC_RADAR_SEARCH.value:
+            return await self._execute_adhoc_radar_search(db, task, trace, fork)
 
         elif task.task_type == GrowthTaskType.LEAD_ENRICHMENT.value:
             return await self._execute_lead_enrichment(db, task, trace, fork)
@@ -1147,6 +1152,132 @@ class GrowthWorkerExecutor:
             "worker_id": worker_id,
         }
 
+    async def _execute_adhoc_radar_search(
+        self,
+        db: AsyncSession,
+        task: GrowthWorkerTask,
+        trace: ChatTraceLogger,
+        fork: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        """Execute a durable queued ad hoc radar search using the shared growth search helper."""
+        from app.api.v1 import growth as growth_api
+
+        task_config = dict(task.config or {})
+        platform = str(task.platform or task_config.get("platform") or "").strip().lower()
+        keywords = [str(item).strip() for item in (task_config.get("keywords") or []) if str(item).strip()]
+
+        if not platform:
+            return {"success": False, "error": "Missing platform for ad hoc radar search task"}
+        if not keywords:
+            return {"success": False, "error": "Missing keywords for ad hoc radar search task"}
+
+        business_profile_id = task.business_profile_id
+        if not business_profile_id:
+            raw_bp = task_config.get("business_profile_id")
+            if raw_bp:
+                try:
+                    business_profile_id = UUID(str(raw_bp))
+                except Exception:
+                    business_profile_id = None
+
+        if not business_profile_id:
+            return {"success": False, "error": "Missing business profile for ad hoc radar search task"}
+
+        await trace.log_info(
+            "Running ad hoc radar search task",
+            {
+                "task_id": str(task.id),
+                "platform": platform,
+                "keywords": keywords,
+                "lookback_window": task_config.get("lookback_window"),
+                "use_auth": bool(task_config.get("use_auth")),
+            },
+        )
+
+        async def _progress_update(payload: dict[str, Any]) -> None:
+            phase = str(payload.get("phase") or "").strip().lower()
+            status_text = str(payload.get("status_text") or "").strip()
+            detail_payload = {
+                "task_id": str(task.id),
+                "phase": phase,
+                "platform": str(payload.get("platform") or platform).strip(),
+                "keyword": str(payload.get("keyword") or "").strip() or None,
+                "subreddit": str(payload.get("subreddit") or "").strip() or None,
+                "result_count": int(payload.get("result_count") or 0),
+                "stored_count": int(payload.get("stored_count") or 0),
+            }
+            progress_state = {
+                "phase": phase or "running",
+                "status_text": status_text,
+                "platform": detail_payload["platform"],
+                "keyword": detail_payload["keyword"],
+                "subreddit": detail_payload["subreddit"],
+                "result_count": detail_payload["result_count"],
+                "stored_count": detail_payload["stored_count"],
+                "updated_at": datetime.utcnow().isoformat(),
+            }
+            task.result = {
+                **(dict(task.result or {})),
+                "progress": progress_state,
+            }
+            task.updated_at = datetime.utcnow()
+            await db.commit()
+            if phase == "running":
+                await trace.log_info(status_text or "Executing growth search step", detail_payload)
+                return
+            if phase == "partial_result":
+                await trace.log_info(status_text or "Collected partial search results", detail_payload)
+                return
+            if phase == "synthesizing":
+                await trace.log_info(status_text or "Synthesizing the growth search results", detail_payload)
+
+        search_result = await growth_api.execute_platform_search_request(
+            request=growth_api.PlatformSearchRequest(
+                platform=platform,
+                keywords=keywords,
+                subreddits=[str(item).strip() for item in (task_config.get("subreddits") or []) if str(item).strip()] or None,
+                hashtags=[str(item).strip() for item in (task_config.get("hashtags") or []) if str(item).strip()] or None,
+                publications=[str(item).strip() for item in (task_config.get("publications") or []) if str(item).strip()] or None,
+                substack_publications=[
+                    str(item).strip() for item in (task_config.get("substack_publications") or []) if str(item).strip()
+                ]
+                or None,
+                linkedin_keywords=[
+                    str(item).strip() for item in (task_config.get("linkedin_keywords") or []) if str(item).strip()
+                ]
+                or None,
+                lookback_window=str(task_config.get("lookback_window") or "").strip() or None,
+                use_auth=bool(task_config.get("use_auth")),
+                max_results=int(task_config.get("max_results") or 10),
+                exa_max_results=int(task_config.get("exa_max_results") or 0) or None,
+            ),
+            business_profile_id=business_profile_id,
+            db=db,
+            progress_callback=_progress_update,
+        )
+
+        signal_models = list(search_result.pop("signal_models", []) or [])
+        stored_count = int(search_result.get("stored_count") or len(signal_models))
+        await trace.log_info(
+            "Ad hoc radar search stored signals",
+            {
+                "task_id": str(task.id),
+                "platform": platform,
+                "stored_count": stored_count,
+                "keyword_count": len(keywords),
+            },
+        )
+
+        return {
+            "success": True,
+            "platform": platform,
+            "keywords": search_result.get("keywords") or keywords,
+            "stored_count": stored_count,
+            "signals_captured": stored_count,
+            "signal_ids": [str(signal.id) for signal in signal_models[:25]],
+            "result": search_result,
+        }
+
     async def _execute_lead_enrichment(
         self,
         db: AsyncSession,
@@ -1393,6 +1524,7 @@ class GrowthWorkerExecutor:
                 continue
             merged_result[key] = value
 
+        merged_result.pop("progress", None)
         task.result = merged_result
         task.signals_captured = result.get("signals_captured", 0)
         task.lease_id = None
@@ -2089,6 +2221,71 @@ async def create_radar_scan_tasks(
         )
 
         return created_task_ids
+
+
+async def create_adhoc_radar_search_task(
+    *,
+    request: Any,
+    business_profile_id: UUID,
+) -> Dict[str, Any]:
+    """Create a durable queued ad hoc radar search task from a shared PlatformSearchRequest-style payload."""
+    async with get_async_session() as db:
+        platform = str(getattr(request, "platform", "") or "").strip().lower()
+        keywords = [str(item).strip() for item in (getattr(request, "keywords", None) or []) if str(item).strip()]
+        task = GrowthWorkerTask(
+            business_profile_id=business_profile_id,
+            task_type=GrowthTaskType.ADHOC_RADAR_SEARCH.value,
+            platform=platform or None,
+            prompt_name="adhoc_radar_search",
+            config={
+                "business_profile_id": str(business_profile_id),
+                "platform": platform,
+                "keywords": keywords,
+                "subreddits": [str(item).strip() for item in (getattr(request, "subreddits", None) or []) if str(item).strip()],
+                "hashtags": [str(item).strip() for item in (getattr(request, "hashtags", None) or []) if str(item).strip()],
+                "publications": [str(item).strip() for item in (getattr(request, "publications", None) or []) if str(item).strip()],
+                "substack_publications": [
+                    str(item).strip() for item in (getattr(request, "substack_publications", None) or []) if str(item).strip()
+                ],
+                "linkedin_keywords": [
+                    str(item).strip() for item in (getattr(request, "linkedin_keywords", None) or []) if str(item).strip()
+                ],
+                "lookback_window": str(getattr(request, "lookback_window", "") or "").strip() or None,
+                "use_auth": bool(getattr(request, "use_auth", False)),
+                "max_results": int(getattr(request, "max_results", 10) or 10),
+                "exa_max_results": int(getattr(request, "exa_max_results", 0) or 0) or None,
+            },
+            priority=1,
+            max_attempts=3,
+        )
+        db.add(task)
+        await db.flush()
+
+        try:
+            from app.services.growth_ops_task_sync import ensure_growth_ops_task
+
+            ops_task_id = await ensure_growth_ops_task(
+                db,
+                business_profile_id=business_profile_id,
+                growth_worker_task_id=task.id,
+                growth_task_type=task.task_type,
+                growth_status=task.status,
+                platform=task.platform,
+                prompt_name=task.prompt_name,
+                config=task.config or {},
+            )
+            if ops_task_id:
+                task.config = {**(task.config or {}), "ops_task_id": str(ops_task_id)}
+        except Exception:
+            pass
+
+        await db.commit()
+
+        return {
+            "task_id": task.id,
+            "platform": platform,
+            "keywords": keywords,
+        }
 
 
 async def create_lead_enrichment_task(lead_id: UUID, priority: int = 0, business_profile_id: Optional[UUID] = None) -> UUID:

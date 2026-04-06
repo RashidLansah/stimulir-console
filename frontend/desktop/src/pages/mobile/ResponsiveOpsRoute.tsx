@@ -4,6 +4,7 @@ import { useIsMobile } from '@/lib/hooks/useIsMobile';
 import { MobileOpsShell, type OpsDomain } from './MobileOpsShell';
 import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
 import { useBusiness } from '@/lib/business-context';
+import { publishOpsDomainContext } from '@/lib/business-context';
 import { traceLoad } from '@/lib/debug/load-trace';
 import { ErrorBoundary } from '@/components/errors/ErrorBoundary';
 
@@ -162,12 +163,9 @@ export function ResponsiveOpsRoute({
 
   useEffect(() => {
     if (showWorkspaceLoader) return;
-    try {
-      localStorage.setItem('stimulir_last_ops_domain', effectiveDomain);
-      localStorage.setItem('stimulir_last_ops_base', `/${routeRoot}/${effectiveDomain}`);
-    } catch {
-      // ignore
-    }
+    publishOpsDomainContext(effectiveDomain, {
+      basePath: `/${routeRoot}/${effectiveDomain}`,
+    });
   }, [effectiveDomain, routeRoot, showWorkspaceLoader]);
 
   useEffect(() => {

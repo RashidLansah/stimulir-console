@@ -22,77 +22,89 @@
 - User's scenario parameters from the message (target segment, geography, persona, timeframe)
 
 ## Output format
-This skill uses **tool_intents** to trigger worker capabilities that execute sandbox
-code for analysis and return ext-app cards with results and charts.
+This skill uses **tool_intents** to orchestrate the real growth capabilities that
+exist today. Do not invent unsupported worker names.
 
-The market simulation worker runs Python code in the sandbox to:
-1. Query and aggregate pipeline/signal data
-2. Apply the user's scenario parameters
-3. Generate TAM/SAM/SOM estimates
-4. Produce visualization charts (SVG or HTML)
-5. Return results as ext-app cards with actionable next steps
+Use the direct growth capability lane to:
+1. Gather evidence from current signals and leads
+2. Dispatch Demand Radar when the user needs fresh discovery or market evidence
+3. Dispatch an existing experiment only when an experiment ID is already known
+4. Return ext-app cards and worker progress where available
 
 ## Available capabilities
 
-### run_market_simulation
-Launch a market simulation worker with scenario parameters.
+### search_growth_signals
+Search current demand signals for matching evidence before making a recommendation.
 
 ```json
-{"tool_intents": [{"tool": "run_market_simulation", "args": {"scenario": "fintech CFOs in Europe raising Series A", "segment": "fintech", "geography": "europe", "stage": "series_a", "persona": "cfo", "timeframe": "6_months"}}]}
+{"tool_intents": [{"tool": "search_growth_signals", "args": {"query": "fintech CFO Europe Series A", "limit": 8}}]}
 ```
 
 Arguments:
-- `scenario` (string, required): Natural language description of the scenario to model
-- `segment` (string, optional): Industry or vertical filter — "fintech", "saas", "healthtech", "edtech", etc.
-- `geography` (string, optional): Geographic filter — "europe", "us", "uk", "london", "global", etc.
-- `stage` (string, optional): Company stage — "seed", "series_a", "series_b", "growth", etc.
-- `persona` (string, optional): Target persona — "cfo", "cto", "founder", "head_of_ops", etc.
-- `timeframe` (string, optional): Projection timeframe — "3_months", "6_months", "12_months", "qtd", "ytd"
+- `query` (string, required): Natural language search over signal title/content/author/company
+- `source` (string, optional): Limit to a signal source
+- `stage` (string, optional): Limit to a signal stage
+- `limit` (integer, optional): Max number of results, default around 8-10
 
-### run_pipeline_forecast
-Project pipeline growth based on current conversion rates and signal velocity.
+### list_growth_leads
+Inspect the current lead pipeline for the segment or persona the user is asking about.
 
 ```json
-{"tool_intents": [{"tool": "run_pipeline_forecast", "args": {"timeframe": "6_months", "scenario": "maintain current signal volume"}}]}
+{"tool_intents": [{"tool": "list_growth_leads", "args": {"search": "fintech CFO", "limit": 8}}]}
 ```
 
 Arguments:
-- `timeframe` (string, required): Projection period
-- `scenario` (string, optional): What-if assumption — "maintain current signal volume", "double outreach", "add linkedin channel"
-- `conversion_override` (object, optional): Override default conversion rates per stage, e.g. `{"signal_to_qualified": 0.3, "qualified_to_contacted": 0.5}`
+- `search` (string, optional): Match against lead name, company, title, or email
+- `stage` (string, optional): Filter by pipeline stage
+- `enrichmentStatus` (string, optional): Filter by enrichment state
+- `limit` (integer, optional): Max number of results
 
-### run_segment_analysis
-Analyze a specific market segment from existing signal and lead data.
+### run_growth_radar
+Dispatch Demand Radar when the user wants net-new discovery, fresh market evidence, or a broader scan.
 
 ```json
-{"tool_intents": [{"tool": "run_segment_analysis", "args": {"segment": "fintech", "dimension": "geography"}}]}
+{"tool_intents": [{"tool": "run_growth_radar", "args": {"platforms": ["reddit", "hackernews"]}}]}
 ```
 
 Arguments:
-- `segment` (string, required): The segment to analyze
-- `dimension` (string, optional): How to slice the data — "geography", "company_size", "funding_stage", "source", "urgency"
+- `topicIds` (array, optional): Specific topic IDs to scan
+- `platforms` (array, optional): Platform filters for the scan
+
+### run_growth_experiment
+Dispatch an already-defined experiment when the user asks to run or rerun it and an experiment ID is known.
+
+```json
+{"tool_intents": [{"tool": "run_growth_experiment", "args": {"experimentId": "00000000-0000-0000-0000-000000000000"}}]}
+```
+
+Arguments:
+- `experimentId` (string, required): Existing experiment UUID to run
 
 ## Response structure
 
-1. One sentence framing the simulation/analysis ("Let me model the fintech CFO market in Europe...")
-2. The tool_intents JSON block — the worker handles execution and returns results as ext-app cards
-3. Brief context about what the simulation will do and how long it might take
+1. One sentence framing the analysis ("Let me gather current signal and pipeline evidence for fintech CFOs in Europe...")
+2. The `tool_intents` JSON block
+3. Brief context about what the dispatched capability will do and what result will come back
 
 Example:
 ```
-Let me model the TAM for fintech CFOs in Europe raising Series A — I'll cross-reference your signal data with market estimates.
+Let me gather current market evidence for fintech CFOs in Europe, then decide whether we need a fresh radar run.
 
-{"tool_intents": [{"tool": "run_market_simulation", "args": {"scenario": "fintech CFOs in Europe raising Series A", "segment": "fintech", "geography": "europe", "stage": "series_a", "persona": "cfo", "timeframe": "6_months"}}]}
+{"tool_intents": [
+  {"tool": "search_growth_signals", "args": {"query": "fintech CFO Europe Series A", "limit": 8}},
+  {"tool": "list_growth_leads", "args": {"search": "fintech CFO", "limit": 8}}
+]}
 
-This will analyze your existing signals, estimate the total addressable market, and project pipeline potential over the next 6 months.
+I'll use the current signal and lead evidence first. If the coverage looks thin, the next step is a Demand Radar run for fresh market discovery.
 ```
 
 ## Behavioral notes
-- Parse natural language scenario descriptions into structured args (segment, geography, stage, persona)
+- Parse natural language scenario descriptions into structured search terms where possible
 - If the user asks a vague "what if", ask a clarifying follow-up: "What segment are you thinking about? And what timeframe?"
 - Default timeframe to 6_months if not specified
 - Default geography to "global" if not specified
-- Use existing pipeline conversion rates as baseline for projections unless the user specifies overrides
-- The worker returns ext-app cards with chart visualizations — don't try to generate charts inline
+- Gather current evidence first before claiming a market-size answer
+- Only use `run_growth_radar` or `run_growth_experiment` if those capabilities are available in the capability manifest for the current workspace
+- The worker returns ext-app cards and progress cards — don't promise charts or sandbox visualizations that do not exist today
 - For simple questions like "how big is our pipeline", prefer the pipeline_tracker skill over market_simulation
 - Market simulation is for hypothetical/forward-looking scenarios; pipeline_tracker is for current state

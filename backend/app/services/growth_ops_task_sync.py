@@ -15,6 +15,7 @@ def growth_worker_type_to_task_type(growth_task_type: str) -> str:
     tt = (growth_task_type or "").strip().lower()
     mapping = {
         "radar_scan": "growth_radar_scan",
+        "adhoc_radar_search": "growth_radar_scan",
         "lead_enrichment": "growth_lead_enrichment",
         "experiment_run": "growth_experiment_run",
         # Keep generic names for now; Context Studio is the artifact system of record.

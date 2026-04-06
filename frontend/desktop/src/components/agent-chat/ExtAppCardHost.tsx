@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import {
+  BarChart3,
   Check,
   CheckCircle2,
   CheckSquare,
@@ -10,6 +11,7 @@ import {
   ChevronDown,
   ChevronRight,
   Loader2,
+  Radar,
   RefreshCw,
   ShieldCheck,
   Sparkles,
@@ -79,6 +81,10 @@ function cardIcon(card: RuntimeExtAppCard) {
   if (card.type === 'batch_approval_summary') return CheckSquare;
   if (card.type === 'sync_status') return RefreshCw;
   if (card.type === 'worker_dispatch_progress') return Cpu;
+  if (card.type === 'growth_radar_results') return Radar;
+  if (card.type === 'growth_segment_compare') return BarChart3;
+  if (card.type === 'growth_experiment_summary') return Sparkles;
+  if (card.type === 'growth_analysis_report') return Workflow;
   return CheckCircle2;
 }
 
@@ -411,21 +417,226 @@ function WorkerDispatchProgressBody({ card }: { card: RuntimeExtAppCard }) {
   const workerType = String(card.payload?.workerType || '').trim();
   const taskId = String(card.payload?.taskId || '').trim();
   const output = String(card.payload?.output || '').trim();
-  const phaseLabel = card.status === 'complete' ? 'Completed' : card.status === 'failed' ? 'Failed' : card.status === 'in_progress' ? 'Running' : 'Dispatched';
-  const phaseColor = card.status === 'complete' ? 'text-emerald-600' : card.status === 'failed' ? 'text-rose-600' : card.status === 'in_progress' ? 'text-amber-600' : 'text-slate-500';
+  const statusText = String(card.payload?.statusText || '').trim();
+  const phase = String(card.payload?.phase || '').trim().toLowerCase();
+  const platform = String(card.payload?.platform || '').trim();
+  const lookbackLabel = String(card.payload?.lookbackLabel || '').trim();
+  const keywords = Array.isArray(card.payload?.keywords)
+    ? (card.payload?.keywords as unknown[]).map((item) => String(item || '').trim()).filter(Boolean)
+    : [];
+  const resultCount = Number(card.payload?.resultCount || 0);
+  const signalCount = Number(card.payload?.signalCount || 0);
+  const phaseLabel =
+    phase
+      ? phase.replace(/_/g, ' ').replace(/\b\w/g, (m) => m.toUpperCase())
+      : card.status === 'complete'
+        ? 'Completed'
+        : card.status === 'failed'
+          ? 'Failed'
+          : card.status === 'in_progress'
+            ? 'Running'
+            : 'Dispatched';
+  const phaseColor =
+    card.status === 'complete'
+      ? 'text-emerald-600'
+      : card.status === 'failed'
+        ? 'text-rose-600'
+        : card.status === 'in_progress'
+          ? 'text-amber-600'
+          : 'text-slate-500';
   return (
     <div className="space-y-2">
       <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
         {workerType ? <span>Worker: <span className="font-medium text-foreground">{workerType}</span></span> : null}
         {taskId ? <span>Task: <span className="font-mono text-foreground">{taskId}</span></span> : null}
+        {platform ? <span>Platform: <span className="font-medium text-foreground">{platform}</span></span> : null}
       </div>
       <div className="flex items-center gap-2 text-sm">
         <span className={cn('font-semibold', phaseColor)}>{phaseLabel}</span>
         {card.status === 'in_progress' ? <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-600" /> : null}
       </div>
+      {statusText ? <p className="text-xs text-muted-foreground">{statusText}</p> : null}
+      {(keywords.length > 0 || lookbackLabel || resultCount > 0 || signalCount > 0) ? (
+        <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+          {keywords.length > 0 ? <span className="rounded-full bg-secondary px-2 py-1 text-foreground">{keywords.join(', ')}</span> : null}
+          {lookbackLabel ? <span className="rounded-full bg-secondary px-2 py-1">{lookbackLabel}</span> : null}
+          {resultCount > 0 ? <span>{resultCount} result(s) seen</span> : null}
+          {signalCount > 0 ? <span>{signalCount} signal(s) stored</span> : null}
+        </div>
+      ) : null}
       {output && (card.status === 'complete' || card.status === 'failed') ? (
         <div className="rounded-xl border border-border bg-background p-3">
           <pre className="whitespace-pre-wrap text-xs text-muted-foreground">{output}</pre>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function GrowthRadarResultsBody({ card }: { card: RuntimeExtAppCard }) {
+  const platform = String(card.payload?.platform || '').trim();
+  const lookbackLabel = String(card.payload?.lookbackLabel || '').trim();
+  const signalCount = Number(card.payload?.signalCount || 0);
+  const keywords = Array.isArray(card.payload?.keywords)
+    ? (card.payload?.keywords as unknown[]).map((item) => String(item || '').trim()).filter(Boolean)
+    : [];
+  const signalHighlights = Array.isArray(card.payload?.signalHighlights)
+    ? (card.payload?.signalHighlights as Array<Record<string, unknown>>)
+    : [];
+
+  return (
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+        {platform ? <span className="rounded-full bg-secondary px-2 py-1 text-foreground">{platform}</span> : null}
+        {lookbackLabel ? <span className="rounded-full bg-secondary px-2 py-1">{lookbackLabel}</span> : null}
+        <span>{signalCount} signal(s) captured</span>
+      </div>
+      {keywords.length > 0 ? (
+        <div className="rounded-xl border border-border bg-background p-3">
+          <div className="mb-1 text-xs font-semibold uppercase tracking-wide text-muted-foreground">Search brief</div>
+          <p className="text-sm text-foreground">{keywords.join(', ')}</p>
+        </div>
+      ) : null}
+      {signalHighlights.length > 0 ? (
+        <div className="space-y-2">
+          <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Top signals</div>
+          <div className="grid gap-2">
+            {signalHighlights.slice(0, 3).map((item, index) => {
+              const title = String(item.title || `Signal ${index + 1}`).trim();
+              const source = String(item.source || '').trim();
+              const stage = String(item.stage || '').trim();
+              const urgencyLabel = String(item.urgencyLabel || '').trim();
+              const painPoints = Array.isArray(item.painPoints)
+                ? (item.painPoints as unknown[]).map((value) => String(value || '').trim()).filter(Boolean)
+                : [];
+              const sourceUrl = String(item.sourceUrl || '').trim();
+              return (
+                <div key={`${title}:${index}`} className="rounded-xl border border-border bg-background p-3">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="space-y-1">
+                      <div className="text-sm font-semibold text-foreground">{title}</div>
+                      <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                        {source ? <span>{source}</span> : null}
+                        {stage ? <span className="rounded-full bg-secondary px-2 py-0.5">{stage}</span> : null}
+                        {urgencyLabel && urgencyLabel !== 'N/A' ? <span>Urgency {urgencyLabel}</span> : null}
+                      </div>
+                    </div>
+                    {sourceUrl ? (
+                      <a href={sourceUrl} target="_blank" rel="noreferrer" className="text-muted-foreground hover:text-foreground">
+                        <ExternalLink className="h-4 w-4" />
+                      </a>
+                    ) : null}
+                  </div>
+                  {painPoints.length > 0 ? (
+                    <div className="mt-2 flex flex-wrap gap-2">
+                      {painPoints.map((pain) => (
+                        <span key={pain} className="rounded-full bg-secondary px-2 py-1 text-[11px] text-foreground">
+                          {pain}
+                        </span>
+                      ))}
+                    </div>
+                  ) : null}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function GrowthExperimentSummaryBody({ card }: { card: RuntimeExtAppCard }) {
+  const experimentName = String(card.payload?.experimentName || '').trim();
+  const hypothesis = String(card.payload?.hypothesis || '').trim();
+  const insights = Array.isArray(card.payload?.insights)
+    ? (card.payload?.insights as unknown[]).map((item) => String(item || '').trim()).filter(Boolean)
+    : [];
+  const summaryMetrics: Array<{ label: string; value: string }> = [
+    { label: 'Conversion score', value: card.payload?.conversionScore != null ? String(card.payload.conversionScore) : '' },
+    { label: 'Open rate', value: card.payload?.openRate != null ? `${Math.round(Number(card.payload.openRate) * 100)}%` : '' },
+    { label: 'Click rate', value: card.payload?.clickRate != null ? `${Math.round(Number(card.payload.clickRate) * 100)}%` : '' },
+    { label: 'Reply rate', value: card.payload?.replyRate != null ? `${Math.round(Number(card.payload.replyRate) * 100)}%` : '' },
+    { label: 'Best platform', value: String(card.payload?.topPlatform || '').trim() },
+    { label: 'Best persona', value: String(card.payload?.topPersona || '').trim() },
+    { label: 'Best region', value: String(card.payload?.topRegion || '').trim() },
+  ].filter((metric) => metric.value.trim() !== '');
+
+  return (
+    <div className="space-y-3">
+      {experimentName || hypothesis ? (
+        <div className="rounded-xl border border-border bg-background p-3">
+          {experimentName ? <div className="text-sm font-semibold text-foreground">{experimentName}</div> : null}
+          {hypothesis ? <p className="mt-1 text-xs text-muted-foreground">{hypothesis}</p> : null}
+        </div>
+      ) : null}
+      {summaryMetrics.length > 0 ? (
+        <div className="grid gap-2 sm:grid-cols-2">
+          {summaryMetrics.map((metric) => (
+            <div key={metric.label} className="rounded-xl border border-border bg-background px-3 py-2">
+              <div className="text-[11px] uppercase tracking-wide text-muted-foreground">{metric.label}</div>
+              <div className="text-sm font-medium text-foreground">{metric.value}</div>
+            </div>
+          ))}
+        </div>
+      ) : null}
+      {insights.length > 0 ? (
+        <div className="rounded-xl border border-border bg-background p-3">
+          <div className="mb-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">Top insights</div>
+          <div className="space-y-2">
+            {insights.map((insight, index) => (
+              <div key={`${index}:${insight.slice(0, 24)}`} className="flex items-start gap-2 text-sm text-foreground">
+                <Sparkles className="mt-0.5 h-3.5 w-3.5 text-amber-600" />
+                <span>{insight}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function GrowthSegmentCompareBody({ card }: { card: RuntimeExtAppCard }) {
+  const segments = Array.isArray(card.payload?.segments)
+    ? (card.payload?.segments as Array<Record<string, unknown>>)
+    : [];
+  if (segments.length === 0) return null;
+  return (
+    <div className="grid gap-2 sm:grid-cols-2">
+      {segments.map((segment, index) => (
+        <div key={`${String(segment.label || 'segment')}:${index}`} className="rounded-xl border border-border bg-background p-3">
+          <div className="text-sm font-semibold text-foreground">{String(segment.label || `Segment ${index + 1}`)}</div>
+          <div className="mt-1 text-xs text-muted-foreground">{String(segment.summary || '').trim()}</div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function GrowthAnalysisReportBody({ card }: { card: RuntimeExtAppCard }) {
+  const summary = String(card.payload?.summary || card.description || '').trim();
+  const recommendations = Array.isArray(card.payload?.recommendations)
+    ? (card.payload?.recommendations as unknown[]).map((item) => String(item || '').trim()).filter(Boolean)
+    : [];
+  return (
+    <div className="space-y-3">
+      {summary ? (
+        <div className="rounded-xl border border-border bg-background p-3">
+          <div className="text-sm text-foreground">{summary}</div>
+        </div>
+      ) : null}
+      {recommendations.length > 0 ? (
+        <div className="rounded-xl border border-border bg-background p-3">
+          <div className="mb-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">Recommended next moves</div>
+          <div className="space-y-2">
+            {recommendations.map((item) => (
+              <div key={item} className="flex items-start gap-2 text-sm text-foreground">
+                <Check className="mt-0.5 h-3.5 w-3.5 text-emerald-600" />
+                <span>{item}</span>
+              </div>
+            ))}
+          </div>
         </div>
       ) : null}
     </div>
@@ -477,6 +688,10 @@ function EmbeddedCardBody({
       {card.type === 'batch_approval_summary' ? <BatchApprovalSummaryBody card={card} /> : null}
       {card.type === 'sync_status' ? <SyncStatusBody card={card} /> : null}
       {card.type === 'worker_dispatch_progress' ? <WorkerDispatchProgressBody card={card} /> : null}
+      {card.type === 'growth_radar_results' ? <GrowthRadarResultsBody card={card} /> : null}
+      {card.type === 'growth_experiment_summary' ? <GrowthExperimentSummaryBody card={card} /> : null}
+      {card.type === 'growth_segment_compare' ? <GrowthSegmentCompareBody card={card} /> : null}
+      {card.type === 'growth_analysis_report' ? <GrowthAnalysisReportBody card={card} /> : null}
       {card.type === 'first_task_launcher' ? <FirstTaskLauncherBody card={card} onSendPrompt={onSendPrompt} /> : null}
       {sections.map((section) => (
         <CollapsibleSection key={section.id} section={section}>
