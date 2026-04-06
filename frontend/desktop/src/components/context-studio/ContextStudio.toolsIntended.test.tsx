@@ -207,7 +207,7 @@ describe('ContextStudio tool pin visibility', () => {
     expect(sendMessageSpy).not.toHaveBeenCalled();
   });
 
-  it('renders the platform model mode selector', () => {
+  it('does not render the platform model mode selector in the business workspace', () => {
     renderStudio(
       <ContextStudio
         workspace={{ scopeKey: 'scope-1', title: 'Workspace' }}
@@ -219,9 +219,7 @@ describe('ContextStudio tool pin visibility', () => {
       />
     );
 
-    expect(screen.getByRole('button', { name: 'LLM direct' }).getAttribute('aria-pressed')).toBe('false');
-    expect(screen.getByRole('button', { name: 'D2L chain' }).getAttribute('aria-pressed')).toBe('true');
-    fireEvent.click(screen.getByRole('button', { name: 'D2L only' }));
-    expect(setPlatformModelModeSpy).toHaveBeenCalledWith('d2l_only');
+    expect(screen.queryByRole('group', { name: 'Platform Model Toggle' })).toBeNull();
+    expect(setPlatformModelModeSpy).not.toHaveBeenCalled();
   });
 });

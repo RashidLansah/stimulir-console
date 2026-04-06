@@ -76,6 +76,8 @@ import {
 } from '@/components/growth';
 import { AgentChat, FloatingChatButton } from '@/components/agent-chat';
 import { clearOverlayState, readOverlayState, writeOverlayState } from '@/lib/ui/popover-continuity';
+import { useContextStudioStore } from '@/lib/stores/context-studio-store';
+import type { PlatformModelMode } from '@/lib/types/agent-chat';
 
 interface AdminStats {
   total_users: number;
@@ -562,6 +564,12 @@ const CACHE_KEY_BUSINESSES = 'overlord_businesses_cache';
 const ADMIN_TABS = ['businesses', 'users', 'ai-workspaces', 'integrations', 'workers', 'billing', 'prompts', 'skills', 'traces', 'growth'] as const;
 type AdminTab = typeof ADMIN_TABS[number];
 
+const PLATFORM_MODEL_MODE_OPTIONS: Array<{ value: PlatformModelMode; label: string; description: string }> = [
+  { value: 'llm_direct', label: 'LLM direct', description: 'Use the final model directly without D2L adapters.' },
+  { value: 'd2l_only', label: 'D2L only', description: 'Require a local D2L adapter path and fail closed if none is active.' },
+  { value: 'd2l_chain', label: 'D2L chain', description: 'Use local D2L internalization to condition the final generation model.' },
+];
+
 export function AdminDashboard() {
   const enableAdminGrowthChat = import.meta.env.VITE_ENABLE_ADMIN_GROWTH_CHAT === 'true';
   // Initialize from cache for instant display
@@ -663,6 +671,8 @@ export function AdminDashboard() {
   const [deletingTaskId, setDeletingTaskId] = useState<string | null>(null);
   const [selectedTaskIds, setSelectedTaskIds] = useState<Set<string>>(new Set());
   const [deletingSelected, setDeletingSelected] = useState(false);
+  const platformModelMode = useContextStudioStore((s) => s.platformModelMode);
+  const setPlatformModelMode = useContextStudioStore((s) => s.setPlatformModelMode);
 
   const { user, loading: authLoading, isSynced } = useAuth();
   const { addToast } = useToast();
@@ -2158,6 +2168,49 @@ export function AdminDashboard() {
                     trend={`${aiTelemetry.superadminControls}`}
                     trendUp={aiTelemetry.superadminControls > 0}
                   />
+                </div>
+
+                <div className="rounded-2xl border border-border bg-card p-6">
+                  <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
+                    <div className="space-y-1">
+                      <h3 className="text-sm font-bold uppercase tracking-wider text-muted-foreground">
+                        Platform Model Toggle
+                      </h3>
+                      <p className="text-sm text-muted-foreground">
+                        Superadmin runtime policy for Overlord AI workspace sessions. This controls embedded admin chat
+                        and floating AI chat when they route through adaptive execution.
+                      </p>
+                    </div>
+                    <div className="inline-flex items-center gap-2">
+                      <span className="text-[11px] text-muted-foreground/80">Platform Model Toggle</span>
+                      <div
+                        className="inline-flex items-stretch rounded-full border border-border bg-secondary/20 p-0.5 shadow-sm"
+                        role="group"
+                        aria-label="Platform Model Toggle"
+                      >
+                        {PLATFORM_MODEL_MODE_OPTIONS.map((option) => {
+                          const active = platformModelMode === option.value;
+                          return (
+                            <button
+                              key={option.value}
+                              type="button"
+                              aria-pressed={active}
+                              title={option.description}
+                              onClick={() => setPlatformModelMode(option.value)}
+                              className={cn(
+                                'min-w-[120px] rounded-full px-3 py-1.5 text-[11px] font-semibold transition-colors',
+                                active
+                                  ? 'bg-secondary text-foreground shadow-sm'
+                                  : 'text-muted-foreground hover:bg-secondary/70 hover:text-foreground'
+                              )}
+                            >
+                              {option.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
                 </div>
 
                 {aiScopeGroups.map((group) => (

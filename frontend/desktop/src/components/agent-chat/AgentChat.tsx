@@ -38,7 +38,7 @@ import {
 import { useAgentChat } from '@/lib/hooks/useAgentChat';
 import { ChatMessage } from './ChatMessage';
 import { SuggestedPrompts } from './SuggestedPrompts';
-import type { AgentMode, ChatSessionSummary, ChatAttachment, PlatformModelMode } from '@/lib/types/agent-chat';
+import type { AgentMode, ChatSessionSummary, ChatAttachment } from '@/lib/types/agent-chat';
 import { useToast } from '@/components/ui/toaster';
 import { useAppDialog } from '@/components/ui/app-dialog';
 import { AttachmentSelector, AttachmentChip } from './AttachmentSelector';
@@ -182,12 +182,6 @@ export function AgentChat({
 
   const { emptyStatePrompts = [] } = useBusiness();
   const platformModelMode = useContextStudioStore((s) => s.platformModelMode);
-  const setPlatformModelMode = useContextStudioStore((s) => s.setPlatformModelMode);
-  const platformModelModeOptions = useMemo<Array<{ value: PlatformModelMode; label: string; description: string }>>(() => [
-    { value: 'llm_direct', label: 'LLM direct', description: 'Use the base model without D2L adapters.' },
-    { value: 'd2l_only', label: 'D2L only', description: 'Select a D2L adapter and stay on that path.' },
-    { value: 'd2l_chain', label: 'D2L chain', description: 'Run D2L context internalization before the final model.' },
-  ], []);
 
   // Resolve opsDomain from the current route
   const opsDomain = useMemo(() => resolveOpsDomain(), [location.pathname]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -421,38 +415,6 @@ export function AgentChat({
   // Whether to show SuggestedPrompts (chat mode only, no messages)
   const showSuggestedPrompts = mode === 'chat' && messages.length === 0;
 
-  const renderPlatformModelToggle = (className?: string) => (
-    <div className={cn('inline-flex items-center gap-2', className)}>
-      <span className="text-[11px] text-muted-foreground/80">Platform model</span>
-      <div
-        className="inline-flex items-stretch rounded-full border border-border bg-card p-0.5 shadow-sm"
-        role="group"
-        aria-label="Platform model"
-      >
-        {platformModelModeOptions.map((option) => {
-          const active = platformModelMode === option.value;
-          return (
-            <button
-              key={option.value}
-              type="button"
-              aria-pressed={active}
-              title={option.description}
-              onClick={() => setPlatformModelMode(option.value)}
-              className={cn(
-                'min-w-[104px] rounded-full px-3 py-1.5 text-[11px] font-semibold transition-colors',
-                active
-                  ? 'bg-secondary text-foreground shadow-sm'
-                  : 'text-muted-foreground hover:bg-secondary/70 hover:text-foreground'
-              )}
-            >
-              {option.label}
-            </button>
-          );
-        })}
-      </div>
-    </div>
-  );
-
   // Empty state - centered design like Claude/ChatGPT
   const emptyState = mode === 'channels' ? (
     <div className="flex-1 flex flex-col p-4">
@@ -465,11 +427,6 @@ export function AgentChat({
         <h1 className="text-2xl font-medium text-foreground mb-4">
           What can I help you with?
         </h1>
-
-        <div className="mb-6 flex justify-center">
-          {renderPlatformModelToggle()}
-        </div>
-
         {/* Input Box */}
         <div className="relative mb-6">
           <div className="relative bg-card border border-border rounded-2xl shadow-sm focus-within:border-primary/50 focus-within:ring-2 focus-within:ring-primary/20 transition-all">
@@ -788,9 +745,6 @@ export function AgentChat({
               >
                 <Plus className="w-4 h-4" />
                 </button>
-                <div className="hidden lg:flex">
-                  {renderPlatformModelToggle()}
-                </div>
               </div>
 
               {/* Right: Model selector + Mode selector + Send */}
