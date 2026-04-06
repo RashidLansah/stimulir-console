@@ -9,6 +9,8 @@
 
 export type AgentMode = 'chat' | 'browser' | 'code' | 'auto' | 'channels';
 
+export type PlatformModelMode = 'llm_direct' | 'd2l_only' | 'd2l_chain';
+
 export type MessageRole = 'user' | 'assistant' | 'system' | 'tool';
 
 export type MessageStatus = 'pending' | 'streaming' | 'complete' | 'error';
@@ -443,6 +445,7 @@ export interface StreamEvent {
 export interface UseAgentChatOptions {
   sessionId?: string;
   mode?: AgentMode;
+  platformModelMode?: PlatformModelMode;
   /**
    * Which SSE "simple chat" transport to use for mode='chat'.
    * Defaults to 'finance' to preserve existing behavior.

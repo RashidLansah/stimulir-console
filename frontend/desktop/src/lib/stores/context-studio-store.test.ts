@@ -26,6 +26,7 @@ describe('context-studio-store artifact dedupe', () => {
     useContextStudioStore.setState(
       {
         mode: 'chat_only',
+        platformModelMode: 'llm_direct',
         splitRatio: 0.48,
         openArtifactId: null,
         pinnedTrayCollapsed: true,
@@ -207,5 +208,12 @@ describe('context-studio-store artifact dedupe', () => {
     const records = useContextStudioStore.getState().getArtifactsForScope('scope');
     expect(records).toHaveLength(1);
     expect(records[0].title).toBe('February 2026 Close-Readiness Summary');
+  });
+
+  it('persists the selected platform model mode', () => {
+    const store = useContextStudioStore.getState();
+    store.setPlatformModelMode('d2l_chain');
+
+    expect(useContextStudioStore.getState().platformModelMode).toBe('d2l_chain');
   });
 });

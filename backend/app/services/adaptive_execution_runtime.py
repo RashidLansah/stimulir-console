@@ -27,6 +27,15 @@ from app.services.adapter_control_plane import (
 )
 from app.services.adapter_runtime_selector import record_runtime_activation, select_adapter
 
+PLATFORM_MODEL_MODE_LLM_DIRECT = "llm_direct"
+PLATFORM_MODEL_MODE_D2L_ONLY = "d2l_only"
+PLATFORM_MODEL_MODE_D2L_CHAIN = "d2l_chain"
+_PLATFORM_MODEL_MODES = {
+    PLATFORM_MODEL_MODE_LLM_DIRECT,
+    PLATFORM_MODEL_MODE_D2L_ONLY,
+    PLATFORM_MODEL_MODE_D2L_CHAIN,
+}
+
 
 class AdaptiveExecutionSelectionError(RuntimeError):
     """Raised when a strict adaptive execution request cannot be resolved."""
@@ -65,6 +74,11 @@ def adaptive_execution_requested(
     if not adaptive_execution_enabled():
         return False
     ctx = context or {}
+    explicit_mode = _explicit_platform_model_mode(ctx)
+    if explicit_mode == PLATFORM_MODEL_MODE_LLM_DIRECT:
+        return False
+    if explicit_mode in {PLATFORM_MODEL_MODE_D2L_ONLY, PLATFORM_MODEL_MODE_D2L_CHAIN}:
+        return True
     if _truthy(
         ctx,
         "adaptive_execution",
@@ -81,6 +95,29 @@ def adaptive_execution_requested(
     return False
 
 
+def resolve_platform_model_mode(
+    context: dict[str, Any] | None,
+    selection: AdapterSelectionResult | None = None,
+) -> str:
+    ctx = context or {}
+    explicit_mode = _explicit_platform_model_mode(ctx)
+    if explicit_mode:
+        return explicit_mode
+    if selection is not None or adaptive_execution_requested(ctx):
+        configured_default = _normalize_platform_model_mode(
+            getattr(settings, "ADAPTIVE_EXECUTION_DEFAULT_PLATFORM_MODEL_MODE", None)
+        )
+        return configured_default or PLATFORM_MODEL_MODE_D2L_CHAIN
+    return PLATFORM_MODEL_MODE_LLM_DIRECT
+
+
+def platform_model_mode_requires_adaptive(mode: str | None) -> bool:
+    return _normalize_platform_model_mode(mode) in {
+        PLATFORM_MODEL_MODE_D2L_ONLY,
+        PLATFORM_MODEL_MODE_D2L_CHAIN,
+    }
+
+
 async def maybe_select_adaptive_execution(
     db: AsyncSession,
     *,
@@ -90,10 +127,22 @@ async def maybe_select_adaptive_execution(
     active_skill_meta: dict[str, Any] | None = None,
     skill_execution_id: UUID | None = None,
 ) -> AdapterSelectionResult | None:
+    ctx = context or {}
+    explicit_mode = _explicit_platform_model_mode(ctx)
     if not adaptive_execution_enabled():
+        if explicit_mode and platform_model_mode_requires_adaptive(explicit_mode):
+            raise AdaptiveExecutionSelectionError(
+                AdapterSelectionResult(
+                    selected=False,
+                    failure_code="adaptive_execution_disabled",
+                    failure_detail="Adaptive execution is disabled and cannot satisfy the requested platform model mode.",
+                    business_profile_id=business_profile_id,
+                    base_model_id=_text(ctx.get("adaptive_base_model_id")) or settings.ADAPTIVE_EXECUTION_BASE_MODEL_ID,
+                    runtime_mode=_text(ctx.get("adaptive_runtime_mode")) or settings.ADAPTIVE_EXECUTION_RUNTIME_MODE or LOCAL_RUNTIME_MODE,
+                )
+            )
         return None
 
-    ctx = context or {}
     if not adaptive_execution_requested(ctx, active_skill_meta=active_skill_meta):
         return None
 
@@ -112,6 +161,8 @@ async def maybe_select_adaptive_execution(
 
     if explicit_scope_type:
         scope_type = explicit_scope_type
+        strict_required = True
+    elif explicit_mode in {PLATFORM_MODEL_MODE_D2L_ONLY, PLATFORM_MODEL_MODE_D2L_CHAIN}:
         strict_required = True
     elif skill_id and bool(getattr(settings, "ADAPTIVE_EXECUTION_AUTO_SELECT_SKILL_ADAPTERS", True)):
         scope_type = SCOPE_SKILL_ADAPTATION
@@ -171,10 +222,13 @@ def merge_adaptive_execution_context(
     selection: AdapterSelectionResult,
 ) -> dict[str, Any]:
     ctx = dict(context or {})
+    platform_model_mode = resolve_platform_model_mode(ctx, selection)
     metadata = selection.as_metadata()
     metadata.update(
         {
             "adaptive_execution": True,
+            "adaptive_execution_mode": platform_model_mode,
+            "platform_model_mode": platform_model_mode,
             "execution_mode": "local",
             "runtime_mode": selection.runtime_mode or LOCAL_RUNTIME_MODE,
             "strict_no_fallback": True,
@@ -194,6 +248,8 @@ def merge_adaptive_execution_context(
     ctx["no_fallback"] = True
     ctx["strict_no_fallback"] = True
     ctx["fail_closed"] = True
+    ctx["adaptive_execution_mode"] = platform_model_mode
+    ctx["platform_model_mode"] = platform_model_mode
     ctx["runtime_mode"] = selection.runtime_mode or LOCAL_RUNTIME_MODE
     ctx["execution_mode"] = "local"
     ctx["base_model_id"] = selection.base_model_id
@@ -325,6 +381,37 @@ def _selection_request_scope(
 def _text(value: Any) -> Optional[str]:
     text = str(value or "").strip()
     return text or None
+
+
+def _normalize_platform_model_mode(value: Any) -> Optional[str]:
+    text = _text(value)
+    if not text:
+        return None
+    normalized = text.lower().strip()
+    if normalized in _PLATFORM_MODEL_MODES:
+        return normalized
+    return None
+
+
+def _explicit_platform_model_mode(context: dict[str, Any]) -> Optional[str]:
+    nested = context.get("_adaptive_execution")
+    nested_mode = None
+    if isinstance(nested, dict):
+        nested_mode = (
+            nested.get("platform_model_mode")
+            or nested.get("platformModelMode")
+            or nested.get("adaptive_execution_mode")
+            or nested.get("model_mode")
+        )
+    return (
+        _normalize_platform_model_mode(
+            context.get("platform_model_mode")
+            or context.get("platformModelMode")
+            or context.get("adaptive_execution_mode")
+            or context.get("model_mode")
+            or nested_mode
+        )
+    )
 
 
 def _truthy(context: dict[str, Any], *keys: str) -> bool:

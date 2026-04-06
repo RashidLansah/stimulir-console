@@ -78,9 +78,14 @@ from app.services.adaptive_execution_runtime import (
     AdaptiveExecutionSelectionError,
     maybe_select_adaptive_execution,
     merge_adaptive_execution_context,
+    PLATFORM_MODEL_MODE_D2L_CHAIN,
+    PLATFORM_MODEL_MODE_D2L_ONLY,
+    PLATFORM_MODEL_MODE_LLM_DIRECT,
+    platform_model_mode_requires_adaptive,
     record_adaptive_execution_executed,
     record_adaptive_execution_failed,
     record_adaptive_execution_loaded,
+    resolve_platform_model_mode,
 )
 from app.services.adaptive_execution_chain import (
     AdaptiveContextGenerationError,
@@ -2015,6 +2020,11 @@ def _adaptive_execution_requested(
     active_skill_meta: Optional[Dict[str, Any]] = None,
 ) -> bool:
     ctx = context or {}
+    platform_model_mode = resolve_platform_model_mode(ctx)
+    if platform_model_mode == PLATFORM_MODEL_MODE_LLM_DIRECT:
+        return False
+    if platform_model_mode_requires_adaptive(platform_model_mode):
+        return True
     truthy_keys = (
         "adaptive_execution",
         "adaptive_execution_required",
@@ -3980,14 +3990,19 @@ async def finance_chat_completion(
     )
 
     try:
+        platform_model_mode = resolve_platform_model_mode(adaptive_context, adaptive_selection)
+        adaptive_metadata: Optional[Dict[str, Any]] = None
         if adaptive_selection:
             await record_adaptive_execution_loaded(db, selection=adaptive_selection)
-            adaptive_context_block = await generate_adaptive_context_block(
-                domain="finance",
-                selection=adaptive_selection,
-                prompt=prompt or last_user_message,
-                context=adaptive_context,
-            )
+            adaptive_metadata = dict((adaptive_context or {}).get("_adaptive_execution") or adaptive_selection.as_metadata())
+            adaptive_context_block = None
+            if platform_model_mode == PLATFORM_MODEL_MODE_D2L_CHAIN:
+                adaptive_context_block = await generate_adaptive_context_block(
+                    domain="finance",
+                    selection=adaptive_selection,
+                    prompt=prompt or last_user_message,
+                    context=adaptive_context,
+                )
             if adaptive_context_block:
                 system_prompt = f"{system_prompt}\n\n{adaptive_context_block}"
         result = await llm.generate(
@@ -3995,6 +4010,8 @@ async def finance_chat_completion(
             system_prompt=system_prompt,
             temperature=0.2,
             max_tokens=MAX_OUTPUT_TOKENS,
+            model=adaptive_selection.base_model_id if adaptive_selection and platform_model_mode == PLATFORM_MODEL_MODE_D2L_ONLY else None,
+            metadata=adaptive_metadata if adaptive_selection and platform_model_mode == PLATFORM_MODEL_MODE_D2L_ONLY else None,
         )
         retried_grid_artifact = False
         if result.get("success"):
@@ -4671,14 +4688,19 @@ async def finance_chat_stream_vercel_debug(
         yield f"data: {json.dumps(VercelBridgeAdapter.to_vercel_chunk(CanonicalStreamEvent(type=CanonicalEventType.PHASE, phase='starting')))}\n\n"
         try:
             final_system_prompt = system_prompt
+            platform_model_mode = resolve_platform_model_mode(adaptive_context, adaptive_selection)
+            adaptive_metadata: Optional[Dict[str, Any]] = None
             if adaptive_selection:
                 await record_adaptive_execution_loaded(db, selection=adaptive_selection)
-                adaptive_context_block = await generate_adaptive_context_block(
-                    domain="finance",
-                    selection=adaptive_selection,
-                    prompt=prompt or last_user_message,
-                    context=adaptive_context,
-                )
+                adaptive_metadata = dict((adaptive_context or {}).get("_adaptive_execution") or adaptive_selection.as_metadata())
+                adaptive_context_block = None
+                if platform_model_mode == PLATFORM_MODEL_MODE_D2L_CHAIN:
+                    adaptive_context_block = await generate_adaptive_context_block(
+                        domain="finance",
+                        selection=adaptive_selection,
+                        prompt=prompt or last_user_message,
+                        context=adaptive_context,
+                    )
                 if adaptive_context_block:
                     final_system_prompt = f"{system_prompt}\n\n{adaptive_context_block}"
             async for chunk in llm.generate_stream(
@@ -4686,6 +4708,8 @@ async def finance_chat_stream_vercel_debug(
                 system_prompt=final_system_prompt,
                 temperature=0.2,
                 max_tokens=MAX_OUTPUT_TOKENS,
+                model=adaptive_selection.base_model_id if adaptive_selection and platform_model_mode == PLATFORM_MODEL_MODE_D2L_ONLY else None,
+                metadata=adaptive_metadata if adaptive_selection and platform_model_mode == PLATFORM_MODEL_MODE_D2L_ONLY else None,
             ):
                 canonical = from_legacy_inference_chunk(chunk)
                 if canonical is None:

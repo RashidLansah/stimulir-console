@@ -1,14 +1,17 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
+import type { PlatformModelMode } from '@/lib/types/agent-chat';
 import type { ArtifactRecord, StudioMode } from '@/lib/types/artifacts';
 
 interface ContextStudioStore {
   mode: StudioMode;
+  platformModelMode: PlatformModelMode;
   splitRatio: number;
   openArtifactId: string | null;
   pinnedTrayCollapsed: boolean;
   artifactsByScope: Record<string, ArtifactRecord[]>;
   setMode: (mode: StudioMode) => void;
+  setPlatformModelMode: (mode: PlatformModelMode) => void;
   setSplitRatio: (ratio: number) => void;
   setPinnedTrayCollapsed: (collapsed: boolean) => void;
   upsertArtifact: (scopeKey: string, artifact: ArtifactRecord) => void;
@@ -111,11 +114,13 @@ export const useContextStudioStore = create<ContextStudioStore>()(
   persist(
     (set, get) => ({
       mode: 'chat_only',
+      platformModelMode: 'd2l_chain',
       splitRatio: 0.48,
       openArtifactId: null,
       pinnedTrayCollapsed: true,
       artifactsByScope: {},
       setMode: (mode) => set({ mode }),
+      setPlatformModelMode: (platformModelMode) => set({ platformModelMode }),
       setSplitRatio: (splitRatio) => set({ splitRatio: clampSplitRatio(splitRatio) }),
       setPinnedTrayCollapsed: (pinnedTrayCollapsed) => set({ pinnedTrayCollapsed }),
       upsertArtifact: (scopeKey, artifact) =>
@@ -205,6 +210,7 @@ export const useContextStudioStore = create<ContextStudioStore>()(
       partialize: (state) => ({
         splitRatio: clampSplitRatio(state.splitRatio),
         pinnedTrayCollapsed: state.pinnedTrayCollapsed,
+        platformModelMode: state.platformModelMode,
       }),
     }
   )

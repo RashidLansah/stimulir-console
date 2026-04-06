@@ -9,6 +9,10 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from app.services.adaptive_execution_runtime import (
+    PLATFORM_MODEL_MODE_D2L_CHAIN,
+    resolve_platform_model_mode,
+)
 from app.services.adapter_control_plane import AdapterSelectionResult
 from app.services.growth_llm import get_growth_llm
 
@@ -88,6 +92,9 @@ def _adaptive_metadata(
     metadata = dict((context or {}).get("_adaptive_execution") or {})
     if not metadata:
         metadata = selection.as_metadata()
+    platform_model_mode = resolve_platform_model_mode(context, selection) or PLATFORM_MODEL_MODE_D2L_CHAIN
+    metadata["adaptive_execution_mode"] = platform_model_mode
+    metadata["platform_model_mode"] = platform_model_mode
     metadata["execution_mode"] = "local"
     metadata["runtime_mode"] = selection.runtime_mode
     metadata["no_fallback"] = True

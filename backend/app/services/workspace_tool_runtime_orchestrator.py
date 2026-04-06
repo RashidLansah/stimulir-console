@@ -62,7 +62,13 @@ from app.services.adapter_control_plane import (
     SCOPE_SKILL_ADAPTATION,
 )
 from app.services.adapter_runtime_selector import record_runtime_activation, select_adapter
-from app.services.adaptive_execution_runtime import selection_from_context
+from app.services.adaptive_execution_runtime import (
+    PLATFORM_MODEL_MODE_D2L_CHAIN,
+    PLATFORM_MODEL_MODE_D2L_ONLY,
+    PLATFORM_MODEL_MODE_LLM_DIRECT,
+    selection_from_context,
+    resolve_platform_model_mode,
+)
 from app.services.tool_runtime import (
     AccountingToolAdapter,
     BrowserToolAdapter,
@@ -534,6 +540,11 @@ class WorkspaceToolRuntimeOrchestrator:
 
     def _is_adaptive_execution_context(self, context: Optional[Dict[str, Any]]) -> bool:
         ctx = context or {}
+        platform_model_mode = resolve_platform_model_mode(ctx)
+        if platform_model_mode == PLATFORM_MODEL_MODE_LLM_DIRECT:
+            return False
+        if platform_model_mode in {PLATFORM_MODEL_MODE_D2L_ONLY, PLATFORM_MODEL_MODE_D2L_CHAIN}:
+            return True
         if self._context_flag(ctx, "adaptive_execution", "no_fallback", "strict_no_fallback", "fail_closed"):
             return True
         if isinstance(ctx.get("_adaptive_execution"), dict):
@@ -633,6 +644,7 @@ class WorkspaceToolRuntimeOrchestrator:
                 "scope_type",
                 "scope_key",
                 "base_model_id",
+                "platform_model_mode",
                 "execution_mode",
             ):
                 if key in context:
@@ -644,6 +656,8 @@ class WorkspaceToolRuntimeOrchestrator:
         merged["no_fallback"] = True
         merged["strict_no_fallback"] = True
         merged["fail_closed"] = True
+        merged["adaptive_execution_mode"] = resolve_platform_model_mode(context, selection)
+        merged["platform_model_mode"] = resolve_platform_model_mode(context, selection)
         merged["execution_mode"] = str(merged.get("execution_mode") or "local").strip()
         merged["runtime_mode"] = str(selection.runtime_mode or "local_gpu").strip()
         merged["activation_policy_id"] = str(selection.policy_id) if getattr(selection, "policy_id", None) else None
@@ -1876,7 +1890,9 @@ class WorkspaceToolRuntimeOrchestrator:
                 _skill_execution_id = UUID(raw_skill_execution_id)
 
         adaptive_requested = self._is_adaptive_execution_context(context)
-        adaptive_selection = selection_from_context(context)
+        adaptive_selection_candidate = selection_from_context(context)
+        platform_model_mode = resolve_platform_model_mode(context, adaptive_selection_candidate)
+        adaptive_selection = None if platform_model_mode == PLATFORM_MODEL_MODE_LLM_DIRECT else adaptive_selection_candidate
         if adaptive_requested and not adaptive_selection:
             business_profile_id = self._resolve_business_profile_id(context)
             if business_profile_id is None:
@@ -2072,6 +2088,7 @@ class WorkspaceToolRuntimeOrchestrator:
                         yield self._sse({"type": "done"})
                         return
                 else:
+                    platform_model_mode = resolve_platform_model_mode(context, adaptive_selection)
                     if adaptive_selection:
                         await record_runtime_activation(
                             db,
@@ -2080,35 +2097,39 @@ class WorkspaceToolRuntimeOrchestrator:
                             status=ACTIVATION_STATUS_LOADED,
                         )
                         yield self._adaptive_lifecycle_event(phase="loaded", selection=adaptive_selection)
-                        try:
-                            adaptive_context_block = await generate_adaptive_context_block(
-                                domain=domain,
-                                selection=adaptive_selection,
-                                prompt=prompt,
-                                context=context,
-                                active_skill_meta=_active_skill if isinstance(_active_skill, dict) else None,
-                            )
-                        except AdaptiveContextGenerationError as exc:
-                            failure_detail = str(exc) or "adaptive context generation failed"
-                            await _record_adaptive_failure("execution_failed", failure_detail)
-                            yield self._adaptive_lifecycle_event(
-                                phase="failed",
-                                selection=adaptive_selection,
-                                failure_code="execution_failed",
-                                failure_detail=failure_detail,
-                            )
-                            yield self._sse({"type": "error", "error": failure_detail, "error_code": "adaptive_context_generation_failed"})
-                            yield self._sse({"type": "done"})
-                            return
-                        if adaptive_context_block:
-                            direct_system_prompt = (
-                                f"{system_prompt}\n\n{adaptive_context_block}"
-                                if system_prompt
-                                else adaptive_context_block
-                            )
+                        adaptive_metadata = dict((context or {}).get("_adaptive_execution") or adaptive_selection.as_metadata())
+                        if platform_model_mode == PLATFORM_MODEL_MODE_D2L_CHAIN:
+                            try:
+                                adaptive_context_block = await generate_adaptive_context_block(
+                                    domain=domain,
+                                    selection=adaptive_selection,
+                                    prompt=prompt,
+                                    context=context,
+                                    active_skill_meta=_active_skill if isinstance(_active_skill, dict) else None,
+                                )
+                            except AdaptiveContextGenerationError as exc:
+                                failure_detail = str(exc) or "adaptive context generation failed"
+                                await _record_adaptive_failure("execution_failed", failure_detail)
+                                yield self._adaptive_lifecycle_event(
+                                    phase="failed",
+                                    selection=adaptive_selection,
+                                    failure_code="execution_failed",
+                                    failure_detail=failure_detail,
+                                )
+                                yield self._sse({"type": "error", "error": failure_detail, "error_code": "adaptive_context_generation_failed"})
+                                yield self._sse({"type": "done"})
+                                return
+                            if adaptive_context_block:
+                                direct_system_prompt = (
+                                    f"{system_prompt}\n\n{adaptive_context_block}"
+                                    if system_prompt
+                                    else adaptive_context_block
+                                )
                     event_source = self._iter_direct_llm_events(
                         prompt=prompt,
                         system_prompt=direct_system_prompt,
+                        model=adaptive_selection.base_model_id if adaptive_selection and platform_model_mode == PLATFORM_MODEL_MODE_D2L_ONLY else None,
+                        metadata=adaptive_metadata if adaptive_selection and platform_model_mode == PLATFORM_MODEL_MODE_D2L_ONLY else None,
                     )
 
                 while True:

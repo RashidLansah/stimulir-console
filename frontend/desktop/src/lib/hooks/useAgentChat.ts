@@ -16,6 +16,7 @@ import type {
   ChatMessage,
   ChatAttachment,
   StreamEvent,
+  PlatformModelMode,
   UseAgentChatOptions,
   UseAgentChatReturn,
   MessageStatus,
@@ -57,6 +58,7 @@ interface StoredSession {
     businessIndustry?: string;
     toolsIntended?: string[];
     contextPack?: ContextPack;
+    platformModelMode?: PlatformModelMode;
   };
 }
 
@@ -301,6 +303,36 @@ function saveStoredExtAppCards(sessionId: string, cards: RuntimeExtAppCard[]): v
   } catch {
     // noop
   }
+}
+
+function mergeContextWithPlatformModelMode(
+  context: ChatSession['context'] | undefined,
+  platformModelMode: PlatformModelMode
+): ChatSession['context'] {
+  return {
+    ...(context || {}),
+    metadata: {
+      ...((context?.metadata || {}) as Record<string, any>),
+      platformModelMode,
+    },
+  };
+}
+
+function syncStoredSessionPlatformModelMode(
+  sessionId: string,
+  platformModelMode: PlatformModelMode
+): void {
+  if (!sessionId) return;
+  const sessions = getStoredSessions();
+  const index = sessions.findIndex((candidate) => candidate.id === sessionId);
+  if (index < 0) return;
+  const metadata = { ...(sessions[index].metadata || {}), platformModelMode };
+  sessions[index] = {
+    ...sessions[index],
+    metadata,
+    updatedAt: new Date().toISOString(),
+  };
+  saveStoredSessions(sessions);
 }
 
 // Helper to delete ext-app cards for a session
@@ -913,6 +945,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
   const {
     sessionId: initialSessionId,
     mode: initialMode = 'browser',
+    platformModelMode: initialPlatformModelMode = 'd2l_chain',
     transport = 'finance',
     autoConnect = true,
     onMessage,
@@ -981,6 +1014,21 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
   const [codeExecutionId, setCodeExecutionId] = useState<string | null>(null);
   const [lastGeneratedCode, setLastGeneratedCode] = useState<string | null>(null);
   const [selectedModel, setSelectedModel] = useState<string>('kimi-k2.5');
+
+  useEffect(() => {
+    if (!sessionRef.current) return;
+    const nextContext = mergeContextWithPlatformModelMode(sessionRef.current.context, initialPlatformModelMode as PlatformModelMode);
+    const nextMetadata = (nextContext?.metadata || {}) as Record<string, any>;
+    if (nextMetadata.platformModelMode === sessionRef.current.context?.metadata?.platformModelMode) return;
+
+    const nextSession: ChatSession = {
+      ...sessionRef.current,
+      context: nextContext,
+    };
+    sessionRef.current = nextSession;
+    setSession(nextSession);
+    syncStoredSessionPlatformModelMode(nextSession.id, initialPlatformModelMode as PlatformModelMode);
+  }, [initialPlatformModelMode]);
 
   // Refs
   const streamRef = useRef<ReturnType<typeof createChatStream> | null>(null);
@@ -1345,6 +1393,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
   ): Promise<ChatSession> => {
     setIsLoading(true);
     setError(null);
+    const resolvedContext = mergeContextWithPlatformModelMode(context, initialPlatformModelMode as PlatformModelMode);
 
     // In simple mode, create a stable external session key and persist to localStorage
     if (useSimpleMode) {
@@ -1355,7 +1404,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
         mode,
         status: 'active',
         messages: [],
-        context,
+        context: resolvedContext,
         createdAt: now,
         updatedAt: now,
       };
@@ -1370,18 +1419,19 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
         updatedAt: now,
         messageCount: 0,
         metadata: {
-          domain: context?.metadata?.domain,
-          threadType: context?.metadata?.threadType,
-          operationType: context?.metadata?.operationType,
-          modeContext: context?.metadata?.modeContext,
-          monthKey: context?.metadata?.monthKey,
-          taskCount: context?.metadata?.taskCount,
-          topicId: context?.topicId,
-          businessProfileId: context?.metadata?.businessProfileId,
-          businessProfileName: context?.metadata?.businessProfileName,
-          businessIndustry: context?.metadata?.businessIndustry,
-          toolsIntended: Array.isArray(context?.metadata?.toolsIntended) ? context?.metadata?.toolsIntended : undefined,
-          contextPack: context?.metadata?.contextPack as ContextPack | undefined,
+          domain: resolvedContext?.metadata?.domain,
+          threadType: resolvedContext?.metadata?.threadType,
+          operationType: resolvedContext?.metadata?.operationType,
+          modeContext: resolvedContext?.metadata?.modeContext,
+          monthKey: resolvedContext?.metadata?.monthKey,
+          taskCount: resolvedContext?.metadata?.taskCount,
+          topicId: resolvedContext?.topicId,
+          businessProfileId: resolvedContext?.metadata?.businessProfileId,
+          businessProfileName: resolvedContext?.metadata?.businessProfileName,
+          businessIndustry: resolvedContext?.metadata?.businessIndustry,
+          toolsIntended: Array.isArray(resolvedContext?.metadata?.toolsIntended) ? resolvedContext?.metadata?.toolsIntended : undefined,
+          contextPack: resolvedContext?.metadata?.contextPack as ContextPack | undefined,
+          platformModelMode: resolvedContext?.metadata?.platformModelMode as PlatformModelMode | undefined,
         },
       });
       saveStoredSessions(sessions);
@@ -1399,7 +1449,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
     }
 
     try {
-      const response = await agentChatApi.sessions.create({ mode, context });
+      const response = await agentChatApi.sessions.create({ mode, context: resolvedContext });
       sessionRef.current = response.session;
       setSession(response.session);
       setMessages(response.session.messages || []);
@@ -1420,7 +1470,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
     } finally {
       setIsLoading(false);
     }
-  }, [autoConnect, connectStream, onSessionChange, onError, useSimpleMode]);
+  }, [autoConnect, connectStream, initialPlatformModelMode, onSessionChange, onError, useSimpleMode]);
 
   // Load an existing session
   const loadSession = useCallback(async (sessionId: string): Promise<void> => {
@@ -1442,13 +1492,21 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
 
       if (storedSession) {
         const storedMessages = getStoredMessages(sessionId);
+        const storedMetadata: Record<string, unknown> = {
+          ...(storedSession.metadata || {}),
+          platformModelMode:
+            storedSession.metadata?.platformModelMode || initialPlatformModelMode,
+        };
         const localSession: ChatSession = {
           id: sessionId,
           mode: storedSession.mode,
           status: 'active',
           messages: storedMessages,
           context: storedSession.metadata
-            ? { topicId: storedSession.metadata.topicId, metadata: { ...storedSession.metadata } }
+            ? {
+                topicId: storedSession.metadata.topicId,
+                metadata: storedMetadata,
+              }
             : undefined,
           createdAt: storedSession.createdAt,
           updatedAt: storedSession.updatedAt,
@@ -1483,9 +1541,13 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
           try {
             const persistedSession = await chatSessionsApi.getByKey(sessionId);
             const hydratedMessages = (persistedSession.messages || []).map((message) => hydrateMessageTranscript(message));
-            const mergedMetadata = {
+            const mergedMetadata: Record<string, unknown> = {
               ...((storedSession.metadata || {}) as Record<string, unknown>),
               ...((persistedSession.context?.metadata || {}) as Record<string, unknown>),
+              platformModelMode:
+                (persistedSession.context?.metadata as Record<string, unknown> | undefined)?.platformModelMode ||
+                storedSession.metadata?.platformModelMode ||
+                initialPlatformModelMode,
             };
             const mergedSession: ChatSession = {
               ...persistedSession,
@@ -1525,8 +1587,20 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
     try {
       const loadedSession = await chatSessionsApi.getByKey(sessionId);
       const hydratedMessages = (loadedSession.messages || []).map((message) => hydrateMessageTranscript(message));
+      const hydratedMetadata: Record<string, unknown> = {
+        ...((loadedSession.context?.metadata || {}) as Record<string, unknown>),
+        platformModelMode:
+          (loadedSession.context?.metadata as Record<string, unknown> | undefined)?.platformModelMode ||
+          initialPlatformModelMode,
+      };
       const hydratedSession: ChatSession = {
         ...loadedSession,
+        context: loadedSession.context
+          ? {
+              ...loadedSession.context,
+              metadata: hydratedMetadata,
+            }
+          : undefined,
         messages: hydratedMessages,
       };
       sessionRef.current = hydratedSession;
@@ -1535,7 +1609,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
       const restoredCards = restorePersistentExtAppCards(
         sessionId,
         hydratedMessages,
-        (loadedSession.context?.metadata || {}) as Record<string, unknown>,
+        hydratedMetadata,
       );
       _setExtAppCards(restoredCards);
       pinnedAttachmentsHashRef.current = null;
@@ -1554,7 +1628,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
     } finally {
       setIsLoading(false);
     }
-  }, [autoConnect, connectStream, onSessionChange, onError]);
+  }, [autoConnect, connectStream, initialPlatformModelMode, onSessionChange, onError, useSimpleMode]);
 
   // Send a message
   const sendMessage = useCallback(async (
@@ -2363,6 +2437,9 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
       const resolvedVisualizationRequired = isFinanceChatTurn ? undefined : artifactPreferences.visualizationRequired;
       const resolvedOutputStyle = isFinanceChatTurn ? undefined : artifactPreferences.outputStyle;
       const sessionMetadata = (currentSession?.context?.metadata || session?.context?.metadata || {}) as Record<string, any>;
+      const sessionPlatformModelMode = String(
+        initialPlatformModelMode || sessionMetadata.platformModelMode || 'd2l_chain'
+      ).trim() as PlatformModelMode;
       const sessionTopicId = currentSession?.context?.topicId || session?.context?.topicId;
       const sandboxModeRaw = String(sessionMetadata.sandboxMode ?? sessionMetadata.sandbox_mode ?? '').trim();
       const sandboxMode =
@@ -2395,6 +2472,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
         business_profile_id: sessionMetadata.businessProfileId,
         business_profile_name: sessionMetadata.businessProfileName,
         business_industry: sessionMetadata.businessIndustry,
+        platform_model_mode: sessionPlatformModelMode,
         chat_session_id: currentSession?.id || session?.id,
         tools_intended: sessionMetadata.toolsIntended,
         ...(resolvedArtifactType ? { artifact_type: resolvedArtifactType } : {}),
@@ -3480,7 +3558,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
     setIsStreaming(false);
     setStreamingMessageId(null);
     abortControllerRef.current = null;
-  }, [session, createSession, initialMode, onMessage, onError, useSimpleMode]);
+  }, [session, createSession, initialMode, initialPlatformModelMode, onMessage, onError, useSimpleMode]);
 
   // Switch agent mode
   const switchMode = useCallback(async (mode: AgentMode): Promise<void> => {

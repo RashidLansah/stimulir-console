@@ -40,6 +40,8 @@ _ADAPTIVE_EXECUTION_HEADER_MAP: Dict[str, str] = {
     "scope_type": "X-Hybrie-Scope-Type",
     "scope_key": "X-Hybrie-Scope-Key",
     "runtime_mode": "X-Hybrie-Runtime-Mode",
+    "adaptive_execution_mode": "X-Hybrie-Platform-Model-Mode",
+    "platform_model_mode": "X-Hybrie-Platform-Model-Mode",
     "execution_mode": "X-Hybrie-Execution-Mode",
     "selection_mode": "X-Hybrie-Selection-Mode",
     "activation_policy_id": "X-Hybrie-Activation-Policy-Id",

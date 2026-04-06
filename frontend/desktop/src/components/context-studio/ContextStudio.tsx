@@ -48,6 +48,7 @@ import type {
   ActionProposal,
   ChatAttachment,
   ChatMessage as AgentChatMessage,
+  PlatformModelMode,
   StreamEvent,
 } from '@/lib/types/agent-chat';
 import type { ContextTaskAttachment } from '@/lib/agent-chat/context-pack';
@@ -787,6 +788,9 @@ function ChatInputArea({
   layoutStyle = 'docked',
   scheduleFlag = false,
   onScheduleFlagChange,
+  platformModelMode,
+  onPlatformModelModeChange,
+  platformModelModeOptions,
 }: {
   pinnedItems: ContextStudioPinnedItem[];
   onRemovePinnedItem?: (id: string) => void;
@@ -819,6 +823,9 @@ function ChatInputArea({
   layoutStyle?: 'docked' | 'floating';
   scheduleFlag?: boolean;
   onScheduleFlagChange?: (flag: boolean) => void;
+  platformModelMode: PlatformModelMode;
+  onPlatformModelModeChange: (mode: PlatformModelMode) => void;
+  platformModelModeOptions: Array<{ value: PlatformModelMode; label: string; description: string }>;
 }) {
   const showPinnedTray = pinnedItems.length > 0;
   const canOpenTools = Boolean(
@@ -1285,9 +1292,38 @@ function ChatInputArea({
       )}
 
 	      <div className="mx-auto max-w-3xl">
-          {!isMobilePlatform ? (
+        {!isMobilePlatform ? (
             <div className="mb-2 flex min-h-7 flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[11px]">
               <div className="flex flex-wrap items-center gap-1.5">
+                <div className="inline-flex items-center gap-2">
+                  <span className="text-[hsl(var(--chat-muted,30_10%_55%))]/80">Platform model</span>
+                  <div
+                    className="inline-flex items-stretch rounded-full border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] p-0.5 shadow-[var(--chat-shadow-sm)]"
+                    role="group"
+                    aria-label="Platform model"
+                  >
+                    {platformModelModeOptions.map((option) => {
+                      const active = platformModelMode === option.value;
+                      return (
+                        <button
+                          key={option.value}
+                          type="button"
+                          aria-pressed={active}
+                          title={option.description}
+                          onClick={() => onPlatformModelModeChange(option.value)}
+                          className={cn(
+                            'min-w-[104px] rounded-full px-3 py-1.5 text-[11px] font-semibold transition-colors',
+                            active
+                              ? 'bg-[hsl(var(--chat-accent-soft,27_40%_94%))] text-foreground shadow-sm'
+                              : 'text-[hsl(var(--chat-muted,30_10%_55%))] hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))]/70 hover:text-foreground'
+                          )}
+                        >
+                          {option.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
                 <span className="text-[hsl(var(--chat-muted,30_10%_55%))]/80">Continue in</span>
                 <select
                   value={executionTarget}
@@ -1919,11 +1955,13 @@ export function ContextStudio({
 
   const {
     mode,
+    platformModelMode,
     splitRatio,
     openArtifactId,
     pinnedTrayCollapsed,
     setSplitRatio,
     setMode,
+    setPlatformModelMode,
     setPinnedTrayCollapsed,
     upsertArtifact,
     clearArtifactsForScope,
@@ -2022,6 +2060,32 @@ export function ContextStudio({
       },
     };
   }, [getAiFeatureControlState]);
+  const sessionMetadataWithPlatformMode = useMemo(
+    () => ({
+      ...chat.sessionMetadata,
+      platformModelMode,
+    }),
+    [chat.sessionMetadata, platformModelMode]
+  );
+  const platformModelModeOptions = useMemo<Array<{ value: PlatformModelMode; label: string; description: string }>>(
+    () => [
+      { value: 'llm_direct', label: 'LLM direct', description: 'Use the base model without D2L adapters.' },
+      { value: 'd2l_only', label: 'D2L only', description: 'Select a D2L adapter and stay on that path.' },
+      { value: 'd2l_chain', label: 'D2L chain', description: 'Chain D2L context internalization before chat.' },
+    ],
+    []
+  );
+  const buildSessionContext = useCallback(
+    (): { topicId: string; metadata: Record<string, any> } => ({
+      topicId: chat.sessionTopicId,
+      metadata: {
+        ...sessionMetadataWithPlatformMode,
+        topicId: chat.sessionTopicId,
+        scopeKey,
+      },
+    }),
+    [chat.sessionTopicId, scopeKey, sessionMetadataWithPlatformMode]
+  );
   const publishDomain = useMemo<OpsDomainTag>(() => {
     const explicit = String(chat.sessionMetadata?.domain || '').trim().toLowerCase();
     if (explicit === 'finance_ops' || explicit === 'growth_ops' || explicit === 'engineering_ops') {
@@ -3014,6 +3078,7 @@ export function ContextStudio({
     transport: chat.transport,
     autoConnect: true,
     onStreamEvent: handleStreamEvent,
+    platformModelMode,
   });
   const messagesRef = useRef(messages);
   useEffect(() => {
@@ -3037,6 +3102,7 @@ export function ContextStudio({
         .filter((s) => s?.id && typeof s.id === 'string')
         .filter((s) => s?.metadata?.domain === chat.sessionMetadata?.domain)
         .filter((s) => s?.metadata?.topicId === chat.sessionTopicId)
+        .filter((s) => String(s?.metadata?.platformModelMode || 'd2l_chain') === platformModelMode)
         .filter((s) => (chat.sessionMetadata?.monthKey ? s?.metadata?.monthKey === chat.sessionMetadata.monthKey : true))
         .filter((s) => (chat.sessionMetadata?.scopeKey ? s?.metadata?.scopeKey === chat.sessionMetadata.scopeKey : true))
         .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
@@ -3044,7 +3110,7 @@ export function ContextStudio({
     } catch {
       return '';
     }
-  }, [chat.autoResume, chat.initialPrompt, chat.sessionId, chat.sessionMetadata, chat.sessionTopicId]);
+  }, [chat.autoResume, chat.initialPrompt, chat.sessionId, chat.sessionMetadata, chat.sessionTopicId, platformModelMode]);
 
   useEffect(() => {
     void refreshChatInputRequests(activeChatSessionId);
@@ -3255,14 +3321,7 @@ export function ContextStudio({
       }
 
       if (!session) {
-        const created = await createSession('chat', {
-          topicId: chat.sessionTopicId,
-          metadata: {
-            ...chat.sessionMetadata,
-            topicId: chat.sessionTopicId,
-            scopeKey,
-          },
-        });
+        const created = await createSession('chat', buildSessionContext());
         chat.onSessionCreated?.(created.id);
       }
 
@@ -3276,6 +3335,7 @@ export function ContextStudio({
     [
       businessProfileId,
       buildPinnedAttachmentsForSend,
+      buildSessionContext,
       chat,
       createSession,
       processMentionsAndTools,
@@ -3614,14 +3674,7 @@ export function ContextStudio({
     const run = async () => {
       seededOnceRef.current = true;
       if (!session) {
-        const created = await createSession('chat', {
-          topicId: chat.sessionTopicId,
-          metadata: {
-            ...chat.sessionMetadata,
-            topicId: chat.sessionTopicId,
-            scopeKey,
-          },
-        });
+        const created = await createSession('chat', buildSessionContext());
         chat.onSessionCreated?.(created.id);
       }
       const processed = await processMentionsAndTools(chat.initialPrompt!);
@@ -3650,6 +3703,7 @@ export function ContextStudio({
     chat.sessionMetadata,
     chat.sessionTopicId,
     chat.systemPreamble,
+    buildSessionContext,
     describeContextStudioError,
     buildPinnedAttachmentsForSend,
     createSession,
@@ -4252,6 +4306,9 @@ export function ContextStudio({
                       continuityKey={chatInputContinuityKey}
                       scheduleFlag={scheduleFlag}
                       onScheduleFlagChange={setScheduleFlag}
+                      platformModelMode={platformModelMode}
+                      onPlatformModelModeChange={setPlatformModelMode}
+                      platformModelModeOptions={platformModelModeOptions}
                     />
                   </div>
                 </div>
@@ -4313,6 +4370,9 @@ export function ContextStudio({
                       layoutStyle="floating"
                       scheduleFlag={scheduleFlag}
                       onScheduleFlagChange={setScheduleFlag}
+                      platformModelMode={platformModelMode}
+                      onPlatformModelModeChange={setPlatformModelMode}
+                      platformModelModeOptions={platformModelModeOptions}
                     />
                     {floatingSuggestedPromptsBlock}
                   </div>
@@ -4355,6 +4415,9 @@ export function ContextStudio({
                       continuityKey={chatInputContinuityKey}
                       scheduleFlag={scheduleFlag}
                       onScheduleFlagChange={setScheduleFlag}
+                      platformModelMode={platformModelMode}
+                      onPlatformModelModeChange={setPlatformModelMode}
+                      platformModelModeOptions={platformModelModeOptions}
                     />
                   </div>
                 </>

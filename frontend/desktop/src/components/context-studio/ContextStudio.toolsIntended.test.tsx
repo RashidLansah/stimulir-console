@@ -7,6 +7,7 @@ import { ToastProvider } from '@/components/ui/toaster';
 import { AppDialogProvider } from '@/components/ui/app-dialog';
 
 const sendMessageSpy = vi.hoisted(() => vi.fn());
+const setPlatformModelModeSpy = vi.hoisted(() => vi.fn());
 
 vi.mock('@/lib/hooks/useAgentChat', () => ({
   useAgentChat: vi.fn(() => ({
@@ -27,11 +28,13 @@ vi.mock('@/lib/hooks/useAgentChat', () => ({
 vi.mock('@/lib/stores/context-studio-store', () => ({
   useContextStudioStore: vi.fn(() => ({
     mode: 'chat_only',
+    platformModelMode: 'd2l_chain',
     splitRatio: 0.55,
     openArtifactId: '',
     pinnedTrayCollapsed: false,
     setSplitRatio: vi.fn(),
     setMode: vi.fn(),
+    setPlatformModelMode: setPlatformModelModeSpy,
     setPinnedTrayCollapsed: vi.fn(),
     upsertArtifact: vi.fn(),
     clearArtifactsForScope: vi.fn(),
@@ -97,6 +100,7 @@ vi.mock('@/lib/api/client', () => ({
 describe('ContextStudio tool pin visibility', () => {
   beforeEach(() => {
     sendMessageSpy.mockReset();
+    setPlatformModelModeSpy.mockReset();
   });
 
   const renderStudio = (node: ReactNode) => render(
@@ -201,5 +205,23 @@ describe('ContextStudio tool pin visibility', () => {
       'Build a revenue dashboard for this month and highlight the main drivers.'
     );
     expect(sendMessageSpy).not.toHaveBeenCalled();
+  });
+
+  it('renders the platform model mode selector', () => {
+    renderStudio(
+      <ContextStudio
+        workspace={{ scopeKey: 'scope-1', title: 'Workspace' }}
+        chat={{
+          transport: 'finance',
+          sessionTopicId: 'topic-1',
+          sessionMetadata: {},
+        }}
+      />
+    );
+
+    expect(screen.getByRole('button', { name: 'LLM direct' }).getAttribute('aria-pressed')).toBe('false');
+    expect(screen.getByRole('button', { name: 'D2L chain' }).getAttribute('aria-pressed')).toBe('true');
+    fireEvent.click(screen.getByRole('button', { name: 'D2L only' }));
+    expect(setPlatformModelModeSpy).toHaveBeenCalledWith('d2l_only');
   });
 });
