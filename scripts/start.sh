@@ -623,6 +623,28 @@ load_env() {
         log_info "Persisted hydrated HYBRIE_API_KEY into local env files for restart safety"
     fi
 
+    if is_true "${USE_AWS_SECRETS_MANAGER:-false}"; then
+        local persisted_cloud_any=false
+        for key in \
+            NEBIUS_API_KEY \
+            HYBRIE_CLOUD_API_KEY \
+            NEBIUS_BASE_URL \
+            HYBRIE_CLOUD_BASE_URL \
+            NEBIUS_DEFAULT_MODEL \
+            HYBRIE_CLOUD_DEFAULT_MODEL
+        do
+            value="${!key:-}"
+            if [ -n "$value" ]; then
+                persist_env_key "$PROJECT_ROOT/.env" "$key" "$value"
+                persist_env_key "$PROJECT_ROOT/backend/.env" "$key" "$value"
+                persisted_cloud_any=true
+            fi
+        done
+        if [ "$persisted_cloud_any" = true ]; then
+            log_info "Persisted hydrated HybrIE cloud runtime keys into local env files for restart safety"
+        fi
+    fi
+
     if [ -z "${HYBRIE_API_KEY:-}" ]; then
         if is_true "${USE_AWS_SECRETS_MANAGER:-false}"; then
             log_error "HYBRIE_API_KEY is empty after AWS secret hydration"
@@ -715,6 +737,8 @@ start_hybrie() {
     fi
 
     export HYBRIE_API_KEY HYBRIE_SERVER_IMAGE_TAG HYBRIE_D2L_BRIDGE_IMAGE_TAG
+    export NEBIUS_API_KEY HYBRIE_CLOUD_API_KEY NEBIUS_BASE_URL HYBRIE_CLOUD_BASE_URL
+    export NEBIUS_DEFAULT_MODEL HYBRIE_CLOUD_DEFAULT_MODEL HYBRIE_CLOUD_REQUEST_TIMEOUT_SECONDS
 
     docker-compose up -d d2l-bridge hybrie
 

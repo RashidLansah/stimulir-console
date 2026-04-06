@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import contextlib
+import os
 import re
 import time
 from abc import ABC, abstractmethod
@@ -584,9 +585,51 @@ class HybrIEProvider(_OpenAICompatMixin, IInferenceProvider):
     ) -> None:
         self.base_url = (base_url or settings.HYBRIE_API_URL).rstrip("/")
         self.api_key = api_key or settings.HYBRIE_API_KEY
-        # Keep parity with existing Stimulir defaults (do not silently switch to Qwen).
-        self.default_model = default_model or "MiniMaxAI/MiniMax-M2.5"
+        self.default_model = default_model or self._resolve_default_model()
         self.timeout_seconds = timeout_seconds
+
+    @staticmethod
+    def _resolve_default_model() -> str:
+        if any(str(os.getenv(key) or "").strip() for key in ("NEBIUS_API_KEY", "HYBRIE_CLOUD_API_KEY")):
+            return "MiniMaxAI/MiniMax-M2.5"
+        configured_base = str(getattr(settings, "ADAPTIVE_EXECUTION_BASE_MODEL_ID", "") or "").strip()
+        return configured_base or "Qwen/Qwen3-4B-Instruct-2507"
+
+    @staticmethod
+    def _cloud_credentials_present() -> bool:
+        return any(
+            str(os.getenv(key) or "").strip()
+            for key in ("NEBIUS_API_KEY", "HYBRIE_CLOUD_API_KEY")
+        )
+
+    @staticmethod
+    def _local_base_model() -> str:
+        configured_base = str(getattr(settings, "ADAPTIVE_EXECUTION_BASE_MODEL_ID", "") or "").strip()
+        return configured_base or "Qwen/Qwen3-4B-Instruct-2507"
+
+    def _effective_request_metadata(
+        self,
+        request: InferenceRequest,
+        *,
+        resolved_model: str,
+    ) -> Dict[str, Any]:
+        metadata = dict(request.metadata or {})
+        if any(str(metadata.get(key) or "").strip() for key in ("execution_mode", "adaptive_execution_mode", "platform_model_mode")):
+            return metadata
+
+        if not self._cloud_credentials_present():
+            metadata["execution_mode"] = "local"
+            return metadata
+
+        normalized_model = str(resolved_model or "").strip().lower()
+        local_model = self._local_base_model().strip().lower()
+        if normalized_model and normalized_model == local_model:
+            metadata["execution_mode"] = "local"
+        elif normalized_model.endswith("qwen3-4b-instruct-2507") or normalized_model.endswith("qwen/qwen3-4b-instruct-2507"):
+            metadata["execution_mode"] = "local"
+        else:
+            metadata["execution_mode"] = "cloud"
+        return metadata
 
     def has_credentials(self) -> bool:
         return bool(self.base_url and self.api_key)
@@ -604,6 +647,7 @@ class HybrIEProvider(_OpenAICompatMixin, IInferenceProvider):
 
     async def chat(self, request: InferenceRequest) -> InferenceResponse:
         model = _canonical_model(request.model_hint) or self.default_model
+        metadata = self._effective_request_metadata(request, resolved_model=model)
         start = time.time()
         ok, payload, error = await self._post_chat_completion(
             base_url=f"{self.base_url}/v1",
@@ -616,7 +660,7 @@ class HybrIEProvider(_OpenAICompatMixin, IInferenceProvider):
             tools=request.tools,
             response_format=request.response_format,
             timeout_seconds=self.timeout_seconds,
-            metadata=request.metadata,
+            metadata=metadata,
         )
         latency_ms = int((time.time() - start) * 1000)
         if not ok or payload is None:
@@ -670,6 +714,7 @@ class HybrIEProvider(_OpenAICompatMixin, IInferenceProvider):
             yield {"type": "error", "error": "Missing HybrIE credentials"}
             return
         model = _canonical_model(request.model_hint) or self.default_model
+        metadata = self._effective_request_metadata(request, resolved_model=model)
         async for chunk in self._stream_chat_completion(
             base_url=f"{self.base_url}/v1",
             api_key=self.api_key,
@@ -679,7 +724,7 @@ class HybrIEProvider(_OpenAICompatMixin, IInferenceProvider):
             max_tokens=request.max_tokens,
             tools=request.tools,
             timeout_seconds=self.timeout_seconds,
-            metadata=request.metadata,
+            metadata=metadata,
         ):
             yield chunk
 

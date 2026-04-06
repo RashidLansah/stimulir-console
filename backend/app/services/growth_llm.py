@@ -4,10 +4,12 @@ Growth Engine LLM Service
 Provides LLM-powered content generation for the Growth Engine via the shared
 HybrIE inference router.
 """
+import os
 import json
 import logging
 from typing import Any, Dict, Optional
 
+from app.core.config import settings
 from app.services.inference.router import (
     InferenceRequest,
     get_inference_router,
@@ -25,10 +27,24 @@ logger = logging.getLogger(__name__)
 # HybrIE configuration
 # =============================================================================
 
-# Context Studio chat default model.
-HYBRIE_MODEL = "MiniMaxAI/MiniMax-M2.5"
+DEFAULT_CLOUD_CHAT_MODEL = "MiniMaxAI/MiniMax-M2.5"
+DEFAULT_LOCAL_CHAT_MODEL = "Qwen/Qwen3-4B-Instruct-2507"
 HYBRIE_VISION_MODEL = "Qwen/Qwen2.5-VL-72B-Instruct"
 DEFAULT_MAX_OUTPUT_TOKENS = 32_000
+
+
+def _cloud_llm_credentials_present() -> bool:
+    return any(
+        str(os.getenv(key) or "").strip()
+        for key in ("NEBIUS_API_KEY", "HYBRIE_CLOUD_API_KEY")
+    )
+
+
+def _default_chat_model() -> str:
+    if _cloud_llm_credentials_present():
+        return DEFAULT_CLOUD_CHAT_MODEL
+    configured_base = str(getattr(settings, "ADAPTIVE_EXECUTION_BASE_MODEL_ID", "") or "").strip()
+    return configured_base or DEFAULT_LOCAL_CHAT_MODEL
 
 
 # =============================================================================
@@ -47,11 +63,11 @@ class GrowthLLMClient:
 
     def __init__(
         self,
-        model: str = HYBRIE_MODEL,
+        model: Optional[str] = None,
         vision_model: str = HYBRIE_VISION_MODEL,
         provider_hint: Optional[str] = None,
     ):
-        self.model = model
+        self.model = str(model or _default_chat_model()).strip()
         self.vision_model = vision_model
         self.provider_hint = provider_hint
         self._runtime = get_runtime_adapter()
