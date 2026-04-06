@@ -610,6 +610,7 @@ class WorkspaceToolRuntimeOrchestrator:
         skill_execution_id: Optional[UUID],
         scope_type: str,
         scope_key: str,
+        selection_query: str | None = None,
     ) -> Dict[str, Any]:
         ctx = context or {}
         scope: Dict[str, Any] = {
@@ -617,6 +618,15 @@ class WorkspaceToolRuntimeOrchestrator:
             "ops_domain": str(domain or "").strip().lower(),
             "scope_type": scope_type,
             "scope_key": scope_key,
+            "selection_query": str(
+                selection_query
+                or ctx.get("selection_query")
+                or ctx.get("adaptive_selection_query")
+                or ctx.get("user_prompt")
+                or ctx.get("last_user_message")
+                or ctx.get("prompt")
+                or ""
+            ).strip() or None,
             "surface_mode": str(ctx.get("surface_mode") or "").strip() or None,
             "thread_type": str(ctx.get("thread_type") or ctx.get("threadType") or "").strip() or None,
             "chat_mode": str(ctx.get("chat_mode") or ctx.get("chatMode") or "").strip() or None,
@@ -629,6 +639,24 @@ class WorkspaceToolRuntimeOrchestrator:
                 "skill_version": active_skill_version or None,
             }
         return {key: value for key, value in scope.items() if value not in (None, "", {}, [])}
+
+    @staticmethod
+    def _selection_query_from_messages(messages: List[Dict[str, Any]]) -> str | None:
+        for message in reversed(messages or []):
+            if str(message.get("role") or "").lower() != "user":
+                continue
+            content = message.get("content")
+            if isinstance(content, str) and content.strip():
+                return content.strip()
+            if isinstance(content, list):
+                parts = [
+                    str(item.get("text") or "").strip()
+                    for item in content
+                    if isinstance(item, dict) and str(item.get("text") or "").strip()
+                ]
+                if parts:
+                    return "\n".join(parts)
+        return None
 
     @staticmethod
     def _build_adaptive_runtime_metadata(
@@ -1933,6 +1961,7 @@ class WorkspaceToolRuntimeOrchestrator:
                     skill_execution_id=_skill_execution_id,
                     scope_type=scope_type,
                     scope_key=scope_key,
+                    selection_query=self._selection_query_from_messages(messages),
                 ),
             )
             adaptive_selection = await select_adapter(

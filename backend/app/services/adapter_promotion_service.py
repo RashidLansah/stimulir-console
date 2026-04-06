@@ -27,6 +27,8 @@ from app.models.adaptive_execution import (
 )
 from app.services.adapter_control_plane import (
     PACK_STATUS_APPROVED,
+    SELECTION_MODE_SEMANTIC_BUSINESS_SCOPE,
+    SELECTION_MODE_SEMANTIC_SKILL,
     InternalizationPackDraft,
     JOB_STATUS_FAILED,
     JOB_STATUS_QUEUED,
@@ -78,7 +80,7 @@ async def queue_business_pattern_generation(
         pack=pack,
         trigger_kind=trigger_kind,
         runtime_policy={
-            "selection_mode": RuntimeActivationSelectionMode.EXACT_BUSINESS_SCOPE.value,
+            "selection_mode": RuntimeActivationSelectionMode.SEMANTIC_BUSINESS_SCOPE.value,
             "requires_adapter": True,
             "runtime_mode": "local_gpu",
             "no_fallback": True,
@@ -123,7 +125,7 @@ async def queue_skill_adaptation_generation(
         pack=pack,
         trigger_kind=trigger_kind,
         runtime_policy={
-            "selection_mode": RuntimeActivationSelectionMode.EXACT_SKILL.value,
+            "selection_mode": RuntimeActivationSelectionMode.SEMANTIC_SKILL.value,
             "requires_adapter": True,
             "runtime_mode": "local_gpu",
             "no_fallback": True,
@@ -255,7 +257,7 @@ async def promote_manifest(
     db: AsyncSession,
     *,
     manifest_id: UUID,
-    selection_mode: str = RuntimeActivationSelectionMode.EXACT_SKILL.value,
+    selection_mode: str = SELECTION_MODE_SEMANTIC_SKILL,
     priority: int = 100,
     requires_adapter: bool = True,
     deactivate_previous: bool = True,
@@ -302,7 +304,7 @@ async def create_runtime_activation_policy(
     db: AsyncSession,
     *,
     manifest: AdapterManifest | UUID,
-    selection_mode: str = RuntimeActivationSelectionMode.EXACT_SKILL.value,
+    selection_mode: str = SELECTION_MODE_SEMANTIC_SKILL,
     priority: int = 100,
     requires_adapter: bool = True,
 ) -> RuntimeActivationPolicy:
@@ -569,7 +571,12 @@ def _runtime_policy_payload(runtime_policy: dict[str, Any] | None, pack: Interna
     policy.setdefault("base_skill_version", pack.base_skill_version)
     policy.setdefault("base_model_id", pack.base_model_id)
     policy.setdefault("requires_adapter", True)
-    policy.setdefault("selection_mode", RuntimeActivationSelectionMode.EXACT_SKILL.value)
+    policy.setdefault(
+        "selection_mode",
+        SELECTION_MODE_SEMANTIC_BUSINESS_SCOPE
+        if pack.scope_type == "business_pattern_pack"
+        else SELECTION_MODE_SEMANTIC_SKILL,
+    )
     policy.setdefault("runtime_mode", "local_gpu")
     policy.setdefault("no_fallback", True)
     return policy

@@ -53,6 +53,11 @@ ACTIVATION_STATUS_FAILED = "failed"
 
 LOCAL_RUNTIME_MODE = "local_gpu"
 
+SELECTION_MODE_EXACT_SKILL = "exact_skill"
+SELECTION_MODE_EXACT_BUSINESS_SCOPE = "exact_business_scope"
+SELECTION_MODE_SEMANTIC_SKILL = "semantic_skill"
+SELECTION_MODE_SEMANTIC_BUSINESS_SCOPE = "semantic_business_scope"
+
 NO_FALLBACK_FAILURE_CODES = {
     "missing_business_profile",
     "missing_scope",
@@ -219,7 +224,7 @@ class RuntimeActivationPolicyRecord:
     manifest_id: UUID
     status: str
     requires_adapter: bool = True
-    selection_mode: str = "exact_business_scope"
+    selection_mode: str = SELECTION_MODE_SEMANTIC_BUSINESS_SCOPE
     priority: int = 100
     created_at: datetime = field(default_factory=now_utc)
     updated_at: datetime = field(default_factory=now_utc)

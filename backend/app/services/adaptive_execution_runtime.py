@@ -367,6 +367,13 @@ def _selection_request_scope(
         "ops_domain": ops_domain,
         "scope_type": scope_type,
         "scope_key": scope_key,
+        "selection_query": _text(
+            context.get("selection_query")
+            or context.get("adaptive_selection_query")
+            or context.get("user_prompt")
+            or context.get("last_user_message")
+            or context.get("prompt")
+        ),
         "surface_mode": _text(context.get("surface_mode")),
         "thread_type": _text(context.get("thread_type") or context.get("threadType")),
         "chat_mode": _text(context.get("chat_mode") or context.get("chatMode")),

@@ -7,23 +7,38 @@ selection paths.
 
 from __future__ import annotations
 
+import dataclasses
 import logging
+import re
 from datetime import datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import desc, select
+from sqlalchemy import desc, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.adaptive_execution import (
     AdapterManifest,
+    AdapterManifestStatus,
+    InternalizationPack,
     RuntimeActivationPolicy,
     RuntimeActivationPolicyStatus,
+    RuntimeActivationSelectionMode,
     SkillOverlay,
     SkillOverlayStatus,
 )
 
 logger = logging.getLogger(__name__)
+_SEMANTIC_TOKEN_RE = re.compile(r"[a-z0-9]{3,}")
+
+
+@dataclasses.dataclass(frozen=True)
+class SemanticRuntimePolicyCandidate:
+    policy: RuntimeActivationPolicy
+    manifest: AdapterManifest
+    pack: InternalizationPack | None
+    score: float
+    score_detail: dict[str, Any]
 
 
 async def list_adapter_manifests(
@@ -89,6 +104,98 @@ async def list_runtime_activation_policies(
         ).limit(limit)
     )
     return list(result.scalars().all())
+
+
+async def resolve_semantic_runtime_policy_candidate(
+    db: AsyncSession,
+    *,
+    business_profile_id: UUID,
+    scope_type: str,
+    scope_key: str,
+    base_model_id: str,
+    base_skill_id: str | None = None,
+    query_text: str | None = None,
+    status: str | None = RuntimeActivationPolicyStatus.ACTIVE.value,
+    limit: int = 12,
+) -> tuple[SemanticRuntimePolicyCandidate | None, str | None, str | None]:
+    query = (
+        select(RuntimeActivationPolicy, AdapterManifest, InternalizationPack)
+        .join(AdapterManifest, RuntimeActivationPolicy.manifest_id == AdapterManifest.id)
+        .outerjoin(InternalizationPack, AdapterManifest.internalization_pack_id == InternalizationPack.id)
+        .where(
+            RuntimeActivationPolicy.business_profile_id == business_profile_id,
+            RuntimeActivationPolicy.scope_type == scope_type,
+            RuntimeActivationPolicy.base_model_id == base_model_id,
+            AdapterManifest.business_profile_id == business_profile_id,
+            AdapterManifest.scope_type == scope_type,
+            AdapterManifest.base_model_id == base_model_id,
+            AdapterManifest.status == AdapterManifestStatus.ACTIVE.value,
+            or_(AdapterManifest.expires_at.is_(None), AdapterManifest.expires_at > datetime.utcnow()),
+        )
+    )
+    if base_skill_id is not None:
+        query = query.where(
+            or_(
+                RuntimeActivationPolicy.base_skill_id == base_skill_id,
+                AdapterManifest.base_skill_id == base_skill_id,
+            )
+        )
+    if status:
+        query = query.where(RuntimeActivationPolicy.status == status)
+
+    result = await db.execute(
+        query.order_by(
+            RuntimeActivationPolicy.priority.asc(),
+            desc(AdapterManifest.quality_score).nullslast(),
+            desc(AdapterManifest.validated_at).nullslast(),
+            desc(AdapterManifest.activated_at).nullslast(),
+            desc(RuntimeActivationPolicy.updated_at),
+            desc(RuntimeActivationPolicy.created_at),
+        ).limit(limit)
+    )
+    rows = result.all()
+    if not rows:
+        return None, "missing_active_policy", "no active semantic runtime activation policy matched this request"
+
+    normalized_query = _selection_query_text(
+        scope_key=scope_key,
+        skill_id=base_skill_id,
+        query_text=query_text,
+    )
+    if not normalized_query:
+        return None, "missing_active_policy", "no semantic selection query could be derived for this request"
+
+    candidates = [
+        _rank_semantic_candidate(
+            policy=policy,
+            manifest=manifest,
+            pack=pack,
+            requested_scope_key=scope_key,
+            requested_skill_id=base_skill_id,
+            normalized_query=normalized_query,
+        )
+        for policy, manifest, pack in rows
+    ]
+    candidates = [candidate for candidate in candidates if candidate.score > 0]
+    if not candidates:
+        return None, "missing_active_policy", "no active semantic runtime activation policy matched this request"
+
+    candidates.sort(
+        key=lambda candidate: (
+            -candidate.score,
+            candidate.policy.priority,
+            -(candidate.manifest.quality_score or 0.0),
+            -(candidate.manifest.activated_at.timestamp() if candidate.manifest.activated_at else 0.0),
+            -(candidate.manifest.created_at.timestamp() if candidate.manifest.created_at else 0.0),
+        )
+    )
+    top = candidates[0]
+    second = candidates[1] if len(candidates) > 1 else None
+    if top.score < 20:
+        return None, "missing_active_policy", "semantic selection did not produce a confident adapter match"
+    if second and abs(top.score - second.score) < 8:
+        return None, "ambiguous_policy", "semantic selection matched multiple active runtime activation policies"
+    return top, None, None
 
 
 async def get_active_runtime_policy(
@@ -288,3 +395,111 @@ def _overlay_payload(overlay: SkillOverlay | None) -> dict[str, Any] | None:
         "linked_manifest_id": str(overlay.linked_manifest_id) if overlay.linked_manifest_id else None,
         "created_at": overlay.created_at.isoformat() if overlay.created_at else None,
     }
+
+
+def _normalize_semantic_text(value: str | None) -> str:
+    return " ".join(str(value or "").strip().lower().split())
+
+
+def _semantic_tokens(value: str | None) -> set[str]:
+    return set(_SEMANTIC_TOKEN_RE.findall(_normalize_semantic_text(value)))
+
+
+def _selection_query_text(*, scope_key: str, skill_id: str | None, query_text: str | None) -> str:
+    parts = [query_text, skill_id, scope_key]
+    return " ".join(part for part in (_normalize_semantic_text(item) for item in parts) if part)
+
+
+def _candidate_text(policy: RuntimeActivationPolicy, manifest: AdapterManifest, pack: InternalizationPack | None) -> str:
+    parts = [
+        policy.scope_key,
+        manifest.scope_key,
+        policy.base_skill_id,
+        manifest.base_skill_id,
+        manifest.promotion_reason,
+    ]
+    if pack is not None:
+        parts.extend(
+            [
+                pack.title,
+                pack.summary,
+                pack.promotion_reason,
+                str((pack.compiled_input or {}).get("summary") or ""),
+            ]
+        )
+    return " ".join(part for part in (_normalize_semantic_text(item) for item in parts) if part)
+
+
+def _rank_semantic_candidate(
+    *,
+    policy: RuntimeActivationPolicy,
+    manifest: AdapterManifest,
+    pack: InternalizationPack | None,
+    requested_scope_key: str,
+    requested_skill_id: str | None,
+    normalized_query: str,
+) -> SemanticRuntimePolicyCandidate:
+    score = 0.0
+    detail: dict[str, Any] = {}
+
+    requested_scope = _normalize_semantic_text(requested_scope_key)
+    candidate_scope_values = {
+        value
+        for value in (
+            _normalize_semantic_text(policy.scope_key),
+            _normalize_semantic_text(manifest.scope_key),
+        )
+        if value
+    }
+    if requested_scope and requested_scope in candidate_scope_values:
+        score += 100.0
+        detail["scope_exact"] = True
+
+    requested_skill = _normalize_semantic_text(requested_skill_id)
+    candidate_skill_values = {
+        value
+        for value in (
+            _normalize_semantic_text(policy.base_skill_id),
+            _normalize_semantic_text(manifest.base_skill_id),
+        )
+        if value
+    }
+    if requested_skill and requested_skill in candidate_skill_values:
+        score += 80.0
+        detail["skill_exact"] = True
+
+    candidate_text = _candidate_text(policy, manifest, pack)
+    query_tokens = _semantic_tokens(normalized_query)
+    candidate_tokens = _semantic_tokens(candidate_text)
+    overlap = query_tokens & candidate_tokens
+    if overlap:
+        score += min(36.0, float(len(overlap) * 6))
+        detail["token_overlap"] = sorted(overlap)
+
+    if normalized_query:
+        for scope_value in candidate_scope_values:
+            if scope_value and scope_value not in {requested_scope, requested_skill}:
+                if scope_value in normalized_query or normalized_query in scope_value:
+                    score += 45.0
+                    detail["scope_contains"] = scope_value
+                    break
+
+    selection_mode = str(policy.selection_mode or "").strip()
+    if selection_mode in {
+        RuntimeActivationSelectionMode.SEMANTIC_BUSINESS_SCOPE.value,
+        RuntimeActivationSelectionMode.SEMANTIC_SKILL.value,
+    }:
+        score += 5.0
+        detail["semantic_policy"] = True
+
+    if manifest.quality_score is not None:
+        score += max(0.0, float(manifest.quality_score) * 10.0)
+        detail["quality_score"] = float(manifest.quality_score)
+
+    return SemanticRuntimePolicyCandidate(
+        policy=policy,
+        manifest=manifest,
+        pack=pack,
+        score=score,
+        score_detail=detail,
+    )

@@ -69,6 +69,8 @@ class RuntimeActivationPolicyStatus(str, enum.Enum):
 class RuntimeActivationSelectionMode(str, enum.Enum):
     EXACT_SKILL = "exact_skill"
     EXACT_BUSINESS_SCOPE = "exact_business_scope"
+    SEMANTIC_SKILL = "semantic_skill"
+    SEMANTIC_BUSINESS_SCOPE = "semantic_business_scope"
 
 
 class RuntimeActivationStatus(str, enum.Enum):

@@ -279,6 +279,7 @@ def _prepare_adaptive_execution_context(
     *,
     business_profile_id: UUID,
     active_skill_meta: Optional[Dict[str, Any]] = None,
+    selection_query: str | None = None,
 ) -> Dict[str, Any]:
     from app.services.adaptive_execution_runtime import default_skill_scope_key
     from app.services.adapter_control_plane import (
@@ -307,6 +308,8 @@ def _prepare_adaptive_execution_context(
     ctx["adaptive_execution"] = True
     ctx["adaptive_execution_required"] = True
     ctx.setdefault("adaptive_runtime_mode", LOCAL_RUNTIME_MODE)
+    if selection_query and str(selection_query).strip():
+        ctx.setdefault("selection_query", str(selection_query).strip())
 
     if not scope_type:
         scope_type = SCOPE_SKILL_ADAPTATION if skill_id else SCOPE_BUSINESS_PATTERN
@@ -1424,6 +1427,8 @@ async def engineering_chat(
             )
 
         adaptive_context = dict(ctx or {})
+        if last_user_message:
+            adaptive_context.setdefault("selection_query", last_user_message)
         adaptive_selection = None
         try:
             adaptive_selection = await maybe_select_adaptive_execution(
@@ -1779,6 +1784,7 @@ async def engineering_chat_stream(
         _stream_context,
         business_profile_id=scope.business_profile_id,
         active_skill_meta=_active_skill_meta,
+        selection_query=last_user_message,
     )
     _adaptive_required = _adaptive_execution_requested(_stream_context, _active_skill_meta)
 

@@ -70,8 +70,8 @@ def _parse_iso_timestamp(value: str | None) -> datetime | None:
 
 def _selection_mode_from_scope(scope_type: str) -> str:
     if scope_type == "business_pattern_pack":
-        return "exact_business_scope"
-    return "exact_skill"
+        return "semantic_business_scope"
+    return "semantic_skill"
 
 
 async def process_adapter_generation_job(

@@ -27,9 +27,10 @@ from app.services.adapter_control_plane import (
     AdapterSelectionResult,
 )
 from app.services.adapter_registry_service import (
-    list_runtime_activation_policies,
     get_manifest_by_id,
+    list_runtime_activation_policies,
     record_manifest_usage,
+    resolve_semantic_runtime_policy_candidate,
 )
 
 logger = logging.getLogger(__name__)
@@ -76,18 +77,40 @@ async def select_adapter(
             "multiple active runtime activation policies matched this request",
         )
     policy = policies[0] if policies else None
-    if not policy:
-        return _failure(
-            request,
-            "missing_active_policy",
-            "no exact active runtime activation policy matched this request",
-        )
+    manifest = None
+    selection_strategy = "exact"
+    semantic_match: dict[str, Any] | None = None
 
-    manifest = await get_manifest_by_id(
-        db,
-        manifest_id=policy.manifest_id,
-        business_profile_id=request.business_profile_id,
-    )
+    if not policy:
+        semantic_candidate, failure_code, failure_detail = await resolve_semantic_runtime_policy_candidate(
+            db,
+            business_profile_id=request.business_profile_id,
+            scope_type=request.scope_type,
+            scope_key=request.scope_key,
+            base_model_id=request.base_model_id,
+            base_skill_id=request.skill_id,
+            query_text=_selection_query(request),
+            status="active",
+        )
+        if not semantic_candidate:
+            return _failure(
+                request,
+                failure_code or "missing_active_policy",
+                failure_detail or "no active runtime activation policy matched this request",
+            )
+        policy = semantic_candidate.policy
+        manifest = semantic_candidate.manifest
+        selection_strategy = "semantic"
+        semantic_match = {
+            "score": semantic_candidate.score,
+            "score_detail": semantic_candidate.score_detail,
+        }
+    else:
+        manifest = await get_manifest_by_id(
+            db,
+            manifest_id=policy.manifest_id,
+            business_profile_id=request.business_profile_id,
+        )
     if not manifest:
         return _failure(
             request,
@@ -143,7 +166,14 @@ async def select_adapter(
         artifact_uri=manifest.artifact_uri,
         artifact_hash=manifest.artifact_hash,
         runtime_mode=LOCAL_RUNTIME_MODE,
-        runtime_context=_runtime_context(request, policy, manifest, skill_execution_id),
+        runtime_context=_runtime_context(
+            request,
+            policy,
+            manifest,
+            skill_execution_id,
+            selection_strategy=selection_strategy,
+            semantic_match=semantic_match,
+        ),
         policy=_policy_payload(policy),
         manifest=_manifest_payload(manifest),
     )
@@ -230,6 +260,9 @@ def _runtime_context(
     policy: Any | None,
     manifest: Any | None,
     skill_execution_id: UUID | None,
+    *,
+    selection_strategy: str = "exact",
+    semantic_match: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     context = dict(request.request_scope or {})
     context.update(
@@ -247,6 +280,8 @@ def _runtime_context(
             "policy_id": str(policy.id) if policy else None,
             "manifest_id": str(manifest.id) if manifest else None,
             "adapter_id": getattr(manifest, "adapter_id", None),
+            "selection_strategy": selection_strategy,
+            "semantic_match": semantic_match,
         }
     )
     return context
@@ -298,3 +333,18 @@ def _manifest_payload(manifest: Any | None) -> dict[str, Any] | None:
         "last_used_at": manifest.last_used_at.isoformat() if manifest.last_used_at else None,
         "expires_at": manifest.expires_at.isoformat() if manifest.expires_at else None,
     }
+
+
+def _selection_query(request: AdapterSelectionRequest) -> str | None:
+    scope = request.request_scope or {}
+    for key in (
+        "selection_query",
+        "adaptive_selection_query",
+        "user_prompt",
+        "last_user_message",
+        "prompt",
+    ):
+        value = str(scope.get(key) or "").strip()
+        if value:
+            return value
+    return None
