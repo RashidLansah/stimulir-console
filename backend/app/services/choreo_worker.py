@@ -138,6 +138,7 @@ def _ensure_shared_choreo_functions_loaded() -> None:
     try:
         from app.services import skill_reflection_worker  # noqa: F401
         from app.services import skill_evolution_worker  # noqa: F401
+        from app.services import adaptive_execution_generation_worker  # noqa: F401
     except Exception as e:
         logger.warning("Failed to import skill feedback workers: %s", e)
 

@@ -12,17 +12,26 @@ Flow:
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
+from app.core.config import settings
 from app.core.database import get_async_session
+from app.models.skill_execution import SkillExecution
 from app.models.capability_invocation import CapabilityInvocation
 from app.models.daily_memory import BusinessPattern, PatternObservation
+from app.services.adapter_promotion_service import (
+    queue_business_pattern_generation,
+    queue_skill_adaptation_generation,
+)
+from app.services.adaptive_execution_generation_worker import emit_adapter_generation_due
 from app.services.choreo_runtime import choreo
+from app.services.skill_evolution_worker import emit_skill_evolution_event
 from app.services.skill_feedback import (
     compute_skill_metrics,
     get_pending_reflections,
@@ -81,6 +90,74 @@ OUTCOME_CLASSIFIERS = {
     "no_tool_intent": _classify_no_tool_intent,
     "dismissed": _classify_dismissed,
 }
+
+
+async def _queue_adaptive_promotions(
+    db,
+    *,
+    executions: list[dict[str, Any]],
+    aggregated: dict[str, Any],
+) -> dict[str, Any]:
+    if not bool(getattr(settings, "ADAPTIVE_EXECUTION_ENABLED", False)):
+        return {"jobs_created": 0, "job_ids": []}
+
+    base_model_id = str(getattr(settings, "ADAPTIVE_EXECUTION_BASE_MODEL_ID", "") or "").strip()
+    if not base_model_id:
+        return {"jobs_created": 0, "job_ids": []}
+
+    degraded_pairs: set[tuple[str, str]] = set()
+    affected_businesses: set[str] = set()
+    for skill_id, metrics in aggregated.items():
+        correction_rate = float(metrics.get("correction_rate") or 0.0)
+        failure_rate = float(metrics.get("failure_rate") or 0.0)
+        if correction_rate <= 0.3 and failure_rate <= 0.3:
+            continue
+        for execution in executions:
+            if execution["skill_id"] != skill_id:
+                continue
+            business_profile_id = str(execution["business_profile_id"])
+            affected_businesses.add(business_profile_id)
+            degraded_pairs.add((business_profile_id, skill_id))
+
+    job_ids: list[str] = []
+    for business_profile_id in sorted(affected_businesses):
+        try:
+            _, job = await queue_business_pattern_generation(
+                db,
+                business_profile_id=uuid.UUID(business_profile_id),
+                base_model_id=base_model_id,
+                trigger_kind="reflection",
+            )
+            job_ids.append(str(job.id))
+        except ValueError as exc:
+            logger.debug(
+                "Adaptive business-pattern promotion skipped for %s: %s",
+                business_profile_id,
+                exc,
+            )
+
+    for business_profile_id, skill_id in sorted(degraded_pairs):
+        try:
+            _, job = await queue_skill_adaptation_generation(
+                db,
+                business_profile_id=uuid.UUID(business_profile_id),
+                skill_id=skill_id,
+                base_model_id=base_model_id,
+                trigger_kind="reflection",
+            )
+            job_ids.append(str(job.id))
+        except ValueError as exc:
+            logger.debug(
+                "Adaptive skill promotion skipped for business=%s skill=%s: %s",
+                business_profile_id,
+                skill_id,
+                exc,
+            )
+
+    return {
+        "jobs_created": len(job_ids),
+        "job_ids": job_ids,
+    }
 
 
 # ── Choreo function ──────────────────────────────────────────────────────────
@@ -188,6 +265,7 @@ async def reflect_on_skill_executions(ctx, step):
 
     async def _write_observations():
         observations_written = 0
+        promotion_summary = {"jobs_created": 0, "job_ids": []}
         now = datetime.utcnow()
 
         async with get_async_session() as db:
@@ -285,16 +363,35 @@ async def reflect_on_skill_executions(ctx, step):
                     db.add(observation)
                     observations_written += 1
 
+            promotion_summary = await _queue_adaptive_promotions(
+                db,
+                executions=executions,
+                aggregated=aggregated,
+            )
             await db.commit()
-        return {"observations_written": observations_written}
+        return {
+            "observations_written": observations_written,
+            "promotion_summary": promotion_summary,
+        }
 
     obs_result = await step.run("write-observations", _write_observations)
+    for job_id in (obs_result.get("promotion_summary") or {}).get("job_ids", []):
+        try:
+            await emit_adapter_generation_due(job_id=uuid.UUID(str(job_id)))
+        except Exception:
+            logger.warning("Failed to emit adaptive execution generation event for job %s", job_id, exc_info=True)
+    if reflected_count > 0:
+        try:
+            await emit_skill_evolution_event()
+        except Exception:
+            logger.warning("Failed to emit skill evolution event after reflection batch", exc_info=True)
 
     return {
         "outcome": "completed",
         "reflected": reflected_count,
         "skills_aggregated": len(aggregated),
         "observations_written": obs_result.get("observations_written", 0),
+        "adaptive_generation_jobs": (obs_result.get("promotion_summary") or {}).get("jobs_created", 0),
     }
 
 
@@ -313,3 +410,34 @@ async def emit_skill_reflection_event() -> None:
         },
         idempotency_key=f"skill-reflection-batch:{uuid.uuid4().hex}",
     )
+
+
+async def count_pending_skill_reflections() -> int:
+    async with get_async_session() as db:
+        result = await db.execute(
+            select(func.count())
+            .select_from(SkillExecution)
+            .where(
+                SkillExecution.reflection_status == "pending",
+                SkillExecution.outcome != "pending",
+            )
+        )
+        return int(result.scalar_one() or 0)
+
+
+async def start_skill_feedback_dispatcher() -> None:
+    poll_interval = max(
+        10,
+        int(getattr(settings, "SKILL_FEEDBACK_DISPATCH_INTERVAL_SECONDS", 30) or 30),
+    )
+    logger.info("Skill feedback dispatcher starting (poll=%ss)", poll_interval)
+    while True:
+        try:
+            pending = await count_pending_skill_reflections()
+            if pending > 0:
+                await emit_skill_reflection_event()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("Skill feedback dispatcher tick failed", exc_info=True)
+        await asyncio.sleep(poll_interval)

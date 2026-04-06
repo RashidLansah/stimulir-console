@@ -26,6 +26,7 @@ from app.models.adaptive_execution import (
     RuntimeActivationSelectionMode,
 )
 from app.services.adapter_control_plane import (
+    PACK_STATUS_APPROVED,
     InternalizationPackDraft,
     JOB_STATUS_FAILED,
     JOB_STATUS_QUEUED,
@@ -37,8 +38,100 @@ from app.services.adapter_control_plane import (
     POLICY_STATUS_ACTIVE,
     stable_hash,
 )
+from app.services.adapter_pack_service import (
+    build_business_pattern_pack_draft,
+    build_skill_adaptation_pack_draft,
+)
 
 logger = logging.getLogger(__name__)
+
+
+async def queue_business_pattern_generation(
+    db: AsyncSession,
+    *,
+    business_profile_id: UUID,
+    base_model_id: str,
+    scope_key: str | None = None,
+    base_skill_id: str | None = None,
+    base_skill_version: str | None = None,
+    created_by: UUID | None = None,
+    trigger_kind: str = "reflection",
+    requested_by: UUID | None = None,
+    limit: int = 25,
+) -> tuple[InternalizationPack, AdapterGenerationJob]:
+    """Build, persist, and queue a business-pattern internalization pack."""
+
+    draft = await build_business_pattern_pack_draft(
+        db,
+        business_profile_id=business_profile_id,
+        base_model_id=base_model_id,
+        scope_key=scope_key,
+        base_skill_id=base_skill_id,
+        base_skill_version=base_skill_version,
+        created_by=created_by,
+        limit=limit,
+    )
+    pack = await create_internalization_pack(db, draft=draft)
+    pack.status = PACK_STATUS_APPROVED
+    job = await queue_adapter_generation_job(
+        db,
+        pack=pack,
+        trigger_kind=trigger_kind,
+        runtime_policy={
+            "selection_mode": RuntimeActivationSelectionMode.EXACT_BUSINESS_SCOPE.value,
+            "requires_adapter": True,
+            "runtime_mode": "local_gpu",
+            "no_fallback": True,
+        },
+        requested_by=requested_by,
+    )
+    await db.flush()
+    return pack, job
+
+
+async def queue_skill_adaptation_generation(
+    db: AsyncSession,
+    *,
+    business_profile_id: UUID,
+    skill_id: str,
+    base_model_id: str,
+    scope_key: str | None = None,
+    skill_version: str | None = None,
+    created_by: UUID | None = None,
+    trigger_kind: str = "reflection",
+    requested_by: UUID | None = None,
+    since_days: int = 30,
+    limit: int = 50,
+) -> tuple[InternalizationPack, AdapterGenerationJob]:
+    """Build, persist, and queue a skill-adaptation internalization pack."""
+
+    draft = await build_skill_adaptation_pack_draft(
+        db,
+        business_profile_id=business_profile_id,
+        skill_id=skill_id,
+        base_model_id=base_model_id,
+        scope_key=scope_key,
+        skill_version=skill_version,
+        created_by=created_by,
+        since_days=since_days,
+        limit=limit,
+    )
+    pack = await create_internalization_pack(db, draft=draft)
+    pack.status = PACK_STATUS_APPROVED
+    job = await queue_adapter_generation_job(
+        db,
+        pack=pack,
+        trigger_kind=trigger_kind,
+        runtime_policy={
+            "selection_mode": RuntimeActivationSelectionMode.EXACT_SKILL.value,
+            "requires_adapter": True,
+            "runtime_mode": "local_gpu",
+            "no_fallback": True,
+        },
+        requested_by=requested_by,
+    )
+    await db.flush()
+    return pack, job
 
 
 async def create_internalization_pack(
