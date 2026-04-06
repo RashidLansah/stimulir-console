@@ -483,24 +483,6 @@ class Settings(BaseSettings):
     AGENT_PING_TOKEN: str = ""
 
     # ============================================
-    # Memory Projection Dispatcher
-    # ============================================
-    MEMORY_PROJECTION_DISPATCHER_ENABLED: bool = False
-    MEMORY_PROJECTION_POLL_INTERVAL_SECONDS: int = 30
-    MEMORY_PROJECTION_BATCH_SIZE: int = 25
-    MEMORY_PROJECTION_MAX_ATTEMPTS: int = 6
-    MEMORY_PROJECTION_RETRY_BASE_SECONDS: int = 15
-    MEMORY_PROJECTION_TIMEOUT_SECONDS: int = 20
-
-    # ============================================
-    # Finance Memory Scheduler
-    # ============================================
-    FINANCE_MEMORY_SCHEDULER_ENABLED: bool = False
-    FINANCE_MEMORY_SCHEDULER_POLL_INTERVAL_SECONDS: int = 300
-    FINANCE_DAILY_BRIEF_INTERVAL_SECONDS: int = 900
-    FINANCE_PULSE_INTERVAL_SECONDS: int = 1800
-
-    # ============================================
     # Notification Delivery (APNs + Email fallback)
     # ============================================
     AWS_REGION: str = "eu-west-2"

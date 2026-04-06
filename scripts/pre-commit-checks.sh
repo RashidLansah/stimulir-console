@@ -30,6 +30,12 @@ run_backend_pytest() {
 
 run_frontend_lint() {
   cd "$ROOT_DIR/frontend/desktop"
+  local nvm_dir="${NVM_DIR:-$HOME/.nvm}"
+  if [ -s "$nvm_dir/nvm.sh" ]; then
+    # shellcheck disable=SC1090
+    source "$nvm_dir/nvm.sh"
+    nvm use 22 >/dev/null
+  fi
   if [ "$#" -gt 0 ]; then
     local mapped=()
     local file

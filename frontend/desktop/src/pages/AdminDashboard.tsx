@@ -62,6 +62,10 @@ import {
 } from '@/lib/integrations/communication';
 import { resolveBackToAppPath } from '@/lib/navigation/continuity';
 import { PromptsManager, SkillsManager, TracesViewer } from '@/components/admin';
+import {
+  AdaptiveExecutionLineageCard,
+  type BusinessAdaptiveExecutionLineage,
+} from '@/components/admin/AdaptiveExecutionLineageCard';
 import { SignupRequests } from '@/pages/admin/SignupRequests';
 import { ConsoleUsers } from '@/pages/admin/ConsoleUsers';
 import { AdminBillingPage } from '@/pages/admin/AdminBilling';
@@ -669,6 +673,8 @@ export function AdminDashboard() {
   const [togglingPlatformAiBusinessAdmin, setTogglingPlatformAiBusinessAdmin] = useState<string | null>(null);
   const [businessAiSummary, setBusinessAiSummary] = useState<BusinessAiSummary | null>(null);
   const [loadingBusinessAiSummary, setLoadingBusinessAiSummary] = useState(false);
+  const [businessAdaptiveLineage, setBusinessAdaptiveLineage] = useState<BusinessAdaptiveExecutionLineage | null>(null);
+  const [loadingBusinessAdaptiveLineage, setLoadingBusinessAdaptiveLineage] = useState(false);
   const [togglingBusinessAi, setTogglingBusinessAi] = useState<string | null>(null);
   const [aiProviderTokenInputs, setAiProviderTokenInputs] = useState<Record<string, string>>({});
   const [savingAiProviderToken, setSavingAiProviderToken] = useState<string | null>(null);
@@ -942,6 +948,19 @@ export function AdminDashboard() {
       addToast('Failed to load business AI controls', 'error');
     } finally {
       setLoadingBusinessAiSummary(false);
+    }
+  };
+
+  const fetchBusinessAdaptiveLineage = async (businessId: string) => {
+    setLoadingBusinessAdaptiveLineage(true);
+    try {
+      const res = await apiClient.get(`/api/v1/admin/businesses/${businessId}/adaptive-execution/lineage`);
+      setBusinessAdaptiveLineage(res.data);
+    } catch (error) {
+      console.error('Failed to fetch adaptive execution lineage:', error);
+      addToast('Failed to load adaptive execution lineage', 'error');
+    } finally {
+      setLoadingBusinessAdaptiveLineage(false);
     }
   };
 
@@ -1715,6 +1734,7 @@ export function AdminDashboard() {
       fetchTaskStats(selectedBusiness.id);
       fetchBusinessProviderToggles(selectedBusiness.id);
       fetchBusinessAiSummary(selectedBusiness.id);
+      fetchBusinessAdaptiveLineage(selectedBusiness.id);
       fetchAiProviderTokenStatus(selectedBusiness.id);
       setShowTasksList(false);
       setTasksList([]);
@@ -1727,6 +1747,7 @@ export function AdminDashboard() {
       setSelectedTaskIds(new Set());
       setBusinessProviderToggles([]);
       setBusinessAiSummary(null);
+      setBusinessAdaptiveLineage(null);
     }
   }, [selectedBusiness?.id]);
 
@@ -3878,6 +3899,16 @@ export function AdminDashboard() {
                       No AI control summary available
                     </div>
                   )}
+                </div>
+
+                <div className="space-y-3">
+                  <h3 className="text-xs font-bold text-muted-foreground uppercase tracking-wider">
+                    Adaptive Execution Lineage
+                  </h3>
+                  <AdaptiveExecutionLineageCard
+                    data={businessAdaptiveLineage}
+                    loading={loadingBusinessAdaptiveLineage}
+                  />
                 </div>
 
                 {/* Task Management */}

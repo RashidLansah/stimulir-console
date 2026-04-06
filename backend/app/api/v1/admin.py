@@ -42,8 +42,18 @@ from app.models.integration import (
     AlertSeverity
 )
 from app.models.finance_oauth import FinanceOAuthConnection
+from app.models.adaptive_execution import (
+    AdapterGenerationJob,
+    AdapterManifest,
+    AdapterValidation,
+    InternalizationPack,
+    RuntimeActivation,
+    RuntimeActivationPolicy,
+)
+from app.models.daily_memory import BusinessPattern, PatternObservation
 from app.models.platform_access import PlatformAIAccessSetting
 from app.models.engineering_ops import EngineeringIntegrationConfig
+from app.models.skill_execution import SkillExecution
 from app.api import deps
 from app.services.audit_mode import resolve_audit_mode_for_new_task
 from app.api.v1.webhooks import create_tasks_from_bank_transactions
@@ -2390,6 +2400,48 @@ class AiWorkspaceOverviewResponse(BaseModel):
     platform_enabled_features: int
 
 
+class AdaptiveExecutionLineageSummaryOut(BaseModel):
+    active_patterns: int
+    internalization_packs: int
+    active_manifests: int
+    active_policies: int
+    runtime_activations: int
+    failed_activations: int
+
+
+class AdaptiveExecutionLineageNodeOut(BaseModel):
+    id: str
+    column: str
+    kind: str
+    label: str
+    status: str | None = None
+    timestamp: datetime | None = None
+    meta: Dict[str, Any] = Field(default_factory=dict)
+
+
+class AdaptiveExecutionLineageEdgeOut(BaseModel):
+    source: str
+    target: str
+    label: str | None = None
+
+
+class AdaptiveExecutionLineageEventOut(BaseModel):
+    id: str
+    kind: str
+    title: str
+    status: str | None = None
+    timestamp: datetime | None = None
+    detail: str | None = None
+
+
+class BusinessAdaptiveExecutionLineageOut(BaseModel):
+    business_id: uuid.UUID
+    summary: AdaptiveExecutionLineageSummaryOut
+    nodes: List[AdaptiveExecutionLineageNodeOut]
+    edges: List[AdaptiveExecutionLineageEdgeOut]
+    events: List[AdaptiveExecutionLineageEventOut]
+
+
 async def _load_business_settings_by_id(
     db: AsyncSession,
     profile_ids: List[uuid.UUID],
@@ -2482,6 +2534,472 @@ async def _build_business_ai_summary(
         active_workspace_count=sum(1 for row in workspace_rows if row["effective_enabled"]),
         active_worker_count=sum(1 for row in worker_rows if row["effective_enabled"]),
         active_feature_count=sum(1 for row in feature_rows if row["effective_enabled"]),
+    )
+
+
+def _uuid_or_none(value: Any) -> uuid.UUID | None:
+    try:
+        return uuid.UUID(str(value))
+    except Exception:
+        return None
+
+
+def _stable_lineage_node_id(kind: str, value: Any) -> str:
+    return f"{kind}:{value}"
+
+
+def _coerce_source_refs(value: Any) -> List[Dict[str, Any]]:
+    if isinstance(value, list):
+        return [item for item in value if isinstance(item, dict)]
+    return []
+
+
+async def _count_model_rows(db: AsyncSession, model: Any, *conditions: Any) -> int:
+    result = await db.execute(select(func.count()).select_from(model).where(*conditions))
+    return int(result.scalar() or 0)
+
+
+async def _build_business_adaptive_execution_lineage(
+    db: AsyncSession,
+    business_id: uuid.UUID,
+) -> BusinessAdaptiveExecutionLineageOut:
+    packs = (
+        await db.execute(
+            select(InternalizationPack)
+            .where(InternalizationPack.business_profile_id == business_id)
+            .order_by(InternalizationPack.created_at.desc())
+            .limit(6)
+        )
+    ).scalars().all()
+
+    manifests = (
+        await db.execute(
+            select(AdapterManifest)
+            .where(AdapterManifest.business_profile_id == business_id)
+            .order_by(AdapterManifest.created_at.desc())
+            .limit(6)
+        )
+    ).scalars().all()
+
+    jobs = (
+        await db.execute(
+            select(AdapterGenerationJob)
+            .where(AdapterGenerationJob.business_profile_id == business_id)
+            .order_by(AdapterGenerationJob.created_at.desc())
+            .limit(6)
+        )
+    ).scalars().all()
+
+    policies = (
+        await db.execute(
+            select(RuntimeActivationPolicy)
+            .where(RuntimeActivationPolicy.business_profile_id == business_id)
+            .order_by(RuntimeActivationPolicy.updated_at.desc(), RuntimeActivationPolicy.created_at.desc())
+            .limit(6)
+        )
+    ).scalars().all()
+
+    activations = (
+        await db.execute(
+            select(RuntimeActivation)
+            .where(RuntimeActivation.business_profile_id == business_id)
+            .order_by(RuntimeActivation.created_at.desc())
+            .limit(8)
+        )
+    ).scalars().all()
+
+    pack_source_refs = [ref for pack in packs for ref in _coerce_source_refs(pack.source_refs)]
+    referenced_pattern_ids = {
+        pattern_id
+        for ref in pack_source_refs
+        if ref.get("source_type") == "business_pattern"
+        for pattern_id in [_uuid_or_none(ref.get("source_id"))]
+        if pattern_id
+    }
+    referenced_execution_ids = {
+        execution_id
+        for ref in pack_source_refs
+        if ref.get("source_type") == "skill_execution"
+        for execution_id in [_uuid_or_none(ref.get("source_id"))]
+        if execution_id
+    }
+    activation_execution_ids = {
+        activation.skill_execution_id for activation in activations if activation.skill_execution_id is not None
+    }
+    execution_ids = referenced_execution_ids | activation_execution_ids
+
+    patterns: List[BusinessPattern] = []
+    if referenced_pattern_ids:
+        patterns = list(
+            (
+                await db.execute(
+                    select(BusinessPattern)
+                    .where(BusinessPattern.business_profile_id == business_id, BusinessPattern.id.in_(referenced_pattern_ids))
+                    .order_by(BusinessPattern.confidence.desc(), BusinessPattern.updated_at.desc())
+                )
+            ).scalars().all()
+        )
+    if len(patterns) < 6:
+        recent_patterns = list(
+            (
+                await db.execute(
+                    select(BusinessPattern)
+                    .where(BusinessPattern.business_profile_id == business_id, BusinessPattern.active.is_(True))
+                    .order_by(BusinessPattern.confidence.desc(), BusinessPattern.last_observed_at.desc().nullslast())
+                    .limit(6)
+                )
+            ).scalars().all()
+        )
+        known_pattern_ids = {pattern.id for pattern in patterns}
+        patterns.extend([pattern for pattern in recent_patterns if pattern.id not in known_pattern_ids])
+        patterns = patterns[:6]
+
+    pattern_ids = [pattern.id for pattern in patterns]
+    observations: List[PatternObservation] = []
+    if pattern_ids:
+        observations = list(
+            (
+                await db.execute(
+                    select(PatternObservation)
+                    .where(PatternObservation.pattern_id.in_(pattern_ids))
+                    .order_by(PatternObservation.observed_at.desc())
+                    .limit(8)
+                )
+            ).scalars().all()
+        )
+
+    executions: List[SkillExecution] = []
+    if execution_ids:
+        executions = list(
+            (
+                await db.execute(
+                    select(SkillExecution)
+                    .where(
+                        SkillExecution.business_profile_id == business_id,
+                        SkillExecution.id.in_(execution_ids),
+                    )
+                    .order_by(SkillExecution.created_at.desc())
+                )
+            ).scalars().all()
+        )
+
+    manifest_ids = [manifest.id for manifest in manifests]
+    validations: List[AdapterValidation] = []
+    if manifest_ids:
+        validations = list(
+            (
+                await db.execute(
+                    select(AdapterValidation)
+                    .where(AdapterValidation.adapter_manifest_id.in_(manifest_ids))
+                    .order_by(AdapterValidation.created_at.desc())
+                    .limit(8)
+                )
+            ).scalars().all()
+        )
+
+    nodes: List[AdaptiveExecutionLineageNodeOut] = []
+    edges: List[AdaptiveExecutionLineageEdgeOut] = []
+    events: List[AdaptiveExecutionLineageEventOut] = []
+
+    pattern_by_id = {pattern.id: pattern for pattern in patterns}
+    execution_by_id = {execution.id: execution for execution in executions}
+    pack_by_id = {pack.id: pack for pack in packs}
+    manifest_by_id = {manifest.id: manifest for manifest in manifests}
+    policy_by_id = {policy.id: policy for policy in policies}
+
+    for pattern in patterns:
+        nodes.append(
+            AdaptiveExecutionLineageNodeOut(
+                id=_stable_lineage_node_id("pattern", pattern.id),
+                column="sources",
+                kind="business_pattern",
+                label=pattern.pattern_key,
+                status="active" if pattern.active else "inactive",
+                timestamp=pattern.last_observed_at or pattern.updated_at,
+                meta={
+                    "pattern_type": pattern.pattern_type,
+                    "confidence": float(pattern.confidence or 0.0),
+                    "evidence_count": int(pattern.evidence_count or 0),
+                    "summary": pattern.summary,
+                },
+            )
+        )
+
+    for execution in executions[:6]:
+        nodes.append(
+            AdaptiveExecutionLineageNodeOut(
+                id=_stable_lineage_node_id("execution", execution.id),
+                column="sources",
+                kind="skill_execution",
+                label=execution.skill_id,
+                status=execution.outcome,
+                timestamp=execution.created_at,
+                meta={
+                    "skill_version": execution.skill_version,
+                    "match_tier": execution.match_tier,
+                    "outcome": execution.outcome,
+                    "ops_domain": execution.ops_domain,
+                },
+            )
+        )
+
+    for pack in packs:
+        nodes.append(
+            AdaptiveExecutionLineageNodeOut(
+                id=_stable_lineage_node_id("pack", pack.id),
+                column="packs",
+                kind="internalization_pack",
+                label=pack.title,
+                status=pack.status,
+                timestamp=pack.created_at,
+                meta={
+                    "scope_type": pack.scope_type,
+                    "scope_key": pack.scope_key,
+                    "source_kind": pack.source_kind,
+                    "quality_score": pack.quality_score,
+                },
+            )
+        )
+        if pack.supersedes_pack_id and pack.supersedes_pack_id in pack_by_id:
+            edges.append(
+                AdaptiveExecutionLineageEdgeOut(
+                    source=_stable_lineage_node_id("pack", pack.supersedes_pack_id),
+                    target=_stable_lineage_node_id("pack", pack.id),
+                    label="supersedes",
+                )
+            )
+
+        for ref in _coerce_source_refs(pack.source_refs):
+            source_type = ref.get("source_type")
+            source_id = _uuid_or_none(ref.get("source_id"))
+            if source_type == "business_pattern" and source_id in pattern_by_id:
+                edges.append(
+                    AdaptiveExecutionLineageEdgeOut(
+                        source=_stable_lineage_node_id("pattern", source_id),
+                        target=_stable_lineage_node_id("pack", pack.id),
+                        label="compiled",
+                    )
+                )
+            if source_type == "skill_execution" and source_id in execution_by_id:
+                edges.append(
+                    AdaptiveExecutionLineageEdgeOut(
+                        source=_stable_lineage_node_id("execution", source_id),
+                        target=_stable_lineage_node_id("pack", pack.id),
+                        label="compiled",
+                    )
+                )
+
+    for job in jobs:
+        nodes.append(
+            AdaptiveExecutionLineageNodeOut(
+                id=_stable_lineage_node_id("job", job.id),
+                column="packs",
+                kind="generation_job",
+                label=job.scope_key or job.scope_type,
+                status=job.status,
+                timestamp=job.created_at,
+                meta={
+                    "trigger_kind": job.trigger_kind,
+                    "scope_type": job.scope_type,
+                    "scope_key": job.scope_key,
+                },
+            )
+        )
+        if job.internalization_pack_id in pack_by_id:
+            edges.append(
+                AdaptiveExecutionLineageEdgeOut(
+                    source=_stable_lineage_node_id("pack", job.internalization_pack_id),
+                    target=_stable_lineage_node_id("job", job.id),
+                    label="queued",
+                )
+            )
+        if job.result_manifest_id and job.result_manifest_id in manifest_by_id:
+            edges.append(
+                AdaptiveExecutionLineageEdgeOut(
+                    source=_stable_lineage_node_id("job", job.id),
+                    target=_stable_lineage_node_id("manifest", job.result_manifest_id),
+                    label="produced",
+                )
+            )
+
+    for manifest in manifests:
+        nodes.append(
+            AdaptiveExecutionLineageNodeOut(
+                id=_stable_lineage_node_id("manifest", manifest.id),
+                column="manifests",
+                kind="adapter_manifest",
+                label=manifest.adapter_id,
+                status=manifest.status,
+                timestamp=manifest.activated_at or manifest.validated_at or manifest.created_at,
+                meta={
+                    "scope_type": manifest.scope_type,
+                    "scope_key": manifest.scope_key,
+                    "artifact_uri": manifest.artifact_uri,
+                    "adapter_version": manifest.adapter_version,
+                },
+            )
+        )
+        if manifest.internalization_pack_id in pack_by_id:
+            edges.append(
+                AdaptiveExecutionLineageEdgeOut(
+                    source=_stable_lineage_node_id("pack", manifest.internalization_pack_id),
+                    target=_stable_lineage_node_id("manifest", manifest.id),
+                    label="registered",
+                )
+            )
+        if manifest.supersedes_manifest_id and manifest.supersedes_manifest_id in manifest_by_id:
+            edges.append(
+                AdaptiveExecutionLineageEdgeOut(
+                    source=_stable_lineage_node_id("manifest", manifest.supersedes_manifest_id),
+                    target=_stable_lineage_node_id("manifest", manifest.id),
+                    label="supersedes",
+                )
+            )
+
+    for policy in policies:
+        nodes.append(
+            AdaptiveExecutionLineageNodeOut(
+                id=_stable_lineage_node_id("policy", policy.id),
+                column="policies",
+                kind="activation_policy",
+                label=policy.scope_key or policy.scope_type,
+                status=policy.status,
+                timestamp=policy.updated_at or policy.created_at,
+                meta={
+                    "selection_mode": policy.selection_mode,
+                    "requires_adapter": policy.requires_adapter,
+                    "priority": policy.priority,
+                },
+            )
+        )
+        if policy.manifest_id in manifest_by_id:
+            edges.append(
+                AdaptiveExecutionLineageEdgeOut(
+                    source=_stable_lineage_node_id("manifest", policy.manifest_id),
+                    target=_stable_lineage_node_id("policy", policy.id),
+                    label="activates",
+                )
+            )
+
+    for activation in activations:
+        nodes.append(
+            AdaptiveExecutionLineageNodeOut(
+                id=_stable_lineage_node_id("activation", activation.id),
+                column="activations",
+                kind="runtime_activation",
+                label=activation.runtime_mode,
+                status=activation.status,
+                timestamp=activation.created_at,
+                meta={
+                    "failure_code": activation.failure_code,
+                    "skill_execution_id": str(activation.skill_execution_id) if activation.skill_execution_id else None,
+                },
+            )
+        )
+        if activation.activation_policy_id in policy_by_id:
+            edges.append(
+                AdaptiveExecutionLineageEdgeOut(
+                    source=_stable_lineage_node_id("policy", activation.activation_policy_id),
+                    target=_stable_lineage_node_id("activation", activation.id),
+                    label="selected",
+                )
+            )
+
+    for observation in observations:
+        pattern = pattern_by_id.get(observation.pattern_id)
+        title = pattern.pattern_key if pattern else str(observation.pattern_id)
+        events.append(
+            AdaptiveExecutionLineageEventOut(
+                id=_stable_lineage_node_id("observation", observation.id),
+                kind="pattern_observation",
+                title=title,
+                status="observed",
+                timestamp=observation.observed_at,
+                detail=observation.source_kind,
+            )
+        )
+
+    for job in jobs:
+        events.append(
+            AdaptiveExecutionLineageEventOut(
+                id=_stable_lineage_node_id("job", job.id),
+                kind="generation_job",
+                title=job.scope_key or job.scope_type,
+                status=job.status,
+                timestamp=job.completed_at or job.started_at or job.created_at,
+                detail=job.error_message or job.trigger_kind,
+            )
+        )
+
+    for validation in validations:
+        events.append(
+            AdaptiveExecutionLineageEventOut(
+                id=_stable_lineage_node_id("validation", validation.id),
+                kind="adapter_validation",
+                title=validation.validator_kind,
+                status=validation.status,
+                timestamp=validation.completed_at or validation.created_at,
+                detail=f"score={validation.score}" if validation.score is not None else None,
+            )
+        )
+
+    for activation in activations:
+        events.append(
+            AdaptiveExecutionLineageEventOut(
+                id=_stable_lineage_node_id("activation", activation.id),
+                kind="runtime_activation",
+                title=activation.runtime_mode,
+                status=activation.status,
+                timestamp=activation.completed_at or activation.created_at,
+                detail=activation.failure_detail or activation.failure_code,
+            )
+        )
+
+    events.sort(key=lambda item: item.timestamp or datetime.min, reverse=True)
+
+    summary = AdaptiveExecutionLineageSummaryOut(
+        active_patterns=await _count_model_rows(
+            db,
+            BusinessPattern,
+            BusinessPattern.business_profile_id == business_id,
+            BusinessPattern.active.is_(True),
+        ),
+        internalization_packs=await _count_model_rows(
+            db,
+            InternalizationPack,
+            InternalizationPack.business_profile_id == business_id,
+        ),
+        active_manifests=await _count_model_rows(
+            db,
+            AdapterManifest,
+            AdapterManifest.business_profile_id == business_id,
+            AdapterManifest.status == "active",
+        ),
+        active_policies=await _count_model_rows(
+            db,
+            RuntimeActivationPolicy,
+            RuntimeActivationPolicy.business_profile_id == business_id,
+            RuntimeActivationPolicy.status == "active",
+        ),
+        runtime_activations=await _count_model_rows(
+            db,
+            RuntimeActivation,
+            RuntimeActivation.business_profile_id == business_id,
+        ),
+        failed_activations=await _count_model_rows(
+            db,
+            RuntimeActivation,
+            RuntimeActivation.business_profile_id == business_id,
+            RuntimeActivation.status == "failed",
+        ),
+    )
+
+    return BusinessAdaptiveExecutionLineageOut(
+        business_id=business_id,
+        summary=summary,
+        nodes=nodes,
+        edges=edges,
+        events=events[:12],
     )
 
 @router.get("/integrations/providers", response_model=List[PlatformProviderToggleOut])
@@ -3042,6 +3560,23 @@ async def admin_business_ai_controls_summary(
     if not profile:
         raise HTTPException(status_code=404, detail="Business profile not found")
     return await _build_business_ai_summary(db, business_id)
+
+
+@router.get(
+    "/businesses/{business_id}/adaptive-execution/lineage",
+    response_model=BusinessAdaptiveExecutionLineageOut,
+)
+async def admin_business_adaptive_execution_lineage(
+    business_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(superadmin_only),
+):
+    _ = admin
+    profile_result = await db.execute(select(BusinessProfile).where(BusinessProfile.id == business_id))
+    profile = profile_result.scalar_one_or_none()
+    if not profile:
+        raise HTTPException(status_code=404, detail="Business profile not found")
+    return await _build_business_adaptive_execution_lineage(db, business_id)
 
 
 @router.put(

@@ -186,7 +186,6 @@ Stimulir Console adopts a **swipe-first, verification-focused** interface inspir
 ## 🔗 Related Projects
 
 - [HybrIE](../../hybrie/) - Hybrid Inference Engine
-- [HybrIE-Memory](../../hybrie-memory/) - Knowledge Graph Store
 - [Stimulir Browser](../../stimulir-browser/) - Browser Extension
 - [Pensil](../../pensil/) - AI Creative Platform (reference architecture)
 
