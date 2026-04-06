@@ -114,7 +114,7 @@ export const useContextStudioStore = create<ContextStudioStore>()(
   persist(
     (set, get) => ({
       mode: 'chat_only',
-      platformModelMode: 'd2l_chain',
+      platformModelMode: 'llm_direct',
       splitRatio: 0.48,
       openArtifactId: null,
       pinnedTrayCollapsed: true,
@@ -207,6 +207,12 @@ export const useContextStudioStore = create<ContextStudioStore>()(
     }),
     {
       name: STORAGE_KEY,
+      version: 1,
+      migrate: (persistedState: any) => ({
+        splitRatio: clampSplitRatio(Number(persistedState?.splitRatio ?? 0.48)),
+        pinnedTrayCollapsed: Boolean(persistedState?.pinnedTrayCollapsed ?? true),
+        platformModelMode: 'llm_direct' as PlatformModelMode,
+      }),
       partialize: (state) => ({
         splitRatio: clampSplitRatio(state.splitRatio),
         pinnedTrayCollapsed: state.pinnedTrayCollapsed,

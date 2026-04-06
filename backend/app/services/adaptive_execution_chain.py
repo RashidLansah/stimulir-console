@@ -10,7 +10,7 @@ import json
 from typing import Any
 
 from app.services.adaptive_execution_runtime import (
-    PLATFORM_MODEL_MODE_D2L_CHAIN,
+    PLATFORM_MODEL_MODE_LLM_DIRECT,
     resolve_platform_model_mode,
 )
 from app.services.adapter_control_plane import AdapterSelectionResult
@@ -92,7 +92,7 @@ def _adaptive_metadata(
     metadata = dict((context or {}).get("_adaptive_execution") or {})
     if not metadata:
         metadata = selection.as_metadata()
-    platform_model_mode = resolve_platform_model_mode(context, selection) or PLATFORM_MODEL_MODE_D2L_CHAIN
+    platform_model_mode = resolve_platform_model_mode(context, selection) or PLATFORM_MODEL_MODE_LLM_DIRECT
     metadata["adaptive_execution_mode"] = platform_model_mode
     metadata["platform_model_mode"] = platform_model_mode
     metadata["execution_mode"] = "local"

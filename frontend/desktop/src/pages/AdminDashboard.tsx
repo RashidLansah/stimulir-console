@@ -566,9 +566,65 @@ type AdminTab = typeof ADMIN_TABS[number];
 
 const PLATFORM_MODEL_MODE_OPTIONS: Array<{ value: PlatformModelMode; label: string; description: string }> = [
   { value: 'llm_direct', label: 'LLM direct', description: 'Use the final model directly without D2L adapters.' },
-  { value: 'd2l_only', label: 'D2L only', description: 'Require a local D2L adapter path and fail closed if none is active.' },
-  { value: 'd2l_chain', label: 'D2L chain', description: 'Use local D2L internalization to condition the final generation model.' },
+  { value: 'd2l_only', label: 'D2L direct', description: 'Use the local D2L adapter path directly and fail closed if no active adapter is available.' },
+  { value: 'd2l_chain', label: 'D2L+LLM chain', description: 'Use local D2L internalization first, then pass the result into the final LLM.' },
 ];
+
+function PlatformModelTogglesCard({
+  title = 'Platform Model Toggles',
+  description,
+  platformModelMode,
+  onChange,
+  compact = false,
+}: {
+  title?: string;
+  description?: string;
+  platformModelMode: PlatformModelMode;
+  onChange: (mode: PlatformModelMode) => void;
+  compact?: boolean;
+}) {
+  return (
+    <div className="rounded-2xl border border-border bg-card">
+      <div className={cn('border-b border-border', compact ? 'px-4 py-4' : 'px-6 py-4')}>
+        <div className={cn(description ? 'space-y-1' : 'space-y-0')}>
+          <h3 className="text-sm font-bold uppercase tracking-wider text-muted-foreground">{title}</h3>
+          {description ? <p className="text-sm text-muted-foreground">{description}</p> : null}
+        </div>
+      </div>
+      <div className={cn(compact ? 'px-4 py-4' : 'px-6 py-4')}>
+        <div
+          className={cn(
+            'inline-flex items-stretch self-start rounded-full border border-border bg-secondary/20 p-0.5 shadow-sm',
+            compact ? 'max-w-full' : ''
+          )}
+          role="group"
+          aria-label={title}
+        >
+          {PLATFORM_MODEL_MODE_OPTIONS.map((option) => {
+            const active = platformModelMode === option.value;
+            return (
+              <button
+                key={option.value}
+                type="button"
+                aria-pressed={active}
+                title={option.description}
+                onClick={() => onChange(option.value)}
+                className={cn(
+                  'min-w-[120px] rounded-full px-3 py-1.5 text-[11px] font-semibold transition-colors',
+                  active
+                    ? 'bg-secondary text-foreground shadow-sm'
+                    : 'text-muted-foreground hover:bg-secondary/70 hover:text-foreground'
+                )}
+              >
+                {option.label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+}
 
 export function AdminDashboard() {
   const enableAdminGrowthChat = import.meta.env.VITE_ENABLE_ADMIN_GROWTH_CHAT === 'true';
@@ -2170,48 +2226,10 @@ export function AdminDashboard() {
                   />
                 </div>
 
-                <div className="rounded-2xl border border-border bg-card p-6">
-                  <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
-                    <div className="space-y-1">
-                      <h3 className="text-sm font-bold uppercase tracking-wider text-muted-foreground">
-                        Platform Model Toggle
-                      </h3>
-                      <p className="text-sm text-muted-foreground">
-                        Superadmin runtime policy for Overlord AI workspace sessions. This controls embedded admin chat
-                        and floating AI chat when they route through adaptive execution.
-                      </p>
-                    </div>
-                    <div className="inline-flex items-center gap-2">
-                      <span className="text-[11px] text-muted-foreground/80">Platform Model Toggle</span>
-                      <div
-                        className="inline-flex items-stretch rounded-full border border-border bg-secondary/20 p-0.5 shadow-sm"
-                        role="group"
-                        aria-label="Platform Model Toggle"
-                      >
-                        {PLATFORM_MODEL_MODE_OPTIONS.map((option) => {
-                          const active = platformModelMode === option.value;
-                          return (
-                            <button
-                              key={option.value}
-                              type="button"
-                              aria-pressed={active}
-                              title={option.description}
-                              onClick={() => setPlatformModelMode(option.value)}
-                              className={cn(
-                                'min-w-[120px] rounded-full px-3 py-1.5 text-[11px] font-semibold transition-colors',
-                                active
-                                  ? 'bg-secondary text-foreground shadow-sm'
-                                  : 'text-muted-foreground hover:bg-secondary/70 hover:text-foreground'
-                              )}
-                            >
-                              {option.label}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  </div>
-                </div>
+                <PlatformModelTogglesCard
+                  platformModelMode={platformModelMode}
+                  onChange={setPlatformModelMode}
+                />
 
                 {aiScopeGroups.map((group) => (
                   <div key={group.scope} className="bg-card border border-border rounded-2xl overflow-hidden">
@@ -3758,6 +3776,18 @@ export function AdminDashboard() {
                       </div>
                     )}
                   </div>
+                </div>
+
+                <div className="space-y-3">
+                  <h3 className="text-xs font-bold text-muted-foreground uppercase tracking-wider">
+                    Platform Model Toggles
+                  </h3>
+                  <PlatformModelTogglesCard
+                    compact
+                    title="Platform Model Toggles"
+                    platformModelMode={platformModelMode}
+                    onChange={setPlatformModelMode}
+                  />
                 </div>
 
                 {/* AI Access Controls */}

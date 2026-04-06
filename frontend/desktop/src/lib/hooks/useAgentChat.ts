@@ -945,7 +945,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
   const {
     sessionId: initialSessionId,
     mode: initialMode = 'browser',
-    platformModelMode: initialPlatformModelMode = 'd2l_chain',
+    platformModelMode: initialPlatformModelMode = 'llm_direct',
     transport = 'finance',
     autoConnect = true,
     onMessage,
@@ -2438,7 +2438,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
       const resolvedOutputStyle = isFinanceChatTurn ? undefined : artifactPreferences.outputStyle;
       const sessionMetadata = (currentSession?.context?.metadata || session?.context?.metadata || {}) as Record<string, any>;
       const sessionPlatformModelMode = String(
-        initialPlatformModelMode || sessionMetadata.platformModelMode || 'd2l_chain'
+        initialPlatformModelMode || sessionMetadata.platformModelMode || 'llm_direct'
       ).trim() as PlatformModelMode;
       const sessionTopicId = currentSession?.context?.topicId || session?.context?.topicId;
       const sandboxModeRaw = String(sessionMetadata.sandboxMode ?? sessionMetadata.sandbox_mode ?? '').trim();

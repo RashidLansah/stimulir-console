@@ -3058,7 +3058,7 @@ export function ContextStudio({
         .filter((s) => s?.id && typeof s.id === 'string')
         .filter((s) => s?.metadata?.domain === chat.sessionMetadata?.domain)
         .filter((s) => s?.metadata?.topicId === chat.sessionTopicId)
-        .filter((s) => String(s?.metadata?.platformModelMode || 'd2l_chain') === platformModelMode)
+        .filter((s) => String(s?.metadata?.platformModelMode || 'llm_direct') === platformModelMode)
         .filter((s) => (chat.sessionMetadata?.monthKey ? s?.metadata?.monthKey === chat.sessionMetadata.monthKey : true))
         .filter((s) => (chat.sessionMetadata?.scopeKey ? s?.metadata?.scopeKey === chat.sessionMetadata.scopeKey : true))
         .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());

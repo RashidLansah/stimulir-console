@@ -28,7 +28,7 @@ vi.mock('@/lib/hooks/useAgentChat', () => ({
 vi.mock('@/lib/stores/context-studio-store', () => ({
   useContextStudioStore: vi.fn(() => ({
     mode: 'chat_only',
-    platformModelMode: 'd2l_chain',
+    platformModelMode: 'llm_direct',
     splitRatio: 0.55,
     openArtifactId: '',
     pinnedTrayCollapsed: false,
@@ -219,7 +219,7 @@ describe('ContextStudio tool pin visibility', () => {
       />
     );
 
-    expect(screen.queryByRole('group', { name: 'Platform Model Toggle' })).toBeNull();
+    expect(screen.queryByRole('group', { name: 'Platform Model Toggles' })).toBeNull();
     expect(setPlatformModelModeSpy).not.toHaveBeenCalled();
   });
 });
