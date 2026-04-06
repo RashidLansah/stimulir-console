@@ -29,24 +29,51 @@ services:
 
   # HybrIE - Primary inference layer
   hybrie:
-    image: ghcr.io/tosi-n/hybrie-server:${HYBRIE_SERVER_IMAGE_TAG:-0.1.8}
+    image: ghcr.io/tosi-n/hybrie-server:${HYBRIE_SERVER_IMAGE_TAG:-0.1.10}
     platform: linux/amd64
     environment:
       - RUST_LOG=info
       - HYBRIE_API_KEY=${HYBRIE_API_KEY:-hybrie}
       - HYBRIE_INFERENCE_API_ENABLED=true
       - HYBRIE_INFERENCE_API_BIND=0.0.0.0:8080
+      - HYBRIE_REQUIRE_BUCKET_MOUNT=true
       - HYBRIE_CLOUD_REQUEST_TIMEOUT_SECONDS=${HYBRIE_CLOUD_REQUEST_TIMEOUT_SECONDS:-600}
       - INFERENCE_DEFAULT_PROVIDER=hybrie
       - INFERENCE_ALLOWED_PROVIDERS=hybrie
       - INFERENCE_STRICT_PROVIDER_MODE=true
+    volumes:
+      - ${HYBRIE_MOUNT_ROOT_HOST:-/Users/tosi-n/hybrie-mounts}:/hybrie-mounts
     ports:
       - "8001:8080"
       - "9090:9090"
     networks:
       - stimulir-network
+    depends_on:
+      - d2l-bridge
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8080/v1/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  d2l-bridge:
+    image: ghcr.io/tosi-n/hybrie-d2l-bridge:${HYBRIE_D2L_BRIDGE_IMAGE_TAG:-0.1.10}
+    platform: linux/amd64
+    environment:
+      - HYBRIE_HF_BUCKET=${HYBRIE_HF_BUCKET:-tosi-n/hybrie-mount}
+      - HYBRIE_MOUNT_ROOT=/hybrie-mounts
+      - HYBRIE_D2L_BASE_MODEL_DIR=/hybrie-mounts/models/public/qwen3-4b-instruct-2507
+      - HYBRIE_D2L_MODEL_CACHE=/hybrie-mounts/cache/doc-to-lora
+      - HYBRIE_D2L_BRIDGE_HOST=0.0.0.0
+      - HYBRIE_D2L_BRIDGE_PORT=8787
+    volumes:
+      - ${HYBRIE_MOUNT_ROOT_HOST:-/Users/tosi-n/hybrie-mounts}:/hybrie-mounts
+    ports:
+      - "8787:8787"
+    networks:
+      - stimulir-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8787/health"]
       interval: 30s
       timeout: 10s
       retries: 5

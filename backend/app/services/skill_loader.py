@@ -278,7 +278,7 @@ def _tfidf_match(
 async def _embed_text(text: str) -> Optional[list[float]]:
     """Generate an embedding vector via HybrIE (OpenAI-compatible /v1/embeddings).
 
-    Priority: HybrIE local (v0.1.8+) → Nebius cloud fallback.
+    Uses the configured HybrIE endpoint (v0.1.10+) for local inference routing.
     """
     try:
         import httpx
@@ -288,7 +288,7 @@ async def _embed_text(text: str) -> Optional[list[float]]:
         if not api_key:
             return None
 
-        # HybrIE v0.1.8+ proxies /v1/embeddings to the upstream provider.
+        # HybrIE v0.1.10+ exposes the embeddings endpoint used by skill matching.
         hybrie_url = str(getattr(settings, "HYBRIE_API_URL", "") or "").strip().rstrip("/")
         if not hybrie_url:
             return None

@@ -237,6 +237,25 @@ resolve_hybrie_server_image_tag() {
     printf '%s' "$tag"
 }
 
+resolve_hybrie_d2l_bridge_image_tag() {
+    local tag=""
+
+    if command -v gh > /dev/null 2>&1; then
+        tag="$(
+            gh api -H "Accept: application/vnd.github+json" \
+                "users/tosi-n/packages/container/hybrie-d2l-bridge/versions?per_page=30" \
+                --jq '.[].metadata.container.tags[]' 2>/dev/null \
+            | tr -d '\r' \
+            | grep -E '^[0-9]+\\.[0-9]+\\.[0-9]+(-ci)?$' \
+            | grep -v '^latest$' \
+            | head -n1 \
+            || true
+        )"
+    fi
+
+    printf '%s' "$tag"
+}
+
 resolve_code_runtime_image_tag() {
     local tag=""
 
@@ -524,8 +543,20 @@ load_env() {
             export HYBRIE_SERVER_IMAGE_TAG="$resolved_tag"
             log_info "Resolved HYBRIE_SERVER_IMAGE_TAG=${HYBRIE_SERVER_IMAGE_TAG} from GHCR"
         else
-            export HYBRIE_SERVER_IMAGE_TAG="${HYBRIE_SERVER_IMAGE_TAG_FALLBACK:-0.1.8}"
+            export HYBRIE_SERVER_IMAGE_TAG="${HYBRIE_SERVER_IMAGE_TAG_FALLBACK:-0.1.10}"
             log_info "Defaulting HYBRIE_SERVER_IMAGE_TAG=${HYBRIE_SERVER_IMAGE_TAG}"
+        fi
+    fi
+
+    if [ -z "${HYBRIE_D2L_BRIDGE_IMAGE_TAG:-}" ] || [ "${HYBRIE_D2L_BRIDGE_IMAGE_TAG:-}" = "auto" ]; then
+        local resolved_bridge_tag
+        resolved_bridge_tag="$(resolve_hybrie_d2l_bridge_image_tag)"
+        if [ -n "$resolved_bridge_tag" ]; then
+            export HYBRIE_D2L_BRIDGE_IMAGE_TAG="$resolved_bridge_tag"
+            log_info "Resolved HYBRIE_D2L_BRIDGE_IMAGE_TAG=${HYBRIE_D2L_BRIDGE_IMAGE_TAG} from GHCR"
+        else
+            export HYBRIE_D2L_BRIDGE_IMAGE_TAG="${HYBRIE_D2L_BRIDGE_IMAGE_TAG_FALLBACK:-${HYBRIE_SERVER_IMAGE_TAG}}"
+            log_info "Defaulting HYBRIE_D2L_BRIDGE_IMAGE_TAG=${HYBRIE_D2L_BRIDGE_IMAGE_TAG}"
         fi
     fi
 
@@ -667,9 +698,42 @@ start_hybrie() {
     log_info "Starting HybrIE server container..."
     cd "$PROJECT_ROOT"
 
-    export HYBRIE_API_KEY HYBRIE_SERVER_IMAGE_TAG
+    local mount_root="${HYBRIE_MOUNT_ROOT_HOST:-/Users/tosi-n/hybrie-mounts}"
+    local required_model_dir="${mount_root%/}/models/public/qwen3-4b-instruct-2507"
 
-    docker-compose up -d hybrie
+    if [ ! -d "$mount_root" ]; then
+        log_error "HybrIE mount root is missing: $mount_root"
+        log_info "Mount the HF bucket first so released HybrIE containers can see models and adapters."
+        log_info "Expected bucket: hf://buckets/tosi-n/hybrie-mount"
+        return 1
+    fi
+
+    if [ ! -d "$required_model_dir" ]; then
+        log_error "Required D2L base model is missing from the mounted bucket path: $required_model_dir"
+        log_info "Sync the base model into hf://buckets/tosi-n/hybrie-mount/models/public/qwen3-4b-instruct-2507 before starting."
+        return 1
+    fi
+
+    export HYBRIE_API_KEY HYBRIE_SERVER_IMAGE_TAG HYBRIE_D2L_BRIDGE_IMAGE_TAG
+
+    docker-compose up -d d2l-bridge hybrie
+
+    log_info "Waiting for D2L bridge to be ready..."
+    local bridge_attempt=0
+    local bridge_health_url="http://127.0.0.1:8787/health"
+    while [ $bridge_attempt -lt 30 ]; do
+        if curl -fsS --connect-timeout 1 --max-time 2 "$bridge_health_url" > /dev/null 2>&1; then
+            log_success "D2L bridge is ready (API: http://localhost:8787)"
+            break
+        fi
+        bridge_attempt=$((bridge_attempt + 1))
+        sleep 2
+    done
+    if [ $bridge_attempt -ge 30 ]; then
+        log_error "D2L bridge failed to start within 60 seconds"
+        log_info "Check logs with: docker-compose logs d2l-bridge"
+        return 1
+    fi
 
     log_info "Waiting for HybrIE inference API to be ready..."
     local max_attempts=30
