@@ -72,6 +72,26 @@ from app.services.tool_endpoint_resolver import resolve_tool_base_url
 LOCAL_LIQUIDITY_PROVIDERS = {"truelayer", "stripe"}
 
 
+async def project_ledger_account(*_args: Any, **_kwargs: Any) -> None:
+    """Compatibility shim for removed memory projection hooks."""
+
+
+async def project_journal_proposal(*_args: Any, **_kwargs: Any) -> None:
+    """Compatibility shim for removed memory projection hooks."""
+
+
+async def project_source_object(*_args: Any, **_kwargs: Any) -> None:
+    """Compatibility shim for removed memory projection hooks."""
+
+
+async def project_journal_entry(*_args: Any, **_kwargs: Any) -> None:
+    """Compatibility shim for removed memory projection hooks."""
+
+
+async def project_journal_line(*_args: Any, **_kwargs: Any) -> None:
+    """Compatibility shim for removed memory projection hooks."""
+
+
 def _round_money(value: Any) -> float:
     try:
         return round(float(value or 0.0), 2)
