@@ -21,6 +21,10 @@ import { MobileBottomTabs } from '@/pages/mobile/components/MobileBottomTabs';
 import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
 import { BillingPlansPanel } from '@/pages/Billing';
 import {
+  AdaptiveExecutionLineageCard,
+  type BusinessAdaptiveExecutionLineage,
+} from '@/components/admin/AdaptiveExecutionLineageCard';
+import {
   ArrowLeft,
   Plus,
   Building2,
@@ -58,15 +62,17 @@ interface BrowserContextRequestItem {
 
 type EditorTab = 'general' | 'vendors' | 'workflows' | 'memory' | 'team' | 'integrations';
 type LegacyEditorTab = EditorTab | 'patterns';
-type ProfileViewTab = 'overview' | 'billing';
+type ProfileViewTab = 'overview' | 'adaptive-memory' | 'billing';
 
 export function BusinessProfiles() {
   const [profiles, setProfiles] = useState<BusinessProfile[]>([]);
   const [loading, setLoading] = useState(true);
   const [selectedProfile, setSelectedProfile] = useState<BusinessProfile | null>(null);
   const [selectedStats, setSelectedStats] = useState<ProfileStats | null>(null);
+  const [selectedLineage, setSelectedLineage] = useState<BusinessAdaptiveExecutionLineage | null>(null);
   const [contextRequests, setContextRequests] = useState<BrowserContextRequestItem[]>([]);
   const [contextLoading, setContextLoading] = useState(false);
+  const [lineageLoading, setLineageLoading] = useState(false);
   const [isEditorOpen, setIsEditorOpen] = useState(false);
   const [isCreating, setIsCreating] = useState(false);
   const [editorTab, setEditorTab] = useState<EditorTab>('general');
@@ -147,7 +153,12 @@ export function BusinessProfiles() {
 
   useEffect(() => {
     const tabParam = searchParams.get('tab');
-    const requestedTab: ProfileViewTab = tabParam === 'billing' ? 'billing' : 'overview';
+    const requestedTab: ProfileViewTab =
+      tabParam === 'billing'
+        ? 'billing'
+        : tabParam === 'adaptive-memory'
+          ? 'adaptive-memory'
+          : 'overview';
     setProfileViewTab(requestedTab);
   }, [searchParams]);
 
@@ -201,6 +212,7 @@ export function BusinessProfiles() {
       setSelectedProfile(match);
       void fetchProfileStats(match.id);
       void fetchBrowserContextRequests(match.id);
+      void fetchAdaptiveMemoryLineage(match.id);
       setIsEditorOpen(true);
     } catch {
       // ignore
@@ -268,10 +280,26 @@ export function BusinessProfiles() {
     }
   };
 
+  const fetchAdaptiveMemoryLineage = async (profileId: string) => {
+    setLineageLoading(true);
+    try {
+      const response = await apiClient.get(`/api/v1/business-profiles/${profileId}/adaptive-execution/lineage`);
+      setSelectedLineage(response.data);
+    } catch (error) {
+      console.error('Failed to fetch adaptive memory lineage:', error);
+      setSelectedLineage(null);
+    } finally {
+      setLineageLoading(false);
+    }
+  };
+
   const handleProfileSelect = async (profile: BusinessProfile) => {
     setSelectedProfile(profile);
-    await fetchProfileStats(profile.id);
-    await fetchBrowserContextRequests(profile.id);
+    await Promise.all([
+      fetchProfileStats(profile.id),
+      fetchBrowserContextRequests(profile.id),
+      fetchAdaptiveMemoryLineage(profile.id),
+    ]);
   };
 
   const handleCreateProfile = async (data: Partial<BusinessProfile>) => {
@@ -329,6 +357,8 @@ export function BusinessProfiles() {
     const nextParams = new URLSearchParams(searchParams);
     if (nextTab === 'billing') {
       nextParams.set('tab', 'billing');
+    } else if (nextTab === 'adaptive-memory') {
+      nextParams.set('tab', 'adaptive-memory');
     } else {
       nextParams.delete('tab');
     }
@@ -498,6 +528,17 @@ export function BusinessProfiles() {
                       Overview
                     </button>
                     <button
+                      onClick={() => setBusinessViewTab('adaptive-memory')}
+                      className={cn(
+                        'min-w-[138px] rounded-lg px-4 py-2 text-sm font-semibold transition-colors',
+                        profileViewTab === 'adaptive-memory'
+                          ? 'bg-card text-foreground shadow-sm ring-1 ring-primary/20'
+                          : 'text-muted-foreground hover:bg-card/70 hover:text-foreground',
+                      )}
+                    >
+                      Adaptive Memory
+                    </button>
+                    <button
                       onClick={() => setBusinessViewTab('billing')}
                       className={cn(
                         'min-w-[108px] rounded-lg px-4 py-2 text-sm font-semibold transition-colors',
@@ -517,6 +558,16 @@ export function BusinessProfiles() {
                     businessProfileId={selectedProfile.id}
                     businessProfileName={selectedProfile.name}
                   />
+                ) : profileViewTab === 'adaptive-memory' ? (
+                  <div className="space-y-4">
+                    <div className="rounded-xl border border-border bg-secondary/10 px-4 py-3">
+                      <div className="text-sm font-semibold text-foreground">Adaptive Memory</div>
+                      <div className="mt-1 text-xs text-muted-foreground">
+                        Business-scoped adapter lineage across learned patterns, internalization packs, manifests, versions, and runtime activations.
+                      </div>
+                    </div>
+                    <AdaptiveExecutionLineageCard data={selectedLineage} loading={lineageLoading} />
+                  </div>
                 ) : !selectedStats ? (
                   <div className="rounded-xl border border-border bg-secondary/20 p-4 text-sm text-muted-foreground">
                     Loading profile metrics…
