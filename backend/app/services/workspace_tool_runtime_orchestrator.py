@@ -540,10 +540,14 @@ class WorkspaceToolRuntimeOrchestrator:
 
     def _is_adaptive_execution_context(self, context: Optional[Dict[str, Any]]) -> bool:
         ctx = context or {}
-        platform_model_mode = resolve_platform_model_mode(ctx)
-        if platform_model_mode == PLATFORM_MODEL_MODE_LLM_DIRECT:
-            return False
-        if platform_model_mode in {PLATFORM_MODEL_MODE_D2L_ONLY, PLATFORM_MODEL_MODE_D2L_CHAIN}:
+        explicit_mode = str(
+            ctx.get("platform_model_mode")
+            or ctx.get("platformModelMode")
+            or ctx.get("adaptive_execution_mode")
+            or ctx.get("model_mode")
+            or ""
+        ).strip().lower()
+        if explicit_mode in {PLATFORM_MODEL_MODE_D2L_ONLY, PLATFORM_MODEL_MODE_D2L_CHAIN}:
             return True
         if self._context_flag(ctx, "adaptive_execution", "no_fallback", "strict_no_fallback", "fail_closed"):
             return True
@@ -2125,12 +2129,14 @@ class WorkspaceToolRuntimeOrchestrator:
                                     if system_prompt
                                     else adaptive_context_block
                                 )
-                    event_source = self._iter_direct_llm_events(
-                        prompt=prompt,
-                        system_prompt=direct_system_prompt,
-                        model=adaptive_selection.base_model_id if adaptive_selection and platform_model_mode == PLATFORM_MODEL_MODE_D2L_ONLY else None,
-                        metadata=adaptive_metadata if adaptive_selection and platform_model_mode == PLATFORM_MODEL_MODE_D2L_ONLY else None,
-                    )
+                    direct_llm_kwargs: dict[str, Any] = {
+                        "prompt": prompt,
+                        "system_prompt": direct_system_prompt,
+                    }
+                    if adaptive_selection and platform_model_mode == PLATFORM_MODEL_MODE_D2L_ONLY:
+                        direct_llm_kwargs["model"] = adaptive_selection.base_model_id
+                        direct_llm_kwargs["metadata"] = adaptive_metadata
+                    event_source = self._iter_direct_llm_events(**direct_llm_kwargs)
 
                 while True:
                     fallback_to_direct = False
