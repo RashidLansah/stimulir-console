@@ -1064,6 +1064,34 @@ CAPABILITY_REGISTRY: dict[str, CapabilityDefinition] = {
         ),
         output_schema=_object_schema({"result": {"type": "object"}}, required=("result",)),
     ),
+    "run_growth_radar_search": CapabilityDefinition(
+        key="run_growth_radar_search",
+        kind="action",
+        title="Run ad hoc growth radar search",
+        description="Queue a scoped ad hoc market search with richer platform-specific inputs.",
+        domains=("growth_ops",),
+        mutates=True,
+        requires_confirmation=False,
+        audit_level="high",
+        ext_app_supported=True,
+        input_schema=_object_schema(
+            {
+                "platform": {"type": "string"},
+                "keywords": {"type": "array", "items": {"type": "string"}},
+                "subreddits": {"type": "array", "items": {"type": "string"}},
+                "hashtags": {"type": "array", "items": {"type": "string"}},
+                "publications": {"type": "array", "items": {"type": "string"}},
+                "substackPublications": {"type": "array", "items": {"type": "string"}},
+                "linkedinKeywords": {"type": "array", "items": {"type": "string"}},
+                "lookbackWindow": {"type": "string"},
+                "useAuth": {"type": "boolean"},
+                "maxResults": {"type": "integer"},
+                "exaMaxResults": {"type": "integer"},
+            },
+            required=("platform", "keywords"),
+        ),
+        output_schema=_object_schema({"result": {"type": "object"}}, required=("result",)),
+    ),
     "run_growth_experiment": CapabilityDefinition(
         key="run_growth_experiment",
         kind="action",
@@ -1555,6 +1583,21 @@ _CAPABILITY_KEY_SEPARATOR_RE = re.compile(r"[\s\-]+")
 CAPABILITY_KEY_ALIASES: dict[str, str] = {
     # Common LLM misspelling observed in direct engineering chat.
     "list_enginering_integrations": "list_engineering_integrations",
+    # Common growth shorthand / normalization aliases.
+    "list_signals": "list_growth_signals",
+    "search_signals": "search_growth_signals",
+    "get_signal": "get_growth_signal",
+    "list_leads": "list_growth_leads",
+    "get_lead": "get_growth_lead",
+    "qualify_signal": "qualify_growth_signal",
+    "dismiss_signal": "dismiss_growth_signal",
+    "queue_growth_radar": "run_growth_radar",
+    "dispatch_growth_radar": "run_growth_radar",
+    "run_radar_search": "run_growth_radar_search",
+    "search_growth_radar": "run_growth_radar_search",
+    "dispatch_growth_radar_search": "run_growth_radar_search",
+    "queue_growth_experiment": "run_growth_experiment",
+    "dispatch_growth_experiment": "run_growth_experiment",
 }
 
 
@@ -1586,7 +1629,7 @@ def list_capability_definitions(
     for definition in CAPABILITY_REGISTRY.values():
         if ops_domain and definition.domains and ops_domain not in definition.domains:
             continue
-        if definition.key in {"dispatch_developer_worker", "run_growth_radar", "run_growth_experiment"} and not role_is_superadmin:
+        if definition.key in {"dispatch_developer_worker", "run_growth_radar", "run_growth_radar_search", "run_growth_experiment"} and not role_is_superadmin:
             continue
         available.append(definition)
     return available
@@ -2808,6 +2851,103 @@ def _growth_lead_summary_card(lead: GrowthLead, *, description: str | None = Non
                 else []
             ),
         ],
+        "actions": [],
+    }
+
+
+def _growth_signal_summary_card(
+    signal: DemandSignal,
+    *,
+    description: str | None = None,
+    invocation_id: str | None = None,
+) -> dict[str, Any]:
+    source_label = str(signal.source or "unknown").replace("_", " ").strip().title()
+    title = str(signal.title or "Growth signal").strip() or "Growth signal"
+    subtitle_parts = [source_label]
+    author_label = " · ".join(
+        part for part in [str(signal.author or "").strip(), str(signal.author_company or "").strip()] if part
+    )
+    if author_label:
+        subtitle_parts.append(author_label)
+    urgency_score = float(signal.urgency_score or 0.0)
+    urgency_label = "High" if urgency_score >= 0.7 else "Medium" if urgency_score >= 0.4 else "Low"
+    card_id = f"growth-signal:{signal.id}"
+    pain_points = [str(item).strip() for item in (signal.pain_points or []) if str(item).strip()]
+    return {
+        "invocationId": str(invocation_id or "").strip(),
+        "cardId": card_id,
+        "type": "growth_signal_result",
+        "status": "active",
+        "title": title,
+        "subtitle": " · ".join(subtitle_parts),
+        "description": description,
+        "payload": {
+            "signalId": str(signal.id),
+            "source": signal.source,
+            "sourceUrl": signal.source_url,
+            "author": signal.author,
+            "authorCompany": signal.author_company,
+            "authorTitle": signal.author_title,
+            "urgency": urgency_score,
+            "sentiment": signal.sentiment,
+            "painPoints": pain_points[:5],
+            "postedAgo": signal.posted_ago,
+            "stage": signal.stage,
+        },
+        "sections": [
+            {
+                "id": f"growth-signal-overview:{signal.id}",
+                "title": "Signal overview",
+                "kind": "summary",
+                "items": [
+                    {"label": "Stage", "value": _format_relative_value(str(signal.stage or "").replace("_", " ").title(), fallback="Unknown")},
+                    {"label": "Urgency", "value": urgency_label},
+                    {"label": "Sentiment", "value": _format_relative_value(str(signal.sentiment or "").replace("_", " ").title(), fallback="Unknown")},
+                    {"label": "Posted", "value": _format_relative_value(signal.posted_ago)},
+                ],
+            },
+            *(
+                [
+                    {
+                        "id": f"growth-signal-pains:{signal.id}",
+                        "title": "Pain points",
+                        "kind": "summary",
+                        "items": [{"label": f"Pain {index + 1}", "value": value} for index, value in enumerate(pain_points[:3])],
+                    }
+                ]
+                if pain_points
+                else []
+            ),
+        ],
+        "actions": [
+            {"id": "qualify", "label": "Qualify to lead", "kind": "primary", "eventType": "submit", "payload": {"signalId": str(signal.id)}},
+            {"id": "dismiss", "label": "Dismiss", "kind": "secondary", "eventType": "dismiss", "payload": {"signalId": str(signal.id)}},
+            {"id": "view_source", "label": "View source", "kind": "external", "eventType": "submit", "externalUrl": signal.source_url or ""},
+        ],
+    }
+
+
+def _growth_worker_dispatch_card(
+    *,
+    invocation_id: str | None,
+    card_id: str,
+    title: str,
+    description: str,
+    worker_type: str,
+    task_id: str | None,
+) -> dict[str, Any]:
+    return {
+        "invocationId": str(invocation_id or "").strip(),
+        "cardId": card_id,
+        "type": "worker_dispatch_progress",
+        "status": "active",
+        "title": title,
+        "subtitle": "Growth worker",
+        "description": description,
+        "payload": {
+            "workerType": worker_type,
+            "taskId": str(task_id or "").strip() or None,
+        },
         "actions": [],
     }
 
@@ -5458,6 +5598,7 @@ async def _handle_run_growth_radar(
     args: dict[str, Any],
     current_user: dict[str, Any],
     scope: dict[str, Any],
+    invocation: "CapabilityInvocation | None" = None,
     **_: Any,
 ) -> dict[str, Any]:
     if not _current_user_is_superadmin(current_user):
@@ -5472,10 +5613,97 @@ async def _handle_run_growth_radar(
         db=db,
         current_user=current_user,
     )
+    task_ids = [str(item).strip() for item in (result.get("task_ids") or []) if str(item).strip()]
+    task_count = int(result.get("task_count") or len(task_ids) or 0)
+    invocation_id = str(invocation.id) if invocation else ""
     return {
         "success": True,
         "data": {"result": result},
+        "cards": [
+            _growth_worker_dispatch_card(
+                invocation_id=invocation_id,
+                card_id=f"growth-radar:{invocation_id or 'pending'}",
+                title="Demand Radar dispatched",
+                description=(
+                    str(result.get("message") or "").strip()
+                    or f"Queued {task_count} growth radar task(s) to gather fresh market evidence."
+                ),
+                worker_type="Demand Radar",
+                task_id=task_ids[0] if task_ids else None,
+            )
+        ],
         "uiActions": [_refresh("growth", "tasks"), _toast("success", str(result.get("message") or "Growth radar queued."))],
+    }
+
+
+async def _handle_run_growth_radar_search(
+    *,
+    db: AsyncSession,
+    args: dict[str, Any],
+    current_user: dict[str, Any],
+    scope: dict[str, Any],
+    invocation: "CapabilityInvocation | None" = None,
+    authorized_scope: BusinessScope | None,
+    **_: Any,
+) -> dict[str, Any]:
+    if not _current_user_is_superadmin(current_user):
+        raise CapabilityExecutionError("Ad hoc growth radar search requires superadmin access", status_code=403)
+    tenant_scope = _require_authorized_scope(authorized_scope, "run_growth_radar_search")
+    request_payload = growth_api.PlatformSearchRequest(
+        platform=str(args.get("platform") or "").strip().lower(),
+        keywords=[str(item).strip() for item in (args.get("keywords") or []) if str(item).strip()],
+        subreddits=[str(item).strip() for item in (args.get("subreddits") or []) if str(item).strip()] or None,
+        hashtags=[str(item).strip() for item in (args.get("hashtags") or []) if str(item).strip()] or None,
+        publications=[str(item).strip() for item in (args.get("publications") or []) if str(item).strip()] or None,
+        substack_publications=[
+            str(item).strip() for item in (args.get("substackPublications") or args.get("substack_publications") or []) if str(item).strip()
+        ]
+        or None,
+        linkedin_keywords=[
+            str(item).strip() for item in (args.get("linkedinKeywords") or args.get("linkedin_keywords") or []) if str(item).strip()
+        ]
+        or None,
+        lookback_window=str(args.get("lookbackWindow") or args.get("lookback_window") or "").strip() or None,
+        use_auth=bool(args.get("useAuth") or args.get("use_auth")),
+        max_results=int(args.get("maxResults") or args.get("max_results") or 10),
+        exa_max_results=int(args.get("exaMaxResults") or args.get("exa_max_results") or 0) or None,
+    )
+    queue_result = await growth_api.queue_platform_search_request(
+        request=request_payload,
+        business_profile_id=tenant_scope.business_profile_id,
+    )
+    invocation_id = str(invocation.id) if invocation else ""
+    task_ids = [str(item).strip() for item in (queue_result.get("task_ids") or []) if str(item).strip()]
+    task_count = int(queue_result.get("task_count") or len(task_ids) or 0)
+    platform = str(queue_result.get("platform") or request_payload.platform or "").replace("_", " ").strip().title()
+    keywords = ", ".join(queue_result.get("keywords") or request_payload.keywords or [])
+    return {
+        "success": True,
+        "data": {"result": queue_result},
+        "cards": [
+            _growth_worker_dispatch_card(
+                invocation_id=invocation_id,
+                card_id=f"growth-radar-search:{invocation_id or 'pending'}",
+                title="Ad hoc radar search dispatched",
+                description=(
+                    str(queue_result.get("message") or "").strip()
+                    or f"Queued {task_count} ad hoc radar task(s) for {platform or 'market'} discovery."
+                ),
+                worker_type="Demand Radar",
+                task_id=task_ids[0] if task_ids else None,
+            )
+        ],
+        "uiActions": [
+            _refresh("growth", "tasks", "signals"),
+            _toast(
+                "success",
+                str(queue_result.get("message") or "")
+                or (
+                    f"Queued ad hoc radar search for {platform or 'the market'}"
+                    + (f" ({keywords})." if keywords else ".")
+                ),
+            ),
+        ],
     }
 
 
@@ -5485,6 +5713,7 @@ async def _handle_run_growth_experiment(
     args: dict[str, Any],
     current_user: dict[str, Any],
     scope: dict[str, Any],
+    invocation: "CapabilityInvocation | None" = None,
     **_: Any,
 ) -> dict[str, Any]:
     if not _current_user_is_superadmin(current_user):
@@ -5502,9 +5731,21 @@ async def _handle_run_growth_experiment(
         db=db,
         current_user=current_user,
     )
+    invocation_id = str(invocation.id) if invocation else ""
+    task_id = str(result.get("task_id") or "").strip() or None
     return {
         "success": True,
         "data": {"result": result},
+        "cards": [
+            _growth_worker_dispatch_card(
+                invocation_id=invocation_id,
+                card_id=f"growth-experiment:{invocation_id or experiment_id}",
+                title="Experiment runner dispatched",
+                description=str(result.get("message") or "Experiment queued.").strip() or "Experiment queued.",
+                worker_type="Experiment Runner",
+                task_id=task_id,
+            )
+        ],
         "uiActions": [_refresh("growth", "tasks", "experiments"), _toast("success", str(result.get("message") or "Experiment queued."))],
     }
 
@@ -5632,11 +5873,70 @@ async def _handle_list_growth_signals(
     scope: dict[str, Any],
     args: dict[str, Any],
     authorized_scope: BusinessScope | None,
+    invocation: "CapabilityInvocation | None" = None,
     **_: Any,
 ) -> dict[str, Any]:
-    """List growth signals -- stub handler."""
-    # TODO: Wire to growth API query logic
-    return {"success": True, "data": {"signals": [], "count": 0}}
+    """List growth signals with optional search and stage filters."""
+    tenant_scope = _require_authorized_scope(authorized_scope, "list_growth_signals")
+    bp_id = tenant_scope.business_profile_id
+    source_filter = str(args.get("source") or "").strip().lower()
+    stage_filter = str(args.get("stage") or "").strip().lower()
+    query_text = str(args.get("query") or args.get("search") or "").strip()
+    include_dismissed = bool(args.get("includeDismissed") or args.get("include_dismissed"))
+    limit = min(max(int(args.get("limit") or 8), 1), 20)
+
+    stmt = select(DemandSignal).where(DemandSignal.business_profile_id == bp_id)
+    if not include_dismissed:
+        stmt = stmt.where(DemandSignal.dismissed.is_(False))
+    if source_filter:
+        stmt = stmt.where(DemandSignal.source == source_filter)
+    if stage_filter:
+        stmt = stmt.where(DemandSignal.stage == stage_filter)
+    if query_text:
+        like_pattern = f"%{query_text}%"
+        stmt = stmt.where(
+            DemandSignal.title.ilike(like_pattern)
+            | DemandSignal.content.ilike(like_pattern)
+            | DemandSignal.author.ilike(like_pattern)
+            | DemandSignal.author_company.ilike(like_pattern)
+        )
+    stmt = stmt.order_by(desc(DemandSignal.urgency_score), desc(DemandSignal.created_at)).limit(limit)
+    result = await db.execute(stmt)
+    signals = result.scalars().all()
+
+    serialized = [
+        {
+            "id": str(signal.id),
+            "title": signal.title,
+            "source": signal.source,
+            "author": signal.author,
+            "author_company": signal.author_company,
+            "stage": signal.stage,
+            "urgency_score": signal.urgency_score,
+            "sentiment": signal.sentiment,
+            "posted_ago": signal.posted_ago,
+            "dismissed": bool(signal.dismissed),
+        }
+        for signal in signals
+    ]
+    invocation_id = str(invocation.id) if invocation else ""
+    cards = [
+        _growth_signal_summary_card(
+            signal,
+            invocation_id=invocation_id,
+            description=(
+                (str(signal.content or "")[:180] + "...")
+                if signal.content and len(str(signal.content or "")) > 180
+                else str(signal.content or "").strip() or None
+            ),
+        )
+        for signal in signals
+    ]
+    return {
+        "success": True,
+        "data": {"signals": serialized, "count": len(signals)},
+        "cards": cards,
+    }
 
 
 async def _handle_get_growth_signal(
@@ -5644,14 +5944,45 @@ async def _handle_get_growth_signal(
     db: AsyncSession,
     args: dict[str, Any],
     authorized_scope: BusinessScope | None,
+    invocation: "CapabilityInvocation | None" = None,
     **_: Any,
 ) -> dict[str, Any]:
-    """Fetch a single growth signal -- stub handler."""
-    signal_id = str(args.get("signalId") or "").strip()
-    if not signal_id:
-        raise CapabilityExecutionError("signalId is required", status_code=422)
-    # TODO: Wire to growth API query logic
-    return {"success": True, "data": {"signal": {}}}
+    signal = await _get_growth_signal_in_scope(
+        db=db,
+        signal_id=args.get("signalId"),
+        authorized_scope=authorized_scope,
+    )
+    payload = {
+        "id": str(signal.id),
+        "title": signal.title,
+        "content": signal.content,
+        "source": signal.source,
+        "source_url": signal.source_url,
+        "author": signal.author,
+        "author_company": signal.author_company,
+        "author_title": signal.author_title,
+        "author_profile_url": signal.author_profile_url,
+        "pain_points": list(signal.pain_points or []),
+        "sentiment": signal.sentiment,
+        "urgency_score": signal.urgency_score,
+        "posted_ago": signal.posted_ago,
+        "stage": signal.stage,
+        "dismissed": bool(signal.dismissed),
+        "dismissed_reason": signal.dismissed_reason,
+        "lead_id": str(signal.lead_id) if signal.lead_id else None,
+        "updated_at": signal.updated_at.isoformat() if signal.updated_at else None,
+    }
+    return {
+        "success": True,
+        "data": {"signal": payload},
+        "cards": [
+            _growth_signal_summary_card(
+                signal,
+                invocation_id=str(invocation.id) if invocation else "",
+                description=str(signal.content or "").strip() or None,
+            )
+        ],
+    }
 
 
 async def _handle_list_growth_leads(
@@ -5660,11 +5991,66 @@ async def _handle_list_growth_leads(
     scope: dict[str, Any],
     args: dict[str, Any],
     authorized_scope: BusinessScope | None,
+    invocation: "CapabilityInvocation | None" = None,
     **_: Any,
 ) -> dict[str, Any]:
-    """List growth leads -- stub handler."""
-    # TODO: Wire to growth API query logic
-    return {"success": True, "data": {"leads": [], "count": 0}}
+    """List growth leads with optional stage and text filters."""
+    tenant_scope = _require_authorized_scope(authorized_scope, "list_growth_leads")
+    bp_id = tenant_scope.business_profile_id
+    stage_filter = str(args.get("stage") or "").strip().lower()
+    enrichment_filter = str(args.get("enrichmentStatus") or args.get("enrichment_status") or "").strip().lower()
+    query_text = str(args.get("query") or args.get("search") or "").strip()
+    limit = min(max(int(args.get("limit") or 8), 1), 20)
+
+    stmt = select(GrowthLead).where(GrowthLead.business_profile_id == bp_id)
+    if stage_filter:
+        stmt = stmt.where(GrowthLead.stage == stage_filter)
+    if enrichment_filter:
+        stmt = stmt.where(GrowthLead.enrichment_status == enrichment_filter)
+    if query_text:
+        like_pattern = f"%{query_text}%"
+        stmt = stmt.where(
+            GrowthLead.name.ilike(like_pattern)
+            | GrowthLead.email.ilike(like_pattern)
+            | GrowthLead.company_name.ilike(like_pattern)
+            | GrowthLead.job_title.ilike(like_pattern)
+        )
+    stmt = stmt.order_by(desc(GrowthLead.updated_at), desc(GrowthLead.created_at)).limit(limit)
+    result = await db.execute(stmt)
+    leads = result.scalars().all()
+
+    serialized = [
+        {
+            "id": str(lead.id),
+            "name": lead.name,
+            "email": lead.email,
+            "company_name": lead.company_name,
+            "job_title": lead.job_title,
+            "stage": lead.stage,
+            "enrichment_status": lead.enrichment_status,
+            "next_action": lead.next_action,
+            "next_action_at": lead.next_action_at.isoformat() if lead.next_action_at else None,
+            "last_contacted_at": lead.last_contacted_at.isoformat() if lead.last_contacted_at else None,
+            "tags": list(lead.tags or []),
+        }
+        for lead in leads
+    ]
+    cards = [
+        _growth_lead_summary_card(
+            lead,
+            description=(
+                f"Next action: {lead.next_action}"
+                if str(lead.next_action or "").strip()
+                else "Lead summary"
+            ),
+        )
+        for lead in leads
+    ]
+    return {
+        "success": True,
+        "data": {"leads": serialized, "count": len(leads)},
+        "cards": cards,
+    }
 
 
 async def _handle_get_growth_lead(
@@ -7023,6 +7409,7 @@ CAPABILITY_HANDLERS: dict[str, CapabilityHandler] = {
     "set_scope": _handle_set_scope,
     "execute_action_proposal": _handle_execute_action_proposal,
     "run_growth_radar": _handle_run_growth_radar,
+    "run_growth_radar_search": _handle_run_growth_radar_search,
     "run_growth_experiment": _handle_run_growth_experiment,
     "mark_notification_read": _handle_mark_notification_read,
     "open_notification": _handle_open_notification,

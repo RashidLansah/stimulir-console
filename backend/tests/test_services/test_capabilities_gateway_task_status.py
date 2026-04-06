@@ -9,7 +9,7 @@ import types
 import pytest
 
 from app.models.engineering_ops import LinearIssue
-from app.models.growth import GrowthLead
+from app.models.growth import DemandSignal, GrowthLead
 from app.models.task import Task, TaskStatus
 
 
@@ -69,6 +69,28 @@ def _make_growth_lead() -> GrowthLead:
     lead.created_at = datetime.utcnow()
     lead.updated_at = datetime.utcnow()
     return lead
+
+
+def _make_growth_signal() -> DemandSignal:
+    signal = DemandSignal(
+        id=uuid4(),
+        business_profile_id=uuid4(),
+        title="Fintech CFOs complain about broken close tooling",
+        content="Multiple operators are asking for better month-end close workflows.",
+        source="reddit",
+        author="Taylor",
+        author_company="Acme Corp",
+        author_title="Finance Lead",
+        pain_points=["manual close", "reporting lag"],
+        sentiment="negative",
+        urgency_score=0.81,
+        posted_ago="2d ago",
+        stage="new",
+        dismissed=False,
+    )
+    signal.created_at = datetime.utcnow()
+    signal.updated_at = datetime.utcnow()
+    return signal
 
 
 @pytest.mark.asyncio
@@ -257,6 +279,130 @@ def test_result_has_pending_cards_treats_awaiting_external_as_pending():
             ]
         }
     ) is True
+
+
+def test_normalize_capability_key_handles_growth_aliases():
+    assert cg.normalize_capability_key("list signals") == "list_growth_signals"
+    assert cg.normalize_capability_key("search-signals") == "search_growth_signals"
+    assert cg.normalize_capability_key("qualify_signal") == "qualify_growth_signal"
+    assert cg.normalize_capability_key("dispatch growth radar") == "run_growth_radar"
+    assert cg.normalize_capability_key("search growth radar") == "run_growth_radar_search"
+
+
+@pytest.mark.asyncio
+async def test_handle_list_growth_signals_returns_cards():
+    signal = _make_growth_signal()
+
+    class _Result:
+        def scalars(self):
+            return self
+
+        def all(self):
+            return [signal]
+
+    db = AsyncMock()
+    db.execute.return_value = _Result()
+
+    result = await cg._handle_list_growth_signals(
+        db=db,
+        scope={"businessProfileId": str(signal.business_profile_id)},
+        args={"query": "fintech CFO", "limit": 5},
+        authorized_scope=SimpleNamespace(business_profile_id=signal.business_profile_id),
+        invocation=SimpleNamespace(id=uuid4()),
+    )
+
+    assert result["success"] is True
+    assert result["data"]["count"] == 1
+    assert result["cards"][0]["type"] == "growth_signal_result"
+    assert result["cards"][0]["payload"]["signalId"] == str(signal.id)
+
+
+@pytest.mark.asyncio
+async def test_handle_list_growth_leads_returns_cards():
+    lead = _make_growth_lead()
+
+    class _Result:
+        def scalars(self):
+            return self
+
+        def all(self):
+            return [lead]
+
+    db = AsyncMock()
+    db.execute.return_value = _Result()
+
+    result = await cg._handle_list_growth_leads(
+        db=db,
+        scope={"businessProfileId": str(lead.business_profile_id)},
+        args={"search": "Taylor", "limit": 5},
+        authorized_scope=SimpleNamespace(business_profile_id=lead.business_profile_id),
+        invocation=SimpleNamespace(id=uuid4()),
+    )
+
+    assert result["success"] is True
+    assert result["data"]["count"] == 1
+    assert result["cards"][0]["type"] == "growth_lead_summary"
+    assert result["cards"][0]["payload"]["leadId"] == str(lead.id)
+
+
+@pytest.mark.asyncio
+async def test_handle_run_growth_radar_returns_worker_dispatch_card(monkeypatch):
+    business_profile_id = uuid4()
+    run_mock = AsyncMock(
+        return_value={
+            "success": True,
+            "message": "Created 2 radar scan tasks",
+            "task_count": 2,
+            "task_ids": [str(uuid4()), str(uuid4())],
+            "worker_started": True,
+        }
+    )
+    monkeypatch.setattr(cg.growth_api, "run_demand_radar", run_mock)
+
+    result = await cg._handle_run_growth_radar(
+        db=AsyncMock(),
+        args={"platforms": ["reddit"]},
+        current_user={"id": str(uuid4()), "is_superadmin": True},
+        scope={"businessProfileId": str(business_profile_id)},
+        invocation=SimpleNamespace(id=uuid4()),
+    )
+
+    assert result["success"] is True
+    assert result["cards"][0]["type"] == "worker_dispatch_progress"
+    assert result["cards"][0]["payload"]["workerType"] == "Demand Radar"
+    run_mock.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_handle_run_growth_radar_search_returns_worker_dispatch_card(monkeypatch):
+    business_profile_id = uuid4()
+    run_mock = AsyncMock(
+        return_value={
+            "success": True,
+            "platform": "reddit",
+            "keywords": ["close process"],
+            "task_count": 1,
+            "task_ids": [str(uuid4())],
+            "worker_started": True,
+            "message": "Queued ad hoc reddit radar search for close process.",
+        }
+    )
+    monkeypatch.setattr(cg.growth_api, "queue_platform_search_request", run_mock)
+
+    result = await cg._handle_run_growth_radar_search(
+        db=AsyncMock(),
+        args={"platform": "reddit", "keywords": ["close process"], "subreddits": ["accounting"]},
+        current_user={"id": str(uuid4()), "is_superadmin": True},
+        scope={"businessProfileId": str(business_profile_id)},
+        authorized_scope=SimpleNamespace(business_profile_id=business_profile_id),
+        invocation=SimpleNamespace(id=uuid4()),
+    )
+
+    assert result["success"] is True
+    assert result["data"]["result"]["task_count"] == 1
+    assert result["cards"][0]["type"] == "worker_dispatch_progress"
+    assert result["cards"][0]["payload"]["workerType"] == "Demand Radar"
+    run_mock.assert_awaited_once()
 
 
 def test_get_capability_definition_normalizes_common_engineering_integration_typo():

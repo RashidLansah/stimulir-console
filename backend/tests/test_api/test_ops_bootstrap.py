@@ -97,3 +97,54 @@ def test_ops_bootstrap_falls_back_when_cached_profile_scope_is_stale():
     assert body["profiles"][0]["id"] == profile_id
     assert body["task_page"]["total"] == 0
     assert body["task_page"]["items"] == []
+
+
+def test_build_empty_state_prompts_returns_seven_domain_examples_for_active_profiles():
+    prompts = ops._build_empty_state_prompts(
+        ops_domain="engineering",
+        profiles=[
+            {
+                "id": "11111111-1111-1111-1111-111111111111",
+                "metadata": {"onboarding_status": "ready"},
+                "integrations": [{"status": "active"}],
+            }
+        ],
+        active_profile_id=uuid4(),
+    )
+
+    labels = [prompt.label for prompt in prompts]
+
+    assert len(prompts) == 7
+    assert labels == [
+        "PR review queue",
+        "Deploy status",
+        "Engineering overview",
+        "Integration status",
+        "Task status",
+        "Sync Linear",
+        "Review blockers",
+    ]
+
+
+def test_build_empty_state_prompts_disambiguates_finance_chase_examples():
+    prompts = ops._build_empty_state_prompts(
+        ops_domain="finance",
+        profiles=[
+            {
+                "id": "11111111-1111-1111-1111-111111111111",
+                "metadata": {"onboarding_status": "ready"},
+                "integrations": [{"status": "active"}],
+            }
+        ],
+        active_profile_id=uuid4(),
+    )
+
+    labels = [prompt.label for prompt in prompts]
+    prompts_by_label = {prompt.label: prompt.prompt for prompt in prompts}
+
+    assert "Unpaid invoices" in labels
+    assert "Missing receipts" in labels
+    assert "Cash position" in labels
+    assert "Bank reconciliation" in labels
+    assert prompts_by_label["Unpaid invoices"] == "Which customer invoices are still unpaid, and which ones should I chase first?"
+    assert prompts_by_label["Missing receipts"] == "Which business expenses are still missing receipts or invoices, and who do I need to chase?"

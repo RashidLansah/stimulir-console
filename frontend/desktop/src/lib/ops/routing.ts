@@ -41,10 +41,14 @@ export function getOpsBasePath(domain: OnboardingOpsDomain): string {
   return `/ops/${domain}`;
 }
 
-export function getOpsChatPath(domain: OnboardingOpsDomain, options?: { sessionId?: string | null; monthKey?: string | null }): string {
+export function getOpsChatPath(
+  domain: OnboardingOpsDomain,
+  options?: { sessionId?: string | null; monthKey?: string | null; freshToken?: string | null },
+): string {
   const params = new URLSearchParams();
   if (options?.sessionId) params.set('session', options.sessionId);
   if (options?.monthKey) params.set('month', options.monthKey);
+  if (options?.freshToken) params.set('fresh', options.freshToken);
   const search = params.toString();
   return `${getOpsBasePath(domain)}/chat${search ? `?${search}` : ''}`;
 }

@@ -145,6 +145,26 @@ DEFAULT_EMPTY_STATE_PROMPTS: dict[str, list[dict[str, str]]] = {
             "label": "Outstanding items",
             "prompt": "Show the outstanding items for this month and tell me what needs attention first.",
         },
+        {
+            "key": "unpaid-customer-invoices",
+            "label": "Unpaid invoices",
+            "prompt": "Which customer invoices are still unpaid, and which ones should I chase first?",
+        },
+        {
+            "key": "missing-business-receipts",
+            "label": "Missing receipts",
+            "prompt": "Which business expenses are still missing receipts or invoices, and who do I need to chase?",
+        },
+        {
+            "key": "cash-position",
+            "label": "Cash position",
+            "prompt": "What's our cash position this month, and how much runway do we have at the current burn?",
+        },
+        {
+            "key": "bank-reconciliation",
+            "label": "Bank reconciliation",
+            "prompt": "Show me the unmatched bank transactions for this month and tell me what I can reconcile next.",
+        },
     ],
     "growth": [
         {
@@ -162,6 +182,26 @@ DEFAULT_EMPTY_STATE_PROMPTS: dict[str, list[dict[str, str]]] = {
             "label": "Find prospects",
             "prompt": "Find me high-urgency signals that look like buying intent — prioritize the ones with company names.",
         },
+        {
+            "key": "run-radar-search",
+            "label": "Run radar search",
+            "prompt": "Run an ad hoc radar search for fresh demand signals on Reddit and LinkedIn for month-end close automation pain over the last 7 days.",
+        },
+        {
+            "key": "market-simulation",
+            "label": "Market simulation",
+            "prompt": "Model the opportunity for finance teams struggling with month-end close and recommend the strongest growth angle to test next.",
+        },
+        {
+            "key": "qualify-top-signals",
+            "label": "Qualify top signals",
+            "prompt": "Take the strongest recent demand signals and tell me which ones are worth qualifying into leads first.",
+        },
+        {
+            "key": "experiment-status",
+            "label": "Experiment status",
+            "prompt": "Show me which growth experiments are running, winning, or should be stopped.",
+        },
     ],
     "engineering": [
         {
@@ -178,6 +218,26 @@ DEFAULT_EMPTY_STATE_PROMPTS: dict[str, list[dict[str, str]]] = {
             "key": "engineering-overview",
             "label": "Engineering overview",
             "prompt": "Give me a quick overview of engineering activity — open PRs and the current Linear backlog.",
+        },
+        {
+            "key": "integration-status",
+            "label": "Integration status",
+            "prompt": "What engineering integrations are connected right now, and is Linear set up correctly for this workspace?",
+        },
+        {
+            "key": "task-status",
+            "label": "Task status",
+            "prompt": "Show me the current engineering task status and call out anything blocked, failing, or waiting on review.",
+        },
+        {
+            "key": "sync-linear",
+            "label": "Sync Linear",
+            "prompt": "Refresh the Linear backlog for this workspace and tell me what changed.",
+        },
+        {
+            "key": "review-blockers",
+            "label": "Review blockers",
+            "prompt": "Show me pull requests or engineering tasks that are blocked on review, failing checks, or missing owners.",
         },
     ],
 }
@@ -243,7 +303,7 @@ def _build_empty_state_prompts(
             None,
         )
 
-    prompt_defs = defaults[:3]
+    prompt_defs = defaults[:7]
     if active_profile and _profile_is_setup_draft(active_profile):
         prompt_defs = [
             {
@@ -260,10 +320,10 @@ def _build_empty_state_prompts(
         ]
     elif active_profile and not _profile_has_active_integrations(active_profile):
         onboarding = ONBOARDING_EMPTY_STATE_PROMPTS.get(ops_domain, ONBOARDING_EMPTY_STATE_PROMPTS["finance"])
-        prompt_defs = [onboarding, *defaults[:2]]
+        prompt_defs = [onboarding, *defaults[:6]]
 
     prompts: List[OpsEmptyStatePromptOut] = []
-    for item in prompt_defs[:3]:
+    for item in prompt_defs[:7]:
         prompts.append(
             OpsEmptyStatePromptOut(
                 key=str(item.get("key") or "").strip() or "suggested-prompt",

@@ -72,6 +72,146 @@ class LaneDecision:
     policy: RuntimePolicy | None = None
 
 
+def _growth_status_update_payload(
+    capability_key: str,
+    *,
+    phase: str,
+    args: dict[str, Any] | None = None,
+    result: dict[str, Any] | None = None,
+    error: str | None = None,
+) -> dict[str, Any] | None:
+    safe_key = str(capability_key or "").strip()
+    safe_phase = str(phase or "").strip().lower()
+    safe_args = args or {}
+    safe_result = result or {}
+    safe_result_data = safe_result.get("data", {}) if isinstance(safe_result.get("data"), dict) else {}
+
+    def _payload(
+        label: str,
+        detail: str,
+        *,
+        status_family: str,
+        phase_name: str,
+        worker_type: str | None = None,
+        task_id: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "label": label,
+            "detail": detail,
+            "status_family": status_family,
+            "phase": phase_name,
+            "capability_key": safe_key,
+        }
+        if worker_type:
+            payload["worker_type"] = worker_type
+        if task_id:
+            payload["task_id"] = task_id
+        return payload
+
+    if safe_phase == "start":
+        if safe_key == "search_growth_signals":
+            query = str(safe_args.get("query") or "").strip()
+            return _payload(
+                "Signal Analyst",
+                f'Searching live demand signals for "{query}"' if query else "Scanning live demand signals",
+                status_family="analysis",
+                phase_name="running",
+            )
+        if safe_key == "list_growth_signals":
+            return _payload("Signal Analyst", "Reviewing the recent demand-signal queue", status_family="analysis", phase_name="running")
+        if safe_key == "get_growth_signal":
+            return _payload("Signal Analyst", "Inspecting the selected growth signal", status_family="analysis", phase_name="running")
+        if safe_key == "list_growth_leads":
+            return _payload("Pipeline Operator", "Reviewing the current lead pipeline", status_family="pipeline", phase_name="running")
+        if safe_key == "get_growth_lead":
+            return _payload("Pipeline Operator", "Inspecting the selected lead", status_family="pipeline", phase_name="running")
+        if safe_key == "qualify_growth_signal":
+            return _payload("Pipeline Operator", "Promoting the signal into the lead pipeline", status_family="pipeline", phase_name="running")
+        if safe_key == "dismiss_growth_signal":
+            return _payload("Signal Analyst", "Clearing the signal from active review", status_family="analysis", phase_name="running")
+        if safe_key in {"run_growth_radar", "run_growth_radar_search"}:
+            return _payload(
+                "Market Simulator",
+                "Dispatching Demand Radar for fresh market evidence",
+                status_family="worker",
+                phase_name="queued",
+                worker_type="Demand Radar",
+            )
+        if safe_key == "run_growth_experiment":
+            return _payload(
+                "Experiment Runner",
+                "Dispatching the experiment worker",
+                status_family="worker",
+                phase_name="queued",
+                worker_type="Experiment Runner",
+            )
+        return None
+
+    if safe_phase == "result":
+        if safe_key in {"search_growth_signals", "list_growth_signals"}:
+            count = int(safe_result_data.get("count") or 0)
+            return _payload("Evidence ready", f"Found {count} signal(s) to review", status_family="analysis", phase_name="completed")
+        if safe_key == "list_growth_leads":
+            count = int(safe_result_data.get("count") or 0)
+            return _payload("Pipeline ready", f"Found {count} lead(s) in the current pipeline", status_family="pipeline", phase_name="completed")
+        if safe_key == "get_growth_signal":
+            return _payload("Evidence ready", "Loaded the signal details", status_family="analysis", phase_name="completed")
+        if safe_key == "get_growth_lead":
+            return _payload("Pipeline ready", "Loaded the lead details", status_family="pipeline", phase_name="completed")
+        if safe_key == "qualify_growth_signal":
+            lead = safe_result_data.get("lead") or {}
+            lead_name = str(lead.get("name") or lead.get("company") or "the lead").strip()
+            return _payload("Lead created", f"Qualified the signal and created {lead_name}", status_family="pipeline", phase_name="completed")
+        if safe_key == "dismiss_growth_signal":
+            return _payload("Signal dismissed", "Removed the signal from the active queue", status_family="analysis", phase_name="completed")
+        if safe_key in {"run_growth_radar", "run_growth_radar_search", "run_growth_experiment"}:
+            worker_result = safe_result_data.get("result") or {}
+            worker_message = str(worker_result.get("message") or "").strip()
+            default_message = "Growth worker queued successfully"
+            task_id = (
+                str(worker_result.get("task_id") or "").strip()
+                or next(
+                    (
+                        str(item).strip()
+                        for item in (worker_result.get("task_ids") or [])
+                        if str(item).strip()
+                    ),
+                    "",
+                )
+                or None
+            )
+            worker_type = "Experiment Runner" if safe_key == "run_growth_experiment" else "Demand Radar"
+            return _payload(
+                "Worker queued",
+                worker_message or default_message,
+                status_family="worker",
+                phase_name="queued",
+                worker_type=worker_type,
+                task_id=task_id,
+            )
+        return None
+
+    if safe_phase == "error":
+        if safe_key in {"run_growth_radar", "run_growth_radar_search", "run_growth_experiment"}:
+            return _payload(
+                "Worker dispatch failed",
+                str(error or "Growth worker execution failed").strip(),
+                status_family="error",
+                phase_name="failed",
+                worker_type="Experiment Runner" if safe_key == "run_growth_experiment" else "Demand Radar",
+            )
+        if safe_key.startswith("list_growth_") or safe_key.startswith("get_growth_") or safe_key.endswith("_growth_signal"):
+            return _payload(
+                "Growth capability failed",
+                str(error or "Growth capability execution failed").strip(),
+                status_family="error",
+                phase_name="failed",
+            )
+        return None
+
+    return None
+
+
 # ---------------------------------------------------------------------------
 # StreamChunker — splits a linear token stream into typed prose/widget chunks
 # ---------------------------------------------------------------------------
@@ -507,6 +647,96 @@ class WorkspaceToolRuntimeOrchestrator:
                 raise ToolRuntimeValidationError(f"tool_intents[{idx}] must be an object")
             intents.append(normalize_tool_intent(item, index=idx))
         return intents
+
+    @staticmethod
+    def _find_balanced_json_object_end(text: str, start_index: int) -> int | None:
+        if start_index < 0 or start_index >= len(text) or text[start_index] != "{":
+            return None
+
+        depth = 0
+        in_string = False
+        escape = False
+
+        for idx in range(start_index, len(text)):
+            char = text[idx]
+
+            if in_string:
+                if escape:
+                    escape = False
+                    continue
+                if char == "\\":
+                    escape = True
+                    continue
+                if char == '"':
+                    in_string = False
+                continue
+
+            if char == '"':
+                in_string = True
+                continue
+            if char == "{":
+                depth += 1
+                continue
+            if char == "}":
+                depth -= 1
+                if depth == 0:
+                    return idx + 1
+
+        return None
+
+    def _extract_stream_tool_intent_block(
+        self,
+        text: str,
+    ) -> tuple[list[dict[str, Any]], tuple[int, int] | None]:
+        if not text or '"tool_intents"' not in text:
+            return [], None
+
+        def _canonicalize_intent(raw_intent: dict[str, Any]) -> dict[str, Any] | None:
+            tool_name = str(
+                raw_intent.get("tool")
+                or raw_intent.get("tool_name")
+                or raw_intent.get("toolName")
+                or raw_intent.get("name")
+                or ""
+            ).strip()
+            if not tool_name:
+                return None
+            canonical_intent = dict(raw_intent)
+            canonical_intent["tool"] = tool_name
+            if canonical_intent.get("args") is None and isinstance(canonical_intent.get("arguments"), dict):
+                canonical_intent["args"] = canonical_intent.get("arguments")
+            return canonical_intent
+
+        for idx, char in enumerate(text):
+            if char != "{":
+                continue
+
+            end_index = self._find_balanced_json_object_end(text, idx)
+            if end_index is None:
+                continue
+
+            candidate = text[idx:end_index]
+            if '"tool_intents"' not in candidate:
+                continue
+
+            try:
+                parsed = json.loads(candidate)
+            except json.JSONDecodeError:
+                continue
+
+            raw_intents = parsed.get("tool_intents") if isinstance(parsed, dict) else None
+            if isinstance(raw_intents, list):
+                normalized_intents = [
+                    canonical
+                    for intent in raw_intents
+                    if isinstance(intent, dict)
+                    for canonical in [_canonicalize_intent(intent)]
+                    if canonical
+                ]
+                if normalized_intents:
+                    return normalized_intents, (idx, end_index)
+
+        return [], None
 
     def _auto_mode_requires_sandbox(
         self,
@@ -1184,28 +1414,21 @@ class WorkspaceToolRuntimeOrchestrator:
             # Parse tool_intents from the text response (JSON block in model output)
             tool_calls: List[Dict[str, Any]] = []
             if text_content:
-                try:
-                    import re as _re
-                    from app.services.capabilities_gateway import normalize_capability_key
-                    # Look for {"tool_intents": [...]} in the text
-                    json_match = _re.search(r'\{[^{}]*"tool_intents"\s*:\s*\[.*?\]\s*\}', text_content, _re.DOTALL)
-                    if json_match:
-                        parsed = json.loads(json_match.group())
-                        raw_intents = parsed.get("tool_intents") or []
-                        for idx, intent in enumerate(raw_intents):
-                            if isinstance(intent, dict) and intent.get("tool"):
-                                raw_tool_name = str(intent["tool"]).strip()
-                                tool_calls.append({
-                                    "id": f"call_{tool_turn_count}_{idx}",
-                                    "name": normalize_capability_key(raw_tool_name) or raw_tool_name,
-                                    "arguments": intent.get("args") or {},
-                                })
-                        # Strip the JSON block from visible text if tools were found
-                        if tool_calls:
-                            text_content = text_content[:json_match.start()] + text_content[json_match.end():]
-                            text_content = text_content.strip()
-                except (json.JSONDecodeError, ValueError):
-                    pass  # No valid tool_intents — treat as prose response
+                from app.services.capabilities_gateway import normalize_capability_key
+
+                raw_intents, intent_span = self._extract_stream_tool_intent_block(text_content)
+                for idx, intent in enumerate(raw_intents):
+                    raw_tool_name = str(intent["tool"]).strip()
+                    tool_calls.append({
+                        "id": f"call_{tool_turn_count}_{idx}",
+                        "name": normalize_capability_key(raw_tool_name) or raw_tool_name,
+                        "arguments": intent.get("args") or {},
+                    })
+
+                if tool_calls and intent_span:
+                    start_index, end_index = intent_span
+                    text_content = text_content[:start_index] + text_content[end_index:]
+                    text_content = text_content.strip()
 
             # Emit any text content the model produced
             if text_content:
@@ -1266,6 +1489,15 @@ class WorkspaceToolRuntimeOrchestrator:
                 call_id = tc["id"]
                 call_args = tc["arguments"]
                 total_tool_actions += 1
+
+                if domain.strip().lower() == "growth":
+                    growth_start_status = _growth_status_update_payload(
+                        capability_key,
+                        phase="start",
+                        args=call_args,
+                    )
+                    if growth_start_status:
+                        yield self._sse({"type": "status_update", **growth_start_status})
 
                 yield self._sse({
                     "type": "tool_start",
@@ -1348,6 +1580,14 @@ class WorkspaceToolRuntimeOrchestrator:
                         "success": tool_success,
                         "turn": tool_turn_count,
                     })
+                    if domain.strip().lower() == "growth":
+                        growth_result_status = _growth_status_update_payload(
+                            capability_key,
+                            phase="result",
+                            result=result if isinstance(result, dict) else None,
+                        )
+                        if growth_result_status:
+                            yield self._sse({"type": "status_update", **growth_result_status})
 
                 except CapabilityExecutionError as exc:
                     tool_result_content = json.dumps({
@@ -1363,6 +1603,14 @@ class WorkspaceToolRuntimeOrchestrator:
                         "error": exc.message if hasattr(exc, "message") else str(exc),
                         "turn": tool_turn_count,
                     })
+                    if domain.strip().lower() == "growth":
+                        growth_error_status = _growth_status_update_payload(
+                            capability_key,
+                            phase="error",
+                            error=exc.message if hasattr(exc, "message") else str(exc),
+                        )
+                        if growth_error_status:
+                            yield self._sse({"type": "status_update", **growth_error_status})
                 except Exception as exc:
                     logger.exception(
                         "Tool execution failed for %s on turn %d",
@@ -1382,6 +1630,14 @@ class WorkspaceToolRuntimeOrchestrator:
                         "error": str(exc) or "Tool execution failed",
                         "turn": tool_turn_count,
                     })
+                    if domain.strip().lower() == "growth":
+                        growth_error_status = _growth_status_update_payload(
+                            capability_key,
+                            phase="error",
+                            error=str(exc) or "Tool execution failed",
+                        )
+                        if growth_error_status:
+                            yield self._sse({"type": "status_update", **growth_error_status})
 
                 # Append tool result to conversation for the next LLM turn
                 # Truncate very large results to stay within token budget
@@ -1699,16 +1955,8 @@ class WorkspaceToolRuntimeOrchestrator:
             # for runtimes that do not run a full multi-turn tool loop.
             if content_emitted and streamed_text_accumulated:
                 try:
-                    import re as _re
-                    _intent_match = _re.search(
-                        r'\{[^{}]*"tool_intents"\s*:\s*\[.*?\]\s*\}',
-                        streamed_text_accumulated,
-                        _re.DOTALL,
-                    )
-                    if _intent_match:
-                        _parsed = json.loads(_intent_match.group())
-                        _intents = _parsed.get("tool_intents") or []
-                        if _intents:
+                    _intents, _intent_span = self._extract_stream_tool_intent_block(streamed_text_accumulated)
+                    if _intents:
                             if not _skill_activation_emitted:
                                 _skill_activated_event = _build_skill_event("skill_activated")
                                 if _skill_activated_event:
@@ -1753,13 +2001,33 @@ class WorkspaceToolRuntimeOrchestrator:
                                     pass
 
                             for _intent in _intents:
-                                if not isinstance(_intent, dict) or not _intent.get("tool"):
+                                if not isinstance(_intent, dict):
                                     continue
-                                _raw_key = str(_intent["tool"]).strip()
+                                _raw_key = str(
+                                    _intent.get("tool")
+                                    or _intent.get("tool_name")
+                                    or _intent.get("toolName")
+                                    or _intent.get("name")
+                                    or ""
+                                ).strip()
+                                if not _raw_key:
+                                    continue
                                 _key = normalize_capability_key(_raw_key) or _raw_key
-                                _args = _intent.get("args") or {}
+                                _args = _intent.get("args")
+                                if _args is None and isinstance(_intent.get("arguments"), dict):
+                                    _args = _intent.get("arguments")
+                                _args = _args or {}
                                 try:
                                     _defn = get_capability_definition(_key)
+
+                                    if domain.strip().lower() == "growth":
+                                        _growth_start_status = _growth_status_update_payload(
+                                            _key,
+                                            phase="start",
+                                            args=_args if isinstance(_args, dict) else None,
+                                        )
+                                        if _growth_start_status:
+                                            yield self._sse({"type": "status_update", **_growth_start_status})
 
                                     yield self._sse({
                                         "type": "tool_call_start",
@@ -1809,6 +2077,14 @@ class WorkspaceToolRuntimeOrchestrator:
                                         "result": _result_with_cards,
                                         "success": bool(_result.get("success")) if isinstance(_result, dict) else True,
                                     })
+                                    if domain.strip().lower() == "growth":
+                                        _growth_result_status = _growth_status_update_payload(
+                                            _key,
+                                            phase="result",
+                                            result=_result if isinstance(_result, dict) else None,
+                                        )
+                                        if _growth_result_status:
+                                            yield self._sse({"type": "status_update", **_growth_result_status})
 
                                 except CapabilityExecutionError as _exc:
                                     yield self._sse({
@@ -1816,6 +2092,14 @@ class WorkspaceToolRuntimeOrchestrator:
                                         "tool_name": _key,
                                         "error": _exc.message if hasattr(_exc, "message") else str(_exc),
                                     })
+                                    if domain.strip().lower() == "growth":
+                                        _growth_error_status = _growth_status_update_payload(
+                                            _key,
+                                            phase="error",
+                                            error=_exc.message if hasattr(_exc, "message") else str(_exc),
+                                        )
+                                        if _growth_error_status:
+                                            yield self._sse({"type": "status_update", **_growth_error_status})
                                 except Exception as _exc:
                                     logger.error("Post-stream action failed for %s: %s", _key, _exc, exc_info=True)
                                     yield self._sse({
@@ -1824,7 +2108,15 @@ class WorkspaceToolRuntimeOrchestrator:
                                         "tool_call_id": f"post_stream_{_key}",
                                         "error": f"Action failed: {_exc}",
                                     })
-                except (json.JSONDecodeError, ValueError):
+                                    if domain.strip().lower() == "growth":
+                                        _growth_error_status = _growth_status_update_payload(
+                                            _key,
+                                            phase="error",
+                                            error=str(_exc),
+                                        )
+                                        if _growth_error_status:
+                                            yield self._sse({"type": "status_update", **_growth_error_status})
+                except ValueError:
                     pass  # No valid tool_intents in response — normal prose
 
             if _active_skill_id and not _skill_activation_emitted:
@@ -2422,17 +2714,8 @@ class WorkspaceToolRuntimeOrchestrator:
             # capabilities here so the chat can still surface live tool results.
             if streamed_text_accumulated:
                 try:
-                    import re as _re
-
-                    _intent_match = _re.search(
-                        r'\{[^{}]*"tool_intents"\s*:\s*\[.*?\]\s*\}',
-                        streamed_text_accumulated,
-                        _re.DOTALL,
-                    )
-                    if _intent_match:
-                        _parsed = json.loads(_intent_match.group())
-                        _intents = _parsed.get("tool_intents") or []
-                        if _intents:
+                    _intents, _intent_span = self._extract_stream_tool_intent_block(streamed_text_accumulated)
+                    if _intents:
                             if not _skill_activation_emitted:
                                 _skill_activated_event = _build_skill_event("skill_activated")
                                 if _skill_activated_event:
@@ -2479,11 +2762,22 @@ class WorkspaceToolRuntimeOrchestrator:
                                     pass
 
                             for _intent in _intents:
-                                if not isinstance(_intent, dict) or not _intent.get("tool"):
+                                if not isinstance(_intent, dict):
                                     continue
-                                _raw_key = str(_intent["tool"]).strip()
+                                _raw_key = str(
+                                    _intent.get("tool")
+                                    or _intent.get("tool_name")
+                                    or _intent.get("toolName")
+                                    or _intent.get("name")
+                                    or ""
+                                ).strip()
+                                if not _raw_key:
+                                    continue
                                 _key = normalize_capability_key(_raw_key) or _raw_key
-                                _args = _intent.get("args") or {}
+                                _args = _intent.get("args")
+                                if _args is None and isinstance(_intent.get("arguments"), dict):
+                                    _args = _intent.get("arguments")
+                                _args = _args or {}
                                 try:
                                     get_capability_definition(_key)
                                     runtime_tool_action_count += 1
@@ -2555,7 +2849,7 @@ class WorkspaceToolRuntimeOrchestrator:
                                             "error": f"Action failed: {_exc}",
                                         }
                                     )
-                except (json.JSONDecodeError, ValueError):
+                except ValueError:
                     pass
 
             run_duration_seconds = max(time.monotonic() - run_started_at, 0.0)

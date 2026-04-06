@@ -333,6 +333,121 @@ def _build_prompt_from_messages(messages: List[ChatMessage]) -> str:
     return prompt
 
 
+def _engineering_request_profile(
+    user_prompt: str,
+    *,
+    chat_mode: str,
+    coding_intent: Optional[str],
+    context: Optional[Dict[str, Any]],
+) -> Dict[str, bool]:
+    ctx = context or {}
+    normalized = re.sub(
+        r"\s+",
+        " ",
+        " ".join(
+            part
+            for part in [
+                str(user_prompt or ""),
+                str(chat_mode or ""),
+                str(coding_intent or ""),
+                str(ctx.get("operation_type") or ""),
+                " ".join(str(item).strip() for item in (ctx.get("tools_intended") or []) if str(item).strip()),
+            ]
+            if str(part or "").strip()
+        ).lower(),
+    ).strip()
+    workspace_coding = str(chat_mode or "").strip().lower() == "workspace" or any(
+        phrase in normalized
+        for phrase in (
+            "repo",
+            "codebase",
+            "read the code",
+            "trace the flow",
+            "by file",
+            "fix ",
+            "root cause",
+            "implementation",
+            "refactor",
+            "open the repo",
+        )
+    )
+    integration_status = any(
+        phrase in normalized
+        for phrase in (
+            "integration",
+            "connected",
+            "oauth",
+            "linear",
+            "github",
+            "notion",
+            "sync",
+            "webhook",
+        )
+    )
+    delivery_status = any(
+        phrase in normalized
+        for phrase in (
+            "pr",
+            "pull request",
+            "deploy",
+            "release",
+            "incident",
+            "review queue",
+            "backlog",
+            "task status",
+            "engineering status",
+        )
+    )
+    multi_step = workspace_coding or bool(re.search(r"\b(and|then|compare|sequence|plan|follow up)\b", normalized))
+    return {
+        "workspace_coding": workspace_coding,
+        "integration_status": integration_status,
+        "delivery_status": delivery_status,
+        "multi_step": multi_step,
+    }
+
+
+def _build_engineering_orchestrator_contract(
+    *,
+    user_prompt: str,
+    chat_mode: str,
+    coding_intent: Optional[str],
+    context: Optional[Dict[str, Any]],
+) -> str:
+    profile = _engineering_request_profile(
+        user_prompt,
+        chat_mode=chat_mode,
+        coding_intent=coding_intent,
+        context=context,
+    )
+    workspace_mode = str(chat_mode or "").strip().lower() == "workspace"
+    lane_bias = "code-runtime" if workspace_mode or profile["workspace_coding"] else "direct capability lane"
+    return "\n".join(
+        [
+            "<engineering_orchestrator_contract>",
+            "Operate as an engineering orchestrator, not a prose-only narrator.",
+            "Lane rules:",
+            "- Use the direct capability lane for current status, integration state, backlog, PR/review, deploy, and workflow questions.",
+            "- Use code-runtime only for repo/codebase work: tracing files, debugging implementations, validating fixes, or producing diffs.",
+            "- If the answer depends on current engineering state, emit tool_intents before giving a final answer. Do not say 'let me check' without actually dispatching the capability.",
+            "- If a worker or long-running action is queued, say what was queued, why, and what result will come back later.",
+            "Specialist roster:",
+            "- Delivery Operator: deployment, PR, backlog, release, and status queries.",
+            "- Integration Operator: GitHub, Linear, Notion, OAuth, sync, and webhook state.",
+            "- Repo Analyst: code-runtime repo reading, file tracing, debugging, and implementation work.",
+            (
+                "Current request profile: "
+                f"workspace_coding={str(profile['workspace_coding']).lower()}, "
+                f"integration_status={str(profile['integration_status']).lower()}, "
+                f"delivery_status={str(profile['delivery_status']).lower()}, "
+                f"multi_step={str(profile['multi_step']).lower()}."
+            ),
+            f"Lane bias for this turn: {lane_bias}.",
+            "</engineering_orchestrator_contract>",
+        ]
+    )
+
+
 def _explicit_artifact_required(context: Optional[Dict[str, Any]]) -> bool:
     ctx = context or {}
     explicit_type = str(ctx.get("artifact_type") or ctx.get("artifactType") or "").strip()
@@ -918,7 +1033,17 @@ async def _build_engineering_assembled_prompt(
                 "user_prompt": _trim_text(user_prompt, 180),
             },
         )
-    return append_evidence_to_prompt(assembled, evidence_sections, augmentation=augmentation)
+    return append_evidence_to_prompt(
+        assembled,
+        evidence_sections,
+        augmentation=augmentation,
+        trailing=_build_engineering_orchestrator_contract(
+            user_prompt=user_prompt,
+            chat_mode=chat_mode,
+            coding_intent=coding_intent,
+            context=ctx,
+        ),
+    )
 
 
 async def _augment_engineering_prompt_context(

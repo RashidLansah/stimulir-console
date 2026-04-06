@@ -318,6 +318,8 @@ describe('useAgentChat pinned attachments', () => {
         data: {
           label: 'Using Tool',
           detail: 'Running grep_search',
+          phase: 'running',
+          status_family: 'analysis',
         },
       },
       {
@@ -347,6 +349,9 @@ describe('useAgentChat pinned attachments', () => {
     expect(assistant?.toolCalls?.[0]?.id).toBe('functions.grep_search:0');
     expect(assistant?.contentParts?.some((part: any) => part.type === 'tool_call' && part.toolCallId === 'functions.grep_search:0')).toBe(true);
     expect(assistant?.contentParts?.some((part: any) => part.type === 'status' && part.label === 'Using Tool')).toBe(true);
+    const statusPart = assistant?.contentParts?.find((part: any) => part.type === 'status') as any;
+    expect(statusPart?.phase).toBe('running');
+    expect(statusPart?.statusFamily).toBe('analysis');
     const analysisPart = assistant?.contentParts?.find((part: any) => part.type === 'analysis') as any;
     expect(analysisPart?.text).toContain('Understanding the request and gathering relevant context.');
     expect(analysisPart?.text).toContain('Searching the repo for "chat pipeline".');

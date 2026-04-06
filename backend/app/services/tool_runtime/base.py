@@ -53,9 +53,11 @@ class ToolRuntimeRegistry:
 
 
 def normalize_tool_intent(item: Mapping[str, Any], *, index: int) -> ToolIntent:
-    tool = str(item.get("tool") or "").strip().lower()
-    operation = str(item.get("operation") or "").strip().lower()
+    tool = str(item.get("tool") or item.get("tool_name") or item.get("toolName") or item.get("name") or "").strip().lower()
+    operation = str(item.get("operation") or item.get("kind") or "").strip().lower()
     args = item.get("args")
+    if args is None:
+        args = item.get("arguments")
     call_id = str(item.get("call_id") or item.get("callId") or "").strip() or None
     if not tool:
         raise ToolRuntimeValidationError(f"tool_intents[{index}] missing required field: tool")

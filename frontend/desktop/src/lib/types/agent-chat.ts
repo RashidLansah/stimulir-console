@@ -160,6 +160,10 @@ export interface StatusPart {
   type: 'status';
   label: string;
   detail?: string;
+  phase?: string;
+  statusFamily?: string;
+  workerType?: string;
+  taskId?: string;
 }
 
 export interface WidgetPart {
@@ -362,6 +366,8 @@ export interface StreamEvent {
   phase?: string;
   label?: string;
   detail?: string;
+  status_family?: string;
+  worker_type?: string;
   error?: string;
   error_code?: string;
   trace_id?: string;
@@ -417,6 +423,8 @@ export interface StreamEvent {
     diff?: string;
     label?: string;
     detail?: string;
+    status_family?: string;
+    worker_type?: string;
     artifact?: {
       id?: string;
       identifier?: string;
