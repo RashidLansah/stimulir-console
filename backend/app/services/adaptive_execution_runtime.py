@@ -163,6 +163,10 @@ async def maybe_select_adaptive_execution(
         scope_type = explicit_scope_type
         strict_required = True
     elif explicit_mode in {PLATFORM_MODEL_MODE_D2L_ONLY, PLATFORM_MODEL_MODE_D2L_CHAIN}:
+        if skill_id and bool(getattr(settings, "ADAPTIVE_EXECUTION_AUTO_SELECT_SKILL_ADAPTERS", True)):
+            scope_type = SCOPE_SKILL_ADAPTATION
+        else:
+            scope_type = SCOPE_BUSINESS_PATTERN
         strict_required = True
     elif skill_id and bool(getattr(settings, "ADAPTIVE_EXECUTION_AUTO_SELECT_SKILL_ADAPTERS", True)):
         scope_type = SCOPE_SKILL_ADAPTATION
