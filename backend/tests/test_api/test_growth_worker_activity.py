@@ -1,6 +1,7 @@
 import pytest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from uuid import UUID
 
 from app.api.v1 import growth
 from app.models.growth import GrowthTaskStatus, GrowthTaskType
@@ -258,6 +259,77 @@ def test_growth_worker_runtime_card_promotes_completed_radar_to_results_card():
     assert card["payload"]["signalCount"] == 2
     assert len(card["payload"]["signalHighlights"]) == 1
     assert "Top signals" in [section["title"] for section in card["sections"]]
+
+
+def test_growth_worker_runtime_card_reports_empty_completed_radar_search():
+    task = SimpleNamespace(
+        id=growth.UUID("33333333-3333-3333-3333-333333333333"),
+        status=GrowthTaskStatus.COMPLETED.value,
+        task_type=GrowthTaskType.ADHOC_RADAR_SEARCH.value,
+        platform="reddit",
+        config={"keywords": ["erp pain"], "lookback_window": "7d"},
+        result={"signal_ids": []},
+        signals_captured=0,
+        attempt_count=1,
+        max_attempts=3,
+        last_error=None,
+    )
+
+    card = growth._growth_worker_runtime_card(task, signal_models=[])
+
+    assert card["type"] == "growth_radar_results"
+    assert card["status"] == "complete"
+    assert card["title"] == "No signals found"
+    assert card["payload"]["signalCount"] == 0
+    summary_items = card["sections"][0]["items"]
+    assert {"label": "Outcome", "value": "No qualifying signals found"} in summary_items
+    assert "No qualifying signals were found" in card["description"]
+
+
+@pytest.mark.asyncio
+async def test_get_growth_worker_task_card_allows_business_scoped_user(monkeypatch):
+    task = SimpleNamespace(
+        id=UUID("55555555-5555-5555-5555-555555555555"),
+        business_profile_id=UUID("11111111-1111-1111-1111-111111111111"),
+        status=GrowthTaskStatus.COMPLETED.value,
+        task_type=GrowthTaskType.ADHOC_RADAR_SEARCH.value,
+        platform="reddit",
+        config={"keywords": ["erp pain"], "lookback_window": "7d"},
+        result={"signal_ids": []},
+        signals_captured=0,
+        attempt_count=1,
+        max_attempts=3,
+        last_error=None,
+        experiment_id=None,
+    )
+
+    class _Result:
+        def __init__(self, value):
+            self._value = value
+
+        def scalar_one_or_none(self):
+            return self._value
+
+    class _DB:
+        async def execute(self, _query):
+            return _Result(task)
+
+    async def _fake_scope(**_kwargs):
+        return SimpleNamespace(business_profile_id=UUID("11111111-1111-1111-1111-111111111111"))
+
+    monkeypatch.setattr(growth, "resolve_authorized_business_scope", _fake_scope)
+
+    response = await growth.get_growth_worker_task_card(
+        task_id=task.id,
+        request=SimpleNamespace(),
+        x_business_profile_id=str(task.business_profile_id),
+        db=_DB(),
+        current_user={"id": "user-1"},
+    )
+
+    assert response.success is True
+    assert response.task_id == str(task.id)
+    assert response.card["type"] == "growth_radar_results"
 
 
 def test_growth_worker_runtime_card_uses_partial_result_phase_from_progress_payload():

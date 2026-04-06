@@ -2440,15 +2440,23 @@ def _growth_worker_runtime_card(
 
     if phase == "completed" and task.task_type == GrowthTaskType.ADHOC_RADAR_SEARCH.value:
         signal_highlights = _growth_signal_highlights(signal_models or [])
+        no_results = signal_count <= 0
         return {
             "cardId": f"growth-worker-progress:{task_id}",
             "type": "growth_radar_results",
             "status": "complete",
-            "title": "Ad hoc radar results ready",
+            "title": "No signals found" if no_results else "Ad hoc radar results ready",
             "subtitle": "Demand Radar",
             "description": (
-                f"Captured {signal_count} signal(s) from {platform_label} for "
-                f"{', '.join(keywords) if keywords else 'your search brief'}."
+                (
+                    f"No qualifying signals were found on {platform_label} for "
+                    f"{', '.join(keywords) if keywords else 'your search brief'} in the {lookback_label} window."
+                )
+                if no_results
+                else (
+                    f"Captured {signal_count} signal(s) from {platform_label} for "
+                    f"{', '.join(keywords) if keywords else 'your search brief'}."
+                )
             ),
             "payload": {
                 "taskId": task_id,
@@ -2468,9 +2476,14 @@ def _growth_worker_runtime_card(
                     "kind": "summary",
                     "items": [
                         {"label": "Platform", "value": platform_label},
-                        {"label": "Signals captured", "value": str(signal_count)},
+                        {"label": "Signals found", "value": str(signal_count)},
                         {"label": "Lookback", "value": lookback_label},
                         {"label": "Keywords", "value": ", ".join(keywords) if keywords else "N/A"},
+                        *(
+                            [{"label": "Outcome", "value": "No qualifying signals found"}]
+                            if no_results
+                            else []
+                        ),
                     ],
                 },
                 *(
@@ -6773,10 +6786,22 @@ async def list_growth_worker_tasks(
 @router.get("/worker/tasks/{task_id}/ext-card", response_model=GrowthWorkerTaskCardResponse)
 async def get_growth_worker_task_card(
     task_id: UUID,
+    request: Request,
+    x_business_profile_id: Optional[str] = Header(default=None, alias="X-Business-Profile-Id"),
     db: AsyncSession = Depends(get_db),
-    current_user: dict = Depends(superadmin_only),
+    current_user: dict = Depends(deps.get_current_user),
 ):
-    business_profile_id = _scoped_business_profile_id(current_user)
+    scope = await resolve_authorized_business_scope(
+        db=db,
+        current_user=current_user,
+        request=request,
+        x_business_profile_id=x_business_profile_id,
+        required=True,
+        context="growth worker task card",
+    )
+    if scope is None:
+        raise HTTPException(status_code=500, detail="Missing growth business scope")
+    business_profile_id = scope.business_profile_id
     result = await db.execute(
         select(GrowthWorkerTask).where(
             and_(

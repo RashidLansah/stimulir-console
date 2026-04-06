@@ -497,6 +497,15 @@ function GrowthRadarResultsBody({ card }: { card: RuntimeExtAppCard }) {
           <p className="text-sm text-foreground">{keywords.join(', ')}</p>
         </div>
       ) : null}
+      {signalCount === 0 ? (
+        <div className="rounded-xl border border-dashed border-border bg-background p-3">
+          <div className="text-sm font-semibold text-foreground">No qualifying signals found</div>
+          <p className="mt-1 text-xs text-muted-foreground">
+            Demand Radar completed the sweep but did not capture any matching signals in this window.
+            Try broader keywords, a longer lookback, or additional communities.
+          </p>
+        </div>
+      ) : null}
       {signalHighlights.length > 0 ? (
         <div className="space-y-2">
           <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Top signals</div>
