@@ -1,9 +1,9 @@
 import { createContext, useContext, useState, useEffect, useRef, type ReactNode } from 'react'
 import { User, Session } from '@supabase/supabase-js'
 import { supabase } from '../supabase'
-import apiClient from '../api/client'
 import { clearImpersonationSession } from './impersonation'
 import { getSessionSafely, setRuntimeSession } from './runtime-session'
+import { normalizeApiBaseUrl } from '../api/base-url'
 
 // Extension IDs for Stimulir Browser Extension (dev and prod)
 const EXTENSION_IDS: string[] = [
@@ -139,6 +139,7 @@ const ACTIVE_PROFILE_STORAGE_KEY = 'stimulir_active_profile_id';
 const AUTH_CACHE_STORAGE_KEY = 'stimulir_auth_cache_v1';
 const AUTH_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const AUTH_SYNC_RETRY_COOLDOWN_MS = 60_000;
+const AUTH_SIDE_EFFECT_BASE_URL = normalizeApiBaseUrl(import.meta.env.VITE_API_URL || 'http://localhost:8000')
 
 const syncInFlightByUserId = new Set<string>();
 const syncLastAttemptAtByUserId = new Map<string, number>();
@@ -159,6 +160,40 @@ const getOrCreateClientEndpointToken = (): string => {
   }
 };
 
+const runInBackground = (task: () => void) => {
+  if (typeof window === 'undefined') {
+    setTimeout(task, 0)
+    return
+  }
+
+  const withIdleCallback = window as Window & typeof globalThis & {
+    requestIdleCallback?: (callback: IdleRequestCallback, options?: IdleRequestOptions) => number
+  }
+
+  if (typeof withIdleCallback.requestIdleCallback === 'function') {
+    withIdleCallback.requestIdleCallback(() => task(), { timeout: 1_500 })
+    return
+  }
+
+  window.setTimeout(task, 0)
+}
+
+const postAuthSideEffect = async (
+  session: Session,
+  path: string,
+  body: Record<string, unknown>
+): Promise<Response> => {
+  return fetch(`${AUTH_SIDE_EFFECT_BASE_URL}${path}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${session.access_token}`,
+    },
+    body: JSON.stringify(body),
+    credentials: 'omit',
+  })
+}
+
 const registerClientNotificationEndpoint = async (session: Session) => {
   try {
     const token = getOrCreateClientEndpointToken();
@@ -168,7 +203,7 @@ const registerClientNotificationEndpoint = async (session: Session) => {
         ? String(window.localStorage.getItem(ACTIVE_PROFILE_STORAGE_KEY) || '').trim() || undefined
         : undefined;
 
-    await apiClient.post('/api/v1/notification-endpoints/', {
+    const response = await postAuthSideEffect(session, '/api/v1/notification-endpoints/', {
       platform: isDesktop ? 'macos' : 'web',
       channel: 'email',
       token,
@@ -180,6 +215,9 @@ const registerClientNotificationEndpoint = async (session: Session) => {
         user_id: session.user.id,
       }
     });
+    if (!response.ok) {
+      throw new Error(`notification endpoint registration failed: ${response.status}`)
+    }
   } catch (error) {
     console.log('Failed to register client notification endpoint:', error);
   }
@@ -401,8 +439,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     syncLastAttemptAtByUserId.set(userId, now)
     lastSyncUserIdRef.current = userId
     try {
-      const response = await apiClient.post('/api/v1/users/sync', {});
-      const syncedUser = response.data as SyncedBackendData;
+      const response = await postAuthSideEffect(activeSession, '/api/v1/users/sync', {});
+      if (!response.ok) {
+        throw new Error(`user sync failed with status ${response.status}`)
+      }
+      const syncedUser = await response.json() as SyncedBackendData;
 
       setUser(prevUser => {
         if (!prevUser) return null;
@@ -480,10 +521,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             if (!isMounted) return true;
             applySessionState(data.session, buildSyncedUser(data.session.user, readCachedAuthSnapshot()?.user ?? null));
             setIsSynced(false);
-            void syncUserWithBackend(data.session);
-            broadcastSessionToExtension(data.session);
-            registerNotificationEndpointOnce(data.session);
-            window.history.replaceState(null, '', window.location.pathname);
+          runInBackground(() => { void syncUserWithBackend(data.session); });
+          broadcastSessionToExtension(data.session);
+          runInBackground(() => registerNotificationEndpointOnce(data.session));
+          window.history.replaceState(null, '', window.location.pathname);
           } else if (isMounted) {
             setLoading(false);
           }
@@ -497,9 +538,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             if (!isMounted) return true;
             applySessionState(session, buildSyncedUser(session.user, readCachedAuthSnapshot()?.user ?? null));
             setIsSynced(false);
-            void syncUserWithBackend(session);
+            runInBackground(() => { void syncUserWithBackend(session); });
             broadcastSessionToExtension(session);
-            registerNotificationEndpointOnce(session);
+            runInBackground(() => registerNotificationEndpointOnce(session));
             window.history.replaceState(null, '', window.location.pathname);
           } else if (isMounted) {
             setLoading(false);
@@ -541,8 +582,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         if (session?.user) {
           const hasFreshSyncedCache = Boolean(cached?.user?.id === session.user.id);
           setIsSynced(hasFreshSyncedCache);
-          void syncUserWithBackend(session);
-          registerNotificationEndpointOnce(session);
+          runInBackground(() => { void syncUserWithBackend(session); });
+          runInBackground(() => registerNotificationEndpointOnce(session));
         } else {
           setIsSynced(false);
         }
@@ -582,11 +623,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (session?.user && event === 'SIGNED_IN') {
         // Only sync on initial sign-in, not on token refresh
         setIsSynced(Boolean(cached?.user?.id === session.user.id));
-        void syncUserWithBackend(session);
+        runInBackground(() => { void syncUserWithBackend(session); });
 
         // Broadcast session to Stimulir Browser Extension
         broadcastSessionToExtension(session);
-        registerNotificationEndpointOnce(session);
+        runInBackground(() => registerNotificationEndpointOnce(session));
       } else if (session?.user && event === 'TOKEN_REFRESHED') {
         // Just broadcast to extension on token refresh, don't re-sync
         broadcastSessionToExtension(session);
@@ -661,7 +702,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setUser(prevUser => buildSyncedUser(data.session.user, prevUser));
     setLoading(false);
     setIsSynced(false);
-    void syncUserWithBackend(data.session);
+    runInBackground(() => { void syncUserWithBackend(data.session); });
     broadcastSessionToExtension(data.session);
   }
 
