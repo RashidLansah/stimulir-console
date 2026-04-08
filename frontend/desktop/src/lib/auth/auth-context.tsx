@@ -3,6 +3,7 @@ import { User, Session } from '@supabase/supabase-js'
 import { supabase } from '../supabase'
 import apiClient from '../api/client'
 import { clearImpersonationSession } from './impersonation'
+import { getSessionSafely, setRuntimeSession } from './runtime-session'
 
 // Extension IDs for Stimulir Browser Extension (dev and prod)
 const EXTENSION_IDS: string[] = [
@@ -443,96 +444,114 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     let isMounted = true;
 
+    const applySessionState = (nextSession: Session | null, nextUser: SyncedUser | null, nextLoading = false) => {
+      setRuntimeSession(nextSession)
+      setSession(nextSession)
+      setUser(nextUser)
+      setLoading(nextLoading)
+    }
+
     // Handle OAuth callback (query-code and hash token flows)
     const handleOAuthCallback = async (): Promise<boolean> => {
-      const searchParams = new URLSearchParams(window.location.search);
-      const hashParams = new URLSearchParams(window.location.hash.substring(1));
+      try {
+        const searchParams = new URLSearchParams(window.location.search);
+        const hashParams = new URLSearchParams(window.location.hash.substring(1));
 
-      const authCode = searchParams.get('code');
-      const hashHasAuthPayload = Boolean(
-        hashParams.get('access_token') ||
-        hashParams.get('refresh_token') ||
-        hashParams.get('error')
-      );
-      const hasOAuthCallbackPayload = Boolean(authCode || hashHasAuthPayload);
+        const authCode = searchParams.get('code');
+        const hashHasAuthPayload = Boolean(
+          hashParams.get('access_token') ||
+          hashParams.get('refresh_token') ||
+          hashParams.get('error')
+        );
+        const hasOAuthCallbackPayload = Boolean(authCode || hashHasAuthPayload);
 
-      if (!hasOAuthCallbackPayload) {
-        return false;
-      }
+        if (!hasOAuthCallbackPayload) {
+          return false;
+        }
 
-      if (authCode) {
-        const { data, error } = await supabase.auth.exchangeCodeForSession(authCode);
-        if (error) {
-          console.error('OAuth code exchange failed:', error);
-          if (isMounted) setLoading(false);
+        if (authCode) {
+          const { data, error } = await supabase.auth.exchangeCodeForSession(authCode);
+          if (error) {
+            console.error('OAuth code exchange failed:', error);
+            if (isMounted) setLoading(false);
+            return true;
+          }
+          if (data.session) {
+            if (!isMounted) return true;
+            applySessionState(data.session, buildSyncedUser(data.session.user, readCachedAuthSnapshot()?.user ?? null));
+            setIsSynced(false);
+            void syncUserWithBackend(data.session);
+            broadcastSessionToExtension(data.session);
+            registerNotificationEndpointOnce(data.session);
+            window.history.replaceState(null, '', window.location.pathname);
+          } else if (isMounted) {
+            setLoading(false);
+          }
           return true;
         }
-        if (data.session) {
-          if (!isMounted) return true;
-          setSession(data.session);
-          setUser((prevUser) => buildSyncedUser(data.session.user, prevUser));
-          setLoading(false);
-          setIsSynced(false);
-          void syncUserWithBackend(data.session);
-          broadcastSessionToExtension(data.session);
-          registerNotificationEndpointOnce(data.session);
-          window.history.replaceState(null, '', window.location.pathname);
-        } else if (isMounted) {
-          setLoading(false);
-        }
-        return true;
-      }
 
-      if (hashHasAuthPayload) {
-        // OAuth callback detected, let Supabase hydrate session
-        const { data: { session } } = await supabase.auth.getSession();
-        if (session) {
-          if (!isMounted) return true;
-          setSession(session);
-          setUser((prevUser) => buildSyncedUser(session.user, prevUser));
-          setLoading(false);
-          setIsSynced(false);
-          void syncUserWithBackend(session);
-          broadcastSessionToExtension(session);
-          registerNotificationEndpointOnce(session);
-          // Clear hash from URL
-          window.history.replaceState(null, '', window.location.pathname);
-        } else if (isMounted) {
-          setLoading(false);
+        if (hashHasAuthPayload) {
+          // OAuth callback detected, let Supabase hydrate session.
+          const session = await getSessionSafely();
+          if (session) {
+            if (!isMounted) return true;
+            applySessionState(session, buildSyncedUser(session.user, readCachedAuthSnapshot()?.user ?? null));
+            setIsSynced(false);
+            void syncUserWithBackend(session);
+            broadcastSessionToExtension(session);
+            registerNotificationEndpointOnce(session);
+            window.history.replaceState(null, '', window.location.pathname);
+          } else if (isMounted) {
+            setLoading(false);
+          }
+          return true;
         }
-        return true;
-      }
 
-      return false;
+        return false;
+      } catch (error) {
+        console.error('OAuth callback handling failed:', error)
+        if (isMounted) {
+          clearCachedAuthSnapshot()
+          applySessionState(null, null)
+          setIsSynced(false)
+        }
+        return true
+      }
     };
 
 
     const initAuthState = async () => {
-      const callbackHandled = await handleOAuthCallback();
-      if (callbackHandled || !isMounted) {
-        return;
-      }
+      try {
+        const callbackHandled = await handleOAuthCallback();
+        if (callbackHandled || !isMounted) {
+          return;
+        }
 
-      // Standard boot path (non-callback pages)
-      const { data: { session } } = await supabase.auth.getSession();
-      if (!isMounted) return;
-      const cached = readCachedAuthSnapshot();
-      setSession(session);
-      if (session?.user) {
-        const previous = cached?.user?.id === session.user.id ? cached.user : null;
-        setUser(buildSyncedUser(session.user, previous));
-      } else {
-        setUser(null);
-        clearCachedAuthSnapshot();
-      }
-      setLoading(false);
-      if (session?.user) {
-        const hasFreshSyncedCache = Boolean(cached?.user?.id === session.user.id);
-        setIsSynced(hasFreshSyncedCache);
-        void syncUserWithBackend(session);
-        registerNotificationEndpointOnce(session);
-      } else {
-        setIsSynced(false);
+        // Standard boot path (non-callback pages)
+        const session = await getSessionSafely();
+        if (!isMounted) return;
+        const cached = readCachedAuthSnapshot();
+        if (session?.user) {
+          const previous = cached?.user?.id === session.user.id ? cached.user : null;
+          applySessionState(session, buildSyncedUser(session.user, previous));
+        } else {
+          clearCachedAuthSnapshot();
+          applySessionState(null, null);
+        }
+        if (session?.user) {
+          const hasFreshSyncedCache = Boolean(cached?.user?.id === session.user.id);
+          setIsSynced(hasFreshSyncedCache);
+          void syncUserWithBackend(session);
+          registerNotificationEndpointOnce(session);
+        } else {
+          setIsSynced(false);
+        }
+      } catch (error) {
+        console.error('Initial auth state resolution failed:', error)
+        if (!isMounted) return
+        clearCachedAuthSnapshot()
+        applySessionState(null, null)
+        setIsSynced(false)
       }
     };
     void initAuthState();
@@ -543,6 +562,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     } = supabase.auth.onAuthStateChange((event, session) => {
       if (!isMounted) return;
       const cached = readCachedAuthSnapshot();
+      setRuntimeSession(session)
       setSession(session)
 
       // IMPORTANT: Preserve is_superadmin when updating user from auth state changes
@@ -596,6 +616,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         if (e.key === 'stimulir_auth_sync') {
             supabase.auth.getSession().then(({ data: { session } }) => {
                 if (!isMounted) return;
+                setRuntimeSession(session)
                 setSession(session)
                 setUser(prevUser => {
                   if (!session?.user) return null;
@@ -635,6 +656,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
 
     // Hydrate auth state immediately to avoid navigation races in route guards.
+    setRuntimeSession(data.session);
     setSession(data.session);
     setUser(prevUser => buildSyncedUser(data.session.user, prevUser));
     setLoading(false);
@@ -704,6 +726,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     if (refreshed.error) throw refreshed.error
 
     const nextSession = refreshed.data.session ?? null
+    setRuntimeSession(nextSession)
     setSession(nextSession)
     setUser(prevUser => (nextSession?.user ? buildSyncedUser(nextSession.user, prevUser) : null))
     setLoading(false)
@@ -744,6 +767,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     if (refreshed.error) throw refreshed.error
 
     const nextSession = refreshed.data.session ?? session
+    setRuntimeSession(nextSession)
     setSession(nextSession)
     if (nextSession?.user) {
       setUser(prevUser => buildSyncedUser(nextSession.user, prevUser))
@@ -780,6 +804,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     if (refreshed.error) throw refreshed.error
 
     const nextSession = refreshed.data.session ?? session
+    setRuntimeSession(nextSession)
     setSession(nextSession)
     if (nextSession?.user) {
       setUser(prevUser => buildSyncedUser(nextSession.user, prevUser))
@@ -822,6 +847,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
     await supabase.auth.signOut()
     clearImpersonationSession({ restoreProfile: true })
+    setRuntimeSession(null)
     setSession(null)
     setUser(null)
     setIsSynced(false)

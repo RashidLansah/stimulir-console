@@ -1,6 +1,7 @@
 import axios from 'axios'
 import { supabase } from '../supabase'
 import { normalizeApiBaseUrl } from './base-url'
+import { getRuntimeSession, getSessionSafely, setRuntimeSession } from '../auth/runtime-session'
 import {
   getActiveImpersonationSession,
   IMPERSONATION_HEADER_NAME,
@@ -40,7 +41,7 @@ const apiClient = axios.create({
 })
 
 apiClient.interceptors.request.use(async (config) => {
-  const { data: { session } } = await supabase.auth.getSession()
+  const session = getRuntimeSession() ?? await getSessionSafely(1_500)
 
   if (session?.access_token) {
     config.headers.Authorization = `Bearer ${session.access_token}`
@@ -107,6 +108,7 @@ apiClient.interceptors.response.use(
         return Promise.reject(error)
       }
 
+      setRuntimeSession(session)
       originalRequest.headers.Authorization = `Bearer ${session.access_token}`
       return apiClient(originalRequest)
     }
