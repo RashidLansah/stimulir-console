@@ -40,6 +40,14 @@ sys.modules.setdefault(
 cg = importlib.import_module("app.services.capabilities_gateway")
 
 
+class _ModelDumpResponse:
+    def __init__(self, payload):
+        self._payload = payload
+
+    def model_dump(self):
+        return self._payload
+
+
 def _make_task() -> Task:
     task = Task(
         id=uuid4(),
@@ -343,6 +351,139 @@ async def test_handle_list_growth_leads_returns_cards():
     assert result["data"]["count"] == 1
     assert result["cards"][0]["type"] == "growth_lead_summary"
     assert result["cards"][0]["payload"]["leadId"] == str(lead.id)
+
+
+@pytest.mark.asyncio
+async def test_handle_update_growth_lead_scopes_current_user(monkeypatch):
+    lead = _make_growth_lead()
+    db = AsyncMock()
+    current_user = {"id": str(uuid4()), "email": "ops@example.com"}
+    authorized_scope = SimpleNamespace(business_profile_id=lead.business_profile_id)
+
+    monkeypatch.setattr(cg, "_get_growth_lead_in_scope", AsyncMock(side_effect=[lead, lead]))
+    update_mock = AsyncMock(
+        return_value=_ModelDumpResponse(
+            {
+                "id": str(lead.id),
+                "name": lead.name,
+                "company_name": lead.company_name,
+                "stage": lead.stage,
+            }
+        )
+    )
+    monkeypatch.setattr(cg.growth_api, "update_lead", update_mock)
+
+    result = await cg._handle_update_growth_lead(
+        db=db,
+        args={"leadId": str(lead.id), "lead": {"notes": "Call scheduled"}},
+        current_user=current_user,
+        authorized_scope=authorized_scope,
+    )
+
+    assert result["success"] is True
+    update_mock.assert_awaited_once()
+    kwargs = update_mock.await_args.kwargs
+    assert kwargs["lead_id"] == lead.id
+    assert kwargs["db"] is db
+    assert kwargs["current_user"]["business_profile_id"] == str(lead.business_profile_id)
+    assert kwargs["current_user"]["email"] == current_user["email"]
+
+
+@pytest.mark.asyncio
+async def test_handle_unqualify_growth_lead_scopes_current_user(monkeypatch):
+    lead = _make_growth_lead()
+    db = AsyncMock()
+    current_user = {"id": str(uuid4()), "email": "ops@example.com"}
+    authorized_scope = SimpleNamespace(business_profile_id=lead.business_profile_id)
+
+    monkeypatch.setattr(cg, "_get_growth_lead_in_scope", AsyncMock(return_value=lead))
+    unqualify_mock = AsyncMock(return_value={"success": True})
+    monkeypatch.setattr(cg.growth_api, "unqualify_lead", unqualify_mock)
+
+    result = await cg._handle_unqualify_growth_lead(
+        db=db,
+        args={"leadId": str(lead.id)},
+        current_user=current_user,
+        authorized_scope=authorized_scope,
+    )
+
+    assert result["success"] is True
+    unqualify_mock.assert_awaited_once()
+    kwargs = unqualify_mock.await_args.kwargs
+    assert kwargs["lead_id"] == lead.id
+    assert kwargs["db"] is db
+    assert kwargs["current_user"]["business_profile_id"] == str(lead.business_profile_id)
+    assert kwargs["current_user"]["email"] == current_user["email"]
+
+
+@pytest.mark.asyncio
+async def test_handle_update_growth_lead_stage_scopes_current_user(monkeypatch):
+    lead = _make_growth_lead()
+    db = AsyncMock()
+    current_user = {"id": str(uuid4()), "email": "ops@example.com"}
+    authorized_scope = SimpleNamespace(business_profile_id=lead.business_profile_id)
+
+    monkeypatch.setattr(cg, "_get_growth_lead_in_scope", AsyncMock(side_effect=[lead, lead]))
+    stage_mock = AsyncMock(
+        return_value=_ModelDumpResponse(
+            {
+                "id": str(lead.id),
+                "stage": "contacted",
+                "name": lead.name,
+            }
+        )
+    )
+    monkeypatch.setattr(cg.growth_api, "update_lead_stage", stage_mock)
+
+    result = await cg._handle_update_growth_lead_stage(
+        db=db,
+        args={"leadId": str(lead.id), "stage": "contacted", "notes": "Intro sent"},
+        current_user=current_user,
+        authorized_scope=authorized_scope,
+    )
+
+    assert result["success"] is True
+    stage_mock.assert_awaited_once()
+    kwargs = stage_mock.await_args.kwargs
+    assert kwargs["lead_id"] == lead.id
+    assert kwargs["db"] is db
+    assert kwargs["current_user"]["business_profile_id"] == str(lead.business_profile_id)
+    assert kwargs["current_user"]["email"] == current_user["email"]
+
+
+@pytest.mark.asyncio
+async def test_handle_update_growth_signal_scopes_current_user(monkeypatch):
+    signal = _make_growth_signal()
+    db = AsyncMock()
+    current_user = {"id": str(uuid4()), "email": "ops@example.com"}
+    authorized_scope = SimpleNamespace(business_profile_id=signal.business_profile_id)
+
+    monkeypatch.setattr(cg, "_get_growth_signal_in_scope", AsyncMock(return_value=signal))
+    update_mock = AsyncMock(
+        return_value=_ModelDumpResponse(
+            {
+                "id": str(signal.id),
+                "title": signal.title,
+                "stage": signal.stage,
+            }
+        )
+    )
+    monkeypatch.setattr(cg.growth_api, "update_signal", update_mock)
+
+    result = await cg._handle_update_growth_signal(
+        db=db,
+        args={"signalId": str(signal.id), "signal": {"notes": "Strong ICP fit"}},
+        current_user=current_user,
+        authorized_scope=authorized_scope,
+    )
+
+    assert result["success"] is True
+    update_mock.assert_awaited_once()
+    kwargs = update_mock.await_args.kwargs
+    assert kwargs["signal_id"] == signal.id
+    assert kwargs["db"] is db
+    assert kwargs["current_user"]["business_profile_id"] == str(signal.business_profile_id)
+    assert kwargs["current_user"]["email"] == current_user["email"]
 
 
 @pytest.mark.asyncio

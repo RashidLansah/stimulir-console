@@ -44,6 +44,17 @@ class _ScalarOneResult:
         return self._value
 
 
+class _ScalarsResult:
+    def __init__(self, values):
+        self._values = values
+
+    def scalars(self):
+        return self
+
+    def all(self):
+        return list(self._values)
+
+
 @pytest.mark.asyncio
 async def test_stream_chat_turn_falls_back_to_direct_llm_on_sandbox_error_in_auto_mode(monkeypatch):
     orchestrator = WorkspaceToolRuntimeOrchestrator()
@@ -169,6 +180,14 @@ async def test_stream_chat_turn_uses_direct_llm_first_in_auto_without_execution_
 @pytest.mark.asyncio
 async def test_stream_chat_turn_uses_coding_runtime_for_workspace_mode(monkeypatch):
     orchestrator = WorkspaceToolRuntimeOrchestrator()
+    repo_context = SimpleNamespace(
+        owner="tosi-n",
+        name="smart-form",
+        full_name="tosi-n/smart-form",
+        clone_path="/workspace/bp123/smart-form",
+        access_token="ghs_test_token",
+        integration_owner_user_id=uuid4(),
+    )
 
     async def fake_stream_events(_session_id: str):
         yield {"type": "reasoning_delta", "data": {"reasoning": "Inspecting repo root"}}
@@ -196,6 +215,16 @@ async def test_stream_chat_turn_uses_coding_runtime_for_workspace_mode(monkeypat
     monkeypatch.setattr(orchestrator.coding_runtime, "create_session", AsyncMock(return_value={"sessionId": "engineering:workspace"}))
     monkeypatch.setattr(orchestrator.coding_runtime, "send_message", AsyncMock(return_value={"accepted": True}))
     monkeypatch.setattr(orchestrator.coding_runtime, "stream_events", fake_stream_events)
+    monkeypatch.setattr(orchestrator, "_resolve_workspace_repo_context", AsyncMock(return_value=repo_context))
+    monkeypatch.setattr(
+        "app.services.workspace_tool_runtime_orchestrator.code_runtime_service.ensure_workspace_exists",
+        AsyncMock(return_value=None),
+    )
+    monkeypatch.setattr(
+        "app.services.workspace_tool_runtime_orchestrator.code_runtime_service.clone_repo_for_session",
+        AsyncMock(return_value=None),
+    )
+    monkeypatch.setattr("app.services.mcp_bootstrap.bootstrap_engineering_ops_mcp_files", AsyncMock(return_value=None))
 
     payloads: list[dict] = []
     async for line in orchestrator.stream_chat_turn(
@@ -204,6 +233,7 @@ async def test_stream_chat_turn_uses_coding_runtime_for_workspace_mode(monkeypat
             "business_profile_id": str(uuid4()),
             "chat_mode": "workspace",
             "coding_intent": "repo_orientation",
+            "sandbox_workspace_path": "/workspace/bp123",
         },
         messages=[{"role": "user", "content": "Inspect the repo root and tell me the first directories you can see."}],
         system_prompt="workspace prompt",
@@ -233,6 +263,162 @@ async def test_stream_chat_turn_uses_coding_runtime_for_workspace_mode(monkeypat
     )
     assert "backend, frontend, and docs" in _collect_final_text(payloads)
     assert payloads[-1].get("type") == "done"
+
+
+@pytest.mark.asyncio
+async def test_resolve_workspace_repo_context_uses_task_ticket_repo_url(monkeypatch):
+    orchestrator = WorkspaceToolRuntimeOrchestrator()
+    business_profile_id = uuid4()
+    owner_user_id = uuid4()
+    task_id = uuid4()
+    task = SimpleNamespace(
+        id=task_id,
+        business_profile_id=business_profile_id,
+        deleted_at=None,
+        summary="[LINEAR] FE-1 Frontend Setup",
+        extracted_data={
+            "linear": {
+                "description": "Repo: https://github.com/tosi-n/smart-form\nBuild the React frontend.",
+                "identifier": "FE-1",
+            }
+        },
+    )
+    db = AsyncMock()
+    db.execute.side_effect = [
+        _ScalarOneResult(task),  # Task lookup by context.task_id
+        _ScalarsResult([]),      # No GitHub links attached to the task yet
+    ]
+    monkeypatch.setattr(
+        "app.services.capabilities_gateway._get_engineering_integration_config",
+        AsyncMock(return_value=SimpleNamespace(owner_user_id=owner_user_id)),
+    )
+    monkeypatch.setattr(
+        "app.services.capabilities_gateway._resolve_github_access_token",
+        AsyncMock(return_value="ghs_test_token"),
+    )
+
+    repo_context = await orchestrator._resolve_workspace_repo_context(
+        db=db,
+        business_profile_id=business_profile_id,
+        current_user={"id": str(uuid4())},
+        context={"task_id": str(task_id)},
+        prompt="Work on the frontend setup ticket.",
+        workspace_path="/workspace/tenant123",
+    )
+
+    assert repo_context is not None
+    assert repo_context.full_name == "tosi-n/smart-form"
+    assert repo_context.clone_path == "/workspace/tenant123/smart-form"
+    assert repo_context.access_token == "ghs_test_token"
+    assert repo_context.integration_owner_user_id == owner_user_id
+
+
+@pytest.mark.asyncio
+async def test_workspace_coding_runtime_bootstraps_repo_before_first_message(monkeypatch):
+    orchestrator = WorkspaceToolRuntimeOrchestrator()
+    business_profile_id = uuid4()
+    user_id = uuid4()
+    repo_context = SimpleNamespace(
+        owner="tosi-n",
+        name="smart-form",
+        full_name="tosi-n/smart-form",
+        clone_path="/workspace/bp123/smart-form",
+        access_token="ghs_test_token",
+        integration_owner_user_id=user_id,
+    )
+
+    async def fake_stream_events(_session_id: str):
+        yield {"type": "item.delta", "data": {"delta": "Repo ready"}}
+        yield {"type": "turn.ended", "data": {}}
+
+    create_session = AsyncMock(return_value={"sessionId": "engineering:workspace"})
+    send_message = AsyncMock(return_value={"accepted": True})
+    ensure_workspace_exists = AsyncMock(return_value=None)
+    clone_repo_for_session = AsyncMock(return_value=None)
+    mcp_bootstrap = AsyncMock(return_value=None)
+    resolve_repo_context = AsyncMock(return_value=repo_context)
+
+    monkeypatch.setattr(orchestrator.coding_runtime, "is_configured", lambda: True)
+    monkeypatch.setattr(orchestrator.coding_runtime, "create_session", create_session)
+    monkeypatch.setattr(orchestrator.coding_runtime, "send_message", send_message)
+    monkeypatch.setattr(orchestrator.coding_runtime, "stream_events", fake_stream_events)
+    monkeypatch.setattr(orchestrator, "_resolve_workspace_repo_context", resolve_repo_context)
+    monkeypatch.setattr(
+        "app.services.workspace_tool_runtime_orchestrator.code_runtime_service.ensure_workspace_exists",
+        ensure_workspace_exists,
+    )
+    monkeypatch.setattr(
+        "app.services.workspace_tool_runtime_orchestrator.code_runtime_service.clone_repo_for_session",
+        clone_repo_for_session,
+    )
+    monkeypatch.setattr("app.services.mcp_bootstrap.bootstrap_engineering_ops_mcp_files", mcp_bootstrap)
+
+    payloads: list[dict] = []
+    async for line in orchestrator.stream_chat_turn(
+        domain="engineering",
+        context={
+            "business_profile_id": str(business_profile_id),
+            "chat_mode": "workspace",
+            "chat_session_id": "engineering:workspace",
+            "sandbox_workspace_path": "/workspace/bp123",
+        },
+        messages=[{"role": "user", "content": "Work on FE-1."}],
+        system_prompt="workspace prompt",
+        db=AsyncMock(),
+        current_user={"id": str(user_id)},
+    ):
+        payloads.append(_parse_sse_line(line))
+
+    request = create_session.await_args.args[0]
+    assert request.cwd == "/workspace/bp123/smart-form"
+    assert request.session_id == "engineering:workspace:repo:tosi-n--smart-form"
+    ensure_workspace_exists.assert_awaited_once_with(
+        "engineering:workspace:repo:tosi-n--smart-form",
+        workspace_path="/workspace/bp123",
+    )
+    mcp_bootstrap.assert_awaited_once()
+    clone_repo_for_session.assert_awaited_once_with(
+        "engineering:workspace:repo:tosi-n--smart-form",
+        owner="tosi-n",
+        name="smart-form",
+        clone_path="/workspace/bp123/smart-form",
+        access_token="ghs_test_token",
+    )
+    send_message.assert_awaited_once()
+    assert any(p.get("type") == "content" and p.get("content") == "Repo ready" for p in payloads)
+
+
+@pytest.mark.asyncio
+async def test_workspace_coding_runtime_errors_when_no_repo_is_resolved(monkeypatch):
+    orchestrator = WorkspaceToolRuntimeOrchestrator()
+    create_session = AsyncMock(return_value={"sessionId": "engineering:workspace"})
+
+    monkeypatch.setattr(orchestrator.coding_runtime, "is_configured", lambda: True)
+    monkeypatch.setattr(orchestrator.coding_runtime, "create_session", create_session)
+    monkeypatch.setattr(orchestrator, "_resolve_workspace_repo_context", AsyncMock(return_value=None))
+
+    payloads: list[dict] = []
+    async for line in orchestrator.stream_chat_turn(
+        domain="engineering",
+        context={
+            "business_profile_id": str(uuid4()),
+            "chat_mode": "workspace",
+            "chat_session_id": "engineering:workspace",
+            "sandbox_workspace_path": "/workspace/bp123",
+        },
+        messages=[{"role": "user", "content": "Work on FE-1."}],
+        system_prompt="workspace prompt",
+        db=AsyncMock(),
+        current_user={"id": str(uuid4())},
+    ):
+        payloads.append(_parse_sse_line(line))
+
+    create_session.assert_not_called()
+    assert any(
+        p.get("type") == "error"
+        and "requires a GitHub repository URL in the active task or ticket context" in str((p.get("error") or p.get("data") or {}).get("message") if isinstance(p.get("data"), dict) else p.get("error") or "")
+        for p in payloads
+    )
 
 
 @pytest.mark.asyncio

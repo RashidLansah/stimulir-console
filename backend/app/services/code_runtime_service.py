@@ -1368,6 +1368,32 @@ class CodeRuntimeService:
         except Exception as exc:
             logger.warning("ensure_workspace_exists failed for session %s path %s: %s", sandbox_session_id, workspace_path, exc)
 
+    async def _write_runtime_text_file(self, *, path: str, content: str) -> None:
+        """Write a plain-text file into the code-runtime container filesystem."""
+        base_url = self._base_url
+        if not base_url:
+            raise RuntimeError("Missing CODE_RUNTIME_BASE_URL")
+
+        headers = {}
+        api_key = (getattr(settings, "CODE_RUNTIME_API_KEY", "") or "").strip()
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+
+        timeout = httpx.Timeout(10.0)
+        parent = path.rsplit("/", 1)[0] if "/" in path else "/"
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            await client.post(
+                f"{base_url}/v1/fs/mkdir",
+                params={"path": parent},
+                headers=headers,
+            )
+            await client.put(
+                f"{base_url}/v1/fs/file",
+                params={"path": path},
+                content=content.encode("utf-8"),
+                headers={**headers, "Content-Type": "text/plain"},
+            )
+
     async def clone_repo_for_session(
         self,
         sandbox_session_id: str,
@@ -1375,6 +1401,7 @@ class CodeRuntimeService:
         owner: str,
         name: str,
         clone_path: str,
+        access_token: str | None = None,
         timeout_seconds: int = 60,
     ) -> None:
         """
@@ -1382,9 +1409,33 @@ class CodeRuntimeService:
         Failures are logged but do not raise — the handoff continues regardless.
         """
         clone_url = f"https://github.com/{owner}/{name}.git"
+        helper_flag = ""
+        if access_token:
+            credential_path = "/workspace/.stimulir/git-credentials"
+            try:
+                await self._write_runtime_text_file(
+                    path=credential_path,
+                    content=f"https://x-access-token:{quote(access_token, safe='')}@github.com\n",
+                )
+            except Exception as exc:
+                logger.warning(
+                    "clone_repo_for_session credential bootstrap failed for session %s repo %s/%s: %s",
+                    sandbox_session_id,
+                    owner,
+                    name,
+                    exc,
+                )
+            else:
+                helper_flag = (
+                    f"-c credential.helper={shlex.quote(f'store --file {credential_path}')} "
+                    "-c credential.useHttpPath=true "
+                )
+
+        quoted_clone_url = shlex.quote(clone_url)
+        quoted_clone_path = shlex.quote(clone_path)
         command = (
-            f"git clone {clone_url} {clone_path} 2>/dev/null "
-            f"|| git -C {clone_path} pull --ff-only 2>/dev/null "
+            f"git {helper_flag}clone {quoted_clone_url} {quoted_clone_path} 2>/dev/null "
+            f"|| git -C {quoted_clone_path} {helper_flag}pull --ff-only 2>/dev/null "
             f"|| echo 'repo-already-up-to-date'"
         )
         prompt = self._build_command_prompt(command=command, cwd="/workspace", timeout_seconds=timeout_seconds)

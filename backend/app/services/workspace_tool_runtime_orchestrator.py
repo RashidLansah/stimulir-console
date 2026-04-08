@@ -17,8 +17,13 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-from app.models.engineering_ops import EngineeringIntegrationConfig, EngineeringSandboxSession
-from app.models.task import BusinessProfile
+from app.models.engineering_ops import (
+    EngineeringIntegrationConfig,
+    EngineeringOpsLink,
+    EngineeringSandboxSession,
+    LinearIssue,
+)
+from app.models.task import BusinessProfile, Task
 from app.models.user import ProfileMember, User
 from app.services.autumn import AutumnError
 from app.services.credit_meter import (
@@ -91,6 +96,23 @@ class LaneDecision:
     mode: str
     sandbox_enabled: bool
     policy: RuntimePolicy | None = None
+
+
+@dataclass(frozen=True)
+class WorkspaceRepoContext:
+    owner: str
+    name: str
+    full_name: str
+    clone_path: str
+    access_token: str
+    integration_owner_user_id: UUID | None = None
+
+
+_GITHUB_REPO_URL_RE = re.compile(
+    r"https?://github\.com/(?P<owner>[A-Za-z0-9_.-]+)/(?P<name>[A-Za-z0-9_.-]+?)(?:\.git)?(?:[/?#].*)?(?=$|\s)",
+    re.IGNORECASE,
+)
+_LINEAR_IDENTIFIER_RE = re.compile(r"\b[A-Z][A-Z0-9]+-\d+\b")
 
 
 def _growth_status_update_payload(
@@ -512,6 +534,135 @@ class WorkspaceToolRuntimeOrchestrator:
             bp_short = str(bp_id).replace("-", "")[:12]
             return f"/workspace/{bp_short}"
         return "/workspace"
+
+    @staticmethod
+    def _extract_github_repo_from_text(*texts: str) -> tuple[str, str] | None:
+        for text in texts:
+            sample = str(text or "").strip()
+            if not sample:
+                continue
+            match = _GITHUB_REPO_URL_RE.search(sample)
+            if not match:
+                continue
+            owner = str(match.group("owner") or "").strip()
+            name = str(match.group("name") or "").strip()
+            if owner and name:
+                return owner, name
+        return None
+
+    async def _resolve_workspace_repo_context(
+        self,
+        *,
+        db: AsyncSession,
+        business_profile_id: UUID,
+        current_user: Dict[str, Any],
+        context: Optional[Dict[str, Any]],
+        prompt: str,
+        workspace_path: str,
+    ) -> WorkspaceRepoContext | None:
+        """Resolve the engineering repo strictly from the active task/ticket context."""
+        ctx = context or {}
+        repo_target = self._extract_github_repo_from_text(prompt)
+
+        task: Task | None = None
+        raw_task_id = str(ctx.get("task_id") or ctx.get("taskId") or "").strip()
+        if raw_task_id:
+            with contextlib.suppress(Exception):
+                task_id = UUID(raw_task_id)
+                task_result = await db.execute(
+                    select(Task).where(
+                        Task.id == task_id,
+                        Task.business_profile_id == business_profile_id,
+                        Task.deleted_at.is_(None),
+                    )
+                )
+                task = task_result.scalar_one_or_none()
+
+        issue: LinearIssue | None = None
+        prompt_identifiers = list(dict.fromkeys(match.group(0).upper() for match in _LINEAR_IDENTIFIER_RE.finditer(prompt)))
+        for identifier in prompt_identifiers:
+            issue_result = await db.execute(
+                select(LinearIssue).where(
+                    LinearIssue.business_profile_id == business_profile_id,
+                    LinearIssue.identifier == identifier,
+                )
+            )
+            issue = issue_result.scalar_one_or_none()
+            if issue is not None:
+                break
+
+        github_links: list[EngineeringOpsLink] = []
+        if task is not None:
+            link_result = await db.execute(
+                select(EngineeringOpsLink).where(
+                    EngineeringOpsLink.business_profile_id == business_profile_id,
+                    EngineeringOpsLink.task_id == task.id,
+                    EngineeringOpsLink.provider == "github",
+                )
+            )
+            github_links = list(link_result.scalars().all())
+
+        candidate_texts: list[str] = [prompt]
+        if task is not None:
+            extracted = task.extracted_data if isinstance(task.extracted_data, dict) else {}
+            linear_meta = extracted.get("linear") if isinstance(extracted.get("linear"), dict) else {}
+            candidate_texts.extend(
+                [
+                    str(task.summary or ""),
+                    str(extracted.get("description") or ""),
+                    str(extracted.get("external_url") or ""),
+                    str(linear_meta.get("description") or ""),
+                    str(linear_meta.get("url") or ""),
+                ]
+            )
+        if issue is not None:
+            candidate_texts.extend(
+                [
+                    str(issue.title or ""),
+                    str(issue.description or ""),
+                    str(issue.url or ""),
+                ]
+            )
+        for link in github_links:
+            candidate_texts.append(str(link.external_url or ""))
+            if isinstance(link.link_metadata, dict):
+                candidate_texts.extend(
+                    [
+                        str(link.link_metadata.get("repo") or ""),
+                        str(link.link_metadata.get("repo_full_name") or ""),
+                        str(link.link_metadata.get("url") or ""),
+                    ]
+                )
+
+        repo_target = repo_target or self._extract_github_repo_from_text(*candidate_texts)
+        if repo_target is None:
+            return None
+
+        owner, name = repo_target
+
+        from app.services.capabilities_gateway import (
+            _get_engineering_integration_config,
+            _resolve_github_access_token,
+        )
+
+        config_row = await _get_engineering_integration_config(
+            db=db,
+            business_profile_id=business_profile_id,
+            provider="github_mcp",
+            current_user=current_user,
+        )
+        if config_row is None:
+            return None
+        access_token = await _resolve_github_access_token(config_row)
+        clone_path = f"{workspace_path}/{name}"
+        return WorkspaceRepoContext(
+            owner=owner,
+            name=name,
+            full_name=f"{owner}/{name}",
+            clone_path=clone_path,
+            access_token=access_token,
+            integration_owner_user_id=getattr(config_row, "owner_user_id", None),
+        )
 
     @staticmethod
     def _resolve_chat_mode(context: Optional[Dict[str, Any]]) -> ChatMode:
@@ -1309,6 +1460,7 @@ class WorkspaceToolRuntimeOrchestrator:
     async def _iter_coding_runtime_events(
         self,
         *,
+        db: AsyncSession,
         prompt: str,
         system_prompt: Optional[str],
         domain: str,
@@ -1333,6 +1485,36 @@ class WorkspaceToolRuntimeOrchestrator:
 
         session_id = self._resolve_chat_session_id(context, domain=domain)
         workspace_path = self._resolve_workspace_path(context)
+        repo_context: WorkspaceRepoContext | None = None
+        if str(domain or "").strip().lower() == "engineering":
+            try:
+                repo_context = await self._resolve_workspace_repo_context(
+                    db=db,
+                    business_profile_id=business_profile_id,
+                    current_user=current_user,
+                    context=context,
+                    prompt=prompt,
+                    workspace_path=workspace_path,
+                )
+            except Exception as exc:
+                yield {
+                    "type": "error",
+                    "data": {"message": f"Workspace repo bootstrap failed: {exc}"},
+                }
+                return
+            if repo_context is None:
+                yield {
+                    "type": "error",
+                    "data": {
+                        "message": (
+                            "Engineering cloud runtime requires a GitHub repository URL in the active task or ticket context. "
+                            "The workspace session started in an empty directory because no repo was resolved from the current task."
+                        )
+                    },
+                }
+                return
+            repo_session_suffix = f"{repo_context.owner}--{repo_context.name}".replace("/", "--")
+            session_id = f"{session_id}:repo:{repo_session_suffix}"
         permission_mode = str(
             (context or {}).get("permission_mode")
             or (context or {}).get("permissionMode")
@@ -1344,7 +1526,7 @@ class WorkspaceToolRuntimeOrchestrator:
             session_id=session_id,
             chat_mode=chat_mode,
             ops_domain=str(domain or "").strip().lower() or "engineering",
-            cwd=workspace_path,
+            cwd=repo_context.clone_path if repo_context is not None else workspace_path,
             user_id=raw_user_id,
             business_profile_id=str(business_profile_id),
             permission_mode=permission_mode,
@@ -1366,6 +1548,27 @@ class WorkspaceToolRuntimeOrchestrator:
 
         try:
             await self.coding_runtime.create_session(session_request)
+            if str(domain or "").strip().lower() == "engineering":
+                from app.services.mcp_bootstrap import bootstrap_engineering_ops_mcp_files
+
+                await code_runtime_service.ensure_workspace_exists(session_id, workspace_path=workspace_path)
+                try:
+                    await bootstrap_engineering_ops_mcp_files(
+                        db,
+                        business_profile_id=business_profile_id,
+                        sandbox_session_id=session_id,
+                        owner_user_id=repo_context.integration_owner_user_id if repo_context is not None else UUID(raw_user_id),
+                    )
+                except Exception as exc:
+                    logger.warning("coding runtime MCP bootstrap failed for %s: %s", session_id, exc)
+                if repo_context is not None:
+                    await code_runtime_service.clone_repo_for_session(
+                        session_id,
+                        owner=repo_context.owner,
+                        name=repo_context.name,
+                        clone_path=repo_context.clone_path,
+                        access_token=repo_context.access_token,
+                    )
             await self.coding_runtime.send_message(session_id, message_request)
             async for event in self.coding_runtime.stream_events(session_id):
                 yield event
@@ -2215,6 +2418,7 @@ class WorkspaceToolRuntimeOrchestrator:
                 if use_workspace_coding_runtime:
                     if self.coding_runtime.is_configured():
                         event_source = self._iter_coding_runtime_events(
+                            db=db,
                             prompt=prompt,
                             system_prompt=system_prompt,
                             domain=domain,

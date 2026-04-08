@@ -3170,6 +3170,16 @@ def _require_authorized_scope(authorized_scope: BusinessScope | None, capability
     return authorized_scope
 
 
+def _scoped_current_user(
+    current_user: dict[str, Any] | None,
+    authorized_scope: BusinessScope | None,
+) -> dict[str, Any]:
+    scoped_user = dict(current_user or {})
+    if authorized_scope is not None:
+        scoped_user["business_profile_id"] = str(authorized_scope.business_profile_id)
+    return scoped_user
+
+
 def _current_user_is_superadmin(current_user: dict[str, Any]) -> bool:
     return bool(current_user.get("is_superadmin"))
 
@@ -3754,11 +3764,12 @@ async def _handle_update_growth_signal(
 ) -> dict[str, Any]:
     signal = await _get_growth_signal_in_scope(db=db, signal_id=args.get("signalId"), authorized_scope=authorized_scope)
     payload = args.get("signal") if isinstance(args.get("signal"), dict) else {}
+    scoped_user = _scoped_current_user(current_user, authorized_scope)
     response = await growth_api.update_signal(
         signal_id=signal.id,
         signal=growth_api.SignalUpdate(**payload),
         db=db,
-        current_user=current_user,
+        current_user=scoped_user,
     )
     signal_payload = response.model_dump() if hasattr(response, "model_dump") else {}
     return {
@@ -3778,11 +3789,12 @@ async def _handle_qualify_growth_signal(
 ) -> dict[str, Any]:
     signal = await _get_growth_signal_in_scope(db=db, signal_id=args.get("signalId"), authorized_scope=authorized_scope)
     lead_payload = args.get("lead") if isinstance(args.get("lead"), dict) else {}
+    scoped_user = _scoped_current_user(current_user, authorized_scope)
     response = await growth_api.qualify_signal(
         signal_id=signal.id,
         lead_data=growth_api.LeadCreate(**lead_payload),
         db=db,
-        current_user=current_user,
+        current_user=scoped_user,
     )
     lead = response.model_dump() if hasattr(response, "model_dump") else {}
     return {
@@ -3801,11 +3813,12 @@ async def _handle_dismiss_growth_signal(
     **_: Any,
 ) -> dict[str, Any]:
     signal = await _get_growth_signal_in_scope(db=db, signal_id=args.get("signalId"), authorized_scope=authorized_scope)
+    scoped_user = _scoped_current_user(current_user, authorized_scope)
     await growth_api.dismiss_signal(
         signal_id=signal.id,
         reason=str(args.get("reason") or "").strip() or None,
         db=db,
-        current_user=current_user,
+        current_user=scoped_user,
     )
     return {
         "success": True,
@@ -3823,7 +3836,8 @@ async def _handle_delete_growth_signal(
     **_: Any,
 ) -> dict[str, Any]:
     signal = await _get_growth_signal_in_scope(db=db, signal_id=args.get("signalId"), authorized_scope=authorized_scope)
-    response = await growth_api.delete_signal(signal_id=signal.id, db=db, current_user=current_user)
+    scoped_user = _scoped_current_user(current_user, authorized_scope)
+    response = await growth_api.delete_signal(signal_id=signal.id, db=db, current_user=scoped_user)
     payload = response if isinstance(response, dict) else {"success": True, "deleted_id": str(signal.id)}
     return {
         "success": True,
@@ -3842,11 +3856,12 @@ async def _handle_update_growth_lead(
 ) -> dict[str, Any]:
     lead = await _get_growth_lead_in_scope(db=db, lead_id=args.get("leadId"), authorized_scope=authorized_scope)
     payload = args.get("lead") if isinstance(args.get("lead"), dict) else {}
+    scoped_user = _scoped_current_user(current_user, authorized_scope)
     response = await growth_api.update_lead(
         lead_id=lead.id,
         lead=growth_api.LeadUpdate(**payload),
         db=db,
-        current_user=current_user,
+        current_user=scoped_user,
     )
     lead_payload = response.model_dump() if hasattr(response, "model_dump") else {}
     refreshed_lead = await _get_growth_lead_in_scope(db=db, lead_id=str(lead.id), authorized_scope=authorized_scope)
@@ -3867,6 +3882,7 @@ async def _handle_update_growth_lead_stage(
     **_: Any,
 ) -> dict[str, Any]:
     lead = await _get_growth_lead_in_scope(db=db, lead_id=args.get("leadId"), authorized_scope=authorized_scope)
+    scoped_user = _scoped_current_user(current_user, authorized_scope)
     response = await growth_api.update_lead_stage(
         lead_id=lead.id,
         stage_update=growth_api.LeadStageUpdate(
@@ -3874,7 +3890,7 @@ async def _handle_update_growth_lead_stage(
             notes=str(args.get("notes") or "").strip() or None,
         ),
         db=db,
-        current_user=current_user,
+        current_user=scoped_user,
     )
     lead_payload = response.model_dump() if hasattr(response, "model_dump") else {}
     refreshed_lead = await _get_growth_lead_in_scope(db=db, lead_id=str(lead.id), authorized_scope=authorized_scope)
@@ -3895,10 +3911,11 @@ async def _handle_unqualify_growth_lead(
     **_: Any,
 ) -> dict[str, Any]:
     lead = await _get_growth_lead_in_scope(db=db, lead_id=args.get("leadId"), authorized_scope=authorized_scope)
+    scoped_user = _scoped_current_user(current_user, authorized_scope)
     response = await growth_api.unqualify_lead(
         lead_id=lead.id,
         db=db,
-        current_user=current_user,
+        current_user=scoped_user,
     )
     payload = response if isinstance(response, dict) else {"success": True}
     return {
