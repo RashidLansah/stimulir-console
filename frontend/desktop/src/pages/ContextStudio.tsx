@@ -248,7 +248,7 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
       ? 'workspace'
       : 'task';
 
-  const { activeProfile } = useBusiness();
+  const { activeProfile, loading: businessLoading } = useBusiness();
   const { loading: aiAccessLoading, isWorkspaceAccessible, isWorkerActionable } = useBusinessAiAccess();
   const { addToast } = useToast();
   const { session, user } = useAuth();
@@ -868,7 +868,7 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
     user,
   ]);
 
-  if (!isSetupThread && !aiAccessLoading && !isWorkspaceAccessible(opsDomain)) {
+  if (!isSetupThread && !businessLoading && !aiAccessLoading && !isWorkspaceAccessible(opsDomain)) {
     return (
       <div className="finance-ops-theme flex h-full items-center justify-center px-6 text-center text-sm text-muted-foreground">
         This workspace is disabled by platform controls.

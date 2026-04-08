@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mockUseAuth = vi.fn();
 const mockUseBusiness = vi.fn();
+let mockChatFirstOnboardingEnabled = false;
 
 vi.mock('@/lib/auth/auth-context', () => ({
   useAuth: () => mockUseAuth(),
@@ -15,7 +16,7 @@ vi.mock('@/lib/business-context', () => ({
 }));
 
 vi.mock('@/lib/flags', () => ({
-  isChatFirstOnboardingEnabled: () => false,
+  isChatFirstOnboardingEnabled: () => mockChatFirstOnboardingEnabled,
 }));
 
 vi.mock('@/lib/hooks/useIsMobile', () => ({
@@ -47,6 +48,7 @@ import { RequireAuth } from './RequireAuth';
 
 describe('RequireAuth', () => {
   beforeEach(() => {
+    mockChatFirstOnboardingEnabled = false;
     mockUseAuth.mockReturnValue({
       user: { signup_status: 'approved' },
       loading: false,
@@ -74,6 +76,27 @@ describe('RequireAuth', () => {
 
     expect(screen.getByTestId('require-mfa').getAttribute('data-enabled')).toBe('false');
     expect(screen.getByTestId('require-mfa').getAttribute('data-require-enrollment')).toBe('false');
+    expect(screen.getByText('Protected content')).toBeTruthy();
+  });
+
+
+  it('does not block approved users on the auth gate while business bootstrap is still loading', () => {
+    mockChatFirstOnboardingEnabled = true;
+    window.localStorage.setItem('stimulir_active_profile_id', 'bp-cached');
+    mockUseBusiness.mockReturnValue({
+      activeProfile: null,
+      profiles: [],
+      loading: true,
+    });
+
+    render(
+      <MemoryRouter initialEntries={['/ops/engineering/chat']}>
+        <RequireAuth>
+          <div>Protected content</div>
+        </RequireAuth>
+      </MemoryRouter>,
+    );
+
     expect(screen.getByText('Protected content')).toBeTruthy();
   });
 

@@ -4,6 +4,7 @@ import { useBusiness } from '@/lib/business-context';
 import { traceLoad } from '@/lib/debug/load-trace';
 import { isBootstrapFreshForProfile } from '@/lib/ops/bootstrap-cache';
 import { fetchStartupJson } from '@/lib/api/startup-auth';
+import { readStoredActiveProfileId } from '@/lib/active-profile-storage';
 
 export type OpsWorkspace = 'finance' | 'engineering' | 'growth';
 export type AiAccessScope = 'workspace' | 'worker' | 'feature';
@@ -127,7 +128,8 @@ function normalizePayload(raw: any): BusinessAiAccess {
 export function useBusinessAiAccess(options?: { businessProfileId?: string | null; enabled?: boolean }) {
   const { activeProfile } = useBusiness();
   const { session } = useAuth();
-  const businessProfileId = options?.businessProfileId ?? activeProfile?.id ?? null;
+  const businessProfileId =
+    options?.businessProfileId ?? activeProfile?.id ?? readStoredActiveProfileId() ?? null;
   const enabled = options?.enabled ?? true;
 
   const initialCached = useMemo(
@@ -345,7 +347,7 @@ export function useBusinessAiAccess(options?: { businessProfileId?: string | nul
     return () => {
       window.removeEventListener('focus', handleFocus);
     };
-  }, [fetchAccess]);
+  }, [businessProfileId, fetchAccess]);
 
   const workspaceMap = useMemo(() => {
     const map = new Map<OpsWorkspace, AiAccessToggle>();

@@ -18,6 +18,7 @@ import './index.css'
 import { AppDialogProvider } from './components/ui/app-dialog'
 import { ResponsiveOpsRoute } from './pages/mobile/ResponsiveOpsRoute'
 import { useBusiness } from './lib/business-context'
+import { readStoredActiveProfileId } from './lib/active-profile-storage'
 import { isChatFirstOnboardingEnabled } from './lib/flags'
 import { getDefaultOpsDomain, resolveAppAccessPhase } from './lib/onboarding'
 import { resolveLastOpsLaunchPath } from './lib/ops/routing'
@@ -122,13 +123,37 @@ function IndexRouteRedirect() {
   const { activeProfile, profiles, loading: businessLoading } = useBusiness();
   const isMobile = useIsMobile();
   const chatFirstOnboarding = isChatFirstOnboardingEnabled();
+  const startupProfileId = activeProfile?.id || profiles?.[0]?.id || readStoredActiveProfileId();
+  const deferApprovedBootstrapGate = Boolean(
+    chatFirstOnboarding &&
+      user?.signup_status === 'approved' &&
+      businessLoading &&
+      !activeProfile &&
+      profiles.length === 0
+  );
 
-  if (loading || (user?.signup_status === 'approved' && businessLoading)) {
+  if (loading) {
     return <RouteFallback />;
   }
 
   if (!user) {
     return <Navigate to="/login" replace />;
+  }
+
+  if (deferApprovedBootstrapGate) {
+    const defaultDomain = getDefaultOpsDomain(user);
+    return (
+      <Navigate
+        to={isMobile
+          ? resolveMobileWorkspaceLaunchPath(defaultDomain)
+          : resolveLastOpsLaunchPath(defaultDomain, {
+              businessProfileId: startupProfileId ?? null,
+              forcePrimaryMode: 'chat',
+              freshSession: true,
+            })}
+        replace
+      />
+    );
   }
 
   const accessPhase = resolveAppAccessPhase({

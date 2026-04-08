@@ -26,8 +26,15 @@ export function RequireAuth({ children }: { children: ReactNode }) {
   const isMobile = useIsMobile();
   const chatFirstOnboarding = isChatFirstOnboardingEnabled();
   const setupSessionId = new URLSearchParams(location.search).get('session');
+  const deferApprovedBootstrapGate = Boolean(
+    chatFirstOnboarding &&
+      user?.signup_status === 'approved' &&
+      businessLoading &&
+      !activeProfile &&
+      profiles.length === 0
+  );
 
-  if (loading || (chatFirstOnboarding && user?.signup_status === 'approved' && businessLoading)) {
+  if (loading) {
     return <AuthGateFallback />;
   }
 
@@ -45,11 +52,13 @@ export function RequireAuth({ children }: { children: ReactNode }) {
     user.signup_status === 'approved' &&
     Boolean(user.signup_requested_at) &&
     !hasCompletedPlanOnboarding(user);
-  const accessPhase = resolveAppAccessPhase({
-    user,
-    profiles,
-    featureEnabled: chatFirstOnboarding,
-  });
+  const accessPhase = deferApprovedBootstrapGate
+    ? 'ready'
+    : resolveAppAccessPhase({
+        user,
+        profiles,
+        featureEnabled: chatFirstOnboarding,
+      });
 
   if (!isSynced && user.signup_status === null && user.signup_status !== 'approved') {
     return <AuthGateFallback />;
@@ -94,7 +103,7 @@ export function RequireAuth({ children }: { children: ReactNode }) {
   }
 
   const mfaProfile = activeProfile ?? profiles[0] ?? null;
-  const businessRequiresMfa = Boolean(mfaProfile?.approval_workflows?.requires_mfa);
+  const businessRequiresMfa = !deferApprovedBootstrapGate && Boolean(mfaProfile?.approval_workflows?.requires_mfa);
 
   return <RequireMFA enabled={businessRequiresMfa} requireEnrollment={businessRequiresMfa}>{children}</RequireMFA>;
 }

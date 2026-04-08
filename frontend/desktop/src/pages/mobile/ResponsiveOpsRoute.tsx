@@ -4,6 +4,7 @@ import { useIsMobile } from '@/lib/hooks/useIsMobile';
 import { MobileOpsShell, type OpsDomain } from './MobileOpsShell';
 import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
 import { useBusiness } from '@/lib/business-context';
+import { readStoredActiveProfileId } from '@/lib/active-profile-storage';
 import { publishOpsDomainContext } from '@/lib/business-context';
 import { traceLoad } from '@/lib/debug/load-trace';
 import { ErrorBoundary } from '@/components/errors/ErrorBoundary';
@@ -114,7 +115,7 @@ export function ResponsiveOpsRoute({
   const fallbackDomain: OpsDomain = hasAccessData ? (defaultWorkspace || 'finance') : requestedDomain;
   const effectiveDomain: OpsDomain = requestedAccessible ? requestedDomain : fallbackDomain;
   const shouldRenderMobileShell = shellMode === 'mobile' || isMobile;
-  const activeProfileId = String(activeProfile?.id || '').trim();
+  const activeProfileId = String(activeProfile?.id || readStoredActiveProfileId() || '').trim();
   const aiAccessMatchesProfile = Boolean(
     activeProfileId &&
       aiAccessData?.business_profile_id &&
