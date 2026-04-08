@@ -204,7 +204,10 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
       if (!bootstrapParams) {
         throw new Error('Missing bootstrap parameters');
       }
-      return fetchOpsBootstrap(bootstrapParams);
+      if (!session?.access_token) {
+        throw new Error('Missing auth session for ops bootstrap');
+      }
+      return fetchOpsBootstrap(bootstrapParams, { accessToken: session.access_token });
     },
   });
 

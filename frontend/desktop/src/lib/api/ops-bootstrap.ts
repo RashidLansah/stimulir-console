@@ -1,4 +1,4 @@
-import apiClient from '@/lib/api/client';
+import { fetchStartupJson } from '@/lib/api/startup-auth';
 import type { BusinessProfile } from '@/components/profile/BusinessProfileCard';
 
 export type OpsDomain = 'finance' | 'engineering' | 'growth';
@@ -63,8 +63,14 @@ export interface OpsBootstrapParams {
   limit?: number;
 }
 
-export async function fetchOpsBootstrap(params: OpsBootstrapParams): Promise<OpsBootstrapResponse> {
-  const response = await apiClient.get('/api/v1/ops/bootstrap', {
+export async function fetchOpsBootstrap(
+  params: OpsBootstrapParams,
+  options: { accessToken: string }
+): Promise<OpsBootstrapResponse> {
+  return fetchStartupJson<OpsBootstrapResponse>({
+    path: '/api/v1/ops/bootstrap',
+    accessToken: options.accessToken,
+    businessProfileId: params.business_profile_id || null,
     params: {
       ops_domain: params.ops_domain,
       month: params.month || undefined,
@@ -73,5 +79,4 @@ export async function fetchOpsBootstrap(params: OpsBootstrapParams): Promise<Ops
       limit: params.limit ?? 200,
     },
   });
-  return response.data as OpsBootstrapResponse;
 }

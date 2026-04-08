@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import apiClient from '@/lib/api/client';
+import { useAuth } from '@/lib/auth/auth-context';
 import { useBusiness } from '@/lib/business-context';
 import { traceLoad } from '@/lib/debug/load-trace';
 import { isBootstrapFreshForProfile } from '@/lib/ops/bootstrap-cache';
+import { fetchStartupJson } from '@/lib/api/startup-auth';
 
 export type OpsWorkspace = 'finance' | 'engineering' | 'growth';
 export type AiAccessScope = 'workspace' | 'worker' | 'feature';
@@ -125,6 +126,7 @@ function normalizePayload(raw: any): BusinessAiAccess {
 
 export function useBusinessAiAccess(options?: { businessProfileId?: string | null; enabled?: boolean }) {
   const { activeProfile } = useBusiness();
+  const { session } = useAuth();
   const businessProfileId = options?.businessProfileId ?? activeProfile?.id ?? null;
   const enabled = options?.enabled ?? true;
 
@@ -196,6 +198,16 @@ export function useBusinessAiAccess(options?: { businessProfileId?: string | nul
         return;
       }
 
+      if (!session?.access_token) {
+        setError('Authentication session unavailable for workspace access.');
+        setLoading(false);
+        traceLoad('ai_access.fetch.skip', {
+          reason: 'missing_access_token',
+          businessProfileId,
+        });
+        return;
+      }
+
       const profileChanged = lastProfileIdRef.current !== businessProfileId;
       if (profileChanged) {
         traceLoad('ai_access.profile.changed', {
@@ -245,11 +257,14 @@ export function useBusinessAiAccess(options?: { businessProfileId?: string | nul
           businessProfileId,
           runInBackground,
         });
-        const response = await apiClient.get(
-          `/api/v1/business-settings/${businessProfileId}/ai-access`,
-          controller ? { signal: controller.signal } : undefined
+        const normalized = normalizePayload(
+          await fetchStartupJson({
+            path: `/api/v1/business-settings/${businessProfileId}/ai-access`,
+            accessToken: session.access_token,
+            businessProfileId,
+            signal: controller?.signal,
+          })
         );
-        const normalized = normalizePayload(response.data);
         dataRef.current = normalized;
         setData(normalized);
         writeCachedAccess(businessProfileId, normalized);
@@ -290,7 +305,7 @@ export function useBusinessAiAccess(options?: { businessProfileId?: string | nul
         });
       }
     },
-    [businessProfileId, enabled]
+    [businessProfileId, enabled, session?.access_token]
   );
 
   useEffect(() => {
