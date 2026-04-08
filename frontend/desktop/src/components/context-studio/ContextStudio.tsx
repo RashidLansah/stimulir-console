@@ -56,7 +56,6 @@ import { useAuth } from '@/lib/auth/auth-context';
 import { StimulirLogo } from '@/components/brand/StimulirLogo';
 import { useToast } from '@/components/ui/toaster';
 import { HoverTooltip } from '@/components/ui/hover-tooltip';
-import apiClient from '@/lib/api/client';
 import { AgentInputForm } from '@/components/context/AgentInputForm';
 import { useAppDialog } from '@/components/ui/app-dialog';
 import { formatNotionTargetScope, notionToolsApi, type NotionTarget, type OpsDomainTag } from '@/lib/api/notion-tools';
@@ -74,6 +73,7 @@ import {
   sendVoiceSessionConfirmation,
   sendVoiceSessionMessage,
 } from '@/lib/api/voice-sessions';
+import { fetchChatInputRequests } from '@/lib/api/chat-input-requests';
 import {
   EMPTY_VOICE_SESSION_STATE,
   type AgentArtifactEnvelope,
@@ -1849,7 +1849,7 @@ export function ContextStudio({
   inlineCards,
   layout = { variant: 'fullpage', defaultMode: 'chat_only' },
 }: ContextStudioProps) {
-  const { user } = useAuth();
+  const { user, session: authSession } = useAuth();
   const { activeProfile, emptyStatePrompts = [] } = useBusiness();
   const location = useLocation();
   const { addToast } = useToast();
@@ -2393,17 +2393,26 @@ export function ContextStudio({
       setChatInputRequests([]);
       return;
     }
+    const accessToken = String(authSession?.access_token || '').trim();
+    if (!accessToken) {
+      setChatInputRequests([]);
+      setChatInputLoading(false);
+      return;
+    }
     setChatInputLoading(true);
     try {
-      const response = await apiClient.get(`/api/v1/context/requests/chat/${encodeURIComponent(sid)}`);
-      const rows = Array.isArray(response.data) ? (response.data as ChatAgentInputRequest[]) : [];
+      const rows = (await fetchChatInputRequests({
+        sessionId: sid,
+        accessToken,
+        businessProfileId: businessProfileId || null,
+      })) as ChatAgentInputRequest[];
       setChatInputRequests(rows.filter((row) => String(row.status || '').toLowerCase() === 'pending'));
     } catch {
       // Best-effort only; stream events still surface request cards.
     } finally {
       setChatInputLoading(false);
     }
-  }, []);
+  }, [authSession?.access_token, businessProfileId]);
 
   const buildDeveloperWorkerPin = useCallback((): { pinnedItem: ContextStudioPinnedItem; attachment: ChatAttachment } => {
     const effectiveExecutionTarget = localModeAllowed ? executionTarget : 'cloud';
