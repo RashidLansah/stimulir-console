@@ -71,6 +71,7 @@ from app.services.credit_meter import (
 from app.services.context_studio_artifacts import (
     artifact_is_valid,
     build_grid_artifact_authoring_contract,
+    extract_pinned_tasks_from_messages,
     extract_artifacts_from_text,
     GRID_ARTIFACT_TYPE,
     looks_like_html_style_fragment,
@@ -130,6 +131,30 @@ _ENGINEERING_INTEGRATION_STATUS_TERMS: tuple[str, ...] = (
     "installed",
     "available",
 )
+
+
+def _context_with_task_ids_from_pins(
+    context: Optional[Dict[str, Any]],
+    pinned_tasks: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    ctx = dict(context or {})
+    if not pinned_tasks:
+        return ctx
+
+    existing_ids = ctx.get("task_ids") if isinstance(ctx.get("task_ids"), list) else []
+    merged_ids: List[str] = []
+    seen: set[str] = set()
+    for candidate in [*existing_ids, *[task.get("id") for task in pinned_tasks]]:
+        value = str(candidate or "").strip()
+        if not value or value in seen:
+            continue
+        seen.add(value)
+        merged_ids.append(value)
+
+    if merged_ids:
+        ctx["task_ids"] = merged_ids
+    ctx["pinned_tasks"] = pinned_tasks
+    return ctx
 
 _ENGINEERING_LINEAR_ISSUE_TERMS: tuple[str, ...] = (
     "issue",
@@ -1329,7 +1354,8 @@ async def engineering_chat(
         )
     last_user_message = user_messages[-1].content
 
-    ctx = dict(request.context or {})
+    pinned_tasks = extract_pinned_tasks_from_messages(request.messages)
+    ctx = _context_with_task_ids_from_pins(request.context, pinned_tasks)
     ctx["business_profile_id"] = str(scope.business_profile_id)
     ctx = await augment_business_provider_prompt_context(
         db=db,

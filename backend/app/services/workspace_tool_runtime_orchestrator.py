@@ -571,6 +571,12 @@ class WorkspaceToolRuntimeOrchestrator:
             raw_task_candidates.append(raw_primary_task_id)
         raw_task_ids = ctx.get("task_ids") if isinstance(ctx.get("task_ids"), list) else []
         raw_task_candidates.extend(str(item).strip() for item in raw_task_ids if str(item).strip())
+        pinned_tasks = ctx.get("pinned_tasks") if isinstance(ctx.get("pinned_tasks"), list) else []
+        raw_task_candidates.extend(
+            str(item.get("id") or "").strip()
+            for item in pinned_tasks
+            if isinstance(item, dict) and str(item.get("id") or "").strip()
+        )
         seen_task_ids: set[UUID] = set()
         for raw_task_candidate in raw_task_candidates:
             with contextlib.suppress(Exception):
@@ -647,6 +653,20 @@ class WorkspaceToolRuntimeOrchestrator:
                         str(link.link_metadata.get("url") or ""),
                     ]
                 )
+        for pinned_task in pinned_tasks:
+            if not isinstance(pinned_task, dict):
+                continue
+            candidate_texts.extend(
+                [
+                    str(pinned_task.get("summary") or ""),
+                    str(pinned_task.get("description") or ""),
+                    str(pinned_task.get("reference") or ""),
+                    str(pinned_task.get("external_url") or ""),
+                    str(pinned_task.get("url") or ""),
+                    str(pinned_task.get("repo") or ""),
+                    str(pinned_task.get("repo_full_name") or ""),
+                ]
+            )
 
         repo_target = repo_target or self._extract_github_repo_from_text(*candidate_texts)
         if repo_target is None:
