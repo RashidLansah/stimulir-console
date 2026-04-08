@@ -599,6 +599,33 @@ class WorkspaceToolRuntimeOrchestrator:
         return "/workspace"
 
     @staticmethod
+    def _apply_workspace_repo_root_contract(
+        system_prompt: Optional[str],
+        *,
+        workspace_path: str,
+        repo_clone_path: Optional[str],
+    ) -> Optional[str]:
+        prompt = str(system_prompt or "").strip()
+        repo_root = str(repo_clone_path or "").strip()
+        tenant_root = str(workspace_path or "").strip() or "/workspace"
+        if not repo_root:
+            return prompt or system_prompt
+
+        contract = (
+            "<workspace_repo_mount>\n"
+            "Authoritative filesystem contract for this coding session:\n"
+            f"- Tenant workspace root: `{tenant_root}`\n"
+            f"- Git repository root and current working directory: `{repo_root}`\n"
+            f"- Treat `{repo_root}` as the repo root for git and file operations.\n"
+            f"- Do NOT read from or write to `{tenant_root}` unless the user explicitly asks for the tenant root.\n"
+            f"- Prefer repo-relative paths or absolute paths rooted at `{repo_root}`.\n"
+            "</workspace_repo_mount>"
+        )
+        if not prompt:
+            return contract
+        return f"{prompt}\n\n{contract}"
+
+    @staticmethod
     def _extract_github_repo_from_text(*texts: str) -> tuple[str, str] | None:
         for text in texts:
             sample = str(text or "").strip()
@@ -1695,15 +1722,24 @@ class WorkspaceToolRuntimeOrchestrator:
             metadata={
                 "surfaceMode": str((context or {}).get("surface_mode") or "chat"),
                 "threadType": str((context or {}).get("thread_type") or (context or {}).get("threadType") or ""),
+                "tenantWorkspaceRoot": workspace_path,
+                "repoRoot": repo_context.clone_path if repo_context is not None else workspace_path,
             },
+        )
+        effective_system_prompt = self._apply_workspace_repo_root_contract(
+            system_prompt,
+            workspace_path=workspace_path,
+            repo_clone_path=repo_context.clone_path if repo_context is not None else None,
         )
         message_request = CodingRuntimeMessageRequest(
             message=prompt,
-            system_prompt=system_prompt,
+            system_prompt=effective_system_prompt,
             metadata={
                 "chatMode": chat_mode,
                 "codingIntent": coding_intent,
                 "opsDomain": str(domain or "").strip().lower() or "engineering",
+                "tenantWorkspaceRoot": workspace_path,
+                "repoRoot": repo_context.clone_path if repo_context is not None else workspace_path,
             },
         )
 

@@ -269,6 +269,12 @@ async def test_stream_chat_turn_uses_coding_runtime_for_workspace_mode(monkeypat
         and p.get("tool_name") == "grep_search"
         for p in payloads
     )
+    send_message_mock = orchestrator.coding_runtime.send_message
+    assert send_message_mock.await_count == 1
+    sent_request = send_message_mock.await_args.args[1]
+    assert sent_request.system_prompt is not None
+    assert "/workspace/bp123/smart-form" in sent_request.system_prompt
+    assert "Git repository root and current working directory" in sent_request.system_prompt
     assert "backend, frontend, and docs" in _collect_final_text(payloads)
     assert payloads[-1].get("type") == "done"
 
