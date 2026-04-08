@@ -379,7 +379,8 @@ const AuthContext = createContext<AuthContextType | undefined>(undefined)
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<SyncedUser | null>(() => readCachedAuthSnapshot()?.user ?? null)
   const [session, setSession] = useState<Session | null>(null)
-  const [loading, setLoading] = useState(() => !readCachedAuthSnapshot()?.user)
+  // Keep protected routes gated until Supabase session hydration completes.
+  const [loading, setLoading] = useState(true)
   const [isSynced, setIsSynced] = useState(() => Boolean(readCachedAuthSnapshot()?.user))
   const lastSyncUserIdRef = useRef<string | null>(null)
   const lastNotificationRegistrationUserIdRef = useRef<string | null>(null)

@@ -198,7 +198,7 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
       String(bootstrapParams?.month || ''),
       String(bootstrapParams?.business_profile_id || 'auto'),
     ],
-    enabled: Boolean(user && bootstrapParams),
+    enabled: Boolean(user && session?.access_token && bootstrapParams),
     staleTime: BOOTSTRAP_QUERY_STALE_MS,
     queryFn: async () => {
       if (!bootstrapParams) {
@@ -211,7 +211,7 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
   const refreshProfiles = useCallback(async () => {
     const traceUserId = String(user?.id || '').trim() || null;
     traceLoad('business.refresh.start', { hasUser: Boolean(traceUserId), userId: traceUserId });
-    if (!user) {
+    if (!user || !session?.access_token) {
       setProfiles([]);
       applyResolvedActiveProfile(null, []);
       setLoading(false);
@@ -266,10 +266,10 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
       setLoading(false);
       traceLoad('business.refresh.end', {});
     }
-  }, [applyResolvedActiveProfile, bootstrapQuery, requestedProfileId, user]);
+  }, [applyResolvedActiveProfile, bootstrapQuery, requestedProfileId, session?.access_token, user]);
 
   useEffect(() => {
-    if (!userId) return;
+    if (!userId || !session?.access_token) return;
     const cached = readCachedBusinessContext(userId, currentOpsDomain);
     if (!cached || cached.profiles.length === 0) return;
     setProfiles(cached.profiles);
@@ -286,7 +286,7 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
       profileCount: cached.profiles.length,
       activeProfileId: preferredProfile?.id || null,
     });
-  }, [applyResolvedActiveProfile, currentOpsDomain, requestedProfileId, userId]);
+  }, [applyResolvedActiveProfile, currentOpsDomain, requestedProfileId, session?.access_token, userId]);
 
   useEffect(() => {
     setEmptyStatePrompts([]);
@@ -310,7 +310,7 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     const userId = String(user?.id || '').trim() || null;
     traceLoad('business.refresh.start', { hasUser: Boolean(userId), userId });
-    if (!user) {
+    if (!user || !session?.access_token) {
       setProfiles([]);
       applyResolvedActiveProfile(null, []);
       setLoading(false);
@@ -363,7 +363,7 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
 
     setLoading(Boolean(bootstrapQuery.isFetching && fetchedProfiles.length === 0));
     traceLoad('business.refresh.end', {});
-  }, [applyResolvedActiveProfile, bootstrapQuery.data, bootstrapQuery.isFetching, bootstrapQuery.isPending, requestedProfileId, user, userId]);
+  }, [applyResolvedActiveProfile, bootstrapQuery.data, bootstrapQuery.isFetching, bootstrapQuery.isPending, requestedProfileId, session?.access_token, user, userId]);
 
   useEffect(() => {
     if (!bootstrapQuery.error) return;
