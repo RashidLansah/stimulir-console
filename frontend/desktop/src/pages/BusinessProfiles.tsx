@@ -15,7 +15,6 @@ import { useToast } from '@/components/ui/toaster';
 import apiClient from '@/lib/api/client';
 import { cn } from '@/lib/utils';
 import { useIsMobile } from '@/lib/hooks/useIsMobile';
-import { resolvePathFromRouterState } from '@/lib/navigation/continuity';
 import { resolveLastOpsLaunchPath } from '@/lib/ops/routing';
 import { MobileBottomTabs } from '@/pages/mobile/components/MobileBottomTabs';
 import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
@@ -126,14 +125,10 @@ export function BusinessProfiles() {
   };
 
   const resolveWorkspaceBackPath = (): string => {
-    const fromState = resolvePathFromRouterState(location.state);
-    if (fromState && (fromState.includes('/chat') || fromState.includes('/context/'))) {
-      return fromState;
-    }
-
     return resolveLastOpsLaunchPath(resolveOpsDomain(), {
       businessProfileId: selectedProfile?.id ?? null,
       forcePrimaryMode: 'chat',
+      freshSession: true,
     });
   };
 

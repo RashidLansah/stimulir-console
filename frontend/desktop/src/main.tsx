@@ -150,6 +150,7 @@ function IndexRouteRedirect() {
           : resolveLastOpsLaunchPath(defaultDomain, {
               businessProfileId: activeProfile?.id ?? profiles?.[0]?.id ?? null,
               forcePrimaryMode: 'chat',
+              freshSession: true,
             })}
         replace
       />

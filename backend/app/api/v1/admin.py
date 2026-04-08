@@ -246,6 +246,13 @@ AI_FEATURE_DEFAULTS: Dict[str, Dict[str, Any]] = {
         "superadmin_only": False,
         "business_admin_toggleable": True,
     },
+    "adaptive_compute": {
+        "label": "Adaptive Compute",
+        "enabled": False,
+        "is_preview": True,
+        "superadmin_only": False,
+        "business_admin_toggleable": True,
+    },
     "context_studio": {"label": "Context Studio", "workspace": "finance", "enabled": True, "is_preview": False, "superadmin_only": False},
     "artifact_generation": {"label": "Artifact Generation", "workspace": "finance", "enabled": True, "is_preview": False, "superadmin_only": False},
     "artifact_download_csv": {"label": "Artifact Download .csv", "workspace": "finance", "enabled": True, "is_preview": False, "superadmin_only": False, "business_admin_toggleable": True},

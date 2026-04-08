@@ -42,6 +42,7 @@ from app.api.v1 import (
     tool_doc,
     tool_mail,
     voice_sessions,
+    devices,
 )
 
 api_router = APIRouter()
@@ -90,3 +91,4 @@ api_router.include_router(tool_accounting.router, prefix="/tool-accounting", tag
 api_router.include_router(tool_doc.router, prefix="/tool-doc", tags=["tool-doc"])
 api_router.include_router(ledger.router, tags=["ledger"])
 api_router.include_router(voice_sessions.router, tags=["voice-sessions"])
+api_router.include_router(devices.router, prefix="/devices", tags=["devices"])

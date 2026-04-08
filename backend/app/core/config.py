@@ -37,7 +37,7 @@ class Settings(BaseSettings):
     REDIS_URL: str = "redis://localhost:6379"
 
     # HybrIE
-    # Local dev default points to docker-compose port mapping (hybrie:8080 -> localhost:8001).
+    # Local dev default: native HybrIE on :8001 (Metal) or docker-compose mapping (hybrie:8080 -> :8001).
     HYBRIE_ENDPOINT: str = "http://localhost:8001"
 
     # Supabase Auth

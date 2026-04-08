@@ -121,6 +121,19 @@ function resolveDomainFallbackPath(): string {
   return '/ops/finance/chat';
 }
 
+/** Strip ?session=… and add a ?fresh=… token so the workspace opens a new chat. */
+function stripSessionFromPath(path: string): string {
+  const qIndex = path.indexOf('?');
+  if (qIndex < 0) return `${path}?fresh=${Date.now()}`;
+  const base = path.slice(0, qIndex);
+  const params = new URLSearchParams(path.slice(qIndex));
+  params.delete('session');
+  params.delete('thread');
+  if (!params.has('fresh')) params.set('fresh', String(Date.now()));
+  const search = params.toString();
+  return search ? `${base}?${search}` : base;
+}
+
 /** If the path is a govern route or bare ops base, return the chat route for that domain instead. */
 function preferChatOverGovern(path: string): string {
   // Bare /ops/{domain} would render DesktopSplitView → govern redirect
@@ -161,9 +174,10 @@ export function resolvePostAuthPath(state: unknown, options?: { preferRoot?: boo
 }
 
 export function resolveBackToAppPath(): string {
+  // Always land on a fresh chat — never resume a stale session.
   const lastRoute = readLastAppRoute();
-  if (lastRoute) return preferChatOverGovern(lastRoute);
-  return resolveDomainFallbackPath();
+  const base = lastRoute ? preferChatOverGovern(lastRoute) : resolveDomainFallbackPath();
+  return stripSessionFromPath(base);
 }
 
 export function normalizeMobileChatHomePath(path: string): string {

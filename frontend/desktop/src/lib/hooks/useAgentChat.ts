@@ -150,6 +150,104 @@ function describeAnalysisPhase(phase: string): string {
   }
 }
 
+/**
+ * Merge backend-rehydrated messages with locally-stored messages.
+ *
+ * The backend transcript may lack rich client-side data that only the
+ * streaming path captured:
+ *   - widget contentParts (interactive HTML widgets)
+ *   - _extAppCards embedded in tool call outputs/results
+ *   - tool call outputs entirely (backend may omit large payloads)
+ *
+ * For each message present in both sets (matched by id), we use the backend
+ * version as the base and carry over any missing rich parts from the local
+ * copy.  Messages only in the backend set are returned as-is.
+ */
+function mergeLocalRichParts(
+  backendMessages: ChatMessage[],
+  localMessages: ChatMessage[],
+): ChatMessage[] {
+  if (localMessages.length === 0) return backendMessages;
+
+  const localById = new Map<string, ChatMessage>();
+  for (const msg of localMessages) {
+    localById.set(msg.id, msg);
+  }
+
+  return backendMessages.map((backendMsg) => {
+    const localMsg = localById.get(backendMsg.id);
+    if (!localMsg) return backendMsg;
+
+    // --- Carry over widget contentParts missing from the backend ---
+    const backendParts = backendMsg.contentParts || [];
+    const localParts = localMsg.contentParts || [];
+    const localWidgets = localParts.filter((p) => p.type === 'widget');
+    const backendHasWidgets = backendParts.some((p) => p.type === 'widget');
+
+    let mergedParts = backendParts;
+    if (localWidgets.length > 0 && !backendHasWidgets) {
+      // Preserve ordering: insert widgets at their original positions.
+      // Simple approach: append local widgets that the backend lacks.
+      mergedParts = [...backendParts, ...localWidgets];
+    }
+
+    // --- Carry over _extAppCards in tool call outputs/results ---
+    const localToolCalls = localMsg.toolCalls || [];
+    const backendToolCalls = backendMsg.toolCalls || [];
+    let mergedToolCalls = backendToolCalls;
+    if (localToolCalls.length > 0) {
+      const localToolMap = new Map<string, typeof localToolCalls[0]>();
+      for (const tc of localToolCalls) localToolMap.set(tc.id, tc);
+
+      mergedToolCalls = backendToolCalls.map((btc) => {
+        const ltc = localToolMap.get(btc.id);
+        if (!ltc) return btc;
+        const backendOutput = (typeof btc.output === 'object' && btc.output) ? btc.output as Record<string, any> : {};
+        const localOutput = (typeof ltc.output === 'object' && ltc.output) ? ltc.output as Record<string, any> : {};
+        // If backend output is missing _extAppCards but local has them, merge
+        if (!Array.isArray(backendOutput._extAppCards) && Array.isArray(localOutput._extAppCards)) {
+          return {
+            ...btc,
+            output: { ...backendOutput, _extAppCards: localOutput._extAppCards, _invocationId: localOutput._invocationId || backendOutput._invocationId },
+          };
+        }
+        return btc;
+      });
+    }
+
+    // --- Carry over _extAppCards in contentParts tool_call results ---
+    if (localParts.length > 0) {
+      const localPartMap = new Map<string, typeof localParts[0]>();
+      for (const p of localParts) {
+        if (p.type === 'tool_call' && p.toolCallId) localPartMap.set(p.toolCallId, p);
+      }
+      mergedParts = mergedParts.map((bp) => {
+        if (bp.type !== 'tool_call' || !bp.toolCallId) return bp;
+        const lp = localPartMap.get(bp.toolCallId);
+        if (!lp || lp.type !== 'tool_call') return bp;
+        const bResult = (typeof bp.result === 'object' && bp.result) ? bp.result as Record<string, any> : {};
+        const lResult = (typeof lp.result === 'object' && lp.result) ? lp.result as Record<string, any> : {};
+        if (!Array.isArray(bResult._extAppCards) && Array.isArray(lResult._extAppCards)) {
+          return {
+            ...bp,
+            result: { ...bResult, _extAppCards: lResult._extAppCards, _invocationId: lResult._invocationId || bResult._invocationId },
+          };
+        }
+        return bp;
+      });
+    }
+
+    const needsMerge = mergedParts !== backendParts || mergedToolCalls !== backendToolCalls;
+    if (!needsMerge) return backendMsg;
+
+    return {
+      ...backendMsg,
+      contentParts: mergedParts,
+      toolCalls: mergedToolCalls,
+    };
+  });
+}
+
 function describeAnalysisStatus(label: string, detail?: string): string {
   const safeLabel = String(label || '').trim();
   const safeDetail = String(detail || '').trim();
@@ -352,6 +450,7 @@ export function extractExtAppCardsFromMessages(
 
   let restoredCards: RuntimeExtAppCard[] = [];
   for (const message of messages || []) {
+    // Check toolCalls[].output for ext-app cards
     for (const tool of message.toolCalls || []) {
       const output = tool.output;
       if (!output || typeof output !== 'object') continue;
@@ -363,6 +462,26 @@ export function extractExtAppCardsFromMessages(
           : [];
       if (rawCards.length === 0) continue;
       const invocationId = String(outputRecord._invocationId || outputRecord.invocationId || tool.id || '').trim();
+      const runtimeCards: RuntimeExtAppCard[] = rawCards.map((card: any) => ({
+        ...card,
+        invocationId: String(card?.invocationId || invocationId).trim(),
+        scope: card?.scope || scope,
+      }));
+      restoredCards = mergeRuntimeExtAppCards(restoredCards, runtimeCards);
+    }
+    // Fallback: check contentParts[].result for ext-app cards not found in toolCalls
+    for (const part of message.contentParts || []) {
+      if (part.type !== 'tool_call') continue;
+      const result = part.result;
+      if (!result || typeof result !== 'object') continue;
+      const resultRecord = result as Record<string, any>;
+      const rawCards = Array.isArray(resultRecord._extAppCards)
+        ? resultRecord._extAppCards
+        : Array.isArray(resultRecord.cards)
+          ? resultRecord.cards
+          : [];
+      if (rawCards.length === 0) continue;
+      const invocationId = String(resultRecord._invocationId || resultRecord.invocationId || part.toolCallId || '').trim();
       const runtimeCards: RuntimeExtAppCard[] = rawCards.map((card: any) => ({
         ...card,
         invocationId: String(card?.invocationId || invocationId).trim(),
@@ -1558,20 +1677,24 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
               messages: hydratedMessages,
             };
             if (sessionRef.current?.id !== sessionId) return;
-            sessionRef.current = mergedSession;
-            setSession(mergedSession);
-            setMessages(hydratedMessages);
-            conversationRef.current = hydratedMessages.map((m) => ({
+            // Merge rich client-side parts (widgets, ext-app cards) from the
+            // locally-stored messages into the backend-hydrated messages so
+            // interactive components survive page reloads.
+            const finalMessages = mergeLocalRichParts(hydratedMessages, storedMessages);
+            sessionRef.current = { ...mergedSession, messages: finalMessages };
+            setSession(sessionRef.current);
+            setMessages(finalMessages);
+            conversationRef.current = finalMessages.map((m) => ({
               role: m.role as 'user' | 'assistant' | 'system',
               content: m.content,
             }));
             const backendCards = restorePersistentExtAppCards(
               sessionId,
-              hydratedMessages,
+              finalMessages,
               mergedMetadata,
             );
             _setExtAppCards(backendCards);
-            saveConversationToStorage(sessionId, hydratedMessages, {
+            saveConversationToStorage(sessionId, finalMessages, {
               title: mergedSession.title,
               summary: String(mergedMetadata.summary || ''),
             });
@@ -3330,8 +3453,34 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                 }));
                 if (incomingCards.length > 0) {
                   setExtAppCards((prev) => mergeRuntimeExtAppCards(prev, incomingCards));
+                  // Embed ext-app cards into both toolCalls and contentParts in a
+                  // single setMessages call so the original tool result data is
+                  // preserved (not overwritten) and cards persist across reloads.
                   setMessages(prev => prev.map(msg => {
                     if (msg.id !== assistantMsgId) return msg;
+
+                    // --- update toolCalls ---
+                    const tools = [...(msg.toolCalls || [])];
+                    const matchToolIndex = toolCallId
+                      ? tools.findIndex((t) => t.id === toolCallId)
+                      : tools.length - 1;
+                    if (matchToolIndex >= 0) {
+                      const matchedTool = tools[matchToolIndex];
+                      const existingOutput =
+                        typeof matchedTool.output === 'object' && matchedTool.output
+                          ? matchedTool.output
+                          : {};
+                      tools[matchToolIndex] = {
+                        ...matchedTool,
+                        output: {
+                          ...existingOutput,
+                          _extAppCards: event.cards,
+                          _invocationId: extInvocationId,
+                        },
+                      };
+                    }
+
+                    // --- update contentParts ---
                     const nextParts = (msg.contentParts || []).map((part) => {
                       if (part.type !== 'tool_call') return part;
                       const existingResult =
@@ -3355,34 +3504,9 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                         },
                       };
                     });
-                    return { ...msg, contentParts: nextParts };
+
+                    return { ...msg, toolCalls: tools, contentParts: nextParts };
                   }));
-                  // Embed into the matching tool call output for persistence across refreshes
-                  if (toolCallId) {
-                    upsertToolCall('completed', {
-                      output: {
-                        _extAppCards: event.cards,
-                        _invocationId: extInvocationId,
-                      },
-                    });
-                  } else {
-                    // No active tool call — try to embed in the last tool call on the message
-                    setMessages(prev => prev.map(msg => {
-                      if (msg.id !== assistantMsgId || !msg.toolCalls?.length) return msg;
-                      const tools = [...msg.toolCalls];
-                      const lastTool = tools[tools.length - 1];
-                      const existingOutput = (typeof lastTool.output === 'object' && lastTool.output) ? lastTool.output : {};
-                      tools[tools.length - 1] = {
-                        ...lastTool,
-                        output: {
-                          ...existingOutput,
-                          _extAppCards: event.cards,
-                          _invocationId: extInvocationId,
-                        },
-                      };
-                      return { ...msg, toolCalls: tools };
-                    }));
-                  }
                 }
               }
 

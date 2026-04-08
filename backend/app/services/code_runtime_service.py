@@ -608,6 +608,32 @@ class CodeRuntimeService:
         except Exception:
             pass
 
+    async def cleanup_stale_sessions(self, max_age_hours: int = 24) -> int:
+        """Delete sandbox sessions not used in the last N hours. Returns count deleted."""
+        from app.models.engineering_ops import EngineeringSandboxSession
+
+        cutoff = _now() - timedelta(hours=max_age_hours)
+        deleted = 0
+        try:
+            async with AsyncSessionLocal() as db:
+                result = await db.execute(
+                    select(EngineeringSandboxSession).where(
+                        EngineeringSandboxSession.last_used_at < cutoff
+                    )
+                )
+                stale = result.scalars().all()
+                for session in stale:
+                    try:
+                        await self.delete_session(str(session.sandbox_session_id))
+                    except Exception:
+                        pass
+                    await db.delete(session)
+                    deleted += 1
+                await db.commit()
+        except Exception as exc:
+            logger.warning("cleanup_stale_sessions failed: %s", exc)
+        return deleted
+
     # =====================================================================
     # Legacy ACP methods (kept for backward compatibility during migration)
     # =====================================================================
@@ -1327,6 +1353,20 @@ class CodeRuntimeService:
             "  </response_format>\n"
             "</developer_task_handoff>"
         )
+
+    async def ensure_workspace_exists(self, sandbox_session_id: str, *, workspace_path: str = "/workspace") -> None:
+        """Ensure the workspace directory exists in the sandbox session."""
+        safe_path = shlex.quote(workspace_path)
+        prompt = self._build_command_prompt(
+            command=f"mkdir -p {safe_path} && echo 'workspace-ready'",
+            cwd="/",
+            timeout_seconds=10,
+        )
+        try:
+            async for _ in self._iter_stream_events(sandbox_session_id, prompt, timeout_seconds=15):
+                pass
+        except Exception as exc:
+            logger.warning("ensure_workspace_exists failed for session %s path %s: %s", sandbox_session_id, workspace_path, exc)
 
     async def clone_repo_for_session(
         self,

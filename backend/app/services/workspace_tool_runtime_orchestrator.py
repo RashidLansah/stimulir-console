@@ -17,7 +17,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-from app.models.engineering_ops import EngineeringSandboxSession
+from app.models.engineering_ops import EngineeringIntegrationConfig, EngineeringSandboxSession
 from app.models.task import BusinessProfile
 from app.models.user import ProfileMember, User
 from app.services.autumn import AutumnError
@@ -501,10 +501,17 @@ class WorkspaceToolRuntimeOrchestrator:
         thread_type = str(ctx.get("thread_type") or ctx.get("threadType") or "thread").strip() or "thread"
         return f"{domain}:{task_id}:{month_key}:{thread_type}"
 
-    def _resolve_workspace_path(self, context: Optional[Dict[str, Any]]) -> str:
+    def _resolve_workspace_path(self, context: Optional[Dict[str, Any]], *, business_profile_id: Optional[UUID] = None) -> str:
         ctx = context or {}
-        workspace = str(ctx.get("sandbox_workspace_path") or "/workspace").strip()
-        return workspace or "/workspace"
+        explicit = str(ctx.get("sandbox_workspace_path") or "").strip()
+        if explicit:
+            return explicit
+        # Tenant-scoped workspace: /workspace/{bp_short_id} isolates business profiles
+        bp_id = business_profile_id or self._resolve_business_profile_id(ctx)
+        if bp_id:
+            bp_short = str(bp_id).replace("-", "")[:12]
+            return f"/workspace/{bp_short}"
+        return "/workspace"
 
     @staticmethod
     def _resolve_chat_mode(context: Optional[Dict[str, Any]]) -> ChatMode:
@@ -803,7 +810,8 @@ class WorkspaceToolRuntimeOrchestrator:
         chat_session_id: str,
         domain: str,
         workspace_path: str,
-    ) -> str:
+    ) -> tuple[str, bool]:
+        """Return (sandbox_session_id, is_new_session)."""
         result = await db.execute(
             select(EngineeringSandboxSession).where(
                 EngineeringSandboxSession.user_id == user_id,
@@ -833,14 +841,72 @@ class WorkspaceToolRuntimeOrchestrator:
             db.add(mapping)
             await db.commit()
             await db.refresh(mapping)
-            return str(mapping.sandbox_session_id)
+            return str(mapping.sandbox_session_id), True
 
         mapping.last_used_at = datetime.utcnow()
         await db.commit()
         # Strict no-fallback policy: do not preflight/recreate on every turn.
         # Reuse the persisted session immediately so chat stream startup latency
         # is not gated by an extra upstream round-trip.
-        return str(mapping.sandbox_session_id or "")
+        return str(mapping.sandbox_session_id or ""), False
+
+    async def _bootstrap_sandbox_workspace(
+        self,
+        *,
+        db: AsyncSession,
+        sandbox_session_id: str,
+        user_id: UUID,
+        business_profile_id: UUID,
+        workspace_path: str,
+        domain: str,
+    ) -> None:
+        """Provision tenant-scoped workspace: mkdir, MCP bootstrap, clone default repo."""
+        from app.services.mcp_bootstrap import bootstrap_engineering_ops_mcp_files
+
+        # 1. Ensure tenant workspace directory exists
+        await code_runtime_service.ensure_workspace_exists(sandbox_session_id, workspace_path=workspace_path)
+
+        # 2. Bootstrap MCP tools (GitHub, Linear tokens)
+        try:
+            await bootstrap_engineering_ops_mcp_files(
+                db,
+                business_profile_id=business_profile_id,
+                sandbox_session_id=sandbox_session_id,
+                owner_user_id=user_id,
+            )
+        except Exception as exc:
+            logger.warning("sandbox workspace MCP bootstrap failed: %s", exc)
+
+        # 3. Clone the default configured repo into tenant workspace
+        try:
+            result = await db.execute(
+                select(EngineeringIntegrationConfig).where(
+                    EngineeringIntegrationConfig.business_profile_id == business_profile_id,
+                    EngineeringIntegrationConfig.provider == "github_mcp",
+                    EngineeringIntegrationConfig.enabled.is_(True),
+                )
+            )
+            config_row = result.scalar_one_or_none()
+            if config_row and isinstance(config_row.config, dict):
+                repos = config_row.config.get("repos") or []
+                short_id = sandbox_session_id[-8:] if len(sandbox_session_id) > 8 else sandbox_session_id
+                for repo in repos:
+                    if not isinstance(repo, dict):
+                        continue
+                    owner = str(repo.get("owner") or "").strip()
+                    name = str(repo.get("name") or "").strip()
+                    if not owner or not name:
+                        continue
+                    clone_path = f"{workspace_path}/{name}-{short_id}"
+                    await code_runtime_service.clone_repo_for_session(
+                        sandbox_session_id,
+                        owner=owner,
+                        name=name,
+                        clone_path=clone_path,
+                    )
+                    break  # Clone the first configured repo
+        except Exception as exc:
+            logger.warning("sandbox workspace repo clone failed: %s", exc)
 
     def _sse(self, payload: Dict[str, Any]) -> str:
         return f"data: {json.dumps(payload)}\n\n"
@@ -1739,6 +1805,13 @@ class WorkspaceToolRuntimeOrchestrator:
                     "tool_call_id": call_id,
                     "turn": tool_turn_count,
                 })
+                _tool_call_id = f"{capability_key}:{call_id}"
+                yield self._sse({
+                    "type": "tool_call_start",
+                    "tool_call_id": _tool_call_id,
+                    "tool_name": capability_key,
+                    "arguments": call_args,
+                })
 
                 tool_result_content: str
                 tool_success: bool
@@ -1807,6 +1880,28 @@ class WorkspaceToolRuntimeOrchestrator:
                         except Exception:
                             pass
 
+                    # Extract ext-app cards from capability result for frontend persistence
+                    _cards = result.get("cards", []) if isinstance(result, dict) else []
+                    _invocation_id = str(invocation.id) if invocation else call_id
+                    _tool_result_payload = dict(result) if isinstance(result, dict) else {"success": tool_success}
+                    if _cards:
+                        _tool_result_payload["_extAppCards"] = _cards
+                    _tool_result_payload["_invocationId"] = _invocation_id
+
+                    yield self._sse({
+                        "type": "tool_call_result",
+                        "tool_call_id": _tool_call_id,
+                        "tool_name": capability_key,
+                        "result": _tool_result_payload,
+                        "success": tool_success,
+                    })
+                    if _cards:
+                        yield self._sse({
+                            "type": "ext_app_cards",
+                            "capability": capability_key,
+                            "invocationId": _invocation_id,
+                            "cards": _cards,
+                        })
                     yield self._sse({
                         "type": "tool_result",
                         "capability": capability_key,
@@ -1829,6 +1924,13 @@ class WorkspaceToolRuntimeOrchestrator:
                         "error": exc.message if hasattr(exc, "message") else str(exc),
                     })
                     tool_success = False
+                    yield self._sse({
+                        "type": "tool_call_result",
+                        "tool_call_id": _tool_call_id,
+                        "tool_name": capability_key,
+                        "result": {"success": False, "error": exc.message if hasattr(exc, "message") else str(exc)},
+                        "success": False,
+                    })
                     yield self._sse({
                         "type": "tool_result",
                         "capability": capability_key,
@@ -1856,6 +1958,13 @@ class WorkspaceToolRuntimeOrchestrator:
                         "error": str(exc) or "Tool execution failed",
                     })
                     tool_success = False
+                    yield self._sse({
+                        "type": "tool_call_result",
+                        "tool_call_id": _tool_call_id,
+                        "tool_name": capability_key,
+                        "result": {"success": False, "error": str(exc) or "Tool execution failed"},
+                        "success": False,
+                    })
                     yield self._sse({
                         "type": "tool_result",
                         "capability": capability_key,
@@ -2795,7 +2904,7 @@ class WorkspaceToolRuntimeOrchestrator:
 
             if should_use_sandbox_stream:
                 try:
-                    sandbox_session_id = await self._ensure_sandbox_session(
+                    sandbox_session_id, is_new_sandbox = await self._ensure_sandbox_session(
                         db=db,
                         user_id=user_id,
                         business_profile_id=business_profile_id,
@@ -2803,6 +2912,15 @@ class WorkspaceToolRuntimeOrchestrator:
                         domain=domain,
                         workspace_path=workspace_path,
                     )
+                    if is_new_sandbox:
+                        await self._bootstrap_sandbox_workspace(
+                            db=db,
+                            sandbox_session_id=sandbox_session_id,
+                            user_id=user_id,
+                            business_profile_id=business_profile_id,
+                            workspace_path=workspace_path,
+                            domain=domain,
+                        )
                 except CodeRuntimeUnavailableError as exc:
                     yield self._sse(
                         {

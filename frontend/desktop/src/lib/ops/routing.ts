@@ -26,6 +26,17 @@ function getLastPrimaryModeStorageKey(
   return `${LAST_PRIMARY_MODE_KEY_PREFIX}${domain}:${String(businessProfileId || 'none').trim() || 'none'}:${String(monthKey || 'none').trim() || 'none'}`;
 }
 
+function stripSessionParam(path: string): string {
+  const qIndex = path.indexOf('?');
+  if (qIndex < 0) return path;
+  const base = path.slice(0, qIndex);
+  const params = new URLSearchParams(path.slice(qIndex));
+  params.delete('session');
+  if (!params.has('fresh')) params.set('fresh', String(Date.now()));
+  const search = params.toString();
+  return search ? `${base}?${search}` : base;
+}
+
 function sanitizeOpsChatPath(domain: OnboardingOpsDomain, path: unknown): string | null {
   const value = String(path || '').trim();
   if (!value.startsWith('/')) return null;
@@ -228,6 +239,8 @@ export function resolveLastOpsLaunchPath(
     monthKey?: string | null;
     chatSessionId?: string | null;
     forcePrimaryMode?: OpsPrimaryMode;
+    /** When true, strip any persisted session ID so the user lands on a fresh chat. */
+    freshSession?: boolean;
   },
 ): string {
   const businessProfileId = options?.businessProfileId ?? null;
@@ -242,11 +255,17 @@ export function resolveLastOpsLaunchPath(
 
   if (lastPrimaryMode === 'chat') {
     const lastChatPath = readLastOpsChatPath(domain, businessProfileId, monthKey);
-    if (lastChatPath) return lastChatPath;
+    if (lastChatPath) {
+      if (options?.freshSession) {
+        return stripSessionParam(lastChatPath);
+      }
+      return lastChatPath;
+    }
   }
 
   return getOpsChatPath(domain, {
-    sessionId: options?.chatSessionId || undefined,
+    sessionId: options?.freshSession ? undefined : (options?.chatSessionId || undefined),
     monthKey: monthKey || undefined,
+    freshToken: options?.freshSession ? String(Date.now()) : undefined,
   });
 }

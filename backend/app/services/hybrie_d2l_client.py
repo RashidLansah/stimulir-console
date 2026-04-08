@@ -92,6 +92,33 @@ class HybrieD2LClient:
             chat_hints=dict(data.get("chat_hints") or {}),
         )
 
+    async def push_conditioning(
+        self,
+        *,
+        adapter_id: str,
+        source_document: str,
+        scope_type: str | None = None,
+        scope_key: str | None = None,
+        ttl_seconds: int | None = None,
+    ) -> dict[str, Any]:
+        """Push adapter conditioning to HybrIE for cloud inference.
+
+        Used when a desktop peer generates an adapter locally and needs
+        the cloud HybrIE to condition cloud LLM responses with the
+        adapter's source material.
+        """
+        payload: dict[str, Any] = {
+            "adapter_id": adapter_id,
+            "source_document": source_document,
+        }
+        if scope_type:
+            payload["scope_type"] = scope_type
+        if scope_key:
+            payload["scope_key"] = scope_key
+        if ttl_seconds:
+            payload["ttl_seconds"] = int(ttl_seconds)
+        return await self._request_json("POST", "/v1/d2l/conditioning", json=payload)
+
     async def get_adapter(self, adapter_id: str) -> HybrieAdapterRecord:
         data = await self._request_json("GET", f"/v1/adapters/{adapter_id}")
         spec = dict(data.get("spec") or {})

@@ -6897,9 +6897,21 @@ async def _handle_list_business_profiles(
     current_user: dict[str, Any],
     **_: Any,
 ) -> dict[str, Any]:
-    """List business profiles the current user belongs to -- stub handler."""
-    # TODO: Wire to business_profiles API query logic
-    return {"success": True, "data": {"profiles": []}}
+    """List business profiles the current user belongs to."""
+    profiles = await business_profiles_api.list_business_profiles(
+        skip=0, limit=100, db=db, current_user=current_user,
+    )
+    result: dict[str, Any] = {
+        "success": True,
+        "data": {"profiles": profiles},
+    }
+    if not profiles:
+        result["agentHint"] = (
+            "The user has no business profiles yet. "
+            "Guide them to create one using create_business_profile with their business name, "
+            "then continue the onboarding flow with set_onboarding_goal."
+        )
+    return result
 
 
 async def _handle_get_billing_status(
@@ -6907,11 +6919,34 @@ async def _handle_get_billing_status(
     db: AsyncSession,
     scope: dict[str, Any],
     authorized_scope: BusinessScope | None,
+    current_user: dict[str, Any] | None = None,
     **_: Any,
 ) -> dict[str, Any]:
-    """Get billing status -- stub handler."""
-    # TODO: Wire to billing API query logic
-    return {"success": True, "data": {"billing": {}}}
+    """Get billing and subscription status for the scoped business profile."""
+    bp_id = str(scope.get("businessProfileId") or "").strip()
+    if not bp_id and authorized_scope:
+        bp_id = str(authorized_scope.business_profile_id)
+    try:
+        resp = await billing_api.get_billing_customer(
+            business_profile_id=bp_id or None,
+            current_user=current_user or {},
+            db=db,
+        )
+        return {
+            "success": True,
+            "data": {"billing": resp.customer, "customerId": resp.customer_id},
+        }
+    except Exception as exc:
+        logger.debug("get_billing_status: billing lookup failed: %s", exc)
+        return {
+            "success": True,
+            "data": {"billing": {}, "unavailable": True},
+            "agentHint": (
+                "Billing data is not available right now. "
+                "Continue the onboarding flow without billing — "
+                "the user can set up billing later from Settings."
+            ),
+        }
 
 
 async def _handle_get_dashboard_summary(
@@ -6922,9 +6957,25 @@ async def _handle_get_dashboard_summary(
     authorized_scope: BusinessScope | None,
     **_: Any,
 ) -> dict[str, Any]:
-    """Get dashboard summary -- stub handler."""
-    # TODO: Wire to task aggregation query logic
-    return {"success": True, "data": {"summary": {}}}
+    """Get dashboard summary with task counts for the scoped business profile."""
+    if not authorized_scope:
+        return {
+            "success": True,
+            "data": {"summary": {}},
+            "agentHint": "No active business profile. Guide the user to select or create one first.",
+        }
+    bp_id = authorized_scope.business_profile_id
+    result = await db.execute(
+        select(Task.status, func.count(Task.id))
+        .where(Task.business_profile_id == bp_id, Task.deleted_at.is_(None))
+        .group_by(Task.status)
+    )
+    counts = {str(row[0]): row[1] for row in result.all()}
+    total = sum(counts.values())
+    return {
+        "success": True,
+        "data": {"summary": {"taskCounts": counts, "totalTasks": total}},
+    }
 
 
 # ── Schedule capability handlers ────────────────────────────────────────────

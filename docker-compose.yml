@@ -27,10 +27,14 @@ services:
       timeout: 10s
       retries: 3
 
-  # HybrIE - Primary inference layer
+  # HybrIE - Containerised inference layer (cloud-proxy / Linux GPU only).
+  # On macOS, run HybrIE natively with Metal instead (HYBRIE_NATIVE=true).
+  # This service is in the "hybrie-docker" profile so it does NOT start by default.
   hybrie:
-    image: ghcr.io/tosi-n/hybrie-server:${HYBRIE_SERVER_IMAGE_TAG:-0.1.13}
+    image: ghcr.io/tosi-n/hybrie-server:${HYBRIE_SERVER_IMAGE_TAG:-0.1.14}
     platform: linux/amd64
+    profiles:
+      - hybrie-docker
     environment:
       - RUST_LOG=info
       - HYBRIE_API_KEY=${HYBRIE_API_KEY:-hybrie}
@@ -62,8 +66,10 @@ services:
       timeout: 10s
       retries: 5
 
+  # D2L Bridge - LoRA adapter generation (pure Python, no GPU requirement).
+  # Always starts as a core service — shared mount lets native HybrIE read generated adapters.
   d2l-bridge:
-    image: ghcr.io/tosi-n/hybrie-d2l-bridge:${HYBRIE_D2L_BRIDGE_IMAGE_TAG:-0.1.13}
+    image: ghcr.io/tosi-n/hybrie-d2l-bridge:${HYBRIE_D2L_BRIDGE_IMAGE_TAG:-0.1.14}
     platform: linux/amd64
     environment:
       - HYBRIE_HF_BUCKET=${HYBRIE_HF_BUCKET:-tosi-n/hybrie-mount}
@@ -74,6 +80,8 @@ services:
       - HYBRIE_D2L_BRIDGE_PORT=8787
     volumes:
       - ${HYBRIE_MOUNT_ROOT_HOST:-/Users/tosi-n/hybrie-mounts}:/hybrie-mounts
+      # Identity mount so native HybrIE's host-path output_dir is writable inside the container
+      - ${HYBRIE_MOUNT_ROOT_HOST:-/Users/tosi-n/hybrie-mounts}:${HYBRIE_MOUNT_ROOT_HOST:-/Users/tosi-n/hybrie-mounts}
     ports:
       - "8787:8787"
     networks:
@@ -92,7 +100,7 @@ services:
     platform: linux/amd64
     environment:
       - HYBRIE_API_KEY=${HYBRIE_API_KEY:-hybrie}
-      - AGENT_MODEL_BASE_URL=http://hybrie:8080/v1
+      - AGENT_MODEL_BASE_URL=${HYBRIE_INTERNAL_URL:-http://host.docker.internal:8001}/v1
       - DISPLAY=:99
       - SERVICE_NAME=execution-engine
       - HEADLESS=${EXECUTION_ENGINE_HEADLESS:-true}
@@ -229,8 +237,6 @@ services:
       #   cd ../agent-ping && cross build --release --target x86_64-unknown-linux-gnu
       # Then uncomment:
       # - ../agent-ping/target/x86_64-unknown-linux-gnu/release/main:/usr/local/bin/agent-ping:ro
-    depends_on:
-      - hybrie
     networks:
       - stimulir-network
     healthcheck:
@@ -275,15 +281,13 @@ services:
       - CODE_RUNTIME_USE_REST_API=true
       - CODING_RUNTIME_MODEL=${CODING_RUNTIME_MODEL:-moonshotai/Kimi-K2.5}
       - OPENAI_API_KEY=${HYBRIE_API_KEY:-hybrie}
-      - OPENAI_BASE_URL=http://hybrie:8080/v1
+      - OPENAI_BASE_URL=${HYBRIE_INTERNAL_URL:-http://host.docker.internal:8001}/v1
       - STIMULIR_BACKEND_INTERNAL_BASE_URL=http://backend:8000
       - STIMULIR_BACKEND_INTERNAL_API_KEY=${CODE_RUNTIME_API_KEY:-code-runtime-dev-token}
     volumes:
       - ./:/workspace
     ports:
       - "2468:2468"
-    depends_on:
-      - hybrie
     networks:
       - stimulir-network
     profiles:
@@ -310,8 +314,8 @@ services:
       - AUTUMN_BASE_URL=${AUTUMN_BASE_URL:-https://api.useautumn.com/v1}
       - HYBRIE_API_KEY=${HYBRIE_API_KEY:-hybrie}
       - EXA_API_KEY=${EXA_API_KEY:-}
-      - HYBRIE_API_URL=http://hybrie:8080
-      - HYBRIE_ENDPOINT=http://hybrie:8080
+      - HYBRIE_API_URL=${HYBRIE_INTERNAL_URL:-http://host.docker.internal:8001}
+      - HYBRIE_ENDPOINT=${HYBRIE_INTERNAL_URL:-http://host.docker.internal:8001}
       - CONSOLE_PUBLIC_ORIGIN=${CONSOLE_PUBLIC_ORIGIN:-}
       - BACKEND_PUBLIC_ORIGIN=${BACKEND_PUBLIC_ORIGIN:-http://localhost:8000}
       - INTEGRATION_ENCRYPTION_KEY=${INTEGRATION_ENCRYPTION_KEY:-}
@@ -400,7 +404,6 @@ services:
       - ${HOME}/.aws:/aws-config:ro
     depends_on:
       - choreo
-      - hybrie
       - execution-engine
       - agent-auth-service
     networks:
@@ -525,7 +528,6 @@ services:
     depends_on:
       - execution-engine
       - choreo
-      - hybrie
     networks:
       - stimulir-network
     profiles:

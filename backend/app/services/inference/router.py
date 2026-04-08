@@ -599,7 +599,7 @@ class HybrIEProvider(_OpenAICompatMixin, IInferenceProvider):
     def _cloud_credentials_present() -> bool:
         return any(
             str(os.getenv(key) or "").strip()
-            for key in ("NEBIUS_API_KEY", "HYBRIE_CLOUD_API_KEY")
+            for key in ("HYBRIE_API_KEY", "NEBIUS_API_KEY", "HYBRIE_CLOUD_API_KEY")
         )
 
     @staticmethod
@@ -617,18 +617,10 @@ class HybrIEProvider(_OpenAICompatMixin, IInferenceProvider):
         if any(str(metadata.get(key) or "").strip() for key in ("execution_mode", "adaptive_execution_mode", "platform_model_mode")):
             return metadata
 
-        if not self._cloud_credentials_present():
-            metadata["execution_mode"] = "local"
-            return metadata
-
-        normalized_model = str(resolved_model or "").strip().lower()
-        local_model = self._local_base_model().strip().lower()
-        if normalized_model and normalized_model == local_model:
-            metadata["execution_mode"] = "local"
-        elif normalized_model.endswith("qwen3-4b-instruct-2507") or normalized_model.endswith("qwen/qwen3-4b-instruct-2507"):
-            metadata["execution_mode"] = "local"
-        else:
-            metadata["execution_mode"] = "cloud"
+        # Always route to cloud. Local execution is never a default —
+        # it is only used when the adaptive execution chain explicitly
+        # requests it (d2l_only / d2l_chain stage 1 via desktop p2p).
+        metadata["execution_mode"] = "cloud"
         return metadata
 
     def has_credentials(self) -> bool:

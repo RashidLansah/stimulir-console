@@ -36,7 +36,7 @@ DEFAULT_MAX_OUTPUT_TOKENS = 32_000
 def _cloud_llm_credentials_present() -> bool:
     return any(
         str(os.getenv(key) or "").strip()
-        for key in ("NEBIUS_API_KEY", "HYBRIE_CLOUD_API_KEY")
+        for key in ("HYBRIE_API_KEY", "HYBRIE_CLOUD_API_KEY")
     )
 
 

@@ -2246,10 +2246,6 @@ export function AdminDashboard() {
                   />
                 </div>
 
-                <PlatformModelTogglesCard
-                  platformModelMode={platformModelMode}
-                  onChange={setPlatformModelMode}
-                />
 
                 {aiScopeGroups.map((group) => (
                   <div key={group.scope} className="bg-card border border-border rounded-2xl overflow-hidden">
@@ -3796,18 +3792,6 @@ export function AdminDashboard() {
                       </div>
                     )}
                   </div>
-                </div>
-
-                <div className="space-y-3">
-                  <h3 className="text-xs font-bold text-muted-foreground uppercase tracking-wider">
-                    Platform Model Toggles
-                  </h3>
-                  <PlatformModelTogglesCard
-                    compact
-                    title="Platform Model Toggles"
-                    platformModelMode={platformModelMode}
-                    onChange={setPlatformModelMode}
-                  />
                 </div>
 
                 {/* AI Access Controls */}
