@@ -5,7 +5,9 @@
 
 import apiClient from './client';
 import { normalizeApiBaseUrl } from './base-url';
+import { fetchStartupJson } from './startup-auth';
 import { supabase } from '../supabase';
+import { getRuntimeSession, getSessionSafely } from '../auth/runtime-session';
 import type {
   AgentMode,
   ChatSession,
@@ -27,6 +29,7 @@ const GROWTH_CHAT_BASE = '/api/v1/growth';
 const FINANCE_CHAT_BASE = '/api/v1/finance-chat';
 const ENGINEERING_CHAT_BASE = '/api/v1/engineering-chat';
 const CHAT_SESSIONS_BASE = '/api/v1/chat-sessions';
+const CHAT_SESSION_RESTORE_TIMEOUT_MS = 4_000;
 
 // =============================================================================
 // SIMPLE CHAT API (uses /api/v1/finance-chat/chat)
@@ -516,8 +519,28 @@ export const chatSessionsApi = {
    */
   getByKey: async (sessionKey: string): Promise<ChatSession> => {
     const encoded = encodeURIComponent(sessionKey);
-    const res = await apiClient.get(`/api/v1/chat-sessions/by-key/${encoded}`);
-    return res.data;
+    const session = getRuntimeSession() ?? await getSessionSafely(1_500);
+    const accessToken = String(session?.access_token || '').trim();
+    if (!accessToken) {
+      throw new Error('Missing auth session for chat session restore');
+    }
+
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timeoutId = controller
+      ? window.setTimeout(() => controller.abort(), CHAT_SESSION_RESTORE_TIMEOUT_MS)
+      : null;
+
+    try {
+      return await fetchStartupJson<ChatSession>({
+        path: `/api/v1/chat-sessions/by-key/${encoded}`,
+        accessToken,
+        signal: controller?.signal,
+      });
+    } finally {
+      if (timeoutId) {
+        window.clearTimeout(timeoutId);
+      }
+    }
   },
 
   /**
