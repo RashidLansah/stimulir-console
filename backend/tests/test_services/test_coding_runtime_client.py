@@ -65,3 +65,51 @@ def test_message_and_permission_payloads_match_contract():
         "decision": "allow",
         "updatedInput": {"cmd": "npm test"},
     }
+
+
+@pytest.mark.asyncio
+async def test_stream_events_passes_offset_query(monkeypatch):
+    captured: dict[str, object] = {}
+
+    class _FakeResponse:
+        status_code = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def aiter_lines(self):
+            yield 'data: {"type":"turn.started","data":{}}'
+
+    class _FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            return None
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        def stream(self, method, url, *, headers=None, params=None):
+            captured["method"] = method
+            captured["url"] = url
+            captured["params"] = params
+            return _FakeResponse()
+
+    monkeypatch.setattr(
+        "app.services.coding_runtime_client.httpx.AsyncClient",
+        _FakeAsyncClient,
+    )
+
+    client = CodingRuntimeClient(base_url="http://runtime.test")
+    events = []
+    async for event in client.stream_events("session-1", offset=7):
+        events.append(event)
+
+    assert captured["method"] == "GET"
+    assert captured["url"] == "http://runtime.test/v1/sessions/session-1/events/sse"
+    assert captured["params"] == {"offset": 7}
+    assert events == [{"type": "turn.started", "data": {}}]

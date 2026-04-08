@@ -196,8 +196,18 @@ async def test_stream_chat_turn_uses_coding_runtime_for_workspace_mode(monkeypat
         access_token="ghs_test_token",
         integration_owner_user_id=uuid4(),
     )
+    call_order: list[tuple] = []
 
-    async def fake_stream_events(_session_id: str):
+    async def fake_get_session(_session_id: str):
+        call_order.append(("get_session", _session_id))
+        return {"eventCount": 7}
+
+    async def fake_send_message(_session_id: str, _request):
+        call_order.append(("send_message", _session_id, _request))
+        return {"accepted": True}
+
+    async def fake_stream_events(_session_id: str, *, offset: int = 0):
+        call_order.append(("stream_events", _session_id, offset))
         yield {"type": "reasoning_delta", "data": {"reasoning": "Inspecting repo root"}}
         yield {"type": "status_update", "data": {"label": "Using Tool", "detail": "Running grep_search"}}
         yield {
@@ -221,7 +231,8 @@ async def test_stream_chat_turn_uses_coding_runtime_for_workspace_mode(monkeypat
 
     monkeypatch.setattr(orchestrator.coding_runtime, "is_configured", lambda: True)
     monkeypatch.setattr(orchestrator.coding_runtime, "create_session", AsyncMock(return_value={"sessionId": "engineering:workspace"}))
-    monkeypatch.setattr(orchestrator.coding_runtime, "send_message", AsyncMock(return_value={"accepted": True}))
+    monkeypatch.setattr(orchestrator.coding_runtime, "get_session", fake_get_session)
+    monkeypatch.setattr(orchestrator.coding_runtime, "send_message", fake_send_message)
     monkeypatch.setattr(orchestrator.coding_runtime, "stream_events", fake_stream_events)
     monkeypatch.setattr(orchestrator, "_resolve_workspace_repo_context", AsyncMock(return_value=repo_context))
     monkeypatch.setattr(
@@ -274,9 +285,11 @@ async def test_stream_chat_turn_uses_coding_runtime_for_workspace_mode(monkeypat
     session_request = create_session_mock.await_args.args[0]
     assert session_request.session_id.endswith(":repo:tosi-n--smart-form:schema:wsrepo-v2")
     assert session_request.cwd == "/workspace/bp123/smart-form"
-    send_message_mock = orchestrator.coding_runtime.send_message
-    assert send_message_mock.await_count == 1
-    sent_request = send_message_mock.await_args.args[1]
+    send_message_call = next(call for call in call_order if call[0] == "send_message")
+    stream_events_call = next(call for call in call_order if call[0] == "stream_events")
+    assert call_order.index(("get_session", session_request.session_id)) < call_order.index(send_message_call)
+    assert stream_events_call == ("stream_events", session_request.session_id, 7)
+    sent_request = send_message_call[2]
     assert sent_request.system_prompt is not None
     assert "/workspace/bp123/smart-form" in sent_request.system_prompt
     assert "Git repository root and current working directory" in sent_request.system_prompt
@@ -507,6 +520,7 @@ async def test_workspace_coding_runtime_bootstraps_repo_before_first_message(mon
     orchestrator = WorkspaceToolRuntimeOrchestrator()
     business_profile_id = uuid4()
     user_id = uuid4()
+    stream_event_calls: list[tuple[str, int]] = []
     repo_context = SimpleNamespace(
         owner="tosi-n",
         name="smart-form",
@@ -516,11 +530,13 @@ async def test_workspace_coding_runtime_bootstraps_repo_before_first_message(mon
         integration_owner_user_id=user_id,
     )
 
-    async def fake_stream_events(_session_id: str):
+    async def fake_stream_events(_session_id: str, *, offset: int = 0):
+        stream_event_calls.append((_session_id, offset))
         yield {"type": "item.delta", "data": {"delta": "Repo ready"}}
         yield {"type": "turn.ended", "data": {}}
 
     create_session = AsyncMock(return_value={"sessionId": "engineering:workspace"})
+    get_session = AsyncMock(return_value={"eventCount": 4})
     send_message = AsyncMock(return_value={"accepted": True})
     ensure_workspace_exists = AsyncMock(return_value=None)
     clone_repo_for_session = AsyncMock(return_value=None)
@@ -529,6 +545,7 @@ async def test_workspace_coding_runtime_bootstraps_repo_before_first_message(mon
 
     monkeypatch.setattr(orchestrator.coding_runtime, "is_configured", lambda: True)
     monkeypatch.setattr(orchestrator.coding_runtime, "create_session", create_session)
+    monkeypatch.setattr(orchestrator.coding_runtime, "get_session", get_session)
     monkeypatch.setattr(orchestrator.coding_runtime, "send_message", send_message)
     monkeypatch.setattr(orchestrator.coding_runtime, "stream_events", fake_stream_events)
     monkeypatch.setattr(orchestrator, "_resolve_workspace_repo_context", resolve_repo_context)
@@ -573,7 +590,9 @@ async def test_workspace_coding_runtime_bootstraps_repo_before_first_message(mon
         clone_path="/workspace/bp123/smart-form",
         access_token="ghs_test_token",
     )
+    get_session.assert_awaited_once_with("engineering:workspace:repo:tosi-n--smart-form:schema:wsrepo-v2")
     send_message.assert_awaited_once()
+    assert stream_event_calls == [("engineering:workspace:repo:tosi-n--smart-form:schema:wsrepo-v2", 4)]
     assert any(p.get("type") == "content" and p.get("content") == "Repo ready" for p in payloads)
 
 

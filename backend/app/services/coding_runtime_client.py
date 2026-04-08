@@ -185,7 +185,12 @@ class CodingRuntimeClient:
             allow_empty=True,
         )
 
-    async def stream_events(self, session_id: str) -> AsyncIterator[UniversalEvent]:
+    async def stream_events(
+        self,
+        session_id: str,
+        *,
+        offset: int = 0,
+    ) -> AsyncIterator[UniversalEvent]:
         if not self.is_configured():
             raise CodingRuntimeClientError("Coding runtime base URL is not configured")
         url = f"{self._base_url}/v1/sessions/{session_id}/events/sse"
@@ -194,6 +199,7 @@ class CodingRuntimeClient:
                 "GET",
                 url,
                 headers={**self._headers(), "Accept": "text/event-stream"},
+                params={"offset": int(offset)},
             ) as response:
                 if response.status_code != 200:
                     body = await response.aread()

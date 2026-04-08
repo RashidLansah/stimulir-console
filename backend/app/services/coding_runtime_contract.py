@@ -105,4 +105,9 @@ class CodingRuntimeClientProtocol(Protocol):
         reply: CodingRuntimePermissionReply,
     ) -> Dict[str, Any]: ...
 
-    async def stream_events(self, session_id: str) -> AsyncIterator[UniversalEvent]: ...
+    async def stream_events(
+        self,
+        session_id: str,
+        *,
+        offset: int = 0,
+    ) -> AsyncIterator[UniversalEvent]: ...

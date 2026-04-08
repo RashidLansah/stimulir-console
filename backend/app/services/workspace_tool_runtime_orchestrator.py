@@ -1769,8 +1769,10 @@ class WorkspaceToolRuntimeOrchestrator:
                         clone_path=repo_context.clone_path,
                         access_token=repo_context.access_token,
                     )
+            session_metadata = await self.coding_runtime.get_session(session_id)
+            event_offset = int(session_metadata.get("eventCount") or 0)
             await self.coding_runtime.send_message(session_id, message_request)
-            async for event in self.coding_runtime.stream_events(session_id):
+            async for event in self.coding_runtime.stream_events(session_id, offset=event_offset):
                 yield event
         except CodingRuntimeClientError as exc:
             yield {
