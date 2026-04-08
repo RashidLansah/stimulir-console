@@ -43,7 +43,7 @@ function layoutPeers(peers: HybriePeer[]): { nodes: Node[]; edges: Edge[] } {
     id: 'cloud',
     type: 'peerNode',
     position: { x: 200, y: 0 },
-    data: CLOUD_NODE,
+    data: CLOUD_NODE as unknown as Record<string, unknown>,
     draggable: false,
   })
 
@@ -60,7 +60,7 @@ function layoutPeers(peers: HybriePeer[]): { nodes: Node[]; edges: Edge[] } {
       id: peer.peerId,
       type: 'peerNode',
       position: { x: startX + i * spacing, y: 160 },
-      data: peer,
+      data: peer as unknown as Record<string, unknown>,
       draggable: true,
     })
     edges.push({
