@@ -36,6 +36,14 @@ def _collect_final_text(payloads: list[dict]) -> str:
     return streamed + completed
 
 
+def test_extract_github_repo_from_markdown_link_text():
+    parsed = WorkspaceToolRuntimeOrchestrator._extract_github_repo_from_text(
+        "Repo: [https://github.com/tosi-n/smart-form](<https://github.com/tosi-n/smart-form>)"
+    )
+
+    assert parsed == ("tosi-n", "smart-form")
+
+
 class _ScalarOneResult:
     def __init__(self, value):
         self._value = value
@@ -286,6 +294,7 @@ async def test_resolve_workspace_repo_context_uses_task_ticket_repo_url(monkeypa
     db = AsyncMock()
     db.execute.side_effect = [
         _ScalarsResult([task]),  # Task lookup by context.task_id
+        _ScalarsResult([]),      # No fuzzy Linear issue match needed
         _ScalarsResult([]),      # No GitHub links attached to the task yet
     ]
     monkeypatch.setattr(
@@ -334,6 +343,7 @@ async def test_resolve_workspace_repo_context_uses_pinned_task_ids_for_workspace
     db = AsyncMock()
     db.execute.side_effect = [
         _ScalarsResult([task]),  # Task lookup by context.task_ids
+        _ScalarsResult([]),      # No fuzzy Linear issue match needed
         _ScalarsResult([]),      # No GitHub links attached to the task yet
     ]
     monkeypatch.setattr(
@@ -385,6 +395,7 @@ async def test_resolve_workspace_repo_context_uses_pinned_task_payload_when_task
     db = AsyncMock()
     db.execute.side_effect = [
         _ScalarsResult([task]),  # Task lookup by pinned task ids
+        _ScalarsResult([]),      # No fuzzy Linear issue match needed
         _ScalarsResult([]),      # No GitHub links attached to the task yet
     ]
     monkeypatch.setattr(
@@ -405,6 +416,71 @@ async def test_resolve_workspace_repo_context_uses_pinned_task_payload_when_task
             "pinned_tasks": [{"id": str(task_id), "summary": task.summary}],
         },
         prompt="Work on the frontend setup ticket.",
+        workspace_path="/workspace/tenant123",
+    )
+
+    assert repo_context is not None
+    assert repo_context.full_name == "tosi-n/smart-form"
+    assert repo_context.clone_path == "/workspace/tenant123/smart-form"
+    assert repo_context.access_token == "ghs_test_token"
+    assert repo_context.integration_owner_user_id == owner_user_id
+
+
+@pytest.mark.asyncio
+async def test_resolve_workspace_repo_context_fuzzy_matches_workspace_ticket_prompt(monkeypatch):
+    orchestrator = WorkspaceToolRuntimeOrchestrator()
+    business_profile_id = uuid4()
+    owner_user_id = uuid4()
+    task_id = uuid4()
+    issue = SimpleNamespace(
+        business_profile_id=business_profile_id,
+        identifier="STM-13",
+        title="[SBCCI] FE-1: Frontend Setup",
+        description="Repo: https://github.com/tosi-n/smart-form\nLinear issue for frontend setup.",
+        url="https://linear.app/stimulir/issue/STM-13/sbcci-fe-1-frontend-setup",
+        team_name="Stimulir",
+        project_name="SBCCI",
+        assignee_name="Tosin",
+    )
+    task = SimpleNamespace(
+        id=task_id,
+        business_profile_id=business_profile_id,
+        deleted_at=None,
+        task_type="research",
+        status="pending",
+        summary="[LINEAR] STM-13 [SBCCI] FE-1: Frontend Setup",
+        extracted_data={
+            "description": "Repo: https://github.com/tosi-n/smart-form\nBuild the React frontend.",
+            "linear": {
+                "identifier": "STM-13",
+                "description": "Repo: https://github.com/tosi-n/smart-form\nBuild the React frontend.",
+                "url": "https://linear.app/stimulir/issue/STM-13/sbcci-fe-1-frontend-setup",
+            },
+            "external_url": "https://linear.app/stimulir/issue/STM-13/sbcci-fe-1-frontend-setup",
+        },
+    )
+    db = AsyncMock()
+    db.execute.side_effect = [
+        _ScalarOneResult(None),   # Exact issue lookup by FE-1 misses
+        _ScalarsResult([issue]),  # Fuzzy issue search by prompt/title
+        _ScalarsResult([task]),   # Fuzzy engineering task search
+        _ScalarsResult([]),       # No GitHub links attached to the task yet
+    ]
+    monkeypatch.setattr(
+        "app.services.capabilities_gateway._get_engineering_integration_config",
+        AsyncMock(return_value=SimpleNamespace(owner_user_id=owner_user_id)),
+    )
+    monkeypatch.setattr(
+        "app.services.capabilities_gateway._resolve_github_access_token",
+        AsyncMock(return_value="ghs_test_token"),
+    )
+
+    repo_context = await orchestrator._resolve_workspace_repo_context(
+        db=db,
+        business_profile_id=business_profile_id,
+        current_user={"id": str(uuid4())},
+        context={"task_id": "workspace:engineering:test"},
+        prompt="Can you work on ticket [SBCCI] FE-1: Frontend Setup, let start coding and commit to the branch as required, then create a draft PR",
         workspace_path="/workspace/tenant123",
     )
 

@@ -1354,45 +1354,47 @@ class CodeRuntimeService:
             "</developer_task_handoff>"
         )
 
+    async def _iter_bootstrap_events(
+        self,
+        session_id: str,
+        *,
+        prompt: str,
+        timeout_seconds: int,
+    ) -> AsyncIterator[Dict[str, Any]]:
+        key = self._decode_session_key(session_id)
+        if key.get("kind") == "acp":
+            async for event in self._iter_stream_events(session_id, prompt, timeout_seconds=timeout_seconds):
+                yield event
+            return
+        async for event in self.iter_prompt_events_rest(
+            session_id=session_id,
+            prompt=prompt,
+            timeout_seconds=timeout_seconds,
+        ):
+            yield event
+
     async def ensure_workspace_exists(self, sandbox_session_id: str, *, workspace_path: str = "/workspace") -> None:
         """Ensure the workspace directory exists in the sandbox session."""
-        safe_path = shlex.quote(workspace_path)
-        prompt = self._build_command_prompt(
-            command=f"mkdir -p {safe_path} && echo 'workspace-ready'",
-            cwd="/",
-            timeout_seconds=10,
-        )
-        try:
-            async for _ in self._iter_stream_events(sandbox_session_id, prompt, timeout_seconds=15):
-                pass
-        except Exception as exc:
-            logger.warning("ensure_workspace_exists failed for session %s path %s: %s", sandbox_session_id, workspace_path, exc)
-
-    async def _write_runtime_text_file(self, *, path: str, content: str) -> None:
-        """Write a plain-text file into the code-runtime container filesystem."""
         base_url = self._base_url
         if not base_url:
-            raise RuntimeError("Missing CODE_RUNTIME_BASE_URL")
-
+            logger.warning("ensure_workspace_exists skipped for session %s: missing CODE_RUNTIME_BASE_URL", sandbox_session_id)
+            return
         headers = {}
         api_key = (getattr(settings, "CODE_RUNTIME_API_KEY", "") or "").strip()
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
-
-        timeout = httpx.Timeout(10.0)
-        parent = path.rsplit("/", 1)[0] if "/" in path else "/"
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            await client.post(
-                f"{base_url}/v1/fs/mkdir",
-                params={"path": parent},
-                headers=headers,
-            )
-            await client.put(
-                f"{base_url}/v1/fs/file",
-                params={"path": path},
-                content=content.encode("utf-8"),
-                headers={**headers, "Content-Type": "text/plain"},
-            )
+        try:
+            timeout = httpx.Timeout(10.0)
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                response = await client.post(
+                    f"{base_url}/v1/fs/mkdir",
+                    params={"path": workspace_path},
+                    headers=headers,
+                )
+            if response.status_code not in {200, 201, 204}:
+                raise ValueError(response.text.strip() or f"HTTP {response.status_code}")
+        except Exception as exc:
+            logger.warning("ensure_workspace_exists failed for session %s path %s: %s", sandbox_session_id, workspace_path, exc)
 
     async def clone_repo_for_session(
         self,
@@ -1409,39 +1411,19 @@ class CodeRuntimeService:
         Failures are logged but do not raise — the handoff continues regardless.
         """
         clone_url = f"https://github.com/{owner}/{name}.git"
-        helper_flag = ""
-        if access_token:
-            credential_path = "/workspace/.stimulir/git-credentials"
-            try:
-                await self._write_runtime_text_file(
-                    path=credential_path,
-                    content=f"https://x-access-token:{quote(access_token, safe='')}@github.com\n",
-                )
-            except Exception as exc:
-                logger.warning(
-                    "clone_repo_for_session credential bootstrap failed for session %s repo %s/%s: %s",
-                    sandbox_session_id,
-                    owner,
-                    name,
-                    exc,
-                )
-            else:
-                helper_flag = (
-                    f"-c credential.helper={shlex.quote(f'store --file {credential_path}')} "
-                    "-c credential.useHttpPath=true "
-                )
-
-        quoted_clone_url = shlex.quote(clone_url)
-        quoted_clone_path = shlex.quote(clone_path)
-        command = (
-            f"git {helper_flag}clone {quoted_clone_url} {quoted_clone_path} 2>/dev/null "
-            f"|| git -C {quoted_clone_path} {helper_flag}pull --ff-only 2>/dev/null "
-            f"|| echo 'repo-already-up-to-date'"
-        )
-        prompt = self._build_command_prompt(command=command, cwd="/workspace", timeout_seconds=timeout_seconds)
         try:
-            async for _ in self._iter_stream_events(sandbox_session_id, prompt, timeout_seconds=timeout_seconds + 15):
-                pass
+            await self._request_json(
+                method="POST",
+                path="/v1/git/clone",
+                payload={
+                    "repoUrl": clone_url,
+                    "clonePath": clone_path,
+                    "accessToken": access_token,
+                },
+                expected_statuses={200},
+                allow_empty=False,
+                timeout_seconds=float(timeout_seconds),
+            )
         except Exception as exc:
             logger.warning(
                 "clone_repo_for_session failed for session %s repo %s/%s: %s",

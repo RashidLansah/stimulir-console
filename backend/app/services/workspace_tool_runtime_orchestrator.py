@@ -109,10 +109,73 @@ class WorkspaceRepoContext:
 
 
 _GITHUB_REPO_URL_RE = re.compile(
-    r"https?://github\.com/(?P<owner>[A-Za-z0-9_.-]+)/(?P<name>[A-Za-z0-9_.-]+?)(?:\.git)?(?:[/?#].*)?(?=$|\s)",
+    r"https?://github\.com/(?P<owner>[A-Za-z0-9_.-]+)/(?P<name>[A-Za-z0-9_.-]+?)(?:\.git)?(?:[/?#].*)?(?=$|[\s)\]>])",
     re.IGNORECASE,
 )
 _LINEAR_IDENTIFIER_RE = re.compile(r"\b[A-Z][A-Z0-9]+-\d+\b")
+_WORKSPACE_QUERY_STOPWORDS = {
+    "the",
+    "and",
+    "for",
+    "with",
+    "that",
+    "this",
+    "from",
+    "into",
+    "what",
+    "need",
+    "needs",
+    "change",
+    "changes",
+    "open",
+    "explain",
+    "please",
+    "stimulir",
+    "console",
+    "code",
+    "runtime",
+    "task",
+    "issue",
+    "ticket",
+}
+
+
+def _extract_workspace_query_terms(text: str) -> list[str]:
+    normalized = re.sub(r"[^a-z0-9]+", " ", str(text or "").lower())
+    return [
+        token
+        for token in normalized.split()
+        if len(token) >= 3 and token not in _WORKSPACE_QUERY_STOPWORDS
+    ]
+
+
+def _workspace_match_score(
+    *,
+    prompt: str,
+    title: str,
+    identifier: str = "",
+    description: str = "",
+    extras: Optional[list[str]] = None,
+) -> int:
+    prompt_lower = str(prompt or "").strip().lower()
+    title_lower = str(title or "").strip().lower()
+    identifier_lower = str(identifier or "").strip().lower()
+    haystack = " ".join(
+        part for part in [identifier_lower, title_lower, str(description or "").lower(), *(extras or [])] if part
+    )
+    score = 0
+    if identifier_lower and identifier_lower in prompt_lower:
+        score += 20
+    if title_lower and title_lower in prompt_lower:
+        score += 18
+    for term in _extract_workspace_query_terms(prompt_lower):
+        if term in haystack:
+            score += 3 if len(term) >= 6 else 2
+    if title_lower and prompt_lower.startswith(("open ", "show ", "inspect ")):
+        title_tokens = [t for t in _extract_workspace_query_terms(title_lower) if t not in {"health"}]
+        if title_tokens and all(token in prompt_lower for token in title_tokens[:3]):
+            score += 6
+    return score
 
 
 def _growth_status_update_payload(
@@ -610,6 +673,70 @@ class WorkspaceToolRuntimeOrchestrator:
             issue = issue_result.scalar_one_or_none()
             if issue is not None:
                 break
+
+        from app.services.audit_mode import infer_task_audit_domain
+
+        if issue is None:
+            issue_result = await db.execute(
+                select(LinearIssue)
+                .where(LinearIssue.business_profile_id == business_profile_id)
+                .order_by(LinearIssue.updated_at_remote.desc().nullslast(), LinearIssue.last_synced_at.desc())
+                .limit(100)
+            )
+            best_issue: LinearIssue | None = None
+            best_issue_score = 0
+            for candidate_issue in issue_result.scalars().all():
+                score = _workspace_match_score(
+                    prompt=prompt,
+                    title=str(candidate_issue.title or ""),
+                    identifier=str(candidate_issue.identifier or ""),
+                    description=str(candidate_issue.description or ""),
+                    extras=[
+                        str(candidate_issue.team_name or "").lower(),
+                        str(candidate_issue.project_name or "").lower(),
+                        str(candidate_issue.assignee_name or "").lower(),
+                    ],
+                )
+                if score > best_issue_score:
+                    best_issue = candidate_issue
+                    best_issue_score = score
+            if best_issue is not None and best_issue_score > 0:
+                issue = best_issue
+
+        if not ordered_tasks:
+            task_result = await db.execute(
+                select(Task)
+                .where(
+                    Task.business_profile_id == business_profile_id,
+                    Task.deleted_at.is_(None),
+                )
+                .order_by(Task.created_at.desc())
+                .limit(100)
+            )
+            best_task: Task | None = None
+            best_task_score = 0
+            for candidate_task in task_result.scalars().all():
+                extracted = candidate_task.extracted_data if isinstance(candidate_task.extracted_data, dict) else {}
+                if infer_task_audit_domain(candidate_task.task_type, extracted) != "engineering":
+                    continue
+                linear_meta = extracted.get("linear") if isinstance(extracted.get("linear"), dict) else {}
+                score = _workspace_match_score(
+                    prompt=prompt,
+                    title=str(candidate_task.summary or ""),
+                    identifier=str(linear_meta.get("identifier") or linear_meta.get("issue_id") or ""),
+                    description=str(linear_meta.get("description") or extracted.get("description") or ""),
+                    extras=[
+                        str(candidate_task.status or "").lower(),
+                        str(candidate_task.task_type or "").lower(),
+                        str(extracted.get("external_url") or "").lower(),
+                        str(linear_meta.get("url") or "").lower(),
+                    ],
+                )
+                if score > best_task_score:
+                    best_task = candidate_task
+                    best_task_score = score
+            if best_task is not None and best_task_score > 0:
+                ordered_tasks = [best_task]
 
         github_links: list[EngineeringOpsLink] = []
         if ordered_tasks:

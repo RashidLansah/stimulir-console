@@ -1,4 +1,5 @@
 import asyncio
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -1129,3 +1130,68 @@ async def test_acp_stream_emits_short_non_reasoning_prefix_without_extra_delay(m
     text_deltas = [str((event.get("data") or {}).get("delta") or "") for event in events if event.get("type") == "item.delta"]
 
     assert text_deltas[:2] == ["Status: ", "ok"]
+
+
+@pytest.mark.asyncio
+async def test_ensure_workspace_exists_calls_runtime_fs_endpoint(monkeypatch):
+    service = CodeRuntimeService()
+    monkeypatch.setattr(settings, "CODE_RUNTIME_BASE_URL", "http://code-runtime:2468")
+    calls = []
+
+    class _FakeResponse:
+        status_code = 204
+        text = ""
+
+    class _FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, url, *, params=None, headers=None):
+            calls.append({"url": url, "params": params, "headers": headers})
+            return _FakeResponse()
+
+    monkeypatch.setattr("app.services.code_runtime_service.httpx.AsyncClient", _FakeAsyncClient)
+
+    await service.ensure_workspace_exists("chat-local-repo-session", workspace_path="/workspace/testbp")
+
+    assert calls == [
+        {
+            "url": "http://code-runtime:2468/v1/fs/mkdir",
+            "params": {"path": "/workspace/testbp"},
+            "headers": {},
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_clone_repo_for_session_calls_runtime_git_clone_endpoint(monkeypatch):
+    service = CodeRuntimeService()
+    request_json = AsyncMock(return_value={"ok": True})
+    monkeypatch.setattr(service, "_request_json", request_json)
+
+    await service.clone_repo_for_session(
+        "chat-local-repo-session",
+        owner="tosi-n",
+        name="smart-form",
+        clone_path="/workspace/testbp/smart-form",
+        access_token=None,
+    )
+
+    request_json.assert_awaited_once_with(
+        method="POST",
+        path="/v1/git/clone",
+        payload={
+            "repoUrl": "https://github.com/tosi-n/smart-form.git",
+            "clonePath": "/workspace/testbp/smart-form",
+            "accessToken": None,
+        },
+        expected_statuses={200},
+        allow_empty=False,
+        timeout_seconds=60.0,
+    )
