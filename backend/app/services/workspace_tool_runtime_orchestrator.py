@@ -113,6 +113,7 @@ _GITHUB_REPO_URL_RE = re.compile(
     re.IGNORECASE,
 )
 _LINEAR_IDENTIFIER_RE = re.compile(r"\b[A-Z][A-Z0-9]+-\d+\b")
+_ENGINEERING_WORKSPACE_SESSION_SCHEMA_VERSION = "wsrepo-v2"
 _WORKSPACE_QUERY_STOPWORDS = {
     "the",
     "and",
@@ -1702,7 +1703,9 @@ class WorkspaceToolRuntimeOrchestrator:
                 }
                 return
             repo_session_suffix = f"{repo_context.owner}--{repo_context.name}".replace("/", "--")
-            session_id = f"{session_id}:repo:{repo_session_suffix}"
+            session_id = (
+                f"{session_id}:repo:{repo_session_suffix}:schema:{_ENGINEERING_WORKSPACE_SESSION_SCHEMA_VERSION}"
+            )
         permission_mode = str(
             (context or {}).get("permission_mode")
             or (context or {}).get("permissionMode")

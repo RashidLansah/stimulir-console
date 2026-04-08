@@ -269,6 +269,11 @@ async def test_stream_chat_turn_uses_coding_runtime_for_workspace_mode(monkeypat
         and p.get("tool_name") == "grep_search"
         for p in payloads
     )
+    create_session_mock = orchestrator.coding_runtime.create_session
+    assert create_session_mock.await_count == 1
+    session_request = create_session_mock.await_args.args[0]
+    assert session_request.session_id.endswith(":repo:tosi-n--smart-form:schema:wsrepo-v2")
+    assert session_request.cwd == "/workspace/bp123/smart-form"
     send_message_mock = orchestrator.coding_runtime.send_message
     assert send_message_mock.await_count == 1
     sent_request = send_message_mock.await_args.args[1]
@@ -555,14 +560,14 @@ async def test_workspace_coding_runtime_bootstraps_repo_before_first_message(mon
 
     request = create_session.await_args.args[0]
     assert request.cwd == "/workspace/bp123/smart-form"
-    assert request.session_id == "engineering:workspace:repo:tosi-n--smart-form"
+    assert request.session_id == "engineering:workspace:repo:tosi-n--smart-form:schema:wsrepo-v2"
     ensure_workspace_exists.assert_awaited_once_with(
-        "engineering:workspace:repo:tosi-n--smart-form",
+        "engineering:workspace:repo:tosi-n--smart-form:schema:wsrepo-v2",
         workspace_path="/workspace/bp123",
     )
     mcp_bootstrap.assert_awaited_once()
     clone_repo_for_session.assert_awaited_once_with(
-        "engineering:workspace:repo:tosi-n--smart-form",
+        "engineering:workspace:repo:tosi-n--smart-form:schema:wsrepo-v2",
         owner="tosi-n",
         name="smart-form",
         clone_path="/workspace/bp123/smart-form",
