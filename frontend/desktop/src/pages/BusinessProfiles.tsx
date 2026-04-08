@@ -13,16 +13,16 @@ import { BusinessSwitcher } from '@/components/profile/BusinessSwitcher';
 import { StimulirLogo } from '@/components/brand/StimulirLogo';
 import { useToast } from '@/components/ui/toaster';
 import apiClient from '@/lib/api/client';
-import { financeMemoryApi, type KnowledgeSummaryResponse, type ProfilePattern } from '@/lib/api/finance-memory';
-import { MemoryGraphVisualization } from '@/components/profile/MemoryGraphVisualization';
 import { cn } from '@/lib/utils';
 import { useIsMobile } from '@/lib/hooks/useIsMobile';
-import { resolvePathFromRouterState } from '@/lib/navigation/continuity';
 import { resolveLastOpsLaunchPath } from '@/lib/ops/routing';
 import { MobileBottomTabs } from '@/pages/mobile/components/MobileBottomTabs';
 import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
-import { resolveBusinessProfileVisibility } from '@/components/profile/integration-visibility';
 import { BillingPlansPanel } from '@/pages/Billing';
+import {
+  AdaptiveExecutionLineageCard,
+  type BusinessAdaptiveExecutionLineage,
+} from '@/components/admin/AdaptiveExecutionLineageCard';
 import {
   ArrowLeft,
   Plus,
@@ -33,10 +33,6 @@ import {
   PieChart,
   Link2Off,
   CheckCircle2,
-  RefreshCw,
-  Brain,
-  Database,
-  GitBranch,
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
@@ -65,208 +61,22 @@ interface BrowserContextRequestItem {
 
 type EditorTab = 'general' | 'vendors' | 'workflows' | 'memory' | 'team' | 'integrations';
 type LegacyEditorTab = EditorTab | 'patterns';
-type ProfileViewTab = 'overview' | 'memory' | 'billing';
-const KNOWLEDGE_MEMORY_FEATURE_KEY = 'knowledge_memory';
-
-function MemoryVisualization({
-  businessProfileId,
-  memorySummary,
-  memoryPatterns,
-  loading,
-  onRefresh,
-  previewOnly = false,
-}: {
-  businessProfileId?: string;
-  memorySummary: KnowledgeSummaryResponse | null;
-  memoryPatterns: ProfilePattern[];
-  loading: boolean;
-  onRefresh: () => void;
-  previewOnly?: boolean;
-}) {
-  useEffect(() => {
-    if (businessProfileId) onRefresh();
-  }, [businessProfileId]);
-
-  if (!businessProfileId) {
-    return (
-      <div className="p-8 text-center text-muted-foreground">
-        <p className="text-sm">Select a business profile to view its memory graph.</p>
-      </div>
-    );
-  }
-
-  return (
-    <div className="p-6 space-y-6">
-      {/* Header */}
-      <div className="flex items-center justify-between">
-        <div>
-          <h3 className="text-lg font-semibold text-foreground">Knowledge Memory</h3>
-          <p className="text-sm text-muted-foreground mt-0.5">
-            Finance entities, patterns, and relationships learned by Stimulir
-          </p>
-        </div>
-        <button
-          onClick={onRefresh}
-          disabled={loading || previewOnly}
-          className="px-3 py-1.5 rounded-lg border border-border text-sm font-medium hover:bg-secondary/50 transition-colors disabled:opacity-50 flex items-center gap-1.5"
-        >
-          <RefreshCw className={cn("w-3.5 h-3.5", loading && "animate-spin")} />
-          Refresh
-        </button>
-      </div>
-
-      {previewOnly ? (
-        <div className="rounded-xl border border-border bg-secondary/20 p-4 text-sm text-muted-foreground">
-          Memory is visible in preview mode. Enable the Memory feature in Edit Profile → Workflows to activate the live knowledge graph for this business.
-        </div>
-      ) : loading && !memorySummary ? (
-        <div className="p-8 text-center text-muted-foreground">
-          <RefreshCw className="w-6 h-6 animate-spin mx-auto mb-2" />
-          <p className="text-sm">Loading memory graph...</p>
-        </div>
-      ) : memorySummary ? (
-        <>
-          {/* Graph Overview Cards */}
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-            <div className="p-4 rounded-xl border border-border bg-card text-center">
-              <div className="text-2xl font-bold text-foreground">{memorySummary.total_nodes}</div>
-              <div className="text-xs text-muted-foreground mt-1 uppercase">Total Nodes</div>
-            </div>
-            <div className="p-4 rounded-xl border border-border bg-card text-center">
-              <div className="text-2xl font-bold text-foreground">{memorySummary.total_edges}</div>
-              <div className="text-xs text-muted-foreground mt-1 uppercase">Total Edges</div>
-            </div>
-            <div className="p-4 rounded-xl border border-border bg-card text-center">
-              <div className="text-2xl font-bold text-foreground">
-                {Object.keys(memorySummary.node_types || {}).length}
-              </div>
-              <div className="text-xs text-muted-foreground mt-1 uppercase">Node Types</div>
-            </div>
-            <div className="p-4 rounded-xl border border-border bg-card text-center">
-              <div className="text-2xl font-bold text-foreground">
-                {Object.keys(memorySummary.edge_types || {}).length}
-              </div>
-              <div className="text-xs text-muted-foreground mt-1 uppercase">Edge Types</div>
-            </div>
-          </div>
-
-          {/* Interactive Graph Visualization */}
-          {Object.keys(memorySummary.node_types || {}).length > 0 && (
-            <MemoryGraphVisualization
-              nodeTypes={memorySummary.node_types || {}}
-              edgeTypes={memorySummary.edge_types || {}}
-            />
-          )}
-
-          {/* Node Type Breakdown */}
-          <div className="rounded-xl border border-border bg-card p-4">
-            <div className="flex items-center gap-2 mb-3">
-              <Database className="w-4 h-4 text-primary" />
-              <h4 className="text-sm font-semibold text-foreground">Entity Types</h4>
-            </div>
-            <div className="space-y-2">
-              {Object.entries(memorySummary.node_types || {})
-                .filter(([k]) => k !== 'BusinessProfile')
-                .sort(([, a], [, b]) => b - a)
-                .map(([type, count]) => {
-                  const maxCount = Math.max(...Object.values(memorySummary.node_types || {}).filter((_, i) => i > 0));
-                  const pct = maxCount > 0 ? (count / maxCount) * 100 : 0;
-                  return (
-                    <div key={type} className="flex items-center gap-3">
-                      <div className="w-28 text-xs text-foreground font-medium truncate">{type}</div>
-                      <div className="flex-1 h-5 bg-secondary/30 rounded-full overflow-hidden">
-                        <div
-                          className="h-full bg-primary/40 rounded-full transition-all"
-                          style={{ width: `${Math.max(pct, 2)}%` }}
-                        />
-                      </div>
-                      <div className="w-10 text-right text-xs text-muted-foreground font-mono">{count}</div>
-                    </div>
-                  );
-                })}
-            </div>
-          </div>
-
-          {/* Edge Type Breakdown */}
-          <div className="rounded-xl border border-border bg-card p-4">
-            <div className="flex items-center gap-2 mb-3">
-              <GitBranch className="w-4 h-4 text-emerald-600" />
-              <h4 className="text-sm font-semibold text-foreground">Relationships</h4>
-            </div>
-            <div className="flex flex-wrap gap-2">
-              {Object.entries(memorySummary.edge_types || {})
-                .sort(([, a], [, b]) => b - a)
-                .map(([type, count]) => (
-                  <span
-                    key={type}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs bg-emerald-50 text-emerald-700 border border-emerald-200/50 font-medium"
-                  >
-                    {type}
-                    <span className="text-emerald-500/70">{count}</span>
-                  </span>
-                ))}
-            </div>
-          </div>
-
-          {/* Learned Patterns */}
-          {memoryPatterns.length > 0 && (
-            <div className="rounded-xl border border-border bg-card p-4">
-              <div className="flex items-center gap-2 mb-3">
-                <Brain className="w-4 h-4 text-primary" />
-                <h4 className="text-sm font-semibold text-foreground">Learned Patterns</h4>
-                <span className="text-xs text-muted-foreground">({memoryPatterns.length})</span>
-              </div>
-              <div className="space-y-2">
-                {memoryPatterns.map((pattern) => (
-                  <div key={pattern.id} className="flex items-start gap-3 p-3 rounded-lg bg-secondary/20 hover:bg-secondary/30 transition-colors">
-                    <div className="w-10 h-10 rounded-full bg-primary/10 flex items-center justify-center shrink-0 mt-0.5">
-                      <span className="text-sm font-bold text-primary">
-                        {Math.round((pattern.confidence || 0) * 100)}%
-                      </span>
-                    </div>
-                    <div className="min-w-0 flex-1">
-                      <div className="text-sm font-medium text-foreground">{pattern.summary}</div>
-                      <div className="flex items-center gap-3 mt-1">
-                        <span className="text-xs text-muted-foreground">
-                          {pattern.pattern_type}/{pattern.pattern_key}
-                        </span>
-                        <span className="text-xs text-muted-foreground">
-                          {pattern.evidence_count} observations
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-        </>
-      ) : (
-        <div className="p-8 text-center text-muted-foreground">
-          <Database className="w-8 h-8 mx-auto mb-2 opacity-40" />
-          <p className="text-sm font-medium">No memory data yet</p>
-          <p className="text-xs mt-1">Memory graph will populate as Stimulir processes finance tasks</p>
-        </div>
-      )}
-    </div>
-  );
-}
+type ProfileViewTab = 'overview' | 'adaptive-memory' | 'billing';
 
 export function BusinessProfiles() {
   const [profiles, setProfiles] = useState<BusinessProfile[]>([]);
   const [loading, setLoading] = useState(true);
   const [selectedProfile, setSelectedProfile] = useState<BusinessProfile | null>(null);
   const [selectedStats, setSelectedStats] = useState<ProfileStats | null>(null);
+  const [selectedLineage, setSelectedLineage] = useState<BusinessAdaptiveExecutionLineage | null>(null);
   const [contextRequests, setContextRequests] = useState<BrowserContextRequestItem[]>([]);
   const [contextLoading, setContextLoading] = useState(false);
+  const [lineageLoading, setLineageLoading] = useState(false);
   const [isEditorOpen, setIsEditorOpen] = useState(false);
   const [isCreating, setIsCreating] = useState(false);
   const [editorTab, setEditorTab] = useState<EditorTab>('general');
   const [searchQuery, setSearchQuery] = useState('');
   const [profileViewTab, setProfileViewTab] = useState<ProfileViewTab>('overview');
-  const [memorySummary, setMemorySummary] = useState<KnowledgeSummaryResponse | null>(null);
-  const [memoryPatterns, setMemoryPatterns] = useState<ProfilePattern[]>([]);
-  const [memoryLoading, setMemoryLoading] = useState(false);
 
   const { addToast } = useToast();
   const isMobile = useIsMobile();
@@ -276,14 +86,6 @@ export function BusinessProfiles() {
   const editorStateKey = 'stimulir:business_profiles_editor:v1';
   const [editorRestoreDone, setEditorRestoreDone] = useState(false);
   const { availableWorkspaceDomains, defaultWorkspace } = useBusinessAiAccess();
-  const {
-    data: selectedProfileAiAccess,
-    getFeature,
-    isFeatureActionable,
-  } = useBusinessAiAccess({
-    businessProfileId: selectedProfile?.id ?? null,
-    enabled: Boolean(selectedProfile?.id),
-  });
 
   const resolveOpsDomain = (): 'finance' | 'engineering' | 'growth' => {
     const available: Array<'finance' | 'engineering' | 'growth'> =
@@ -323,14 +125,10 @@ export function BusinessProfiles() {
   };
 
   const resolveWorkspaceBackPath = (): string => {
-    const fromState = resolvePathFromRouterState(location.state);
-    if (fromState && (fromState.includes('/chat') || fromState.includes('/context/'))) {
-      return fromState;
-    }
-
     return resolveLastOpsLaunchPath(resolveOpsDomain(), {
       businessProfileId: selectedProfile?.id ?? null,
       forcePrimaryMode: 'chat',
+      freshSession: true,
     });
   };
 
@@ -351,39 +149,13 @@ export function BusinessProfiles() {
   useEffect(() => {
     const tabParam = searchParams.get('tab');
     const requestedTab: ProfileViewTab =
-      tabParam === 'billing' ? 'billing' : tabParam === 'memory' ? 'memory' : 'overview';
+      tabParam === 'billing'
+        ? 'billing'
+        : tabParam === 'adaptive-memory'
+          ? 'adaptive-memory'
+          : 'overview';
     setProfileViewTab(requestedTab);
   }, [searchParams]);
-
-  const memoryFeature = getFeature(KNOWLEDGE_MEMORY_FEATURE_KEY);
-  const memoryViewVisibility = memoryFeature
-    ? resolveBusinessProfileVisibility({
-        enabled: memoryFeature.effective_enabled,
-        isPreview: memoryFeature.is_preview,
-        superadminOnly: memoryFeature.superadmin_only,
-        isOverlord: Boolean(selectedProfileAiAccess?.is_superadmin),
-      })
-    : resolveBusinessProfileVisibility({
-        enabled: true,
-        isPreview: false,
-        superadminOnly: false,
-        isOverlord: Boolean(selectedProfileAiAccess?.is_superadmin),
-      });
-  const isMemoryViewVisible = memoryViewVisibility.visible;
-  const isMemoryViewActionable = memoryFeature
-    ? isFeatureActionable(KNOWLEDGE_MEMORY_FEATURE_KEY)
-    : true;
-
-  useEffect(() => {
-    if (profileViewTab !== 'memory') return;
-    if (isMemoryViewVisible) return;
-    setProfileViewTab('overview');
-    const nextParams = new URLSearchParams(searchParams);
-    if (nextParams.get('tab') === 'memory') {
-      nextParams.delete('tab');
-      setSearchParams(nextParams, { replace: true });
-    }
-  }, [isMemoryViewVisible, profileViewTab, searchParams, setSearchParams]);
 
   useEffect(() => {
     if (selectedProfile || profiles.length === 0) return;
@@ -435,6 +207,7 @@ export function BusinessProfiles() {
       setSelectedProfile(match);
       void fetchProfileStats(match.id);
       void fetchBrowserContextRequests(match.id);
+      void fetchAdaptiveMemoryLineage(match.id);
       setIsEditorOpen(true);
     } catch {
       // ignore
@@ -502,10 +275,26 @@ export function BusinessProfiles() {
     }
   };
 
+  const fetchAdaptiveMemoryLineage = async (profileId: string) => {
+    setLineageLoading(true);
+    try {
+      const response = await apiClient.get(`/api/v1/business-profiles/${profileId}/adaptive-execution/lineage`);
+      setSelectedLineage(response.data);
+    } catch (error) {
+      console.error('Failed to fetch adaptive memory lineage:', error);
+      setSelectedLineage(null);
+    } finally {
+      setLineageLoading(false);
+    }
+  };
+
   const handleProfileSelect = async (profile: BusinessProfile) => {
     setSelectedProfile(profile);
-    await fetchProfileStats(profile.id);
-    await fetchBrowserContextRequests(profile.id);
+    await Promise.all([
+      fetchProfileStats(profile.id),
+      fetchBrowserContextRequests(profile.id),
+      fetchAdaptiveMemoryLineage(profile.id),
+    ]);
   };
 
   const handleCreateProfile = async (data: Partial<BusinessProfile>) => {
@@ -563,8 +352,8 @@ export function BusinessProfiles() {
     const nextParams = new URLSearchParams(searchParams);
     if (nextTab === 'billing') {
       nextParams.set('tab', 'billing');
-    } else if (nextTab === 'memory') {
-      nextParams.set('tab', 'memory');
+    } else if (nextTab === 'adaptive-memory') {
+      nextParams.set('tab', 'adaptive-memory');
     } else {
       nextParams.delete('tab');
     }
@@ -733,24 +522,17 @@ export function BusinessProfiles() {
                     >
                       Overview
                     </button>
-                    {isMemoryViewVisible ? (
-                      <button
-                        onClick={() => setBusinessViewTab('memory')}
-                        className={cn(
-                          'min-w-[108px] rounded-lg px-4 py-2 text-sm font-semibold transition-colors',
-                          profileViewTab === 'memory'
-                            ? 'bg-card text-foreground shadow-sm ring-1 ring-primary/20'
-                            : 'text-muted-foreground hover:bg-card/70 hover:text-foreground',
-                        )}
-                      >
-                        Memory
-                        {memoryFeature?.is_preview ? (
-                          <span className="ml-2 rounded-md border border-border bg-secondary/50 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
-                            Preview
-                          </span>
-                        ) : null}
-                      </button>
-                    ) : null}
+                    <button
+                      onClick={() => setBusinessViewTab('adaptive-memory')}
+                      className={cn(
+                        'min-w-[138px] rounded-lg px-4 py-2 text-sm font-semibold transition-colors',
+                        profileViewTab === 'adaptive-memory'
+                          ? 'bg-card text-foreground shadow-sm ring-1 ring-primary/20'
+                          : 'text-muted-foreground hover:bg-card/70 hover:text-foreground',
+                      )}
+                    >
+                      Adaptive Memory
+                    </button>
                     <button
                       onClick={() => setBusinessViewTab('billing')}
                       className={cn(
@@ -765,39 +547,22 @@ export function BusinessProfiles() {
                   </div>
                 </div>
 
-                {profileViewTab === 'memory' ? (
-                  <MemoryVisualization
-                    businessProfileId={selectedProfile?.id}
-                    memorySummary={memorySummary}
-                    memoryPatterns={memoryPatterns}
-                    loading={memoryLoading}
-                    previewOnly={!isMemoryViewActionable}
-                    onRefresh={async () => {
-                      if (!selectedProfile?.id) return;
-                      if (!isMemoryViewActionable) {
-                        setMemorySummary(null);
-                        setMemoryPatterns([]);
-                        setMemoryLoading(false);
-                        return;
-                      }
-                      setMemoryLoading(true);
-                      try {
-                        const summary = await financeMemoryApi.getKnowledgeSummary(selectedProfile.id);
-                        setMemorySummary(summary);
-                      } catch (err) { console.error('[Memory] Summary failed:', err); }
-                      try {
-                        const patterns = await financeMemoryApi.getProfilePatterns(selectedProfile.id, { limit: 20 });
-                        setMemoryPatterns(patterns.patterns || []);
-                      } catch (err) { console.error('[Memory] Patterns failed:', err); }
-                      setMemoryLoading(false);
-                    }}
-                  />
-                ) : profileViewTab === 'billing' ? (
+                {profileViewTab === 'billing' ? (
                   <BillingPlansPanel
                     embedded
                     businessProfileId={selectedProfile.id}
                     businessProfileName={selectedProfile.name}
                   />
+                ) : profileViewTab === 'adaptive-memory' ? (
+                  <div className="space-y-4">
+                    <div className="rounded-xl border border-border bg-secondary/10 px-4 py-3">
+                      <div className="text-sm font-semibold text-foreground">Adaptive Memory</div>
+                      <div className="mt-1 text-xs text-muted-foreground">
+                        Business-scoped adapter lineage across learned patterns, internalization packs, manifests, versions, and runtime activations.
+                      </div>
+                    </div>
+                    <AdaptiveExecutionLineageCard data={selectedLineage} loading={lineageLoading} />
+                  </div>
                 ) : !selectedStats ? (
                   <div className="rounded-xl border border-border bg-secondary/20 p-4 text-sm text-muted-foreground">
                     Loading profile metrics…

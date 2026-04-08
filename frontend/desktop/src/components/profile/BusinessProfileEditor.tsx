@@ -98,7 +98,6 @@ type AuditMode = 'timeline' | 'retro_video';
 type BusinessProfileEditorTab = 'general' | 'vendors' | 'workflows' | 'team' | 'integrations';
 type LegacyBusinessProfileEditorTab = BusinessProfileEditorTab | 'patterns' | 'memory';
 const WORKSPACE_AUDIT_FEATURE_KEY = 'workspace_audit';
-const KNOWLEDGE_MEMORY_FEATURE_KEY = 'knowledge_memory';
 
 function normalizeBusinessProfileEditorTab(tab?: LegacyBusinessProfileEditorTab | null): BusinessProfileEditorTab {
   if (tab === 'patterns' || tab === 'memory') return 'general';
@@ -5809,10 +5808,6 @@ export function BusinessProfileEditor({
                                       {row.key === 'voice_mode' ? (
                                         <p className="mt-1 text-xs text-muted-foreground">
                                           Desktop-only.
-                                        </p>
-                                      ) : row.key === KNOWLEDGE_MEMORY_FEATURE_KEY ? (
-                                        <p className="mt-1 text-xs text-muted-foreground">
-                                          Controls the Memory view.
                                         </p>
                                       ) : null}
                                     </div>

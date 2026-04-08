@@ -16,6 +16,7 @@ import type {
   ChatMessage,
   ChatAttachment,
   StreamEvent,
+  PlatformModelMode,
   UseAgentChatOptions,
   UseAgentChatReturn,
   MessageStatus,
@@ -57,6 +58,7 @@ interface StoredSession {
     businessIndustry?: string;
     toolsIntended?: string[];
     contextPack?: ContextPack;
+    platformModelMode?: PlatformModelMode;
   };
 }
 
@@ -146,6 +148,104 @@ function describeAnalysisPhase(phase: string): string {
     default:
       return '';
   }
+}
+
+/**
+ * Merge backend-rehydrated messages with locally-stored messages.
+ *
+ * The backend transcript may lack rich client-side data that only the
+ * streaming path captured:
+ *   - widget contentParts (interactive HTML widgets)
+ *   - _extAppCards embedded in tool call outputs/results
+ *   - tool call outputs entirely (backend may omit large payloads)
+ *
+ * For each message present in both sets (matched by id), we use the backend
+ * version as the base and carry over any missing rich parts from the local
+ * copy.  Messages only in the backend set are returned as-is.
+ */
+function mergeLocalRichParts(
+  backendMessages: ChatMessage[],
+  localMessages: ChatMessage[],
+): ChatMessage[] {
+  if (localMessages.length === 0) return backendMessages;
+
+  const localById = new Map<string, ChatMessage>();
+  for (const msg of localMessages) {
+    localById.set(msg.id, msg);
+  }
+
+  return backendMessages.map((backendMsg) => {
+    const localMsg = localById.get(backendMsg.id);
+    if (!localMsg) return backendMsg;
+
+    // --- Carry over widget contentParts missing from the backend ---
+    const backendParts = backendMsg.contentParts || [];
+    const localParts = localMsg.contentParts || [];
+    const localWidgets = localParts.filter((p) => p.type === 'widget');
+    const backendHasWidgets = backendParts.some((p) => p.type === 'widget');
+
+    let mergedParts = backendParts;
+    if (localWidgets.length > 0 && !backendHasWidgets) {
+      // Preserve ordering: insert widgets at their original positions.
+      // Simple approach: append local widgets that the backend lacks.
+      mergedParts = [...backendParts, ...localWidgets];
+    }
+
+    // --- Carry over _extAppCards in tool call outputs/results ---
+    const localToolCalls = localMsg.toolCalls || [];
+    const backendToolCalls = backendMsg.toolCalls || [];
+    let mergedToolCalls = backendToolCalls;
+    if (localToolCalls.length > 0) {
+      const localToolMap = new Map<string, typeof localToolCalls[0]>();
+      for (const tc of localToolCalls) localToolMap.set(tc.id, tc);
+
+      mergedToolCalls = backendToolCalls.map((btc) => {
+        const ltc = localToolMap.get(btc.id);
+        if (!ltc) return btc;
+        const backendOutput = (typeof btc.output === 'object' && btc.output) ? btc.output as Record<string, any> : {};
+        const localOutput = (typeof ltc.output === 'object' && ltc.output) ? ltc.output as Record<string, any> : {};
+        // If backend output is missing _extAppCards but local has them, merge
+        if (!Array.isArray(backendOutput._extAppCards) && Array.isArray(localOutput._extAppCards)) {
+          return {
+            ...btc,
+            output: { ...backendOutput, _extAppCards: localOutput._extAppCards, _invocationId: localOutput._invocationId || backendOutput._invocationId },
+          };
+        }
+        return btc;
+      });
+    }
+
+    // --- Carry over _extAppCards in contentParts tool_call results ---
+    if (localParts.length > 0) {
+      const localPartMap = new Map<string, typeof localParts[0]>();
+      for (const p of localParts) {
+        if (p.type === 'tool_call' && p.toolCallId) localPartMap.set(p.toolCallId, p);
+      }
+      mergedParts = mergedParts.map((bp) => {
+        if (bp.type !== 'tool_call' || !bp.toolCallId) return bp;
+        const lp = localPartMap.get(bp.toolCallId);
+        if (!lp || lp.type !== 'tool_call') return bp;
+        const bResult = (typeof bp.result === 'object' && bp.result) ? bp.result as Record<string, any> : {};
+        const lResult = (typeof lp.result === 'object' && lp.result) ? lp.result as Record<string, any> : {};
+        if (!Array.isArray(bResult._extAppCards) && Array.isArray(lResult._extAppCards)) {
+          return {
+            ...bp,
+            result: { ...bResult, _extAppCards: lResult._extAppCards, _invocationId: lResult._invocationId || bResult._invocationId },
+          };
+        }
+        return bp;
+      });
+    }
+
+    const needsMerge = mergedParts !== backendParts || mergedToolCalls !== backendToolCalls;
+    if (!needsMerge) return backendMsg;
+
+    return {
+      ...backendMsg,
+      contentParts: mergedParts,
+      toolCalls: mergedToolCalls,
+    };
+  });
 }
 
 function describeAnalysisStatus(label: string, detail?: string): string {
@@ -303,6 +403,36 @@ function saveStoredExtAppCards(sessionId: string, cards: RuntimeExtAppCard[]): v
   }
 }
 
+function mergeContextWithPlatformModelMode(
+  context: ChatSession['context'] | undefined,
+  platformModelMode: PlatformModelMode
+): ChatSession['context'] {
+  return {
+    ...(context || {}),
+    metadata: {
+      ...((context?.metadata || {}) as Record<string, any>),
+      platformModelMode,
+    },
+  };
+}
+
+function syncStoredSessionPlatformModelMode(
+  sessionId: string,
+  platformModelMode: PlatformModelMode
+): void {
+  if (!sessionId) return;
+  const sessions = getStoredSessions();
+  const index = sessions.findIndex((candidate) => candidate.id === sessionId);
+  if (index < 0) return;
+  const metadata = { ...(sessions[index].metadata || {}), platformModelMode };
+  sessions[index] = {
+    ...sessions[index],
+    metadata,
+    updatedAt: new Date().toISOString(),
+  };
+  saveStoredSessions(sessions);
+}
+
 // Helper to delete ext-app cards for a session
 function deleteStoredExtAppCards(sessionId: string) {
   localStorage.removeItem(`${EXT_APP_CARDS_KEY}_${sessionId}`);
@@ -320,6 +450,7 @@ export function extractExtAppCardsFromMessages(
 
   let restoredCards: RuntimeExtAppCard[] = [];
   for (const message of messages || []) {
+    // Check toolCalls[].output for ext-app cards
     for (const tool of message.toolCalls || []) {
       const output = tool.output;
       if (!output || typeof output !== 'object') continue;
@@ -331,6 +462,26 @@ export function extractExtAppCardsFromMessages(
           : [];
       if (rawCards.length === 0) continue;
       const invocationId = String(outputRecord._invocationId || outputRecord.invocationId || tool.id || '').trim();
+      const runtimeCards: RuntimeExtAppCard[] = rawCards.map((card: any) => ({
+        ...card,
+        invocationId: String(card?.invocationId || invocationId).trim(),
+        scope: card?.scope || scope,
+      }));
+      restoredCards = mergeRuntimeExtAppCards(restoredCards, runtimeCards);
+    }
+    // Fallback: check contentParts[].result for ext-app cards not found in toolCalls
+    for (const part of message.contentParts || []) {
+      if (part.type !== 'tool_call') continue;
+      const result = part.result;
+      if (!result || typeof result !== 'object') continue;
+      const resultRecord = result as Record<string, any>;
+      const rawCards = Array.isArray(resultRecord._extAppCards)
+        ? resultRecord._extAppCards
+        : Array.isArray(resultRecord.cards)
+          ? resultRecord.cards
+          : [];
+      if (rawCards.length === 0) continue;
+      const invocationId = String(resultRecord._invocationId || resultRecord.invocationId || part.toolCallId || '').trim();
       const runtimeCards: RuntimeExtAppCard[] = rawCards.map((card: any) => ({
         ...card,
         invocationId: String(card?.invocationId || invocationId).trim(),
@@ -913,6 +1064,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
   const {
     sessionId: initialSessionId,
     mode: initialMode = 'browser',
+    platformModelMode: initialPlatformModelMode = 'llm_direct',
     transport = 'finance',
     autoConnect = true,
     onMessage,
@@ -981,6 +1133,21 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
   const [codeExecutionId, setCodeExecutionId] = useState<string | null>(null);
   const [lastGeneratedCode, setLastGeneratedCode] = useState<string | null>(null);
   const [selectedModel, setSelectedModel] = useState<string>('kimi-k2.5');
+
+  useEffect(() => {
+    if (!sessionRef.current) return;
+    const nextContext = mergeContextWithPlatformModelMode(sessionRef.current.context, initialPlatformModelMode as PlatformModelMode);
+    const nextMetadata = (nextContext?.metadata || {}) as Record<string, any>;
+    if (nextMetadata.platformModelMode === sessionRef.current.context?.metadata?.platformModelMode) return;
+
+    const nextSession: ChatSession = {
+      ...sessionRef.current,
+      context: nextContext,
+    };
+    sessionRef.current = nextSession;
+    setSession(nextSession);
+    syncStoredSessionPlatformModelMode(nextSession.id, initialPlatformModelMode as PlatformModelMode);
+  }, [initialPlatformModelMode]);
 
   // Refs
   const streamRef = useRef<ReturnType<typeof createChatStream> | null>(null);
@@ -1345,6 +1512,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
   ): Promise<ChatSession> => {
     setIsLoading(true);
     setError(null);
+    const resolvedContext = mergeContextWithPlatformModelMode(context, initialPlatformModelMode as PlatformModelMode);
 
     // In simple mode, create a stable external session key and persist to localStorage
     if (useSimpleMode) {
@@ -1355,7 +1523,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
         mode,
         status: 'active',
         messages: [],
-        context,
+        context: resolvedContext,
         createdAt: now,
         updatedAt: now,
       };
@@ -1370,18 +1538,19 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
         updatedAt: now,
         messageCount: 0,
         metadata: {
-          domain: context?.metadata?.domain,
-          threadType: context?.metadata?.threadType,
-          operationType: context?.metadata?.operationType,
-          modeContext: context?.metadata?.modeContext,
-          monthKey: context?.metadata?.monthKey,
-          taskCount: context?.metadata?.taskCount,
-          topicId: context?.topicId,
-          businessProfileId: context?.metadata?.businessProfileId,
-          businessProfileName: context?.metadata?.businessProfileName,
-          businessIndustry: context?.metadata?.businessIndustry,
-          toolsIntended: Array.isArray(context?.metadata?.toolsIntended) ? context?.metadata?.toolsIntended : undefined,
-          contextPack: context?.metadata?.contextPack as ContextPack | undefined,
+          domain: resolvedContext?.metadata?.domain,
+          threadType: resolvedContext?.metadata?.threadType,
+          operationType: resolvedContext?.metadata?.operationType,
+          modeContext: resolvedContext?.metadata?.modeContext,
+          monthKey: resolvedContext?.metadata?.monthKey,
+          taskCount: resolvedContext?.metadata?.taskCount,
+          topicId: resolvedContext?.topicId,
+          businessProfileId: resolvedContext?.metadata?.businessProfileId,
+          businessProfileName: resolvedContext?.metadata?.businessProfileName,
+          businessIndustry: resolvedContext?.metadata?.businessIndustry,
+          toolsIntended: Array.isArray(resolvedContext?.metadata?.toolsIntended) ? resolvedContext?.metadata?.toolsIntended : undefined,
+          contextPack: resolvedContext?.metadata?.contextPack as ContextPack | undefined,
+          platformModelMode: resolvedContext?.metadata?.platformModelMode as PlatformModelMode | undefined,
         },
       });
       saveStoredSessions(sessions);
@@ -1399,7 +1568,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
     }
 
     try {
-      const response = await agentChatApi.sessions.create({ mode, context });
+      const response = await agentChatApi.sessions.create({ mode, context: resolvedContext });
       sessionRef.current = response.session;
       setSession(response.session);
       setMessages(response.session.messages || []);
@@ -1420,7 +1589,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
     } finally {
       setIsLoading(false);
     }
-  }, [autoConnect, connectStream, onSessionChange, onError, useSimpleMode]);
+  }, [autoConnect, connectStream, initialPlatformModelMode, onSessionChange, onError, useSimpleMode]);
 
   // Load an existing session
   const loadSession = useCallback(async (sessionId: string): Promise<void> => {
@@ -1442,13 +1611,21 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
 
       if (storedSession) {
         const storedMessages = getStoredMessages(sessionId);
+        const storedMetadata: Record<string, unknown> = {
+          ...(storedSession.metadata || {}),
+          platformModelMode:
+            storedSession.metadata?.platformModelMode || initialPlatformModelMode,
+        };
         const localSession: ChatSession = {
           id: sessionId,
           mode: storedSession.mode,
           status: 'active',
           messages: storedMessages,
           context: storedSession.metadata
-            ? { topicId: storedSession.metadata.topicId, metadata: { ...storedSession.metadata } }
+            ? {
+                topicId: storedSession.metadata.topicId,
+                metadata: storedMetadata,
+              }
             : undefined,
           createdAt: storedSession.createdAt,
           updatedAt: storedSession.updatedAt,
@@ -1483,9 +1660,13 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
           try {
             const persistedSession = await chatSessionsApi.getByKey(sessionId);
             const hydratedMessages = (persistedSession.messages || []).map((message) => hydrateMessageTranscript(message));
-            const mergedMetadata = {
+            const mergedMetadata: Record<string, unknown> = {
               ...((storedSession.metadata || {}) as Record<string, unknown>),
               ...((persistedSession.context?.metadata || {}) as Record<string, unknown>),
+              platformModelMode:
+                (persistedSession.context?.metadata as Record<string, unknown> | undefined)?.platformModelMode ||
+                storedSession.metadata?.platformModelMode ||
+                initialPlatformModelMode,
             };
             const mergedSession: ChatSession = {
               ...persistedSession,
@@ -1496,20 +1677,24 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
               messages: hydratedMessages,
             };
             if (sessionRef.current?.id !== sessionId) return;
-            sessionRef.current = mergedSession;
-            setSession(mergedSession);
-            setMessages(hydratedMessages);
-            conversationRef.current = hydratedMessages.map((m) => ({
+            // Merge rich client-side parts (widgets, ext-app cards) from the
+            // locally-stored messages into the backend-hydrated messages so
+            // interactive components survive page reloads.
+            const finalMessages = mergeLocalRichParts(hydratedMessages, storedMessages);
+            sessionRef.current = { ...mergedSession, messages: finalMessages };
+            setSession(sessionRef.current);
+            setMessages(finalMessages);
+            conversationRef.current = finalMessages.map((m) => ({
               role: m.role as 'user' | 'assistant' | 'system',
               content: m.content,
             }));
             const backendCards = restorePersistentExtAppCards(
               sessionId,
-              hydratedMessages,
+              finalMessages,
               mergedMetadata,
             );
             _setExtAppCards(backendCards);
-            saveConversationToStorage(sessionId, hydratedMessages, {
+            saveConversationToStorage(sessionId, finalMessages, {
               title: mergedSession.title,
               summary: String(mergedMetadata.summary || ''),
             });
@@ -1525,8 +1710,20 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
     try {
       const loadedSession = await chatSessionsApi.getByKey(sessionId);
       const hydratedMessages = (loadedSession.messages || []).map((message) => hydrateMessageTranscript(message));
+      const hydratedMetadata: Record<string, unknown> = {
+        ...((loadedSession.context?.metadata || {}) as Record<string, unknown>),
+        platformModelMode:
+          (loadedSession.context?.metadata as Record<string, unknown> | undefined)?.platformModelMode ||
+          initialPlatformModelMode,
+      };
       const hydratedSession: ChatSession = {
         ...loadedSession,
+        context: loadedSession.context
+          ? {
+              ...loadedSession.context,
+              metadata: hydratedMetadata,
+            }
+          : undefined,
         messages: hydratedMessages,
       };
       sessionRef.current = hydratedSession;
@@ -1535,7 +1732,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
       const restoredCards = restorePersistentExtAppCards(
         sessionId,
         hydratedMessages,
-        (loadedSession.context?.metadata || {}) as Record<string, unknown>,
+        hydratedMetadata,
       );
       _setExtAppCards(restoredCards);
       pinnedAttachmentsHashRef.current = null;
@@ -1554,7 +1751,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
     } finally {
       setIsLoading(false);
     }
-  }, [autoConnect, connectStream, onSessionChange, onError]);
+  }, [autoConnect, connectStream, initialPlatformModelMode, onSessionChange, onError, useSimpleMode]);
 
   // Send a message
   const sendMessage = useCallback(async (
@@ -2363,6 +2560,9 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
       const resolvedVisualizationRequired = isFinanceChatTurn ? undefined : artifactPreferences.visualizationRequired;
       const resolvedOutputStyle = isFinanceChatTurn ? undefined : artifactPreferences.outputStyle;
       const sessionMetadata = (currentSession?.context?.metadata || session?.context?.metadata || {}) as Record<string, any>;
+      const sessionPlatformModelMode = String(
+        initialPlatformModelMode || sessionMetadata.platformModelMode || 'llm_direct'
+      ).trim() as PlatformModelMode;
       const sessionTopicId = currentSession?.context?.topicId || session?.context?.topicId;
       const sandboxModeRaw = String(sessionMetadata.sandboxMode ?? sessionMetadata.sandbox_mode ?? '').trim();
       const sandboxMode =
@@ -2395,6 +2595,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
         business_profile_id: sessionMetadata.businessProfileId,
         business_profile_name: sessionMetadata.businessProfileName,
         business_industry: sessionMetadata.businessIndustry,
+        platform_model_mode: sessionPlatformModelMode,
         chat_session_id: currentSession?.id || session?.id,
         tools_intended: sessionMetadata.toolsIntended,
         ...(resolvedArtifactType ? { artifact_type: resolvedArtifactType } : {}),
@@ -3252,8 +3453,34 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                 }));
                 if (incomingCards.length > 0) {
                   setExtAppCards((prev) => mergeRuntimeExtAppCards(prev, incomingCards));
+                  // Embed ext-app cards into both toolCalls and contentParts in a
+                  // single setMessages call so the original tool result data is
+                  // preserved (not overwritten) and cards persist across reloads.
                   setMessages(prev => prev.map(msg => {
                     if (msg.id !== assistantMsgId) return msg;
+
+                    // --- update toolCalls ---
+                    const tools = [...(msg.toolCalls || [])];
+                    const matchToolIndex = toolCallId
+                      ? tools.findIndex((t) => t.id === toolCallId)
+                      : tools.length - 1;
+                    if (matchToolIndex >= 0) {
+                      const matchedTool = tools[matchToolIndex];
+                      const existingOutput =
+                        typeof matchedTool.output === 'object' && matchedTool.output
+                          ? matchedTool.output
+                          : {};
+                      tools[matchToolIndex] = {
+                        ...matchedTool,
+                        output: {
+                          ...existingOutput,
+                          _extAppCards: event.cards,
+                          _invocationId: extInvocationId,
+                        },
+                      };
+                    }
+
+                    // --- update contentParts ---
                     const nextParts = (msg.contentParts || []).map((part) => {
                       if (part.type !== 'tool_call') return part;
                       const existingResult =
@@ -3277,34 +3504,9 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                         },
                       };
                     });
-                    return { ...msg, contentParts: nextParts };
+
+                    return { ...msg, toolCalls: tools, contentParts: nextParts };
                   }));
-                  // Embed into the matching tool call output for persistence across refreshes
-                  if (toolCallId) {
-                    upsertToolCall('completed', {
-                      output: {
-                        _extAppCards: event.cards,
-                        _invocationId: extInvocationId,
-                      },
-                    });
-                  } else {
-                    // No active tool call — try to embed in the last tool call on the message
-                    setMessages(prev => prev.map(msg => {
-                      if (msg.id !== assistantMsgId || !msg.toolCalls?.length) return msg;
-                      const tools = [...msg.toolCalls];
-                      const lastTool = tools[tools.length - 1];
-                      const existingOutput = (typeof lastTool.output === 'object' && lastTool.output) ? lastTool.output : {};
-                      tools[tools.length - 1] = {
-                        ...lastTool,
-                        output: {
-                          ...existingOutput,
-                          _extAppCards: event.cards,
-                          _invocationId: extInvocationId,
-                        },
-                      };
-                      return { ...msg, toolCalls: tools };
-                    }));
-                  }
                 }
               }
 
@@ -3480,7 +3682,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
     setIsStreaming(false);
     setStreamingMessageId(null);
     abortControllerRef.current = null;
-  }, [session, createSession, initialMode, onMessage, onError, useSimpleMode]);
+  }, [session, createSession, initialMode, initialPlatformModelMode, onMessage, onError, useSimpleMode]);
 
   // Switch agent mode
   const switchMode = useCallback(async (mode: AgentMode): Promise<void> => {

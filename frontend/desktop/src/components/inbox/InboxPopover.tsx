@@ -218,6 +218,16 @@ export function InboxPopover({
     hasRestoredContinuityRef.current = true;
   }, [continuityKey]);
 
+  // Reset filter if selected domain is no longer allowed
+  useEffect(() => {
+    if (
+      historyDomainFilter !== 'all' &&
+      !allowedDomains.includes(historyDomainFilter)
+    ) {
+      setHistoryDomainFilter('all');
+    }
+  }, [allowedDomains, historyDomainFilter]);
+
   useEffect(() => {
     if (!hasRestoredContinuityRef.current) return;
     writeOverlayState(continuityKey, {
@@ -750,16 +760,13 @@ export function InboxPopover({
                       className="rounded-lg border border-border bg-background px-2 py-1 text-[11px] text-foreground"
                       aria-label="Filter chats by workspace domain"
                     >
-                      {HISTORY_DOMAIN_OPTIONS.map((option) => {
-                        const disabled = option.domainKey
-                          ? !allowedDomains.includes(option.domainKey)
-                          : false;
-                        return (
-                          <option key={option.value} value={option.value} disabled={disabled}>
+                      {HISTORY_DOMAIN_OPTIONS.filter((option) =>
+                        !option.domainKey || allowedDomains.includes(option.domainKey)
+                      ).map((option) => (
+                          <option key={option.value} value={option.value}>
                             {option.label}
                           </option>
-                        );
-                      })}
+                      ))}
                     </select>
                   </>
                 )}

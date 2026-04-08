@@ -28,6 +28,10 @@ from app.services.autumn_customer_provisioning import (
 )
 from app.services.posthog_client import get_posthog_client, identify_context, new_context
 from app.services.internal_slack_notify import notify_new_business_onboarded
+from app.services.adaptive_execution_lineage import (
+    BusinessAdaptiveExecutionLineageOut,
+    build_business_adaptive_execution_lineage,
+)
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -948,6 +952,18 @@ async def update_approval_workflow(
 
     await db.commit()
     return {"message": "Approval workflow updated"}
+
+@router.get("/{profile_id}/adaptive-execution/lineage", response_model=BusinessAdaptiveExecutionLineageOut)
+async def get_business_profile_adaptive_execution_lineage(
+    profile_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+):
+    """Return per-business adaptive memory lineage for members of the profile."""
+    profile, _role = await _get_member_profile_or_403(profile_id, current_user, db)
+    _ = profile
+    return await build_business_adaptive_execution_lineage(db, profile_id)
+
 
 @router.get("/{profile_id}/members", response_model=List[MemberOut])
 async def list_profile_members(

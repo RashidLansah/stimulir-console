@@ -62,6 +62,10 @@ import {
 } from '@/lib/integrations/communication';
 import { resolveBackToAppPath } from '@/lib/navigation/continuity';
 import { PromptsManager, SkillsManager, TracesViewer } from '@/components/admin';
+import {
+  AdaptiveExecutionLineageCard,
+  type BusinessAdaptiveExecutionLineage,
+} from '@/components/admin/AdaptiveExecutionLineageCard';
 import { SignupRequests } from '@/pages/admin/SignupRequests';
 import { ConsoleUsers } from '@/pages/admin/ConsoleUsers';
 import { AdminBillingPage } from '@/pages/admin/AdminBilling';
@@ -76,6 +80,8 @@ import {
 } from '@/components/growth';
 import { AgentChat, FloatingChatButton } from '@/components/agent-chat';
 import { clearOverlayState, readOverlayState, writeOverlayState } from '@/lib/ui/popover-continuity';
+import { useContextStudioStore } from '@/lib/stores/context-studio-store';
+import type { PlatformModelMode } from '@/lib/types/agent-chat';
 
 interface AdminStats {
   total_users: number;
@@ -498,7 +504,6 @@ const PLATFORM_AI_SCOPE_DEFAULTS: Record<
     { key: 'market_simulation', label: 'Market Simulation', workspace: 'growth', enabled: false, is_preview: true, superadmin_only: false },
   ],
   feature: [
-    { key: 'knowledge_memory', label: 'Memory', workspace: 'finance', enabled: true, is_preview: false, superadmin_only: false, business_admin_toggleable: false },
     { key: 'quick_validation', label: 'Quick Validation', enabled: false, is_preview: false, superadmin_only: false, business_admin_toggleable: true },
     { key: 'voice_mode', label: 'Voice Mode', workspace: 'finance', enabled: false, is_preview: true, superadmin_only: false, business_admin_toggleable: true },
     { key: 'context_studio', label: 'Context Studio', workspace: 'finance', enabled: true, is_preview: false, superadmin_only: false },
@@ -562,6 +567,68 @@ const CACHE_KEY_BUSINESSES = 'overlord_businesses_cache';
 const ADMIN_TABS = ['businesses', 'users', 'ai-workspaces', 'integrations', 'workers', 'billing', 'prompts', 'skills', 'traces', 'growth'] as const;
 type AdminTab = typeof ADMIN_TABS[number];
 
+const PLATFORM_MODEL_MODE_OPTIONS: Array<{ value: PlatformModelMode; label: string; description: string }> = [
+  { value: 'llm_direct', label: 'LLM direct', description: 'Use the final model directly without D2L adapters.' },
+  { value: 'd2l_only', label: 'D2L direct', description: 'Use the local D2L adapter path directly and fail closed if no active adapter is available.' },
+  { value: 'd2l_chain', label: 'D2L+LLM chain', description: 'Use local D2L internalization first, then pass the result into the final LLM.' },
+];
+
+function PlatformModelTogglesCard({
+  title = 'Platform Model Toggles',
+  description,
+  platformModelMode,
+  onChange,
+  compact = false,
+}: {
+  title?: string;
+  description?: string;
+  platformModelMode: PlatformModelMode;
+  onChange: (mode: PlatformModelMode) => void;
+  compact?: boolean;
+}) {
+  return (
+    <div className="rounded-2xl border border-border bg-card">
+      <div className={cn('border-b border-border', compact ? 'px-4 py-4' : 'px-6 py-4')}>
+        <div className={cn(description ? 'space-y-1' : 'space-y-0')}>
+          <h3 className="text-sm font-bold uppercase tracking-wider text-muted-foreground">{title}</h3>
+          {description ? <p className="text-sm text-muted-foreground">{description}</p> : null}
+        </div>
+      </div>
+      <div className={cn(compact ? 'px-4 py-4' : 'px-6 py-4')}>
+        <div
+          className={cn(
+            'inline-flex items-stretch self-start rounded-full border border-border bg-secondary/20 p-0.5 shadow-sm',
+            compact ? 'max-w-full' : ''
+          )}
+          role="group"
+          aria-label={title}
+        >
+          {PLATFORM_MODEL_MODE_OPTIONS.map((option) => {
+            const active = platformModelMode === option.value;
+            return (
+              <button
+                key={option.value}
+                type="button"
+                aria-pressed={active}
+                title={option.description}
+                onClick={() => onChange(option.value)}
+                className={cn(
+                  'min-w-[120px] rounded-full px-3 py-1.5 text-[11px] font-semibold transition-colors',
+                  active
+                    ? 'bg-secondary text-foreground shadow-sm'
+                    : 'text-muted-foreground hover:bg-secondary/70 hover:text-foreground'
+                )}
+              >
+                {option.label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function AdminDashboard() {
   const enableAdminGrowthChat = import.meta.env.VITE_ENABLE_ADMIN_GROWTH_CHAT === 'true';
   // Initialize from cache for instant display
@@ -606,6 +673,8 @@ export function AdminDashboard() {
   const [togglingPlatformAiBusinessAdmin, setTogglingPlatformAiBusinessAdmin] = useState<string | null>(null);
   const [businessAiSummary, setBusinessAiSummary] = useState<BusinessAiSummary | null>(null);
   const [loadingBusinessAiSummary, setLoadingBusinessAiSummary] = useState(false);
+  const [businessAdaptiveLineage, setBusinessAdaptiveLineage] = useState<BusinessAdaptiveExecutionLineage | null>(null);
+  const [loadingBusinessAdaptiveLineage, setLoadingBusinessAdaptiveLineage] = useState(false);
   const [togglingBusinessAi, setTogglingBusinessAi] = useState<string | null>(null);
   const [aiProviderTokenInputs, setAiProviderTokenInputs] = useState<Record<string, string>>({});
   const [savingAiProviderToken, setSavingAiProviderToken] = useState<string | null>(null);
@@ -663,6 +732,8 @@ export function AdminDashboard() {
   const [deletingTaskId, setDeletingTaskId] = useState<string | null>(null);
   const [selectedTaskIds, setSelectedTaskIds] = useState<Set<string>>(new Set());
   const [deletingSelected, setDeletingSelected] = useState(false);
+  const platformModelMode = useContextStudioStore((s) => s.platformModelMode);
+  const setPlatformModelMode = useContextStudioStore((s) => s.setPlatformModelMode);
 
   const { user, loading: authLoading, isSynced } = useAuth();
   const { addToast } = useToast();
@@ -877,6 +948,19 @@ export function AdminDashboard() {
       addToast('Failed to load business AI controls', 'error');
     } finally {
       setLoadingBusinessAiSummary(false);
+    }
+  };
+
+  const fetchBusinessAdaptiveLineage = async (businessId: string) => {
+    setLoadingBusinessAdaptiveLineage(true);
+    try {
+      const res = await apiClient.get(`/api/v1/admin/businesses/${businessId}/adaptive-execution/lineage`);
+      setBusinessAdaptiveLineage(res.data);
+    } catch (error) {
+      console.error('Failed to fetch adaptive execution lineage:', error);
+      addToast('Failed to load adaptive execution lineage', 'error');
+    } finally {
+      setLoadingBusinessAdaptiveLineage(false);
     }
   };
 
@@ -1650,6 +1734,7 @@ export function AdminDashboard() {
       fetchTaskStats(selectedBusiness.id);
       fetchBusinessProviderToggles(selectedBusiness.id);
       fetchBusinessAiSummary(selectedBusiness.id);
+      fetchBusinessAdaptiveLineage(selectedBusiness.id);
       fetchAiProviderTokenStatus(selectedBusiness.id);
       setShowTasksList(false);
       setTasksList([]);
@@ -1662,6 +1747,7 @@ export function AdminDashboard() {
       setSelectedTaskIds(new Set());
       setBusinessProviderToggles([]);
       setBusinessAiSummary(null);
+      setBusinessAdaptiveLineage(null);
     }
   }, [selectedBusiness?.id]);
 
@@ -2159,6 +2245,7 @@ export function AdminDashboard() {
                     trendUp={aiTelemetry.superadminControls > 0}
                   />
                 </div>
+
 
                 {aiScopeGroups.map((group) => (
                   <div key={group.scope} className="bg-card border border-border rounded-2xl overflow-hidden">
@@ -3796,6 +3883,16 @@ export function AdminDashboard() {
                       No AI control summary available
                     </div>
                   )}
+                </div>
+
+                <div className="space-y-3">
+                  <h3 className="text-xs font-bold text-muted-foreground uppercase tracking-wider">
+                    Adaptive Execution Lineage
+                  </h3>
+                  <AdaptiveExecutionLineageCard
+                    data={businessAdaptiveLineage}
+                    loading={loadingBusinessAdaptiveLineage}
+                  />
                 </div>
 
                 {/* Task Management */}

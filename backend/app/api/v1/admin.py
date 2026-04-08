@@ -68,6 +68,7 @@ from app.services.autumn_customer_provisioning import (
     is_autumn_not_configured_error,
 )
 from app.services.posthog_client import get_posthog_client, identify_context, new_context
+from app.services import adaptive_execution_lineage as adaptive_execution_lineage_service
 from app.api.v1.business_profiles import _get_profile_integrations
 from pydantic import BaseModel, Field
 import logging
@@ -75,6 +76,11 @@ import logging
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+AdaptiveExecutionLineageSummaryOut = adaptive_execution_lineage_service.AdaptiveExecutionLineageSummaryOut
+BusinessAdaptiveExecutionLineageOut = adaptive_execution_lineage_service.BusinessAdaptiveExecutionLineageOut
+build_business_adaptive_execution_lineage = adaptive_execution_lineage_service.build_business_adaptive_execution_lineage
+_build_business_adaptive_execution_lineage = build_business_adaptive_execution_lineage
 
 ACCOUNTING_PROVIDER_KEYS = ("xero", "quickbooks", "free_agent", "truelayer")
 BUSINESS_OPS_PROVIDER_KEYS = ("attio", "stripe")
@@ -225,14 +231,6 @@ AI_WORKER_DEFAULTS: Dict[str, Dict[str, Any]] = {
 
 AI_FEATURE_DEFAULTS: Dict[str, Dict[str, Any]] = {
     "workspace_audit": {"label": "Workspace Audit", "enabled": True, "is_preview": False, "superadmin_only": False},
-    "knowledge_memory": {
-        "label": "Memory",
-        "workspace": "finance",
-        "enabled": True,
-        "is_preview": False,
-        "superadmin_only": False,
-        "business_admin_toggleable": False,
-    },
     "quick_validation": {
         "label": "Quick Validation",
         "enabled": False,
@@ -243,6 +241,13 @@ AI_FEATURE_DEFAULTS: Dict[str, Dict[str, Any]] = {
     "voice_mode": {
         "label": "Voice Mode",
         "workspace": "finance",
+        "enabled": False,
+        "is_preview": True,
+        "superadmin_only": False,
+        "business_admin_toggleable": True,
+    },
+    "adaptive_compute": {
+        "label": "Adaptive Compute",
         "enabled": False,
         "is_preview": True,
         "superadmin_only": False,
@@ -3050,6 +3055,23 @@ async def admin_business_ai_controls_summary(
     if not profile:
         raise HTTPException(status_code=404, detail="Business profile not found")
     return await _build_business_ai_summary(db, business_id)
+
+
+@router.get(
+    "/businesses/{business_id}/adaptive-execution/lineage",
+    response_model=BusinessAdaptiveExecutionLineageOut,
+)
+async def admin_business_adaptive_execution_lineage(
+    business_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(superadmin_only),
+):
+    _ = admin
+    profile_result = await db.execute(select(BusinessProfile).where(BusinessProfile.id == business_id))
+    profile = profile_result.scalar_one_or_none()
+    if not profile:
+        raise HTTPException(status_code=404, detail="Business profile not found")
+    return await _build_business_adaptive_execution_lineage(db, business_id)
 
 
 @router.put(

@@ -1,0 +1,317 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import uuid
+from datetime import datetime
+from typing import Any
+from uuid import UUID
+
+from sqlalchemy import or_, select
+
+from app.core.config import settings
+from app.core.database import get_async_session
+from app.models.adaptive_execution import AdapterGenerationJob, InternalizationPack
+from app.services.adapter_control_plane import (
+    JOB_STATUS_FAILED,
+    JOB_STATUS_QUEUED,
+    PACK_STATUS_APPROVED,
+    PACK_STATUS_COMPILED,
+    PACK_STATUS_COMPILING,
+)
+from app.services.adapter_promotion_service import (
+    mark_generation_job_failed,
+    mark_generation_job_running,
+    mark_generation_job_succeeded,
+    promote_manifest,
+    register_adapter_manifest,
+)
+from app.services.adapter_validation_service import mark_manifest_validated
+from app.services.choreo_runtime import choreo
+from app.services.hybrie_d2l_client import HybrieD2LClient, HybrieD2LError
+
+logger = logging.getLogger(__name__)
+
+
+def _serialize_internalization_document(pack: InternalizationPack) -> str:
+    compiled_input = dict(pack.compiled_input or {})
+    source_refs = list(pack.source_refs or [])
+    payload = {
+        "pack": {
+            "id": str(pack.id),
+            "title": pack.title,
+            "summary": pack.summary,
+            "scope_type": pack.scope_type,
+            "scope_key": pack.scope_key,
+            "base_skill_id": pack.base_skill_id,
+            "base_skill_version": pack.base_skill_version,
+            "base_model_id": pack.base_model_id,
+            "pack_version": pack.pack_version,
+            "promotion_reason": pack.promotion_reason,
+            "quality_score": pack.quality_score,
+            "source_kind": pack.source_kind,
+        },
+        "compiled_input": compiled_input,
+        "source_refs": source_refs,
+    }
+    return json.dumps(payload, indent=2, sort_keys=True, default=str)
+
+
+def _parse_iso_timestamp(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    normalized = value.replace("Z", "+00:00")
+    try:
+        return datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+
+
+def _selection_mode_from_scope(scope_type: str) -> str:
+    if scope_type == "business_pattern_pack":
+        return "semantic_business_scope"
+    return "semantic_skill"
+
+
+async def process_adapter_generation_job(
+    job_id: UUID,
+    *,
+    client: HybrieD2LClient | None = None,
+) -> dict[str, Any]:
+    client = client or HybrieD2LClient(
+        timeout_seconds=float(getattr(settings, "ADAPTIVE_EXECUTION_GENERATION_TIMEOUT_SECONDS", 1200) or 1200)
+    )
+
+    async with get_async_session() as db:
+        result = await db.execute(
+            select(AdapterGenerationJob, InternalizationPack)
+            .join(InternalizationPack, AdapterGenerationJob.internalization_pack_id == InternalizationPack.id)
+            .where(AdapterGenerationJob.id == job_id)
+        )
+        row = result.first()
+        if row is None:
+            return {"processed": False, "reason": "job_not_found", "job_id": str(job_id)}
+        job, pack = row
+        if job.status not in {JOB_STATUS_QUEUED, JOB_STATUS_FAILED}:
+            return {
+                "processed": False,
+                "reason": f"job_status={job.status}",
+                "job_id": str(job_id),
+            }
+        await mark_generation_job_running(db, job_id=job.id)
+        pack.status = PACK_STATUS_COMPILING
+        await db.commit()
+
+    try:
+        internalize_result = await client.internalize_document(
+            document_text=_serialize_internalization_document(pack),
+            name=pack.title,
+            session_key=f"pack:{pack.id}:job:{job.id}",
+            ttl_seconds=int(getattr(settings, "ADAPTIVE_EXECUTION_INTERNALIZATION_TTL_SECONDS", 21600) or 21600),
+            pin=False,
+        )
+        adapter_record = await client.get_adapter(internalize_result.adapter_id)
+    except HybrieD2LError as exc:
+        async with get_async_session() as db:
+            result = await db.execute(
+                select(AdapterGenerationJob, InternalizationPack)
+                .join(InternalizationPack, AdapterGenerationJob.internalization_pack_id == InternalizationPack.id)
+                .where(AdapterGenerationJob.id == job_id)
+            )
+            row = result.first()
+            if row is not None:
+                job, pack = row
+                pack.status = PACK_STATUS_APPROVED
+                await mark_generation_job_failed(
+                    db,
+                    job_id=job.id,
+                    error_message=str(exc),
+                    error_payload={"error_class": exc.__class__.__name__},
+                )
+                await db.commit()
+        logger.warning("adaptive_execution_generation: job %s failed: %s", job_id, exc)
+        return {"processed": False, "job_id": str(job_id), "error": str(exc)}
+
+    artifact_hash = adapter_record.checksum or ""
+    if not adapter_record.artifact_ref or not artifact_hash:
+        error_message = "HybrIE adapter registry returned incomplete artifact metadata"
+        async with get_async_session() as db:
+            result = await db.execute(
+                select(AdapterGenerationJob, InternalizationPack)
+                .join(InternalizationPack, AdapterGenerationJob.internalization_pack_id == InternalizationPack.id)
+                .where(AdapterGenerationJob.id == job_id)
+            )
+            row = result.first()
+            if row is not None:
+                job, pack = row
+                pack.status = PACK_STATUS_APPROVED
+                await mark_generation_job_failed(
+                    db,
+                    job_id=job.id,
+                    error_message=error_message,
+                    error_payload={"adapter_id": adapter_record.adapter_id},
+                )
+                await db.commit()
+        return {"processed": False, "job_id": str(job_id), "error": error_message}
+
+    async with get_async_session() as db:
+        result = await db.execute(
+            select(AdapterGenerationJob, InternalizationPack)
+            .join(InternalizationPack, AdapterGenerationJob.internalization_pack_id == InternalizationPack.id)
+            .where(AdapterGenerationJob.id == job_id)
+        )
+        row = result.first()
+        if row is None:
+            return {"processed": False, "reason": "job_disappeared", "job_id": str(job_id)}
+        job, pack = row
+
+        try:
+            manifest = await register_adapter_manifest(
+                db,
+                pack=pack,
+                artifact_uri=adapter_record.artifact_ref,
+                artifact_hash=artifact_hash,
+                adapter_id=adapter_record.adapter_id,
+                adapter_version=int(adapter_record.adapter_version or 0) if adapter_record.adapter_version else None,
+                quality_score=pack.quality_score,
+                validation_summary={
+                    "hybrie_internalize": {
+                        "adapter_version": internalize_result.adapter_version,
+                        "doc_sha256": internalize_result.doc_sha256,
+                        "target_modules": internalize_result.target_modules,
+                        "backends": internalize_result.backends,
+                    }
+                },
+                promotion_reason=pack.promotion_reason,
+                expires_at=_parse_iso_timestamp(internalize_result.expires_at),
+            )
+            await mark_manifest_validated(
+                db,
+                adapter_manifest_id=manifest.id,
+                score=pack.quality_score,
+                report={
+                    "validator": "hybrie_internalize",
+                    "adapter_id": adapter_record.adapter_id,
+                    "artifact_uri": adapter_record.artifact_ref,
+                    "artifact_hash": artifact_hash,
+                    "target_modules": adapter_record.target_modules,
+                    "backends": adapter_record.backend_states,
+                },
+                validator_kind="smoke_runtime_load",
+            )
+            policy = await promote_manifest(
+                db,
+                manifest_id=manifest.id,
+                selection_mode=str((job.runtime_policy or {}).get("selection_mode") or _selection_mode_from_scope(pack.scope_type)),
+                priority=int((job.runtime_policy or {}).get("priority") or 100),
+                requires_adapter=bool((job.runtime_policy or {}).get("requires_adapter", True)),
+                deactivate_previous=True,
+            )
+            await mark_generation_job_succeeded(db, job_id=job.id, manifest_id=manifest.id)
+            pack.status = PACK_STATUS_COMPILED
+            await db.commit()
+        except Exception as exc:  # noqa: BLE001
+            await db.rollback()
+            async with get_async_session() as failure_db:
+                result = await failure_db.execute(
+                    select(AdapterGenerationJob, InternalizationPack)
+                    .join(InternalizationPack, AdapterGenerationJob.internalization_pack_id == InternalizationPack.id)
+                    .where(AdapterGenerationJob.id == job_id)
+                )
+                row = result.first()
+                if row is not None:
+                    failed_job, failed_pack = row
+                    failed_pack.status = PACK_STATUS_APPROVED
+                    await mark_generation_job_failed(
+                        failure_db,
+                        job_id=failed_job.id,
+                        error_message=str(exc),
+                        error_payload={"error_class": exc.__class__.__name__},
+                    )
+                    await failure_db.commit()
+            logger.exception("adaptive_execution_generation: failed to persist manifest for job %s", job_id)
+            return {"processed": False, "job_id": str(job_id), "error": str(exc)}
+
+    return {
+        "processed": True,
+        "job_id": str(job_id),
+        "manifest_id": str(manifest.id),
+        "policy_id": str(policy.id),
+        "adapter_id": adapter_record.adapter_id,
+    }
+
+
+async def dispatch_pending_adapter_generation_jobs(batch_size: int | None = None) -> int:
+    limit = int(batch_size or getattr(settings, "ADAPTIVE_EXECUTION_GENERATION_BATCH_SIZE", 5) or 5)
+    async with get_async_session() as db:
+        result = await db.execute(
+            select(AdapterGenerationJob.id)
+            .where(
+                AdapterGenerationJob.status.in_([JOB_STATUS_QUEUED, JOB_STATUS_FAILED]),
+                or_(AdapterGenerationJob.completed_at.is_(None), AdapterGenerationJob.status == JOB_STATUS_FAILED),
+            )
+            .order_by(AdapterGenerationJob.created_at.asc())
+            .limit(limit)
+        )
+        job_ids = list(result.scalars().all())
+
+    processed = 0
+    for job_id in job_ids:
+        result = await process_adapter_generation_job(job_id)
+        if result.get("processed"):
+            processed += 1
+    return processed
+
+
+@choreo.function(
+    "process-adapter-generation-jobs",
+    trigger="adaptive_execution.adapter_generation_due",
+    retries=0,
+    timeout=1800,
+    concurrency=1,
+)
+async def process_adapter_generation_jobs(ctx, step):
+    job_id_raw = (ctx.data or {}).get("job_id")
+    if job_id_raw:
+        job_result = await step.run(
+            f"process-adapter-generation-job-{job_id_raw}",
+            lambda: process_adapter_generation_job(UUID(str(job_id_raw))),
+        )
+        return job_result
+
+    batch_size = int((ctx.data or {}).get("batch_size") or getattr(settings, "ADAPTIVE_EXECUTION_GENERATION_BATCH_SIZE", 5) or 5)
+    processed = await step.run(
+        "process-adapter-generation-jobs",
+        lambda: dispatch_pending_adapter_generation_jobs(batch_size),
+    )
+    return {"processed": int(processed or 0)}
+
+
+async def emit_adapter_generation_due(*, job_id: UUID | None = None, batch_size: int | None = None) -> None:
+    payload: dict[str, Any] = {
+        "triggered_at": datetime.utcnow().isoformat(),
+        "batch_size": int(batch_size or getattr(settings, "ADAPTIVE_EXECUTION_GENERATION_BATCH_SIZE", 5) or 5),
+    }
+    if job_id is not None:
+        payload["job_id"] = str(job_id)
+    await choreo.send(
+        "adaptive_execution.adapter_generation_due",
+        payload,
+        idempotency_key=f"adaptive-execution-generation:{job_id or uuid.uuid4()}",
+    )
+
+
+async def start_adapter_generation_dispatcher() -> None:
+    poll_interval = max(10, int(getattr(settings, "ADAPTIVE_EXECUTION_GENERATION_POLL_INTERVAL_SECONDS", 60) or 60))
+    logger.info("Adaptive execution generation dispatcher starting (poll=%ss)", poll_interval)
+    while True:
+        try:
+            processed = await dispatch_pending_adapter_generation_jobs()
+            if processed:
+                logger.info("Adaptive execution generation dispatcher processed %s job(s)", processed)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.error("Adaptive execution generation dispatcher failed: %s", exc, exc_info=True)
+        await asyncio.sleep(poll_interval)

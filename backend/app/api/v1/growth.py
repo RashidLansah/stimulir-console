@@ -47,6 +47,23 @@ from app.services.prompt_calibration import (
     build_behavioral_prompt_variables,
     build_prompt_calibration_variables,
 )
+from app.services.adaptive_execution_runtime import (
+    AdaptiveExecutionSelectionError,
+    maybe_select_adaptive_execution,
+    merge_adaptive_execution_context,
+    PLATFORM_MODEL_MODE_D2L_CHAIN,
+    PLATFORM_MODEL_MODE_D2L_ONLY,
+    PLATFORM_MODEL_MODE_LLM_DIRECT,
+    platform_model_mode_requires_adaptive,
+    record_adaptive_execution_executed,
+    record_adaptive_execution_failed,
+    record_adaptive_execution_loaded,
+    resolve_platform_model_mode,
+)
+from app.services.adaptive_execution_chain import (
+    AdaptiveContextGenerationError,
+    generate_adaptive_context_block,
+)
 from app.services.response_quality_gate import (
     QualityFailureCode,
     QualityGateError,
@@ -8362,6 +8379,132 @@ def _build_growth_sse_error(
     }
 
 
+def _adaptive_execution_requested(
+    context: Optional[Dict[str, Any]],
+    active_skill_meta: Optional[Dict[str, Any]] = None,
+) -> bool:
+    ctx = context or {}
+    platform_model_mode = resolve_platform_model_mode(ctx)
+    if platform_model_mode == PLATFORM_MODEL_MODE_LLM_DIRECT:
+        return False
+    if platform_model_mode_requires_adaptive(platform_model_mode):
+        return True
+    truthy_keys = (
+        "adaptive_execution",
+        "adaptive_execution_required",
+        "context_internalization",
+        "context_internalization_required",
+        "strict_adaptive_execution",
+    )
+    for key in truthy_keys:
+        value = ctx.get(key)
+        if isinstance(value, bool) and value:
+            return True
+        if str(value or "").strip().lower() in {"1", "true", "yes", "on"}:
+            return True
+    for key in (
+        "adaptive_scope_type",
+        "adaptive_scope_key",
+        "internalization_scope_type",
+        "internalization_scope_key",
+    ):
+        if str(ctx.get(key) or "").strip():
+            return True
+    return bool(str((active_skill_meta or {}).get("skill_id") or "").strip())
+
+
+def _prepare_adaptive_execution_context(
+    context: Optional[Dict[str, Any]],
+    *,
+    business_profile_id: UUID,
+    active_skill_meta: Optional[Dict[str, Any]] = None,
+    selection_query: str | None = None,
+) -> Dict[str, Any]:
+    from app.services.adaptive_execution_runtime import default_skill_scope_key
+    from app.services.adapter_control_plane import (
+        LOCAL_RUNTIME_MODE,
+        SCOPE_BUSINESS_PATTERN,
+        SCOPE_SKILL_ADAPTATION,
+    )
+
+    ctx: Dict[str, Any] = dict(context or {})
+    if not _adaptive_execution_requested(ctx, active_skill_meta):
+        return ctx
+
+    skill_id = str((active_skill_meta or {}).get("skill_id") or "").strip()
+    skill_version = str((active_skill_meta or {}).get("skill_version") or "").strip() or None
+    scope_type = str(
+        ctx.get("adaptive_scope_type")
+        or ctx.get("internalization_scope_type")
+        or ""
+    ).strip()
+    scope_key = str(
+        ctx.get("adaptive_scope_key")
+        or ctx.get("internalization_scope_key")
+        or ""
+    ).strip()
+
+    ctx["adaptive_execution"] = True
+    ctx["adaptive_execution_required"] = True
+    ctx.setdefault("adaptive_runtime_mode", LOCAL_RUNTIME_MODE)
+    if selection_query and str(selection_query).strip():
+        ctx.setdefault("selection_query", str(selection_query).strip())
+
+    if not scope_type:
+        scope_type = SCOPE_SKILL_ADAPTATION if skill_id else SCOPE_BUSINESS_PATTERN
+        ctx["adaptive_scope_type"] = scope_type
+
+    if not scope_key:
+        if scope_type == SCOPE_SKILL_ADAPTATION and skill_id:
+            scope_key = default_skill_scope_key(skill_id, skill_version)
+        else:
+            scope_key = str(business_profile_id)
+        ctx["adaptive_scope_key"] = scope_key
+
+    return ctx
+
+
+def _build_adaptive_execution_sse_error_payload(
+    *,
+    error: str,
+    error_code: str,
+    model: Optional[str],
+    trace_id: Optional[str],
+    failure_code: Optional[str] = None,
+    failure_detail: Optional[str] = None,
+    selection: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    payload = _build_growth_sse_error(
+        error=error,
+        error_code=error_code,
+        model=model,
+        trace_id=trace_id,
+    )
+    payload.update(
+        {
+            "adaptive_execution": True,
+            "no_fallback": True,
+            "runtime_mode": "local_gpu",
+            "failure_code": failure_code,
+            "failure_detail": failure_detail or error,
+        }
+    )
+    if selection:
+        for key in (
+            "scope_type",
+            "scope_key",
+            "skill_id",
+            "skill_version",
+            "base_model_id",
+            "policy_id",
+            "manifest_id",
+            "adapter_id",
+        ):
+            if selection.get(key) is not None:
+                payload[key] = selection.get(key)
+    return payload
+
+
 # Context Studio artifact safety helpers (shared, hardcoded reliability layer).
 from app.services.context_studio_artifacts import (  # noqa: E402
     artifact_is_valid,
@@ -9133,27 +9276,66 @@ async def chat_completion(
         )
 
     llm = get_growth_llm()
+    adaptive_context = dict(billing_context or {})
+    if last_user_message:
+        adaptive_context.setdefault("selection_query", last_user_message)
+    adaptive_selection = None
+    try:
+        adaptive_selection = await maybe_select_adaptive_execution(
+            db,
+            business_profile_id=scope.business_profile_id,
+            ops_domain="growth_ops",
+            context=adaptive_context,
+        )
+        if adaptive_selection:
+            adaptive_context = merge_adaptive_execution_context(adaptive_context, adaptive_selection)
+    except AdaptiveExecutionSelectionError as exc:
+        return _build_growth_chat_error(
+            error=exc.failure_detail,
+            error_code=exc.failure_code,
+            model="adaptive-execution",
+            trace_id=trace_id,
+        )
     system_prompt = await get_context_studio_system_prompt(
         db,
         request.mode,
         persona_selection,
         current_user,
         last_user_message,
-        billing_context,
+        adaptive_context,
     )
 
     try:
         logger.info("Calling HybrIE LLM...")
+        platform_model_mode = resolve_platform_model_mode(adaptive_context, adaptive_selection)
+        adaptive_metadata: Optional[Dict[str, Any]] = None
+        if adaptive_selection:
+            await record_adaptive_execution_loaded(db, selection=adaptive_selection)
+            adaptive_metadata = dict((adaptive_context or {}).get("_adaptive_execution") or adaptive_selection.as_metadata())
+            adaptive_context_block = None
+            if platform_model_mode == PLATFORM_MODEL_MODE_D2L_CHAIN:
+                adaptive_context_block = await generate_adaptive_context_block(
+                    domain="growth",
+                    selection=adaptive_selection,
+                    prompt=prompt,
+                    context=adaptive_context,
+                )
+            if adaptive_context_block:
+                system_prompt = f"{system_prompt}\n\n{adaptive_context_block}"
         result = await llm.generate(
             prompt=prompt,
             system_prompt=system_prompt,
             temperature=0.7,
             max_tokens=MAX_OUTPUT_TOKENS,
+            model=adaptive_selection.base_model_id if adaptive_selection and platform_model_mode == PLATFORM_MODEL_MODE_D2L_ONLY else None,
+            metadata=adaptive_metadata if adaptive_selection and platform_model_mode == PLATFORM_MODEL_MODE_D2L_ONLY else None,
         )
 
         logger.info(f"LLM result: success={result.get('success')}, model={result.get('model')}")
 
         if result.get("success"):
+            if adaptive_selection:
+                await record_adaptive_execution_executed(db, selection=adaptive_selection)
             content = str(result.get("content") or "")
             require_artifact = _growth_artifact_required(billing_context, last_user_message)
             preferred_type = _growth_preferred_artifact_type(billing_context, last_user_message)
@@ -9238,6 +9420,13 @@ async def chat_completion(
             )
 
         error_msg = result.get("message", "LLM generation failed")
+        if adaptive_selection:
+            await record_adaptive_execution_failed(
+                db,
+                selection=adaptive_selection,
+                failure_code="execution_failed",
+                failure_detail=error_msg,
+            )
         logger.error(f"LLM failed: {error_msg}")
         return _build_growth_chat_error(
             error=error_msg,
@@ -9247,9 +9436,16 @@ async def chat_completion(
         )
     except Exception as e:
         logger.exception(f"Chat completion error: {e}")
+        if adaptive_selection:
+            await record_adaptive_execution_failed(
+                db,
+                selection=adaptive_selection,
+                failure_code="execution_failed",
+                failure_detail=str(e),
+            )
         return _build_growth_chat_error(
             error=str(e),
-            error_code="internal_error",
+            error_code="adaptive_context_generation_failed" if isinstance(e, AdaptiveContextGenerationError) else "internal_error",
             model="unknown",
             trace_id=trace_id,
         )
@@ -9448,10 +9644,64 @@ async def chat_completion_stream(
     if _active_skill_meta:
         _stream_context["_active_skill"] = _active_skill_meta
 
+    _stream_context = _prepare_adaptive_execution_context(
+        _stream_context,
+        business_profile_id=scope.business_profile_id,
+        active_skill_meta=_active_skill_meta,
+        selection_query=last_user_message,
+    )
+    _adaptive_required = _adaptive_execution_requested(_stream_context, _active_skill_meta)
+
     use_growth_analysis_runtime = _growth_requires_advanced_analysis_runtime(
         last_user_message,
         _stream_context,
     )
+    if _adaptive_required and use_growth_analysis_runtime:
+        async def adaptive_runtime_error_stream():
+            yield f"data: {json.dumps(_build_adaptive_execution_sse_error_payload(error='Adaptive execution requires the local_gpu runtime and cannot run in growth analysis runtime mode.', error_code='adaptive_execution_runtime_unavailable', model=get_growth_llm().model, trace_id=trace_id, failure_code='runtime_unavailable', failure_detail='Adaptive execution requests are fail-closed and do not fall back to growth analysis runtime.'))}\n\n"
+            yield f"data: {json.dumps({'type': 'done'})}\n\n"
+
+        return StreamingResponse(adaptive_runtime_error_stream(), media_type="text/event-stream", headers=sse_headers)
+    if _adaptive_required:
+        try:
+            from app.services.adaptive_execution_runtime import (
+                AdaptiveExecutionSelectionError,
+                maybe_select_adaptive_execution,
+                merge_adaptive_execution_context,
+            )
+
+            _skill_execution_id = None
+            _skill_execution_raw = str(_stream_context.get("_skill_execution_id") or "").strip()
+            if _skill_execution_raw:
+                try:
+                    _skill_execution_id = UUID(_skill_execution_raw)
+                except Exception:
+                    _skill_execution_id = None
+
+            _selection = await maybe_select_adaptive_execution(
+                db,
+                business_profile_id=scope.business_profile_id,
+                ops_domain="growth_ops",
+                context=_stream_context,
+                active_skill_meta=_active_skill_meta,
+                skill_execution_id=_skill_execution_id,
+            )
+            if _selection is None:
+                async def adaptive_unavailable_stream():
+                    yield f"data: {json.dumps(_build_adaptive_execution_sse_error_payload(error='Adaptive execution is required but not enabled for this request.', error_code='adaptive_execution_unavailable', model=get_growth_llm().model, trace_id=trace_id, failure_code='adaptive_execution_unavailable', failure_detail='Adaptive execution is required but no strict local_gpu selection could be resolved.'))}\n\n"
+                    yield f"data: {json.dumps({'type': 'done'})}\n\n"
+
+                return StreamingResponse(adaptive_unavailable_stream(), media_type="text/event-stream", headers=sse_headers)
+            _stream_context = merge_adaptive_execution_context(_stream_context, _selection)
+        except AdaptiveExecutionSelectionError as exc:
+            failure_detail = exc.failure_detail
+            failure_code = exc.failure_code
+            failure_selection = exc.selection.as_metadata()
+            async def adaptive_error_stream():
+                yield f"data: {json.dumps(_build_adaptive_execution_sse_error_payload(error=failure_detail, error_code='adaptive_execution_selection_failed', model=get_growth_llm().model, trace_id=trace_id, failure_code=failure_code, failure_detail=failure_detail, selection=failure_selection))}\n\n"
+                yield f"data: {json.dumps({'type': 'done'})}\n\n"
+
+            return StreamingResponse(adaptive_error_stream(), media_type="text/event-stream", headers=sse_headers)
     if use_growth_analysis_runtime and not workspace_tool_runtime_orchestrator.coding_runtime.is_configured():
         use_growth_analysis_runtime = False
     runtime_context = {

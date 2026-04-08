@@ -18,7 +18,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.services.prompt_manager import PromptManager
 from app.services.context_studio_prompts import _render_template
-from app.services.memory_query_service import MemoryQueryService
 
 logger = logging.getLogger(__name__)
 
@@ -427,23 +426,44 @@ class PromptAssembly:
             return None
         return mode, content
 
-    async def _augment_runtime_context_with_finance_memory(
+    async def _finalize_runtime_context(
         self,
         domain: str,
         runtime_context: Optional[Dict[str, Any]],
     ) -> Dict[str, Any]:
-        ctx = dict(runtime_context or {})
-        if domain != "finance_ops":
-            return ctx
-        business_profile_id = str(ctx.get("business_profile_id") or "").strip()
-        if not business_profile_id:
-            return ctx
-        finance_memory_context = await MemoryQueryService().get_finance_prompt_context(
-            business_profile_id=business_profile_id,
-        )
-        if finance_memory_context:
-            ctx.update(finance_memory_context)
-        return ctx
+        _ = domain
+        return dict(runtime_context or {})
+
+    @staticmethod
+    def _is_adaptive_execution_context(runtime_context: Optional[Dict[str, Any]]) -> bool:
+        ctx = runtime_context or {}
+        if not ctx:
+            return False
+        adaptive_metadata = ctx.get("_adaptive_execution")
+        if isinstance(adaptive_metadata, dict):
+            return True
+        for key in ("adaptive_execution", "no_fallback", "strict_no_fallback", "fail_closed"):
+            value = ctx.get(key)
+            if isinstance(value, bool):
+                if value:
+                    return True
+            elif str(value or "").strip().lower() in {"1", "true", "yes", "on"}:
+                return True
+        if str(ctx.get("runtime_mode") or "").strip().lower() == "local_gpu":
+            return True
+        if any(
+            str(ctx.get(key) or "").strip()
+            for key in (
+                "adapter_id",
+                "adapter_manifest_id",
+                "activation_policy_id",
+                "internalization_pack_id",
+                "scope_type",
+                "scope_key",
+            )
+        ):
+            return True
+        return False
 
     @staticmethod
     def _render_runtime_context(
@@ -510,7 +530,7 @@ class PromptAssembly:
         """
         vars_ = dict(variables or {})
         parts: List[str] = []
-        runtime_ctx = await self._augment_runtime_context_with_finance_memory(domain, runtime_context)
+        runtime_ctx = await self._finalize_runtime_context(domain, runtime_context)
 
         # ── 1. Load core blocks ───────────────────────────────────────────
         loaded_blocks: Dict[str, str] = {}
@@ -622,7 +642,7 @@ class PromptAssembly:
         """
         vars_ = dict(variables or {})
         parts: List[str] = []
-        runtime_ctx = await self._augment_runtime_context_with_finance_memory(domain, runtime_context)
+        runtime_ctx = await self._finalize_runtime_context(domain, runtime_context)
 
         # ── 1. Load planner blocks ───────────────────────────────────────
         loaded_blocks: Dict[str, str] = {}
@@ -700,7 +720,7 @@ class PromptAssembly:
         """
         vars_ = dict(variables or {})
         parts: List[str] = []
-        runtime_ctx = await self._augment_runtime_context_with_finance_memory(domain, runtime_context)
+        runtime_ctx = await self._finalize_runtime_context(domain, runtime_context)
 
         # ── 1. Load response blocks ──────────────────────────────────────
         loaded_blocks: Dict[str, str] = {}

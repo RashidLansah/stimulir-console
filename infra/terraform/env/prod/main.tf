@@ -154,9 +154,6 @@ locals {
     CODE_RUNTIME_DEFAULT_PERMISSION_MODE          = "bypass"
     CODE_RUNTIME_DEFAULT_AGENT_MODE               = "build"
     CODE_RUNTIME_TIMEOUT_SECONDS                  = "90"
-    MEMORY_PROJECTION_DISPATCHER_ENABLED          = "true"
-    FINANCE_MEMORY_SCHEDULER_ENABLED              = "true"
-    HYBRIE_MEMORY_URL                             = ""
     CODE_RUNTIME_BASE_URL                         = local.code_runtime_internal_url
     CODE_RUNTIME_USE_REST_API                     = "true"
     HYBRIE_API_URL                                = local.hybrie_internal_url
@@ -461,7 +458,7 @@ locals {
       }
     }
     "stimulir-hybrie" = {
-      image         = trimspace(var.hybrie_image) != "" ? trimspace(var.hybrie_image) : "ghcr.io/tosi-n/hybrie-server:0.1.6"
+      image         = trimspace(var.hybrie_image) != "" ? trimspace(var.hybrie_image) : "ghcr.io/tosi-n/hybrie-server:0.1.14"
       cpu           = 256
       memory        = 512
       port          = 8080

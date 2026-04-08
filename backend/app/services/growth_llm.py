@@ -4,10 +4,12 @@ Growth Engine LLM Service
 Provides LLM-powered content generation for the Growth Engine via the shared
 HybrIE inference router.
 """
+import os
 import json
 import logging
 from typing import Any, Dict, Optional
 
+from app.core.config import settings
 from app.services.inference.router import (
     InferenceRequest,
     get_inference_router,
@@ -25,10 +27,24 @@ logger = logging.getLogger(__name__)
 # HybrIE configuration
 # =============================================================================
 
-# Context Studio chat default model.
-HYBRIE_MODEL = "MiniMaxAI/MiniMax-M2.5"
+DEFAULT_CLOUD_CHAT_MODEL = "MiniMaxAI/MiniMax-M2.5"
+DEFAULT_LOCAL_CHAT_MODEL = "Qwen/Qwen3-4B-Instruct-2507"
 HYBRIE_VISION_MODEL = "Qwen/Qwen2.5-VL-72B-Instruct"
 DEFAULT_MAX_OUTPUT_TOKENS = 32_000
+
+
+def _cloud_llm_credentials_present() -> bool:
+    return any(
+        str(os.getenv(key) or "").strip()
+        for key in ("HYBRIE_API_KEY", "HYBRIE_CLOUD_API_KEY")
+    )
+
+
+def _default_chat_model() -> str:
+    if _cloud_llm_credentials_present():
+        return DEFAULT_CLOUD_CHAT_MODEL
+    configured_base = str(getattr(settings, "ADAPTIVE_EXECUTION_BASE_MODEL_ID", "") or "").strip()
+    return configured_base or DEFAULT_LOCAL_CHAT_MODEL
 
 
 # =============================================================================
@@ -47,11 +63,11 @@ class GrowthLLMClient:
 
     def __init__(
         self,
-        model: str = HYBRIE_MODEL,
+        model: Optional[str] = None,
         vision_model: str = HYBRIE_VISION_MODEL,
         provider_hint: Optional[str] = None,
     ):
-        self.model = model
+        self.model = str(model or _default_chat_model()).strip()
         self.vision_model = vision_model
         self.provider_hint = provider_hint
         self._runtime = get_runtime_adapter()
@@ -85,6 +101,9 @@ class GrowthLLMClient:
         temperature: float = 0.7,
         max_tokens: Optional[int] = DEFAULT_MAX_OUTPUT_TOKENS,
         response_format: Optional[str] = None,  # "json" for JSON mode
+        *,
+        model: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         Generate content using the LLM.
@@ -112,11 +131,12 @@ class GrowthLLMClient:
             RuntimeCompletionRequest(
                 prompt=prompt,
                 system_prompt=system_prompt,
-                model=self.model,
+                model=model or self.model,
                 provider_hint=self.provider_hint,
                 max_tokens=max_tokens,
                 temperature=temperature,
                 response_format=response_format,
+                metadata=metadata or {},
             )
         )
 
@@ -151,6 +171,8 @@ class GrowthLLMClient:
         temperature: float = 0.7,
         max_tokens: int = 4096,
         response_format: Optional[str] = None,
+        *,
+        metadata: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Alias kept for backward compatibility; delegates to analyze_image."""
         if not image_payload:
@@ -168,6 +190,7 @@ class GrowthLLMClient:
             image_base64=image_base64,
             temperature=temperature,
             max_tokens=max_tokens,
+            metadata=metadata,
         )
 
 
@@ -179,6 +202,7 @@ class GrowthLLMClient:
         system_prompt: Optional[str] = None,
         temperature: float = 0.7,
         max_tokens: int = 4096,
+        metadata: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         Analyze an image using the vision model (Qwen2.5-VL).
@@ -245,6 +269,7 @@ class GrowthLLMClient:
             max_tokens=max_tokens,
             temperature=temperature,
             features=["vision"],
+            metadata=metadata or {},
         )
 
         response = await self._router.chat(request)
@@ -273,6 +298,9 @@ class GrowthLLMClient:
         system_prompt: Optional[str] = None,
         temperature: float = 0.7,
         max_tokens: Optional[int] = DEFAULT_MAX_OUTPUT_TOKENS,
+        *,
+        model: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
     ):
         """
         Generate content using the LLM with streaming.
@@ -301,10 +329,11 @@ class GrowthLLMClient:
         request = RuntimeStreamRequest(
             prompt=prompt,
             system_prompt=system_prompt,
-            model=self.model,
+            model=model or self.model,
             provider_hint=self.provider_hint,
             max_tokens=max_tokens,
             temperature=temperature,
+            metadata=metadata or {},
         )
 
         async for event in self._runtime.stream(request):

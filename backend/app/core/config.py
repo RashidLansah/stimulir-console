@@ -37,9 +37,8 @@ class Settings(BaseSettings):
     REDIS_URL: str = "redis://localhost:6379"
 
     # HybrIE
-    # Local dev default points to docker-compose port mapping (hybrie:8080 -> localhost:8001).
+    # Local dev default: native HybrIE on :8001 (Metal) or docker-compose mapping (hybrie:8080 -> :8001).
     HYBRIE_ENDPOINT: str = "http://localhost:8001"
-    HYBRIE_MEMORY_URL: str = "http://localhost:3000"
 
     # Supabase Auth
     SUPABASE_URL: str
@@ -151,6 +150,20 @@ class Settings(BaseSettings):
     LLM_RUNTIME_ADAPTER: str = "inference_router"
     # Keep Vercel bridge mapping available for stream normalization/debug.
     LLM_RUNTIME_VERCEL_BRIDGE_ENABLED: bool = True
+    # Adaptive execution uses tenant-scoped D2L adapters on the local HybrIE runtime.
+    # This remains opt-in until activation policies/manifests are populated.
+    ADAPTIVE_EXECUTION_ENABLED: bool = False
+    ADAPTIVE_EXECUTION_BASE_MODEL_ID: str = "Qwen/Qwen3-4B-Instruct-2507"
+    ADAPTIVE_EXECUTION_RUNTIME_MODE: str = "local_gpu"
+    ADAPTIVE_EXECUTION_DEFAULT_PLATFORM_MODEL_MODE: str = "llm_direct"
+    ADAPTIVE_EXECUTION_AUTO_SELECT_SKILL_ADAPTERS: bool = True
+    ADAPTIVE_EXECUTION_AUTO_SELECT_BUSINESS_PATTERNS: bool = True
+    ADAPTIVE_EXECUTION_GENERATION_BATCH_SIZE: int = 5
+    ADAPTIVE_EXECUTION_GENERATION_TIMEOUT_SECONDS: int = 1200
+    ADAPTIVE_EXECUTION_GENERATION_POLL_INTERVAL_SECONDS: int = 60
+    ADAPTIVE_EXECUTION_INTERNALIZATION_TTL_SECONDS: int = 21600
+    SKILL_FEEDBACK_DISPATCHER_ENABLED: bool = True
+    SKILL_FEEDBACK_DISPATCH_INTERVAL_SECONDS: int = 30
 
     # ============================================
     # Browser-Use / noVNC Configuration
@@ -468,24 +481,6 @@ class Settings(BaseSettings):
     AGENT_PING_SERVER_URL: str = "http://localhost:8091"
     AGENT_PING_ADAPTER_RUNTIME_URL: str = ""
     AGENT_PING_TOKEN: str = ""
-
-    # ============================================
-    # Memory Projection Dispatcher
-    # ============================================
-    MEMORY_PROJECTION_DISPATCHER_ENABLED: bool = False
-    MEMORY_PROJECTION_POLL_INTERVAL_SECONDS: int = 30
-    MEMORY_PROJECTION_BATCH_SIZE: int = 25
-    MEMORY_PROJECTION_MAX_ATTEMPTS: int = 6
-    MEMORY_PROJECTION_RETRY_BASE_SECONDS: int = 15
-    MEMORY_PROJECTION_TIMEOUT_SECONDS: int = 20
-
-    # ============================================
-    # Finance Memory Scheduler
-    # ============================================
-    FINANCE_MEMORY_SCHEDULER_ENABLED: bool = False
-    FINANCE_MEMORY_SCHEDULER_POLL_INTERVAL_SECONDS: int = 300
-    FINANCE_DAILY_BRIEF_INTERVAL_SECONDS: int = 900
-    FINANCE_PULSE_INTERVAL_SECONDS: int = 1800
 
     # ============================================
     # Notification Delivery (APNs + Email fallback)

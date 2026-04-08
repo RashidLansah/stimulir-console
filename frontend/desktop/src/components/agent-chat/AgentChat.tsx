@@ -50,6 +50,7 @@ import { ExtAppCardHost } from './ExtAppCardHost';
 import { useLocation } from 'react-router-dom';
 import { readOverlayState, writeOverlayState } from '@/lib/ui/popover-continuity';
 import { useBusiness } from '@/lib/business-context';
+import { useContextStudioStore } from '@/lib/stores/context-studio-store';
 
 interface AgentChatProps {
   isOpen?: boolean;
@@ -180,6 +181,7 @@ export function AgentChat({
   const { confirm } = useAppDialog();
 
   const { emptyStatePrompts = [] } = useBusiness();
+  const platformModelMode = useContextStudioStore((s) => s.platformModelMode);
 
   // Resolve opsDomain from the current route
   const opsDomain = useMemo(() => resolveOpsDomain(), [location.pathname]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -244,6 +246,7 @@ export function AgentChat({
   } = useAgentChat({
     mode,
     autoConnect: true,
+    platformModelMode,
     onError: (err) => addToast(err, 'error'),
   });
 
@@ -421,10 +424,9 @@ export function AgentChat({
     <div className="flex-1 flex flex-col items-center justify-center px-4">
       <div className="w-full max-w-2xl mx-auto text-center">
         {/* Greeting */}
-        <h1 className="text-2xl font-medium text-foreground mb-8">
+        <h1 className="text-2xl font-medium text-foreground mb-4">
           What can I help you with?
         </h1>
-
         {/* Input Box */}
         <div className="relative mb-6">
           <div className="relative bg-card border border-border rounded-2xl shadow-sm focus-within:border-primary/50 focus-within:ring-2 focus-within:ring-primary/20 transition-all">
@@ -728,9 +730,10 @@ export function AgentChat({
             />
 
             {/* Bottom toolbar */}
-            <div className="flex items-center justify-between px-3 pb-3">
-              {/* Left: Plus button */}
-              <button
+            <div className="flex items-center justify-between gap-3 px-3 pb-3">
+              <div className="flex items-center gap-3">
+                {/* Left: Plus button */}
+                <button
                 onClick={() => setShowPlusMenu(!showPlusMenu)}
                 className={cn(
                   "flex items-center justify-center w-8 h-8 rounded-lg border transition-colors",
@@ -741,7 +744,8 @@ export function AgentChat({
                 title="Add content"
               >
                 <Plus className="w-4 h-4" />
-              </button>
+                </button>
+              </div>
 
               {/* Right: Model selector + Mode selector + Send */}
               <div className="flex items-center gap-2">

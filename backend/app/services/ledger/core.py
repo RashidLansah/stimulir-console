@@ -39,13 +39,6 @@ from app.models.ledger import (
 )
 from app.models.open_banking import OpenBankingConnection
 from app.models.task import Task, TaskStatus, TaskType
-from app.services.memory_projection_hooks import (
-    project_journal_entry,
-    project_journal_line,
-    project_journal_proposal,
-    project_ledger_account,
-    project_source_object,
-)
 from app.services.ledger.catalog import (
     DEFAULT_BANK_ACCOUNT_CODE,
     DEFAULT_CARD_PAYABLE_ACCOUNT_CODE,
@@ -77,6 +70,26 @@ from app.services.tool_endpoint_resolver import resolve_tool_base_url
 
 
 LOCAL_LIQUIDITY_PROVIDERS = {"truelayer", "stripe"}
+
+
+async def project_ledger_account(*_args: Any, **_kwargs: Any) -> None:
+    """Compatibility shim for removed memory projection hooks."""
+
+
+async def project_journal_proposal(*_args: Any, **_kwargs: Any) -> None:
+    """Compatibility shim for removed memory projection hooks."""
+
+
+async def project_source_object(*_args: Any, **_kwargs: Any) -> None:
+    """Compatibility shim for removed memory projection hooks."""
+
+
+async def project_journal_entry(*_args: Any, **_kwargs: Any) -> None:
+    """Compatibility shim for removed memory projection hooks."""
+
+
+async def project_journal_line(*_args: Any, **_kwargs: Any) -> None:
+    """Compatibility shim for removed memory projection hooks."""
 
 
 def _round_money(value: Any) -> float:
@@ -472,8 +485,6 @@ async def ensure_default_chart_of_accounts(
             select(LedgerAccount).where(LedgerAccount.business_profile_id == business_profile_id)
         )
     ).scalars().all()
-    for acct in refreshed:
-        await project_ledger_account(db, acct)
     return {row.code: row for row in refreshed}
 
 
@@ -1448,7 +1459,6 @@ async def _build_journal_proposal_from_source_object(
     )
     db.add(proposal)
     await db.flush()
-    await project_journal_proposal(db, proposal)
     await _create_task_for_journal_proposal(db, proposal=proposal, source_object=source_object)
     return proposal
 
@@ -1566,7 +1576,6 @@ async def append_provider_event(
         )
         db.add(source_object)
         await db.flush()
-        await project_source_object(db, source_object)
     else:
         if provider_updated_at and source_object.provider_updated_at and provider_updated_at < source_object.provider_updated_at:
             provider_updated_at = source_object.provider_updated_at
@@ -1674,8 +1683,6 @@ async def approve_journal_proposal(
     )
     db.add(entry)
     await db.flush()
-    await project_journal_entry(db, entry, proposal.business_profile_id)
-
     for idx, line in enumerate(lines, start=1):
         jl = JournalLine(
                 journal_entry_id=entry.id,
@@ -1693,8 +1700,6 @@ async def approve_journal_proposal(
             )
         db.add(jl)
         await db.flush()
-        await project_journal_line(db, jl, proposal.business_profile_id)
-
     proposal.status = LedgerProposalStatus.POSTED.value
     proposal.approved_by = reviewer_id
     proposal.approved_at = datetime.utcnow()

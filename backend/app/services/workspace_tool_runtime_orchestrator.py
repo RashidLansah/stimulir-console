@@ -7,7 +7,7 @@ import json
 import logging
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any, AsyncGenerator, Dict, Iterable, List, Optional
 from uuid import UUID, uuid4
@@ -17,7 +17,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-from app.models.engineering_ops import EngineeringSandboxSession
+from app.models.engineering_ops import EngineeringIntegrationConfig, EngineeringSandboxSession
 from app.models.task import BusinessProfile
 from app.models.user import ProfileMember, User
 from app.services.autumn import AutumnError
@@ -40,6 +40,10 @@ from app.services.context_studio_artifacts import (
     wrap_bare_html_as_artifact,
 )
 from app.services.coding_runtime_client import CodingRuntimeClient, CodingRuntimeClientError
+from app.services.adaptive_execution_chain import (
+    AdaptiveContextGenerationError,
+    generate_adaptive_context_block,
+)
 from app.services.coding_runtime_contract import (
     ChatMode,
     CodingRuntimeMessageRequest,
@@ -48,6 +52,23 @@ from app.services.coding_runtime_contract import (
 from app.services.growth_llm import get_growth_llm
 from app.services.llm_runtime import redact_reasoning_text
 from app.services.code_runtime_service import CodeRuntimeUnavailableError, code_runtime_service
+from app.services.adapter_control_plane import (
+    ACTIVATION_STATUS_EXECUTED,
+    ACTIVATION_STATUS_FAILED,
+    ACTIVATION_STATUS_LOADED,
+    AdapterSelectionRequest,
+    LOCAL_RUNTIME_MODE,
+    SCOPE_BUSINESS_PATTERN,
+    SCOPE_SKILL_ADAPTATION,
+)
+from app.services.adapter_runtime_selector import record_runtime_activation, select_adapter
+from app.services.adaptive_execution_runtime import (
+    PLATFORM_MODEL_MODE_D2L_CHAIN,
+    PLATFORM_MODEL_MODE_D2L_ONLY,
+    PLATFORM_MODEL_MODE_LLM_DIRECT,
+    selection_from_context,
+    resolve_platform_model_mode,
+)
 from app.services.tool_runtime import (
     AccountingToolAdapter,
     BrowserToolAdapter,
@@ -480,10 +501,17 @@ class WorkspaceToolRuntimeOrchestrator:
         thread_type = str(ctx.get("thread_type") or ctx.get("threadType") or "thread").strip() or "thread"
         return f"{domain}:{task_id}:{month_key}:{thread_type}"
 
-    def _resolve_workspace_path(self, context: Optional[Dict[str, Any]]) -> str:
+    def _resolve_workspace_path(self, context: Optional[Dict[str, Any]], *, business_profile_id: Optional[UUID] = None) -> str:
         ctx = context or {}
-        workspace = str(ctx.get("sandbox_workspace_path") or "/workspace").strip()
-        return workspace or "/workspace"
+        explicit = str(ctx.get("sandbox_workspace_path") or "").strip()
+        if explicit:
+            return explicit
+        # Tenant-scoped workspace: /workspace/{bp_short_id} isolates business profiles
+        bp_id = business_profile_id or self._resolve_business_profile_id(ctx)
+        if bp_id:
+            bp_short = str(bp_id).replace("-", "")[:12]
+            return f"/workspace/{bp_short}"
+        return "/workspace"
 
     @staticmethod
     def _resolve_chat_mode(context: Optional[Dict[str, Any]]) -> ChatMode:
@@ -501,6 +529,215 @@ class WorkspaceToolRuntimeOrchestrator:
                 "runtime_lane": lane,
                 "runtime_label": label,
             },
+        }
+        return self._sse(payload)
+
+    @staticmethod
+    def _context_flag(context: Optional[Dict[str, Any]], *keys: str) -> bool:
+        ctx = context or {}
+        for key in keys:
+            value = ctx.get(key)
+            if isinstance(value, bool):
+                if value:
+                    return True
+                continue
+            if str(value or "").strip().lower() in {"1", "true", "yes", "on"}:
+                return True
+        return False
+
+    def _is_adaptive_execution_context(self, context: Optional[Dict[str, Any]]) -> bool:
+        ctx = context or {}
+        explicit_mode = str(
+            ctx.get("platform_model_mode")
+            or ctx.get("platformModelMode")
+            or ctx.get("adaptive_execution_mode")
+            or ctx.get("model_mode")
+            or ""
+        ).strip().lower()
+        if explicit_mode in {PLATFORM_MODEL_MODE_D2L_ONLY, PLATFORM_MODEL_MODE_D2L_CHAIN}:
+            return True
+        if self._context_flag(ctx, "adaptive_execution", "no_fallback", "strict_no_fallback", "fail_closed"):
+            return True
+        if isinstance(ctx.get("_adaptive_execution"), dict):
+            return True
+        if str(ctx.get("runtime_mode") or "").strip().lower() == "local_gpu":
+            return True
+        return any(
+            str(ctx.get(key) or "").strip()
+            for key in (
+                "adapter_id",
+                "adapter_manifest_id",
+                "activation_policy_id",
+                "internalization_pack_id",
+                "scope_type",
+                "scope_key",
+            )
+        )
+
+    @staticmethod
+    def _resolve_adaptive_scope(
+        context: Optional[Dict[str, Any]],
+        *,
+        active_skill_id: str,
+        active_skill_version: str,
+        business_profile_id: Optional[UUID],
+    ) -> tuple[str, str]:
+        ctx = context or {}
+        scope_type = str(ctx.get("scope_type") or ctx.get("adaptive_scope_type") or "").strip()
+        scope_key = str(ctx.get("scope_key") or ctx.get("adaptive_scope_key") or "").strip()
+        if not scope_type and active_skill_id:
+            scope_type = SCOPE_SKILL_ADAPTATION
+        if not scope_type and business_profile_id:
+            scope_type = SCOPE_BUSINESS_PATTERN
+        if not scope_key and scope_type == SCOPE_SKILL_ADAPTATION and active_skill_id:
+            scope_key = f"{active_skill_id}:{active_skill_version}" if active_skill_version else active_skill_id
+        if not scope_key and scope_type == SCOPE_BUSINESS_PATTERN and business_profile_id:
+            scope_key = str(business_profile_id)
+        return scope_type, scope_key
+
+    def _resolve_adaptive_base_model_id(self, context: Optional[Dict[str, Any]]) -> str:
+        ctx = context or {}
+        value = str(
+            ctx.get("base_model_id")
+            or ctx.get("adaptive_base_model_id")
+            or ctx.get("model")
+            or getattr(settings, "ADAPTIVE_EXECUTION_BASE_MODEL_ID", "")
+            or ""
+        ).strip()
+        return value
+
+    @staticmethod
+    def _build_adaptive_request_scope(
+        context: Optional[Dict[str, Any]],
+        *,
+        business_profile_id: UUID,
+        domain: str,
+        active_skill_id: str,
+        active_skill_version: str,
+        skill_execution_id: Optional[UUID],
+        scope_type: str,
+        scope_key: str,
+        selection_query: str | None = None,
+    ) -> Dict[str, Any]:
+        ctx = context or {}
+        scope: Dict[str, Any] = {
+            "business_profile_id": str(business_profile_id),
+            "ops_domain": str(domain or "").strip().lower(),
+            "scope_type": scope_type,
+            "scope_key": scope_key,
+            "selection_query": str(
+                selection_query
+                or ctx.get("selection_query")
+                or ctx.get("adaptive_selection_query")
+                or ctx.get("user_prompt")
+                or ctx.get("last_user_message")
+                or ctx.get("prompt")
+                or ""
+            ).strip() or None,
+            "surface_mode": str(ctx.get("surface_mode") or "").strip() or None,
+            "thread_type": str(ctx.get("thread_type") or ctx.get("threadType") or "").strip() or None,
+            "chat_mode": str(ctx.get("chat_mode") or ctx.get("chatMode") or "").strip() or None,
+            "session_id": str(ctx.get("sessionId") or ctx.get("chat_session_id") or "").strip() or None,
+            "skill_execution_id": str(skill_execution_id) if skill_execution_id else None,
+        }
+        if active_skill_id:
+            scope["active_skill"] = {
+                "skill_id": active_skill_id,
+                "skill_version": active_skill_version or None,
+            }
+        return {key: value for key, value in scope.items() if value not in (None, "", {}, [])}
+
+    @staticmethod
+    def _selection_query_from_messages(messages: List[Dict[str, Any]]) -> str | None:
+        for message in reversed(messages or []):
+            if str(message.get("role") or "").lower() != "user":
+                continue
+            content = message.get("content")
+            if isinstance(content, str) and content.strip():
+                return content.strip()
+            if isinstance(content, list):
+                parts = [
+                    str(item.get("text") or "").strip()
+                    for item in content
+                    if isinstance(item, dict) and str(item.get("text") or "").strip()
+                ]
+                if parts:
+                    return "\n".join(parts)
+        return None
+
+    @staticmethod
+    def _build_adaptive_runtime_metadata(
+        selection: Any,
+        *,
+        context: Optional[Dict[str, Any]],
+        active_skill_id: str,
+        active_skill_version: str,
+    ) -> Dict[str, Any]:
+        merged: Dict[str, Any] = {}
+        if isinstance(context, dict):
+            for key in (
+                "adaptive_execution",
+                "no_fallback",
+                "strict_no_fallback",
+                "fail_closed",
+                "scope_type",
+                "scope_key",
+                "base_model_id",
+                "platform_model_mode",
+                "execution_mode",
+            ):
+                if key in context:
+                    merged[key] = context.get(key)
+
+        selection_metadata = selection.as_metadata() if selection else {}
+        merged.update(selection_metadata)
+        merged["adaptive_execution"] = True
+        merged["no_fallback"] = True
+        merged["strict_no_fallback"] = True
+        merged["fail_closed"] = True
+        merged["adaptive_execution_mode"] = resolve_platform_model_mode(context, selection)
+        merged["platform_model_mode"] = resolve_platform_model_mode(context, selection)
+        merged["execution_mode"] = str(merged.get("execution_mode") or "local").strip()
+        merged["runtime_mode"] = str(selection.runtime_mode or "local_gpu").strip()
+        merged["activation_policy_id"] = str(selection.policy_id) if getattr(selection, "policy_id", None) else None
+        merged["adapter_manifest_id"] = str(selection.manifest_id) if getattr(selection, "manifest_id", None) else None
+        merged["adapter_version"] = (
+            ((selection.manifest or {}) if isinstance(selection.manifest, dict) else {}).get("adapter_version")
+        )
+        merged["internalization_pack_id"] = (
+            ((selection.manifest or {}) if isinstance(selection.manifest, dict) else {}).get("internalization_pack_id")
+        )
+        merged["selection_mode"] = (
+            ((selection.policy or {}) if isinstance(selection.policy, dict) else {}).get("selection_mode")
+        )
+        merged["base_skill_id"] = active_skill_id or merged.get("base_skill_id")
+        merged["base_skill_version"] = active_skill_version or merged.get("base_skill_version")
+        return {key: value for key, value in merged.items() if value is not None}
+
+    def _adaptive_lifecycle_event(
+        self,
+        *,
+        phase: str,
+        selection: Any,
+        failure_code: Optional[str] = None,
+        failure_detail: Optional[str] = None,
+    ) -> str:
+        payload = {
+            "type": "adaptive_execution_lifecycle",
+            "phase": phase,
+            "adaptive_execution": True,
+            "runtime_mode": getattr(selection, "runtime_mode", "local_gpu"),
+            "business_profile_id": str(getattr(selection, "business_profile_id", "") or ""),
+            "scope_type": getattr(selection, "scope_type", None),
+            "scope_key": getattr(selection, "scope_key", None),
+            "skill_id": getattr(selection, "skill_id", None),
+            "skill_version": getattr(selection, "skill_version", None),
+            "base_model_id": getattr(selection, "base_model_id", None),
+            "adapter_id": getattr(selection, "adapter_id", None),
+            "adapter_manifest_id": str(getattr(selection, "manifest_id", "") or "") or None,
+            "activation_policy_id": str(getattr(selection, "policy_id", "") or "") or None,
+            "failure_code": failure_code,
+            "failure_detail": failure_detail,
         }
         return self._sse(payload)
 
@@ -573,7 +810,8 @@ class WorkspaceToolRuntimeOrchestrator:
         chat_session_id: str,
         domain: str,
         workspace_path: str,
-    ) -> str:
+    ) -> tuple[str, bool]:
+        """Return (sandbox_session_id, is_new_session)."""
         result = await db.execute(
             select(EngineeringSandboxSession).where(
                 EngineeringSandboxSession.user_id == user_id,
@@ -603,14 +841,72 @@ class WorkspaceToolRuntimeOrchestrator:
             db.add(mapping)
             await db.commit()
             await db.refresh(mapping)
-            return str(mapping.sandbox_session_id)
+            return str(mapping.sandbox_session_id), True
 
         mapping.last_used_at = datetime.utcnow()
         await db.commit()
         # Strict no-fallback policy: do not preflight/recreate on every turn.
         # Reuse the persisted session immediately so chat stream startup latency
         # is not gated by an extra upstream round-trip.
-        return str(mapping.sandbox_session_id or "")
+        return str(mapping.sandbox_session_id or ""), False
+
+    async def _bootstrap_sandbox_workspace(
+        self,
+        *,
+        db: AsyncSession,
+        sandbox_session_id: str,
+        user_id: UUID,
+        business_profile_id: UUID,
+        workspace_path: str,
+        domain: str,
+    ) -> None:
+        """Provision tenant-scoped workspace: mkdir, MCP bootstrap, clone default repo."""
+        from app.services.mcp_bootstrap import bootstrap_engineering_ops_mcp_files
+
+        # 1. Ensure tenant workspace directory exists
+        await code_runtime_service.ensure_workspace_exists(sandbox_session_id, workspace_path=workspace_path)
+
+        # 2. Bootstrap MCP tools (GitHub, Linear tokens)
+        try:
+            await bootstrap_engineering_ops_mcp_files(
+                db,
+                business_profile_id=business_profile_id,
+                sandbox_session_id=sandbox_session_id,
+                owner_user_id=user_id,
+            )
+        except Exception as exc:
+            logger.warning("sandbox workspace MCP bootstrap failed: %s", exc)
+
+        # 3. Clone the default configured repo into tenant workspace
+        try:
+            result = await db.execute(
+                select(EngineeringIntegrationConfig).where(
+                    EngineeringIntegrationConfig.business_profile_id == business_profile_id,
+                    EngineeringIntegrationConfig.provider == "github_mcp",
+                    EngineeringIntegrationConfig.enabled.is_(True),
+                )
+            )
+            config_row = result.scalar_one_or_none()
+            if config_row and isinstance(config_row.config, dict):
+                repos = config_row.config.get("repos") or []
+                short_id = sandbox_session_id[-8:] if len(sandbox_session_id) > 8 else sandbox_session_id
+                for repo in repos:
+                    if not isinstance(repo, dict):
+                        continue
+                    owner = str(repo.get("owner") or "").strip()
+                    name = str(repo.get("name") or "").strip()
+                    if not owner or not name:
+                        continue
+                    clone_path = f"{workspace_path}/{name}-{short_id}"
+                    await code_runtime_service.clone_repo_for_session(
+                        sandbox_session_id,
+                        owner=owner,
+                        name=name,
+                        clone_path=clone_path,
+                    )
+                    break  # Clone the first configured repo
+        except Exception as exc:
+            logger.warning("sandbox workspace repo clone failed: %s", exc)
 
     def _sse(self, payload: Dict[str, Any]) -> str:
         return f"data: {json.dumps(payload)}\n\n"
@@ -936,6 +1232,8 @@ class WorkspaceToolRuntimeOrchestrator:
         *,
         prompt: str,
         system_prompt: Optional[str],
+        model: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
     ) -> AsyncGenerator[Dict[str, Any], None]:
         llm = get_growth_llm()
         if not llm.is_configured():
@@ -954,6 +1252,8 @@ class WorkspaceToolRuntimeOrchestrator:
                 system_prompt=system_prompt,
                 temperature=0.2,
                 max_tokens=32_000,
+                model=model,
+                metadata=metadata,
             ):
                 chunk_type = str((chunk or {}).get("type") or "").strip().lower()
                 if chunk_type == "content":
@@ -1505,6 +1805,13 @@ class WorkspaceToolRuntimeOrchestrator:
                     "tool_call_id": call_id,
                     "turn": tool_turn_count,
                 })
+                _tool_call_id = f"{capability_key}:{call_id}"
+                yield self._sse({
+                    "type": "tool_call_start",
+                    "tool_call_id": _tool_call_id,
+                    "tool_name": capability_key,
+                    "arguments": call_args,
+                })
 
                 tool_result_content: str
                 tool_success: bool
@@ -1573,6 +1880,28 @@ class WorkspaceToolRuntimeOrchestrator:
                         except Exception:
                             pass
 
+                    # Extract ext-app cards from capability result for frontend persistence
+                    _cards = result.get("cards", []) if isinstance(result, dict) else []
+                    _invocation_id = str(invocation.id) if invocation else call_id
+                    _tool_result_payload = dict(result) if isinstance(result, dict) else {"success": tool_success}
+                    if _cards:
+                        _tool_result_payload["_extAppCards"] = _cards
+                    _tool_result_payload["_invocationId"] = _invocation_id
+
+                    yield self._sse({
+                        "type": "tool_call_result",
+                        "tool_call_id": _tool_call_id,
+                        "tool_name": capability_key,
+                        "result": _tool_result_payload,
+                        "success": tool_success,
+                    })
+                    if _cards:
+                        yield self._sse({
+                            "type": "ext_app_cards",
+                            "capability": capability_key,
+                            "invocationId": _invocation_id,
+                            "cards": _cards,
+                        })
                     yield self._sse({
                         "type": "tool_result",
                         "capability": capability_key,
@@ -1595,6 +1924,13 @@ class WorkspaceToolRuntimeOrchestrator:
                         "error": exc.message if hasattr(exc, "message") else str(exc),
                     })
                     tool_success = False
+                    yield self._sse({
+                        "type": "tool_call_result",
+                        "tool_call_id": _tool_call_id,
+                        "tool_name": capability_key,
+                        "result": {"success": False, "error": exc.message if hasattr(exc, "message") else str(exc)},
+                        "success": False,
+                    })
                     yield self._sse({
                         "type": "tool_result",
                         "capability": capability_key,
@@ -1622,6 +1958,13 @@ class WorkspaceToolRuntimeOrchestrator:
                         "error": str(exc) or "Tool execution failed",
                     })
                     tool_success = False
+                    yield self._sse({
+                        "type": "tool_call_result",
+                        "tool_call_id": _tool_call_id,
+                        "tool_name": capability_key,
+                        "result": {"success": False, "error": str(exc) or "Tool execution failed"},
+                        "success": False,
+                    })
                     yield self._sse({
                         "type": "tool_result",
                         "capability": capability_key,
@@ -1680,13 +2023,136 @@ class WorkspaceToolRuntimeOrchestrator:
         _skill_activation_emitted = False
         _active_skill_id = str((_active_skill or {}).get("skill_id") or "").strip() if isinstance(_active_skill, dict) else ""
         _active_skill_name = str((_active_skill or {}).get("skill_name") or _active_skill_id).strip() if isinstance(_active_skill, dict) else ""
+        _active_skill_version = str((_active_skill or {}).get("skill_version") or "").strip() if isinstance(_active_skill, dict) else ""
+        _skill_execution_id: UUID | None = None
+        raw_skill_execution_id = str((context or {}).get("_skill_execution_id") or "").strip()
+        if raw_skill_execution_id:
+            with contextlib.suppress(Exception):
+                _skill_execution_id = UUID(raw_skill_execution_id)
+
+        adaptive_requested = self._is_adaptive_execution_context(context)
+        adaptive_selection_candidate = selection_from_context(context)
+        platform_model_mode = resolve_platform_model_mode(context, adaptive_selection_candidate)
+        adaptive_selection = None if platform_model_mode == PLATFORM_MODEL_MODE_LLM_DIRECT else adaptive_selection_candidate
+        if adaptive_requested and not adaptive_selection:
+            business_profile_id = self._resolve_business_profile_id(context)
+            if business_profile_id is None:
+                yield self._sse({
+                    "type": "error",
+                    "error": "Adaptive execution requires a business_profile_id.",
+                    "error_code": "missing_business_profile",
+                })
+                yield self._sse({"type": "done"})
+                return
+
+            scope_type, scope_key = self._resolve_adaptive_scope(
+                context,
+                active_skill_id=_active_skill_id,
+                active_skill_version=_active_skill_version,
+                business_profile_id=business_profile_id,
+            )
+            base_model_id = self._resolve_adaptive_base_model_id(context)
+            selection_request = AdapterSelectionRequest(
+                business_profile_id=business_profile_id,
+                base_model_id=base_model_id,
+                scope_type=scope_type,
+                scope_key=scope_key,
+                skill_id=_active_skill_id or None,
+                skill_version=_active_skill_version or None,
+                ops_domain=str(domain or "").strip().lower(),
+                runtime_mode=LOCAL_RUNTIME_MODE,
+                request_scope=self._build_adaptive_request_scope(
+                    context,
+                    business_profile_id=business_profile_id,
+                    domain=domain,
+                    active_skill_id=_active_skill_id,
+                    active_skill_version=_active_skill_version,
+                    skill_execution_id=_skill_execution_id,
+                    scope_type=scope_type,
+                    scope_key=scope_key,
+                    selection_query=self._selection_query_from_messages(messages),
+                ),
+            )
+            adaptive_selection = await select_adapter(
+                db,
+                selection_request,
+                record_activation=True,
+                skill_execution_id=_skill_execution_id,
+            )
+            if not adaptive_selection.is_selected:
+                yield self._adaptive_lifecycle_event(
+                    phase="failed",
+                    selection=adaptive_selection,
+                    failure_code=adaptive_selection.failure_code,
+                    failure_detail=adaptive_selection.failure_detail,
+                )
+                yield self._sse({
+                    "type": "error",
+                    "error": adaptive_selection.failure_detail or "Adaptive execution selection failed.",
+                    "error_code": adaptive_selection.failure_code or "adaptive_execution_failed",
+                })
+                yield self._sse({"type": "done"})
+                return
+            context = dict(context or {})
+            adaptive_metadata = self._build_adaptive_runtime_metadata(
+                adaptive_selection,
+                context=context,
+                active_skill_id=_active_skill_id,
+                active_skill_version=_active_skill_version,
+            )
+            context["_adaptive_execution"] = adaptive_metadata
+            context["adaptive_execution_metadata"] = adaptive_metadata
+            context["adaptive_execution"] = True
+            context["no_fallback"] = True
+            context["strict_no_fallback"] = True
+            context["fail_closed"] = True
+            context["sandbox_enabled"] = False
+            context["sandbox_mode"] = "off"
+        elif adaptive_selection:
+            context = dict(context or {})
+            adaptive_metadata = self._build_adaptive_runtime_metadata(
+                adaptive_selection,
+                context=context,
+                active_skill_id=_active_skill_id,
+                active_skill_version=_active_skill_version,
+            )
+            context["_adaptive_execution"] = adaptive_metadata
+            context["adaptive_execution_metadata"] = adaptive_metadata
+            context["adaptive_execution"] = True
+            context["no_fallback"] = True
+            context["strict_no_fallback"] = True
+            context["fail_closed"] = True
+            context["sandbox_enabled"] = False
+            context["sandbox_mode"] = "off"
+
+        adaptive_direct_lane = adaptive_requested or adaptive_selection is not None
+        if adaptive_direct_lane:
+            use_workspace_coding_runtime = False
 
         def _build_skill_event(event_type: str) -> Optional[str]:
             if _active_skill and isinstance(_active_skill, dict):
                 return self._sse({"type": event_type, **_active_skill})
             return None
 
-        if use_workspace_coding_runtime or not decision.use_sandbox:
+        async def _record_adaptive_failure(failure_code: str, failure_detail: str) -> None:
+            if not adaptive_selection or not adaptive_selection.policy_id or not adaptive_selection.manifest_id:
+                return
+            with contextlib.suppress(Exception):
+                await record_runtime_activation(
+                    db,
+                    selection=replace(
+                        adaptive_selection,
+                        selected=False,
+                        failure_code=failure_code,
+                        failure_detail=failure_detail,
+                    ),
+                    status=ACTIVATION_STATUS_FAILED,
+                    failure_code=failure_code,
+                    failure_detail=failure_detail,
+                    skill_execution_id=_skill_execution_id,
+                )
+
+        if adaptive_direct_lane or use_workspace_coding_runtime or not decision.use_sandbox:
             # ----------------------------------------------------------
             # Chat runtime lane:
             # - coding runtime for workspace/code mode
@@ -1700,6 +2166,8 @@ class WorkspaceToolRuntimeOrchestrator:
             lane_label = "code-runtime" if use_workspace_coding_runtime else "direct"
             active_stream_lane = lane_label
             active_runtime_kind = "coding_runtime" if use_workspace_coding_runtime else lane_label
+            if adaptive_selection:
+                yield self._adaptive_lifecycle_event(phase="selected", selection=adaptive_selection)
             yield self._runtime_selected_event(
                 lane=lane_label,
                 label="Code Runtime" if use_workspace_coding_runtime else "Direct",
@@ -1722,7 +2190,9 @@ class WorkspaceToolRuntimeOrchestrator:
                 return
 
             content_emitted = False
+            non_text_output_emitted = False
             streamed_text_accumulated = ""
+            direct_system_prompt = system_prompt
             writing_phase_emitted = False
             reasoning_phase_emitted = False
             artifact_phase_emitted = False
@@ -1760,10 +2230,51 @@ class WorkspaceToolRuntimeOrchestrator:
                         yield self._sse({"type": "done"})
                         return
                 else:
-                    event_source = self._iter_direct_llm_events(
-                        prompt=prompt,
-                        system_prompt=system_prompt,
-                    )
+                    platform_model_mode = resolve_platform_model_mode(context, adaptive_selection)
+                    if adaptive_selection:
+                        await record_runtime_activation(
+                            db,
+                            selection=adaptive_selection,
+                            skill_execution_id=_skill_execution_id,
+                            status=ACTIVATION_STATUS_LOADED,
+                        )
+                        yield self._adaptive_lifecycle_event(phase="loaded", selection=adaptive_selection)
+                        adaptive_metadata = dict((context or {}).get("_adaptive_execution") or adaptive_selection.as_metadata())
+                        if platform_model_mode == PLATFORM_MODEL_MODE_D2L_CHAIN:
+                            try:
+                                adaptive_context_block = await generate_adaptive_context_block(
+                                    domain=domain,
+                                    selection=adaptive_selection,
+                                    prompt=prompt,
+                                    context=context,
+                                    active_skill_meta=_active_skill if isinstance(_active_skill, dict) else None,
+                                )
+                            except AdaptiveContextGenerationError as exc:
+                                failure_detail = str(exc) or "adaptive context generation failed"
+                                await _record_adaptive_failure("execution_failed", failure_detail)
+                                yield self._adaptive_lifecycle_event(
+                                    phase="failed",
+                                    selection=adaptive_selection,
+                                    failure_code="execution_failed",
+                                    failure_detail=failure_detail,
+                                )
+                                yield self._sse({"type": "error", "error": failure_detail, "error_code": "adaptive_context_generation_failed"})
+                                yield self._sse({"type": "done"})
+                                return
+                            if adaptive_context_block:
+                                direct_system_prompt = (
+                                    f"{system_prompt}\n\n{adaptive_context_block}"
+                                    if system_prompt
+                                    else adaptive_context_block
+                                )
+                    direct_llm_kwargs: dict[str, Any] = {
+                        "prompt": prompt,
+                        "system_prompt": direct_system_prompt,
+                    }
+                    if adaptive_selection and platform_model_mode == PLATFORM_MODEL_MODE_D2L_ONLY:
+                        direct_llm_kwargs["model"] = adaptive_selection.base_model_id
+                        direct_llm_kwargs["metadata"] = adaptive_metadata
+                    event_source = self._iter_direct_llm_events(**direct_llm_kwargs)
 
                 while True:
                     fallback_to_direct = False
@@ -1880,6 +2391,14 @@ class WorkspaceToolRuntimeOrchestrator:
                                     })
                                     yield self._sse({"type": "done"})
                                     return
+                                await _record_adaptive_failure("execution_failed", message)
+                                if adaptive_selection:
+                                    yield self._adaptive_lifecycle_event(
+                                        phase="failed",
+                                        selection=adaptive_selection,
+                                        failure_code="execution_failed",
+                                        failure_detail=message,
+                                    )
                                 yield self._sse({"type": "error", "error": message, "error_code": "llm_generation_failed"})
                                 yield self._sse({"type": "done"})
                                 return
@@ -1892,8 +2411,16 @@ class WorkspaceToolRuntimeOrchestrator:
                             })
                             yield self._sse({"type": "done"})
                             return
-                        else:
-                            raise
+                        failure_detail = str(exc) or "direct llm stream failed"
+                        await _record_adaptive_failure("execution_failed", failure_detail)
+                        if adaptive_selection:
+                            yield self._adaptive_lifecycle_event(
+                                phase="failed",
+                                selection=adaptive_selection,
+                                failure_code="execution_failed",
+                                failure_detail=failure_detail,
+                            )
+                        raise
 
                     if fallback_to_direct:
                         active_stream_lane = "direct"
@@ -1901,12 +2428,21 @@ class WorkspaceToolRuntimeOrchestrator:
                         yield self._runtime_selected_event(lane="direct", label="Direct")
                         event_source = self._iter_direct_llm_events(
                             prompt=prompt,
-                            system_prompt=system_prompt,
+                            system_prompt=direct_system_prompt,
                         )
                         continue
                     break
 
             except Exception as exc:
+                failure_detail = str(exc) or "llm stream error"
+                await _record_adaptive_failure("execution_failed", failure_detail)
+                if adaptive_selection:
+                    yield self._adaptive_lifecycle_event(
+                        phase="failed",
+                        selection=adaptive_selection,
+                        failure_code="execution_failed",
+                        failure_detail=failure_detail,
+                    )
                 yield self._sse({"type": "error", "error": str(exc), "error_code": "llm_stream_error"})
                 yield self._sse({"type": "done"})
                 return
@@ -1916,11 +2452,29 @@ class WorkspaceToolRuntimeOrchestrator:
                 yield _evt
 
             if not content_emitted:
+                failure_detail = "LLM turn ended without assistant response content."
+                await _record_adaptive_failure("execution_failed", failure_detail)
+                if adaptive_selection:
+                    yield self._adaptive_lifecycle_event(
+                        phase="failed",
+                        selection=adaptive_selection,
+                        failure_code="execution_failed",
+                        failure_detail=failure_detail,
+                    )
                 yield self._sse({"type": "error", "error": "LLM turn ended without assistant response content.", "error_code": "llm_no_content"})
                 yield self._sse({"type": "done"})
                 return
 
             if content_emitted:
+                if adaptive_selection:
+                    with contextlib.suppress(Exception):
+                        await record_runtime_activation(
+                            db,
+                            selection=adaptive_selection,
+                            skill_execution_id=_skill_execution_id,
+                            status=ACTIVATION_STATUS_EXECUTED,
+                        )
+                    yield self._adaptive_lifecycle_event(phase="executed", selection=adaptive_selection)
                 final_content, recovered_artifacts = self._finalize_stream_content(streamed_text_accumulated)
                 if recovered_artifacts:
                     if not artifact_phase_emitted:
@@ -2350,7 +2904,7 @@ class WorkspaceToolRuntimeOrchestrator:
 
             if should_use_sandbox_stream:
                 try:
-                    sandbox_session_id = await self._ensure_sandbox_session(
+                    sandbox_session_id, is_new_sandbox = await self._ensure_sandbox_session(
                         db=db,
                         user_id=user_id,
                         business_profile_id=business_profile_id,
@@ -2358,6 +2912,15 @@ class WorkspaceToolRuntimeOrchestrator:
                         domain=domain,
                         workspace_path=workspace_path,
                     )
+                    if is_new_sandbox:
+                        await self._bootstrap_sandbox_workspace(
+                            db=db,
+                            sandbox_session_id=sandbox_session_id,
+                            user_id=user_id,
+                            business_profile_id=business_profile_id,
+                            workspace_path=workspace_path,
+                            domain=domain,
+                        )
                 except CodeRuntimeUnavailableError as exc:
                     yield self._sse(
                         {

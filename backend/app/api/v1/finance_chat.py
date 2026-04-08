@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import deps
 from app.api.business_scope import resolve_authorized_business_scope
+from app.core.config import settings
 from app.core.database import get_db
 from app.models.agent_actions import AgentAction, ActionStatus
 from app.models.capability_invocation import CapabilityInvocation
@@ -72,6 +73,23 @@ from app.services.llm_runtime import (
     VercelBridgeAdapter,
     from_legacy_inference_chunk,
     redact_reasoning_text,
+)
+from app.services.adaptive_execution_runtime import (
+    AdaptiveExecutionSelectionError,
+    maybe_select_adaptive_execution,
+    merge_adaptive_execution_context,
+    PLATFORM_MODEL_MODE_D2L_CHAIN,
+    PLATFORM_MODEL_MODE_D2L_ONLY,
+    PLATFORM_MODEL_MODE_LLM_DIRECT,
+    platform_model_mode_requires_adaptive,
+    record_adaptive_execution_executed,
+    record_adaptive_execution_failed,
+    record_adaptive_execution_loaded,
+    resolve_platform_model_mode,
+)
+from app.services.adaptive_execution_chain import (
+    AdaptiveContextGenerationError,
+    generate_adaptive_context_block,
 )
 from app.services.workspace_tool_runtime_orchestrator import workspace_tool_runtime_orchestrator
 from app.services.context_studio_run_store import persist_context_studio_stream
@@ -1997,6 +2015,132 @@ def _build_sse_error_payload(
     }
 
 
+def _adaptive_execution_requested(
+    context: Optional[Dict[str, Any]],
+    active_skill_meta: Optional[Dict[str, Any]] = None,
+) -> bool:
+    ctx = context or {}
+    platform_model_mode = resolve_platform_model_mode(ctx)
+    if platform_model_mode == PLATFORM_MODEL_MODE_LLM_DIRECT:
+        return False
+    if platform_model_mode_requires_adaptive(platform_model_mode):
+        return True
+    truthy_keys = (
+        "adaptive_execution",
+        "adaptive_execution_required",
+        "context_internalization",
+        "context_internalization_required",
+        "strict_adaptive_execution",
+    )
+    for key in truthy_keys:
+        value = ctx.get(key)
+        if isinstance(value, bool) and value:
+            return True
+        if str(value or "").strip().lower() in {"1", "true", "yes", "on"}:
+            return True
+    for key in (
+        "adaptive_scope_type",
+        "adaptive_scope_key",
+        "internalization_scope_type",
+        "internalization_scope_key",
+    ):
+        if str(ctx.get(key) or "").strip():
+            return True
+    return bool(str((active_skill_meta or {}).get("skill_id") or "").strip())
+
+
+def _prepare_adaptive_execution_context(
+    context: Optional[Dict[str, Any]],
+    *,
+    business_profile_id: UUID,
+    active_skill_meta: Optional[Dict[str, Any]] = None,
+    selection_query: str | None = None,
+) -> Dict[str, Any]:
+    from app.services.adaptive_execution_runtime import default_skill_scope_key
+    from app.services.adapter_control_plane import (
+        LOCAL_RUNTIME_MODE,
+        SCOPE_BUSINESS_PATTERN,
+        SCOPE_SKILL_ADAPTATION,
+    )
+
+    ctx: Dict[str, Any] = dict(context or {})
+    if not _adaptive_execution_requested(ctx, active_skill_meta):
+        return ctx
+
+    skill_id = str((active_skill_meta or {}).get("skill_id") or "").strip()
+    skill_version = str((active_skill_meta or {}).get("skill_version") or "").strip() or None
+    scope_type = str(
+        ctx.get("adaptive_scope_type")
+        or ctx.get("internalization_scope_type")
+        or ""
+    ).strip()
+    scope_key = str(
+        ctx.get("adaptive_scope_key")
+        or ctx.get("internalization_scope_key")
+        or ""
+    ).strip()
+
+    ctx["adaptive_execution"] = True
+    ctx["adaptive_execution_required"] = True
+    ctx.setdefault("adaptive_runtime_mode", LOCAL_RUNTIME_MODE)
+    if selection_query and str(selection_query).strip():
+        ctx.setdefault("selection_query", str(selection_query).strip())
+
+    if not scope_type:
+        scope_type = SCOPE_SKILL_ADAPTATION if skill_id else SCOPE_BUSINESS_PATTERN
+        ctx["adaptive_scope_type"] = scope_type
+
+    if not scope_key:
+        if scope_type == SCOPE_SKILL_ADAPTATION and skill_id:
+            scope_key = default_skill_scope_key(skill_id, skill_version)
+        else:
+            scope_key = str(business_profile_id)
+        ctx["adaptive_scope_key"] = scope_key
+
+    return ctx
+
+
+def _build_adaptive_execution_sse_error_payload(
+    *,
+    error: str,
+    error_code: str,
+    model: Optional[str],
+    trace_id: Optional[str],
+    failure_code: Optional[str] = None,
+    failure_detail: Optional[str] = None,
+    selection: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    payload = _build_sse_error_payload(
+        error=error,
+        error_code=error_code,
+        model=model,
+        trace_id=trace_id,
+    )
+    payload.update(
+        {
+            "adaptive_execution": True,
+            "no_fallback": True,
+            "runtime_mode": "local_gpu",
+            "failure_code": failure_code,
+            "failure_detail": failure_detail or error,
+        }
+    )
+    if selection:
+        for key in (
+            "scope_type",
+            "scope_key",
+            "skill_id",
+            "skill_version",
+            "base_model_id",
+            "policy_id",
+            "manifest_id",
+            "adapter_id",
+        ):
+            if selection.get(key) is not None:
+                payload[key] = selection.get(key)
+    return payload
+
+
 def _clean_plain_text(value: str) -> str:
     text = (value or "").strip()
     text = re.sub(r"`+", "", text)
@@ -3818,9 +3962,30 @@ async def finance_chat_completion(
         await trace.log_prompt_loaded("prompt_assembly", version=None, source="assembly")
     except Exception:
         pass
+    adaptive_context = dict(ctx_for_policy or {})
+    if last_user_message:
+        adaptive_context.setdefault("selection_query", last_user_message)
+    adaptive_selection = None
+    try:
+        adaptive_selection = await maybe_select_adaptive_execution(
+            db,
+            business_profile_id=scope.business_profile_id,
+            ops_domain="finance_ops",
+            context=adaptive_context,
+        )
+        if adaptive_selection:
+            adaptive_context = merge_adaptive_execution_context(adaptive_context, adaptive_selection)
+    except AdaptiveExecutionSelectionError as exc:
+        await trace.complete(success=False, error=exc.failure_detail)
+        return _build_chat_error(
+            error=exc.failure_detail,
+            error_code=exc.failure_code,
+            model="adaptive-execution",
+            trace_id=trace_id,
+        )
     system_prompt = await _build_finance_assembled_prompt(
         db,
-        ctx_for_policy,
+        adaptive_context,
         require_artifact=require_artifact,
         preferred_artifact_type=preferred_artifact_type,
         visualization_required=visualization_required,
@@ -3830,14 +3995,33 @@ async def finance_chat_completion(
     )
 
     try:
+        platform_model_mode = resolve_platform_model_mode(adaptive_context, adaptive_selection)
+        adaptive_metadata: Optional[Dict[str, Any]] = None
+        if adaptive_selection:
+            await record_adaptive_execution_loaded(db, selection=adaptive_selection)
+            adaptive_metadata = dict((adaptive_context or {}).get("_adaptive_execution") or adaptive_selection.as_metadata())
+            adaptive_context_block = None
+            if platform_model_mode == PLATFORM_MODEL_MODE_D2L_CHAIN:
+                adaptive_context_block = await generate_adaptive_context_block(
+                    domain="finance",
+                    selection=adaptive_selection,
+                    prompt=prompt or last_user_message,
+                    context=adaptive_context,
+                )
+            if adaptive_context_block:
+                system_prompt = f"{system_prompt}\n\n{adaptive_context_block}"
         result = await llm.generate(
             prompt=prompt or last_user_message,
             system_prompt=system_prompt,
             temperature=0.2,
             max_tokens=MAX_OUTPUT_TOKENS,
+            model=adaptive_selection.base_model_id if adaptive_selection and platform_model_mode == PLATFORM_MODEL_MODE_D2L_ONLY else None,
+            metadata=adaptive_metadata if adaptive_selection and platform_model_mode == PLATFORM_MODEL_MODE_D2L_ONLY else None,
         )
         retried_grid_artifact = False
         if result.get("success"):
+            if adaptive_selection:
+                await record_adaptive_execution_executed(db, selection=adaptive_selection)
             content = str(result.get("content") or "")
             raw_artifacts = _parse_artifacts_from_text(content)
             candidate = raw_artifacts[0] if raw_artifacts else None
@@ -4001,6 +4185,13 @@ async def finance_chat_completion(
             )
 
         error_msg = result.get("message", "LLM generation failed")
+        if adaptive_selection:
+            await record_adaptive_execution_failed(
+                db,
+                selection=adaptive_selection,
+                failure_code="execution_failed",
+                failure_detail=error_msg,
+            )
         await trace.complete(success=False, error=error_msg)
         return _build_chat_error(
             error=error_msg,
@@ -4010,10 +4201,17 @@ async def finance_chat_completion(
         )
     except Exception as exc:
         logger.exception("Finance chat completion error: %s", exc)
+        if adaptive_selection:
+            await record_adaptive_execution_failed(
+                db,
+                selection=adaptive_selection,
+                failure_code="execution_failed",
+                failure_detail=str(exc),
+            )
         await trace.complete(success=False, error=str(exc))
         return _build_chat_error(
             error=str(exc),
-            error_code="internal_error",
+            error_code="adaptive_context_generation_failed" if isinstance(exc, AdaptiveContextGenerationError) else "internal_error",
             model="unknown",
             trace_id=trace_id,
         )
@@ -4292,6 +4490,61 @@ async def finance_chat_stream(
     if _active_skill_meta:
         _stream_context["_active_skill"] = _active_skill_meta
 
+    _stream_context = _prepare_adaptive_execution_context(
+        _stream_context,
+        business_profile_id=scope.business_profile_id,
+        active_skill_meta=_active_skill_meta,
+        selection_query=last_user_message,
+    )
+    _adaptive_required = _adaptive_execution_requested(_stream_context, _active_skill_meta)
+
+    _adaptive_skill_execution_id: UUID | None = None
+    raw_skill_execution_id = str(_stream_context.get("_skill_execution_id") or "").strip()
+    if raw_skill_execution_id:
+        try:
+            _adaptive_skill_execution_id = UUID(raw_skill_execution_id)
+        except Exception:
+            _adaptive_skill_execution_id = None
+
+    try:
+        _adaptive_selection = await maybe_select_adaptive_execution(
+            db,
+            business_profile_id=scope.business_profile_id,
+            ops_domain="finance_ops",
+            context=_stream_context,
+            active_skill_meta=_active_skill_meta,
+            skill_execution_id=_adaptive_skill_execution_id,
+        )
+        if _adaptive_selection is None and _adaptive_required:
+            _adaptive_failure_detail = (
+                "Adaptive execution is required but no strict local_gpu selection could be resolved."
+            )
+
+            async def error_stream():
+                yield f"data: {json.dumps(_build_adaptive_execution_sse_error_payload(error=_adaptive_failure_detail, error_code='adaptive_execution_unavailable', model='adaptive-execution', trace_id=trace_id, failure_code='adaptive_execution_unavailable', failure_detail=_adaptive_failure_detail, selection={'scope_type': _stream_context.get('adaptive_scope_type'), 'scope_key': _stream_context.get('adaptive_scope_key'), 'skill_id': (_active_skill_meta or {}).get('skill_id'), 'skill_version': (_active_skill_meta or {}).get('skill_version'), 'base_model_id': _stream_context.get('base_model_id') or getattr(settings, 'ADAPTIVE_EXECUTION_BASE_MODEL_ID', None)}))}\n\n"
+                yield f"data: {json.dumps({'type': 'done'})}\n\n"
+
+            if trace is not None:
+                await trace.complete(success=False, error=_adaptive_failure_detail)
+            return StreamingResponse(error_stream(), media_type="text/event-stream", headers=sse_headers)
+        if _adaptive_selection:
+            _stream_context = merge_adaptive_execution_context(_stream_context, _adaptive_selection)
+            lane_decision = workspace_tool_runtime_orchestrator.resolve_lane(
+                domain="finance",
+                context=_stream_context,
+            )
+    except AdaptiveExecutionSelectionError as exc:
+        failure_detail = exc.failure_detail
+        failure_code = exc.failure_code
+        failure_selection = exc.selection.as_metadata()
+        async def error_stream():
+            yield f"data: {json.dumps(_build_adaptive_execution_sse_error_payload(error=failure_detail, error_code='adaptive_execution_selection_failed', model='adaptive-execution', trace_id=trace_id, failure_code=failure_code, failure_detail=failure_detail, selection=failure_selection))}\n\n"
+            yield f"data: {json.dumps({'type': 'done'})}\n\n"
+
+        if trace is not None:
+            await trace.complete(success=False, error=failure_detail)
+        return StreamingResponse(error_stream(), media_type="text/event-stream", headers=sse_headers)
+
     if lane_decision.use_sandbox:
         stream = workspace_tool_runtime_orchestrator.stream_chat_turn(
             domain="finance",
@@ -4393,9 +4646,44 @@ async def finance_chat_stream_vercel_debug(
         return StreamingResponse(unavailable_stream(), media_type="text/event-stream", headers=sse_headers)
 
     llm = get_growth_llm()
+    scope = await resolve_authorized_business_scope(
+        db=db,
+        current_user=current_user,
+        body_context=request.context,
+        required=True,
+        context="finance_chat_stream_vercel_debug",
+    )
+    adaptive_context = dict(ctx_for_policy or {})
+    if last_user_message:
+        adaptive_context.setdefault("selection_query", last_user_message)
+    adaptive_selection = None
+    try:
+        adaptive_selection = await maybe_select_adaptive_execution(
+            db,
+            business_profile_id=scope.business_profile_id,
+            ops_domain="finance_ops",
+            context=adaptive_context,
+        )
+        if adaptive_selection:
+            adaptive_context = merge_adaptive_execution_context(adaptive_context, adaptive_selection)
+    except AdaptiveExecutionSelectionError as exc:
+        failure_detail = exc.failure_detail
+        failure_code = exc.failure_code
+        async def error_stream():
+            payload = VercelBridgeAdapter.to_vercel_chunk(
+                CanonicalStreamEvent(
+                    type=CanonicalEventType.ERROR,
+                    error=failure_detail,
+                    error_code=failure_code,
+                )
+            )
+            yield f"data: {json.dumps(payload)}\n\n"
+            yield f"data: {json.dumps(VercelBridgeAdapter.to_vercel_chunk(CanonicalStreamEvent(type=CanonicalEventType.DONE)))}\n\n"
+
+        return StreamingResponse(error_stream(), media_type="text/event-stream", headers=sse_headers)
     system_prompt = await _build_finance_assembled_prompt(
         db,
-        ctx_for_policy,
+        adaptive_context,
         require_artifact=require_artifact,
         preferred_artifact_type=preferred_artifact_type,
         visualization_required=visualization_required,
@@ -4406,25 +4694,64 @@ async def finance_chat_stream_vercel_debug(
 
     async def generate():
         yield f"data: {json.dumps(VercelBridgeAdapter.to_vercel_chunk(CanonicalStreamEvent(type=CanonicalEventType.PHASE, phase='starting')))}\n\n"
-        async for chunk in llm.generate_stream(
-            prompt=prompt or last_user_message,
-            system_prompt=system_prompt,
-            temperature=0.2,
-            max_tokens=MAX_OUTPUT_TOKENS,
-        ):
-            canonical = from_legacy_inference_chunk(chunk)
-            if canonical is None:
-                continue
-            if canonical.type == CanonicalEventType.REASONING_DELTA:
-                canonical = CanonicalStreamEvent(
-                    type=CanonicalEventType.REASONING_DELTA,
-                    reasoning=redact_reasoning_text(canonical.reasoning or ""),
-                    meta=canonical.meta,
+        try:
+            final_system_prompt = system_prompt
+            platform_model_mode = resolve_platform_model_mode(adaptive_context, adaptive_selection)
+            adaptive_metadata: Optional[Dict[str, Any]] = None
+            if adaptive_selection:
+                await record_adaptive_execution_loaded(db, selection=adaptive_selection)
+                adaptive_metadata = dict((adaptive_context or {}).get("_adaptive_execution") or adaptive_selection.as_metadata())
+                adaptive_context_block = None
+                if platform_model_mode == PLATFORM_MODEL_MODE_D2L_CHAIN:
+                    adaptive_context_block = await generate_adaptive_context_block(
+                        domain="finance",
+                        selection=adaptive_selection,
+                        prompt=prompt or last_user_message,
+                        context=adaptive_context,
+                    )
+                if adaptive_context_block:
+                    final_system_prompt = f"{system_prompt}\n\n{adaptive_context_block}"
+            async for chunk in llm.generate_stream(
+                prompt=prompt or last_user_message,
+                system_prompt=final_system_prompt,
+                temperature=0.2,
+                max_tokens=MAX_OUTPUT_TOKENS,
+                model=adaptive_selection.base_model_id if adaptive_selection and platform_model_mode == PLATFORM_MODEL_MODE_D2L_ONLY else None,
+                metadata=adaptive_metadata if adaptive_selection and platform_model_mode == PLATFORM_MODEL_MODE_D2L_ONLY else None,
+            ):
+                canonical = from_legacy_inference_chunk(chunk)
+                if canonical is None:
+                    continue
+                if canonical.type == CanonicalEventType.REASONING_DELTA:
+                    canonical = CanonicalStreamEvent(
+                        type=CanonicalEventType.REASONING_DELTA,
+                        reasoning=redact_reasoning_text(canonical.reasoning or ""),
+                        meta=canonical.meta,
+                    )
+                payload = VercelBridgeAdapter.to_vercel_chunk(canonical)
+                yield f"data: {json.dumps(payload)}\n\n"
+                if canonical.type == CanonicalEventType.DONE:
+                    if adaptive_selection:
+                        await record_adaptive_execution_executed(db, selection=adaptive_selection)
+                    return
+        except Exception as exc:
+            if adaptive_selection:
+                await record_adaptive_execution_failed(
+                    db,
+                    selection=adaptive_selection,
+                    failure_code="execution_failed",
+                    failure_detail=str(exc),
                 )
-            payload = VercelBridgeAdapter.to_vercel_chunk(canonical)
+            payload = VercelBridgeAdapter.to_vercel_chunk(
+                CanonicalStreamEvent(
+                    type=CanonicalEventType.ERROR,
+                    error=str(exc),
+                    error_code="adaptive_context_generation_failed" if isinstance(exc, AdaptiveContextGenerationError) else "llm_generation_failed",
+                )
+            )
             yield f"data: {json.dumps(payload)}\n\n"
-            if canonical.type == CanonicalEventType.DONE:
-                return
+            yield f"data: {json.dumps(VercelBridgeAdapter.to_vercel_chunk(CanonicalStreamEvent(type=CanonicalEventType.DONE)))}\n\n"
+            return
 
         yield f"data: {json.dumps(VercelBridgeAdapter.to_vercel_chunk(CanonicalStreamEvent(type=CanonicalEventType.DONE)))}\n\n"
 

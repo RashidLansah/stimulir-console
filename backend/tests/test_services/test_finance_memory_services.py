@@ -46,7 +46,6 @@ def test_build_finance_heartbeat_checks_marks_close_blockers_and_warnings():
         needs_context_queue=0,
         stale_source_streams=1,
         open_drift_items=0,
-        stale_knowledge_snapshots=1,
     )
 
     checks = build_finance_heartbeat_checks(snapshot)
@@ -71,13 +70,9 @@ async def test_run_finance_heartbeat_creates_run_and_refreshes_daily_note(monkey
         needs_context_queue=1,
         stale_source_streams=0,
         open_drift_items=0,
-        stale_knowledge_snapshots=0,
     )
 
     monkeypatch.setattr(service, "_load_snapshot", AsyncMock(return_value=snapshot))
-    enqueue_mock = AsyncMock()
-    monkeypatch.setattr("app.services.autonomy_heartbeat_service.enqueue_memory_projection", enqueue_mock)
-
     refresh_mock = AsyncMock()
     monkeypatch.setattr(
         "app.services.autonomy_heartbeat_service.DailyNotesService",
@@ -89,5 +84,4 @@ async def test_run_finance_heartbeat_creates_run_and_refreshes_daily_note(monkey
     assert run.status == HeartbeatRunStatus.COMPLETED.value
     assert run.summary is not None
     assert db.add.call_count >= 2
-    assert enqueue_mock.await_count >= 2
     refresh_mock.assert_awaited_once()

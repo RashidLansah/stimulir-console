@@ -13,8 +13,6 @@ def _disable_unrelated_scheduler_tasks(monkeypatch) -> None:
     monkeypatch.setattr("app.services.runtime_launcher.settings.TRUELAYER_CONSENT_REMINDER_ENABLED", False, raising=False)
     monkeypatch.setattr("app.services.runtime_launcher.settings.EXPERIMENT_SCHEDULER_ENABLED", False, raising=False)
     monkeypatch.setattr("app.services.runtime_launcher.settings.NOTIFICATION_DISPATCHER_ENABLED", False, raising=False)
-    monkeypatch.setattr("app.services.runtime_launcher.settings.MEMORY_PROJECTION_DISPATCHER_ENABLED", False, raising=False)
-    monkeypatch.setattr("app.services.runtime_launcher.settings.FINANCE_MEMORY_SCHEDULER_ENABLED", False, raising=False)
     monkeypatch.setattr("app.services.runtime_launcher.settings.ENGINEERING_OPS_ENABLED", False, raising=False)
     monkeypatch.setattr("app.services.runtime_launcher.settings.SIGNUP_ONBOARDING_SCHEDULER_ENABLED", False, raising=False)
     monkeypatch.setattr("app.services.runtime_launcher.settings.LINEAR_INGESTION_ENABLED", False, raising=False)

@@ -146,6 +146,13 @@ export function MobileInbox({ opsDomain }: { opsDomain: OpsDomain }) {
     }
   }, [activeProfile?.id, opsDomain]);
 
+  // Reset filter if selected domain is no longer allowed
+  useEffect(() => {
+    if (domainFilter !== 'all' && !allowedDomains.includes(domainFilter)) {
+      setDomainFilter('all');
+    }
+  }, [allowedDomains, domainFilter]);
+
   const refreshSessions = useCallback(() => {
     setSessions(getLocalChatHistorySessions({ allowedDomains }).slice(0, 80));
   }, [allowedDomains]);
@@ -226,16 +233,13 @@ export function MobileInbox({ opsDomain }: { opsDomain: OpsDomain }) {
               onChange={(e) => setDomainFilter(e.target.value as HistoryDomainFilter)}
               className="rounded-xl border border-border bg-card px-3 py-2 text-sm font-semibold"
             >
-              {HISTORY_DOMAIN_OPTIONS.map((option) => {
-                const disabled = option.domainKey
-                  ? !allowedDomains.includes(option.domainKey)
-                  : false;
-                return (
-                  <option key={option.value} value={option.value} disabled={disabled}>
+              {HISTORY_DOMAIN_OPTIONS.filter((option) =>
+                !option.domainKey || allowedDomains.includes(option.domainKey)
+              ).map((option) => (
+                  <option key={option.value} value={option.value}>
                     {option.label}
                   </option>
-                );
-              })}
+              ))}
             </select>
           </div>
         ) : null}

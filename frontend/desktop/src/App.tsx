@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { Outlet, useLocation } from 'react-router-dom'
+import { ComputeStatusDot } from '@/components/settings/DesktopComputeToggle'
 import { useAuth } from '@/lib/auth/auth-context'
 import {
   clearImpersonationSession,
@@ -114,6 +115,7 @@ function App() {
         </div>
       ) : null}
       <Outlet />
+      {!location.pathname.startsWith('/admin') && <ComputeStatusDot />}
     </div>
   )
 }

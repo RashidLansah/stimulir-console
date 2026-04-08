@@ -90,7 +90,6 @@ class AuditSettingsOut(BaseModel):
 
 
 WORKSPACE_AUDIT_FEATURE_KEY = "workspace_audit"
-KNOWLEDGE_MEMORY_FEATURE_KEY = "knowledge_memory"
 
 
 class BusinessSettingsIn(BaseModel):

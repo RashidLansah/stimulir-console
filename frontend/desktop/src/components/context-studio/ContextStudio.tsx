@@ -48,6 +48,7 @@ import type {
   ActionProposal,
   ChatAttachment,
   ChatMessage as AgentChatMessage,
+  PlatformModelMode,
   StreamEvent,
 } from '@/lib/types/agent-chat';
 import type { ContextTaskAttachment } from '@/lib/agent-chat/context-pack';
@@ -1285,7 +1286,7 @@ function ChatInputArea({
       )}
 
 	      <div className="mx-auto max-w-3xl">
-          {!isMobilePlatform ? (
+        {!isMobilePlatform ? (
             <div className="mb-2 flex min-h-7 flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[11px]">
               <div className="flex flex-wrap items-center gap-1.5">
                 <span className="text-[hsl(var(--chat-muted,30_10%_55%))]/80">Continue in</span>
@@ -1919,6 +1920,7 @@ export function ContextStudio({
 
   const {
     mode,
+    platformModelMode,
     splitRatio,
     openArtifactId,
     pinnedTrayCollapsed,
@@ -2022,6 +2024,24 @@ export function ContextStudio({
       },
     };
   }, [getAiFeatureControlState]);
+  const sessionMetadataWithPlatformMode = useMemo(
+    () => ({
+      ...chat.sessionMetadata,
+      platformModelMode,
+    }),
+    [chat.sessionMetadata, platformModelMode]
+  );
+  const buildSessionContext = useCallback(
+    (): { topicId: string; metadata: Record<string, any> } => ({
+      topicId: chat.sessionTopicId,
+      metadata: {
+        ...sessionMetadataWithPlatformMode,
+        topicId: chat.sessionTopicId,
+        scopeKey,
+      },
+    }),
+    [chat.sessionTopicId, scopeKey, sessionMetadataWithPlatformMode]
+  );
   const publishDomain = useMemo<OpsDomainTag>(() => {
     const explicit = String(chat.sessionMetadata?.domain || '').trim().toLowerCase();
     if (explicit === 'finance_ops' || explicit === 'growth_ops' || explicit === 'engineering_ops') {
@@ -3014,6 +3034,7 @@ export function ContextStudio({
     transport: chat.transport,
     autoConnect: true,
     onStreamEvent: handleStreamEvent,
+    platformModelMode,
   });
   const messagesRef = useRef(messages);
   useEffect(() => {
@@ -3037,6 +3058,7 @@ export function ContextStudio({
         .filter((s) => s?.id && typeof s.id === 'string')
         .filter((s) => s?.metadata?.domain === chat.sessionMetadata?.domain)
         .filter((s) => s?.metadata?.topicId === chat.sessionTopicId)
+        .filter((s) => String(s?.metadata?.platformModelMode || 'llm_direct') === platformModelMode)
         .filter((s) => (chat.sessionMetadata?.monthKey ? s?.metadata?.monthKey === chat.sessionMetadata.monthKey : true))
         .filter((s) => (chat.sessionMetadata?.scopeKey ? s?.metadata?.scopeKey === chat.sessionMetadata.scopeKey : true))
         .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
@@ -3044,7 +3066,7 @@ export function ContextStudio({
     } catch {
       return '';
     }
-  }, [chat.autoResume, chat.initialPrompt, chat.sessionId, chat.sessionMetadata, chat.sessionTopicId]);
+  }, [chat.autoResume, chat.initialPrompt, chat.sessionId, chat.sessionMetadata, chat.sessionTopicId, platformModelMode]);
 
   useEffect(() => {
     void refreshChatInputRequests(activeChatSessionId);
@@ -3255,14 +3277,7 @@ export function ContextStudio({
       }
 
       if (!session) {
-        const created = await createSession('chat', {
-          topicId: chat.sessionTopicId,
-          metadata: {
-            ...chat.sessionMetadata,
-            topicId: chat.sessionTopicId,
-            scopeKey,
-          },
-        });
+        const created = await createSession('chat', buildSessionContext());
         chat.onSessionCreated?.(created.id);
       }
 
@@ -3276,6 +3291,7 @@ export function ContextStudio({
     [
       businessProfileId,
       buildPinnedAttachmentsForSend,
+      buildSessionContext,
       chat,
       createSession,
       processMentionsAndTools,
@@ -3614,14 +3630,7 @@ export function ContextStudio({
     const run = async () => {
       seededOnceRef.current = true;
       if (!session) {
-        const created = await createSession('chat', {
-          topicId: chat.sessionTopicId,
-          metadata: {
-            ...chat.sessionMetadata,
-            topicId: chat.sessionTopicId,
-            scopeKey,
-          },
-        });
+        const created = await createSession('chat', buildSessionContext());
         chat.onSessionCreated?.(created.id);
       }
       const processed = await processMentionsAndTools(chat.initialPrompt!);
@@ -3650,6 +3659,7 @@ export function ContextStudio({
     chat.sessionMetadata,
     chat.sessionTopicId,
     chat.systemPreamble,
+    buildSessionContext,
     describeContextStudioError,
     buildPinnedAttachmentsForSend,
     createSession,

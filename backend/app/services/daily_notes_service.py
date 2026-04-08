@@ -17,9 +17,6 @@ from app.models.daily_memory import (
 )
 from app.models.ledger import JournalProposal, LedgerDriftItem, LedgerDriftStatus
 from app.models.task import Task, TaskStatus
-from app.core.config import settings
-from app.services.memory_projector import enqueue_memory_projection
-from app.services.memory_projection_dispatcher import emit_memory_projection_dispatch_event
 
 
 @dataclass(frozen=True)
@@ -209,7 +206,6 @@ class DailyNotesService:
         note.freshness_status = DailyNoteFreshness.FRESH.value
         note.source_counts = source_counts
         note.updated_at = datetime.utcnow()
-        updated_at = note.updated_at or datetime.utcnow()
 
         await self.db.execute(delete(DailyNoteEntry).where(DailyNoteEntry.daily_note_id == note.id))
         for draft in build_finance_daily_note_entries(snapshot):
@@ -229,29 +225,7 @@ class DailyNotesService:
             )
 
         await self.db.flush()
-        await enqueue_memory_projection(
-            self.db,
-            entity_type="daily_note",
-            entity_id=str(note.id),
-            event_type="upsert",
-            idempotency_key=f"daily_note:{note.id}:{int(updated_at.timestamp())}",
-            payload={
-                "id": str(note.id),
-                "business_profile_id": str(business_profile_id),
-                "ops_domain": note.ops_domain,
-                "note_date": resolved_date.isoformat(),
-                "summary": note.summary,
-                "freshness_status": note.freshness_status,
-                "source_counts": source_counts,
-            },
-            business_profile_id=business_profile_id,
-        )
         await self.db.commit()
-        if settings.CHOREO_ENABLED:
-            try:
-                await emit_memory_projection_dispatch_event(batch_size=10)
-            except Exception:
-                pass
         await self.db.refresh(note)
         return note
 

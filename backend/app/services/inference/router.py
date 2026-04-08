@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import contextlib
+import os
 import re
 import time
 from abc import ABC, abstractmethod
@@ -23,6 +24,29 @@ from app.core.config import settings
 _NO_STREAMABLE_CONTENT_ERROR = "No streamable content received from provider"
 _TRANSIENT_UPSTREAM_ERROR = "HybrIE is temporarily unavailable. Please retry."
 _MAX_UPSTREAM_RETRIES = 1
+
+# Adaptive execution metadata is transported to HybrIE as explicit headers.
+# Keep this allowlist tight so we only propagate the fields the runtime can act on.
+_ADAPTIVE_EXECUTION_HEADER_MAP: Dict[str, str] = {
+    "business_profile_id": "X-Hybrie-Business-Profile-Id",
+    "skill_id": "X-Hybrie-Skill-Id",
+    "skill_version": "X-Hybrie-Skill-Version",
+    "base_skill_id": "X-Hybrie-Base-Skill-Id",
+    "base_skill_version": "X-Hybrie-Base-Skill-Version",
+    "base_model_id": "X-Hybrie-Base-Model-Id",
+    "adapter_id": "X-Hybrie-Adapter-Id",
+    "adapter_manifest_id": "X-Hybrie-Adapter-Manifest-Id",
+    "adapter_version": "X-Hybrie-Adapter-Version",
+    "internalization_pack_id": "X-Hybrie-Internalization-Pack-Id",
+    "scope_type": "X-Hybrie-Scope-Type",
+    "scope_key": "X-Hybrie-Scope-Key",
+    "runtime_mode": "X-Hybrie-Runtime-Mode",
+    "adaptive_execution_mode": "X-Hybrie-Platform-Model-Mode",
+    "platform_model_mode": "X-Hybrie-Platform-Model-Mode",
+    "execution_mode": "X-Hybrie-Execution-Mode",
+    "selection_mode": "X-Hybrie-Selection-Mode",
+    "activation_policy_id": "X-Hybrie-Activation-Policy-Id",
+}
 
 
 def _is_retryable_upstream_error(text: Optional[str]) -> bool:
@@ -107,6 +131,55 @@ def _coerce_message_text(value: Any) -> Optional[str]:
         if parts:
             return "".join(parts)
     return None
+
+
+def _coerce_header_value(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (dict, list)):
+        try:
+            return json.dumps(value, sort_keys=True, separators=(",", ":"))
+        except Exception:  # noqa: BLE001
+            return None
+    text = str(value).strip()
+    return text or None
+
+
+def _adaptive_execution_headers(metadata: Optional[Dict[str, Any]]) -> Dict[str, str]:
+    if not metadata:
+        return {}
+    headers: Dict[str, str] = {}
+    for key, header_name in _ADAPTIVE_EXECUTION_HEADER_MAP.items():
+        value = _coerce_header_value(metadata.get(key))
+        if value is not None:
+            headers[header_name] = value
+
+    # Honor explicit fail-closed intent without introducing any fallback routing.
+    no_fallback = metadata.get("no_fallback")
+    if no_fallback is None:
+        no_fallback = metadata.get("strict_no_fallback")
+    if no_fallback is None:
+        no_fallback = metadata.get("fail_closed")
+    value = _coerce_header_value(no_fallback)
+    if value is not None:
+        headers["X-Hybrie-No-Fallback"] = value
+
+    return headers
+
+
+def _request_no_fallback(request: "InferenceRequest") -> bool:
+    metadata = request.metadata or {}
+    for key in ("no_fallback", "strict_no_fallback", "fail_closed"):
+        value = metadata.get(key)
+        if isinstance(value, bool):
+            if value:
+                return True
+            continue
+        if str(value or "").strip().lower() in {"1", "true", "yes", "on"}:
+            return True
+    return False
 
 
 def _extract_openai_compat_delta(payload_json: Any) -> tuple[Optional[str], Optional[str]]:
@@ -390,11 +463,13 @@ class _OpenAICompatMixin:
         tools: Optional[List[Dict[str, Any]]] = None,
         response_format: Optional[str] = None,
         timeout_seconds: int = 30,
+        metadata: Optional[Dict[str, Any]] = None,
     ) -> tuple[bool, Optional[Dict[str, Any]], Optional[str]]:
         headers = {
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
         }
+        headers.update(_adaptive_execution_headers(metadata))
         payload: Dict[str, Any] = {
             "model": model,
             "messages": messages,
@@ -445,11 +520,13 @@ class _OpenAICompatMixin:
         max_tokens: Optional[int] = None,
         tools: Optional[List[Dict[str, Any]]] = None,
         timeout_seconds: int = 30,
+        metadata: Optional[Dict[str, Any]] = None,
     ) -> AsyncGenerator[Dict[str, Any], None]:
         headers = {
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
         }
+        headers.update(_adaptive_execution_headers(metadata))
         payload: Dict[str, Any] = {
             "model": model,
             "messages": messages,
@@ -508,9 +585,43 @@ class HybrIEProvider(_OpenAICompatMixin, IInferenceProvider):
     ) -> None:
         self.base_url = (base_url or settings.HYBRIE_API_URL).rstrip("/")
         self.api_key = api_key or settings.HYBRIE_API_KEY
-        # Keep parity with existing Stimulir defaults (do not silently switch to Qwen).
-        self.default_model = default_model or "MiniMaxAI/MiniMax-M2.5"
+        self.default_model = default_model or self._resolve_default_model()
         self.timeout_seconds = timeout_seconds
+
+    @staticmethod
+    def _resolve_default_model() -> str:
+        if any(str(os.getenv(key) or "").strip() for key in ("NEBIUS_API_KEY", "HYBRIE_CLOUD_API_KEY")):
+            return "MiniMaxAI/MiniMax-M2.5"
+        configured_base = str(getattr(settings, "ADAPTIVE_EXECUTION_BASE_MODEL_ID", "") or "").strip()
+        return configured_base or "Qwen/Qwen3-4B-Instruct-2507"
+
+    @staticmethod
+    def _cloud_credentials_present() -> bool:
+        return any(
+            str(os.getenv(key) or "").strip()
+            for key in ("HYBRIE_API_KEY", "NEBIUS_API_KEY", "HYBRIE_CLOUD_API_KEY")
+        )
+
+    @staticmethod
+    def _local_base_model() -> str:
+        configured_base = str(getattr(settings, "ADAPTIVE_EXECUTION_BASE_MODEL_ID", "") or "").strip()
+        return configured_base or "Qwen/Qwen3-4B-Instruct-2507"
+
+    def _effective_request_metadata(
+        self,
+        request: InferenceRequest,
+        *,
+        resolved_model: str,
+    ) -> Dict[str, Any]:
+        metadata = dict(request.metadata or {})
+        if any(str(metadata.get(key) or "").strip() for key in ("execution_mode", "adaptive_execution_mode", "platform_model_mode")):
+            return metadata
+
+        # Always route to cloud. Local execution is never a default —
+        # it is only used when the adaptive execution chain explicitly
+        # requests it (d2l_only / d2l_chain stage 1 via desktop p2p).
+        metadata["execution_mode"] = "cloud"
+        return metadata
 
     def has_credentials(self) -> bool:
         return bool(self.base_url and self.api_key)
@@ -528,6 +639,7 @@ class HybrIEProvider(_OpenAICompatMixin, IInferenceProvider):
 
     async def chat(self, request: InferenceRequest) -> InferenceResponse:
         model = _canonical_model(request.model_hint) or self.default_model
+        metadata = self._effective_request_metadata(request, resolved_model=model)
         start = time.time()
         ok, payload, error = await self._post_chat_completion(
             base_url=f"{self.base_url}/v1",
@@ -540,6 +652,7 @@ class HybrIEProvider(_OpenAICompatMixin, IInferenceProvider):
             tools=request.tools,
             response_format=request.response_format,
             timeout_seconds=self.timeout_seconds,
+            metadata=metadata,
         )
         latency_ms = int((time.time() - start) * 1000)
         if not ok or payload is None:
@@ -593,6 +706,7 @@ class HybrIEProvider(_OpenAICompatMixin, IInferenceProvider):
             yield {"type": "error", "error": "Missing HybrIE credentials"}
             return
         model = _canonical_model(request.model_hint) or self.default_model
+        metadata = self._effective_request_metadata(request, resolved_model=model)
         async for chunk in self._stream_chat_completion(
             base_url=f"{self.base_url}/v1",
             api_key=self.api_key,
@@ -602,6 +716,7 @@ class HybrIEProvider(_OpenAICompatMixin, IInferenceProvider):
             max_tokens=request.max_tokens,
             tools=request.tools,
             timeout_seconds=self.timeout_seconds,
+            metadata=metadata,
         ):
             yield chunk
 
@@ -683,15 +798,21 @@ class InferenceRouter:
     def _provider_order(self, request: InferenceRequest) -> List[str]:
         order: List[str] = []
         explicit_provider = self._normalized_requested_provider(request)
+        no_fallback = _request_no_fallback(request)
         if explicit_provider:
             order.append(explicit_provider)
+            if no_fallback:
+                return [n for n in order if n in self.providers]
 
         if self.default_provider not in order:
             order.append(self.default_provider)
+            if no_fallback:
+                return [n for n in order if n in self.providers]
 
-        for candidate in self.fallback_providers:
-            if candidate not in order:
-                order.append(candidate)
+        if not no_fallback:
+            for candidate in self.fallback_providers:
+                if candidate not in order:
+                    order.append(candidate)
 
         return [n for n in order if n in self.providers]
 
@@ -759,6 +880,7 @@ class InferenceRouter:
             )
 
         last_error: Optional[str] = None
+        no_fallback = _request_no_fallback(request)
         for provider_name in provider_order:
             provider = self.providers.get(provider_name)
             if not provider or not provider.has_credentials() or not provider.supports(request):
@@ -768,6 +890,8 @@ class InferenceRouter:
             if response.success:
                 return response
             last_error = response.raw_error
+            if no_fallback:
+                break
 
         return InferenceResponse(
             success=False,
@@ -786,6 +910,7 @@ class InferenceRouter:
             yield {"type": "error", "error": "No inference providers configured"}
             return
 
+        no_fallback = _request_no_fallback(request)
         for provider_name in provider_order:
             provider = self.providers.get(provider_name)
             if not provider or not provider.has_credentials() or not provider.supports(request):
@@ -797,6 +922,8 @@ class InferenceRouter:
                 return
             except Exception as exc:  # noqa: BLE001
                 yield {"type": "error", "error": f"{provider_name} stream failed: {exc}"}
+                if no_fallback:
+                    return
 
         yield {"type": "error", "error": "No provider stream could satisfy request"}
 

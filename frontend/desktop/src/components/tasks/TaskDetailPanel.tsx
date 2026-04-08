@@ -35,7 +35,6 @@ import { useAuth } from '@/lib/auth/auth-context';
 import { useBusiness } from '@/lib/business-context';
 import { artifactsApi } from '@/lib/api/growth';
 import { VideoReplayViewer } from '../replay/VideoReplayViewer';
-import { EvidencePathDrawer } from './EvidencePathDrawer';
 import { BookkeeperFlowDiagram } from './BookkeeperFlowDiagram';
 import { ExecutionTimeline } from './ExecutionTimeline';
 import { InsightsPanel } from '../growth/InsightsPanel';
@@ -1387,7 +1386,6 @@ export function TaskDetailPanel({
 }: TaskDetailPanelProps) {
   const { session } = useAuth();
   const { activeProfile } = useBusiness();
-  const [showEvidenceDrawer, setShowEvidenceDrawer] = useState(false);
   const [showVideoReplay, setShowVideoReplay] = useState(false);
   const [executionDetail, setExecutionDetail] = useState<ExecutionDetailResponse | null>(null);
   const [loadingExecution, setLoadingExecution] = useState(false);
@@ -2435,15 +2433,6 @@ export function TaskDetailPanel({
                     style={{ width: `${confidenceValue}%` }}
                   />
                 </div>
-              )}
-              {activeProfile?.id && (
-                <button
-                  onClick={() => setShowEvidenceDrawer(true)}
-                  className="mt-2 w-full flex items-center justify-center gap-1.5 py-1.5 rounded-lg text-xs font-medium text-primary/80 hover:text-primary hover:bg-white/40 transition-colors"
-                >
-                  <Brain className="w-3 h-3" />
-                  Why this recommendation?
-                </button>
               )}
             </div>
 
@@ -4111,15 +4100,6 @@ export function TaskDetailPanel({
         </motion.div>
       )}
     </AnimatePresence>
-    {activeProfile?.id && (
-      <EvidencePathDrawer
-        isOpen={showEvidenceDrawer}
-        onClose={() => setShowEvidenceDrawer(false)}
-        businessProfileId={activeProfile.id}
-        entityId={task?.id}
-        entityType={task?.type}
-      />
-    )}
     </>
   );
 }

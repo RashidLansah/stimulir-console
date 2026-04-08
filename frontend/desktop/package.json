@@ -8,8 +8,7 @@
     "dev": "node ./scripts/node-preflight.cjs && vite",
     "build": "node ./scripts/node-preflight.cjs && tsc -b && vite build",
     "electron:dev": "node ./scripts/node-preflight.cjs && concurrently -k \"npm run dev\" \"sh -c 'until nc -z 127.0.0.1 5174; do sleep 1; done; cross-env VITE_DEV_SERVER_URL=http://127.0.0.1:5174 electron .'\"",
-    "electron:fetch-memory": "node ./scripts/fetch-memory-runtime.cjs",
-    "electron:dist:mac": "node ./scripts/node-preflight.cjs && npm run electron:fetch-memory && cross-env VITE_ASSET_BASE=./ npm run build && electron-builder --mac --universal --publish never",
+    "electron:dist:mac": "node ./scripts/node-preflight.cjs && cross-env VITE_ASSET_BASE=./ npm run build && electron-builder --mac --universal --publish never",
     "lint": "node ./scripts/node-preflight.cjs && eslint .",
     "preview": "node ./scripts/node-preflight.cjs && vite preview",
     "test": "node ./scripts/node-preflight.cjs && vitest run --coverage"
@@ -34,13 +33,6 @@
       {
         "from": "electron/voice-runtime",
         "to": "voice-runtime",
-        "filter": [
-          "**/*"
-        ]
-      },
-      {
-        "from": "electron/memory-runtime",
-        "to": "memory-runtime",
         "filter": [
           "**/*"
         ]
@@ -77,6 +69,7 @@
     "@tanstack/react-query": "^5.90.21",
     "@tanstack/react-query-persist-client": "^5.90.24",
     "@types/react-syntax-highlighter": "^15.5.13",
+    "@xyflow/react": "^12.10.2",
     "axios": "^1.13.2",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",

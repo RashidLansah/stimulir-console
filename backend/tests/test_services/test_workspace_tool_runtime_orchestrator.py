@@ -74,7 +74,7 @@ async def test_stream_chat_turn_falls_back_to_direct_llm_on_sandbox_error_in_aut
     monkeypatch.setattr(
         orchestrator,
         "_ensure_sandbox_session",
-        AsyncMock(return_value="sandbox-session-1"),
+        AsyncMock(return_value=("sandbox-session-1", False)),
     )
     monkeypatch.setattr(
         orchestrator,
@@ -631,7 +631,7 @@ async def test_stream_chat_turn_keeps_sandbox_error_in_force_mode(monkeypatch):
     monkeypatch.setattr(
         orchestrator,
         "_ensure_sandbox_session",
-        AsyncMock(return_value="sandbox-session-force"),
+        AsyncMock(return_value=("sandbox-session-force", False)),
     )
 
     db = AsyncMock()
@@ -682,7 +682,7 @@ async def test_stream_chat_turn_emits_writing_phase_before_content(monkeypatch):
     monkeypatch.setattr(
         orchestrator,
         "_ensure_sandbox_session",
-        AsyncMock(return_value="sandbox-session-2"),
+        AsyncMock(return_value=("sandbox-session-2", False)),
     )
 
     db = AsyncMock()
@@ -742,7 +742,7 @@ async def test_stream_chat_turn_emits_reasoning_phase_before_writing(monkeypatch
     monkeypatch.setattr(
         orchestrator,
         "_ensure_sandbox_session",
-        AsyncMock(return_value="sandbox-session-phase"),
+        AsyncMock(return_value=("sandbox-session-phase", False)),
     )
 
     db = AsyncMock()
@@ -808,7 +808,7 @@ async def test_stream_chat_turn_emits_validating_artifact_phase_on_artifact_mark
     monkeypatch.setattr(
         orchestrator,
         "_ensure_sandbox_session",
-        AsyncMock(return_value="sandbox-session-3"),
+        AsyncMock(return_value=("sandbox-session-3", False)),
     )
 
     db = AsyncMock()
@@ -861,7 +861,7 @@ async def test_stream_chat_turn_detects_split_artifact_marker_without_writing_ph
     monkeypatch.setattr(
         orchestrator,
         "_ensure_sandbox_session",
-        AsyncMock(return_value="sandbox-session-3b"),
+        AsyncMock(return_value=("sandbox-session-3b", False)),
     )
 
     db = AsyncMock()
@@ -921,7 +921,7 @@ async def test_stream_chat_turn_does_not_duplicate_completed_text_after_deltas(m
     monkeypatch.setattr(
         orchestrator,
         "_ensure_sandbox_session",
-        AsyncMock(return_value="sandbox-session-4"),
+        AsyncMock(return_value=("sandbox-session-4", False)),
     )
 
     db = AsyncMock()
@@ -982,7 +982,7 @@ async def test_stream_chat_turn_emits_richer_completed_snapshot_when_formatting_
     monkeypatch.setattr(
         orchestrator,
         "_ensure_sandbox_session",
-        AsyncMock(return_value="sandbox-session-4b"),
+        AsyncMock(return_value=("sandbox-session-4b", False)),
     )
 
     db = AsyncMock()
@@ -1036,7 +1036,7 @@ async def test_stream_chat_turn_emits_error_when_turn_ends_without_content(monke
     monkeypatch.setattr(
         orchestrator,
         "_ensure_sandbox_session",
-        AsyncMock(return_value="sandbox-session-5"),
+        AsyncMock(return_value=("sandbox-session-5", False)),
     )
 
     db = AsyncMock()
