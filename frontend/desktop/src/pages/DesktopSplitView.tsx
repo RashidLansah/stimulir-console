@@ -65,8 +65,6 @@ import {
   getOpsBasePath,
   getOpsChatPath,
   getOpsGovernPath,
-  getOpsTaskChatPath,
-  readLastOpsChatPath,
   readLastGovernViewMode,
   writeLastOpsPrimaryMode,
   writeLastGovernViewMode,
@@ -1127,27 +1125,16 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
   const handleSelectPrimaryMode = useCallback(
     (mode: 'chat' | 'govern') => {
       if (mode === 'govern') return;
-      const lastChatPath = readLastOpsChatPath(opsDomain, activeProfile?.id, monthKey);
-      if (lastChatPath) {
-        navigate(lastChatPath);
-        return;
-      }
-      const taskIdForChat = selectedTask?.id || requestedTaskId || '';
-      if (taskIdForChat) {
-        navigate(
-          getOpsTaskChatPath(opsDomain, taskIdForChat, {
-            monthKey,
-          })
-        );
-        return;
-      }
+      // Always open a fresh chat when switching from govern → chat.
+      // Resuming a stale session is confusing when the user explicitly clicks "Chat".
       navigate(
         getOpsChatPath(opsDomain, {
           monthKey,
+          freshToken: String(Date.now()),
         })
       );
     },
-    [activeProfile?.id, monthKey, navigate, opsDomain, requestedTaskId, selectedTask?.id]
+    [monthKey, navigate, opsDomain]
   );
 
   const handleSelectGovernSubmode = useCallback(

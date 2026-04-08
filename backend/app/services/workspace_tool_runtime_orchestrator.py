@@ -564,19 +564,33 @@ class WorkspaceToolRuntimeOrchestrator:
         ctx = context or {}
         repo_target = self._extract_github_repo_from_text(prompt)
 
-        task: Task | None = None
-        raw_task_id = str(ctx.get("task_id") or ctx.get("taskId") or "").strip()
-        if raw_task_id:
+        ordered_task_ids: list[UUID] = []
+        raw_task_candidates: list[str] = []
+        raw_primary_task_id = str(ctx.get("task_id") or ctx.get("taskId") or "").strip()
+        if raw_primary_task_id:
+            raw_task_candidates.append(raw_primary_task_id)
+        raw_task_ids = ctx.get("task_ids") if isinstance(ctx.get("task_ids"), list) else []
+        raw_task_candidates.extend(str(item).strip() for item in raw_task_ids if str(item).strip())
+        seen_task_ids: set[UUID] = set()
+        for raw_task_candidate in raw_task_candidates:
             with contextlib.suppress(Exception):
-                task_id = UUID(raw_task_id)
-                task_result = await db.execute(
-                    select(Task).where(
-                        Task.id == task_id,
-                        Task.business_profile_id == business_profile_id,
-                        Task.deleted_at.is_(None),
-                    )
+                parsed_task_id = UUID(raw_task_candidate)
+                if parsed_task_id in seen_task_ids:
+                    continue
+                seen_task_ids.add(parsed_task_id)
+                ordered_task_ids.append(parsed_task_id)
+
+        tasks_by_id: dict[UUID, Task] = {}
+        if ordered_task_ids:
+            task_result = await db.execute(
+                select(Task).where(
+                    Task.id.in_(ordered_task_ids),
+                    Task.business_profile_id == business_profile_id,
+                    Task.deleted_at.is_(None),
                 )
-                task = task_result.scalar_one_or_none()
+            )
+            tasks_by_id = {task.id: task for task in task_result.scalars().all()}
+        ordered_tasks: list[Task] = [tasks_by_id[task_id] for task_id in ordered_task_ids if task_id in tasks_by_id]
 
         issue: LinearIssue | None = None
         prompt_identifiers = list(dict.fromkeys(match.group(0).upper() for match in _LINEAR_IDENTIFIER_RE.finditer(prompt)))
@@ -592,18 +606,18 @@ class WorkspaceToolRuntimeOrchestrator:
                 break
 
         github_links: list[EngineeringOpsLink] = []
-        if task is not None:
+        if ordered_tasks:
             link_result = await db.execute(
                 select(EngineeringOpsLink).where(
                     EngineeringOpsLink.business_profile_id == business_profile_id,
-                    EngineeringOpsLink.task_id == task.id,
+                    EngineeringOpsLink.task_id.in_([task.id for task in ordered_tasks]),
                     EngineeringOpsLink.provider == "github",
                 )
             )
             github_links = list(link_result.scalars().all())
 
         candidate_texts: list[str] = [prompt]
-        if task is not None:
+        for task in ordered_tasks:
             extracted = task.extracted_data if isinstance(task.extracted_data, dict) else {}
             linear_meta = extracted.get("linear") if isinstance(extracted.get("linear"), dict) else {}
             candidate_texts.extend(

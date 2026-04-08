@@ -180,6 +180,9 @@ export function BusinessSwitcher({
     navigate(`${base}/more?section=business`);
   };
 
+  const buildFreshChatToken = (domain: OpsWorkspace, profileId: string | null | undefined, month: string | null) =>
+    [domain, profileId || 'none', month || 'none'].join(':');
+
   const openOps = (domain: OpsWorkspace) => {
     const rootPrefix = location.pathname.startsWith('/mobile/') ? '/mobile' : '/ops';
     const month = new URLSearchParams(location.search).get('month');
@@ -192,7 +195,7 @@ export function BusinessSwitcher({
           : `${basePath}/inbox/new`
         : getOpsChatPath(domain, {
             monthKey: month || undefined,
-            freshToken: '1',
+            freshToken: buildFreshChatToken(domain, activeProfile?.id, month),
           });
     writeLastOpsPrimaryMode(domain, 'chat', activeProfile?.id, month || undefined);
     setIsOpen(false);
@@ -275,6 +278,20 @@ export function BusinessSwitcher({
                   onClick={() => {
                     setActiveProfile(profile);
                     setIsOpen(false);
+                    // Navigate to a fresh chat so the user doesn't land on
+                    // a stale session from the previous profile.
+                    if (profile.id !== activeProfile?.id) {
+                      const rootPrefix = location.pathname.startsWith('/mobile/') ? '/mobile' : '/ops';
+                      const month = new URLSearchParams(location.search).get('month');
+                      const target =
+                        rootPrefix === '/mobile'
+                          ? `${rootPrefix}/${activeOp}/inbox/new${month ? `?month=${month}` : ''}`
+                          : getOpsChatPath(activeOp as any, {
+                              monthKey: month || undefined,
+                              freshToken: buildFreshChatToken(activeOp as any, profile.id, month),
+                            });
+                      navigate(target);
+                    }
                   }}
                   className={cn(
                     "w-full flex items-center gap-3 px-3 py-2 text-sm rounded-lg transition-colors",

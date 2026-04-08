@@ -285,7 +285,7 @@ async def test_resolve_workspace_repo_context_uses_task_ticket_repo_url(monkeypa
     )
     db = AsyncMock()
     db.execute.side_effect = [
-        _ScalarOneResult(task),  # Task lookup by context.task_id
+        _ScalarsResult([task]),  # Task lookup by context.task_id
         _ScalarsResult([]),      # No GitHub links attached to the task yet
     ]
     monkeypatch.setattr(
@@ -302,6 +302,57 @@ async def test_resolve_workspace_repo_context_uses_task_ticket_repo_url(monkeypa
         business_profile_id=business_profile_id,
         current_user={"id": str(uuid4())},
         context={"task_id": str(task_id)},
+        prompt="Work on the frontend setup ticket.",
+        workspace_path="/workspace/tenant123",
+    )
+
+    assert repo_context is not None
+    assert repo_context.full_name == "tosi-n/smart-form"
+    assert repo_context.clone_path == "/workspace/tenant123/smart-form"
+    assert repo_context.access_token == "ghs_test_token"
+    assert repo_context.integration_owner_user_id == owner_user_id
+
+
+@pytest.mark.asyncio
+async def test_resolve_workspace_repo_context_uses_pinned_task_ids_for_workspace_threads(monkeypatch):
+    orchestrator = WorkspaceToolRuntimeOrchestrator()
+    business_profile_id = uuid4()
+    owner_user_id = uuid4()
+    task_id = uuid4()
+    task = SimpleNamespace(
+        id=task_id,
+        business_profile_id=business_profile_id,
+        deleted_at=None,
+        summary="[LINEAR] FE-1 Frontend Setup",
+        extracted_data={
+            "linear": {
+                "description": "Repo: https://github.com/tosi-n/smart-form\nBuild the React frontend.",
+                "identifier": "FE-1",
+            }
+        },
+    )
+    db = AsyncMock()
+    db.execute.side_effect = [
+        _ScalarsResult([task]),  # Task lookup by context.task_ids
+        _ScalarsResult([]),      # No GitHub links attached to the task yet
+    ]
+    monkeypatch.setattr(
+        "app.services.capabilities_gateway._get_engineering_integration_config",
+        AsyncMock(return_value=SimpleNamespace(owner_user_id=owner_user_id)),
+    )
+    monkeypatch.setattr(
+        "app.services.capabilities_gateway._resolve_github_access_token",
+        AsyncMock(return_value="ghs_test_token"),
+    )
+
+    repo_context = await orchestrator._resolve_workspace_repo_context(
+        db=db,
+        business_profile_id=business_profile_id,
+        current_user={"id": str(uuid4())},
+        context={
+            "task_id": f"workspace:engineering:{business_profile_id}:2026-04",
+            "task_ids": [str(task_id)],
+        },
         prompt="Work on the frontend setup ticket.",
         workspace_path="/workspace/tenant123",
     )
