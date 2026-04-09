@@ -1195,3 +1195,40 @@ async def test_clone_repo_for_session_calls_runtime_git_clone_endpoint(monkeypat
         allow_empty=False,
         timeout_seconds=60.0,
     )
+
+
+@pytest.mark.asyncio
+async def test_list_agents_returns_empty_when_upstream_endpoint_missing(monkeypatch):
+    service = CodeRuntimeService()
+    monkeypatch.setattr(settings, "CODE_RUNTIME_BASE_URL", "http://code-runtime:2468")
+
+    async def fake_health(force: bool) -> UpstreamHealth:
+        return UpstreamHealth(healthy=True, agents=["opencode"])
+
+    async def fake_request_json(*args, **kwargs):
+        raise ValueError("Code Runtime returned 404: Not Found")
+
+    monkeypatch.setattr(service, "_check_upstream_health", fake_health)
+    monkeypatch.setattr(service, "_request_json", fake_request_json)
+
+    agents = await service.list_agents()
+
+    assert agents == []
+
+
+@pytest.mark.asyncio
+async def test_list_agents_raises_for_other_client_errors(monkeypatch):
+    service = CodeRuntimeService()
+    monkeypatch.setattr(settings, "CODE_RUNTIME_BASE_URL", "http://code-runtime:2468")
+
+    async def fake_health(force: bool) -> UpstreamHealth:
+        return UpstreamHealth(healthy=True, agents=["opencode"])
+
+    async def fake_request_json(*args, **kwargs):
+        raise ValueError("Code Runtime returned 400: bad request")
+
+    monkeypatch.setattr(service, "_check_upstream_health", fake_health)
+    monkeypatch.setattr(service, "_request_json", fake_request_json)
+
+    with pytest.raises(ValueError, match="Code Runtime returned 400: bad request"):
+        await service.list_agents()

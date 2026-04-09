@@ -72,6 +72,7 @@ from app.services.context_studio_artifacts import (
     artifact_is_valid,
     build_grid_artifact_authoring_contract,
     extract_pinned_tasks_from_messages,
+    hydrate_pinned_tasks_from_db,
     extract_artifacts_from_text,
     GRID_ARTIFACT_TYPE,
     looks_like_html_style_fragment,
@@ -1355,6 +1356,7 @@ async def engineering_chat(
     last_user_message = user_messages[-1].content
 
     pinned_tasks = extract_pinned_tasks_from_messages(request.messages)
+    pinned_tasks = await hydrate_pinned_tasks_from_db(db, pinned_tasks, scope.business_profile_id, domain="engineering_ops")
     ctx = _context_with_task_ids_from_pins(request.context, pinned_tasks)
     ctx["business_profile_id"] = str(scope.business_profile_id)
     ctx = await augment_business_provider_prompt_context(

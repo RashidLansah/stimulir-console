@@ -268,7 +268,7 @@ services:
 
   # Optional Code Runtime (EngineeringOps developer worker)
   code-runtime:
-    image: ghcr.io/tosi-n/code-runtime:${CODE_RUNTIME_IMAGE_TAG:-latest}
+    image: ghcr.io/tosi-n/code-runtime:${CODE_RUNTIME_IMAGE_TAG:-0.1.14}
     platform: linux/amd64
     environment:
       - CODE_RUNTIME_API_KEY=${CODE_RUNTIME_API_KEY:-code-runtime-dev-token}
@@ -279,7 +279,7 @@ services:
       - CODE_RUNTIME_DEFAULT_PERMISSION_MODE=bypass
       - CODE_RUNTIME_DEFAULT_AGENT_MODE=build
       - CODE_RUNTIME_USE_REST_API=true
-      - CODE_RUNTIME_EXECUTION_BACKEND=${CODE_RUNTIME_EXECUTION_BACKEND:-native}
+      - CODE_RUNTIME_EXECUTION_BACKEND=${CODE_RUNTIME_EXECUTION_BACKEND:-agentos}
       - CODING_RUNTIME_MODEL=${CODING_RUNTIME_MODEL:-moonshotai/Kimi-K2.5}
       - OPENAI_API_KEY=${HYBRIE_API_KEY:-hybrie}
       - OPENAI_BASE_URL=${HYBRIE_INTERNAL_URL:-http://host.docker.internal:8001}/v1

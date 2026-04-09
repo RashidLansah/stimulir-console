@@ -1,4 +1,6 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, memo } from 'react';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 import { cn } from '@/lib/utils';
 import {
   X,
@@ -33,12 +35,12 @@ import {
   ChevronDown,
 } from 'lucide-react';
 import { leadsApi, artifactsApi, signalsApi } from '@/lib/api/growth';
-import type { 
-  GrowthLead, 
-  PipelineStage, 
-  LeadUpdate, 
-  GrowthArtifact, 
-  ArtifactType, 
+import type {
+  GrowthLead,
+  PipelineStage,
+  LeadUpdate,
+  GrowthArtifact,
+  ArtifactType,
   ArtifactStatus,
   ArtifactGenerateRequest,
   DemandSignal,
@@ -81,6 +83,7 @@ const ARTIFACT_TYPES: { value: ArtifactType; label: string; description: string 
   { value: 'battlecard', label: 'Battlecard', description: 'Competitive positioning for this lead' },
   { value: 'objection_handler', label: 'Objection Handler', description: 'Responses to likely objections' },
   { value: 'case_study', label: 'Case Study', description: 'Relevant success story' },
+  { value: 'onboarding_guide', label: 'Onboarding Guide', description: 'Customer onboarding plan and checklist' },
 ];
 
 // Artifact status workflow
@@ -263,7 +266,7 @@ export function LeadSidePanel({
   const [selectedArtifact, setSelectedArtifact] = useState<GrowthArtifact | null>(null);
   const [showStatusDropdown, setShowStatusDropdown] = useState<string | null>(null);
   const [isEditingArtifact, setIsEditingArtifact] = useState(false);
-  
+
   // Source signal state
   const [sourceSignal, setSourceSignal] = useState<DemandSignal | null>(null);
   const [loadingSourceSignal, setLoadingSourceSignal] = useState(false);
@@ -273,13 +276,14 @@ export function LeadSidePanel({
     if (leadSignalId) return leadSignalId;
     return sourceSignalSnapshot?.id || null;
   })();
-  
+
   // Generate artifact form
   const [generateForm, setGenerateForm] = useState({
     artifact_type: 'cold_email' as ArtifactType,
     tone: 'professional' as 'formal' | 'casual' | 'friendly' | 'professional',
     length: 'medium' as 'short' | 'medium' | 'long',
     context: '',
+    includeNotes: true,
   });
 
   // Edit form state
@@ -296,6 +300,7 @@ export function LeadSidePanel({
     notes: '',
     tags: [] as string[],
   });
+  const [notesEditMode, setNotesEditMode] = useState(false);
 
   // Fetch lead details when leadId changes
   useEffect(() => {
@@ -320,7 +325,7 @@ export function LeadSidePanel({
       setActiveTab(initialTab);
     }
   }, [initialTab, isOpen, leadId]);
-  
+
   // Fetch source signal for the lead
   const fetchSourceSignal = async (signalId: string) => {
     setLoadingSourceSignal(true);
@@ -522,7 +527,7 @@ export function LeadSidePanel({
       return;
     }
     try {
-      const updated = await leadsApi.assign(lead.id, { 
+      const updated = await leadsApi.assign(lead.id, {
         assigned_to: [...currentAssigned, email],
         assigned_by: user?.email || 'unknown'
       });
@@ -541,7 +546,7 @@ export function LeadSidePanel({
     if (!lead) return;
     const newAssigned = (lead.assigned_to || []).filter(e => e !== emailToRemove);
     try {
-      const updated = await leadsApi.assign(lead.id, { 
+      const updated = await leadsApi.assign(lead.id, {
         assigned_to: newAssigned,
         assigned_by: user?.email || 'unknown'
       });
@@ -611,18 +616,23 @@ export function LeadSidePanel({
 
   // Generate artifact for this lead
   const handleGenerateArtifact = async () => {
-    if (!lead) return;
+    if (!lead?.id || !lead?.name) return;
     setGeneratingArtifact(true);
     try {
+      const notesContent = generateForm.includeNotes ? String(lead.notes || '').trim() : '';
+      const contextParts = [
+        generateForm.context || '',
+        notesContent ? `\n\nLead Notes:\n${notesContent}` : '',
+      ].filter(Boolean).join('');
       const request: ArtifactGenerateRequest = {
         artifact_type: generateForm.artifact_type,
         lead_id: lead.id,
-        context: generateForm.context || undefined,
+        context: contextParts || undefined,
         lead_context: {
           name: lead.name,
           title: lead.title,
           company: lead.company_name,
-          notes: lead.notes,
+          notes: generateForm.includeNotes ? lead.notes : undefined,
         },
       };
       const artifact = await artifactsApi.generate(request);
@@ -633,6 +643,7 @@ export function LeadSidePanel({
         tone: 'professional',
         length: 'medium',
         context: '',
+        includeNotes: true,
       });
       addToast('Artifact generated successfully', 'success');
       // Show the artifact detail
@@ -702,7 +713,7 @@ export function LeadSidePanel({
     const stripMetadata = (obj: any): any => {
       if (!obj || typeof obj !== 'object') return obj;
       if (Array.isArray(obj)) return obj.map(stripMetadata);
-      
+
       const metadataFields = ['model', 'generated_by', 'artifact_type', '_model', 'llm_model', 'provider', 'usage', 'tokens'];
       const cleaned: Record<string, any> = {};
       for (const [key, value] of Object.entries(obj)) {
@@ -712,16 +723,16 @@ export function LeadSidePanel({
       }
       return cleaned;
     };
-    
+
     // Extract actual content (skip wrapper)
     let contentToCopy: any = artifact.content;
     if (contentToCopy && typeof contentToCopy === 'object' && 'content' in contentToCopy && typeof contentToCopy.content === 'object') {
       contentToCopy = contentToCopy.content;
     }
     contentToCopy = stripMetadata(contentToCopy);
-    
-    const content = typeof contentToCopy === 'string' 
-      ? contentToCopy 
+
+    const content = typeof contentToCopy === 'string'
+      ? contentToCopy
       : JSON.stringify(contentToCopy, null, 2);
     navigator.clipboard.writeText(content);
     addToast('Copied to clipboard', 'success');
@@ -740,17 +751,17 @@ export function LeadSidePanel({
   // Get a human-readable preview of artifact content
   const getContentPreview = (content: any, artifactType: string): string => {
     if (!content) return '';
-    
+
     // Handle nested content structure
     const innerContent = content?.content || content;
-    
+
     // For email sequences
     if ((artifactType === 'cold_email' || artifactType === 'email_sequence') && innerContent?.emails?.length) {
       const count = innerContent.emails.length;
       const firstSubject = innerContent.emails[0]?.subject || '';
       return `${count} email${count > 1 ? 's' : ''} - "${firstSubject.substring(0, 40)}${firstSubject.length > 40 ? '...' : ''}"`;
     }
-    
+
     // For LinkedIn sequences
     if ((artifactType === 'linkedin_message' || artifactType === 'linkedin_sequence') && innerContent?.messages?.length) {
       const count = innerContent.messages.length;
@@ -809,7 +820,7 @@ export function LeadSidePanel({
       if (innerContent?.headline) return String(innerContent.headline);
       if (innerContent?.title) return String(innerContent.title);
     }
-    
+
     return '';
   };
 
@@ -1068,7 +1079,7 @@ export function LeadSidePanel({
                   {/* Contact Info */}
                   <div className="space-y-3">
                     <h4 className="text-sm font-semibold text-muted-foreground uppercase tracking-wide">Contact</h4>
-                    
+
                     {editMode ? (
                       <div className="space-y-2">
                         <div className="flex items-center gap-2">
@@ -1236,19 +1247,19 @@ export function LeadSidePanel({
                               </span>
                             )}
                           </div>
-                          
+
                           {/* Title */}
                           {sourceSignalPreview.title && (
                             <p className="text-sm font-medium line-clamp-2">{sourceSignalPreview.title}</p>
                           )}
-                          
+
                           {/* Content snippet */}
                           {sourceSignalPreview.content && (
                             <p className="text-xs text-muted-foreground line-clamp-3">
                               {sourceSignalPreview.content}
                             </p>
                           )}
-                          
+
                           {/* Author profile info if available */}
                           {(sourceSignalPreview.authorTitle || sourceSignalPreview.authorCompany) && (
                             <div className="flex flex-wrap gap-2 text-xs">
@@ -1264,7 +1275,7 @@ export function LeadSidePanel({
                               )}
                             </div>
                           )}
-                          
+
                           {/* Pain points if captured */}
                           {sourceSignalPreview.painPoints && sourceSignalPreview.painPoints.length > 0 && (
                             <div className="flex flex-wrap gap-1">
@@ -1275,7 +1286,7 @@ export function LeadSidePanel({
                               ))}
                             </div>
                           )}
-                          
+
                           {/* Link to source */}
                           {sourceSignalPreview.sourceUrl && (
                             <a
@@ -1319,7 +1330,7 @@ export function LeadSidePanel({
                         Assign
                       </button>
                     </div>
-                    
+
                     {/* Assign Modal */}
                     {showAssignModal && (
                       <div className="p-3 bg-secondary/50 rounded-lg space-y-2">
@@ -1348,7 +1359,7 @@ export function LeadSidePanel({
                         </div>
                       </div>
                     )}
-                    
+
                     {/* Display assignees from assigned_to array or assignees object */}
                     {(lead.assigned_to && lead.assigned_to.length > 0) || (lead.assignees && lead.assignees.length > 0) ? (
                       <div className="flex flex-wrap gap-2">
@@ -1474,35 +1485,73 @@ export function LeadSidePanel({
 
               {activeTab === 'notes' && (
                 <div className="p-4 space-y-4">
-                  {/* Notes textarea */}
+                  {/* Notes with markdown rendering */}
                   <div className="space-y-2">
                     <div className="flex items-center justify-between">
                       <h4 className="text-sm font-semibold text-muted-foreground uppercase tracking-wide">Notes</h4>
-                      <button
-                        onClick={handleSaveNotes}
-                        disabled={savingNotes || editForm.notes === lead.notes}
-                        className={cn(
-                          "flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-medium transition-colors",
-                          editForm.notes !== lead.notes
-                            ? "bg-primary text-primary-foreground hover:bg-primary/90"
-                            : "bg-secondary text-muted-foreground cursor-not-allowed"
+                      <div className="flex items-center gap-2">
+                        <button
+                          onClick={() => setNotesEditMode(!notesEditMode)}
+                          className={cn(
+                            "flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium transition-colors",
+                            notesEditMode
+                              ? "bg-primary/10 text-primary"
+                              : "text-muted-foreground hover:text-foreground hover:bg-secondary"
+                          )}
+                        >
+                          {notesEditMode ? <Eye className="w-3 h-3" /> : <Edit2 className="w-3 h-3" />}
+                          {notesEditMode ? 'Preview' : 'Edit'}
+                        </button>
+                        {notesEditMode && (
+                          <button
+                            onClick={handleSaveNotes}
+                            disabled={savingNotes || editForm.notes === lead.notes}
+                            className={cn(
+                              "flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-medium transition-colors",
+                              editForm.notes !== lead.notes
+                                ? "bg-primary text-primary-foreground hover:bg-primary/90"
+                                : "bg-secondary text-muted-foreground cursor-not-allowed"
+                            )}
+                          >
+                            {savingNotes ? (
+                              <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Save className="w-3.5 h-3.5" />
+                            )}
+                            {savingNotes ? 'Saving...' : 'Save'}
+                          </button>
                         )}
-                      >
-                        {savingNotes ? (
-                          <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                        ) : (
-                          <Save className="w-3.5 h-3.5" />
-                        )}
-                        {savingNotes ? 'Saving...' : 'Save'}
-                      </button>
+                      </div>
                     </div>
-                    <textarea
-                      value={editForm.notes}
-                      onChange={(e) => setEditForm(prev => ({ ...prev, notes: e.target.value }))}
-                      placeholder="Add notes about this lead... conversations, insights, follow-up items, etc."
-                      rows={8}
-                      className="w-full px-3 py-2 bg-secondary rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50 resize-none"
-                    />
+                    {notesEditMode ? (
+                      <textarea
+                        value={editForm.notes}
+                        onChange={(e) => setEditForm(prev => ({ ...prev, notes: e.target.value }))}
+                        placeholder="Add notes about this lead... supports **markdown** formatting."
+                        rows={12}
+                        className="w-full px-3 py-2 bg-secondary rounded-lg text-sm font-mono focus:outline-none focus:ring-2 focus:ring-primary/50 resize-none"
+                      />
+                    ) : editForm.notes?.trim() ? (
+                      <div
+                        className="px-3 py-2 bg-secondary/50 rounded-lg text-sm prose prose-sm prose-neutral max-w-none break-words cursor-pointer
+                          prose-headings:mb-2 prose-headings:mt-4 prose-headings:font-semibold
+                          prose-p:my-2 prose-p:leading-relaxed
+                          prose-ul:my-2 prose-ol:my-2 prose-li:my-0.5
+                          prose-a:text-primary prose-a:no-underline hover:prose-a:underline
+                          prose-strong:font-semibold
+                          prose-code:rounded prose-code:bg-secondary prose-code:px-1 prose-code:py-0.5 prose-code:text-xs"
+                        onClick={() => setNotesEditMode(true)}
+                      >
+                        <ReactMarkdown remarkPlugins={[remarkGfm]}>{editForm.notes}</ReactMarkdown>
+                      </div>
+                    ) : (
+                      <button
+                        onClick={() => setNotesEditMode(true)}
+                        className="w-full px-3 py-6 bg-secondary/50 rounded-lg text-sm text-muted-foreground hover:bg-secondary transition-colors text-center"
+                      >
+                        Click to add notes...
+                      </button>
+                    )}
                   </div>
 
                   {/* Tags Section */}
@@ -1517,7 +1566,7 @@ export function LeadSidePanel({
                         Add Tag
                       </button>
                     </div>
-                    
+
                     {showTagInput && (
                       <div className="flex gap-2">
                         <input
@@ -1543,7 +1592,7 @@ export function LeadSidePanel({
                         </button>
                       </div>
                     )}
-                    
+
                     <div className="flex flex-wrap gap-2">
                       {editForm.tags.length > 0 ? (
                         editForm.tags.map((tag) => (
@@ -1578,7 +1627,8 @@ export function LeadSidePanel({
                     </h4>
                     <button
                       onClick={() => setShowGenerateModal(true)}
-                      className="flex items-center gap-1.5 px-3 py-1.5 bg-primary text-primary-foreground rounded-lg text-sm hover:bg-primary/90 transition-colors"
+                      disabled={!lead?.id || !lead?.name}
+                      className="flex items-center gap-1.5 px-3 py-1.5 bg-primary text-primary-foreground rounded-lg text-sm hover:bg-primary/90 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                     >
                       <Sparkles className="w-4 h-4" />
                       Generate
@@ -1773,7 +1823,7 @@ export function LeadSidePanel({
       </div>
 
       {/* Generate Artifact Modal */}
-      {showGenerateModal && lead && (
+      {showGenerateModal && lead && lead.id && lead.name && (
         <>
           <div
             className="fixed inset-0 bg-transparent z-50"
@@ -1799,6 +1849,22 @@ export function LeadSidePanel({
                   <p className="text-sm text-muted-foreground">{lead.title} at {lead.company_name}</p>
                 )}
               </div>
+
+              {/* Include notes toggle */}
+              {lead.notes?.trim() && (
+                <label className="flex items-center gap-2.5 p-3 bg-secondary/50 rounded-lg cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={generateForm.includeNotes}
+                    onChange={(e) => setGenerateForm({ ...generateForm, includeNotes: e.target.checked })}
+                    className="rounded border-border text-primary focus:ring-primary/50"
+                  />
+                  <div className="flex-1 min-w-0">
+                    <span className="text-sm font-medium">Include notes as context</span>
+                    <p className="text-xs text-muted-foreground truncate">{lead.notes.slice(0, 80)}{lead.notes.length > 80 ? '...' : ''}</p>
+                  </div>
+                </label>
+              )}
 
               {/* Artifact type */}
               <div>

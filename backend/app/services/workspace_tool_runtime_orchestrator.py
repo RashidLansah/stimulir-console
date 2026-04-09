@@ -2858,7 +2858,12 @@ class WorkspaceToolRuntimeOrchestrator:
                 yield _evt
 
             if not content_emitted:
-                failure_detail = "LLM turn ended without assistant response content."
+                error_code = "coding_runtime_no_content" if active_runtime_kind == "coding_runtime" else "llm_no_content"
+                failure_detail = (
+                    "Workspace coding runtime turn ended without assistant response content."
+                    if error_code == "coding_runtime_no_content"
+                    else "LLM turn ended without assistant response content."
+                )
                 await _record_adaptive_failure("execution_failed", failure_detail)
                 if adaptive_selection:
                     yield self._adaptive_lifecycle_event(
@@ -2867,7 +2872,7 @@ class WorkspaceToolRuntimeOrchestrator:
                         failure_code="execution_failed",
                         failure_detail=failure_detail,
                     )
-                yield self._sse({"type": "error", "error": "LLM turn ended without assistant response content.", "error_code": "llm_no_content"})
+                yield self._sse({"type": "error", "error": failure_detail, "error_code": error_code})
                 yield self._sse({"type": "done"})
                 return
 

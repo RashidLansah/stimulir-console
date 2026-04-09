@@ -1633,14 +1633,21 @@ class CodeRuntimeService:
     async def list_agents(self) -> List[Dict[str, Any]]:
         """List available agents with credential status from code-runtime."""
         await self._ensure_upstream_available()
-        payload = await self._request_json(
-            method="GET",
-            path="/v1/agents",
-            payload=None,
-            expected_statuses={200},
-            timeout_seconds=min(10.0, self._timeout_seconds),
-            allow_empty=False,
-        )
+        try:
+            payload = await self._request_json(
+                method="GET",
+                path="/v1/agents",
+                payload=None,
+                expected_statuses={200},
+                timeout_seconds=min(10.0, self._timeout_seconds),
+                allow_empty=False,
+            )
+        except ValueError as exc:
+            detail = str(exc)
+            if detail.startswith("Code Runtime returned 404:") or detail.startswith("Code Runtime returned 501:"):
+                logger.info("code-runtime /v1/agents unavailable; returning empty agent list")
+                return []
+            raise
         return self._extract_agent_details(payload)
 
     async def _request_json(

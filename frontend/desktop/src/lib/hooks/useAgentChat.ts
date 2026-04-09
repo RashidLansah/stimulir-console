@@ -2879,7 +2879,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
               );
               const hasAssistantContent = Boolean(String(finalRenderedContent || '').trim());
               if (!hasAssistantContent && !awaitingAgentInput && !nonTextOutputSeen) {
-                const noContentMsg = 'Sandbox turn ended without assistant response content.';
+                const noContentMsg = 'Assistant turn ended without response content.';
                 setError(noContentMsg);
                 onError?.(noContentMsg);
                 setMessages(prev => prev.map(msg =>

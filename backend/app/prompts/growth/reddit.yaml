@@ -23,7 +23,7 @@ signal_search:
 
     IF still no results: done([])
 
-    WITHOUT clicking any posts yet, read the FIRST 3 POSTS from the results list.
+    WITHOUT clicking any posts yet, read up to 25 POSTS from the results list.
     For each post extract from the listing:
     - title (full post title)
     - author (OP username, shown as "submitted by u/username")
@@ -43,9 +43,9 @@ signal_search:
 
     Also extract the full post body text (selftext) if it is a text post.
 
-    Return all 3 posts. Include comments only for the first post.
+    Return all extracted posts. Include comments only for the first post.
 
-    done([{{"source":"reddit","source_id":"1qf1br7","source_url":"https://old.reddit.com/r/{subreddit}/comments/1qf1br7/post_title/","title":"Full post title here","author":"username","posted_ago":"22 hours ago","content":"full post body text if text post otherwise empty string","score":145,"num_comments":38,"comments":[{{"author":"commenter","text":"full comment text here","score":12,"posted_ago":"20 hours ago"}}]}},{{"source":"reddit","source_id":"1qf1br8","source_url":"https://old.reddit.com/r/{subreddit}/comments/1qf1br8/second_title/","title":"Second post title","author":"user2","posted_ago":"2 days ago","content":"","score":89,"num_comments":14,"comments":[]}},{{"source":"reddit","source_id":"1qf1br9","source_url":"https://old.reddit.com/r/{subreddit}/comments/1qf1br9/third_title/","title":"Third post title","author":"user3","posted_ago":"3 days ago","content":"","score":42,"num_comments":7,"comments":[]}}])
+    done([{{"source":"reddit","source_id":"1qf1br7","source_url":"https://old.reddit.com/r/{subreddit}/comments/1qf1br7/post_title/","title":"Full post title here","author":"username","posted_ago":"22 hours ago","content":"full post body text if text post otherwise empty string","score":145,"num_comments":38,"comments":[{{"author":"commenter","text":"full comment text here","score":12,"posted_ago":"20 hours ago"}}]}},{{"source":"reddit","source_id":"1qf1br8","source_url":"https://old.reddit.com/r/{subreddit}/comments/1qf1br8/second_title/","title":"Second post title","author":"user2","posted_ago":"2 days ago","content":"","score":89,"num_comments":14,"comments":[]}}])
 
 community_analysis:
   name: "reddit_community_{subreddit}"

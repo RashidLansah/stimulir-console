@@ -37,6 +37,7 @@ const ARTIFACT_TYPES: { value: ArtifactType; label: string; icon: React.Componen
   { value: 'battlecard', label: 'Battlecard', icon: Presentation },
   { value: 'roi_calculator', label: 'ROI Calculator', icon: Calculator },
   { value: 'demo_script', label: 'Discovery Call Script', icon: BookOpen },
+  { value: 'onboarding_guide', label: 'Onboarding Guide', icon: FileText },
 ];
 
 export function ArtifactFactory() {

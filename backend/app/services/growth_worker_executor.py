@@ -910,6 +910,51 @@ class GrowthWorkerExecutor:
             }
 
         if not prompt_text:
+            # Try JSON API first for Reddit before falling back to browser-use
+            if platform == "reddit":
+                subreddit = task.config.get("subreddit", topic.subreddits[0] if topic.subreddits else "all")
+                keyword = task.config.get("keyword", topic.keywords[0] if topic.keywords else "")
+                try:
+                    from app.services.reddit_json_search import reddit_multi_source_search
+                    json_signals = await reddit_multi_source_search(
+                        subreddit, keyword, sort="new", time_filter="week",
+                    )
+                    # Also try Exa for semantic Reddit results
+                    try:
+                        from app.services.exa_search import search_exa, exa_results_to_signal_payloads
+                        from app.services.reddit_json_search import extract_reddit_source_id_from_url
+                        exa_rows = await search_exa(
+                            query=keyword, include_domains=["reddit.com"],
+                            num_results=10, search_type="auto",
+                        )
+                        exa_payloads = exa_results_to_signal_payloads(exa_rows, source="reddit", query=keyword)
+                        for p in exa_payloads:
+                            extracted_id = extract_reddit_source_id_from_url(p.get("source_url") or "")
+                            if extracted_id:
+                                p["source_id"] = extracted_id
+                        json_ids = {s.get("source_id") for s in json_signals if s.get("source_id")}
+                        for p in exa_payloads:
+                            if p.get("source_id") and p["source_id"] not in json_ids:
+                                json_signals.append(p)
+                    except Exception:
+                        pass  # Exa is best-effort
+
+                    if json_signals:
+                        # Store signals directly — skip browser-use entirely
+                        from app.services.growth_worker import parse_and_store_signals
+                        stored = await parse_and_store_signals(
+                            db, topic, "reddit", {"signals": json_signals},
+                            lookback_window=topic.lookback_window,
+                        )
+                        return {
+                            "success": True,
+                            "provider": "reddit_json",
+                            "signal_count": len(stored),
+                            "signals_stored": len(stored),
+                        }
+                except Exception as exc:
+                    logger.warning("Reddit JSON API path failed for r/%s, falling back to browser: %s", subreddit, exc)
+
             # Generate prompt using the prompt loader
             loader = get_prompt_loader()
             try:
@@ -1858,7 +1903,24 @@ async def create_radar_scan_tasks(
                         _log_task_skip(topic, platform, "missing_keywords")
                         continue
 
-                    for subreddit in subreddits:
+                    # Auto-expand subreddits via reddit_graph
+                    if len(subreddits) < 5:
+                        try:
+                            from app.services.reddit_graph import get_reddit_graph
+                            graph = await get_reddit_graph()
+                            suggestions = graph.suggest_for_topic(
+                                keywords, existing_subreddits=subreddits, max_results=5,
+                            )
+                            existing_lower = {s.lower() for s in subreddits}
+                            for suggestion in suggestions:
+                                name = str(suggestion.get("name", "")).strip()
+                                if name and name.lower() not in existing_lower:
+                                    subreddits.append(name)
+                                    existing_lower.add(name.lower())
+                        except Exception:
+                            pass
+
+                    for subreddit in subreddits[:10]:
                         for keyword in keywords:
                             prompt_obj = loader.get_prompt(
                                 "reddit",

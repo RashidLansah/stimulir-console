@@ -43,7 +43,8 @@ export type ArtifactType =
   | 'discovery_call'
   | 'email_sequence'
   | 'landing_page'
-  | 'objection_handler';
+  | 'objection_handler'
+  | 'onboarding_guide';
 
 export type ArtifactStatus = 'draft' | 'review' | 'published' | 'archived';
 

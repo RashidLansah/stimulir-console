@@ -50,7 +50,7 @@ You are researching Reddit to find demand signals for browser automation and fin
 
 2. Wait for the page to load completely.
 
-3. For each relevant post in the search results (up to 10 posts):
+3. For each relevant post in the search results (up to 25 posts):
    a. Note the post title, author username, upvote count, and comment count
    b. Look for indicators of pain or frustration:
       - Complaints about manual processes
@@ -64,12 +64,12 @@ You are researching Reddit to find demand signals for browser automation and fin
       - "budget for"
       - "deadline"
 
-4. For the top 3 most relevant posts, click into them to read comments:
+4. For the top 10 most relevant posts, click into them to read comments:
    a. Look for additional context in comments
    b. Note any tool recommendations mentioned
    c. Identify the specific pain points discussed
 
-5. STOP after collecting signals from 10 posts.
+5. STOP after collecting signals from 25 posts.
 
 IMPORTANT:
 - Do NOT interact with posts (no voting, commenting, or following)
@@ -494,7 +494,7 @@ Return a JSON object:
 
 
 # =============================================================================
-# PRODUCTHUNT RESEARCH PROMPTS  
+# PRODUCTHUNT RESEARCH PROMPTS
 # =============================================================================
 
 PRODUCTHUNT_SIGNAL_SEARCH = """
@@ -678,7 +678,7 @@ def get_producthunt_search_prompt(keyword: str, category: str = "fintech") -> Gr
 def generate_research_prompts_for_topic(topic_data: Dict[str, Any]) -> List[GrowthResearchPrompt]:
     """
     Generate all research prompts for a topic.
-    
+
     Args:
         topic_data: Dictionary containing:
             - keywords: List of search keywords
@@ -686,17 +686,17 @@ def generate_research_prompts_for_topic(topic_data: Dict[str, Any]) -> List[Grow
             - hn_tags: List of HN tags/types
             - twitter_hashtags: List of Twitter hashtags
             - linkedin_keywords: List of LinkedIn keywords
-    
+
     Returns:
         List of GrowthResearchPrompt objects to execute
     """
     prompts = []
-    
+
     keywords = topic_data.get("keywords", [])
     subreddits = topic_data.get("subreddits", [])
     twitter_hashtags = topic_data.get("twitter_hashtags", [])
     linkedin_keywords = topic_data.get("linkedin_keywords", [])
-    
+
     # Reddit searches
     for subreddit in subreddits:
         for keyword in keywords:
@@ -705,26 +705,26 @@ def generate_research_prompts_for_topic(topic_data: Dict[str, Any]) -> List[Grow
         prompts.append(get_reddit_community_prompt(subreddit))
         # And map relationships
         prompts.append(get_map_of_reddit_prompt(subreddit))
-    
+
     # Hacker News searches
     for keyword in keywords:
         prompts.append(get_hackernews_search_prompt(keyword))
-    
+
     # Twitter searches
     for keyword in keywords:
         prompts.append(get_twitter_search_prompt(keyword, twitter_hashtags))
-    
+
     # LinkedIn searches
     for keyword in linkedin_keywords or keywords:
         prompts.append(get_linkedin_search_prompt(keyword))
-    
+
     # Instagram searches (using hashtag versions of keywords)
     for hashtag in twitter_hashtags:
         clean_hashtag = hashtag.lstrip("#")
         prompts.append(get_instagram_search_prompt(clean_hashtag))
-    
+
     # Product Hunt for competitive intel
     for keyword in keywords[:2]:  # Limit to avoid too many
         prompts.append(get_producthunt_search_prompt(keyword))
-    
+
     return prompts

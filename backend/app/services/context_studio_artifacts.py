@@ -11,7 +11,11 @@ from __future__ import annotations
 import json
 import re
 from datetime import datetime
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Tuple
+
+if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import AsyncSession
+    from uuid import UUID
 
 
 SUPPORTED_ARTIFACT_TYPES = {
@@ -900,6 +904,167 @@ def extract_pinned_tasks_from_messages(messages: Iterable[Any]) -> List[Dict[str
             }
         )
     return tasks
+
+
+def hydrate_pinned_tasks(
+    pinned_tasks: List[Dict[str, Any]],
+    tasks_by_id: Dict[Any, Any],
+    *,
+    signals_by_id: Optional[Dict[Any, Any]] = None,
+    leads_by_id: Optional[Dict[Any, Any]] = None,
+) -> List[Dict[str, Any]]:
+    """Enrich thin pinned task dicts with full DB data for LLM context.
+
+    Accepts Task, DemandSignal, or GrowthLead objects keyed by their UUID.
+    Returns enriched dicts the LLM can use as source of truth.
+    """
+    from uuid import UUID as _UUID
+
+    enriched: List[Dict[str, Any]] = []
+    for pinned in pinned_tasks:
+        raw_id = str(pinned.get("id") or "").strip()
+        if not raw_id:
+            enriched.append(pinned)
+            continue
+
+        try:
+            entity_id = _UUID(raw_id)
+        except Exception:
+            enriched.append(pinned)
+            continue
+
+        # Finance / engineering tasks
+        task = tasks_by_id.get(entity_id)
+        if task is not None:
+            extracted = task.extracted_data if isinstance(getattr(task, "extracted_data", None), dict) else {}
+            enriched.append({
+                **pinned,
+                "extracted_data": extracted,
+                "description": str(getattr(task, "description", "") or extracted.get("description") or "").strip() or None,
+                "notes": str(getattr(task, "notes", "") or "").strip() or None,
+                "_hydrated": True,
+            })
+            continue
+
+        # Growth signals
+        if signals_by_id:
+            signal = signals_by_id.get(entity_id)
+            if signal is not None:
+                enriched.append({
+                    **pinned,
+                    "content": str(getattr(signal, "content", "") or "").strip() or None,
+                    "source": str(getattr(signal, "source", "") or "").strip() or None,
+                    "source_url": str(getattr(signal, "source_url", "") or "").strip() or None,
+                    "author": str(getattr(signal, "author", "") or "").strip() or None,
+                    "author_company": str(getattr(signal, "author_company", "") or "").strip() or None,
+                    "author_title": str(getattr(signal, "author_title", "") or "").strip() or None,
+                    "pain_points": list(getattr(signal, "pain_points", None) or []),
+                    "buying_triggers": list(getattr(signal, "buying_triggers", None) or []),
+                    "sentiment": getattr(signal, "sentiment", None),
+                    "urgency_score": getattr(signal, "urgency_score", None),
+                    "comments": list(getattr(signal, "comments", None) or []),
+                    "insight": getattr(signal, "insight", None) if isinstance(getattr(signal, "insight", None), dict) else None,
+                    "_hydrated": True,
+                })
+                continue
+
+        # Growth leads
+        if leads_by_id:
+            lead = leads_by_id.get(entity_id)
+            if lead is not None:
+                enriched.append({
+                    **pinned,
+                    "company_name": str(getattr(lead, "company_name", "") or "").strip() or None,
+                    "email": str(getattr(lead, "email", "") or "").strip() or None,
+                    "job_title": str(getattr(lead, "job_title", "") or "").strip() or None,
+                    "stage": str(getattr(lead, "stage", "") or "").strip() or None,
+                    "enrichment_data": getattr(lead, "enrichment_data", None) if isinstance(getattr(lead, "enrichment_data", None), dict) else None,
+                    "enrichment_status": str(getattr(lead, "enrichment_status", "") or "").strip() or None,
+                    "notes": str(getattr(lead, "notes", "") or "").strip() or None,
+                    "tags": list(getattr(lead, "tags", None) or []),
+                    "activity_log": list(getattr(lead, "activity_log", None) or []),
+                    "next_action": str(getattr(lead, "next_action", "") or "").strip() or None,
+                    "icp_name": str(getattr(lead, "icp_name", "") or "").strip() or None,
+                    "icp_score": getattr(lead, "icp_score", None),
+                    "_hydrated": True,
+                })
+                continue
+
+        enriched.append(pinned)
+    return enriched
+
+
+async def hydrate_pinned_tasks_from_db(
+    db: "AsyncSession",
+    pinned_tasks: List[Dict[str, Any]],
+    business_profile_id: "UUID",
+    domain: str = "finance_ops",
+) -> List[Dict[str, Any]]:
+    """Fetch full entity data from DB and enrich pinned task dicts.
+
+    Handles finance tasks, growth signals, and growth leads.
+    """
+    from uuid import UUID as _UUID
+
+    from sqlalchemy import select
+
+    from app.models.task import Task
+
+    if not pinned_tasks:
+        return pinned_tasks
+
+    entity_ids: list[_UUID] = []
+    for pt in pinned_tasks:
+        raw = str(pt.get("id") or "").strip()
+        if raw:
+            try:
+                entity_ids.append(_UUID(raw))
+            except Exception:
+                pass
+    if not entity_ids:
+        return pinned_tasks
+
+    # Fetch tasks (covers finance + engineering)
+    task_result = await db.execute(
+        select(Task).where(
+            Task.id.in_(entity_ids),
+            Task.business_profile_id == business_profile_id,
+            Task.deleted_at.is_(None),
+        )
+    )
+    tasks_by_id = {task.id: task for task in task_result.scalars().all()}
+
+    # Fetch growth entities if domain is growth
+    signals_by_id: Dict[Any, Any] = {}
+    leads_by_id: Dict[Any, Any] = {}
+    if domain in ("growth_ops", "growth"):
+        try:
+            from app.models.growth import DemandSignal, GrowthLead
+
+            sig_result = await db.execute(
+                select(DemandSignal).where(
+                    DemandSignal.id.in_(entity_ids),
+                    DemandSignal.business_profile_id == business_profile_id,
+                )
+            )
+            signals_by_id = {s.id: s for s in sig_result.scalars().all()}
+
+            lead_result = await db.execute(
+                select(GrowthLead).where(
+                    GrowthLead.id.in_(entity_ids),
+                    GrowthLead.business_profile_id == business_profile_id,
+                )
+            )
+            leads_by_id = {lead.id: lead for lead in lead_result.scalars().all()}
+        except Exception:
+            pass
+
+    return hydrate_pinned_tasks(
+        pinned_tasks,
+        tasks_by_id,
+        signals_by_id=signals_by_id,
+        leads_by_id=leads_by_id,
+    )
 
 
 def _status_key(status: str) -> str:

@@ -12,6 +12,7 @@ Provides endpoints for:
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import inspect
 import logging
@@ -2067,44 +2068,130 @@ async def execute_platform_search_request(
             continue
 
         if platform == "reddit":
+            from app.services.reddit_json_search import (
+                extract_reddit_source_id_from_url,
+                reddit_multi_source_search,
+            )
+
             subreddits = [str(item).strip() for item in (request.subreddits or []) if str(item).strip()]
-            target_subreddits = subreddits[:3] or ["all"]
-            for subreddit in target_subreddits:
-                await _emit_progress(
-                    {
-                        "phase": "running",
-                        "platform": platform,
-                        "keyword": keyword,
-                        "subreddit": subreddit,
-                        "status_text": f'Scanning r/{subreddit} for "{keyword}" ({lookback_label})',
-                    }
-                )
-                prompt = loader.get_prompt(
-                    "reddit",
-                    "signal_search",
-                    subreddit=subreddit,
-                    keyword=keyword,
-                    lookback_reddit=reddit_time,
-                    lookback_label=lookback_label,
-                )
-                if not prompt:
+
+            # Auto-expand subreddits via reddit_graph if fewer than 5 provided
+            if len(subreddits) < 5:
+                try:
+                    from app.services.reddit_graph import get_reddit_graph
+                    graph = await get_reddit_graph()
+                    suggestions = graph.suggest_for_topic(
+                        keywords, existing_subreddits=subreddits, max_results=5,
+                    )
+                    existing_lower = {s.lower() for s in subreddits}
+                    for suggestion in suggestions:
+                        name = str(suggestion.get("name", "")).strip()
+                        if name and name.lower() not in existing_lower:
+                            subreddits.append(name)
+                            existing_lower.add(name.lower())
+                except Exception:
+                    pass
+
+            target_subreddits = subreddits[:10] or ["all"]
+
+            await _emit_progress(
+                {
+                    "phase": "running",
+                    "platform": platform,
+                    "keyword": keyword,
+                    "status_text": f'Searching {len(target_subreddits)} subreddit(s) for "{keyword}" ({lookback_label})',
+                }
+            )
+
+            # Build parallel search coroutines: JSON API per subreddit + Exa
+            async def _reddit_json_one(sub: str) -> List[dict]:
+                try:
+                    return await reddit_multi_source_search(
+                        sub, keyword, sort="new", time_filter=reddit_time,
+                    )
+                except Exception as exc:
+                    logger.error("Reddit JSON search failed for r/%s: %s", sub, exc)
+                    return []
+
+            async def _reddit_exa() -> List[dict]:
+                try:
+                    exa_rows = await search_exa(
+                        query=keyword,
+                        include_domains=["reddit.com"],
+                        num_results=min(max_results, 15),
+                        search_type="auto",
+                    )
+                    payloads = exa_results_to_signal_payloads(exa_rows, source="reddit", query=keyword)
+                    # Fix source_id to match Reddit post IDs for proper dedup
+                    for payload in payloads:
+                        url = payload.get("source_url") or ""
+                        extracted = extract_reddit_source_id_from_url(url)
+                        if extracted:
+                            payload["source_id"] = extracted
+                    return payloads
+                except Exception as exc:
+                    logger.error("Exa Reddit search failed: %s", exc)
+                    return []
+
+            search_coros = [_reddit_json_one(sub) for sub in target_subreddits]
+            search_coros.append(_reddit_exa())
+
+            all_results = await asyncio.gather(*search_coros, return_exceptions=True)
+
+            # Merge + dedup by source_id
+            seen_ids: set[str] = set()
+            merged_signals: List[dict] = []
+            for result_batch in all_results:
+                if isinstance(result_batch, BaseException):
+                    logger.error("Reddit search coroutine failed: %s", result_batch)
                     continue
-                result = await execute_growth_browser_task(
-                    prompt=prompt.prompt,
-                    task_name=prompt.name,
-                    platform="reddit",
-                    use_auth=False,
-                )
-                parsed_result = parse_browser_result(result)
-                raw_results.append(parsed_result)
+                for signal in result_batch:
+                    sid = signal.get("source_id")
+                    if sid and sid in seen_ids:
+                        continue
+                    if sid:
+                        seen_ids.add(sid)
+                    merged_signals.append(signal)
+
+            if merged_signals:
+                raw_results.append({"signals": merged_signals})
                 await _emit_progress(
                     {
                         "phase": "partial_result",
                         "platform": platform,
                         "keyword": keyword,
-                        "subreddit": subreddit,
-                        "result_count": _raw_signal_count(parsed_result),
-                        "status_text": f'Finished r/{subreddit} sweep for "{keyword}"',
+                        "result_count": len(merged_signals),
+                        "status_text": f'Collected {len(merged_signals)} Reddit signal(s) for "{keyword}"',
+                    }
+                )
+            else:
+                # Fallback: browser-use when all API sources returned nothing
+                for subreddit in target_subreddits[:3]:
+                    prompt = loader.get_prompt(
+                        "reddit",
+                        "signal_search",
+                        subreddit=subreddit,
+                        keyword=keyword,
+                        lookback_reddit=reddit_time,
+                        lookback_label=lookback_label,
+                    )
+                    if not prompt:
+                        continue
+                    result = await execute_growth_browser_task(
+                        prompt=prompt.prompt,
+                        task_name=prompt.name,
+                        platform="reddit",
+                        use_auth=False,
+                    )
+                    parsed_result = parse_browser_result(result)
+                    raw_results.append(parsed_result)
+                await _emit_progress(
+                    {
+                        "phase": "partial_result",
+                        "platform": platform,
+                        "keyword": keyword,
+                        "result_count": sum(_raw_signal_count(r) for r in raw_results),
+                        "status_text": f'Browser fallback finished for "{keyword}"',
                     }
                 )
             continue
@@ -2232,16 +2319,54 @@ async def execute_platform_search_request(
 
     async def _store_results(session: AsyncSession) -> List[DemandSignal]:
         stored_signals: List[DemandSignal] = []
+        seen_source_ids: set[str] = set()
         for parsed in raw_results:
             if isinstance(parsed, dict) and "error" in parsed:
                 continue
             for signal_data in _extract_signal_entries(parsed)[:max_results]:
                 try:
+                    source_id = signal_data.get("source_id")
+                    signal_source = signal_data.get("source") or platform
+
+                    # In-batch dedup
+                    if source_id and source_id in seen_source_ids:
+                        continue
+
+                    # DB-level dedup (matches parse_and_store_signals in growth_worker.py)
+                    if source_id and business_profile_id:
+                        existing = await session.execute(
+                            select(DemandSignal).where(
+                                DemandSignal.business_profile_id == business_profile_id,
+                                DemandSignal.source_id == source_id,
+                                DemandSignal.source == signal_source,
+                            )
+                        )
+                        if existing.scalar_one_or_none():
+                            if source_id:
+                                seen_source_ids.add(source_id)
+                            continue
+
+                    if source_id:
+                        seen_source_ids.add(source_id)
+
+                    # Normalize comments
+                    raw_comments = signal_data.get("comments", [])
+                    structured_comments = []
+                    if isinstance(raw_comments, list):
+                        for c in raw_comments:
+                            if isinstance(c, dict) and c.get("text"):
+                                structured_comments.append({
+                                    "author": c.get("author", "anonymous"),
+                                    "text": c["text"],
+                                    "score": c.get("score"),
+                                    "posted_ago": c.get("posted_ago"),
+                                })
+
                     signal = DemandSignal(
                         business_profile_id=business_profile_id,
-                        source=signal_data.get("source") or platform,
+                        source=signal_source,
                         source_url=signal_data.get("source_url"),
-                        source_id=signal_data.get("source_id"),
+                        source_id=source_id,
                         title=signal_data.get("title"),
                         content=signal_data.get("content"),
                         author=signal_data.get("author"),
@@ -2249,6 +2374,7 @@ async def execute_platform_search_request(
                         author_title=signal_data.get("author_title"),
                         author_company=signal_data.get("author_company"),
                         author_bio=signal_data.get("author_bio"),
+                        comments=structured_comments or None,
                         pain_points=signal_data.get("pain_points", []),
                         buying_triggers=signal_data.get("buying_triggers", []),
                         sentiment=signal_data.get("sentiment"),

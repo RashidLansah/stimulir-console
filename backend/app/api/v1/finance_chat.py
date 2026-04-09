@@ -60,6 +60,7 @@ from app.services.context_studio_artifacts import (
     build_grid_artifact_authoring_contract,
     extract_artifacts_from_text as shared_extract_artifacts_from_text,
     extract_pinned_tasks_from_messages,
+    hydrate_pinned_tasks_from_db,
     looks_like_html_style_fragment,
     normalize_markdown_artifact_content,
     serialize_artifact_block as shared_serialize_artifact_block,
@@ -3858,6 +3859,7 @@ async def finance_chat_completion(
     )
     prompt = _build_prompt_from_messages(request.messages)
     pinned_tasks = extract_pinned_tasks_from_messages(request.messages)
+    pinned_tasks = await hydrate_pinned_tasks_from_db(db, pinned_tasks, scope.business_profile_id, domain=str(ctx.get("domain") or "finance_ops"))
     ctx_for_policy = _context_with_task_ids_from_pins(ctx, pinned_tasks)
     require_artifact = _artifact_required(ctx_for_policy, last_user_message)
     preferred_artifact_type = _preferred_artifact_type(ctx_for_policy, last_user_message)
@@ -4269,6 +4271,8 @@ async def finance_chat_stream(
 
     last_user_message = user_messages[-1].content
     pinned_tasks = extract_pinned_tasks_from_messages(request.messages)
+    domain_tag = str(ctx.get("domain") or "finance_ops").strip()
+    pinned_tasks = await hydrate_pinned_tasks_from_db(db, pinned_tasks, scope.business_profile_id, domain=domain_tag)
     ctx_for_policy = _context_with_task_ids_from_pins(ctx, pinned_tasks)
     require_artifact = _artifact_required(ctx_for_policy, last_user_message)
     preferred_artifact_type = _preferred_artifact_type(ctx_for_policy, last_user_message)
@@ -4622,6 +4626,19 @@ async def finance_chat_stream_vercel_debug(
     last_user_message = user_messages[-1].content
     prompt = _build_prompt_from_messages(request.messages)
     pinned_tasks = extract_pinned_tasks_from_messages(request.messages)
+    scope = await resolve_authorized_business_scope(
+        db=db,
+        current_user=current_user,
+        body_context=request.context,
+        required=True,
+        context="finance_chat_stream_vercel_debug",
+    )
+    pinned_tasks = await hydrate_pinned_tasks_from_db(
+        db,
+        pinned_tasks,
+        scope.business_profile_id,
+        domain=str((request.context or {}).get("domain") or "finance_ops"),
+    )
     ctx_for_policy = _context_with_task_ids_from_pins(request.context, pinned_tasks)
     require_artifact = _artifact_required(ctx_for_policy, last_user_message)
     preferred_artifact_type = _preferred_artifact_type(ctx_for_policy, last_user_message)
@@ -4646,13 +4663,6 @@ async def finance_chat_stream_vercel_debug(
         return StreamingResponse(unavailable_stream(), media_type="text/event-stream", headers=sse_headers)
 
     llm = get_growth_llm()
-    scope = await resolve_authorized_business_scope(
-        db=db,
-        current_user=current_user,
-        body_context=request.context,
-        required=True,
-        context="finance_chat_stream_vercel_debug",
-    )
     adaptive_context = dict(ctx_for_policy or {})
     if last_user_message:
         adaptive_context.setdefault("selection_query", last_user_message)
@@ -4784,6 +4794,7 @@ async def finance_chat_prompt_debug(
         raise HTTPException(status_code=400, detail="No user message provided")
     last_user_message = user_messages[-1].content
     pinned_tasks = extract_pinned_tasks_from_messages(request.messages)
+    pinned_tasks = await hydrate_pinned_tasks_from_db(db, pinned_tasks, scope.business_profile_id, domain=str((request.context or {}).get("domain") or "finance_ops"))
     ctx_for_policy = _context_with_task_ids_from_pins(request.context, pinned_tasks)
     require_artifact = _artifact_required(ctx_for_policy, last_user_message)
     preferred_artifact_type = _preferred_artifact_type(ctx_for_policy, last_user_message)

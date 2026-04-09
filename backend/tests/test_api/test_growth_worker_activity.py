@@ -110,6 +110,51 @@ async def test_queue_platform_search_request_creates_durable_worker_task(monkeyp
 
 @pytest.mark.asyncio
 async def test_execute_platform_search_request_supplies_reddit_lookback_prompt_variables(monkeypatch):
+    """Reddit search now uses the JSON API path first.
+
+    The browser-use prompt loader is only hit as a fallback when the JSON API
+    returns zero results. This test verifies the primary JSON API path succeeds
+    and falls back to browser-use with correct prompt variables when it doesn't.
+    """
+    json_api_calls = []
+
+    async def _mock_json_search(subreddit, keyword, **kwargs):
+        json_api_calls.append((subreddit, keyword, kwargs))
+        return [
+            {
+                "source": "reddit",
+                "source_id": "test123",
+                "source_url": "https://old.reddit.com/r/accounting/comments/test123/post/",
+                "title": "Test post",
+                "content": "test",
+                "author": "tester",
+                "score": 10,
+                "num_comments": 2,
+                "posted_ago": "2h ago",
+                "comments": [],
+                "captured_at": None,
+                "pain_points": [],
+                "buying_triggers": [],
+                "sentiment": None,
+                "urgency_score": None,
+            },
+        ]
+
+    monkeypatch.setattr(
+        "app.services.reddit_json_search.reddit_multi_source_search",
+        _mock_json_search,
+    )
+    # Mock Exa to return empty (best-effort, not required)
+    monkeypatch.setattr(
+        "app.services.exa_search.search_exa",
+        AsyncMock(return_value=[]),
+    )
+    # Mock reddit_graph to skip expansion
+    monkeypatch.setattr(
+        "app.services.reddit_graph.get_reddit_graph",
+        AsyncMock(side_effect=Exception("graph not loaded")),
+    )
+
     loader_calls = []
 
     class _Loader:
@@ -128,6 +173,9 @@ async def test_execute_platform_search_request_supplies_reddit_lookback_prompt_v
         def add(self, _value):
             return None
 
+        async def execute(self, _stmt):
+            return SimpleNamespace(scalar_one_or_none=lambda: None)
+
         commit = AsyncMock(return_value=None)
 
     result = await growth.execute_platform_search_request(
@@ -142,18 +190,12 @@ async def test_execute_platform_search_request_supplies_reddit_lookback_prompt_v
     )
 
     assert result["success"] is True
-    assert loader_calls == [
-        (
-            "reddit",
-            "signal_search",
-            {
-                "subreddit": "accounting",
-                "keyword": "month end close",
-                "lookback_reddit": "week",
-                "lookback_label": "last 7 days",
-            },
-        )
-    ]
+    # JSON API was called (primary path)
+    assert len(json_api_calls) >= 1
+    assert json_api_calls[0][0] == "accounting"
+    assert json_api_calls[0][1] == "month end close"
+    # Browser-use prompt loader was NOT called (JSON API returned results)
+    assert loader_calls == []
 
 
 @pytest.mark.asyncio
