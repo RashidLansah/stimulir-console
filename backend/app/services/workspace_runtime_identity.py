@@ -69,6 +69,7 @@ _REVIEW_PATTERNS = (
 _IMPLEMENTATION_PATTERNS = (
     re.compile(r"\b(implement|build|add|wire|integrate|patch|fix)\b", re.IGNORECASE),
     re.compile(r"\b(create|update)\b.*\b(component|hook|service|endpoint|route|test)\b", re.IGNORECASE),
+    re.compile(r"\b(start|continue)\b.*\b(cod(?:e|ing)|implement(?:ing)?|building)\b", re.IGNORECASE),
 )
 
 _ROOT_CAUSE_PATTERNS = (
@@ -187,21 +188,45 @@ def infer_engineering_coding_intent(user_message: str) -> CodingIntent:
     text = str(user_message or "").strip()
     if not text:
         return "repo_orientation"
-    if any(pattern.search(text) for pattern in _GIT_DELIVERY_PATTERNS):
+    has_git_delivery = any(pattern.search(text) for pattern in _GIT_DELIVERY_PATTERNS)
+    has_test_verify = any(pattern.search(text) for pattern in _TEST_VERIFY_PATTERNS)
+    has_refactor = any(pattern.search(text) for pattern in _REFACTOR_PATTERNS)
+    has_implementation = any(pattern.search(text) for pattern in _IMPLEMENTATION_PATTERNS)
+    has_review = any(pattern.search(text) for pattern in _REVIEW_PATTERNS)
+    has_repo_orientation = any(pattern.search(text) for pattern in _REPO_ORIENTATION_PATTERNS)
+    has_root_cause = any(pattern.search(text) for pattern in _ROOT_CAUSE_PATTERNS)
+    has_connector = any(pattern.search(text) for pattern in _CONNECTOR_PATTERNS)
+    has_file_hint = bool(_FILE_PATH_HINT_PATTERN.search(text))
+
+    if has_git_delivery:
+        if has_implementation or has_file_hint:
+            return "implementation"
+        if has_test_verify:
+            return "test_and_verify"
+        if has_refactor:
+            return "refactor"
+        if has_review:
+            return "review_and_diff"
+        if has_repo_orientation:
+            return "repo_orientation"
+        if has_root_cause:
+            return "root_cause_analysis"
+        if has_connector:
+            return "connector_use"
         return "git_delivery"
-    if any(pattern.search(text) for pattern in _TEST_VERIFY_PATTERNS):
+    if has_test_verify:
         return "test_and_verify"
-    if any(pattern.search(text) for pattern in _REFACTOR_PATTERNS):
+    if has_refactor:
         return "refactor"
-    if any(pattern.search(text) for pattern in _IMPLEMENTATION_PATTERNS):
+    if has_implementation:
         return "implementation"
-    if any(pattern.search(text) for pattern in _REVIEW_PATTERNS):
+    if has_review:
         return "review_and_diff"
-    if any(pattern.search(text) for pattern in _REPO_ORIENTATION_PATTERNS):
+    if has_repo_orientation:
         return "repo_orientation"
-    if any(pattern.search(text) for pattern in _ROOT_CAUSE_PATTERNS):
+    if has_root_cause:
         return "root_cause_analysis"
-    if any(pattern.search(text) for pattern in _CONNECTOR_PATTERNS):
+    if has_connector:
         return "connector_use"
     return "root_cause_analysis"
 

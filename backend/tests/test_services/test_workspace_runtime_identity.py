@@ -52,7 +52,17 @@ def test_workspace_mode_resolution_and_coding_intent_inference():
         infer_engineering_coding_intent(
             "Open the Linear task STM-12, implement it in README.md only, show me the diff, commit only the README change, and open a draft PR."
         )
-        == "git_delivery"
+        == "implementation"
+    )
+    assert (
+        infer_engineering_coding_intent(
+            "Can you work on ticket [SBCCI] FE-1: Frontend Setup, let start coding and commit to the branch as required, then create a draft PR"
+        )
+        == "implementation"
+    )
+    assert (
+        infer_engineering_coding_intent("Run the relevant tests, then commit and open a PR.")
+        == "test_and_verify"
     )
     assert infer_engineering_coding_intent("Commit the PR please.") == "git_delivery"
 
