@@ -200,7 +200,7 @@ variable "doccli_worker_image" {
 
 variable "mailcli_api_image" {
   type    = string
-  default = "ghcr.io/tosi-n/mailcli:v0.1.12"
+  default = "ghcr.io/tosi-n/mailcli:v0.1.13"
 }
 
 variable "quickbooks_env" {
