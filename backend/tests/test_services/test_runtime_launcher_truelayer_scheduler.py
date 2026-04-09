@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import sys
+import types
 
 import pytest
 
@@ -19,6 +21,12 @@ def _disable_unrelated_scheduler_tasks(monkeypatch) -> None:
     monkeypatch.setattr("app.services.runtime_launcher.settings.OPS_OUTBOX_DISPATCHER_ENABLED", False, raising=False)
 
 
+def _inject_scheduler_module(monkeypatch, module_name: str, run_loop) -> None:
+    module = types.ModuleType(module_name)
+    module.run_loop = run_loop
+    monkeypatch.setitem(sys.modules, module_name, module)
+
+
 @pytest.mark.asyncio
 async def test_start_runtime_tasks_starts_truelayer_scheduler(monkeypatch):
     started = asyncio.Event()
@@ -34,7 +42,7 @@ async def test_start_runtime_tasks_starts_truelayer_scheduler(monkeypatch):
 
     _disable_unrelated_scheduler_tasks(monkeypatch)
     monkeypatch.setattr("app.services.runtime_launcher.settings.TRUELAYER_SYNC_SCHEDULER_ENABLED", True, raising=False)
-    monkeypatch.setattr("app.services.truelayer_sync_scheduler.run_loop", _fake_run_loop)
+    _inject_scheduler_module(monkeypatch, "app.services.truelayer_sync_scheduler", _fake_run_loop)
 
     tasks = await start_runtime_tasks("scheduler")
     try:
@@ -61,7 +69,7 @@ async def test_start_runtime_tasks_starts_truelayer_consent_scheduler(monkeypatc
 
     _disable_unrelated_scheduler_tasks(monkeypatch)
     monkeypatch.setattr("app.services.runtime_launcher.settings.TRUELAYER_CONSENT_REMINDER_ENABLED", True, raising=False)
-    monkeypatch.setattr("app.services.truelayer_consent_scheduler.run_loop", _fake_run_loop)
+    _inject_scheduler_module(monkeypatch, "app.services.truelayer_consent_scheduler", _fake_run_loop)
 
     tasks = await start_runtime_tasks("scheduler")
     try:
@@ -88,7 +96,7 @@ async def test_start_runtime_tasks_starts_plaid_scheduler(monkeypatch):
 
     _disable_unrelated_scheduler_tasks(monkeypatch)
     monkeypatch.setattr("app.services.runtime_launcher.settings.PLAID_SYNC_SCHEDULER_ENABLED", True, raising=False)
-    monkeypatch.setattr("app.services.plaid_sync_scheduler.run_loop", _fake_run_loop)
+    _inject_scheduler_module(monkeypatch, "app.services.plaid_sync_scheduler", _fake_run_loop)
 
     tasks = await start_runtime_tasks("scheduler")
     try:
