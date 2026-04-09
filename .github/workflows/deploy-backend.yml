@@ -203,6 +203,17 @@ jobs:
               >/dev/null 2>&1
           }
 
+          delete_existing_image_tag() {
+            local service_name="$1"
+            if ! image_tag_exists "$service_name"; then
+              return 0
+            fi
+            aws ecr batch-delete-image \
+              --repository-name "$REPO_PREFIX/$service_name" \
+              --image-ids imageTag="$IMAGE_TAG" \
+              >/dev/null
+          }
+
           build_and_push_one() {
             local service_name="$1"
             local context_path="$2"
@@ -279,12 +290,12 @@ jobs:
           # Code Runtime is published from the standalone repo. Mirror the released GHCR image
           # into env-specific ECR so ECS can keep using the single immutable `image_tag`.
           if image_tag_exists "stimulir-code-runtime"; then
-            echo "Skipping $REGISTRY/$REPO_PREFIX/stimulir-code-runtime:$IMAGE_TAG because immutable tag already exists"
-          else
-            docker pull --platform linux/amd64 "$CODE_RUNTIME_SOURCE_IMAGE"
-            docker tag "$CODE_RUNTIME_SOURCE_IMAGE" "$REGISTRY/$REPO_PREFIX/stimulir-code-runtime:$IMAGE_TAG"
-            docker push "$REGISTRY/$REPO_PREFIX/stimulir-code-runtime:$IMAGE_TAG"
+            echo "Refreshing $REGISTRY/$REPO_PREFIX/stimulir-code-runtime:$IMAGE_TAG to match $CODE_RUNTIME_SOURCE_IMAGE"
+            delete_existing_image_tag "stimulir-code-runtime"
           fi
+          docker pull --platform linux/amd64 "$CODE_RUNTIME_SOURCE_IMAGE"
+          docker tag "$CODE_RUNTIME_SOURCE_IMAGE" "$REGISTRY/$REPO_PREFIX/stimulir-code-runtime:$IMAGE_TAG"
+          docker push "$REGISTRY/$REPO_PREFIX/stimulir-code-runtime:$IMAGE_TAG"
 
           # Browser service: execution engine now uses only the consolidated agent browser image.
           build_and_push_one "stimulir-agent-browser-service" docker/browser-service docker/browser-service/Dockerfile
