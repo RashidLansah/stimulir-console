@@ -800,6 +800,72 @@ async def test_handle_ui_event_persists_ext_app_draft_state():
 
 
 @pytest.mark.asyncio
+async def test_confirm_capability_merges_confirmation_card_draft_values(monkeypatch):
+    invocation_id = uuid4()
+    captured: dict[str, object] = {}
+    invocation = SimpleNamespace(
+        id=invocation_id,
+        capability_key="send_via_email",
+        status="pending_confirmation",
+        scope={"businessProfileId": str(uuid4()), "opsDomain": "growth_ops", "mode": "chat"},
+        args={
+            "to_email": "arthur@sortedtech.io",
+            "subject": "Original subject",
+            "body": "Original body",
+        },
+        ui_state={
+            "ext_apps": {
+                f"confirm:{invocation_id}": {
+                    "values": {
+                        "to_email": "edited@example.com",
+                        "bcc": "audit@example.com",
+                        "subject": "Edited subject",
+                    }
+                }
+            }
+        },
+        result={
+            "success": False,
+            "cards": [
+                {
+                    "cardId": f"confirm:{invocation_id}",
+                    "type": "pending_confirmation",
+                    "status": "pending",
+                    "title": "Confirm send",
+                    "payload": {"invocationId": str(invocation_id)},
+                }
+            ],
+        },
+        step_number=0,
+        confirmed_at=None,
+        completed_at=None,
+        error=None,
+    )
+    db = AsyncMock()
+    db.execute.return_value = _ScalarOneResult(invocation)
+
+    async def _fake_send_handler(**kwargs):
+        captured["args"] = kwargs["args"]
+        return {"success": True, "data": {"to": kwargs["args"].get("to_email")}}
+
+    monkeypatch.setitem(cg.CAPABILITY_HANDLERS, "send_via_email", _fake_send_handler)
+
+    _, result = await cg.confirm_capability(
+        db=db,
+        request=SimpleNamespace(headers={}),
+        current_user={"id": str(uuid4()), "email": "tester@example.com"},
+        invocation_id=invocation_id,
+        authorized_scope=SimpleNamespace(business_profile_id=uuid4()),
+    )
+
+    assert captured["args"]["to_email"] == "edited@example.com"
+    assert captured["args"]["bcc"] == "audit@example.com"
+    assert captured["args"]["subject"] == "Edited subject"
+    assert captured["args"]["draftValues"]["to_email"] == "edited@example.com"
+    assert result["data"]["to"] == "edited@example.com"
+
+
+@pytest.mark.asyncio
 async def test_handle_ui_event_retry_reconciles_engineering_connect_card(monkeypatch):
     invocation_id = uuid4()
     business_profile_id = uuid4()

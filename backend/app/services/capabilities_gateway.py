@@ -7792,6 +7792,30 @@ async def confirm_capability(
         raise HTTPException(status_code=404, detail="Capability invocation not found")
     if invocation.status != "pending_confirmation":
         raise HTTPException(status_code=409, detail="Capability invocation is not awaiting confirmation")
+
+    confirmed_args = dict(invocation.args or {})
+    ui_state = dict(invocation.ui_state or {})
+    ext_apps = dict(ui_state.get("ext_apps") or {}) if isinstance(ui_state.get("ext_apps"), dict) else {}
+    result_cards = list((invocation.result or {}).get("cards") or []) if isinstance(invocation.result, dict) else []
+    draft_values: dict[str, Any] = {}
+    tracked_card_ids = [
+        str(card.get("cardId") or "").strip()
+        for card in result_cards
+        if isinstance(card, dict) and str(card.get("cardId") or "").strip()
+    ]
+    if not tracked_card_ids:
+        tracked_card_ids = [f"confirm:{invocation.id}"]
+    for tracked_card_id in tracked_card_ids:
+        ext_app_state = dict(ext_apps.get(tracked_card_id) or {})
+        if isinstance(ext_app_state.get("values"), dict):
+            draft_values.update(ext_app_state.get("values") or {})
+    if draft_values:
+        confirmed_args.update(draft_values)
+        confirmed_args["draftValues"] = {
+            **dict(confirmed_args.get("draftValues") or {}),
+            **draft_values,
+        }
+
     # Track chain step progression
     invocation.step_number = (invocation.step_number or 0) + 1
     return await execute_capability(
@@ -7800,7 +7824,7 @@ async def confirm_capability(
         current_user=current_user,
         key=invocation.capability_key,
         scope=invocation.scope or {},
-        args=invocation.args or {},
+        args=confirmed_args,
         authorized_scope=authorized_scope,
         confirmed=True,
         existing_invocation=invocation,
