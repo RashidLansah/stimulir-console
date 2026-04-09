@@ -839,6 +839,7 @@ class WorkspaceToolRuntimeOrchestrator:
             business_profile_id=business_profile_id,
             provider="github_mcp",
             current_user=current_user,
+            repo_full_name=f"{owner}/{name}",
         )
         if config_row is None:
             return None

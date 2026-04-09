@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from typing import Any
 from uuid import UUID
 
@@ -22,6 +23,7 @@ from app.services.capabilities_gateway import (
 )
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 
 def _require_internal_runtime_key(request: Request) -> None:
@@ -106,6 +108,7 @@ async def _resolve_runtime_github_context(
         business_profile_id=business_uuid,
         provider="github_mcp",
         current_user=current_user,
+        repo_full_name=repo_full_name,
     )
     if config_row is None:
         raise HTTPException(status_code=404, detail="GitHub integration not connected for this workspace")
@@ -125,14 +128,57 @@ async def _resolve_runtime_github_context(
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 
     default_branch = "main"
+    canonical_repo_full_name = repo_target["full_name"]
     if isinstance(repo_payload, dict):
         default_branch = str(repo_payload.get("default_branch") or "").strip() or "main"
+        canonical_repo_full_name = str(repo_payload.get("full_name") or "").strip() or canonical_repo_full_name
 
     return {
         "token": token,
-        "repo_full_name": repo_target["full_name"],
+        "repo_full_name": canonical_repo_full_name,
         "default_branch": default_branch,
     }
+
+
+async def _find_runtime_github_pr_by_head(
+    *,
+    token: str,
+    owner: str,
+    repo: str,
+    head_branch: str,
+    head_owner: str | None = None,
+    base_branch: str | None = None,
+) -> dict[str, Any] | None:
+    params: dict[str, Any] = {
+        "state": "open",
+        "head": f"{str(head_owner or owner).strip() or owner}:{head_branch}",
+    }
+    if str(base_branch or "").strip():
+        params["base"] = str(base_branch).strip()
+
+    pulls = await _github_api_request(
+        token=token,
+        method="GET",
+        path=f"/repos/{owner}/{repo}/pulls",
+        params=params,
+    )
+    if not isinstance(pulls, list):
+        return None
+
+    normalized_head = str(head_branch or "").strip()
+    normalized_base = str(base_branch or "").strip()
+    for pull in pulls:
+        if not isinstance(pull, dict):
+            continue
+        head = pull.get("head") if isinstance(pull.get("head"), dict) else {}
+        base = pull.get("base") if isinstance(pull.get("base"), dict) else {}
+        if str(head.get("ref") or "").strip() != normalized_head:
+            continue
+        if normalized_base and str(base.get("ref") or "").strip() != normalized_base:
+            continue
+        return pull
+
+    return None
 
 
 async def _resolve_runtime_growth_scope(
@@ -230,9 +276,17 @@ async def create_github_draft_pr(
     if head_branch == base_branch:
         raise HTTPException(status_code=422, detail="head_branch must differ from base_branch")
 
+    token = str(context["token"])
+    pr: dict[str, Any] | None = None
+    create_error: CapabilityExecutionError | None = None
+
+    verify_owner = owner
+    verify_repo = repo
+    verify_head_owner = owner
+
     try:
-        pr = await _github_api_request(
-            token=str(context["token"]),
+        created_pr = await _github_api_request(
+            token=token,
             method="POST",
             path=f"/repos/{owner}/{repo}/pulls",
             json_body={
@@ -243,16 +297,78 @@ async def create_github_draft_pr(
                 "draft": True,
             },
         )
+        if isinstance(created_pr, dict):
+            pr = created_pr
+            base_payload = created_pr.get("base") if isinstance(created_pr.get("base"), dict) else {}
+            base_repo_payload = base_payload.get("repo") if isinstance(base_payload.get("repo"), dict) else {}
+            base_full_name = str(base_repo_payload.get("full_name") or "").strip()
+            if "/" in base_full_name:
+                verify_owner, verify_repo = base_full_name.split("/", 1)
+
+            head_payload = created_pr.get("head") if isinstance(created_pr.get("head"), dict) else {}
+            head_user_payload = head_payload.get("user") if isinstance(head_payload.get("user"), dict) else {}
+            verify_head_owner = str(head_user_payload.get("login") or "").strip() or verify_owner
     except CapabilityExecutionError as exc:
+        create_error = exc
+
+    try:
+        verified_pr = await _find_runtime_github_pr_by_head(
+            token=token,
+            owner=verify_owner,
+            repo=verify_repo,
+            head_branch=head_branch,
+            head_owner=verify_head_owner,
+            base_branch=base_branch,
+        )
+    except CapabilityExecutionError as exc:
+        if create_error is not None:
+            raise HTTPException(status_code=create_error.status_code, detail=create_error.message) from create_error
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+    if verified_pr is None and create_error is not None:
+        raise HTTPException(status_code=create_error.status_code, detail=create_error.message) from create_error
+
+    if verified_pr is None:
+        logger.error(
+            "coding-runtime github draft-pr was not observable after create repo=%s head=%s base=%s create_payload=%s",
+            context["repo_full_name"],
+            head_branch,
+            base_branch,
+            pr,
+        )
+        raise HTTPException(status_code=502, detail="GitHub did not report a persisted draft PR for this branch")
+
+    pr = verified_pr
+
+    if not isinstance(pr, dict):
+        logger.error(
+            "coding-runtime github draft-pr returned non-dict payload repo=%s head=%s base=%s payload_type=%s",
+            context["repo_full_name"],
+            head_branch,
+            base_branch,
+            type(pr).__name__,
+        )
+        raise HTTPException(status_code=502, detail="GitHub API returned an invalid draft PR response")
+
+    pr_number = int(pr.get("number") or 0)
+    pr_url = str(pr.get("html_url") or "").strip() or None
+    if pr_number <= 0 or not pr_url:
+        logger.error(
+            "coding-runtime github draft-pr missing required fields repo=%s head=%s base=%s payload=%s",
+            context["repo_full_name"],
+            head_branch,
+            base_branch,
+            pr,
+        )
+        raise HTTPException(status_code=502, detail="GitHub API returned an incomplete draft PR response")
 
     return {
         "repo_full_name": context["repo_full_name"],
         "head_branch": head_branch,
         "base_branch": base_branch,
-        "number": int((pr or {}).get("number") or 0),
-        "url": str((pr or {}).get("html_url") or "").strip() or None,
-        "title": str((pr or {}).get("title") or payload.title).strip(),
+        "number": pr_number,
+        "url": pr_url,
+        "title": str(pr.get("title") or payload.title).strip(),
         "draft": True,
     }
 

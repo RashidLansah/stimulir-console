@@ -189,6 +189,7 @@ docker-compose.override.yml
 .playwright-cli/
 .clawd-todos.json
 .code-runtime-todos.json
+.stimulir/
 
 # ===============================
 # Terraform

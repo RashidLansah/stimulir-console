@@ -761,6 +761,54 @@ def test_tool_mail_artifact_send_returns_not_connected_error_code(monkeypatch):
     app.dependency_overrides.clear()
 
 
+def test_tool_mail_artifact_send_returns_reauth_required_for_insufficient_gmail_scope(monkeypatch):
+    from app.api.v1 import tool_mail
+
+    monkeypatch.setattr(tool_mail, "resolve_authorized_business_scope", AsyncMock(return_value=_scope_for_test()))
+    monkeypatch.setattr(
+        tool_mail,
+        "is_business_ai_feature_accessible",
+        AsyncMock(return_value=True),
+    )
+
+    async def _fake_mailcli_post(path: str, *, json_body: dict[str, Any], params: dict[str, Any] | None = None):
+        raise tool_mail.HTTPException(
+            status_code=502,
+            detail="gmail send failed: {'code': 403, 'message': 'Request had insufficient authentication scopes.'}",
+        )
+
+    monkeypatch.setattr(tool_mail, "_mailcli_post", _fake_mailcli_post)
+
+    async def _fake_db():
+        yield object()
+
+    app = FastAPI()
+    app.dependency_overrides[deps.get_current_user] = _fake_user
+    app.dependency_overrides[tool_mail.get_db] = _fake_db
+    app.include_router(tool_mail.router, prefix="/api/v1/tool-mail")
+
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/v1/tool-mail/artifacts/send",
+            headers={"Authorization": "Bearer test"},
+            json={
+                "business_profile_id": "11111111-1111-1111-1111-111111111111",
+                "to_email": "recipient@example.com",
+                "subject": "Artifact",
+                "artifact_title": "Daily summary",
+                "artifact_type": "text/markdown",
+                "artifact_content": "# Heading\nBody",
+            },
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["success"] is False
+        assert body["error_code"] == "mail_provider_reauth_required"
+        assert "Reconnect Gmail" in body["error"]
+
+    app.dependency_overrides.clear()
+
+
 def test_tool_mail_artifact_send_forbidden_when_feature_disabled(monkeypatch):
     from app.api.v1 import tool_mail
 

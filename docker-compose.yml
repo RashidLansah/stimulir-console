@@ -286,7 +286,7 @@ services:
       - STIMULIR_BACKEND_INTERNAL_BASE_URL=http://backend:8000
       - STIMULIR_BACKEND_INTERNAL_API_KEY=${CODE_RUNTIME_API_KEY:-code-runtime-dev-token}
     volumes:
-      - ./:/workspace
+      - ./.stimulir/runtime-workspace:/workspace
     ports:
       - "2468:2468"
     networks:

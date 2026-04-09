@@ -102,6 +102,18 @@ def _mailcli_error_detail(exc: httpx.HTTPStatusError) -> str:
     return str(exc)
 
 
+def _mail_send_requires_reauth(detail: str) -> bool:
+    normalized = str(detail or "").strip().lower()
+    if not normalized:
+        return False
+    return (
+        "insufficient authentication scopes" in normalized
+        or "request had insufficient authentication scopes" in normalized
+        or ("gmail send failed" in normalized and "403" in normalized)
+        or ("mail.send" in normalized and "insufficient" in normalized)
+    )
+
+
 def _artifact_to_text(
     artifact_type: str,
     artifact_content: str,
@@ -507,6 +519,8 @@ async def send_artifact_email(
         error_code = None
         if "no connected mail provider" in detail_lower:
             error_code = "mail_provider_not_connected"
+        elif _mail_send_requires_reauth(detail):
+            error_code = "mail_provider_reauth_required"
         elif "invalid recipient email" in detail_lower:
             error_code = "invalid_recipient_email"
         logger.warning("Artifact email send failed via mailcli: %s", detail)
@@ -514,7 +528,11 @@ async def send_artifact_email(
             success=False,
             provider="mailcli",
             error_code=error_code,
-            error=detail,
+            error=(
+                "Connected Gmail needs reauthorization with send permission. Reconnect Gmail in Integrations and try again."
+                if error_code == "mail_provider_reauth_required"
+                else detail
+            ),
         )
 
     return ArtifactEmailSendOut(

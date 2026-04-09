@@ -48,6 +48,25 @@ class _ModelDumpResponse:
         return self._payload
 
 
+class _ScalarOneResult:
+    def __init__(self, value):
+        self._value = value
+
+    def scalar_one_or_none(self):
+        return self._value
+
+
+class _ScalarsResult:
+    def __init__(self, values):
+        self._values = values
+
+    def scalars(self):
+        return self
+
+    def all(self):
+        return list(self._values)
+
+
 def _make_task() -> Task:
     task = Task(
         id=uuid4(),
@@ -99,6 +118,132 @@ def _make_growth_signal() -> DemandSignal:
     signal.created_at = datetime.utcnow()
     signal.updated_at = datetime.utcnow()
     return signal
+
+
+@pytest.mark.asyncio
+async def test_get_engineering_integration_config_falls_back_to_repo_mapped_tenant_github_row():
+    business_profile_id = uuid4()
+    acting_user_id = uuid4()
+    target_row = SimpleNamespace(
+        owner_user_id=uuid4(),
+        config={"repos": [{"owner": "tosi-n", "name": "smart-form"}]},
+    )
+    unrelated_row = SimpleNamespace(
+        owner_user_id=uuid4(),
+        config={"repos": [{"owner": "other", "name": "repo"}]},
+    )
+    db = AsyncMock()
+    db.execute.side_effect = [
+        _ScalarOneResult(None),
+        _ScalarsResult([unrelated_row, target_row]),
+    ]
+
+    row = await cg._get_engineering_integration_config(
+        db=db,
+        business_profile_id=business_profile_id,
+        provider="github_mcp",
+        current_user={"id": str(acting_user_id)},
+        repo_full_name="tosi-n/smart-form",
+    )
+
+    assert row is target_row
+
+
+@pytest.mark.asyncio
+async def test_get_engineering_integration_config_prefers_current_user_repo_capable_github_row():
+    business_profile_id = uuid4()
+    acting_user_id = uuid4()
+    owner_row = SimpleNamespace(
+        owner_user_id=acting_user_id,
+        config={"repos": [{"owner": "tosi-n", "name": "smart-form"}]},
+    )
+    db = AsyncMock()
+    db.execute.side_effect = [
+        _ScalarOneResult(owner_row),
+    ]
+
+    row = await cg._get_engineering_integration_config(
+        db=db,
+        business_profile_id=business_profile_id,
+        provider="github_mcp",
+        current_user={"id": str(acting_user_id)},
+        repo_full_name="tosi-n/smart-form",
+    )
+
+    assert row is owner_row
+
+
+@pytest.mark.asyncio
+async def test_get_engineering_integration_config_skips_current_user_github_row_when_repo_mapping_differs():
+    business_profile_id = uuid4()
+    acting_user_id = uuid4()
+    owner_row = SimpleNamespace(
+        owner_user_id=acting_user_id,
+        config={"repos": [{"owner": "other", "name": "repo"}]},
+    )
+    target_row = SimpleNamespace(
+        owner_user_id=uuid4(),
+        config={"repos": [{"owner": "tosi-n", "name": "smart-form"}]},
+    )
+    db = AsyncMock()
+    db.execute.side_effect = [
+        _ScalarOneResult(owner_row),
+        _ScalarsResult([target_row, owner_row]),
+    ]
+
+    row = await cg._get_engineering_integration_config(
+        db=db,
+        business_profile_id=business_profile_id,
+        provider="github_mcp",
+        current_user={"id": str(acting_user_id)},
+        repo_full_name="tosi-n/smart-form",
+    )
+
+    assert row is target_row
+
+
+@pytest.mark.asyncio
+async def test_github_api_request_enables_follow_redirects(monkeypatch):
+    captured: dict[str, object] = {}
+
+    class _FakeResponse:
+        status_code = 200
+
+        def json(self):
+            return {"number": 42, "html_url": "https://github.com/acme/backend/pull/42"}
+
+    class _FakeAsyncClient:
+        def __init__(self, *, timeout, follow_redirects):
+            captured["timeout"] = timeout
+            captured["follow_redirects"] = follow_redirects
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def request(self, *, method, url, headers, params=None, json=None):
+            captured["method"] = method
+            captured["url"] = url
+            captured["headers"] = headers
+            captured["params"] = params
+            captured["json"] = json
+            return _FakeResponse()
+
+    monkeypatch.setattr(cg.httpx, "AsyncClient", _FakeAsyncClient)
+
+    payload = await cg._github_api_request(
+        token="gh-token",
+        method="POST",
+        path="/repos/acme/backend/pulls",
+        json_body={"title": "Test PR"},
+    )
+
+    assert captured["follow_redirects"] is True
+    assert captured["method"] == "POST"
+    assert captured["url"] == "https://api.github.com/repos/acme/backend/pulls"
+    assert payload["number"] == 42
 
 
 @pytest.mark.asyncio
@@ -1019,3 +1164,45 @@ async def test_handle_connect_integration_supports_engineering_provider(monkeypa
     assert result["cards"][0]["type"] == "integration_connect"
     assert result["cards"][0]["title"] == "Connect GitHub"
     oauth_start.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_handle_send_via_email_requests_reconnect_for_insufficient_gmail_scope(monkeypatch):
+    invocation = SimpleNamespace(id=uuid4())
+
+    monkeypatch.setattr(
+        "app.api.v1.tool_mail._mailcli_get",
+        AsyncMock(return_value={"status": "connected"}),
+    )
+    monkeypatch.setattr(
+        "app.api.v1.tool_mail._normalize_mail_status",
+        lambda raw: str(raw or "").strip().lower(),
+    )
+
+    async def _raise_scope_error(*args, **kwargs):
+        raise Exception("502: gmail send failed: {'code': 403, 'message': 'Request had insufficient authentication scopes.'}")
+
+    monkeypatch.setattr(
+        "app.api.v1.tool_mail._mailcli_post",
+        _raise_scope_error,
+    )
+
+    result = await cg._handle_send_via_email(
+        db=AsyncMock(),
+        request=SimpleNamespace(headers={}),
+        current_user={"id": str(uuid4())},
+        scope={},
+        args={
+            "to_email": "recipient@example.com",
+            "subject": "Intro",
+            "body": "Hello there",
+            "sender_identity": "gmail",
+        },
+        authorized_scope=SimpleNamespace(business_profile_id=uuid4()),
+        invocation=invocation,
+    )
+
+    assert result["success"] is False
+    assert "Reconnect Gmail" in result["error"]
+    assert result["cards"][0]["title"] == "Email not sent — reconnect Gmail"
+    assert result["cards"][0]["payload"]["needsMailReconnect"] is True

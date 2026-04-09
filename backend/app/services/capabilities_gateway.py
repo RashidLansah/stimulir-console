@@ -3210,6 +3210,7 @@ async def _get_engineering_integration_config(
     business_profile_id: UUID,
     provider: str,
     current_user: dict[str, Any],
+    repo_full_name: str | None = None,
 ) -> EngineeringIntegrationConfig | None:
     base_stmt = (
         select(EngineeringIntegrationConfig)
@@ -3221,17 +3222,41 @@ async def _get_engineering_integration_config(
         .order_by(desc(EngineeringIntegrationConfig.updated_at))
     )
 
+    normalized_provider = _normalize_engineering_provider(provider) or str(provider or "").strip().lower()
+    target_repo_full_name = str(repo_full_name or "").strip().lower()
+
+    def _github_repo_match_rank(config_row: EngineeringIntegrationConfig) -> int:
+        if normalized_provider != "github_mcp" or not target_repo_full_name:
+            return 0
+        config = config_row.config if isinstance(config_row.config, dict) else {}
+        configured_repos = _configured_github_repos(config)
+        if not configured_repos:
+            # Unscoped GitHub integrations can service any repo the token can access.
+            return 1
+        target_name = target_repo_full_name.split("/", 1)[-1]
+        if any(repo["full_name"].lower() == target_repo_full_name for repo in configured_repos):
+            return 3
+        if any(repo["name"].lower() == target_name for repo in configured_repos):
+            return 2
+        return 0
+
     current_user_id = _current_user_uuid(current_user)
     if current_user_id is not None:
         owner_result = await db.execute(
             base_stmt.where(EngineeringIntegrationConfig.owner_user_id == current_user_id).limit(1)
         )
         owner_row = owner_result.scalar_one_or_none()
-        if owner_row is not None:
+        if owner_row is not None and (
+            normalized_provider != "github_mcp" or not target_repo_full_name or _github_repo_match_rank(owner_row) > 0
+        ):
             return owner_row
 
     any_result = await db.execute(base_stmt)
     rows = any_result.scalars().all()
+    if normalized_provider == "github_mcp" and target_repo_full_name:
+        matching_rows = [row for row in rows if _github_repo_match_rank(row) > 0]
+        if matching_rows:
+            return matching_rows[0]
     if _current_user_is_superadmin(current_user) and rows:
         return rows[0]
     if len(rows) == 1:
@@ -3437,7 +3462,7 @@ async def _github_api_request(
         "User-Agent": "stimulir-console",
     }
     url = f"https://api.github.com{path}"
-    async with httpx.AsyncClient(timeout=20.0) as client:
+    async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
         response = await client.request(method=method.upper(), url=url, headers=headers, params=params, json=json_body)
 
     if response.status_code >= 400:
@@ -7268,6 +7293,18 @@ def _parse_email_list(raw: str) -> list[str]:
     return [p.strip() for p in parts if p.strip() and _email_re.match(p.strip())]
 
 
+def _mail_send_requires_reauth(error_text: str) -> bool:
+    normalized = str(error_text or "").strip().lower()
+    if not normalized:
+        return False
+    return (
+        "insufficient authentication scopes" in normalized
+        or "request had insufficient authentication scopes" in normalized
+        or ("gmail send failed" in normalized and "403" in normalized)
+        or ("mail.send" in normalized and "insufficient" in normalized)
+    )
+
+
 async def _handle_send_via_email(
     *,
     db: AsyncSession,
@@ -7384,17 +7421,40 @@ async def _handle_send_via_email(
         error_str = str(exc)[:200]
         inv_id = str(invocation.id) if invocation else ""
         is_no_provider = "no connected mail provider" in error_str.lower() or "404" in error_str
+        is_scope_error = _mail_send_requires_reauth(error_str)
         return {
             "success": False,
-            "error": "No connected email provider. Connect Gmail in Integrations to send emails." if is_no_provider else f"Failed to send email: {error_str}",
+            "error": (
+                "No connected email provider. Connect Gmail in Integrations to send emails."
+                if is_no_provider
+                else "Connected Gmail needs reauthorization with send permission. Reconnect Gmail in Integrations and try again."
+                if is_scope_error
+                else f"Failed to send email: {error_str}"
+            ),
             "cards": [{
                 "invocationId": inv_id,
                 "cardId": f"email-error:{inv_id}",
                 "type": "sync_status",
                 "status": "failed",
-                "title": "Email not sent — no mail provider connected" if is_no_provider else "Email failed",
-                "subtitle": "Connect Gmail in Settings > Integrations to enable email sending" if is_no_provider else error_str[:80],
-                "payload": {"error": error_str, "needsMailConnect": is_no_provider},
+                "title": (
+                    "Email not sent — no mail provider connected"
+                    if is_no_provider
+                    else "Email not sent — reconnect Gmail"
+                    if is_scope_error
+                    else "Email failed"
+                ),
+                "subtitle": (
+                    "Connect Gmail in Settings > Integrations to enable email sending"
+                    if is_no_provider
+                    else "Reconnect Gmail in Settings > Integrations to grant send permission"
+                    if is_scope_error
+                    else error_str[:80]
+                ),
+                "payload": {
+                    "error": error_str,
+                    "needsMailConnect": is_no_provider,
+                    "needsMailReconnect": is_scope_error,
+                },
             }],
         }
 
