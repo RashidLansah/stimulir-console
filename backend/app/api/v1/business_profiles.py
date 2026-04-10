@@ -32,6 +32,7 @@ from app.services.adaptive_execution_lineage import (
     BusinessAdaptiveExecutionLineageOut,
     build_business_adaptive_execution_lineage,
 )
+from app.services.credit_meter import check_credits_access
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -961,7 +962,27 @@ async def get_business_profile_adaptive_execution_lineage(
 ):
     """Return per-business adaptive memory lineage for members of the profile."""
     profile, _role = await _get_member_profile_or_403(profile_id, current_user, db)
-    _ = profile
+    customer_data = {
+        "name": str(getattr(profile, "name", "") or "").strip(),
+        "email": str(current_user.get("email") or "").strip(),
+    }
+    try:
+        allowed, reason = await check_credits_access(
+            customer_id=str(profile_id),
+            required_balance=1,
+            customer_data=customer_data,
+        )
+    except AutumnError as exc:
+        if is_autumn_not_configured_error(exc) and str(getattr(settings, "ENVIRONMENT", "development")).strip().lower() != "production":
+            allowed, reason = True, None
+        else:
+            detail: dict[str, object] = {"message": "Failed to validate billing access for adaptive memory"}
+            if exc.details is not None:
+                detail["provider_error"] = exc.details
+            raise HTTPException(status_code=exc.status_code or 502, detail=detail)
+    if not allowed:
+        raise HTTPException(status_code=403, detail=reason or "Billing limit reached for this plan")
+
     return await build_business_adaptive_execution_lineage(db, profile_id)
 
 

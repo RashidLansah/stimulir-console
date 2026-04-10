@@ -42,6 +42,7 @@ export interface OpsEmptyStatePrompt {
   label: string;
   prompt: string;
   variant?: 'default' | 'accent';
+  action_type?: 'prefill_prompt' | 'open_business_profile_confirm' | 'open_first_task_launcher';
 }
 
 export interface OpsBootstrapResponse {

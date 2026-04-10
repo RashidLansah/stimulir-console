@@ -776,6 +776,19 @@ CAPABILITY_REGISTRY: dict[str, CapabilityDefinition] = {
         ),
         output_schema=_object_schema({"businessProfile": {"type": "object"}}, required=("businessProfile",)),
     ),
+    "get_business_profile_confirmation_card": CapabilityDefinition(
+        key="get_business_profile_confirmation_card",
+        kind="query",
+        title="Open business profile confirmation",
+        description="Return an editable onboarding card for confirming the current business profile.",
+        domains=("finance_ops", "growth_ops", "engineering_ops"),
+        mutates=False,
+        requires_confirmation=False,
+        audit_level="standard",
+        ext_app_supported=True,
+        input_schema=_object_schema({"profileId": {"type": "string"}}),
+        output_schema=_object_schema({"businessProfile": {"type": "object"}}),
+    ),
     "select_plan": CapabilityDefinition(
         key="select_plan",
         kind="action",
@@ -2526,6 +2539,88 @@ def _plan_card(
     }
 
 
+def _business_profile_confirm_card(
+    *,
+    invocation_id: UUID,
+    profile_id: str | None,
+    name: str,
+    industry: str | None,
+    metadata: dict[str, Any] | None,
+    completed: bool,
+) -> dict[str, Any]:
+    profile_metadata = dict(metadata or {})
+    normalized_industry = str(industry or "").strip()
+    card_id_suffix = str(profile_id or invocation_id)
+    form_fields = [
+        {
+            "id": "name",
+            "type": "text",
+            "label": "Business name",
+            "placeholder": "Acme Corporation",
+            "required": True,
+            "value": str(name or "").strip(),
+        },
+        {
+            "id": "industry",
+            "type": "text",
+            "label": "Industry",
+            "placeholder": "SaaS",
+            "value": normalized_industry,
+        },
+    ]
+    return {
+        "cardId": f"business-profile:{card_id_suffix}",
+        "type": "business_profile_confirm",
+        "status": "complete" if completed else "active",
+        "title": "Business profile ready" if completed else "Confirm business profile",
+        "subtitle": "Onboarding mini-app",
+        "description": (
+            "Your business profile is confirmed."
+            if completed
+            else "We drafted this from signup details. Edit it here before you continue."
+        ),
+        "payload": {
+            "profileId": profile_id,
+            "name": str(name or "").strip(),
+            "industry": normalized_industry,
+            "metadata": profile_metadata,
+            "draftValues": {
+                "name": str(name or "").strip(),
+                "industry": normalized_industry,
+            },
+        },
+        "sections": [
+            {
+                "id": "profile-form",
+                "title": "Review details",
+                "description": "Update the draft name or industry before saving.",
+                "kind": "form",
+                "fields": form_fields,
+            }
+        ]
+        if not completed
+        else [
+            {
+                "id": "profile-summary",
+                "title": "Business profile",
+                "kind": "summary",
+                "items": [
+                    {"label": "Name", "value": str(name or "").strip() or "Business profile"},
+                    {"label": "Industry", "value": normalized_industry or "Not set"},
+                    {"label": "Status", "value": "Confirmed", "tone": "success"},
+                ],
+            }
+        ],
+        "actions": (
+            [{"id": "save_profile", "label": "Save profile", "kind": "primary", "eventType": "submit"}]
+            if not completed
+            else []
+        ),
+        "resumeToken": str(profile_id or invocation_id),
+        "requiresConfirmation": False,
+    }
+
+
 def _onboarding_goal_card(*, goal: str, invocation_id: UUID) -> dict[str, Any]:
     labels = {
         "chase_invoices": "Chase invoices / AP",
@@ -2557,9 +2652,9 @@ def _first_task_launcher_card(*, goal: str | None, suggestions: list[dict[str, s
         "cardId": f"first-task:{goal or 'default'}:{invocation_id}",
         "type": "first_task_launcher",
         "status": "active",
-        "title": "Get your first result",
+        "title": "Choose your first task",
         "subtitle": "Activation mini-app",
-        "description": "Pick one of these to get value in under two minutes.",
+        "description": "Pick the fastest thing Stimulir can do for you in under two minutes.",
         "payload": {"goal": goal, "suggestions": suggestions},
         "sections": [],
         "actions": [],
@@ -5198,21 +5293,92 @@ async def _handle_create_business_profile(
         current_user=current_user,
     )
     profile_dict = profile.model_dump(by_alias=True) if hasattr(profile, "model_dump") else dict(profile)
+    profile_metadata = profile_dict.get("metadata") if isinstance(profile_dict.get("metadata"), dict) else {}
+    include_card = bool(args.get("returnCard"))
+    return {
+        "success": True,
+        "data": {"businessProfile": profile_dict},
+        "cards": (
+            [
+                _business_profile_confirm_card(
+                    invocation_id=UUID(str(args.get("returnCardInvocationId") or uuid4())),
+                    profile_id=str(profile_dict.get("id") or "").strip() or None,
+                    name=str(profile_dict.get("name") or "").strip(),
+                    industry=str(profile_dict.get("industry") or "").strip() or None,
+                    metadata=profile_metadata,
+                    completed=True,
+                )
+            ]
+            if include_card
+            else [
+                {
+                    "cardId": f"business-profile:{profile_dict.get('id')}",
+                    "type": "business_profile_confirm",
+                    "status": "complete",
+                    "title": "Business profile created",
+                    "payload": profile_dict,
+                    "resumeToken": profile_dict.get("id"),
+                    "requiresConfirmation": False,
+                }
+            ]
+        ),
+        "uiActions": [_refresh("business_profiles", "setup"), _toast("success", "Draft business profile created.")],
+    }
+
+
+async def _handle_get_business_profile_confirmation_card(
+    *,
+    db: AsyncSession,
+    args: dict[str, Any],
+    current_user: dict[str, Any],
+    scope: dict[str, Any],
+    invocation: CapabilityInvocation,
+    **_: Any,
+) -> dict[str, Any]:
+    target_profile_id = str(args.get("profileId") or scope.get("businessProfileId") or "").strip()
+
+    if target_profile_id:
+        profile = await business_profiles_api.get_business_profile(
+            profile_id=target_profile_id,
+            db=db,
+            current_user=current_user,
+        )
+        if hasattr(profile, "model_dump"):
+            try:
+                profile_dict = profile.model_dump(by_alias=True)
+            except TypeError:
+                profile_dict = profile.model_dump()
+        else:
+            profile_dict = dict(profile)
+    else:
+        profile_dict = {
+            "id": None,
+            "name": "",
+            "industry": None,
+            "metadata": {
+                "setup_draft": True,
+                "onboarding_status": "draft",
+            },
+        }
+
+    profile_metadata = profile_dict.get("metadata") if isinstance(profile_dict.get("metadata"), dict) else {}
+    completed = not (
+        profile_metadata.get("setup_draft") is True
+        or str(profile_metadata.get("onboarding_status") or "").strip().lower() == "draft"
+    )
     return {
         "success": True,
         "data": {"businessProfile": profile_dict},
         "cards": [
-            {
-                "cardId": f"business-profile:{profile_dict.get('id')}",
-                "type": "business_profile_confirm",
-                "status": "complete",
-                "title": "Business profile created",
-                "payload": profile_dict,
-                "resumeToken": profile_dict.get("id"),
-                "requiresConfirmation": False,
-            }
+            _business_profile_confirm_card(
+                invocation_id=invocation.id,
+                profile_id=str(profile_dict.get("id") or "").strip() or None,
+                name=str(profile_dict.get("name") or "").strip(),
+                industry=str(profile_dict.get("industry") or "").strip() or None,
+                metadata=profile_metadata,
+                completed=completed,
+            )
         ],
-        "uiActions": [_refresh("business_profiles", "setup"), _toast("success", "Draft business profile created.")],
     }
 
 
@@ -5246,9 +5412,25 @@ async def _handle_update_business_profile(
         current_user=current_user,
     )
     profile_dict = profile.model_dump(by_alias=True) if hasattr(profile, "model_dump") else dict(profile)
+    profile_metadata = profile_dict.get("metadata") if isinstance(profile_dict.get("metadata"), dict) else {}
+    include_card = bool(args.get("returnCard"))
     return {
         "success": True,
         "data": {"businessProfile": profile_dict},
+        "cards": (
+            [
+                _business_profile_confirm_card(
+                    invocation_id=UUID(str(args.get("returnCardInvocationId") or uuid4())),
+                    profile_id=str(profile_dict.get("id") or "").strip() or None,
+                    name=str(profile_dict.get("name") or "").strip(),
+                    industry=str(profile_dict.get("industry") or "").strip() or None,
+                    metadata=profile_metadata,
+                    completed=True,
+                )
+            ]
+            if include_card
+            else []
+        ),
         "uiActions": [_refresh("business_profiles", "setup"), _toast("success", "Business profile updated.")],
     }
 
@@ -7518,6 +7700,7 @@ CAPABILITY_HANDLERS: dict[str, CapabilityHandler] = {
     "connect_mail_oauth": _handle_connect_mail_oauth,
     "disconnect_mail_oauth": _handle_disconnect_mail_oauth,
     "create_business_profile": _handle_create_business_profile,
+    "get_business_profile_confirmation_card": _handle_get_business_profile_confirmation_card,
     "update_business_profile": _handle_update_business_profile,
     "select_plan": _handle_select_plan,
     "cancel_plan": _handle_cancel_plan,

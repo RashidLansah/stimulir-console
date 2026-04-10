@@ -28,6 +28,7 @@ from app.services import durable_sessions as ds
 from app.services.continuation import build_continuation_context
 from app.services.audit_mode import infer_task_audit_domain, resolve_audit_mode_for_new_task
 from app.services.autumn import AutumnError, autumn_service
+from app.services.autumn_customer_provisioning import ensure_customer_default_plan
 from app.services.confidence_scale import normalize_confidence_to_percent
 from app.api.v1.business_profiles import _resolve_current_user_id
 from app.services.posthog_client import get_posthog_client, identify_context, new_context
@@ -591,20 +592,32 @@ async def create_task(
     business_profile_id = payload.get("business_profile_id")
     if business_profile_id:
         customer_id = str(business_profile_id)
+        check_payload = {
+            "customer_id": customer_id,
+            "feature_id": "tasks_per_agent",
+            "required_balance": 1,
+        }
         try:
-            check_data = await autumn_service.check_feature(
-                {
-                    "customer_id": customer_id,
-                    "feature_id": "tasks_per_agent",
-                    "required_balance": 1,
-                }
-            )
+            check_data = await autumn_service.check_feature(check_payload)
         except AutumnError as exc:
-            _raise_autumn_http_error(exc)
+            if exc.status_code != 404:
+                _raise_autumn_http_error(exc)
+            check_data = {}
 
         if not _check_allowed(check_data):
-            message = str(check_data.get("message") or "Task limit reached for this billing plan")
-            raise HTTPException(status_code=403, detail=message)
+            try:
+                await ensure_customer_default_plan(
+                    customer_id=customer_id,
+                    customer_name=None,
+                    customer_email=None,
+                )
+                check_data = await autumn_service.check_feature(check_payload)
+            except AutumnError as exc:
+                _raise_autumn_http_error(exc)
+
+            if not _check_allowed(check_data):
+                message = str(check_data.get("message") or "Task limit reached for this billing plan")
+                raise HTTPException(status_code=403, detail=message)
 
     if business_profile_id:
         domain = infer_task_audit_domain(payload.get("task_type"), payload.get("extracted_data"))

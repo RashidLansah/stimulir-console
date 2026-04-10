@@ -976,8 +976,8 @@ export function SetupFlowCards({
           </StepShell>
 
           <StepShell
-            title="Try your first task"
-            description="Click one of these to get a result in under two minutes."
+            title="Choose your first task"
+            description="Pick the first task you want Stimulir to run in under two minutes."
             icon={<Sparkles className="h-5 w-5" />}
             status={goalSelected && providerConnections.length > 0 ? 'in_progress' : 'pending'}
             optional

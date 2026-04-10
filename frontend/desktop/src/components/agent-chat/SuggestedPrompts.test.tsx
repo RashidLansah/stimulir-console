@@ -32,6 +32,8 @@ describe('SuggestedPrompts', () => {
     expect(screen.getAllByTestId('suggested-prompts-row').map((row) => row.childElementCount)).toEqual([4, 3]);
 
     fireEvent.click(screen.getByText('Missing receipts'));
-    expect(onSelectPrompt).toHaveBeenCalledWith('Prompt 5');
+    expect(onSelectPrompt).toHaveBeenCalledWith(
+      expect.objectContaining({ key: 'five', label: 'Missing receipts', prompt: 'Prompt 5' })
+    );
   });
 });

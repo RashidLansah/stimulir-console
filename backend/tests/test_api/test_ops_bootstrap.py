@@ -148,3 +148,30 @@ def test_build_empty_state_prompts_disambiguates_finance_chase_examples():
     assert "Bank reconciliation" in labels
     assert prompts_by_label["Unpaid invoices"] == "Which customer invoices are still unpaid, and which ones should I chase first?"
     assert prompts_by_label["Missing receipts"] == "Which business expenses are still missing receipts or invoices, and who do I need to chase?"
+
+
+def test_build_empty_state_prompts_for_draft_profile_returns_structured_onboarding_actions():
+    profile_id = uuid4()
+
+    prompts = ops._build_empty_state_prompts(
+        ops_domain="finance",
+        profiles=[
+            {
+                "id": str(profile_id),
+                "metadata": {"setup_draft": True, "onboarding_status": "draft"},
+                "integrations": [],
+            }
+        ],
+        active_profile_id=profile_id,
+    )
+
+    assert [prompt.label for prompt in prompts] == [
+        "Confirm business profile",
+        "Connect first integration",
+        "Choose first task",
+    ]
+    assert [prompt.action_type for prompt in prompts] == [
+        "open_business_profile_confirm",
+        "prefill_prompt",
+        "open_first_task_launcher",
+    ]

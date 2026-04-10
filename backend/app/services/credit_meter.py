@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Mapping, TypeVar
 
 from app.services.autumn import AutumnError, autumn_service
+from app.services.autumn_customer_provisioning import ensure_customer_default_plan
 
 logger = logging.getLogger(__name__)
 
@@ -294,10 +295,29 @@ async def check_credits_access(
     if customer_data:
         payload["customer_data"] = dict(customer_data)
 
-    check_data = await autumn_service.check_feature(payload)
+    retry_after_bootstrap = False
+    try:
+        check_data = await autumn_service.check_feature(payload)
+    except AutumnError as exc:
+        if exc.status_code != 404:
+            raise
+        retry_after_bootstrap = True
+        check_data = {}
+
     allowed = check_data.get("allowed")
     if isinstance(allowed, bool) and allowed:
         return True, None
+
+    if retry_after_bootstrap or not isinstance(allowed, bool) or allowed is False:
+        await ensure_customer_default_plan(
+            customer_id=customer_id,
+            customer_name=(customer_data or {}).get("name"),
+            customer_email=(customer_data or {}).get("email"),
+        )
+        check_data = await autumn_service.check_feature(payload)
+        allowed = check_data.get("allowed")
+        if isinstance(allowed, bool) and allowed:
+            return True, None
 
     reason = str(
         check_data.get("message")

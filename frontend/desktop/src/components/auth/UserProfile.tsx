@@ -12,11 +12,19 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { cn } from '@/lib/utils';
 import { readOverlayState, writeOverlayState } from '@/lib/ui/popover-continuity';
 import type { DesktopHeaderDensity } from '@/lib/hooks/useDesktopHeaderLayout';
+import {
+  getActiveImpersonationSession,
+  IMPERSONATION_CHANGE_EVENT,
+  type ImpersonationSession,
+} from '@/lib/auth/impersonation';
 
 export function UserProfile({ density = 'roomy' }: { density?: DesktopHeaderDensity }) {
   const { user, signOut } = useAuth();
   const [isOpen, setIsOpen] = useState(false);
   const [avatarError, setAvatarError] = useState(false);
+  const [impersonation, setImpersonation] = useState<ImpersonationSession | null>(() =>
+    getActiveImpersonationSession(String((user as any)?.id || '').trim() || null)
+  );
   const dropdownRef = useRef<HTMLDivElement>(null);
   const hasRestoredContinuityRef = useRef(false);
   const navigate = useNavigate();
@@ -58,12 +66,28 @@ export function UserProfile({ density = 'roomy' }: { density?: DesktopHeaderDens
     setAvatarError(false);
   }, [avatarUrl]);
 
+  useEffect(() => {
+    const syncImpersonation = () => {
+      setImpersonation(getActiveImpersonationSession(String((user as any)?.id || '').trim() || null));
+    };
+    syncImpersonation();
+    window.addEventListener('storage', syncImpersonation);
+    window.addEventListener(IMPERSONATION_CHANGE_EVENT, syncImpersonation as EventListener);
+    return () => {
+      window.removeEventListener('storage', syncImpersonation);
+      window.removeEventListener(IMPERSONATION_CHANGE_EVENT, syncImpersonation as EventListener);
+    };
+  }, [user]);
+
   const handleSignOut = async () => {
     await signOut();
     navigate('/login');
   };
 
   if (!user) return null;
+
+  const displayedEmail = impersonation?.email || user.email || 'User';
+  const displayedAvatarUrl = impersonation ? null : avatarUrl;
 
   const getInitials = (email: string) => {
     return email.substring(0, 2).toUpperCase();
@@ -92,15 +116,15 @@ export function UserProfile({ density = 'roomy' }: { density?: DesktopHeaderDens
                 : 'h-8 w-8 text-sm'
           )}
         >
-          {avatarUrl && !avatarError ? (
+          {displayedAvatarUrl && !avatarError ? (
             <img
-              src={avatarUrl}
+              src={displayedAvatarUrl}
               alt="Avatar"
               className="w-full h-full rounded-full object-cover"
               onError={() => setAvatarError(true)}
             />
           ) : (
-            getInitials(user.email || 'User')
+            getInitials(displayedEmail)
           )}
         </div>
         <ChevronDown
@@ -123,14 +147,21 @@ export function UserProfile({ density = 'roomy' }: { density?: DesktopHeaderDens
           >
             <div className="p-4 border-b border-border bg-secondary/30">
               <div className="flex items-center gap-2">
-                <p className="font-medium text-foreground truncate">{user.email}</p>
+                <p className="font-medium text-foreground truncate">{displayedEmail}</p>
                 {(user as any).is_superadmin && (
                   <span className="px-1.5 py-0.5 bg-primary text-[10px] text-primary-foreground rounded-full font-bold uppercase">
                     Admin
                   </span>
                 )}
+                {impersonation && (
+                  <span className="px-1.5 py-0.5 bg-amber-100 text-[10px] text-amber-700 rounded-full font-bold uppercase">
+                    Viewing As
+                  </span>
+                )}
               </div>
-              <p className="text-xs text-muted-foreground mt-0.5">Plan & Credits</p>
+              <p className="text-xs text-muted-foreground mt-0.5">
+                {impersonation ? `Signed in as ${user.email}` : 'Plan & Credits'}
+              </p>
             </div>
 
             <div className="p-1">

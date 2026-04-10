@@ -26,6 +26,7 @@ from app.models.engineering_ops import (
 from app.models.task import BusinessProfile, Task
 from app.models.user import ProfileMember, User
 from app.services.autumn import AutumnError
+from app.services.autumn_customer_provisioning import is_autumn_not_configured_error
 from app.services.credit_meter import (
     build_customer_data_from_user,
     calculate_agent_run_credits,
@@ -3237,12 +3238,26 @@ class WorkspaceToolRuntimeOrchestrator:
                     yield self._sse({"type": "done"})
                     return
             except AutumnError as exc:
-                logger.warning(
-                    "Billing check failed; continuing without preflight enforcement customer_id=%s chat_session_id=%s: %s",
-                    customer_id,
-                    chat_session_id,
-                    exc.message,
-                )
+                if (
+                    is_autumn_not_configured_error(exc)
+                    and str(getattr(settings, "ENVIRONMENT", "development")).strip().lower() != "production"
+                ):
+                    logger.warning(
+                        "Billing is not configured; continuing without preflight enforcement customer_id=%s chat_session_id=%s: %s",
+                        customer_id,
+                        chat_session_id,
+                        exc.message,
+                    )
+                else:
+                    yield self._sse(
+                        {
+                            "type": "error",
+                            "error": exc.message or "Billing check failed before starting agent run",
+                            "error_code": "billing_unavailable",
+                        }
+                    )
+                    yield self._sse({"type": "done"})
+                    return
 
         run_started_at = time.monotonic()
         deterministic_tool_action_count = len(tool_intents)

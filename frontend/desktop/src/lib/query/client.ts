@@ -1,7 +1,7 @@
 import { QueryClient } from '@tanstack/react-query';
 import { createSyncStoragePersister } from '@tanstack/query-sync-storage-persister';
 
-const QUERY_CACHE_KEY = 'stimulir:rq-cache:v2';
+export const QUERY_CACHE_KEY = 'stimulir:rq-cache:v2';
 const QUERY_CACHE_MAX_AGE_MS = 15 * 60 * 1000;
 
 export const queryClient = new QueryClient({
@@ -40,3 +40,12 @@ export const queryPersistOptions = {
     },
   },
 };
+
+export function clearPersistedQueryCache(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.removeItem(QUERY_CACHE_KEY);
+  } catch {
+    // ignore
+  }
+}

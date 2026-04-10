@@ -1,8 +1,73 @@
+import { createElement } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { OPS_DOMAIN_CONTEXT_EVENT, publishOpsDomainContext } from '@/lib/business-context';
+import { render, screen, waitFor } from '@testing-library/react';
 
-describe('publishOpsDomainContext', () => {
+const refetchSpy = vi.hoisted(() => vi.fn(async () => ({
+  data: {
+    profiles: [{ id: 'bp-1', name: 'Better Company', industry: 'Salon' }],
+    empty_state_prompts: [],
+    active_profile_id: 'bp-1',
+  },
+})));
+
+const queryState = vi.hoisted(() => ({
+  data: {
+    profiles: [{ id: 'bp-1', name: 'Pribodunke Hair', industry: null }],
+    empty_state_prompts: [],
+    active_profile_id: 'bp-1',
+  },
+  isPending: false,
+  isFetching: false,
+  error: null,
+  refetch: refetchSpy,
+}));
+
+const useQueryMock = vi.hoisted(() => vi.fn(() => queryState));
+
+const setRuntimeBusinessProfileIdSpy = vi.hoisted(() => vi.fn());
+
+vi.mock('@tanstack/react-query', () => ({
+  useQuery: useQueryMock,
+}));
+
+vi.mock('./auth/auth-context', () => ({
+  useAuth: () => ({
+    user: { id: 'user-1', email: 'user@example.com' },
+    session: { access_token: 'token-1' },
+  }),
+}));
+
+vi.mock('./api/client', () => ({
+  setRuntimeBusinessProfileId: setRuntimeBusinessProfileIdSpy,
+}));
+
+vi.mock('./debug/load-trace', () => ({
+  traceLoad: vi.fn(),
+}));
+
+vi.mock('./ops/bootstrap-cache', () => ({
+  monthScopeKeyFromStorage: vi.fn(() => '2026-04'),
+  writeOpsBootstrapCaches: vi.fn(),
+}));
+
+import {
+  BusinessProvider,
+  CAPABILITY_REFRESH_EVENT,
+  OPS_DOMAIN_CONTEXT_EVENT,
+  publishOpsDomainContext,
+  useBusiness,
+} from '@/lib/business-context';
+
+function Probe() {
+  const { activeProfile } = useBusiness();
+  return createElement('div', null, activeProfile?.name || 'none');
+}
+
+describe('business context', () => {
   beforeEach(() => {
+    refetchSpy.mockClear();
+    useQueryMock.mockClear();
+    setRuntimeBusinessProfileIdSpy.mockClear();
     const store = new Map<string, string>();
     Object.defineProperty(window, 'localStorage', {
       configurable: true,
@@ -32,5 +97,29 @@ describe('publishOpsDomainContext', () => {
     expect(listener).toHaveBeenCalledTimes(1);
 
     window.removeEventListener(OPS_DOMAIN_CONTEXT_EVENT, listener);
+  });
+
+  it('refreshes active profile data when capability refresh targets business_profiles', async () => {
+    render(
+      createElement(BusinessProvider, null, createElement(Probe))
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('Pribodunke Hair')).toBeTruthy();
+    });
+
+    window.dispatchEvent(
+      new CustomEvent(CAPABILITY_REFRESH_EVENT, {
+        detail: { targets: ['business_profiles', 'setup'] },
+      })
+    );
+
+    await waitFor(() => {
+      expect(refetchSpy).toHaveBeenCalledTimes(1);
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('Better Company')).toBeTruthy();
+    });
   });
 });

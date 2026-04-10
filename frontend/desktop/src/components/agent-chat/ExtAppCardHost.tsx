@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import {
   BarChart3,
+  Building2,
   Check,
   CheckCircle2,
   CheckSquare,
@@ -42,6 +43,7 @@ import {
   readOAuthEvent,
   type OAuthEventPayload,
 } from '@/lib/integrations/oauth-events';
+import { CAPABILITY_REFRESH_EVENT } from '@/lib/business-context';
 
 function runtimeCardKey(card: RuntimeExtAppCard): string {
   return `${card.invocationId}:${card.cardId}`;
@@ -70,6 +72,7 @@ function statusBadgeClass(status: RuntimeExtAppCard['status']): string {
 
 function cardIcon(card: RuntimeExtAppCard) {
   if (card.type === 'pending_confirmation') return ShieldCheck;
+  if (card.type === 'business_profile_confirm') return Building2;
   if (card.type === 'integration_connect') return Link2;
   if (card.type === 'integration_disconnect') return ShieldCheck;
   if (card.type === 'onboarding_goal_select') return Sparkles;
@@ -106,6 +109,9 @@ function fallbackActions(card: RuntimeExtAppCard): ExtAppAction[] {
   if (Array.isArray(card.actions) && card.actions.length > 0) return card.actions;
   if (card.type === 'pending_confirmation') {
     return [{ id: 'confirm', label: 'Confirm', kind: 'primary', eventType: 'submit' }];
+  }
+  if (card.type === 'business_profile_confirm') {
+    return [{ id: 'save_profile', label: 'Save profile', kind: 'primary', eventType: 'submit' }];
   }
   if (card.type === 'integration_disconnect') {
     return [
@@ -658,8 +664,8 @@ function FirstTaskLauncherBody({ card, onSendPrompt }: { card: RuntimeExtAppCard
   return (
     <div className="space-y-3">
       <div className="rounded-xl border border-border bg-background p-3">
-        <div className="mb-1 text-sm font-semibold text-foreground">Do something now</div>
-        <p className="mb-3 text-xs text-muted-foreground">Pick the fastest path to first value.</p>
+        <div className="mb-1 text-sm font-semibold text-foreground">Choose your first task</div>
+        <p className="mb-3 text-xs text-muted-foreground">Pick the first thing you want Stimulir to do for you.</p>
         <div className="grid gap-2 md:grid-cols-3">
           {suggestions.map((item) => (
             <button
@@ -953,7 +959,7 @@ export function ExtAppCardHost({ cards, className, onSendPrompt }: { cards: Runt
       if (action.type === 'toast' && action.message) addToast(action.message, action.tone || 'info');
       if (action.type === 'navigate' && action.path) navigate(action.path);
       if (action.type === 'refresh' && Array.isArray(action.targets) && action.targets.length > 0) {
-        window.dispatchEvent(new CustomEvent('stimulir:capability-refresh', { detail: { targets: action.targets } }));
+        window.dispatchEvent(new CustomEvent(CAPABILITY_REFRESH_EVENT, { detail: { targets: action.targets } }));
       }
     }
   };
@@ -1109,6 +1115,34 @@ export function ExtAppCardHost({ cards, className, onSendPrompt }: { cards: Runt
     updateBusy(card, true);
     try {
       if (action.confirmText && !window.confirm(action.confirmText)) return;
+      if (card.type === 'business_profile_confirm' && action.eventType === 'submit') {
+        const draftValues = readDraftValues(card);
+        const profileId = String(card.payload?.profileId || card.payload?.id || card.scope.businessProfileId || '').trim();
+        const name = String(draftValues.name ?? card.payload?.name ?? '').trim();
+        const industry = String(draftValues.industry ?? card.payload?.industry ?? '').trim();
+        const metadata = {
+          ...(typeof card.payload?.metadata === 'object' && card.payload?.metadata ? (card.payload.metadata as Record<string, unknown>) : {}),
+          setup_draft: false,
+          onboarding_status: 'confirmed',
+        };
+        const capabilityKey = profileId ? 'update_business_profile' : 'create_business_profile';
+        const response = await capabilitiesApi.execute({
+          key: capabilityKey,
+          scope: card.scope,
+          args: {
+            ...(profileId ? { profileId } : {}),
+            name,
+            industry: industry || undefined,
+            metadata,
+            returnCard: true,
+            returnCardInvocationId: card.invocationId,
+          },
+          confirmed: true,
+        });
+        applyUiActions(response);
+        replaceFromResponse(card, response);
+        return;
+      }
       if ((card.type === 'pending_confirmation' || card.type === 'integration_disconnect' || card.requiresConfirmation) && action.eventType === 'submit') {
         const response = await capabilitiesApi.confirm({
           invocationId: card.invocationId,

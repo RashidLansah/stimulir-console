@@ -21,6 +21,7 @@ const ACTIVE_PROFILE_STORAGE_KEY = 'stimulir_active_profile_id';
 const BUSINESS_CONTEXT_CACHE_PREFIX = 'stimulir:business_context:v1:';
 const BOOTSTRAP_QUERY_STALE_MS = 5 * 60_000;
 export const OPS_DOMAIN_CONTEXT_EVENT = 'stimulir:ops-domain-context-change';
+export const CAPABILITY_REFRESH_EVENT = 'stimulir:capability-refresh';
 
 type CachedBusinessContext = {
   ts: number;
@@ -270,6 +271,20 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
       traceLoad('business.refresh.end', {});
     }
   }, [applyResolvedActiveProfile, bootstrapQuery, requestedProfileId, session?.access_token, user]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onCapabilityRefresh = (event: Event) => {
+      const detail = event instanceof CustomEvent ? event.detail : null;
+      const targets = Array.isArray(detail?.targets) ? detail.targets.map((item: unknown) => String(item || '').trim()) : [];
+      if (!targets.includes('business_profiles')) return;
+      void refreshProfiles();
+    };
+    window.addEventListener(CAPABILITY_REFRESH_EVENT, onCapabilityRefresh);
+    return () => {
+      window.removeEventListener(CAPABILITY_REFRESH_EVENT, onCapabilityRefresh);
+    };
+  }, [refreshProfiles]);
 
   useEffect(() => {
     if (!userId || !session?.access_token) return;

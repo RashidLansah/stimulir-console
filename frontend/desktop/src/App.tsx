@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Outlet, useLocation } from 'react-router-dom'
+import { Outlet, useLocation, useNavigate } from 'react-router-dom'
 import { ComputeStatusDot } from '@/components/settings/DesktopComputeToggle'
 import { useAuth } from '@/lib/auth/auth-context'
 import {
@@ -17,6 +17,7 @@ import { traceLoad } from '@/lib/debug/load-trace'
 function App() {
   const { user } = useAuth();
   const location = useLocation();
+  const navigate = useNavigate();
   const [impersonation, setImpersonation] = useState<ImpersonationSession | null>(() =>
     getActiveImpersonationSession(String(user?.id || '').trim() || null)
   );
@@ -93,7 +94,8 @@ function App() {
 
   const handleStopImpersonating = () => {
     clearImpersonationSession({ restoreProfile: true });
-    window.location.reload();
+    navigate('/admin/console-users', { replace: true });
+    window.setTimeout(() => window.location.reload(), 0);
   };
 
   return (

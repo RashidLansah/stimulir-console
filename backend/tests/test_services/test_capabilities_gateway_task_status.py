@@ -723,6 +723,39 @@ async def test_handle_set_onboarding_goal_returns_ext_app_card(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_handle_get_business_profile_confirmation_card_returns_editable_card(monkeypatch):
+    invocation_id = uuid4()
+    profile_id = str(uuid4())
+    get_profile_mock = AsyncMock(
+        return_value=_ModelDumpResponse(
+            {
+                "id": profile_id,
+                "name": "Pribodunke Hair",
+                "industry": None,
+                "metadata": {"setup_draft": True, "onboarding_status": "draft"},
+            }
+        )
+    )
+    monkeypatch.setattr(cg.business_profiles_api, "get_business_profile", get_profile_mock)
+
+    result = await cg._handle_get_business_profile_confirmation_card(
+        db=AsyncMock(),
+        args={"profileId": profile_id},
+        current_user={"id": str(uuid4())},
+        scope={"businessProfileId": profile_id},
+        invocation=SimpleNamespace(id=invocation_id),
+    )
+
+    assert result["success"] is True
+    assert result["cards"][0]["type"] == "business_profile_confirm"
+    assert result["cards"][0]["status"] == "active"
+    assert result["cards"][0]["actions"][0]["id"] == "save_profile"
+    assert result["cards"][0]["sections"][0]["kind"] == "form"
+    assert result["cards"][0]["sections"][0]["fields"][0]["value"] == "Pribodunke Hair"
+    get_profile_mock.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_handle_get_first_task_launcher_returns_suggestions():
     invocation_id = uuid4()
 

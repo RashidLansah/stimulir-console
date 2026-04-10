@@ -402,8 +402,8 @@ export function AgentChat({
   };
 
   // SuggestedPrompts handlers
-  const handleSelectPrompt = useCallback((prompt: string) => {
-    setMessage(prompt);
+  const handleSelectPrompt = useCallback((promptChip: { prompt: string }) => {
+    setMessage(promptChip.prompt);
     textareaRef.current?.focus();
   }, []);
 

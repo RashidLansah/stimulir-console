@@ -1,5 +1,6 @@
 """Tests for Tasks API endpoints."""
 from datetime import datetime
+import types
 from unittest.mock import AsyncMock, patch
 from uuid import UUID, uuid4
 
@@ -348,3 +349,62 @@ class TestUpdateTaskBookkeeperGuard:
         body = response.json()
         assert body["status"] == "approved"
         assert body["task_type"] == "invoice"
+
+
+class TestCreateTaskBilling:
+    def test_create_task_bootstraps_default_plan_before_enforcing_tasks_limit(self):
+        user_id = uuid4()
+        profile_id = uuid4()
+        fake_db = AsyncMock()
+        fake_db.add = lambda *_args, **_kwargs: None
+        fake_db.commit = AsyncMock()
+        fake_db.refresh = AsyncMock(
+            side_effect=lambda task: (
+                setattr(task, "id", uuid4()) if getattr(task, "id", None) is None else None,
+                setattr(task, "created_at", datetime.utcnow()),
+            )
+        )
+
+        app = _build_app(fake_db, user_id)
+
+        check_responses = [{}, {"allowed": True}]
+
+        async def fake_check_feature(payload):
+            assert payload["customer_id"] == str(profile_id)
+            return check_responses.pop(0)
+
+        with patch(
+            "app.api.v1.tasks.resolve_authorized_business_scope",
+            new=AsyncMock(return_value=types.SimpleNamespace(business_profile_id=profile_id)),
+        ), patch(
+            "app.api.v1.tasks.autumn_service.check_feature",
+            new=AsyncMock(side_effect=fake_check_feature),
+        ) as check_mock, patch(
+            "app.api.v1.tasks.ensure_customer_default_plan",
+            new=AsyncMock(return_value={"id": str(profile_id), "products": [{"id": "free", "status": "active"}]}),
+        ) as ensure_mock, patch(
+            "app.api.v1.tasks.resolve_audit_mode_for_new_task",
+            new=AsyncMock(return_value="manual"),
+        ), patch(
+            "app.api.v1.tasks.autumn_service.track_feature",
+            new=AsyncMock(return_value={}),
+        ):
+            with TestClient(app) as client:
+                response = client.post(
+                    "/api/v1/tasks/",
+                    json={
+                        "task_type": "invoice",
+                        "summary": "New invoice",
+                        "status": "pending",
+                        "business_profile_id": str(profile_id),
+                        "extracted_data": {"vendor": "Acme"},
+                    },
+                )
+
+        assert response.status_code == 200
+        ensure_mock.assert_awaited_once_with(
+            customer_id=str(profile_id),
+            customer_name=None,
+            customer_email=None,
+        )
+        assert check_mock.await_count == 2

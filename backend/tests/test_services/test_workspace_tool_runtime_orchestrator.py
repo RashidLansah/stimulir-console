@@ -8,6 +8,7 @@ from uuid import uuid4
 
 import pytest
 
+from app.services.autumn import AutumnError
 from app.services.workspace_tool_runtime_orchestrator import WorkspaceToolRuntimeOrchestrator
 
 
@@ -1494,6 +1495,52 @@ async def test_stream_chat_turn_rejects_missing_membership_for_business_profile(
         payloads.append(_parse_sse_line(line))
 
     assert any(p.get("type") == "error" and p.get("error_code") == "forbidden" for p in payloads)
+    assert payloads[-1].get("type") == "done"
+
+
+@pytest.mark.asyncio
+async def test_stream_chat_turn_fails_closed_when_billing_preflight_errors(monkeypatch):
+    orchestrator = WorkspaceToolRuntimeOrchestrator()
+
+    async def should_not_run(*args, **kwargs):
+        raise AssertionError("runtime should not start when billing preflight fails")
+        yield  # pragma: no cover
+
+    async def fail_check(**kwargs):  # noqa: ANN003
+        raise AutumnError("Billing provider unavailable", status_code=502)
+
+    monkeypatch.setattr(
+        "app.services.workspace_tool_runtime_orchestrator.code_runtime_service.iter_prompt_events",
+        should_not_run,
+    )
+    monkeypatch.setattr(orchestrator, "_check_credits_access", fail_check)
+
+    db = AsyncMock()
+    current_user = {"id": str(uuid4()), "email": "owner@example.com"}
+    context = {
+        "business_profile_id": str(uuid4()),
+        "sandbox_enabled": True,
+        "sandbox_mode": "force",
+    }
+    messages = [{"role": "user", "content": "work on the repo"}]
+
+    payloads: list[dict] = []
+    async for line in orchestrator.stream_chat_turn(
+        domain="engineering",
+        context=context,
+        messages=messages,
+        system_prompt=None,
+        db=db,
+        current_user=current_user,
+    ):
+        payloads.append(_parse_sse_line(line))
+
+    assert any(
+        p.get("type") == "error"
+        and p.get("error_code") == "billing_unavailable"
+        and "Billing provider unavailable" in str(p.get("error") or "")
+        for p in payloads
+    )
     assert payloads[-1].get("type") == "done"
 
 

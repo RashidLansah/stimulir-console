@@ -190,6 +190,9 @@ docker-compose.override.yml
 .clawd-todos.json
 .code-runtime-todos.json
 .stimulir/
+.runtime-clones/
+.runtime-worktrees/
+tasks/
 
 # ===============================
 # Terraform

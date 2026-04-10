@@ -1,3 +1,5 @@
+import { queryClient, clearPersistedQueryCache } from '@/lib/query/client';
+
 export interface ImpersonationSession {
   adminUserId: string;
   userId: string;
@@ -39,7 +41,21 @@ function clearCachedBusinessContext(userId: string | null | undefined): void {
   if (typeof window === 'undefined') return;
   const normalizedUserId = normalizeString(userId);
   if (!normalizedUserId) return;
-  localStorage.removeItem(`${BUSINESS_CONTEXT_CACHE_PREFIX}${normalizedUserId}`);
+  const prefix = `${BUSINESS_CONTEXT_CACHE_PREFIX}${normalizedUserId}`;
+  const keysToDelete: string[] = [];
+  for (let index = 0; index < localStorage.length; index += 1) {
+    const key = localStorage.key(index);
+    if (!key || (key !== prefix && !key.startsWith(`${prefix}:`))) continue;
+    keysToDelete.push(key);
+  }
+  for (const key of keysToDelete) {
+    localStorage.removeItem(key);
+  }
+}
+
+function clearImpersonationRuntimeCaches(): void {
+  queryClient.removeQueries({ queryKey: ['ops-bootstrap'] });
+  clearPersistedQueryCache();
 }
 
 export function readImpersonationSession(): ImpersonationSession | null {
@@ -91,6 +107,8 @@ export function setImpersonationSession(session: ImpersonationSession): void {
     previousProfileId: normalizeString(session.previousProfileId) || null,
   };
   clearCachedBusinessContext(normalizedSession.adminUserId);
+  clearCachedBusinessContext(normalizedSession.userId);
+  clearImpersonationRuntimeCaches();
   localStorage.setItem(IMPERSONATION_STORAGE_KEY, JSON.stringify(normalizedSession));
   emitImpersonationChange(normalizedSession);
 }
@@ -102,6 +120,8 @@ export function clearImpersonationSession(options?: { restoreProfile?: boolean }
     writeActiveProfileId(session?.previousProfileId ?? null);
   }
   clearCachedBusinessContext(session?.adminUserId);
+  clearCachedBusinessContext(session?.userId);
+  clearImpersonationRuntimeCaches();
   localStorage.removeItem(IMPERSONATION_STORAGE_KEY);
   emitImpersonationChange(null);
 }

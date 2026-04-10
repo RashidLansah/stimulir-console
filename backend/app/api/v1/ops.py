@@ -54,6 +54,7 @@ class OpsEmptyStatePromptOut(BaseModel):
     label: str
     prompt: str
     variant: Literal["default", "accent"] = "default"
+    action_type: Literal["prefill_prompt", "open_business_profile_confirm", "open_first_task_launcher"] = "prefill_prompt"
 
 
 class OpsBootstrapOut(BaseModel):
@@ -310,12 +311,14 @@ def _build_empty_state_prompts(
                 "key": "confirm-business-profile",
                 "label": "Confirm business profile",
                 "prompt": "Help me complete onboarding by confirming my business profile and choosing what I want to do first.",
+                "action_type": "open_business_profile_confirm",
             },
             ONBOARDING_EMPTY_STATE_PROMPTS.get(ops_domain, ONBOARDING_EMPTY_STATE_PROMPTS["finance"]),
             {
                 "key": "run-first-task",
-                "label": "Get first result",
-                "prompt": "Guide me to the fastest first result I can get in this workspace in under two minutes.",
+                "label": "Choose first task",
+                "prompt": "Show me the fastest first task I can run in this workspace in under two minutes.",
+                "action_type": "open_first_task_launcher",
             },
         ]
     elif active_profile and not _profile_has_active_integrations(active_profile):
@@ -330,6 +333,7 @@ def _build_empty_state_prompts(
                 label=str(item.get("label") or "").strip(),
                 prompt=str(item.get("prompt") or "").strip(),
                 variant="accent" if str(item.get("key") or "").strip() == "connect-first-integration" else "default",
+                action_type=str(item.get("action_type") or "prefill_prompt").strip() or "prefill_prompt",
             )
         )
     return prompts

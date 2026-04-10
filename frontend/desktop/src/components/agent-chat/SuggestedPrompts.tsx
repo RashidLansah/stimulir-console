@@ -4,7 +4,7 @@ import type { OpsEmptyStatePrompt } from '@/lib/api/ops-bootstrap';
 interface SuggestedPromptsProps {
   prompts: OpsEmptyStatePrompt[];
   hasMessages: boolean;
-  onSelectPrompt: (prompt: string) => void;
+  onSelectPrompt: (prompt: OpsEmptyStatePrompt) => void;
   className?: string;
 }
 
@@ -30,7 +30,7 @@ export function SuggestedPrompts({
             <button
               key={chip.key || chip.label}
               type="button"
-              onClick={() => onSelectPrompt(chip.prompt)}
+              onClick={() => onSelectPrompt(chip)}
               className={cn(
                 'rounded-full border px-4 py-2.5 text-sm transition-colors',
                 chip.variant === 'accent'

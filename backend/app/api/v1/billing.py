@@ -16,6 +16,10 @@ from app.models.task import BusinessProfile
 from app.models.user import ProfileMember, UserRole
 from app.models.user import User
 from app.services.autumn import AutumnError, autumn_service
+from app.services.autumn_customer_provisioning import (
+    DEFAULT_FREE_PRODUCT_ID,
+    ensure_customer_default_plan,
+)
 from app.services.posthog_client import get_posthog_client, identify_context, new_context
 
 router = APIRouter()
@@ -523,22 +527,20 @@ async def _get_usage_entry(
     customer: dict[str, Any] = {}
 
     try:
-        customer = await autumn_service.get_customer(customer_id=customer_id)
+        customer = await ensure_customer_default_plan(
+            customer_id=customer_id,
+            customer_name=customer_data.get("name"),
+            customer_email=customer_data.get("email"),
+        )
         has_customer = True
-        if _should_sync_customer_profile(customer, customer_data):
-            customer = await autumn_service.create_customer(
-                customer_id=customer_id,
-                name=customer_data.get("name"),
-                email=customer_data.get("email"),
-            )
     except AutumnError as exc:
         if exc.status_code != 404:
             raise
         if create_on_missing:
-            customer = await autumn_service.create_customer(
+            customer = await ensure_customer_default_plan(
                 customer_id=customer_id,
-                name=customer_data.get("name"),
-                email=customer_data.get("email"),
+                customer_name=customer_data.get("name"),
+                customer_email=customer_data.get("email"),
             )
             has_customer = True
         else:
@@ -723,6 +725,11 @@ async def list_billing_products(
         require_manage_role=False,
     )
     try:
+        await ensure_customer_default_plan(
+            customer_id=customer_id,
+            customer_name=customer_data.get("name"),
+            customer_email=customer_data.get("email"),
+        )
         products = await autumn_service.list_products(
             customer_id=customer_id,
             name=customer_data.get("name"),
@@ -747,24 +754,13 @@ async def get_billing_customer(
     )
 
     try:
-        customer = await autumn_service.get_customer(customer_id=customer_id)
-        if _should_sync_customer_profile(customer, customer_data):
-            customer = await autumn_service.create_customer(
-                customer_id=customer_id,
-                name=customer_data.get("name"),
-                email=customer_data.get("email"),
-            )
+        customer = await ensure_customer_default_plan(
+            customer_id=customer_id,
+            customer_name=customer_data.get("name"),
+            customer_email=customer_data.get("email"),
+        )
     except AutumnError as exc:
-        if exc.status_code != 404:
-            _raise_autumn_error(exc)
-        try:
-            customer = await autumn_service.create_customer(
-                customer_id=customer_id,
-                name=customer_data.get("name"),
-                email=customer_data.get("email"),
-            )
-        except AutumnError as create_exc:
-            _raise_autumn_error(create_exc)
+        _raise_autumn_error(exc)
 
     return BillingCustomerResponse(customer_id=customer_id, customer=customer)
 
@@ -950,6 +946,16 @@ async def billing_cancel(
     except AutumnError as exc:
         _raise_autumn_error(exc)
 
+    if str(payload.product_id or "").strip().lower() != DEFAULT_FREE_PRODUCT_ID:
+        try:
+            await ensure_customer_default_plan(
+                customer_id=customer_id,
+                customer_name=_customer_data.get("name"),
+                customer_email=_customer_data.get("email"),
+            )
+        except AutumnError:
+            pass
+
     try:
         posthog = get_posthog_client()
         actor_id = str(current_user.get("id") or "")
@@ -1040,6 +1046,7 @@ async def admin_billing_cancel(
     customer_id: str,
     payload: BillingCancelRequest,
     _admin: User = Depends(_require_superadmin),
+    db: AsyncSession = Depends(get_db),
 ) -> BillingActionResponse:
     safe_customer_id = customer_id.strip()
     if not safe_customer_id:
@@ -1055,6 +1062,20 @@ async def admin_billing_cancel(
         data = await autumn_service.cancel(request_payload)
     except AutumnError as exc:
         _raise_autumn_error(exc)
+
+    if str(payload.product_id or "").strip().lower() != DEFAULT_FREE_PRODUCT_ID:
+        try:
+            customer_data = await _resolve_customer_data_for_customer_id(
+                db=db,
+                customer_id=safe_customer_id,
+            )
+            await ensure_customer_default_plan(
+                customer_id=safe_customer_id,
+                customer_name=customer_data.get("name"),
+                customer_email=customer_data.get("email"),
+            )
+        except AutumnError:
+            pass
 
     return BillingActionResponse(url=autumn_service.checkout_url(data), data=data)
 
@@ -1141,14 +1162,12 @@ async def admin_get_customer_snapshot(
     customer: dict[str, Any] = {}
     products: list[dict[str, Any]] = []
     try:
-        customer = await autumn_service.get_customer(customer_id=safe_customer_id)
+        customer = await ensure_customer_default_plan(
+            customer_id=safe_customer_id,
+            customer_name=customer_data.get("name"),
+            customer_email=customer_data.get("email"),
+        )
         has_customer = True
-        if _should_sync_customer_profile(customer, customer_data):
-            customer = await autumn_service.create_customer(
-                customer_id=safe_customer_id,
-                name=customer_data.get("name"),
-                email=customer_data.get("email"),
-            )
         try:
             products = await autumn_service.list_products(
                 customer_id=safe_customer_id,
