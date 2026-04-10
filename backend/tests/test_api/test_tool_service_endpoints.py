@@ -28,6 +28,10 @@ class _FakeResponse:
     def json(self) -> Any:
         return self._payload
 
+    @property
+    def text(self) -> str:
+        return str(self._payload)
+
 
 class _FakeAsyncClient:
     def __init__(self, expected: list[tuple[str, str]], responses: dict[tuple[str, str], Any]):
@@ -389,6 +393,90 @@ def test_tool_accounting_publish_proxies(monkeypatch):
         assert body["provider_record_id"] == "inv-123"
 
     app.dependency_overrides.clear()
+
+
+def test_quickbooks_webhook_proxies_to_accountingcli(monkeypatch):
+    from app.api.v1 import webhooks
+
+    monkeypatch.setattr(webhooks.settings, "ACCOUNTINGCLI_URL", "http://accountingcli:8000")
+    monkeypatch.setattr(webhooks.settings, "ACCOUNTINGCLI_INTERNAL_API_KEY", "acc-key")
+
+    captured: dict[str, Any] = {}
+
+    class _WebhookAsyncClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, url: str, **kwargs):
+            captured["url"] = url
+            captured["headers"] = kwargs.get("headers") or {}
+            captured["content"] = kwargs.get("content")
+            return _FakeResponse({"status": "accepted", "forwarded": 2}, status_code=200)
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda *args, **kwargs: _WebhookAsyncClient())
+
+    app = FastAPI()
+    app.include_router(webhooks.router, prefix="/api/v1/webhooks")
+
+    payload = {
+        "eventNotifications": [
+            {
+                "realmId": "realm-123",
+                "dataChangeEvent": {
+                    "entities": [{"name": "Bill", "id": "42", "operation": "Update"}]
+                },
+            }
+        ]
+    }
+
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/v1/webhooks/quickbooks",
+            headers={"intuit-signature": "sig"},
+            json=payload,
+        )
+
+    assert resp.status_code == 200
+    assert resp.json() == {"status": "accepted", "forwarded": 2}
+    assert captured["url"] == "http://accountingcli:8000/webhooks/quickbooks"
+    assert captured["headers"]["intuit-signature"] == "sig"
+    assert captured["headers"]["X-Internal-API-Key"] == "acc-key"
+    assert b'"realmId":"realm-123"' in captured["content"]
+
+
+def test_quickbooks_webhook_propagates_accountingcli_signature_failure(monkeypatch):
+    from app.api.v1 import webhooks
+
+    monkeypatch.setattr(webhooks.settings, "ACCOUNTINGCLI_URL", "http://accountingcli:8000")
+    monkeypatch.setattr(webhooks.settings, "ACCOUNTINGCLI_INTERNAL_API_KEY", "acc-key")
+
+    class _WebhookAsyncClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, url: str, **kwargs):
+            return _FakeResponse({"detail": "Invalid QuickBooks webhook signature"}, status_code=401)
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda *args, **kwargs: _WebhookAsyncClient())
+
+    app = FastAPI()
+    app.include_router(webhooks.router, prefix="/api/v1/webhooks")
+
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/v1/webhooks/quickbooks",
+            headers={"intuit-signature": "bad"},
+            json={"eventNotifications": [{"realmId": "realm-123"}]},
+        )
+
+    assert resp.status_code == 401
+    assert "QuickBooks webhook forward failed" in resp.json()["detail"]
 
 
 def test_tool_doc_create_job_proxies(monkeypatch):

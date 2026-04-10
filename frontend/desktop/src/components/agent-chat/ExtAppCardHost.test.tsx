@@ -118,3 +118,118 @@ describe('ExtAppCardHost business profile onboarding card', () => {
     );
   });
 });
+
+describe('ExtAppCardHost email recipient collapse behavior', () => {
+  beforeEach(() => {
+    executeSpy.mockReset();
+  });
+
+  function renderEmailCard(cards: RuntimeExtAppCard[]) {
+    return render(
+      <MemoryRouter>
+        <ToastProvider>
+          <ExtAppCardHost cards={cards} />
+        </ToastProvider>
+      </MemoryRouter>
+    );
+  }
+
+  it('keeps CC/BCC collapsed by default when there are no values', () => {
+    const cards: RuntimeExtAppCard[] = [
+      {
+        invocationId: 'inv-email-1',
+        scope: {
+          businessProfileId: 'bp-1',
+          opsDomain: 'growth_ops',
+          mode: 'chat',
+        },
+        cardId: 'email:leo',
+        type: 'pending_confirmation',
+        status: 'active',
+        title: 'Send email',
+        payload: {},
+        sections: [
+          {
+            id: 'email-recipients',
+            title: 'Recipients',
+            kind: 'form',
+            fields: [
+              { id: 'to_email', type: 'text', label: 'To', value: 'leo@example.com', required: true },
+              { id: 'cc', type: 'text', label: 'CC', value: '', collapsible: true, collapsedByDefault: true },
+              { id: 'bcc', type: 'text', label: 'BCC', value: '', collapsible: true, collapsedByDefault: true },
+            ],
+          },
+        ],
+        actions: [],
+      },
+    ];
+
+    renderEmailCard(cards);
+
+    expect(screen.getByRole('button', { name: 'Add CC / BCC' })).toBeTruthy();
+    expect(screen.queryByDisplayValue('cc@example.com')).toBeNull();
+    expect(screen.queryByText('CC')).toBeNull();
+    expect(screen.queryByText('BCC')).toBeNull();
+  });
+
+  it('re-collapses CC/BCC when the same card updates back to empty values', () => {
+    const baseCard: RuntimeExtAppCard = {
+      invocationId: 'inv-email-2',
+      scope: {
+        businessProfileId: 'bp-1',
+        opsDomain: 'growth_ops',
+        mode: 'chat',
+      },
+      cardId: 'email:leo',
+      type: 'pending_confirmation',
+      status: 'active',
+      title: 'Send email',
+      payload: {},
+      sections: [
+        {
+          id: 'email-recipients',
+          title: 'Recipients',
+          kind: 'form',
+          fields: [
+            { id: 'to_email', type: 'text', label: 'To', value: 'leo@example.com', required: true },
+            { id: 'cc', type: 'text', label: 'CC', value: 'ops@example.com', collapsible: true, collapsedByDefault: false },
+            { id: 'bcc', type: 'text', label: 'BCC', value: '', collapsible: true, collapsedByDefault: true },
+          ],
+        },
+      ],
+      actions: [],
+    };
+
+    const { rerender } = renderEmailCard([baseCard]);
+    expect(screen.getByDisplayValue('ops@example.com')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Hide CC / BCC' })).toBeTruthy();
+
+    const updatedCard: RuntimeExtAppCard = {
+      ...baseCard,
+      sections: [
+        {
+          id: 'email-recipients',
+          title: 'Recipients',
+          kind: 'form',
+          fields: [
+            { id: 'to_email', type: 'text', label: 'To', value: 'leo@example.com', required: true },
+            { id: 'cc', type: 'text', label: 'CC', value: '', collapsible: true, collapsedByDefault: true },
+            { id: 'bcc', type: 'text', label: 'BCC', value: '', collapsible: true, collapsedByDefault: true },
+          ],
+        },
+      ],
+    };
+
+    rerender(
+      <MemoryRouter>
+        <ToastProvider>
+          <ExtAppCardHost cards={[updatedCard]} />
+        </ToastProvider>
+      </MemoryRouter>
+    );
+
+    expect(screen.getByRole('button', { name: 'Add CC / BCC' })).toBeTruthy();
+    expect(screen.queryByDisplayValue('ops@example.com')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Hide CC / BCC' })).toBeNull();
+  });
+});

@@ -45,6 +45,45 @@ def test_extract_github_repo_from_markdown_link_text():
     assert parsed == ("tosi-n", "smart-form")
 
 
+def test_emit_artifact_events_keeps_real_artifact_lifecycle():
+    orchestrator = WorkspaceToolRuntimeOrchestrator()
+
+    payloads = [
+        _parse_sse_line(line)
+        for line in orchestrator._emit_artifact_events(
+            {
+                "id": "artifact-1",
+                "title": "Summary",
+                "type": "text/markdown",
+                "content": "Body",
+            }
+        )
+    ]
+
+    assert [payload.get("type") for payload in payloads] == ["artifact_start", "artifact_complete"]
+    assert payloads[0]["artifact"] == {"id": "artifact-1", "title": "Summary", "type": "text/markdown"}
+    assert payloads[1]["artifact"]["content"] == "Body"
+
+
+def test_emit_artifact_events_avoids_false_artifact_start_for_widgets():
+    orchestrator = WorkspaceToolRuntimeOrchestrator()
+
+    payloads = [
+        _parse_sse_line(line)
+        for line in orchestrator._emit_artifact_events(
+            {
+                "id": "widget-1",
+                "title": "Send email",
+                "type": "application/vnd.stimulir.widget+html",
+                "content": "<div>widget</div>",
+            }
+        )
+    ]
+
+    assert [payload.get("type") for payload in payloads] == ["widget_block"]
+    assert payloads[0]["artifact"]["content"] == "<div>widget</div>"
+
+
 class _ScalarOneResult:
     def __init__(self, value):
         self._value = value

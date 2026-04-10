@@ -1,17 +1,19 @@
 """
 Webhook utilities.
 
-Legacy provider webhook handling has been removed. This module keeps the
-shared bank-transaction task creation helper used by integration resync paths.
+Generic provider webhook handling was removed from this API, but public webhook
+receivers still live here when a provider needs an app-domain endpoint that
+proxies into a tool-side service.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 from typing import Any, Dict
 
 import httpx
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException, Request
 from sqlalchemy import cast, String, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -93,6 +95,91 @@ async def _business_provider_enabled(db: AsyncSession, business_profile_id, prov
     raw_value = result.scalar_one_or_none()
     overrides = _normalize_provider_overrides(raw_value)
     return overrides.get(provider, _default_provider_enabled(provider))
+
+
+def _quickbooks_webhook_forward_headers(request: Request) -> dict[str, str]:
+    headers: dict[str, str] = {}
+    signature = str(request.headers.get("intuit-signature") or "").strip()
+    if signature:
+        headers["intuit-signature"] = signature
+    content_type = str(request.headers.get("content-type") or "").strip()
+    if content_type:
+        headers["content-type"] = content_type
+    return headers
+
+
+async def _forward_quickbooks_webhook(payload_bytes: bytes, headers: dict[str, str]) -> dict[str, Any]:
+    base = resolve_tool_base_url(settings.ACCOUNTINGCLI_URL)
+    api_key = str(settings.ACCOUNTINGCLI_INTERNAL_API_KEY or "").strip()
+    if not base:
+        raise HTTPException(status_code=503, detail="AccountingCLI is not configured")
+    if not api_key:
+        raise HTTPException(status_code=503, detail="ACCOUNTINGCLI_INTERNAL_API_KEY not configured")
+
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            response = await client.post(
+                f"{base.rstrip('/')}/webhooks/quickbooks",
+                content=payload_bytes,
+                headers={
+                    **headers,
+                    "X-Internal-API-Key": api_key,
+                },
+            )
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail=f"QuickBooks webhook forward failed: {exc}") from exc
+
+    try:
+        response.raise_for_status()
+    except httpx.HTTPStatusError as exc:
+        detail: Any
+        try:
+            detail = response.json()
+        except ValueError:
+            detail = response.text
+        raise HTTPException(
+            status_code=response.status_code,
+            detail=f"QuickBooks webhook forward failed: {detail}",
+        ) from exc
+
+    try:
+        payload = response.json()
+        if isinstance(payload, dict):
+            return payload
+    except ValueError:
+        pass
+    return {"status": "ok"}
+
+
+@router.post("/quickbooks")
+async def handle_quickbooks_webhook(request: Request) -> dict[str, Any]:
+    """
+    Public QuickBooks webhook receiver.
+
+    Intuit calls the API domain. The API forwards the raw signed request to
+    accountingcli, which owns QuickBooks signature verification and idempotent
+    forwarding.
+    """
+    payload_bytes = await request.body()
+    logger.info(
+        "QuickBooks webhook received: bytes=%s signature_present=%s",
+        len(payload_bytes),
+        bool(str(request.headers.get("intuit-signature") or "").strip()),
+    )
+    if payload_bytes:
+        try:
+            payload_json = json.loads(payload_bytes.decode("utf-8"))
+        except Exception:
+            payload_json = None
+        if isinstance(payload_json, dict):
+            notifications = payload_json.get("eventNotifications") or []
+            first_realm = str(((notifications[0] if notifications else {}) or {}).get("realmId") or "").strip()
+            if first_realm:
+                logger.info("QuickBooks webhook realm=%s notifications=%s", first_realm, len(notifications))
+    return await _forward_quickbooks_webhook(
+        payload_bytes,
+        _quickbooks_webhook_forward_headers(request),
+    )
 
 
 async def create_tasks_from_bank_transactions(db: AsyncSession, connection: IntegrationConnection) -> int:

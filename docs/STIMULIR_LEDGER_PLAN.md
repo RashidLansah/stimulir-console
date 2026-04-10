@@ -337,7 +337,7 @@ This should be the durable bridge between internal posting decisions and outward
 
 ## Current state
 
-HybrIE already maps the canonical `hybrie` cloud mode to a Nebius-backed adapter for chat-style inference.
+HybrIE currently exposes a `cloud` execution lane for remote inference. Today that lane is effectively Nebius-backed for chat-style inference, but the target architecture should keep `cloud` as the abstraction boundary rather than baking Nebius into product assumptions.
 
 ## Required change
 
@@ -350,6 +350,7 @@ Add a stable embeddings surface to HybrIE:
 Why this matters:
 
 - Stimulir should not call Nebius directly
+- Stimulir should depend on HybrIE `cloud` plus deployment-configured provider defaults, not on a provider-specific contract
 - HybrIE-Memory should not call Nebius directly
 - all AI policy, routing, fallback, and cost controls should stay behind HybrIE
 

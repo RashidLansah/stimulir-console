@@ -200,6 +200,12 @@ function CollapsibleSection({ section, children }: { section: ExtAppSection; chi
   );
 }
 
+function shouldExpandCollapsibleFields(fields: ExtAppFieldDefinition[]): boolean {
+  const hasValues = fields.some((f) => f.value && String(f.value).trim());
+  const allCollapsedByDefault = fields.every((f) => f.collapsedByDefault !== false);
+  return hasValues || !allCollapsedByDefault;
+}
+
 /** Inline toggle for collapsible fields within a form section (e.g., CC/BCC under To). */
 function CollapsibleFieldGroup({
   fields,
@@ -210,9 +216,14 @@ function CollapsibleFieldGroup({
   label: string;
   children: (expanded: boolean) => React.ReactNode;
 }) {
-  const hasValues = fields.some((f) => f.value && String(f.value).trim());
-  const allCollapsedByDefault = fields.every((f) => f.collapsedByDefault !== false);
-  const [expanded, setExpanded] = useState(hasValues || !allCollapsedByDefault);
+  const desiredExpanded = shouldExpandCollapsibleFields(fields);
+  const [expanded, setExpanded] = useState(desiredExpanded);
+
+  useEffect(() => {
+    setExpanded(desiredExpanded);
+  }, [desiredExpanded]);
+
+  const hideLabel = label.replace(/^Add\s+/i, '');
 
   return (
     <>
@@ -225,7 +236,7 @@ function CollapsibleFieldGroup({
             className="mt-1 flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground transition-colors"
           >
             <ChevronDown className="h-3 w-3" />
-            <span>Hide {label}</span>
+            <span>Hide {hideLabel}</span>
           </button>
         </>
       ) : (

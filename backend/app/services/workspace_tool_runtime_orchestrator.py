@@ -1264,11 +1264,14 @@ class WorkspaceToolRuntimeOrchestrator:
         }
 
     def _emit_artifact_events(self, artifact_payload: Dict[str, Any]) -> List[str]:
+        if self._is_widget_artifact_type(str(artifact_payload.get("type") or "")):
+            return [self._sse({"type": "widget_block", "artifact": artifact_payload})]
+
         base = [{k: v for k, v in artifact_payload.items() if k != "content"}]
-        events = [self._sse({"type": "artifact_start", "artifact": base[0]})]
-        event_type = "widget_block" if self._is_widget_artifact_type(str(artifact_payload.get("type") or "")) else "artifact_complete"
-        events.append(self._sse({"type": event_type, "artifact": artifact_payload}))
-        return events
+        return [
+            self._sse({"type": "artifact_start", "artifact": base[0]}),
+            self._sse({"type": "artifact_complete", "artifact": artifact_payload}),
+        ]
 
     def _extract_tool_intents(self, context: Optional[Dict[str, Any]]) -> List[ToolIntent]:
         ctx = context or {}
