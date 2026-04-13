@@ -180,7 +180,7 @@ jobs:
             echo "Missing SUPABASE_URL or SUPABASE_ANON_KEY; expected Secrets Manager: $PUBLIC_SUPABASE_SECRET_ID" >&2
             exit 1
           fi
-          
+
           # Avoid mutating EAS-hosted environment variables (race-prone across runs).
           # Patch eas.json build profile env for this CI run (do NOT commit these changes).
           API_URL="$API_URL" SUPABASE_URL="$SUPABASE_URL" SUPABASE_ANON_KEY="$SUPABASE_ANON_KEY" node - <<'NODE'
@@ -257,18 +257,46 @@ jobs:
 
           # CI doesn't have an interactive prompt to select the archive;
           # submit the latest iOS build produced for this project.
-          set +e
-          OUTPUT="$(eas submit --platform ios --profile production --non-interactive --latest 2>&1)"
-          STATUS=$?
-          set -e
+          run_submit() {
+            local attempt="$1"
+            local status=0
 
-          printf '%s\n' "$OUTPUT"
-          if [ $STATUS -ne 0 ]; then
+            echo "Starting TestFlight submission attempt ${attempt}..."
+            set +e
+            OUTPUT="$(eas submit --platform ios --profile production --non-interactive --latest --wait --verbose --verbose-fastlane 2>&1)"
+            status=$?
+            set -e
+
+            printf '%s\n' "$OUTPUT"
+            if [ "$status" -eq 0 ]; then
+              return 0
+            fi
+
             case "$OUTPUT" in
               *"You've already submitted this build of the app."*)
                 echo "EAS submit: build already submitted; treating as success."
-                exit 0
+                return 0
                 ;;
             esac
-            exit $STATUS
+
+            if [[ "$OUTPUT" == *"Scheduled iOS submission"* && "$OUTPUT" == *"Something went wrong when submitting your app to Apple App Store Connect."* ]]; then
+              echo "EAS submit scheduled the TestFlight submission but exited with a generic App Store Connect error."
+              return 86
+            fi
+
+            return "$status"
+          }
+
+          if run_submit 1; then
+            exit 0
           fi
+
+          status=$?
+          if [ "$status" -eq 86 ]; then
+            echo "Retrying TestFlight submission after transient post-scheduling failure..."
+            sleep 30
+            run_submit 2
+            exit $?
+          fi
+
+          exit "$status"
