@@ -8,6 +8,7 @@ export interface PeerCapabilities {
   hasConditioning: boolean
   totalMemoryGb: number
   availableMemoryGb: number
+  accessChannel?: 'web' | 'mobile' | null
 }
 
 export interface HybriePeer {

@@ -27,6 +27,7 @@ export type IconName =
   | 'log-out'
   | 'message-square'
   | 'message-square-text'
+  | 'menu'
   | 'more-horizontal'
   | 'play'
   | 'plus'
@@ -141,6 +142,14 @@ export function Icon({
           <Circle cx="5" cy="12" r="1" fill={color} />
           <Circle cx="12" cy="12" r="1" fill={color} />
           <Circle cx="19" cy="12" r="1" fill={color} />
+        </>
+      ) : null}
+
+      {name === 'menu' ? (
+        <>
+          <Line x1="4" y1="7" x2="20" y2="7" {...common} />
+          <Line x1="4" y1="12" x2="20" y2="12" {...common} />
+          <Line x1="4" y1="17" x2="20" y2="17" {...common} />
         </>
       ) : null}
 

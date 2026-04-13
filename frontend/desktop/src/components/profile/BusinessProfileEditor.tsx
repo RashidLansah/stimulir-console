@@ -5800,31 +5800,6 @@ export function BusinessProfileEditor({
                     </div>
                   ) : null}
 
-                  {!isCreating && profileId ? (
-                    <div
-                      className={cn(
-                        'space-y-3 rounded-lg border border-border bg-card p-4',
-                        showOwnerManagedAiControls && 'mt-4',
-                      )}
-                    >
-                      <div className="flex items-center justify-between gap-3 rounded-lg border border-border bg-secondary/30 px-4 py-3">
-                        <div className="min-w-0">
-                          <p className="text-sm font-medium text-foreground">Tutor Mode</p>
-                          <p className="text-xs text-muted-foreground">
-                            Enables the embedded onboarding tutor and secondary cursor for this business on this device.
-                          </p>
-                          <p className="mt-1 text-xs text-muted-foreground">
-                            Saved locally in this browser or desktop app.
-                          </p>
-                        </div>
-                        <SettingToggle
-                          checked={tutorModeEnabled}
-                          onClick={handleToggleTutorMode}
-                          ariaLabel="Toggle tutor mode"
-                        />
-                      </div>
-                    </div>
-                  ) : null}
                 </div>
               </motion.div>
             )}

@@ -35,7 +35,7 @@ function edgeStyle(status: ConnectionStatus) {
   }
 }
 
-function layoutPeers(peers: HybriePeer[]): { nodes: Node[]; edges: Edge[] } {
+function layoutPeers(peers: HybriePeer[], cloudNode: HybriePeer): { nodes: Node[]; edges: Edge[] } {
   const nodes: Node[] = []
   const edges: Edge[] = []
 
@@ -43,7 +43,7 @@ function layoutPeers(peers: HybriePeer[]): { nodes: Node[]; edges: Edge[] } {
     id: 'cloud',
     type: 'peerNode',
     position: { x: 200, y: 0 },
-    data: CLOUD_NODE as unknown as Record<string, unknown>,
+    data: cloudNode as unknown as Record<string, unknown>,
     draggable: false,
   })
 
@@ -81,7 +81,15 @@ interface PeerTopologyProps {
 }
 
 export function PeerTopology({ peers, className }: PeerTopologyProps) {
-  const { nodes, edges } = useMemo(() => layoutPeers(peers), [peers])
+  const isMobile = typeof window !== 'undefined' && /mobile|android|iphone/i.test(navigator.userAgent)
+
+  const { nodes, edges } = useMemo(() => {
+    const cloudNode: HybriePeer = {
+      ...CLOUD_NODE,
+      capabilities: { ...CLOUD_NODE.capabilities, accessChannel: isMobile ? 'mobile' : 'web' },
+    }
+    return layoutPeers(peers, cloudNode)
+  }, [peers, isMobile])
 
   return (
     <div className={className ?? 'h-[300px] w-full rounded-xl border border-border bg-background'}>

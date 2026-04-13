@@ -166,15 +166,20 @@ export function useTutorPlanner(input: TutorPlannerInput): TutorPlannerResult {
   //   3. clientDirective (local resolver fallback — used while loading,
   //      after null planner response, and after planner errors)
   // -----------------------------------------------------------------------
+  // Check if the planner directive's target is still available (not skipped).
+  const plannerStillValid =
+    plannerDirective?.targetId &&
+    availableTargetIds.includes(plannerDirective.targetId);
+
   const resolvedDirective = (() => {
     if (voiceTutor?.visible && voiceTutor.targetId) return voiceTutor;
-    if (plannerDirective) return plannerDirective;
+    if (plannerStillValid && plannerDirective) return plannerDirective;
     return clientDirective;
   })();
 
   const resolvedFeatureKey = (() => {
-    if (voiceTutor?.visible && voiceTutor.targetId) return null; // voice override has no feature key
-    if (plannerDirective) return plannerFeatureKey;
+    if (voiceTutor?.visible && voiceTutor.targetId) return null;
+    if (plannerStillValid && plannerDirective) return plannerFeatureKey;
     return null;
   })();
 

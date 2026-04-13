@@ -120,7 +120,9 @@ function App() {
         </div>
       ) : null}
       <Outlet />
-      {!location.pathname.startsWith('/admin') && !isMobileWebviewRoute ? <ComputeStatusDot /> : null}
+      {!location.pathname.startsWith('/admin') && (
+        <ComputeStatusDot placement={isMobileWebviewRoute ? 'mobile-top-center' : 'desktop-bottom-left'} />
+      )}
     </div>
   )
 }

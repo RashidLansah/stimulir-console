@@ -5,7 +5,10 @@ Tests are split into groups:
 - Gateway tests (requires full app imports): capability registry, manifest, scoping
 """
 
+from pathlib import Path
+
 import pytest
+import yaml
 
 from app.services.prompt_assembly import (
     truncate_to_budget,
@@ -229,6 +232,25 @@ def test_truncate_to_budget_drops_low_priority():
     }
     result = truncate_to_budget(sections, budget_tokens=30)
     assert "operation_type" in result
+
+
+def test_response_contract_seed_includes_language_preservation_guardrail():
+    seed = yaml.safe_load(
+        Path("backend/prompts/stimulir_response_contract.yaml").read_text(encoding="utf-8")
+    )
+    content = seed[0]["content"]
+
+    assert "Match the user's language by default." in content
+    assert "keep the entire reply in English" in content
+
+
+def test_quality_gate_seed_rejects_unrequested_translation():
+    seed = yaml.safe_load(
+        Path("backend/prompts/stimulir_quality_gate.yaml").read_text(encoding="utf-8")
+    )
+    content = seed[0]["content"]
+
+    assert "Unrequested translation or foreign-language insertion." in content
 
 
 # ── Response scorer ──────────────────────────────────────────────────────

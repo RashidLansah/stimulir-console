@@ -65,6 +65,9 @@ export function PeerNode({ data }: { data: HybriePeer }) {
         <CapabilityBadge label="Adapters" active={caps.hasD2lBridge} />
         <CapabilityBadge label="LLM" active={caps.hasEmbeddedLlm} />
         <CapabilityBadge label="Cond" active={caps.hasConditioning} />
+        {data.role === 'cloud' && caps.accessChannel && (
+          <CapabilityBadge label={caps.accessChannel === 'web' ? 'Web' : 'Mobile'} active />
+        )}
       </div>
 
       {data.role === 'desktop' && caps.totalMemoryGb > 0 && (

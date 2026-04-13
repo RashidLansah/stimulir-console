@@ -2607,9 +2607,13 @@ export function ContextStudio({
     Boolean(publishBusinessProfileId) &&
     (voiceModeConfigured || voiceModeAccessPending);
   const voiceModePreview = Boolean(voiceModeFeature?.is_preview);
-  const [tutorModeEnabled, setTutorModeEnabled] = useState<boolean>(() =>
+  const tutorModeFeature = getFeature('tutor_mode');
+  const tutorModePlatformEnabled = Boolean(tutorModeFeature?.accessible);
+  const [tutorModeLocalPref, setTutorModeLocalPref] = useState<boolean>(() =>
     readTutorModePreference(publishBusinessProfileId || null),
   );
+  const tutorModeEnabled = tutorModePlatformEnabled && tutorModeLocalPref;
+  const setTutorModeEnabled = setTutorModeLocalPref;
 
   useEffect(() => {
     setTutorModeEnabled(readTutorModePreference(publishBusinessProfileId || null));
@@ -4439,6 +4443,8 @@ export function ContextStudio({
     voiceConversationActiveRef.current = voiceConversationActive;
   }, [voiceConversationActive]);
 
+  const [tutorSkippedTargetIds, setTutorSkippedTargetIds] = useState<Set<string>>(new Set());
+
   const clientTutorDirective = useTutorDirective({
     enabled: tutorModeEnabled,
     threadType: chat.sessionMetadata?.threadType,
@@ -4446,11 +4452,13 @@ export function ContextStudio({
     businessProfile: activeProfile,
     targets: activeTutorTargets,
     voiceTutor: voiceAgentState.tutor,
+    skippedTargetIds: tutorSkippedTargetIds,
   });
 
   const tutorAvailableTargetIds = useMemo(() => {
-    return (activeTutorTargets ?? []).map((t) => String(t.id || '')).filter(Boolean);
-  }, [activeTutorTargets]);
+    const skipped = tutorSkippedTargetIds;
+    return (activeTutorTargets ?? []).map((t) => String(t.id || '')).filter((id) => id && !skipped.has(id));
+  }, [activeTutorTargets, tutorSkippedTargetIds]);
 
   const { directive: resolvedTutorDirective, featureKey: tutorFeatureKey } = useTutorPlanner({
     enabled: tutorModeEnabled,
@@ -4465,13 +4473,46 @@ export function ContextStudio({
     resolvedTutorDirective?.visible && resolvedTutorDirective?.targetId,
   );
 
+  // Cross off a tutor target so the resolver advances to the next one
+  const crossOffTutorTarget = useCallback((targetId: string | null | undefined) => {
+    if (!targetId) return;
+    setTutorSkippedTargetIds((prev) => {
+      const next = new Set(prev);
+      next.add(targetId);
+      return next;
+    });
+  }, []);
+
   const handleTutorDismiss = useCallback(() => {
+    crossOffTutorTarget(resolvedTutorDirective?.targetId);
     if (tutorFeatureKey && publishBusinessProfileId) {
       void import('@/lib/tutor/proficiency-events').then(({ reportTutorEvent }) =>
         reportTutorEvent(publishBusinessProfileId, tutorFeatureKey, 'dismissed'),
       );
     }
-  }, [tutorFeatureKey, publishBusinessProfileId]);
+  }, [crossOffTutorTarget, resolvedTutorDirective?.targetId, tutorFeatureKey, publishBusinessProfileId]);
+
+  // Auto-cross-off: when the user clicks anywhere inside a tutor target element,
+  // mark it as followed so the cursor advances to the next feature.
+  useEffect(() => {
+    const targetId = resolvedTutorDirective?.targetId;
+    if (!targetId || !tutorOverlayVisible) return;
+
+    const handleClick = (e: MouseEvent) => {
+      const targetEl = document.querySelector(`[data-tutor-target-id="${targetId}"]`);
+      if (targetEl && targetEl.contains(e.target as Node)) {
+        crossOffTutorTarget(targetId);
+        if (tutorFeatureKey && publishBusinessProfileId) {
+          void import('@/lib/tutor/proficiency-events').then(({ reportTutorEvent }) =>
+            reportTutorEvent(publishBusinessProfileId, tutorFeatureKey, 'followed'),
+          );
+        }
+      }
+    };
+
+    document.addEventListener('click', handleClick, true);
+    return () => document.removeEventListener('click', handleClick, true);
+  }, [crossOffTutorTarget, resolvedTutorDirective?.targetId, tutorOverlayVisible, tutorFeatureKey, publishBusinessProfileId]);
 
   const inlineCardsBlock = inlineCards ? (
     <div ref={inlineCardsContainerRef} className="relative">

@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import logging
+import os
 from datetime import datetime
 from typing import Any, Optional
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+
+import httpx
 
 from app.api.deps import get_current_user
 from app.core.database import get_async_session
@@ -17,6 +20,34 @@ from app.models.user import User
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+HYBRIE_INTERNAL_URL = os.getenv("HYBRIE_INTERNAL_URL", "http://localhost:8001")
+
+
+async def _forward_peer_to_hybrie(
+    endpoint_id: str,
+    hostname: str,
+    role: str,
+    has_d2l_bridge: bool,
+    has_gpu: bool,
+) -> None:
+    """Forward a peer registration to cloud HybrIE so it can dispatch work."""
+    if not endpoint_id:
+        return
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            await client.post(
+                f"{HYBRIE_INTERNAL_URL}/v1/peers/register",
+                json={
+                    "endpoint_id": endpoint_id,
+                    "hostname": hostname or "",
+                    "role": role or "desktop",
+                    "has_d2l_bridge": has_d2l_bridge,
+                    "has_gpu": has_gpu,
+                },
+            )
+    except Exception as exc:
+        logger.warning("Failed to forward peer registration to HybrIE: %s", exc)
 
 
 class DeviceRegisterRequest(BaseModel):
@@ -95,6 +126,16 @@ async def register_device(
         existing.active = True
         await db.commit()
         await db.refresh(existing)
+
+        # Forward to cloud HybrIE for peer discovery
+        await _forward_peer_to_hybrie(
+            endpoint_id=existing.endpoint_id or "",
+            hostname=existing.hostname or "",
+            role=existing.role,
+            has_d2l_bridge=existing.has_d2l_bridge,
+            has_gpu=existing.has_gpu,
+        )
+
         return _device_response(existing)
 
     device = Device(
@@ -114,6 +155,16 @@ async def register_device(
     db.add(device)
     await db.commit()
     await db.refresh(device)
+
+    # Forward to cloud HybrIE for peer discovery
+    await _forward_peer_to_hybrie(
+        endpoint_id=device.endpoint_id or "",
+        hostname=device.hostname or "",
+        role=device.role,
+        has_d2l_bridge=device.has_d2l_bridge,
+        has_gpu=device.has_gpu,
+    )
+
     return _device_response(device)
 
 
@@ -153,6 +204,16 @@ async def device_heartbeat(
         device.total_memory_gb = body.total_memory_gb
     await db.commit()
     await db.refresh(device)
+
+    # Forward heartbeat to cloud HybrIE to keep last_seen fresh
+    await _forward_peer_to_hybrie(
+        endpoint_id=device.endpoint_id or "",
+        hostname=device.hostname or "",
+        role=device.role or "desktop",
+        has_d2l_bridge=device.has_d2l_bridge,
+        has_gpu=device.has_gpu,
+    )
+
     return _device_response(device)
 
 
@@ -172,3 +233,47 @@ async def deactivate_device(
     device.active = False
     await db.commit()
     return {"status": "deactivated", "peer_id": peer_id}
+
+
+@router.get("/hybrie/peers")
+async def list_hybrie_peers(
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """Return peer topology for the current user's devices."""
+    stmt = (
+        select(Device)
+        .where(
+            Device.user_id == user["id"],
+            Device.active.is_(True),
+        )
+        .order_by(Device.registered_at.desc())
+    )
+    result = await db.execute(stmt)
+    devices = result.scalars().all()
+
+    peers = []
+    for d in devices:
+        last_seen = d.last_seen_at or d.registered_at
+        age_seconds = (datetime.utcnow() - last_seen).total_seconds() if last_seen else 999
+        online = age_seconds < 120
+
+        peers.append({
+            "peerId": str(d.peer_id),
+            "hostname": d.hostname or "Unknown",
+            "role": d.role or "desktop",
+            "status": "online" if online else "offline",
+            "capabilities": {
+                "hasGpu": d.has_gpu,
+                "hasD2lBridge": d.has_d2l_bridge,
+                "hasEmbeddedLlm": d.has_embedded_llm,
+                "hasConditioning": False,
+                "totalMemoryGb": d.total_memory_gb or 0,
+                "availableMemoryGb": 0,
+            },
+            "adapterCount": 0,
+            "latencyMs": None,
+            "lastSeen": last_seen.isoformat() if last_seen else None,
+        })
+
+    return {"peers": peers, "p2p_enabled": len(peers) > 0}

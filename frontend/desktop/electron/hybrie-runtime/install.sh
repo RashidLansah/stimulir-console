@@ -19,8 +19,10 @@ HYBRIE_VERSION="${HYBRIE_VERSION:-0.1.15}"
 
 if [ ! -x "$RUNTIME_ROOT/bin/hybrie-server" ]; then
   case "$PLATFORM-$ARCH" in
-    Darwin-arm64)  TARBALL="hybrie-v${HYBRIE_VERSION}-aarch64-linux-gnu.tar.gz" ;;
-    Darwin-x86_64) TARBALL="hybrie-v${HYBRIE_VERSION}-x86_64-linux-gnu.tar.gz" ;;
+    Darwin-arm64)  TARBALL="hybrie-v${HYBRIE_VERSION}-aarch64-apple-darwin.tar.gz" ;;
+    Darwin-x86_64) TARBALL="hybrie-v${HYBRIE_VERSION}-x86_64-apple-darwin.tar.gz" ;;
+    Linux-x86_64)  TARBALL="hybrie-v${HYBRIE_VERSION}-x86_64-unknown-linux-gnu.tar.gz" ;;
+    Linux-aarch64) TARBALL="hybrie-v${HYBRIE_VERSION}-aarch64-unknown-linux-gnu.tar.gz" ;;
     *)             echo "Unsupported platform: $PLATFORM-$ARCH" >&2; exit 1 ;;
   esac
 

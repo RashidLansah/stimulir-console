@@ -20,6 +20,7 @@ interface TutorDirectiveInput {
   businessProfile: BusinessProfile | null;
   targets: Array<Record<string, any>> | null | undefined;
   voiceTutor?: VoiceTutorState | null;
+  skippedTargetIds?: Set<string>;
 }
 
 function findTarget(
@@ -181,6 +182,7 @@ export function useTutorDirective(input: TutorDirectiveInput): VoiceTutorState |
     businessProfile,
     targets,
     voiceTutor,
+    skippedTargetIds,
   } = input;
 
   return useMemo(() => {
@@ -189,8 +191,10 @@ export function useTutorDirective(input: TutorDirectiveInput): VoiceTutorState |
 
     const normalized = String(threadType || '').trim().toLowerCase();
     const rawTargets = targets ?? [];
+    const skipped = skippedTargetIds ?? new Set<string>();
     const targetList: TutorTarget[] = rawTargets
       .filter((t): t is Record<string, any> & TutorTarget => Boolean(t?.id && t?.step && t?.kind))
+      .filter((t) => !skipped.has(String(t.id)))
       .map((t) => ({ id: String(t.id), step: String(t.step), kind: t.kind as 'section' | 'control', actionHint: t.actionHint ? String(t.actionHint) : undefined }));
     if (!targetList.length) return null;
 
@@ -202,5 +206,5 @@ export function useTutorDirective(input: TutorDirectiveInput): VoiceTutorState |
 
     if (!isTutorEligibleThreadType(normalized)) return null;
     return resolveWorkspace(targetList, businessProfile);
-  }, [enabled, threadType, setupChecklist, businessProfile, targets, voiceTutor]);
+  }, [enabled, threadType, setupChecklist, businessProfile, targets, voiceTutor, skippedTargetIds]);
 }

@@ -477,6 +477,40 @@ function formatMonthScopeTitle(scope: MonthScope) {
   });
 }
 
+function formatOpsDomainLabel(domain: 'finance' | 'engineering' | 'growth') {
+  if (domain === 'engineering') return 'Engineering';
+  if (domain === 'growth') return 'Growth';
+  return 'Finance';
+}
+
+function formatChatScreenLabel(mode: 'new' | 'session', isTaskThread: boolean) {
+  if (isTaskThread) return 'Task chat';
+  if (mode === 'session') return 'Workspace chat';
+  return 'New chat';
+}
+
+function starterPromptsForDomain(domain: 'finance' | 'engineering' | 'growth'): string[] {
+  if (domain === 'engineering') {
+    return [
+      'Summarize what is blocked right now.',
+      'What should the team focus on this week?',
+      'Show the riskiest execution work.',
+    ];
+  }
+  if (domain === 'growth') {
+    return [
+      'Summarize the best growth signals this month.',
+      'What needs follow-up right now?',
+      'Where are we losing momentum?',
+    ];
+  }
+  return [
+    'Review what needs approval this month.',
+    'Summarize tasks that still need context.',
+    'What looks risky in finance right now?',
+  ];
+}
+
 function matchesTaskMonthScope(task: Task, scope: MonthScope) {
   const dt = new Date(task.created_at || '');
   if (!Number.isFinite(+dt)) return false;
@@ -585,6 +619,7 @@ export function ChatThreadScreen() {
   const route = useRoute<any>();
   const { width: windowWidth, height: windowHeight } = useWindowDimensions();
   const scrollRef = useRef<ScrollView | null>(null);
+  const inputRef = useRef<TextInput | null>(null);
   const sessionIdRef = useRef<string>('');
   const sendInFlightRef = useRef(false);
   const { monthScope } = useMonthScope();
@@ -649,10 +684,12 @@ export function ChatThreadScreen() {
   const sessionTitle = useMemo(() => {
     const title = String(route.params?.title || '').trim();
     if (title) return title;
-    return '';
-  }, [mode, route.params?.title]);
+    if (isTaskThread) return 'Task chat';
+    return mode === 'new' ? 'New chat' : 'Workspace chat';
+  }, [isTaskThread, mode, route.params?.title]);
   const monthKey = useMemo(() => monthScopeKey(monthScope), [monthScope]);
   const monthTitle = useMemo(() => formatMonthScopeTitle(monthScope), [monthScope]);
+  const routeDomainLabel = useMemo(() => formatOpsDomainLabel(routeDomain), [routeDomain]);
   const activeProfileName = useMemo(
     () => profiles.find((profile) => profile.id === selectedProfileId)?.name || 'All businesses',
     [profiles, selectedProfileId]
@@ -680,6 +717,14 @@ export function ChatThreadScreen() {
     return tools;
   }, [isWorkerAccessible, routeDomain]);
   const allowedToolSet = useMemo(() => new Set<ToolTag>(toolsIntended.map(canonicalizeToolTag)), [toolsIntended]);
+  const headerSubtitle = useMemo(() => {
+    if (isTaskThread) {
+      return `${activeProfileName} · ${routeDomainLabel}`;
+    }
+    return `${activeProfileName} · ${monthKey}`;
+  }, [activeProfileName, isTaskThread, monthKey, routeDomainLabel]);
+  const chatScreenLabel = useMemo(() => formatChatScreenLabel(mode, isTaskThread), [isTaskThread, mode]);
+  const starterPrompts = useMemo(() => starterPromptsForDomain(routeDomain), [routeDomain]);
   const messageBlockStyle = useMemo(
     () => ({
       minHeight: compactUi ? 88 : 101.5,
@@ -1504,61 +1549,105 @@ export function ChatThreadScreen() {
       <View style={styles.root}>
         <View style={styles.headerShell}>
           {useHomeChrome ? (
-            <View style={[styles.topBar, compactUi && styles.topBarCompact]}>
-              <TouchableOpacity
-                style={[styles.headerChip, styles.headerChipCompany, compactUi && styles.headerChipCompact]}
-                onPress={() => setBusinessOpen(true)}
-              >
-                <Text style={[styles.headerChipText, compactUi && styles.headerChipTextCompact]} numberOfLines={1}>
-                  {activeProfile?.name || 'Select business'}
-                </Text>
-                <Icon name="chevron-down" size={topChevronSize} color={colors.mutedForeground} />
-              </TouchableOpacity>
+            <>
+              <View style={[styles.topBar, compactUi && styles.topBarCompact]}>
+                <TouchableOpacity
+                  style={[styles.headerChip, styles.headerChipCompany, compactUi && styles.headerChipCompact]}
+                  onPress={() => setBusinessOpen(true)}
+                >
+                  <Text style={[styles.headerChipText, compactUi && styles.headerChipTextCompact]} numberOfLines={1}>
+                    {activeProfile?.name || 'Select business'}
+                  </Text>
+                  <Icon name="chevron-down" size={topChevronSize} color={colors.mutedForeground} />
+                </TouchableOpacity>
 
-              {governModeEnabled ? (
-                <View style={styles.topBarModeSlot}>
-                  <MobileSegmentedControl<PrimaryMode>
-                    value="chat"
-                    onChange={handlePrimaryModeChange}
-                    compact={compactUi}
-                    style={styles.topBarModeControl}
-                    items={[
-                      {
-                        value: 'chat',
-                        label: 'Chat',
-                        icon: <Icon name="message-square-text" size={toolbarIconSize} color={colors.foreground} />,
-                      },
-                      {
-                        value: 'govern',
-                        label: 'Govern',
-                        icon: <Icon name="settings" size={toolbarIconSize} color={colors.mutedForeground} />,
-                      },
-                    ]}
-                  />
+                {governModeEnabled ? (
+                  <View style={styles.topBarModeSlot}>
+                    <MobileSegmentedControl<PrimaryMode>
+                      value="chat"
+                      onChange={handlePrimaryModeChange}
+                      compact={compactUi}
+                      style={styles.topBarModeControl}
+                      items={[
+                        {
+                          value: 'chat',
+                          label: 'Chat',
+                          icon: <Icon name="message-square-text" size={toolbarIconSize} color={colors.foreground} />,
+                        },
+                        {
+                          value: 'govern',
+                          label: 'Govern',
+                          icon: <Icon name="settings" size={toolbarIconSize} color={colors.mutedForeground} />,
+                        },
+                      ]}
+                    />
+                  </View>
+                ) : null}
+              </View>
+
+              <View style={[styles.screenIntroCard, compactUi && styles.screenIntroCardCompact]}>
+                <View style={styles.screenIntroMetaRow}>
+                  <View style={styles.screenIntroMetaChip}>
+                    <Text style={styles.screenIntroMetaChipText}>{chatScreenLabel}</Text>
+                  </View>
+                  <View style={styles.screenIntroMetaChip}>
+                    <Text style={styles.screenIntroMetaChipText}>{routeDomainLabel}</Text>
+                  </View>
+                  <View style={styles.screenIntroMetaChip}>
+                    <Text style={styles.screenIntroMetaChipText}>{monthTitle}</Text>
+                  </View>
                 </View>
-              ) : null}
-            </View>
+                <Text style={styles.screenIntroTitle}>
+                  {isTaskThread ? 'Continue with live task context' : 'Message Stimulir natively'}
+                </Text>
+                <Text style={styles.screenIntroSub} numberOfLines={1}>
+                  {headerSubtitle}
+                </Text>
+                <Text style={styles.screenIntroBody}>
+                  {isTaskThread
+                    ? 'Stay in the native chat flow while you review the pinned task context, ask for next steps, or draft follow-up.'
+                    : `Start from prompts, ask for a plan, or move directly into ${routeDomainLabel.toLowerCase()} work for ${monthTitle}.`}
+                </Text>
+                {messages.length === 0 && !isTaskThread ? (
+                  <View style={styles.screenIntroPromptRow}>
+                    {starterPrompts.map((prompt: string) => (
+                      <TouchableOpacity
+                        key={prompt}
+                        style={styles.screenIntroPromptChip}
+                        onPress={() => {
+                          setInput(prompt);
+                          requestAnimationFrame(() => inputRef.current?.focus());
+                        }}
+                      >
+                        <Text style={styles.screenIntroPromptText}>{prompt}</Text>
+                      </TouchableOpacity>
+                    ))}
+                  </View>
+                ) : null}
+              </View>
+            </>
           ) : (
             <View style={styles.header}>
               <TouchableOpacity
-                style={[styles.backButton, showHistoryShortcut && styles.backButtonIconOnly]}
+                style={styles.backButton}
                 onPress={handleBackPress}
-                accessibilityLabel={showHistoryShortcut ? 'Open chat and notification history' : 'Back'}
+                accessibilityLabel={showHistoryShortcut ? 'Back to inbox' : 'Back'}
               >
                 <Icon
-                  name={showHistoryShortcut ? 'message-square-text' : 'arrow-left'}
+                  name={showHistoryShortcut ? 'menu' : 'arrow-left'}
                   size={16}
                   color={colors.foreground}
                 />
-                {showHistoryShortcut ? null : <Text style={styles.backText}>Back</Text>}
+                <Text style={styles.backText}>{showHistoryShortcut ? 'Inbox' : 'Back'}</Text>
               </TouchableOpacity>
 
               <View style={styles.headerCenter}>
-                {sessionTitle ? (
-                  <Text style={styles.headerTitle} numberOfLines={1} ellipsizeMode="tail">
-                    {sessionTitle}
-                  </Text>
-                ) : null}
+                <Text style={styles.headerTitle} numberOfLines={1} ellipsizeMode="tail">
+                  {sessionTitle}
+                </Text>
+                <Text style={styles.headerSub} numberOfLines={1} ellipsizeMode="tail">
+                  {headerSubtitle}
+                </Text>
               </View>
               {governModeEnabled ? (
                 <MobileSegmentedControl<PrimaryMode>
@@ -1607,6 +1696,49 @@ export function ChatThreadScreen() {
             contentContainerStyle={threadContentStyle}
             onContentSizeChange={() => scrollRef.current?.scrollToEnd({ animated: true })}
           >
+            {messages.length === 0 && !useHomeChrome ? (
+              <View style={styles.emptyStateCard}>
+                <View style={styles.emptyStateMetaRow}>
+                  <View style={styles.emptyStateMetaChip}>
+                    <Text style={styles.emptyStateMetaChipText}>{routeDomainLabel}</Text>
+                  </View>
+                  <View style={styles.emptyStateMetaChip}>
+                    <Text style={styles.emptyStateMetaChipText}>{monthTitle}</Text>
+                  </View>
+                  {isTaskThread ? (
+                    <View style={styles.emptyStateMetaChip}>
+                      <Text style={styles.emptyStateMetaChipText}>
+                        {effectivePinnedAttachments.length} pinned
+                      </Text>
+                    </View>
+                  ) : null}
+                </View>
+                <Text style={styles.emptyStateTitle}>
+                  {isTaskThread ? 'Ask about the pinned task context' : 'Start a native workspace chat'}
+                </Text>
+                <Text style={styles.emptyStateBody}>
+                  {isTaskThread
+                    ? 'Use the composer below to review the attached task context, request follow-up, or draft the next action.'
+                    : `Ask Stimulir to plan, summarize, or unblock ${routeDomainLabel.toLowerCase()} work for ${monthTitle}.`}
+                </Text>
+                {!isTaskThread ? (
+                  <View style={styles.emptyStatePromptRow}>
+                    {starterPrompts.map((prompt: string) => (
+                      <TouchableOpacity
+                        key={prompt}
+                        style={styles.emptyStatePromptChip}
+                        onPress={() => {
+                          setInput(prompt);
+                          requestAnimationFrame(() => inputRef.current?.focus());
+                        }}
+                      >
+                        <Text style={styles.emptyStatePromptText}>{prompt}</Text>
+                      </TouchableOpacity>
+                    ))}
+                  </View>
+                ) : null}
+              </View>
+            ) : null}
             {messages.map((msg, index) => {
               const who = msg.role === 'assistant' ? 'Stimulir' : msg.role === 'user' ? 'You' : 'System';
               const isAssistant = msg.role === 'assistant';
@@ -1824,6 +1956,7 @@ export function ChatThreadScreen() {
               </TouchableOpacity>
 
               <TextInput
+                ref={inputRef}
                 value={input}
                 onChangeText={setInput}
                 style={styles.input}
@@ -2291,6 +2424,76 @@ const styles = StyleSheet.create({
     borderBottomColor: colors.border,
     backgroundColor: colors.card,
   },
+  screenIntroCard: {
+    marginHorizontal: spacing.md,
+    marginBottom: spacing.sm,
+    borderRadius: radii.lg,
+    borderWidth: 1,
+    borderColor: colors.borderSoft,
+    backgroundColor: colors.cardMuted,
+    paddingHorizontal: spacing.lg,
+    paddingVertical: spacing.lg,
+    gap: spacing.sm,
+  },
+  screenIntroCardCompact: {
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.md,
+    gap: spacing.xs,
+  },
+  screenIntroMetaRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: spacing.sm,
+  },
+  screenIntroMetaChip: {
+    borderRadius: radii.pill,
+    borderWidth: 1,
+    borderColor: colors.borderSoft,
+    backgroundColor: colors.card,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: spacing.xs,
+  },
+  screenIntroMetaChipText: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    fontWeight: '700',
+  },
+  screenIntroTitle: {
+    ...typography.h3,
+    color: colors.foreground,
+    fontSize: 24,
+    lineHeight: 30,
+    fontWeight: '700',
+  },
+  screenIntroSub: {
+    ...typography.bodyStrong,
+    color: colors.foreground,
+  },
+  screenIntroBody: {
+    ...typography.body,
+    color: colors.mutedForeground,
+    fontSize: 15,
+    lineHeight: 22,
+  },
+  screenIntroPromptRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: spacing.sm,
+    paddingTop: spacing.xs,
+  },
+  screenIntroPromptChip: {
+    borderRadius: radii.md,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm,
+  },
+  screenIntroPromptText: {
+    ...typography.bodyStrong,
+    color: colors.foreground,
+    fontWeight: '600',
+  },
   header: {
     paddingHorizontal: spacing.md,
     paddingTop: spacing.sm,
@@ -2300,7 +2503,7 @@ const styles = StyleSheet.create({
     gap: spacing.sm,
   },
   backButton: {
-    minWidth: 82,
+    minWidth: 84,
     height: 38,
     borderRadius: radii.sm,
     borderWidth: 1,
@@ -2310,11 +2513,6 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     flexDirection: 'row',
     gap: spacing.xs,
-  },
-  backButtonIconOnly: {
-    minWidth: 38,
-    width: 38,
-    gap: 0,
   },
   backText: { ...typography.bodyStrong, color: colors.foreground },
   headerCenter: { flex: 1, minWidth: 0, alignItems: 'center', paddingHorizontal: spacing.xs },
@@ -2341,6 +2539,66 @@ const styles = StyleSheet.create({
   },
   headerArtifactsText: { ...typography.bodyStrong, color: colors.foreground, fontWeight: '500' },
   center: { flex: 1, alignItems: 'center', justifyContent: 'center' },
+  emptyStateCard: {
+    marginTop: spacing.sm,
+    marginBottom: spacing.md,
+    borderRadius: radii.lg,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    paddingHorizontal: spacing.lg,
+    paddingVertical: spacing.lg,
+    gap: spacing.md,
+  },
+  emptyStateMetaRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: spacing.sm,
+  },
+  emptyStateMetaChip: {
+    borderRadius: radii.pill,
+    borderWidth: 1,
+    borderColor: colors.borderSoft,
+    backgroundColor: colors.secondary,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: spacing.xs,
+  },
+  emptyStateMetaChipText: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    fontWeight: '700',
+  },
+  emptyStateTitle: {
+    ...typography.h3,
+    color: colors.foreground,
+    fontSize: 22,
+    lineHeight: 28,
+    fontWeight: '700',
+  },
+  emptyStateBody: {
+    ...typography.body,
+    color: colors.mutedForeground,
+    fontSize: 15,
+    lineHeight: 22,
+  },
+  emptyStatePromptRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: spacing.sm,
+  },
+  emptyStatePromptChip: {
+    borderRadius: radii.md,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.secondary,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm,
+  },
+  emptyStatePromptText: {
+    ...typography.bodyStrong,
+    color: colors.foreground,
+    fontWeight: '600',
+  },
   thread: {
     paddingBottom: 214,
   },

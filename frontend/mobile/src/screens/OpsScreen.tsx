@@ -74,6 +74,12 @@ function defaultViewModeForDomain(domain: OpsDomain): MobileViewMode {
   return domain === 'finance' ? 'swipe' : 'board';
 }
 
+function formatOpsDomainLabel(domain: OpsDomain): string {
+  if (domain === 'engineering') return 'Engineering';
+  if (domain === 'growth') return 'Growth';
+  return 'Finance';
+}
+
 function monthLabel(scope: MonthScope): string {
   return `${MONTHS[scope.month - 1]} ${scope.year}`;
 }
@@ -532,6 +538,23 @@ export function OpsScreen() {
     () => `${monthScope.year}-${String(monthScope.month).padStart(2, '0')}`,
     [monthScope.month, monthScope.year]
   );
+  const currentMonthTitle = useMemo(() => monthLabel(monthScope), [monthScope]);
+  const opsDomainLabel = useMemo(() => formatOpsDomainLabel(opsDomain), [opsDomain]);
+  const viewModeLabel = useMemo(() => {
+    if (viewMode === 'swipe') return 'Swipe review';
+    if (viewMode === 'list') return 'List review';
+    return 'Board review';
+  }, [viewMode]);
+  const visibleTaskLabel = useMemo(() => `${tasks.length} ${tasks.length === 1 ? 'item' : 'items'} visible`, [tasks.length]);
+  const homeHeaderBody = useMemo(() => {
+    if (opsDomain === 'engineering') {
+      return 'Triage the issue queue, inspect blockers, and move into chat when a task needs deeper context.';
+    }
+    if (opsDomain === 'growth') {
+      return 'Work signals and leads, qualify momentum, and carry the next decision into chat when a thread needs collaboration.';
+    }
+    return 'Review finance work, clear exceptions quickly, and open chat when a task needs narrative or follow-up.';
+  }, [opsDomain]);
 
   const onRefresh = useCallback(async () => {
     await refresh(true);
@@ -807,6 +830,49 @@ export function OpsScreen() {
         ) : null}
       </View>
 
+      <View style={[styles.screenHeaderCard, compactUi && styles.screenHeaderCardCompact]}>
+        <View style={styles.screenHeaderMetaRow}>
+          <View style={styles.screenHeaderMetaChip}>
+            <Text style={styles.screenHeaderMetaChipText}>{opsDomainLabel}</Text>
+          </View>
+          <View style={styles.screenHeaderMetaChip}>
+            <Text style={styles.screenHeaderMetaChipText}>{currentMonthKey}</Text>
+          </View>
+          <View style={styles.screenHeaderMetaChip}>
+            <Text style={styles.screenHeaderMetaChipText}>{viewModeLabel}</Text>
+          </View>
+        </View>
+        <Text style={styles.screenHeaderTitle}>{opsDomainLabel} workspace</Text>
+        <Text style={styles.screenHeaderSubtitle} numberOfLines={1}>
+          {activeProfile?.name || 'All businesses'} · {currentMonthTitle}
+        </Text>
+        <Text style={styles.screenHeaderBody}>{homeHeaderBody}</Text>
+        <View style={styles.screenHeaderSummaryRow}>
+          <View style={styles.screenHeaderSummaryChip}>
+            <Text style={styles.screenHeaderSummaryChipText}>{visibleTaskLabel}</Text>
+          </View>
+          {headerStats.map((stat: HeaderStat) => {
+            const tone = statusPillStyles(stat.tone, false);
+            return (
+              <View
+                key={stat.id}
+                style={[
+                  styles.screenHeaderSummaryChip,
+                  {
+                    backgroundColor: tone.backgroundColor,
+                    borderColor: tone.borderColor,
+                  },
+                ]}
+              >
+                <Text style={[styles.screenHeaderSummaryChipText, { color: tone.textColor }]}>
+                  {stat.value} {stat.label.toLowerCase()}
+                </Text>
+              </View>
+            );
+          })}
+        </View>
+      </View>
+
       <View style={[styles.toolbar, compactUi && styles.toolbarCompact]}>
         <View style={styles.toolbarSegmentSlot}>
           <MobileSegmentedControl<MobileViewMode>
@@ -849,7 +915,7 @@ export function OpsScreen() {
           </TouchableOpacity>
         </View>
 
-        {headerStats.map((stat) => {
+        {headerStats.map((stat: HeaderStat) => {
           const active = filters.status.length === 1 && filters.status[0] === stat.id;
           const tone = statusPillStyles(stat.tone, active);
           return (
@@ -1757,6 +1823,76 @@ const styles = StyleSheet.create({
   headerChipTextCompact: {
     fontSize: 12,
     lineHeight: 16,
+  },
+  screenHeaderCard: {
+    marginHorizontal: spacing.md,
+    marginBottom: spacing.sm,
+    borderRadius: radii.lg,
+    borderWidth: 1,
+    borderColor: colors.borderSoft,
+    backgroundColor: colors.cardMuted,
+    paddingHorizontal: spacing.lg,
+    paddingVertical: spacing.lg,
+    gap: spacing.sm,
+  },
+  screenHeaderCardCompact: {
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.md,
+    gap: spacing.xs,
+  },
+  screenHeaderMetaRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: spacing.sm,
+  },
+  screenHeaderMetaChip: {
+    borderRadius: radii.pill,
+    borderWidth: 1,
+    borderColor: colors.borderSoft,
+    backgroundColor: colors.card,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: spacing.xs,
+  },
+  screenHeaderMetaChipText: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    fontWeight: '700',
+  },
+  screenHeaderTitle: {
+    ...typography.h3,
+    color: colors.foreground,
+    fontSize: 24,
+    lineHeight: 30,
+    fontWeight: '700',
+  },
+  screenHeaderSubtitle: {
+    ...typography.bodyStrong,
+    color: colors.foreground,
+  },
+  screenHeaderBody: {
+    ...typography.body,
+    color: colors.mutedForeground,
+    fontSize: 15,
+    lineHeight: 22,
+  },
+  screenHeaderSummaryRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: spacing.sm,
+    paddingTop: spacing.xs,
+  },
+  screenHeaderSummaryChip: {
+    borderRadius: radii.md,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm,
+  },
+  screenHeaderSummaryChipText: {
+    ...typography.bodyStrong,
+    color: colors.foreground,
+    fontWeight: '600',
   },
 
   toolbar: {

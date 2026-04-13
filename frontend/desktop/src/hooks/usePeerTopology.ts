@@ -8,7 +8,7 @@ interface PeersResponse {
 }
 
 async function fetchPeers(): Promise<PeersResponse> {
-  const { data } = await apiClient.get<PeersResponse>('/api/v1/hybrie/peers')
+  const { data } = await apiClient.get<PeersResponse>('/api/v1/devices/hybrie/peers')
   return data
 }
 

@@ -17,9 +17,18 @@ import { MonthScopeProvider } from './src/state/month-scope';
 import type { RootStackParamList } from './src/navigation/types';
 import { useNativeDeepLinks } from './src/hooks/useNativeDeepLinks';
 import { queryClient, queryPersister } from './src/lib/query/client';
+import { NativeAdaptiveComputeOverlay } from './src/components/mobile/NativeAdaptiveComputeOverlay';
 
 enableScreens();
 const NAVIGATION_STATE_STORAGE_KEY = 'stimulir:native_navigation_state:v1';
+
+function getDeepestRouteName(state: any): string | undefined {
+  const index = Number(state?.index ?? 0);
+  const route = state?.routes?.[index];
+  if (!route) return undefined;
+  if (route.state) return getDeepestRouteName(route.state);
+  return route.name as string;
+}
 
 export default function App() {
   usePushDeepLinks();
@@ -54,6 +63,7 @@ function NavigationRoot() {
   const [navReady, setNavReady] = React.useState(false);
   const [navStateReady, setNavStateReady] = React.useState(false);
   const [initialNavState, setInitialNavState] = React.useState<any>(undefined);
+  const [currentRouteName, setCurrentRouteName] = React.useState<string | undefined>(undefined);
 
   useNativeDeepLinks({
     navigationRef,
@@ -99,13 +109,24 @@ function NavigationRoot() {
       ref={navigationRef}
       onReady={() => {
         setNavReady(true);
+        setCurrentRouteName(navigationRef.getCurrentRoute()?.name);
       }}
-      onStateChange={(state) => {
+      onStateChange={(state: any) => {
+        setCurrentRouteName(getDeepestRouteName(state));
         if (!state || !ready || !isAuthenticated) return;
         AsyncStorage.setItem(NAVIGATION_STATE_STORAGE_KEY, JSON.stringify(state)).catch(() => undefined);
       }}
     >
       <RootNavigator />
+      <NativeAdaptiveComputeOverlay
+        visible={
+          ready &&
+          isAuthenticated &&
+          currentRouteName !== 'ManagedAuth' &&
+          currentRouteName !== 'WebApp' &&
+          currentRouteName !== 'SignIn'
+        }
+      />
     </NavigationContainer>
   );
 }

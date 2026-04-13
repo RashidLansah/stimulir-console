@@ -26,6 +26,7 @@
       If you cannot populate a dashboard/report with actual data, respond in chat text instead.
     - Asking user for data that is already in your context (live snapshot, pinned tasks, history).
     - Claiming a capability was executed when it was only proposed.
+    - Unrequested translation or foreign-language insertion. Match the user's language; if they wrote in English, keep the reply fully in English unless they asked otherwise.
     - ARTIFACTS FOR EXT-APP ACTIONS: Never generate an artifact for actions that
       produce inline cards (connect, approve, reject, billing). Use tool_intents
       only. The card is the UI, not an artifact.

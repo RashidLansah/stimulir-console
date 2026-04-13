@@ -1387,6 +1387,8 @@ async function readVoiceRuntimeState() {
       approvedByAppVersion: typeof parsed.approvedByAppVersion === 'string' ? parsed.approvedByAppVersion : null,
       installedAt: typeof parsed.installedAt === 'string' ? parsed.installedAt : null,
       lastError: typeof parsed.lastError === 'string' ? parsed.lastError : null,
+      endpointId: typeof parsed.endpointId === 'string' ? parsed.endpointId : null,
+      hostname: typeof parsed.hostname === 'string' ? parsed.hostname : null,
     };
   } catch (_error) {
     return defaults;
@@ -1528,6 +1530,8 @@ async function readHybrieRuntimeState() {
     approvedByAppVersion: null,
     installedAt: null,
     lastError: null,
+    endpointId: null,
+    hostname: null,
   };
 
   try {
@@ -1542,6 +1546,8 @@ async function readHybrieRuntimeState() {
       approvedByAppVersion: typeof parsed.approvedByAppVersion === 'string' ? parsed.approvedByAppVersion : null,
       installedAt: typeof parsed.installedAt === 'string' ? parsed.installedAt : null,
       lastError: typeof parsed.lastError === 'string' ? parsed.lastError : null,
+      endpointId: typeof parsed.endpointId === 'string' ? parsed.endpointId : null,
+      hostname: typeof parsed.hostname === 'string' ? parsed.hostname : null,
     };
   } catch (_error) {
     return defaults;
@@ -1556,6 +1562,8 @@ async function writeHybrieRuntimeState(nextState) {
     approvedByAppVersion: nextState.approvedByAppVersion || null,
     installedAt: nextState.installedAt || null,
     lastError: nextState.lastError || null,
+    endpointId: nextState.endpointId || null,
+    hostname: nextState.hostname || null,
   };
   await fs.promises.mkdir(getHybrieRuntimeRoot(), { recursive: true });
   await fs.promises.mkdir(path.dirname(getHybrieRuntimeStatePath()), { recursive: true });
@@ -1601,7 +1609,7 @@ function buildHybrieRuntimeStatus(state) {
     installPath: installerPath,
     runtimePath: getHybrieRuntimeRoot(),
     irohConnected: false,
-    endpointId: null,
+    endpointId: state.endpointId || null,
     version: readHybrieManifestVersion(),
     approvedAt: state.approvedAt || null,
     installedAt: state.installedAt || null,
@@ -1642,7 +1650,7 @@ async function runHybrieInstaller(installerPath) {
 }
 
 function getHybrieHealthUrl() {
-  return `http://127.0.0.1:${HYBRIE_SERVER_PORT}/v1/health`;
+  return `http://${HYBRIE_INFERENCE_API_BIND}/v1/health`;
 }
 
 async function waitForHybrieHealthy(timeoutMs = HYBRIE_HEALTH_TIMEOUT_MS) {
@@ -1672,6 +1680,10 @@ async function waitForHybrieHealthy(timeoutMs = HYBRIE_HEALTH_TIMEOUT_MS) {
 async function startHybrieServer() {
   if (hybrieServerProcess && !hybrieServerProcess.killed) {
     await waitForHybrieHealthy();
+    const endpointId = await registerHybrieDevice();
+    if (endpointId) {
+      console.log(`[hybrie] Registered device with endpoint ID: ${endpointId}`);
+    }
     return;
   }
 
@@ -1711,6 +1723,10 @@ async function startHybrieServer() {
   hybrieServerProcess = child;
   try {
     await waitForHybrieHealthy();
+    const endpointId = await registerHybrieDevice();
+    if (endpointId) {
+      console.log(`[hybrie] Registered device with endpoint ID: ${endpointId}`);
+    }
   } catch (error) {
     try {
       child.kill('SIGTERM');
@@ -1736,6 +1752,45 @@ function stopHybrieServer() {
   return true;
 }
 
+async function registerHybrieDevice() {
+  try {
+    // Get endpoint ID from local hybrie-server
+    const http = require('http');
+    const nodeIdResp = await new Promise((resolve, reject) => {
+      http.get(`http://${HYBRIE_INFERENCE_API_BIND}/v1/node-id`, (res) => {
+        let data = '';
+        res.on('data', chunk => data += chunk);
+        res.on('end', () => {
+          try { resolve(JSON.parse(data)); } catch (e) { reject(e); }
+        });
+      }).on('error', reject);
+    });
+
+    if (!nodeIdResp || !nodeIdResp.node_id) {
+      console.log('[hybrie] No endpoint ID available, skipping registration');
+      return null;
+    }
+
+    const os = require('os');
+    const endpointId = nodeIdResp.node_id;
+
+    console.log(`[hybrie] Got endpoint ID: ${endpointId}`);
+
+    // Register with backend
+    // Note: the backend URL and auth token need to come from the app's stored config
+    // For now, store the endpoint ID in state so the renderer can do the registration
+    const state = await readHybrieRuntimeState();
+    state.endpointId = endpointId;
+    state.hostname = os.hostname();
+    await writeHybrieRuntimeState(state);
+
+    return endpointId;
+  } catch (err) {
+    console.error('[hybrie] Device registration failed:', err.message);
+    return null;
+  }
+}
+
 async function ensureHybrieRuntimeDependenciesReady() {
   let state = await readHybrieRuntimeState();
   let status = buildHybrieRuntimeStatus(state);
@@ -1744,6 +1799,7 @@ async function ensureHybrieRuntimeDependenciesReady() {
   }
   if (status.installed) {
     await startHybrieServer();
+    state = await readHybrieRuntimeState();
     return buildHybrieRuntimeStatus(state);
   }
 
@@ -1763,6 +1819,7 @@ async function ensureHybrieRuntimeDependenciesReady() {
       lastError: null,
     });
     await startHybrieServer();
+    state = await readHybrieRuntimeState();
     return buildHybrieRuntimeStatus(state);
   } catch (error) {
     state = await writeHybrieRuntimeState({
@@ -2807,7 +2864,8 @@ ipcMain.handle('desktop:hybrie-start', async () => {
       return { ...status, error: 'HybrIE runtime is not installed yet.' };
     }
     await startHybrieServer();
-    return buildHybrieRuntimeStatus(state);
+    const updatedState = await readHybrieRuntimeState();
+    return buildHybrieRuntimeStatus(updatedState);
   } catch (error) {
     const state = await readHybrieRuntimeState().catch(() => ({}));
     return {
@@ -2864,7 +2922,7 @@ ipcMain.handle('desktop:hybrie-health', async () => {
 
 ipcMain.handle('desktop:hybrie-peers', async () => {
   try {
-    const response = await fetch(`http://127.0.0.1:${HYBRIE_SERVER_PORT}/v1/peers`, {
+    const response = await fetch(`http://${HYBRIE_INFERENCE_API_BIND}/v1/peers`, {
       method: 'GET',
       headers: { accept: 'application/json' },
     });

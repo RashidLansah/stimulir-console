@@ -184,6 +184,33 @@ export type GrowthWorkerActivity = {
   };
 };
 
+export type HybriePeerRole = 'cloud' | 'desktop' | 'mobile';
+export type HybriePeerStatus = 'online' | 'connecting' | 'offline';
+
+export type HybriePeer = {
+  peerId: string;
+  hostname: string;
+  role: HybriePeerRole;
+  status: HybriePeerStatus;
+  capabilities: {
+    hasGpu: boolean;
+    hasD2lBridge: boolean;
+    hasEmbeddedLlm: boolean;
+    hasConditioning: boolean;
+    totalMemoryGb: number;
+    availableMemoryGb: number;
+    accessChannel?: 'web' | 'mobile' | null;
+  };
+  adapterCount: number;
+  latencyMs: number | null;
+  lastSeen: string;
+};
+
+export type HybriePeersResponse = {
+  peers: HybriePeer[];
+  p2p_enabled: boolean;
+};
+
 export type BusinessProfileMutation = {
   name: string;
   industry?: string | null;
@@ -1271,6 +1298,10 @@ export async function fetchTaskContinuation(taskId: string): Promise<any> {
 
 export async function fetchTaskExecutionDetail(taskId: string): Promise<TaskExecutionDetail> {
   return authFetch(`/api/v1/worker/execution/${encodeURIComponent(taskId)}`);
+}
+
+export async function fetchHybriePeers(): Promise<HybriePeersResponse> {
+  return authFetch('/api/v1/devices/hybrie/peers');
 }
 
 export type BrowserContextTakeoverStartResponse = {

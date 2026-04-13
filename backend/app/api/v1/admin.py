@@ -243,6 +243,13 @@ AI_FEATURE_DEFAULTS: Dict[str, Dict[str, Any]] = {
         "superadmin_only": False,
         "business_admin_toggleable": True,
     },
+    "tutor_mode": {
+        "label": "Tutor Mode",
+        "enabled": False,
+        "is_preview": True,
+        "superadmin_only": False,
+        "business_admin_toggleable": True,
+    },
     "adaptive_compute": {
         "label": "Adaptive Compute",
         "enabled": False,
