@@ -235,8 +235,9 @@ def test_truncate_to_budget_drops_low_priority():
 
 
 def test_response_contract_seed_includes_language_preservation_guardrail():
+    backend_dir = Path(__file__).resolve().parents[1]
     seed = yaml.safe_load(
-        Path("backend/prompts/stimulir_response_contract.yaml").read_text(encoding="utf-8")
+        (backend_dir / "prompts" / "stimulir_response_contract.yaml").read_text(encoding="utf-8")
     )
     content = seed[0]["content"]
 
@@ -245,8 +246,9 @@ def test_response_contract_seed_includes_language_preservation_guardrail():
 
 
 def test_quality_gate_seed_rejects_unrequested_translation():
+    backend_dir = Path(__file__).resolve().parents[1]
     seed = yaml.safe_load(
-        Path("backend/prompts/stimulir_quality_gate.yaml").read_text(encoding="utf-8")
+        (backend_dir / "prompts" / "stimulir_quality_gate.yaml").read_text(encoding="utf-8")
     )
     content = seed[0]["content"]
 
