@@ -23,6 +23,7 @@ from app.api.v1 import (
     finance_oauth,
     growth,
     growth_bulk_upload,
+    google_workspace,
     integrations,
     ops,
     notion_tools,
@@ -33,6 +34,7 @@ from app.api.v1 import (
     plaid_webhooks,
     sessions,
     tasks,
+    tutor,
     users,
     webhooks,
     worker,
@@ -72,6 +74,7 @@ api_router.include_router(notification_preferences.router, prefix="/notification
 # the parameterised /leads/{lead_id} routes.
 api_router.include_router(growth_bulk_upload.router, prefix="/growth", tags=["growth"])
 api_router.include_router(growth.router, prefix="/growth", tags=["growth"])
+api_router.include_router(google_workspace.router)
 api_router.include_router(ops.router, prefix="/ops", tags=["ops"])
 api_router.include_router(agent_ping.router, prefix="/agent-ping", tags=["agent-ping"])
 api_router.include_router(finance_chat.router, prefix="/finance-chat", tags=["finance-chat"])
@@ -90,5 +93,6 @@ api_router.include_router(tool_mail.router, prefix="/tool-mail", tags=["tool-mai
 api_router.include_router(tool_accounting.router, prefix="/tool-accounting", tags=["tool-accounting"])
 api_router.include_router(tool_doc.router, prefix="/tool-doc", tags=["tool-doc"])
 api_router.include_router(ledger.router, tags=["ledger"])
+api_router.include_router(tutor.router, prefix="/tutor", tags=["tutor"])
 api_router.include_router(voice_sessions.router, tags=["voice-sessions"])
 api_router.include_router(devices.router, prefix="/devices", tags=["devices"])

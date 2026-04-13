@@ -163,3 +163,6 @@ from app.models.growth import (
     NetworkRegion,
     SocialPlatform,
 )
+
+# Tutor proficiency tracking
+from app.models.tutor import UserFeatureProficiency

@@ -25,6 +25,14 @@ contextBridge.exposeInMainWorld('electron', {
     ipcRenderer.invoke('desktop:voice-transcribe', { audioBytes, mimeType, language }),
   speakVoiceText: (text) => ipcRenderer.invoke('desktop:voice-speak', text),
   stopVoiceTextPlayback: () => ipcRenderer.invoke('desktop:voice-stop-speaking'),
+  // HybrIE Runtime
+  getHybrieStatus: () => ipcRenderer.invoke('desktop:hybrie-status'),
+  approveHybrieInstall: () => ipcRenderer.invoke('desktop:hybrie-approve-install'),
+  prepareHybrieDependencies: () => ipcRenderer.invoke('desktop:hybrie-prepare'),
+  startHybrie: () => ipcRenderer.invoke('desktop:hybrie-start'),
+  stopHybrie: () => ipcRenderer.invoke('desktop:hybrie-stop'),
+  getHybrieHealth: () => ipcRenderer.invoke('desktop:hybrie-health'),
+  getHybriePeers: () => ipcRenderer.invoke('desktop:hybrie-peers'),
   focusMainWindow: () => ipcRenderer.invoke('desktop:focus-main-window'),
   managedAuth: {
     openLocalSession: (payload) => ipcRenderer.invoke('desktop:managed-auth-open-local', payload),

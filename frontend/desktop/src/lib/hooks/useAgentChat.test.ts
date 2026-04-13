@@ -138,6 +138,56 @@ describe('useAgentChat pinned attachments', () => {
     expect(pinnedCount).toBe(1);
   });
 
+  it('derives engineering sandbox runtime context from an attached developer worker pin', async () => {
+    const { result } = renderHook(() =>
+      useAgentChat({
+        mode: 'chat',
+        transport: 'engineering',
+        autoConnect: false,
+      })
+    );
+
+    await act(async () => {
+      await result.current.createSession('chat', {
+        topicId: 'eng-topic-1',
+        metadata: {
+          domain: 'engineering_ops',
+          sandboxEnabled: false,
+          sandboxMode: 'off',
+        },
+      });
+    });
+
+    await act(async () => {
+      await result.current.sendMessage(
+        'inspect the repo and fix the bug',
+        [
+          {
+            id: 'tool:developer-worker',
+            type: 'developer_worker',
+            name: 'Developer Worker',
+            content: JSON.stringify({
+              tool: 'developer_worker',
+              executionTarget: 'local_project',
+              permissionProfile: 'full',
+              workspacePath: '/Users/test/workspace/repo',
+              clientPlatform: 'desktop',
+            }),
+          },
+        ],
+        { attachmentsMode: 'pinned' }
+      );
+    });
+
+    expect(capturedRequests.length).toBe(1);
+    expect(capturedRequests[0].context.domain).toBe('engineering_ops');
+    expect(capturedRequests[0].context.sandbox_enabled).toBe(true);
+    expect(capturedRequests[0].context.sandbox_mode).toBe('auto');
+    expect(capturedRequests[0].context.sandbox_execution_target).toBe('local_project');
+    expect(capturedRequests[0].context.sandbox_permission_profile).toBe('full');
+    expect(capturedRequests[0].context.sandbox_workspace_path).toBe('/Users/test/workspace/repo');
+  });
+
   it('does not wipe in-flight messages when loadSession is called with the active session id', async () => {
     streamMode = 'manual';
 

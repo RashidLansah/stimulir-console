@@ -38,6 +38,10 @@ class SessionCreateRequest(BaseModel):
     context: dict[str, Any] | None = None
 
 
+class SessionContextUpdateRequest(BaseModel):
+    context: dict[str, Any]
+
+
 class MessageRequest(BaseModel):
     content: str
     transport: str | None = "text"
@@ -107,6 +111,15 @@ async def get_session(session_id: str) -> dict[str, Any]:
     if session is None:
         raise HTTPException(status_code=404, detail="Unknown voice session")
     return session.to_state_snapshot()
+
+
+@app.patch("/sessions/{session_id}/context")
+async def patch_session_context(session_id: str, request: SessionContextUpdateRequest) -> dict[str, Any]:
+    session = registry.get(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="Unknown voice session")
+    await runtime.update_context(session, request.context)
+    return {"success": True, "sessionId": session.session_id, "state": session.to_state_snapshot()}
 
 
 @app.get("/sessions/{session_id}/events")

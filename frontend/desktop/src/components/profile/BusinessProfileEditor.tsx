@@ -71,6 +71,7 @@ import {
 import { getToolsIntendedForOpsDomain, type IntendedToolTag, type OpsDomain } from '@/lib/context-studio/intended-tools';
 import { storeReturnTo } from '@/lib/navigation/continuity';
 import { useScopeStore } from '@/lib/stores/scope-store';
+import { useIsMobile } from '@/lib/hooks/useIsMobile';
 import {
   OAUTH_EVENT_KEY,
   isFreshOAuthEvent,
@@ -89,9 +90,10 @@ import {
   resyncIntegrationViaCapability,
   updateIntegrationSettingsViaCapability,
 } from '@/lib/api/integrations';
+import { readTutorModePreference, writeTutorModePreference } from '@/lib/voice/tutor-mode-preference';
+import { buildBusinessProfileIndustryOptions, normalizeBusinessProfileIndustry } from './business-profile-industry';
 
-type McpProvider = 'github_mcp' | 'linear_mcp' | 'notion_mcp';
-type AiProvider = 'anthropic' | 'openai_codex';
+type McpProvider = 'github_mcp' | 'linear_mcp' | 'notion_mcp' | 'google_workspace';
 type MailProvider = 'gmail' | 'outlook';
 type BusinessOpsProvider = 'attio' | 'stripe';
 type AuditMode = 'timeline' | 'retro_video';
@@ -205,6 +207,7 @@ interface ProfileFormState {
     threshold?: number;
     requires_mfa?: boolean;
     requires_approval?: boolean;
+    govern_mode_enabled?: boolean;
     approvers?: string[];
     auto_approve_categories?: string[];
     [key: string]: any;
@@ -229,13 +232,14 @@ function sortJsonValue(value: any): any {
 function buildProfileFormState(profile?: BusinessProfile | null): ProfileFormState {
   return {
     name: profile?.name || '',
-    industry: profile?.industry || '',
+    industry: normalizeBusinessProfileIndustry(profile?.industry),
     metadata: sortJsonValue(profile?.metadata || { size: '', location: '' }),
     vendor_patterns: sortJsonValue(profile?.vendor_patterns || {}),
     approval_workflows: sortJsonValue({
       threshold: 1000,
       requires_mfa: false,
       requires_approval: true,
+      govern_mode_enabled: false,
       ...(profile?.approval_workflows || {}),
     }),
   };
@@ -310,6 +314,40 @@ function CommunicationLinkQr({
   );
 }
 
+function SettingToggle({
+  checked,
+  onClick,
+  disabled = false,
+  ariaLabel,
+}: {
+  checked: boolean;
+  onClick: () => void;
+  disabled?: boolean;
+  ariaLabel: string;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      disabled={disabled}
+      className={cn(
+        'relative inline-flex h-7 w-12 shrink-0 rounded-full transition-colors',
+        checked ? 'bg-primary' : 'bg-secondary',
+        disabled ? 'cursor-not-allowed opacity-60' : 'cursor-pointer'
+      )}
+      aria-pressed={checked}
+      aria-label={ariaLabel}
+    >
+      <span
+        className={cn(
+          'absolute top-1 h-5 w-5 rounded-full bg-white shadow transition-transform',
+          checked ? 'translate-x-6' : 'translate-x-1'
+        )}
+      />
+    </button>
+  );
+}
+
 const ACCOUNTING_PROVIDER_META: Record<string, { blurb: string }> = {
   xero: { blurb: 'Bank feeds, bills and invoices' },
   quickbooks: { blurb: 'Banking, bills and invoices' },
@@ -336,7 +374,14 @@ function isMailProvider(value: string): value is MailProvider {
 }
 
 function isMcpProvider(value: string): value is McpProvider {
-  return value === 'github_mcp' || value === 'linear_mcp' || value === 'notion_mcp';
+  return value === 'github_mcp' || value === 'linear_mcp' || value === 'notion_mcp' || value === 'google_workspace';
+}
+
+function mcpProviderToToolTag(provider: McpProvider): IntendedToolTag {
+  if (provider === 'github_mcp') return 'github';
+  if (provider === 'linear_mcp') return 'linear';
+  if (provider === 'google_workspace') return 'google_workspace';
+  return 'notion';
 }
 
 function closePopupSafely(popup: Window | null | undefined) {
@@ -576,6 +621,10 @@ function McpProviderLogo({ provider }: { provider: McpProvider }) {
     );
   }
 
+  if (provider === 'google_workspace') {
+    return <img src={PROVIDER_ICONS.google_workspace} alt="Google Workspace" className="h-[18px] w-[18px] object-contain" />;
+  }
+
   // Notion (default)
   return (
     <svg viewBox="0 0 24 24" className="h-[18px] w-[18px] text-black" aria-hidden="true">
@@ -597,6 +646,7 @@ export function BusinessProfileEditor({
   onTabChange,
 }: BusinessProfileEditorProps) {
   const [activeTab, setActiveTab] = useState<BusinessProfileEditorTab>(normalizeBusinessProfileEditorTab(initialTab));
+  const isMobile = useIsMobile();
   const [saving, setSaving] = useState(false);
   const [loadingMembers, setLoadingMembers] = useState(false);
   const [members, setMembers] = useState<Member[]>([]);
@@ -612,6 +662,7 @@ export function BusinessProfileEditor({
   const workspaceMonthKey = `${monthScope.year}-${String(monthScope.month).padStart(2, '0')}`;
   const isOverlord = Boolean((user as any)?.is_superadmin);
   const profileId = profile?.id ?? null;
+  const [tutorModeEnabled, setTutorModeEnabled] = useState<boolean>(() => readTutorModePreference(profileId));
 
   // Integration state
   const [providers, setProviders] = useState<Provider[]>([]);
@@ -663,9 +714,7 @@ export function BusinessProfileEditor({
   // MCP integrations (business-scoped, secure tokens stored server-side)
   const [mcpIntegrations, setMcpIntegrations] = useState<Record<McpProvider, McpConfig> | null>(null);
   const [loadingMcpIntegrations, setLoadingMcpIntegrations] = useState(false);
-  const [connectingMcpProvider, setConnectingMcpProvider] = useState<McpProvider | AiProvider | null>(null);
-  // AI Provider integrations (OAuth-based, same backend model as MCP)
-  const [aiProviderIntegrations, setAiProviderIntegrations] = useState<Record<AiProvider, McpConfig> | null>(null);
+  const [connectingMcpProvider, setConnectingMcpProvider] = useState<McpProvider | null>(null);
   const [loadingAuditSettings, setLoadingAuditSettings] = useState(false);
   const [auditSettings, setAuditSettings] = useState<AuditSettingsPayload>({
     finance_mode: 'timeline',
@@ -711,6 +760,10 @@ export function BusinessProfileEditor({
     }
     return keys;
   }, [aiWorkspaceAccess]);
+
+  useEffect(() => {
+    setTutorModeEnabled(readTutorModePreference(profileId));
+  }, [profileId]);
   const providerInfoByKey = useMemo(
     () => new Map(providers.map((provider) => [provider.key, provider])),
     [providers]
@@ -943,20 +996,9 @@ export function BusinessProfileEditor({
         github_mcp: rows.find((r) => r.provider === 'github_mcp') || defaultConfig('github_mcp'),
         linear_mcp: rows.find((r) => r.provider === 'linear_mcp') || defaultConfig('linear_mcp'),
         notion_mcp: rows.find((r) => r.provider === 'notion_mcp') || defaultConfig('notion_mcp'),
+        google_workspace: rows.find((r) => r.provider === 'google_workspace') || defaultConfig('google_workspace'),
       };
       setMcpIntegrations(next);
-      // Also populate AI provider integrations from the same response
-      const aiDefaultConfig = (provider: AiProvider): McpConfig => ({
-        provider,
-        enabled: false,
-        has_token: false,
-        auth_type: 'oauth',
-        config: {},
-      });
-      setAiProviderIntegrations({
-        anthropic: rows.find((r) => r.provider === 'anthropic') || aiDefaultConfig('anthropic'),
-        openai_codex: rows.find((r) => r.provider === 'openai_codex') || aiDefaultConfig('openai_codex'),
-      });
       return next;
     } catch (error) {
       console.error('Failed to fetch MCP configs:', error);
@@ -1232,6 +1274,13 @@ export function BusinessProfileEditor({
     }
   }, [addToast, fetchAiWorkspaceAccess, profile?.id]);
 
+  const handleToggleTutorMode = useCallback(() => {
+    if (!profileId) return;
+    const nextEnabled = !tutorModeEnabled;
+    setTutorModeEnabled(nextEnabled);
+    writeTutorModePreference(profileId, nextEnabled);
+  }, [profileId, tutorModeEnabled]);
+
   const setMcpEnabled = async (provider: McpProvider, enabled: boolean) => {
     if (!profile) return;
     try {
@@ -1284,7 +1333,7 @@ export function BusinessProfileEditor({
     }
   };
 
-  const connectMcpOAuth = async (provider: McpProvider | AiProvider) => {
+  const connectMcpOAuth = async (provider: McpProvider) => {
     if (!profile) return;
     setConnectingMcpProvider(provider);
     try {
@@ -1326,8 +1375,7 @@ export function BusinessProfileEditor({
       const pollMcpStatus = async () => {
         if (settled) return;
         const current = await fetchMcpIntegrations();
-        // Check MCP map or AI provider map depending on provider type
-        const row = (current as any)?.[provider] ?? aiProviderIntegrations?.[provider as AiProvider];
+        const row = current?.[provider];
         if (isConnectedRow(row)) {
           await settleMcpFlow({ connected: true });
         }
@@ -2969,8 +3017,10 @@ export function BusinessProfileEditor({
   const ownerManagedAiFeatures = (aiWorkspaceAccess?.features || []).filter(
     (row) => Boolean(row.business_admin_toggleable) && resolveAiToggleVisibility(row).visible
   );
+  const visibleOwnerManagedAiFeatures = ownerManagedAiFeatures;
   const showOwnerManagedAiWorkspaces = loadingAiWorkspaceAccess || ownerManagedAiWorkspaces.length > 0;
-  const showOwnerManagedAiFeatures = loadingAiWorkspaceAccess || ownerManagedAiFeatures.length > 0;
+  const showOwnerManagedAiFeatures = loadingAiWorkspaceAccess || visibleOwnerManagedAiFeatures.length > 0;
+  const showOwnerManagedAiControls = showOwnerManagedAiWorkspaces || showOwnerManagedAiFeatures;
   const workspaceAuditFeature = (aiWorkspaceAccess?.features || []).find(
     (row) => row.key === WORKSPACE_AUDIT_FEATURE_KEY
   ) || null;
@@ -2986,6 +3036,10 @@ export function BusinessProfileEditor({
         : workspaceAuditFeature.superadmin_only
           ? 'Workspace audit is currently restricted to superadmin.'
           : 'Workspace audit is not available for this business.';
+  const industryOptions = useMemo(
+    () => buildBusinessProfileIndustryOptions(formData.industry),
+    [formData.industry]
+  );
 
   const handleSave = async () => {
     setSaving(true);
@@ -3142,6 +3196,11 @@ export function BusinessProfileEditor({
         { key: 'github_mcp' as const, label: 'GitHub', blurb: 'Repos and pull requests' },
         { key: 'linear_mcp' as const, label: 'Linear', blurb: 'Issues and project workflow' },
         { key: 'notion_mcp' as const, label: 'Notion', blurb: 'Docs and databases' },
+        {
+          key: 'google_workspace' as const,
+          label: 'Google Workspace',
+          blurb: 'Gmail, Calendar, Sheets and Docs for chat, scheduling, and artifact export',
+        },
       ] as const,
     []
   );
@@ -3154,8 +3213,7 @@ export function BusinessProfileEditor({
     }
 
     return mcpProviderItems.filter((item) => {
-      const toolTag: IntendedToolTag =
-        item.key === 'github_mcp' ? 'github' : item.key === 'linear_mcp' ? 'linear' : 'notion';
+      const toolTag = mcpProviderToToolTag(item.key);
       const usedIn = (['engineering', 'finance', 'growth'] as const).filter((domain) =>
         getToolsIntendedForOpsDomain(domain).includes(toolTag)
       );
@@ -3213,29 +3271,6 @@ export function BusinessProfileEditor({
         .filter((section) => section.providers.length > 0),
     [resolvePlatformProviderVisibility],
   );
-  const visibleAiProviderItems = useMemo(
-    () =>
-      ([
-        {
-          key: 'anthropic' as AiProvider,
-          label: 'Anthropic',
-          blurb: 'Claude Code agent — uses your Claude subscription',
-          agent: 'claude',
-          toggleKey: 'anthropic',
-        },
-        {
-          key: 'openai_codex' as AiProvider,
-          label: 'OpenAI',
-          blurb: 'Codex agent — uses your ChatGPT/OpenAI subscription',
-          agent: 'codex',
-          toggleKey: 'openai',
-        },
-      ] as const).filter((item) =>
-        resolvePlatformProviderVisibility(item.key, { toggleKey: item.toggleKey }).visible,
-      ),
-    [resolvePlatformProviderVisibility],
-  );
-
   const renderLedgerSectionContent = () => {
     if (!activeLedgerSection) return null;
 
@@ -4083,11 +4118,14 @@ export function BusinessProfileEditor({
   ];
 
   return (
-    <motion.div
+      <motion.div
       initial={{ opacity: 0 }}
       animate={{ opacity: 1 }}
       exit={{ opacity: 0 }}
-      className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center p-4"
+      className={cn(
+        'fixed inset-0 z-50 flex items-start justify-center bg-black/50 p-2 backdrop-blur-sm sm:items-center sm:p-4',
+        isMobile ? 'overflow-hidden' : 'overflow-y-auto'
+      )}
       onClick={onClose}
     >
       <motion.div
@@ -4095,7 +4133,10 @@ export function BusinessProfileEditor({
         animate={{ scale: 1, opacity: 1 }}
         exit={{ scale: 0.95, opacity: 0 }}
         onClick={(e) => e.stopPropagation()}
-        className="bg-card border border-border rounded-2xl shadow-2xl w-full max-w-3xl max-h-[90dvh] flex flex-col overflow-hidden"
+        className={cn(
+          'my-2 flex w-full max-w-3xl self-start flex-col overflow-hidden rounded-[1.75rem] border border-border bg-card shadow-2xl sm:my-0 sm:self-auto sm:rounded-2xl',
+          isMobile ? 'h-[calc(100dvh-1rem)] max-h-[calc(100dvh-1rem)]' : 'max-h-[90dvh]'
+        )}
       >
         {/* Header */}
         <div className="px-4 sm:px-6 py-4 border-b border-border flex items-center justify-between">
@@ -4129,6 +4170,7 @@ export function BusinessProfileEditor({
                 return (
                   <button
                     key={tab.id}
+                    data-tutor-target-id={`profile.editor.tab.${tab.id}`}
                     onClick={() => handleTabSelect(tab.id)}
                     className={cn(
                       "shrink-0 whitespace-nowrap flex items-center gap-1 px-2 py-1 sm:px-4 sm:py-2 rounded-t-lg text-[11px] sm:text-sm font-medium transition-colors -mb-px",
@@ -4149,7 +4191,12 @@ export function BusinessProfileEditor({
         </div>
 
         {/* Content */}
-        <div className="flex-1 overflow-y-auto p-4 sm:p-6 [-webkit-overflow-scrolling:touch]">
+        <div
+          className={cn(
+            'min-h-0 flex-1 overscroll-contain px-4 pt-4 pb-8 [touch-action:pan-y] [-webkit-overflow-scrolling:touch] sm:px-6 sm:pt-6 sm:pb-6',
+            isMobile ? 'overflow-y-scroll' : 'overflow-y-auto'
+          )}
+        >
           <AnimatePresence mode="wait">
             {activeTab === 'general' && (
               <motion.div
@@ -4157,7 +4204,7 @@ export function BusinessProfileEditor({
                 initial={{ opacity: 0, x: -10 }}
                 animate={{ opacity: 1, x: 0 }}
                 exit={{ opacity: 0, x: 10 }}
-                className="space-y-4"
+                className="space-y-6 pb-2"
               >
                 <div>
                   <label className="block text-sm font-medium text-foreground mb-1.5">
@@ -4182,17 +4229,13 @@ export function BusinessProfileEditor({
                     className="w-full px-4 py-2.5 bg-secondary/50 border border-border rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/50"
                   >
                     <option value="">Select industry</option>
-                    <option value="Technology">Technology</option>
-                    <option value="Finance">Finance</option>
-                    <option value="Healthcare">Healthcare</option>
-                    <option value="Retail">Retail</option>
-                    <option value="Manufacturing">Manufacturing</option>
-                    <option value="Professional Services">Professional Services</option>
-                    <option value="Other">Other</option>
+                    {industryOptions.map((option) => (
+                      <option key={option} value={option}>{option}</option>
+                    ))}
                   </select>
                 </div>
 
-                <div className="grid grid-cols-2 gap-4">
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                   <div>
                     <label className="block text-sm font-medium text-foreground mb-1.5">
                       Company Size
@@ -4241,7 +4284,7 @@ export function BusinessProfileEditor({
                 className="space-y-6"
               >
                 {/* Invite Section */}
-                <div className="bg-secondary/30 p-4 rounded-xl border border-border">
+                <div className="bg-secondary/30 p-4 rounded-xl border border-border" data-tutor-target-id="profile.team.invite_form">
                   <h3 className="text-sm font-semibold text-foreground mb-3 flex items-center gap-2">
                     <UserPlus className="w-4 h-4" />
                     Invite Team Member
@@ -5287,9 +5330,9 @@ export function BusinessProfileEditor({
                   <div className="rounded-xl border border-border bg-secondary/20 p-4">
                     <div className="mb-3 flex items-start justify-between gap-3">
                       <div>
-                        <h3 className="text-sm font-semibold text-foreground">Agent Tools (MCP)</h3>
+                        <h3 className="text-sm font-semibold text-foreground">Workspace Integrations</h3>
                         <p className="text-xs text-muted-foreground">
-                          Per-business MCP connections for currently enabled workspaces. Visible to Overlord users only.
+                          Per-business integrations for Google Workspace, GitHub, Linear, and Notion in enabled workspaces. Visible to Overlord users only.
                         </p>
                       </div>
                     </div>
@@ -5298,8 +5341,7 @@ export function BusinessProfileEditor({
                       {visibleMcpProviderItems.map((item) => {
                         const row = mcpIntegrations?.[item.key];
                         const { isPreview } = resolvePlatformProviderVisibility(item.key);
-                        const toolTag: IntendedToolTag =
-                          item.key === 'github_mcp' ? 'github' : item.key === 'linear_mcp' ? 'linear' : 'notion';
+                        const toolTag = mcpProviderToToolTag(item.key);
                         const usedIn: OpsDomain[] = (['engineering', 'finance', 'growth'] as const).filter((d) =>
                           getToolsIntendedForOpsDomain(d).includes(toolTag)
                         );
@@ -5428,96 +5470,6 @@ export function BusinessProfileEditor({
                   </div>
                 ) : null}
 
-                {/* AI Provider Integrations */}
-                {enabledWorkspaceKeys.has('engineering') && visibleAiProviderItems.length > 0 ? (
-                  <div className="rounded-xl border border-border bg-secondary/20 p-4">
-                    <div className="mb-3">
-                      <h3 className="text-sm font-semibold text-foreground">AI Providers</h3>
-                      <p className="text-xs text-muted-foreground">
-                        Connect your Anthropic or OpenAI account via OAuth. Credentials are passed to code-runtime for Claude Code and Codex agents.
-                      </p>
-                    </div>
-
-                    <div className="space-y-2">
-                      {visibleAiProviderItems.map((item) => {
-                        const row = aiProviderIntegrations?.[item.key];
-                        const { isPreview } = resolvePlatformProviderVisibility(item.key, { toggleKey: item.toggleKey });
-                        const connected = Boolean(row?.has_token && row?.enabled && !row?.last_error);
-                        const isConnecting = connectingMcpProvider === item.key;
-
-                        return (
-                          <div
-                            key={item.key}
-                            className={cn(
-                              "rounded-xl border transition-all p-4",
-                              connected
-                                ? "bg-emerald-50/50 border-emerald-200 dark:bg-emerald-950/20"
-                                : "bg-secondary/30 border-border hover:border-primary/30",
-                            )}
-                          >
-                            <div className="flex items-start gap-3">
-                              <div className={cn("h-9 w-9 rounded-lg flex items-center justify-center flex-shrink-0 text-white", item.key === 'anthropic' ? "bg-[#181818]" : "bg-[#000000]")} aria-hidden="true">
-                                {item.key === 'anthropic' ? (
-                                  <svg viewBox="0 0 24 24" className="h-5 w-5">
-                                    <path fill="currentColor" d="M13.827 3.52h3.603L24 20.48h-3.603l-6.57-16.96zm-7.258 0h3.767L16.906 20.48h-3.674l-1.47-4.004H5.686l-1.46 4.004H.623L6.569 3.52zM9.856 13.56l-2.441-6.64-2.466 6.64h4.907z"/>
-                                  </svg>
-                                ) : (
-                                  <svg viewBox="0 0 24 24" className="h-5 w-5">
-                                    <path fill="currentColor" d="M22.282 9.821a5.985 5.985 0 0 0-.516-4.91 6.046 6.046 0 0 0-6.51-2.9A6.065 6.065 0 0 0 4.981 4.18a5.985 5.985 0 0 0-3.998 2.9 6.046 6.046 0 0 0 .743 7.097 5.98 5.98 0 0 0 .51 4.911 6.051 6.051 0 0 0 6.515 2.9A5.985 5.985 0 0 0 13.26 24a6.056 6.056 0 0 0 5.772-4.206 5.99 5.99 0 0 0 3.997-2.9 6.056 6.056 0 0 0-.747-7.073zM13.26 22.43a4.476 4.476 0 0 1-2.876-1.04l.141-.081 4.779-2.758a.795.795 0 0 0 .392-.681v-6.737l2.02 1.168a.071.071 0 0 1 .038.052v5.583a4.504 4.504 0 0 1-4.494 4.494zM3.6 18.304a4.47 4.47 0 0 1-.535-3.014l.142.085 4.783 2.759a.771.771 0 0 0 .78 0l5.843-3.369v2.332a.08.08 0 0 1-.033.062L9.74 19.95a4.5 4.5 0 0 1-6.14-1.646zM2.34 7.896a4.485 4.485 0 0 1 2.366-1.973V11.6a.766.766 0 0 0 .388.676l5.815 3.355-2.02 1.168a.076.076 0 0 1-.071 0l-4.83-2.786A4.504 4.504 0 0 1 2.34 7.872zm16.597 3.855l-5.833-3.387L15.119 7.2a.076.076 0 0 1 .071 0l4.83 2.791a4.494 4.494 0 0 1-.676 8.105v-5.678a.79.79 0 0 0-.407-.667zm2.01-3.023l-.141-.085-4.774-2.782a.776.776 0 0 0-.785 0L9.409 9.23V6.897a.066.066 0 0 1 .028-.061l4.83-2.787a4.5 4.5 0 0 1 6.68 4.66zm-12.64 4.135l-2.02-1.164a.08.08 0 0 1-.038-.057V6.075a4.5 4.5 0 0 1 7.375-3.453l-.142.08L8.704 5.46a.795.795 0 0 0-.393.681zm1.097-2.365l2.602-1.5 2.607 1.5v2.999l-2.597 1.5-2.607-1.5z"/>
-                                  </svg>
-                                )}
-                              </div>
-
-                              <div className="min-w-0 flex-1">
-                                <div className="flex items-center gap-2">
-                                  <p className="font-medium text-foreground">{item.label}</p>
-                                  <span
-                                    className={cn("inline-block h-2.5 w-2.5 rounded-full", connected ? "bg-emerald-500" : "bg-red-500")}
-                                    title={connected ? 'Connected' : 'Not connected'}
-                                  />
-                                  {isPreview ? (
-                                    <span className="rounded-md border border-border bg-secondary/50 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
-                                      Preview
-                                    </span>
-                                  ) : null}
-                                  {connected && (
-                                    <span className="rounded-md border border-emerald-200 bg-emerald-100/60 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700">
-                                      OAuth
-                                    </span>
-                                  )}
-                                </div>
-                                <p className="text-xs text-muted-foreground">{item.blurb}</p>
-                                <p className="mt-1 text-[10px] text-muted-foreground/70">
-                                  Agent: <span className="font-medium">{item.agent}</span> — code-runtime receives the OAuth token at session creation
-                                </p>
-                                {row?.last_error ? (
-                                  <p className="mt-1 text-[10px] text-red-600">{row.last_error}</p>
-                                ) : null}
-                              </div>
-                            </div>
-
-                            <div className="mt-3 flex justify-end">
-                              {connected ? (
-                                <p className="text-[11px] text-emerald-700 w-full">
-                                  Connected — token managed by your workspace admin
-                                </p>
-                              ) : (
-                                <button
-                                  type="button"
-                                  onClick={() => connectMcpOAuth(item.key)}
-                                  disabled={loadingMcpIntegrations || Boolean(connectingMcpProvider) || !profile || isCreating}
-                                  className="px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-50"
-                                >
-                                  {isConnecting ? 'Connecting...' : 'Connect'}
-                                </button>
-                              )}
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </div>
-                ) : null}
               </motion.div>
             )}
 
@@ -5527,19 +5479,20 @@ export function BusinessProfileEditor({
                 initial={{ opacity: 0, x: -10 }}
                 animate={{ opacity: 1, x: 0 }}
                 exit={{ opacity: 0, x: 10 }}
-                className="space-y-4"
+                className="space-y-6 pb-2"
               >
                 <p className="text-sm text-muted-foreground">
                   Configure approval workflows and thresholds.
                 </p>
 
                 <div className="space-y-4">
-                  <div className="flex items-center justify-between p-4 bg-secondary/50 rounded-lg">
-                    <div>
+                  <div className="flex items-center justify-between gap-4 rounded-lg bg-secondary/50 p-4">
+                    <div className="min-w-0 flex-1">
                       <p className="font-medium">Require MFA</p>
                       <p className="text-sm text-muted-foreground">Require multi-factor authentication for users accessing this workspace</p>
                     </div>
-                    <button
+                    <SettingToggle
+                      checked={Boolean(formData.approval_workflows.requires_mfa)}
                       onClick={() => setFormData(prev => ({
                         ...prev,
                         approval_workflows: {
@@ -5547,16 +5500,8 @@ export function BusinessProfileEditor({
                           requires_mfa: !prev.approval_workflows.requires_mfa,
                         },
                       }))}
-                      className={cn(
-                        "w-12 h-7 rounded-full transition-colors relative",
-                        formData.approval_workflows.requires_mfa ? "bg-primary" : "bg-secondary"
-                      )}
-                    >
-                      <div className={cn(
-                        "absolute top-1 w-5 h-5 bg-white rounded-full shadow transition-transform",
-                        formData.approval_workflows.requires_mfa ? "translate-x-6" : "translate-x-1"
-                      )} />
-                    </button>
+                      ariaLabel="Toggle MFA requirement"
+                    />
                   </div>
 
                   {formData.approval_workflows.requires_mfa && (
@@ -5565,12 +5510,13 @@ export function BusinessProfileEditor({
                     </div>
                   )}
 
-                  <div className="flex items-center justify-between p-4 bg-secondary/50 rounded-lg">
-                    <div>
+                  <div className="flex items-center justify-between gap-4 rounded-lg bg-secondary/50 p-4" data-tutor-target-id="profile.workflows.approval_toggle">
+                    <div className="min-w-0 flex-1">
                       <p className="font-medium">Require Approval</p>
                       <p className="text-sm text-muted-foreground">Tasks above threshold require manual approval</p>
                     </div>
-                    <button
+                    <SettingToggle
+                      checked={Boolean(formData.approval_workflows.requires_approval)}
                       onClick={() => setFormData(prev => ({
                         ...prev,
                         approval_workflows: {
@@ -5578,16 +5524,8 @@ export function BusinessProfileEditor({
                           requires_approval: !prev.approval_workflows.requires_approval,
                         },
                       }))}
-                      className={cn(
-                        "w-12 h-7 rounded-full transition-colors relative",
-                        formData.approval_workflows.requires_approval ? "bg-primary" : "bg-secondary"
-                      )}
-                    >
-                      <div className={cn(
-                        "absolute top-1 w-5 h-5 bg-white rounded-full shadow transition-transform",
-                        formData.approval_workflows.requires_approval ? "translate-x-6" : "translate-x-1"
-                      )} />
-                    </button>
+                      ariaLabel="Toggle approval requirement"
+                    />
                   </div>
 
                   <div>
@@ -5609,6 +5547,26 @@ export function BusinessProfileEditor({
                         className="w-full pl-8 pr-4 py-2.5 bg-secondary/50 border border-border rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/50"
                       />
                     </div>
+                  </div>
+
+                  <div className="flex items-center justify-between rounded-lg bg-secondary/50 p-4">
+                    <div className="min-w-0 flex-1 pr-4">
+                      <p className="font-medium">Enable Govern Mode</p>
+                      <p className="text-sm text-muted-foreground">
+                        Show the Govern workspace lane and let users manually switch between Swipe, List, and Board views.
+                      </p>
+                    </div>
+                    <SettingToggle
+                      checked={formData.approval_workflows.govern_mode_enabled === true}
+                      onClick={() => setFormData(prev => ({
+                        ...prev,
+                        approval_workflows: {
+                          ...prev.approval_workflows,
+                          govern_mode_enabled: prev.approval_workflows.govern_mode_enabled !== true,
+                        },
+                      }))}
+                      ariaLabel="Toggle govern mode visibility"
+                    />
                   </div>
 
                   <div className="rounded-lg border border-border bg-card p-4 space-y-3">
@@ -5680,10 +5638,10 @@ export function BusinessProfileEditor({
                     )}
                   </div>
 
-                  {!isCreating && (showOwnerManagedAiWorkspaces || showOwnerManagedAiFeatures) ? (
+                  {!isCreating && showOwnerManagedAiControls ? (
                     <div className="rounded-lg border border-border bg-card p-4 space-y-4">
                       {showOwnerManagedAiWorkspaces ? (
-                        <div className="space-y-3">
+                        <div className="space-y-3" data-tutor-target-id="profile.workflows.workspace_access">
                           <div className="flex items-center justify-between gap-3">
                             <div>
                               <p className="font-medium">AI Workspace Access</p>
@@ -5776,7 +5734,7 @@ export function BusinessProfileEditor({
                             </div>
                           ) : (
                             <div className="space-y-2">
-                              {ownerManagedAiFeatures.map((row) => {
+                              {visibleOwnerManagedAiFeatures.map((row) => {
                                 const disabled =
                                   togglingAiFeature === row.key ||
                                   !canManageAiWorkspaces ||
@@ -5807,7 +5765,7 @@ export function BusinessProfileEditor({
                                       <p className="text-xs text-muted-foreground">{statusLabel}</p>
                                       {row.key === 'voice_mode' ? (
                                         <p className="mt-1 text-xs text-muted-foreground">
-                                          Desktop-only.
+                                          Browser capture with cloud speech is supported; the desktop app can also use the local voice runtime.
                                         </p>
                                       ) : null}
                                     </div>
@@ -5838,6 +5796,33 @@ export function BusinessProfileEditor({
                           )}
                         </div>
                       ) : null}
+
+                    </div>
+                  ) : null}
+
+                  {!isCreating && profileId ? (
+                    <div
+                      className={cn(
+                        'space-y-3 rounded-lg border border-border bg-card p-4',
+                        showOwnerManagedAiControls && 'mt-4',
+                      )}
+                    >
+                      <div className="flex items-center justify-between gap-3 rounded-lg border border-border bg-secondary/30 px-4 py-3">
+                        <div className="min-w-0">
+                          <p className="text-sm font-medium text-foreground">Tutor Mode</p>
+                          <p className="text-xs text-muted-foreground">
+                            Enables the embedded onboarding tutor and secondary cursor for this business on this device.
+                          </p>
+                          <p className="mt-1 text-xs text-muted-foreground">
+                            Saved locally in this browser or desktop app.
+                          </p>
+                        </div>
+                        <SettingToggle
+                          checked={tutorModeEnabled}
+                          onClick={handleToggleTutorMode}
+                          ariaLabel="Toggle tutor mode"
+                        />
+                      </div>
                     </div>
                   ) : null}
                 </div>
@@ -5850,7 +5835,7 @@ export function BusinessProfileEditor({
         {/* OAuth-only: remove manual token/config modal */}
 
         {/* Footer */}
-        <div className="px-4 sm:px-6 pt-4 pb-[calc(1rem+env(safe-area-inset-bottom))] border-t border-border flex items-center justify-end gap-3">
+        <div className="shrink-0 border-t border-border px-4 pt-4 pb-[calc(1rem+env(safe-area-inset-bottom))] sm:px-6 flex items-center justify-end gap-3">
           <button
             onClick={onClose}
             className="px-4 py-2 text-muted-foreground hover:text-foreground transition-colors"

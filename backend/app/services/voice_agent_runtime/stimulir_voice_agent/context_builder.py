@@ -50,6 +50,9 @@ def build_session_context(payload: dict[str, Any]) -> dict[str, Any]:
         "integrations_list": context.get("integrations") or [],
         "task": context.get("task"),
         "context": context.get("context"),
+        "session_metadata": context.get("session_metadata") or {},
+        "setup_flow": context.get("setup_flow") or {},
+        "tutor_mode": context.get("tutor_mode") or {},
         "stimulir_prompt": context.get("stimulir_prompt") or {},
         "artifact_capabilities": context.get("artifact_capabilities")
         or {

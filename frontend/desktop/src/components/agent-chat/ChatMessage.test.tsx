@@ -351,6 +351,8 @@ describe('ChatMessage', () => {
   });
 
   describe('artifact cards', () => {
+    const widgetHtml = '<div style="font-family:system-ui,-apple-system,sans-serif;max-width:100%;padding:12px 14px;background:#fffaf5;border:1px solid #e5d4c7;border-radius:12px;"><div style="display:flex;align-items:center;justify-content:space-between;gap:12px;"><div style="font-size:18px;font-weight:700;color:#0f172a;">Month Close</div><button onclick="sendPrompt(\'Review pending tasks\')" style="padding:8px 12px;border-radius:8px;border:1px solid #c9a07a;background:#fdf5ee;color:#8b5e34;font-size:12px;font-weight:600;cursor:pointer;">Review pending tasks</button></div><div style="margin-top:10px;font-size:13px;color:#475569;">6 pending · 1 approved · 9 need context</div></div>';
+
     it('renders artifact cards for messages with artifacts', () => {
       const content = `Some text\n<antArtifact identifier="report" title="Monthly Report" type="text/markdown"># Report</antArtifact>\nMore text`;
       render(<ChatMessage message={makeMessage({ content })} />);
@@ -410,6 +412,18 @@ describe('ChatMessage', () => {
         />
       );
       expect(screen.getByText('Generated artifact')).toBeTruthy();
+    });
+
+    it('renders interactive widget artifacts inline without artifact cards or artifact-only notices', () => {
+      const onOpen = vi.fn();
+      const content = `<antArtifact identifier="close-widget" title="Close Status Widget" type="application/vnd.stimulir.widget+html">${widgetHtml}</antArtifact>`;
+
+      render(<ChatMessage message={makeMessage({ content })} onOpenArtifact={onOpen} />);
+
+      expect(screen.getByTitle('Interactive widget')).toBeTruthy();
+      expect(screen.queryByText('Close Status Widget')).toBeNull();
+      expect(screen.queryByText('Artifact ready. Open from the card below.')).toBeNull();
+      expect(onOpen).not.toHaveBeenCalled();
     });
   });
 

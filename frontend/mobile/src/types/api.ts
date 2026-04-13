@@ -466,7 +466,7 @@ export interface LedgerVatReturnRecord {
   updated_at?: string | null;
 }
 
-export type EngineeringIntegrationProvider = 'github_mcp' | 'linear_mcp' | 'notion_mcp';
+export type EngineeringIntegrationProvider = 'github_mcp' | 'linear_mcp' | 'notion_mcp' | 'google_workspace';
 
 export interface EngineeringIntegrationConfig {
   provider: EngineeringIntegrationProvider;

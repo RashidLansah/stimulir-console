@@ -58,6 +58,7 @@ export interface ArtifactPublishAction {
   enabled?: boolean;
   preview?: boolean;
   disabledReason?: string;
+  supportsArtifact?: (artifact: ArtifactRecord) => boolean;
 }
 
 interface ArtifactPaneProps {
@@ -181,6 +182,10 @@ function artifactSupportsSourceEditing(type: string): boolean {
     type === 'application/vnd.stimulir.growth+json' ||
     type === 'application/vnd.stimulir.engineering+json'
   );
+}
+
+function artifactSupportsOfficeExport(type: string): boolean {
+  return type === 'text/markdown' || type === 'text/html';
 }
 
 function validateEditableArtifactDraft(type: string, content: string): { valid: boolean; message: string | null } {
@@ -1216,6 +1221,7 @@ export function ArtifactPane({
   const normalizedPublishActions = useMemo(
     () =>
       (publishActions || [])
+        .filter((action) => (action.supportsArtifact ? action.supportsArtifact(displayedArtifact) : true))
         .map((action) => {
           const visible = action.visible ?? true;
           const preview = Boolean(action.preview);
@@ -1229,13 +1235,12 @@ export function ArtifactPane({
           };
         })
         .filter((action) => action.visible),
-    [publishActions]
+    [displayedArtifact, publishActions]
   );
   const hasPublishMenu = Boolean(onPublishAction && normalizedPublishActions.length > 0);
   const sourceExtension = artifactFileExtension(displayedArtifact.type);
   const isGridArtifact = displayedArtifact.type === 'application/vnd.stimulir.grid+json';
-  const supportsOfficeExport =
-    displayedArtifact.type === 'text/markdown' || displayedArtifact.type === 'text/html';
+  const supportsOfficeExport = artifactSupportsOfficeExport(displayedArtifact.type);
   const docxAction = supportsOfficeExport
     ? normalizeArtifactActionControl(downloadActions?.docx, { visible: true, enabled: true })
     : normalizeArtifactActionControl(false);

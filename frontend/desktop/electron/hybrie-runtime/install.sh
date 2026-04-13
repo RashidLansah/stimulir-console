@@ -15,7 +15,7 @@ mkdir -p "$RUNTIME_ROOT/bin" "$RUNTIME_ROOT/config" "$RUNTIME_ROOT/logs" "$RUNTI
 PLATFORM="$(uname -s)"
 ARCH="$(uname -m)"
 
-HYBRIE_VERSION="${HYBRIE_VERSION:-0.1.14}"
+HYBRIE_VERSION="${HYBRIE_VERSION:-0.1.15}"
 
 if [ ! -x "$RUNTIME_ROOT/bin/hybrie-server" ]; then
   case "$PLATFORM-$ARCH" in
@@ -30,16 +30,6 @@ if [ ! -x "$RUNTIME_ROOT/bin/hybrie-server" ]; then
   tar -xzf "$RUNTIME_ROOT/bin/hybrie-release.tar.gz" -C "$RUNTIME_ROOT/bin/"
   rm -f "$RUNTIME_ROOT/bin/hybrie-release.tar.gz"
   chmod +x "$RUNTIME_ROOT/bin/hybrie-server" 2>/dev/null || true
-fi
-
-if ! command -v tailscale >/dev/null 2>&1; then
-  echo "Tailscale is required for peer-to-peer connectivity."
-  if [ "$PLATFORM" = "Darwin" ] && command -v brew >/dev/null 2>&1; then
-    echo "Installing Tailscale via Homebrew..."
-    brew install --cask tailscale
-  else
-    echo "Please install Tailscale: https://tailscale.com/download" >&2
-  fi
 fi
 
 cat > "$RUNTIME_ROOT/config/hybrie-config.toml" <<'TOML'
@@ -59,12 +49,10 @@ model_id = "Qwen/Qwen3-4B-Instruct-2507"
 
 [p2p]
 enabled = true
-tailscale_tag = "tag:hybrie"
+transport = "iroh"
 TOML
 
 STAMP="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
-TAILSCALE_AVAILABLE="false"
-command -v tailscale >/dev/null 2>&1 && TAILSCALE_AVAILABLE="true"
 
 cat > "$RUNTIME_ROOT/manifest.json" <<EOF
 {
@@ -72,7 +60,6 @@ cat > "$RUNTIME_ROOT/manifest.json" <<EOF
   "installer": "stimulir-hybrie-bootstrap",
   "version": "$HYBRIE_VERSION",
   "platform": "$PLATFORM-$ARCH",
-  "tailscaleAvailable": $TAILSCALE_AVAILABLE,
   "binaryPath": "$RUNTIME_ROOT/bin/hybrie-server",
   "configPath": "$RUNTIME_ROOT/config/hybrie-config.toml"
 }

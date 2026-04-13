@@ -59,10 +59,12 @@ import { buildGovernCapabilityScope } from '../lib/capabilities';
 import { fixturesEnabled, getFixtureTaskById } from '../lib/parity-fixtures';
 import { mapGrowthBoardCardToTask, mapLeadToGrowthBoardCard, mapSignalToGrowthBoardCard } from '../lib/growth-board-mapper';
 import { useOpsDomain } from '../state/ops-domain';
+import { useProfiles } from '../state/profile';
 import { MobileActionBar } from '../components/mobile/MobileActionBar';
 import { MobileBottomTabs, type BottomTabKey } from '../components/mobile/MobileBottomTabs';
 import { Icon, type IconName } from '../components/mobile/Icon';
 import { colors, radii, spacing, typography } from '../lib/theme';
+import { isGovernModeEnabled } from '../lib/govern-mode';
 
 type Nav = NativeStackNavigationProp<RootStackParamList>;
 type R = RouteProp<RootStackParamList, 'TaskDetail'>;
@@ -1334,6 +1336,13 @@ function buildToolItems(domain: OpsDomain, query: string): ToolItem[] {
       desc: 'Docs and databases',
       icon: 'link',
     },
+    {
+      id: 'google-workspace',
+      name: 'Google Workspace',
+      handle: '@google',
+      desc: 'Gmail, Calendar, Sheets and Docs',
+      icon: 'link',
+    },
   ];
 
   if (domain === 'finance') {
@@ -1548,6 +1557,7 @@ export function TaskDetailScreen() {
   const route = useRoute<R>();
   const navigation = useNavigation<Nav>();
   const { opsDomain: selectedOpsDomain } = useOpsDomain();
+  const { profiles, selectedProfileId } = useProfiles();
   const { width, height } = useWindowDimensions();
 
   const compactUi = width <= 440 || height <= 760;
@@ -1555,6 +1565,11 @@ export function TaskDetailScreen() {
   const { taskId, opsDomain: routeOpsDomain, focusAsk } = route.params;
   const entity = useMemo(() => parseMobileEntityId(taskId), [taskId]);
   const activeDomain: OpsDomain = routeOpsDomain || selectedOpsDomain;
+  const activeProfile = useMemo(
+    () => profiles.find((profile) => profile.id === selectedProfileId) || null,
+    [profiles, selectedProfileId]
+  );
+  const governModeEnabled = useMemo(() => isGovernModeEnabled(activeProfile), [activeProfile]);
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -3425,7 +3440,7 @@ export function TaskDetailScreen() {
             />
           </>
         ) : null}
-        <MobileBottomTabs active="home" onNavigate={handleNavigateTab} />
+        <MobileBottomTabs active={governModeEnabled ? 'home' : 'inbox'} onNavigate={handleNavigateTab} showHome={governModeEnabled} />
       </KeyboardAvoidingView>
 
       <Modal visible={editOpen} transparent animationType="fade" onRequestClose={closeEditDetails}>
@@ -3661,7 +3676,7 @@ export function TaskDetailScreen() {
               style={styles.sheetSearch}
               value={toolQuery}
               onChangeText={setToolQuery}
-              placeholder="Search tools"
+              placeholder="Search tools or context (e.g. google, notion, developer)"
               placeholderTextColor={colors.mutedForeground}
             />
 

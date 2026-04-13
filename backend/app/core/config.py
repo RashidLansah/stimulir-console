@@ -289,13 +289,21 @@ class Settings(BaseSettings):
     NOTION_OAUTH_CLIENT_SECRET: str = ""
     NOTION_OAUTH_REDIRECT_URI: str = ""
 
-    # AI Provider OAuth — reserved for when Anthropic/OpenAI offer third-party
-    # OAuth app registration. Until then, credentials are managed on the
-    # code-runtime side via CLI login (claude auth login / codex auth login).
-    ANTHROPIC_OAUTH_CLIENT_ID: str = ""
-    ANTHROPIC_OAUTH_CLIENT_SECRET: str = ""
-    OPENAI_OAUTH_CLIENT_ID: str = ""
-    OPENAI_OAUTH_CLIENT_SECRET: str = ""
+    # Google Workspace OAuth (Gmail, Calendar, Sheets, Docs)
+    # Falls back to the existing Gmail OAuth app credentials when unset.
+    GOOGLE_OAUTH_CLIENT_ID: str = ""
+    GOOGLE_OAUTH_CLIENT_SECRET: str = ""
+    GOOGLE_OAUTH_SCOPES: str = (
+        "https://www.googleapis.com/auth/gmail.readonly "
+        "https://www.googleapis.com/auth/gmail.send "
+        "https://www.googleapis.com/auth/calendar.events "
+        "https://www.googleapis.com/auth/calendar.events.readonly "
+        "https://www.googleapis.com/auth/spreadsheets "
+        "https://www.googleapis.com/auth/spreadsheets.readonly "
+        "https://www.googleapis.com/auth/documents "
+        "https://www.googleapis.com/auth/documents.readonly"
+    )
+    GOOGLE_OAUTH_REDIRECT_URI: str = ""
 
     # ============================================
     # Finance OAuth (business-scoped)
@@ -371,6 +379,7 @@ class Settings(BaseSettings):
         "GITHUB_OAUTH_REDIRECT_URI",
         "LINEAR_OAUTH_REDIRECT_URI",
         "NOTION_OAUTH_REDIRECT_URI",
+        "GOOGLE_OAUTH_REDIRECT_URI",
         mode="before",
     )
     @classmethod

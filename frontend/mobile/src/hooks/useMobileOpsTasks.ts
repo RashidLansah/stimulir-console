@@ -134,13 +134,14 @@ export function useMobileOpsTasks(params: {
   profilesLoading?: boolean;
   viewMode: MobileViewMode;
   monthScope: MonthScope;
+  enabled?: boolean;
 }) {
-  const { opsDomain, selectedProfileId, profilesLoading = false, viewMode, monthScope } = params;
+  const { opsDomain, selectedProfileId, profilesLoading = false, viewMode, monthScope, enabled = true } = params;
   const { session } = useAuth();
 
   const [allTasks, setAllTasks] = useState<Task[]>([]);
   const [tasks, setTasks] = useState<Task[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(enabled);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const refreshVersionRef = useRef(0);
@@ -153,6 +154,14 @@ export function useMobileOpsTasks(params: {
 
   const refresh = useCallback(
     async (manual = false) => {
+      if (!enabled) {
+        setAllTasks([]);
+        setTasks([]);
+        setLoading(false);
+        setRefreshing(false);
+        setError(null);
+        return;
+      }
       const refreshVersion = ++refreshVersionRef.current;
       const isStale = () => refreshVersion !== refreshVersionRef.current;
       if (!manual) setLoading(true);
@@ -319,12 +328,21 @@ export function useMobileOpsTasks(params: {
         setRefreshing(false);
       }
     },
-    [monthScope, opsDomain, profilesLoading, selectedProfileId]
+    [enabled, monthScope, opsDomain, profilesLoading, selectedProfileId]
   );
 
   useEffect(() => {
+    if (!enabled) {
+      refreshVersionRef.current += 1;
+      setAllTasks([]);
+      setTasks([]);
+      setLoading(false);
+      setRefreshing(false);
+      setError(null);
+      return;
+    }
     void refresh(false);
-  }, [refresh]);
+  }, [enabled, refresh]);
 
   useEffect(() => {
     return () => {
@@ -333,7 +351,7 @@ export function useMobileOpsTasks(params: {
   }, []);
 
   useEffect(() => {
-    if (!session?.access_token || !selectedProfileId || opsDomain === 'growth') return;
+    if (!enabled || !session?.access_token || !selectedProfileId || opsDomain === 'growth') return;
     if (fixturesEnabled) return;
 
     const params = new URLSearchParams({
@@ -362,7 +380,7 @@ export function useMobileOpsTasks(params: {
       stream.removeAllEventListeners();
       stream.close();
     };
-  }, [opsDomain, refresh, selectedProfileId, session?.access_token]);
+  }, [enabled, opsDomain, refresh, selectedProfileId, session?.access_token]);
 
   useEffect(() => {
     let filtered = [...allTasks];

@@ -23,7 +23,7 @@ class DeviceRegisterRequest(BaseModel):
     peer_id: str = Field(..., min_length=1, max_length=128)
     hostname: Optional[str] = None
     role: str = Field(default="desktop")
-    tailscale_ip: Optional[str] = None
+    endpoint_id: Optional[str] = None
     has_gpu: bool = False
     has_d2l_bridge: bool = False
     has_embedded_llm: bool = False
@@ -85,7 +85,7 @@ async def register_device(
     if existing:
         existing.hostname = body.hostname or existing.hostname
         existing.role = body.role
-        existing.tailscale_ip = body.tailscale_ip or existing.tailscale_ip
+        existing.endpoint_id = body.endpoint_id or existing.endpoint_id
         existing.has_gpu = body.has_gpu
         existing.has_d2l_bridge = body.has_d2l_bridge
         existing.has_embedded_llm = body.has_embedded_llm
@@ -102,7 +102,7 @@ async def register_device(
         peer_id=body.peer_id,
         hostname=body.hostname,
         role=body.role,
-        tailscale_ip=body.tailscale_ip,
+        endpoint_id=body.endpoint_id,
         has_gpu=body.has_gpu,
         has_d2l_bridge=body.has_d2l_bridge,
         has_embedded_llm=body.has_embedded_llm,

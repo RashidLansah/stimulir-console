@@ -25,8 +25,8 @@ export interface HybrieRuntimeStatus {
   installState: HybrieInstallState
   installPath: string | null
   runtimePath: string
-  tailscaleConnected: boolean
-  peerId: string | null
+  irohConnected: boolean
+  endpointId: string | null
   version: string | null
   approvedAt: string | null
   installedAt: string | null
@@ -66,8 +66,8 @@ function unsupportedStatus(): HybrieRuntimeStatus {
     installState: 'unsupported',
     installPath: null,
     runtimePath: '',
-    tailscaleConnected: false,
-    peerId: null,
+    irohConnected: false,
+    endpointId: null,
     version: null,
     approvedAt: null,
     installedAt: null,

@@ -25,7 +25,7 @@ class Device(Base):
     peer_id = Column(String(128), nullable=False, unique=True)
     hostname = Column(String(255), nullable=True)
     role = Column(String(32), nullable=False, default=DeviceRole.DESKTOP.value)
-    tailscale_ip = Column(String(64), nullable=True)
+    endpoint_id = Column(String(128), nullable=True)
     active = Column(Boolean, nullable=False, default=True)
 
     # Capabilities snapshot from the device

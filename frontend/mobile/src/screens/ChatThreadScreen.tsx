@@ -37,7 +37,7 @@ import { fixturesEnabled, getFixtureChatSessions } from '../lib/parity-fixtures'
 import { MobileBottomTabs, type BottomTabKey } from '../components/mobile/MobileBottomTabs';
 import { Icon, type IconName } from '../components/mobile/Icon';
 import { parseArtifactsFromText, type ParsedArtifact } from '../lib/artifacts';
-import { useMonthScope, monthScopeKey } from '../state/month-scope';
+import { useMonthScope, monthScopeKey, type MonthScope } from '../state/month-scope';
 import { useProfiles } from '../state/profile';
 import { useOpsDomain } from '../state/ops-domain';
 import type { Task } from '../types/api';
@@ -47,6 +47,8 @@ import { FinanceArtifactPanel, isFinanceArtifact } from '../components/mobile/Fi
 import { GridArtifactPanel, isGridArtifact } from '../components/mobile/GridArtifactPanel';
 import { MobileSegmentedControl } from '../components/mobile/MobileSegmentedControl';
 import { BusinessSheet } from '../components/mobile/BusinessSheet';
+import { isGovernModeEnabled } from '../lib/govern-mode';
+import { useMobileOpsTasks } from '../hooks/useMobileOpsTasks';
 
 type Nav = NativeStackNavigationProp<RootStackParamList>;
 
@@ -88,6 +90,7 @@ type TaskAttachment = {
 type ToolTag =
   | 'notion'
   | 'accounting'
+  | 'google_workspace'
   | 'github'
   | 'linear'
   | 'developer_worker'
@@ -126,23 +129,58 @@ function isPinnedContextMessage(content: string): boolean {
   return /^Pinned context:\s*attachments/i.test(String(content || '').trim());
 }
 
+function normalizeMobileTaskStatus(task: Pick<Task, 'status' | 'tags'>): string {
+  const rawStatus = String(task.status || '').trim().toLowerCase();
+  const tags = Array.isArray(task.tags)
+    ? task.tags.map((tag) => String(tag || '').trim().toLowerCase())
+    : [];
+
+  if (
+    rawStatus === 'needs_context' ||
+    rawStatus === 'needs_human' ||
+    tags.includes('needs_context') ||
+    tags.includes('needs_reauth')
+  ) {
+    return 'needs_context';
+  }
+
+  if (
+    rawStatus === 'approved' ||
+    rawStatus === 'rejected' ||
+    rawStatus === 'completed' ||
+    rawStatus === 'booked' ||
+    rawStatus === 'leased' ||
+    rawStatus === 'failed' ||
+    rawStatus === 'pending' ||
+    rawStatus === 'backlog' ||
+    rawStatus === 'executing' ||
+    rawStatus === 'blocked'
+  ) {
+    return rawStatus;
+  }
+
+  return rawStatus || 'pending';
+}
+
 function toTaskAttachment(task: Task): TaskAttachment {
+  const normalizedStatus = normalizeMobileTaskStatus(task);
   return {
     id: String(task.id),
     ref: String(task.id).slice(0, 8),
     name: String(task.summary || task.task_type || 'Task'),
     metadata: {
-      status: String(task.status || 'unknown'),
+      status: normalizedStatus,
       taskType: String(task.task_type || 'task'),
     },
     data: {
       id: task.id,
       summary: task.summary,
-      status: task.status,
+      status: normalizedStatus,
       type: task.task_type,
       extractedData: task.extracted_data || {},
       confidence: task.confidence_score ?? null,
       createdAt: task.created_at || null,
+      tags: Array.isArray(task.tags) ? [...task.tags] : [],
     },
   };
 }
@@ -170,6 +208,7 @@ function toolTagLabel(tag: ToolTag): string {
   if (tag === 'growth_experiment') return 'Growth Experiment';
   if (tag === 'growth_apply_lead') return 'Apply Lead';
   if (tag === 'accounting') return 'Accounting';
+  if (tag === 'google_workspace') return 'Google Workspace';
   if (tag === 'github') return 'GitHub';
   if (tag === 'linear') return 'Linear';
   return 'Notion';
@@ -207,6 +246,7 @@ function parseMentionedTools(input: string, domain: 'finance' | 'engineering' | 
   const text = String(input || '').toLowerCase();
   const tags = new Set<ToolTag>();
   if (/@notion\b/.test(text)) tags.add('notion');
+  if (/@google\b|@gmail\b|@calendar\b|@sheets\b|@docs\b/.test(text)) tags.add('google_workspace');
   if (/@accounting\b/.test(text) && domain === 'finance') tags.add('accounting');
   if (/@github\b/.test(text) && domain === 'engineering') tags.add('github');
   if (/@linear\b/.test(text) && domain === 'engineering') tags.add('linear');
@@ -395,9 +435,9 @@ function isRenderableArtifact(
 }
 
 function toolsIntendedForDomain(domain: 'finance' | 'engineering' | 'growth'): ToolTag[] {
-  if (domain === 'engineering') return ['developer_worker', 'github', 'linear', 'notion'];
-  if (domain === 'growth') return ['growth_radar', 'growth_experiment', 'growth_apply_lead', 'notion'];
-  return ['accounting', 'notion', 'developer_worker'];
+  if (domain === 'engineering') return ['developer_worker', 'github', 'linear', 'notion', 'google_workspace'];
+  if (domain === 'growth') return ['growth_radar', 'growth_experiment', 'growth_apply_lead', 'notion', 'google_workspace'];
+  return ['accounting', 'notion', 'google_workspace', 'developer_worker'];
 }
 
 function toUi(messages: ChatMessage[]): UiMessage[] {
@@ -430,6 +470,100 @@ function formatClock(value: string) {
   return dt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
 }
 
+function formatMonthScopeTitle(scope: MonthScope) {
+  return new Date(scope.year, scope.month - 1, 1).toLocaleString(undefined, {
+    month: 'short',
+    year: 'numeric',
+  });
+}
+
+function matchesTaskMonthScope(task: Task, scope: MonthScope) {
+  const dt = new Date(task.created_at || '');
+  if (!Number.isFinite(+dt)) return false;
+  return dt.getFullYear() === scope.year && dt.getMonth() + 1 === scope.month;
+}
+
+function formatTaskMonthBadge(value: string | null | undefined) {
+  const dt = new Date(value || '');
+  if (!Number.isFinite(+dt)) return '';
+  return dt.toLocaleString(undefined, { month: 'short', year: 'numeric' });
+}
+
+function formatTaskStatusLabel(task: Task, routeDomain: 'finance' | 'engineering' | 'growth') {
+  if (routeDomain === 'growth') {
+    const extracted = (task.extracted_data || {}) as Record<string, unknown>;
+    const stage = String(extracted.growth_stage || extracted.stage || task.status || 'signals')
+      .replace(/_/g, ' ')
+      .trim();
+    return stage ? stage.replace(/\b\w/g, (char) => char.toUpperCase()) : 'Signal';
+  }
+
+  const normalized = normalizeMobileTaskStatus(task)
+    .replace(/_/g, ' ')
+    .trim();
+  return normalized ? normalized.replace(/\b\w/g, (char) => char.toUpperCase()) : 'Pending';
+}
+
+function taskPickerStatusPriority(status: string, routeDomain: 'finance' | 'engineering' | 'growth'): number {
+  if (routeDomain === 'engineering') {
+    if (status === 'blocked' || status === 'needs_context') return 0;
+    if (status === 'backlog' || status === 'pending') return 1;
+    if (status === 'executing' || status === 'leased') return 2;
+    if (status === 'completed' || status === 'approved' || status === 'booked') return 3;
+    if (status === 'failed' || status === 'rejected') return 4;
+    return 5;
+  }
+
+  if (routeDomain === 'growth') return 0;
+
+  if (status === 'needs_context') return 0;
+  if (status === 'pending') return 1;
+  if (status === 'approved' || status === 'booked' || status === 'completed') return 2;
+  if (status === 'rejected') return 3;
+  if (status === 'failed') return 4;
+  if (status === 'leased') return 5;
+  return 6;
+}
+
+function sortTaskPickerTasks(tasks: Task[], routeDomain: 'finance' | 'engineering' | 'growth'): Task[] {
+  return [...tasks].sort((left, right) => {
+    const statusDelta =
+      taskPickerStatusPriority(normalizeMobileTaskStatus(left), routeDomain) -
+      taskPickerStatusPriority(normalizeMobileTaskStatus(right), routeDomain);
+    if (statusDelta !== 0) return statusDelta;
+
+    const rightCreatedAt = Date.parse(String(right.created_at || ''));
+    const leftCreatedAt = Date.parse(String(left.created_at || ''));
+    const safeRight = Number.isFinite(rightCreatedAt) ? rightCreatedAt : 0;
+    const safeLeft = Number.isFinite(leftCreatedAt) ? leftCreatedAt : 0;
+    return safeRight - safeLeft;
+  });
+}
+
+function formatTaskTypeLabel(taskType: unknown): string {
+  const normalized = String(taskType || 'task')
+    .replace(/_/g, ' ')
+    .trim();
+  return normalized ? normalized.replace(/\b\w/g, (char) => char.toUpperCase()) : 'Task';
+}
+
+function taskStatusTone(status: string): { bg: string; border: string; text: string } {
+  const normalized = String(status || '').trim().toLowerCase();
+  if (normalized === 'approved' || normalized === 'completed' || normalized === 'booked') {
+    return { bg: colors.successSoft, border: colors.successBorder, text: colors.success };
+  }
+  if (normalized === 'rejected' || normalized === 'failed') {
+    return { bg: colors.rejectSoft, border: colors.rejectBorder, text: colors.reject };
+  }
+  if (normalized === 'needs_context' || normalized === 'blocked') {
+    return { bg: colors.warningSoft, border: colors.warningBorder, text: colors.warning };
+  }
+  if (normalized === 'leased' || normalized === 'executing') {
+    return { bg: colors.infoSoft, border: colors.infoBorder, text: colors.info };
+  }
+  return { bg: colors.secondary, border: colors.border, text: colors.warning };
+}
+
 function elapsedSeconds(value: string | undefined, nowMs: number): number | undefined {
   if (!value) return undefined;
   const startMs = Date.parse(value);
@@ -454,7 +588,7 @@ export function ChatThreadScreen() {
   const sessionIdRef = useRef<string>('');
   const sendInFlightRef = useRef(false);
   const { monthScope } = useMonthScope();
-  const { profiles, selectedProfileId, setSelectedProfileId } = useProfiles();
+  const { profiles, selectedProfileId, setSelectedProfileId, loading: profilesLoading } = useProfiles();
   const { setOpsDomain } = useOpsDomain();
   const { availableWorkspaces, defaultWorkspace, getWorkspace, isWorkerAccessible, isWorkspaceAccessible } = useBusinessAiAccess(selectedProfileId);
   const compactWidth = windowWidth <= 440;
@@ -495,10 +629,14 @@ export function ChatThreadScreen() {
   const [input, setInput] = useState(initialPrompt);
   const [error, setError] = useState<string | null>(null);
   const [taskAttachments, setTaskAttachments] = useState<TaskAttachment[]>([]);
+  const [taskAttachmentsReady, setTaskAttachmentsReady] = useState(routeTaskIds.length === 0);
   const [selectedTools, setSelectedTools] = useState<ToolTag[]>(() => parseMentionedTools(initialPrompt, routeDomain));
 
   const [toolsOpen, setToolsOpen] = useState(false);
   const [toolQuery, setToolQuery] = useState('');
+  const [taskPickerOpen, setTaskPickerOpen] = useState(false);
+  const [taskPickerQuery, setTaskPickerQuery] = useState('');
+  const [taskPickerDraftIds, setTaskPickerDraftIds] = useState<string[]>([]);
   const [artifactsOpen, setArtifactsOpen] = useState(false);
   const [businessOpen, setBusinessOpen] = useState(false);
   const [openArtifact, setOpenArtifact] = useState<ParsedArtifact | null>(null);
@@ -514,6 +652,7 @@ export function ChatThreadScreen() {
     return '';
   }, [mode, route.params?.title]);
   const monthKey = useMemo(() => monthScopeKey(monthScope), [monthScope]);
+  const monthTitle = useMemo(() => formatMonthScopeTitle(monthScope), [monthScope]);
   const activeProfileName = useMemo(
     () => profiles.find((profile) => profile.id === selectedProfileId)?.name || 'All businesses',
     [profiles, selectedProfileId]
@@ -522,6 +661,7 @@ export function ChatThreadScreen() {
     () => profiles.find((profile) => profile.id === selectedProfileId) || null,
     [profiles, selectedProfileId]
   );
+  const governModeEnabled = useMemo(() => isGovernModeEnabled(activeProfile), [activeProfile]);
   const workspaceOptions = useMemo(
     () =>
       availableWorkspaces.map((value) => ({
@@ -540,14 +680,6 @@ export function ChatThreadScreen() {
     return tools;
   }, [isWorkerAccessible, routeDomain]);
   const allowedToolSet = useMemo(() => new Set<ToolTag>(toolsIntended.map(canonicalizeToolTag)), [toolsIntended]);
-  const threadContentStyle = useMemo(
-    () => ({
-      paddingHorizontal: horizontalPad,
-      paddingTop: spacing.xs,
-      paddingBottom: 214,
-    }),
-    [horizontalPad]
-  );
   const messageBlockStyle = useMemo(
     () => ({
       minHeight: compactUi ? 88 : 101.5,
@@ -557,11 +689,67 @@ export function ChatThreadScreen() {
     }),
     [compactUi]
   );
+
+  const {
+    allTasks: taskPickerAllTasks,
+    loading: taskPickerLoading,
+    error: taskPickerError,
+    refresh: refreshTaskPicker,
+  } = useMobileOpsTasks({
+    opsDomain: routeDomain,
+    selectedProfileId,
+    profilesLoading,
+    viewMode: 'list',
+    monthScope,
+    enabled: taskPickerOpen,
+  });
   const assistantMessageBlockStyle = useMemo(
     () => ({
       minHeight: compactUi ? 136 : 160,
     }),
     [compactUi]
+  );
+  const taskPickerAvailableTasks = useMemo(() => {
+    const monthScoped =
+      routeDomain === 'engineering'
+        ? taskPickerAllTasks.filter((task) => matchesTaskMonthScope(task, monthScope))
+        : taskPickerAllTasks;
+    return sortTaskPickerTasks(monthScoped, routeDomain);
+  }, [monthScope, routeDomain, taskPickerAllTasks]);
+  const taskPickerVisibleTasks = useMemo(() => {
+    const query = taskPickerQuery.trim().toLowerCase();
+    if (!query) return taskPickerAvailableTasks;
+    return taskPickerAvailableTasks.filter((task) => {
+      const haystack = [
+        task.summary,
+        task.task_type,
+        formatTaskStatusLabel(task, routeDomain),
+        task.created_at || '',
+      ]
+        .join(' ')
+        .toLowerCase();
+      return haystack.includes(query);
+    });
+  }, [routeDomain, taskPickerAvailableTasks, taskPickerQuery]);
+  const taskPickerTaskMap = useMemo(
+    () => new Map(taskPickerAvailableTasks.map((task) => [String(task.id), task])),
+    [taskPickerAvailableTasks]
+  );
+  const effectivePinnedAttachments = useMemo(
+    () => (taskAttachmentsReady ? taskAttachments : buildFallbackTaskAttachments(routeTaskIds)),
+    [routeTaskIds, taskAttachments, taskAttachmentsReady]
+  );
+  const threadContentStyle = useMemo(
+    () => ({
+      paddingHorizontal: horizontalPad,
+      paddingTop: spacing.xs,
+      paddingBottom: effectivePinnedAttachments.length > 0 ? 294 : 214,
+    }),
+    [effectivePinnedAttachments.length, horizontalPad]
+  );
+  const pinnedTaskIds = useMemo(
+    () => effectivePinnedAttachments.map((attachment) => String(attachment.id)),
+    [effectivePinnedAttachments]
   );
   const markdownStyles = useMemo(
     () => ({
@@ -640,6 +828,37 @@ export function ChatThreadScreen() {
     [compactUi]
   );
 
+  const openTaskPicker = useCallback(() => {
+    setToolsOpen(false);
+    setTaskPickerQuery('');
+    setTaskPickerDraftIds(pinnedTaskIds);
+    setTaskPickerOpen(true);
+  }, [pinnedTaskIds]);
+
+  const applyTaskPickerSelection = useCallback(() => {
+    const next = new Map<string, TaskAttachment>();
+    for (const attachment of effectivePinnedAttachments) {
+      if (!taskPickerTaskMap.has(String(attachment.id))) {
+        next.set(String(attachment.id), attachment);
+      }
+    }
+
+    for (const taskId of taskPickerDraftIds) {
+      const task = taskPickerTaskMap.get(taskId);
+      if (!task) continue;
+      next.set(taskId, toTaskAttachment(task));
+    }
+
+    setTaskAttachments(Array.from(next.values()));
+    setTaskAttachmentsReady(true);
+    setTaskPickerOpen(false);
+  }, [effectivePinnedAttachments, taskPickerDraftIds, taskPickerTaskMap]);
+
+  const removePinnedTask = useCallback((attachmentId: string) => {
+    setTaskAttachments((prev) => prev.filter((attachment) => String(attachment.id) !== attachmentId));
+    setTaskAttachmentsReady(true);
+  }, []);
+
   useEffect(() => {
     const allowed = new Set<ToolTag>(toolsIntended);
     setSelectedTools((prev) => prev.filter((tool) => allowed.has(canonicalizeToolTag(tool))));
@@ -650,8 +869,11 @@ export function ChatThreadScreen() {
     const run = async () => {
       if (routeTaskIds.length === 0) {
         setTaskAttachments([]);
+        setTaskAttachmentsReady(true);
         return;
       }
+
+      setTaskAttachmentsReady(false);
 
       try {
         const loaded: Task[] = [];
@@ -695,8 +917,12 @@ export function ChatThreadScreen() {
 
         if (cancelled) return;
         setTaskAttachments(loaded.map(toTaskAttachment));
+        setTaskAttachmentsReady(true);
       } catch {
-        if (!cancelled) setTaskAttachments([]);
+        if (!cancelled) {
+          setTaskAttachments([]);
+          setTaskAttachmentsReady(true);
+        }
       }
     };
     void run();
@@ -844,8 +1070,7 @@ export function ChatThreadScreen() {
         ...selectedTools.map(canonicalizeToolTag),
         ...mentionedTools.map(canonicalizeToolTag),
       ]));
-      const effectiveAttachments =
-        taskAttachments.length > 0 ? taskAttachments : buildFallbackTaskAttachments(routeTaskIds);
+      const effectiveAttachments = effectivePinnedAttachments;
       const effectiveTaskIds = effectiveAttachments.map((attachment) => attachment.id);
       const pinnedContextForRequest = buildPinnedContextSystemMessage([
         ...effectiveAttachments,
@@ -1047,7 +1272,7 @@ export function ChatThreadScreen() {
     selectedTools,
     sending,
     sessionId,
-    taskAttachments,
+    effectivePinnedAttachments,
     allowedToolSet,
     toolsIntended,
   ]);
@@ -1068,6 +1293,14 @@ export function ChatThreadScreen() {
         handle: '@notion',
         tag: 'notion',
         desc: 'Docs and databases',
+        icon: 'link',
+      },
+      {
+        id: 'google-workspace',
+        name: 'Google Workspace',
+        handle: '@google',
+        tag: 'google_workspace',
+        desc: 'Gmail, Calendar, Sheets and Docs',
         icon: 'link',
       },
     ];
@@ -1143,21 +1376,27 @@ export function ChatThreadScreen() {
 
   const handlePrimaryModeChange = useCallback(
     (next: PrimaryMode) => {
-      if (next === 'govern') {
+      if (next === 'govern' && governModeEnabled) {
         navigation.navigate('Main', { screen: 'Home', params: { opsDomain: routeDomain } });
       }
     },
-    [navigation, routeDomain]
+    [governModeEnabled, navigation, routeDomain]
   );
 
-  const backLabel = !isTaskThread && entrySource === 'inbox' ? 'Chats' : 'Back';
+  const showHistoryShortcut = !isTaskThread && entrySource === 'inbox';
   const handleBackPress = useCallback(() => {
-    if (!isTaskThread && entrySource === 'inbox') {
+    if (showHistoryShortcut) {
       navigation.navigate('Main', { screen: 'Inbox', params: { opsDomain: routeDomain } });
       return;
     }
     navigation.goBack();
-  }, [entrySource, isTaskThread, navigation, routeDomain]);
+  }, [navigation, routeDomain, showHistoryShortcut]);
+
+  const bottomTabsActive: BottomTabKey = governModeEnabled
+    ? entrySource === 'inbox'
+      ? 'inbox'
+      : 'home'
+    : 'inbox';
 
   const navigateTab = useCallback(
     (tab: BottomTabKey) => {
@@ -1276,32 +1515,42 @@ export function ChatThreadScreen() {
                 <Icon name="chevron-down" size={topChevronSize} color={colors.mutedForeground} />
               </TouchableOpacity>
 
-              <View style={styles.topBarModeSlot}>
-                <MobileSegmentedControl<PrimaryMode>
-                  value="chat"
-                  onChange={handlePrimaryModeChange}
-                  compact={compactUi}
-                  style={styles.topBarModeControl}
-                  items={[
-                    {
-                      value: 'chat',
-                      label: 'Chat',
-                      icon: <Icon name="message-square-text" size={toolbarIconSize} color={colors.foreground} />,
-                    },
-                    {
-                      value: 'govern',
-                      label: 'Govern',
-                      icon: <Icon name="settings" size={toolbarIconSize} color={colors.mutedForeground} />,
-                    },
-                  ]}
-                />
-              </View>
+              {governModeEnabled ? (
+                <View style={styles.topBarModeSlot}>
+                  <MobileSegmentedControl<PrimaryMode>
+                    value="chat"
+                    onChange={handlePrimaryModeChange}
+                    compact={compactUi}
+                    style={styles.topBarModeControl}
+                    items={[
+                      {
+                        value: 'chat',
+                        label: 'Chat',
+                        icon: <Icon name="message-square-text" size={toolbarIconSize} color={colors.foreground} />,
+                      },
+                      {
+                        value: 'govern',
+                        label: 'Govern',
+                        icon: <Icon name="settings" size={toolbarIconSize} color={colors.mutedForeground} />,
+                      },
+                    ]}
+                  />
+                </View>
+              ) : null}
             </View>
           ) : (
             <View style={styles.header}>
-              <TouchableOpacity style={styles.backButton} onPress={handleBackPress}>
-                <Icon name="arrow-left" size={16} color={colors.foreground} />
-                <Text style={styles.backText}>{backLabel}</Text>
+              <TouchableOpacity
+                style={[styles.backButton, showHistoryShortcut && styles.backButtonIconOnly]}
+                onPress={handleBackPress}
+                accessibilityLabel={showHistoryShortcut ? 'Open chat and notification history' : 'Back'}
+              >
+                <Icon
+                  name={showHistoryShortcut ? 'message-square-text' : 'arrow-left'}
+                  size={16}
+                  color={colors.foreground}
+                />
+                {showHistoryShortcut ? null : <Text style={styles.backText}>Back</Text>}
               </TouchableOpacity>
 
               <View style={styles.headerCenter}>
@@ -1310,30 +1559,29 @@ export function ChatThreadScreen() {
                     {sessionTitle}
                   </Text>
                 ) : null}
-                <Text style={styles.headerSub} numberOfLines={1} ellipsizeMode="tail">
-                  {activeProfileName} · {monthKey}
-                </Text>
               </View>
-              <MobileSegmentedControl<PrimaryMode>
-                value="chat"
-                onChange={handlePrimaryModeChange}
-                items={[
-                  {
-                    value: 'chat',
-                    label: 'Chat',
-                    icon: <Icon name="message-square-text" size={16} color={colors.foreground} />,
-                    iconOnly: true,
-                  },
-                  {
-                    value: 'govern',
-                    label: 'Govern',
-                    icon: <Icon name="settings" size={16} color={colors.mutedForeground} />,
-                    iconOnly: true,
-                  },
-                ]}
-                compact
-                style={styles.headerModeInline}
-              />
+              {governModeEnabled ? (
+                <MobileSegmentedControl<PrimaryMode>
+                  value="chat"
+                  onChange={handlePrimaryModeChange}
+                  items={[
+                    {
+                      value: 'chat',
+                      label: 'Chat',
+                      icon: <Icon name="message-square-text" size={16} color={colors.foreground} />,
+                      iconOnly: true,
+                    },
+                    {
+                      value: 'govern',
+                      label: 'Govern',
+                      icon: <Icon name="settings" size={16} color={colors.mutedForeground} />,
+                      iconOnly: true,
+                    },
+                  ]}
+                  compact
+                  style={styles.headerModeInline}
+                />
+              ) : null}
             </View>
           )}
           {allArtifacts.length > 0 ? (
@@ -1552,6 +1800,24 @@ export function ChatThreadScreen() {
           keyboardVerticalOffset={0}
         >
           <View style={styles.composerWrap}>
+            {effectivePinnedAttachments.length > 0 ? (
+              <View style={styles.pinnedContextBlock}>
+                <View style={styles.pinnedContextHeader}>
+                  <Text style={styles.pinnedContextTitle}>Pinned task context</Text>
+                  <Text style={styles.pinnedContextMeta}>{effectivePinnedAttachments.length} selected</Text>
+                </View>
+                <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.pinnedContextRow}>
+                  {effectivePinnedAttachments.map((attachment) => (
+                    <PinnedTaskContextCard
+                      key={attachment.id}
+                      attachment={attachment}
+                      routeDomain={routeDomain}
+                      onRemove={() => removePinnedTask(String(attachment.id))}
+                    />
+                  ))}
+                </ScrollView>
+              </View>
+            ) : null}
             <View style={styles.composerCard}>
               <TouchableOpacity style={styles.plusButton} onPress={() => setToolsOpen(true)}>
                 <Icon name="plus" size={16} color={colors.foreground} />
@@ -1573,7 +1839,7 @@ export function ChatThreadScreen() {
             <Text style={styles.disclaimer}>Stimulir may make mistakes. Verify important information.</Text>
           </View>
 
-          <MobileBottomTabs active={entrySource === 'inbox' ? 'inbox' : 'home'} onNavigate={navigateTab} />
+          <MobileBottomTabs active={bottomTabsActive} onNavigate={navigateTab} showHome={governModeEnabled} />
         </KeyboardAvoidingView>
 
         <Modal visible={toolsOpen} transparent animationType="fade" onRequestClose={() => setToolsOpen(false)}>
@@ -1593,7 +1859,7 @@ export function ChatThreadScreen() {
                 style={styles.toolsSearch}
                 value={toolQuery}
                 onChangeText={setToolQuery}
-                placeholder="Search tools (e.g. developer, notion, accounting, radar, experiment, lead)"
+                placeholder="Search tools or context (e.g. task, developer, google, notion, accounting)"
                 placeholderTextColor="rgba(2,8,23,0.5)"
               />
 
@@ -1604,6 +1870,21 @@ export function ChatThreadScreen() {
               </View>
 
               <ScrollView contentContainerStyle={styles.toolsList}>
+                <TouchableOpacity
+                  style={[styles.toolRow, pinnedTaskIds.length > 0 && styles.toolRowAttached]}
+                  onPress={openTaskPicker}
+                >
+                  <View style={styles.toolIconWrap}>
+                    <Icon name="clipboard" size={16} color={colors.primary} />
+                  </View>
+                  <View style={styles.toolBody}>
+                    <View style={styles.toolTopRow}>
+                      <Text style={styles.toolName}>Tasks</Text>
+                      <Text style={styles.toolHandle}>{pinnedTaskIds.length > 0 ? `${pinnedTaskIds.length} pinned` : monthTitle}</Text>
+                    </View>
+                    <Text style={styles.toolDesc}>Pick one or more {routeDomain} tasks from {monthTitle} and pin them into chat.</Text>
+                  </View>
+                </TouchableOpacity>
                 {toolItems.map((tool) => {
                   const attached = selectedTools.includes(tool.tag);
                   return (
@@ -1636,6 +1917,102 @@ export function ChatThreadScreen() {
                   );
                 })}
               </ScrollView>
+            </Pressable>
+          </Pressable>
+        </Modal>
+
+        <Modal visible={taskPickerOpen} transparent animationType="slide" onRequestClose={() => setTaskPickerOpen(false)}>
+          <Pressable style={styles.toolsBackdrop} onPress={() => setTaskPickerOpen(false)}>
+            <Pressable style={styles.taskPickerSheet} onPress={(event) => event.stopPropagation()}>
+              <View style={styles.taskPickerHeader}>
+                <View>
+                  <Text style={styles.toolsTitle}>Pin tasks</Text>
+                  <Text style={styles.toolsSub}>Select {routeDomain} tasks from {monthTitle} to add chat context.</Text>
+                </View>
+                <TouchableOpacity style={styles.toolsClose} onPress={() => setTaskPickerOpen(false)}>
+                  <Icon name="x" size={16} color={colors.foreground} />
+                </TouchableOpacity>
+              </View>
+
+              <TextInput
+                style={styles.toolsSearch}
+                value={taskPickerQuery}
+                onChangeText={setTaskPickerQuery}
+                placeholder={`Search ${routeDomain} tasks in ${monthTitle}`}
+                placeholderTextColor="rgba(2,8,23,0.5)"
+              />
+
+              <View style={styles.taskPickerStatusRow}>
+                <Text style={styles.taskPickerStatusText}>
+                  {taskPickerDraftIds.length} selected
+                </Text>
+                <TouchableOpacity onPress={() => void refreshTaskPicker(true)}>
+                  <Text style={styles.taskPickerRefreshText}>Refresh</Text>
+                </TouchableOpacity>
+              </View>
+
+              <View style={styles.taskPickerBodyRegion}>
+                {taskPickerLoading ? (
+                  <View style={styles.taskPickerLoadingWrap}>
+                    <ActivityIndicator size="small" color={colors.primary} />
+                  </View>
+                ) : taskPickerError ? (
+                  <View style={styles.taskPickerEmptyWrap}>
+                    <Text style={styles.taskPickerEmptyTitle}>Couldn’t load tasks</Text>
+                    <Text style={styles.taskPickerEmptySub}>{taskPickerError}</Text>
+                  </View>
+                ) : taskPickerVisibleTasks.length === 0 ? (
+                  <View style={styles.taskPickerEmptyWrap}>
+                    <Text style={styles.taskPickerEmptyTitle}>No tasks in {monthTitle}</Text>
+                    <Text style={styles.taskPickerEmptySub}>Try another month in More or clear your search.</Text>
+                  </View>
+                ) : (
+                  <ScrollView style={styles.taskPickerListScroll} contentContainerStyle={styles.taskPickerList}>
+                    {taskPickerVisibleTasks.map((task) => {
+                      const selected = taskPickerDraftIds.includes(String(task.id));
+                      return (
+                        <TouchableOpacity
+                          key={task.id}
+                          style={[styles.taskPickerRow, selected && styles.taskPickerRowSelected]}
+                          onPress={() => {
+                            const taskId = String(task.id);
+                            setTaskPickerDraftIds((prev) =>
+                              prev.includes(taskId) ? prev.filter((value) => value !== taskId) : [...prev, taskId]
+                            );
+                          }}
+                        >
+                          <View style={[styles.taskPickerCheckbox, selected && styles.taskPickerCheckboxSelected]}>
+                            {selected ? <Icon name="check" size={12} color={colors.primaryForeground} /> : null}
+                          </View>
+                          <View style={styles.taskPickerBody}>
+                            <View style={styles.taskPickerTopRow}>
+                              <Text style={styles.taskPickerTitle} numberOfLines={2}>
+                                {task.summary || 'Task'}
+                              </Text>
+                              <Text style={styles.taskPickerMeta}>
+                                {formatTaskStatusLabel(task, routeDomain)}
+                              </Text>
+                            </View>
+                            <Text style={styles.taskPickerSub} numberOfLines={1}>
+                              {formatTaskTypeLabel(task.task_type)}
+                              {formatTaskMonthBadge(task.created_at) ? ` • ${formatTaskMonthBadge(task.created_at)}` : ''}
+                            </Text>
+                          </View>
+                        </TouchableOpacity>
+                      );
+                    })}
+                  </ScrollView>
+                )}
+              </View>
+
+              <View style={styles.taskPickerFooter}>
+                <TouchableOpacity style={styles.taskPickerSecondaryButton} onPress={() => setTaskPickerOpen(false)}>
+                  <Text style={styles.taskPickerSecondaryButtonText}>Cancel</Text>
+                </TouchableOpacity>
+                <TouchableOpacity style={styles.taskPickerPrimaryButton} onPress={applyTaskPickerSelection}>
+                  <Text style={styles.taskPickerPrimaryButtonText}>Pin selected</Text>
+                </TouchableOpacity>
+              </View>
             </Pressable>
           </Pressable>
         </Modal>
@@ -1748,6 +2125,114 @@ function AttachmentButton({ label, disabled }: { label: string; disabled?: boole
   );
 }
 
+function PinnedTaskContextCard({
+  attachment,
+  routeDomain,
+  onRemove,
+}: {
+  attachment: TaskAttachment;
+  routeDomain: 'finance' | 'engineering' | 'growth';
+  onRemove: () => void;
+}) {
+  const data = (attachment.data || {}) as Record<string, unknown>;
+  const status = normalizeMobileTaskStatus({
+    status: data.status,
+    tags: Array.isArray(data.tags) ? (data.tags as string[]) : [],
+  });
+  const statusTone = taskStatusTone(status);
+  const confidenceRaw =
+    typeof data.confidence === 'number'
+      ? data.confidence
+      : typeof data.confidence === 'string' && data.confidence.trim()
+        ? Number(data.confidence)
+        : NaN;
+  const confidence = Number.isFinite(confidenceRaw) ? Math.max(0, Math.min(100, Math.round(confidenceRaw))) : null;
+  const monthBadge = formatTaskMonthBadge(
+    typeof data.createdAt === 'string' || data.createdAt == null ? (data.createdAt as string | null | undefined) : null
+  );
+  const taskType = formatTaskTypeLabel(data.type || attachment.metadata?.['taskType'] || 'task');
+  const statusLabel = routeDomain === 'growth'
+    ? formatTaskStatusLabel(
+        {
+          id: String(attachment.id),
+          summary: String(data.summary || attachment.name || 'Task'),
+          status,
+          task_type: String(data.type || attachment.metadata?.['taskType'] || 'task'),
+          confidence_score: confidence,
+          created_at: typeof data.createdAt === 'string' ? data.createdAt : null,
+          extracted_data:
+            data.extractedData && typeof data.extractedData === 'object' && !Array.isArray(data.extractedData)
+              ? (data.extractedData as Record<string, unknown>)
+              : {},
+          tags: Array.isArray(data.tags) ? (data.tags as string[]) : [],
+        },
+        routeDomain
+      )
+    : status.replace(/_/g, ' ').replace(/\b\w/g, (char) => char.toUpperCase());
+
+  return (
+    <View style={styles.pinnedTaskCard}>
+      <View style={styles.pinnedTaskCardHeader}>
+        <View style={styles.pinnedTaskTypePill}>
+          <Text style={styles.pinnedTaskTypePillText} numberOfLines={1}>
+            {taskType}
+          </Text>
+        </View>
+        <TouchableOpacity
+          style={styles.pinnedTaskCardRemove}
+          onPress={onRemove}
+          accessibilityLabel={`Remove ${attachment.name}`}
+        >
+          <Icon name="x" size={12} color={colors.mutedForeground} />
+        </TouchableOpacity>
+      </View>
+
+      <Text style={styles.pinnedTaskCardTitle} numberOfLines={2}>
+        {String(data.summary || attachment.name || 'Task')}
+      </Text>
+
+      <View style={styles.pinnedTaskCardFooter}>
+        <Text style={styles.pinnedTaskCardMeta} numberOfLines={1}>
+          {monthBadge || `ID ${attachment.ref}`}
+        </Text>
+        <View
+          style={[
+            styles.pinnedTaskStatusPill,
+            {
+              backgroundColor: statusTone.bg,
+              borderColor: statusTone.border,
+            },
+          ]}
+        >
+          <Text style={[styles.pinnedTaskStatusPillText, { color: statusTone.text }]} numberOfLines={1}>
+            {statusLabel}
+          </Text>
+        </View>
+      </View>
+
+      {confidence !== null ? (
+        <View style={styles.pinnedTaskConfidenceWrap}>
+          <View style={styles.pinnedTaskConfidenceHeader}>
+            <Text style={styles.pinnedTaskConfidenceLabel}>Confidence</Text>
+            <Text style={styles.pinnedTaskConfidenceValue}>{confidence}%</Text>
+          </View>
+          <View style={styles.pinnedTaskConfidenceTrack}>
+            <View
+              style={[
+                styles.pinnedTaskConfidenceFill,
+                {
+                  width: `${confidence}%`,
+                  backgroundColor: confidence >= 70 ? colors.successStrong : colors.reject,
+                },
+              ]}
+            />
+          </View>
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
 const styles = StyleSheet.create({
   safe: { flex: 1, backgroundColor: colors.background },
   root: { flex: 1, backgroundColor: colors.background },
@@ -1825,6 +2310,11 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     flexDirection: 'row',
     gap: spacing.xs,
+  },
+  backButtonIconOnly: {
+    minWidth: 38,
+    width: 38,
+    gap: 0,
   },
   backText: { ...typography.bodyStrong, color: colors.foreground },
   headerCenter: { flex: 1, minWidth: 0, alignItems: 'center', paddingHorizontal: spacing.xs },
@@ -1998,6 +2488,124 @@ const styles = StyleSheet.create({
     paddingHorizontal: spacing.md,
     paddingTop: 17,
     paddingBottom: spacing.sm,
+  },
+  pinnedContextBlock: {
+    marginBottom: spacing.sm,
+    gap: spacing.xs,
+  },
+  pinnedContextHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+  },
+  pinnedContextTitle: {
+    ...typography.caption,
+    color: colors.foreground,
+    fontWeight: '700',
+  },
+  pinnedContextMeta: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    fontWeight: '600',
+  },
+  pinnedContextRow: {
+    gap: spacing.xs,
+    paddingRight: spacing.md,
+  },
+  pinnedTaskCard: {
+    width: 244,
+    borderRadius: radii.lg,
+    borderWidth: 1,
+    borderColor: colors.borderSoft,
+    backgroundColor: colors.card,
+    padding: spacing.sm,
+    gap: spacing.xs,
+  },
+  pinnedTaskCardHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+  },
+  pinnedTaskTypePill: {
+    minHeight: 24,
+    maxWidth: 170,
+    borderRadius: radii.pill,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.secondary,
+    paddingHorizontal: spacing.sm,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  pinnedTaskTypePillText: {
+    ...typography.caption,
+    color: colors.foreground,
+    fontWeight: '600',
+  },
+  pinnedTaskCardRemove: {
+    width: 24,
+    height: 24,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  pinnedTaskCardTitle: {
+    ...typography.bodyStrong,
+    color: colors.foreground,
+    minHeight: 40,
+  },
+  pinnedTaskCardFooter: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+  },
+  pinnedTaskCardMeta: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    flex: 1,
+  },
+  pinnedTaskStatusPill: {
+    minHeight: 24,
+    borderRadius: radii.pill,
+    borderWidth: 1,
+    paddingHorizontal: spacing.sm,
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
+  },
+  pinnedTaskStatusPillText: {
+    ...typography.caption,
+    fontWeight: '700',
+  },
+  pinnedTaskConfidenceWrap: {
+    gap: 6,
+  },
+  pinnedTaskConfidenceHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  pinnedTaskConfidenceLabel: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+  },
+  pinnedTaskConfidenceValue: {
+    ...typography.caption,
+    color: colors.foreground,
+    fontWeight: '700',
+  },
+  pinnedTaskConfidenceTrack: {
+    height: 6,
+    borderRadius: radii.pill,
+    overflow: 'hidden',
+    backgroundColor: colors.secondary,
+  },
+  pinnedTaskConfidenceFill: {
+    height: '100%',
+    borderRadius: radii.pill,
   },
   composerCard: {
     minHeight: 66,
@@ -2192,6 +2800,7 @@ const styles = StyleSheet.create({
   attachmentTextDisabled: { color: 'rgba(117,117,117,0.7)' },
   toolsList: {
     paddingTop: spacing.xs,
+    paddingBottom: spacing.md,
   },
   toolRow: {
     minHeight: 62,
@@ -2224,6 +2833,170 @@ const styles = StyleSheet.create({
     ...typography.caption,
     color: 'rgba(117,117,117,0.75)',
     marginTop: 2,
+  },
+  taskPickerSheet: {
+    height: '78%',
+    borderTopLeftRadius: radii.xl,
+    borderTopRightRadius: radii.xl,
+    borderWidth: 1,
+    borderColor: colors.borderSoft,
+    backgroundColor: colors.card,
+    overflow: 'hidden',
+  },
+  taskPickerHeader: {
+    minHeight: 88,
+    borderBottomWidth: 1,
+    borderBottomColor: colors.borderSoft,
+    paddingHorizontal: spacing.md,
+    paddingTop: 12,
+    paddingBottom: spacing.sm,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+  },
+  taskPickerStatusRow: {
+    minHeight: 42,
+    paddingHorizontal: spacing.md,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+  },
+  taskPickerStatusText: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    fontWeight: '600',
+  },
+  taskPickerRefreshText: {
+    ...typography.caption,
+    color: colors.primary,
+    fontWeight: '700',
+  },
+  taskPickerLoadingWrap: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  taskPickerBodyRegion: {
+    flex: 1,
+    minHeight: 0,
+  },
+  taskPickerEmptyWrap: {
+    flex: 1,
+    paddingHorizontal: spacing.lg,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: spacing.xs,
+  },
+  taskPickerEmptyTitle: {
+    ...typography.bodyStrong,
+    color: colors.foreground,
+    textAlign: 'center',
+  },
+  taskPickerEmptySub: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    textAlign: 'center',
+  },
+  taskPickerList: {
+    paddingHorizontal: spacing.md,
+    paddingBottom: spacing.lg,
+    gap: spacing.xs,
+  },
+  taskPickerListScroll: {
+    flex: 1,
+  },
+  taskPickerRow: {
+    minHeight: 72,
+    borderRadius: radii.md,
+    borderWidth: 1,
+    borderColor: colors.borderSoft,
+    backgroundColor: colors.card,
+    paddingHorizontal: spacing.sm,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+  },
+  taskPickerRowSelected: {
+    borderColor: colors.primary,
+    backgroundColor: colors.cardMuted,
+  },
+  taskPickerCheckbox: {
+    width: 24,
+    height: 24,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
+  },
+  taskPickerCheckboxSelected: {
+    borderColor: colors.primary,
+    backgroundColor: colors.primary,
+  },
+  taskPickerBody: {
+    flex: 1,
+    minWidth: 0,
+  },
+  taskPickerTopRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+  },
+  taskPickerTitle: {
+    ...typography.bodyStrong,
+    color: colors.foreground,
+    flex: 1,
+  },
+  taskPickerMeta: {
+    ...typography.caption,
+    color: colors.primary,
+    fontWeight: '700',
+    flexShrink: 0,
+  },
+  taskPickerSub: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    marginTop: 4,
+  },
+  taskPickerFooter: {
+    borderTopWidth: 1,
+    borderTopColor: colors.borderSoft,
+    paddingHorizontal: spacing.md,
+    paddingTop: spacing.sm,
+    paddingBottom: spacing.md,
+    flexDirection: 'row',
+    gap: spacing.sm,
+  },
+  taskPickerSecondaryButton: {
+    flex: 1,
+    minHeight: 42,
+    borderRadius: radii.md,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  taskPickerSecondaryButtonText: {
+    ...typography.bodyStrong,
+    color: colors.foreground,
+  },
+  taskPickerPrimaryButton: {
+    flex: 1,
+    minHeight: 42,
+    borderRadius: radii.md,
+    backgroundColor: colors.primary,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  taskPickerPrimaryButtonText: {
+    ...typography.bodyStrong,
+    color: colors.primaryForeground,
   },
   artifactModalBackdrop: {
     flex: 1,

@@ -86,7 +86,7 @@ export async function primeBrowserMicrophoneCapture(): Promise<void> {
 
   const mediaDevices = navigator.mediaDevices
   if (!mediaDevices?.getUserMedia) {
-    throw new Error('Microphone capture is unavailable in this desktop build.')
+    throw new Error('Microphone capture is unavailable in this browser.')
   }
 
   let stream: MediaStream | null = null
@@ -364,7 +364,7 @@ export function browserSpeechRecognitionSupported(): boolean {
 export function createBrowserSpeechController(callbacks: BrowserSpeechCallbacks): BrowserSpeechController {
   const RecognitionCtor = getRecognitionConstructor()
   if (!RecognitionCtor) {
-    throw new Error('Speech recognition is unavailable in this desktop build.')
+    throw new Error('Speech recognition is unavailable in this browser.')
   }
 
   const recognition = new RecognitionCtor()

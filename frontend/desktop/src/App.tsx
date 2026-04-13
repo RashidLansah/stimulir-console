@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { Outlet, useLocation, useNavigate } from 'react-router-dom'
 import { ComputeStatusDot } from '@/components/settings/DesktopComputeToggle'
 import { useAuth } from '@/lib/auth/auth-context'
+import { useIsMobile } from '@/lib/hooks/useIsMobile'
 import {
   clearImpersonationSession,
   getActiveImpersonationSession,
@@ -18,6 +19,8 @@ function App() {
   const { user } = useAuth();
   const location = useLocation();
   const navigate = useNavigate();
+  const isMobile = useIsMobile();
+  const isMobileWebviewRoute = location.pathname.startsWith('/mobile/') || isMobile;
   const [impersonation, setImpersonation] = useState<ImpersonationSession | null>(() =>
     getActiveImpersonationSession(String(user?.id || '').trim() || null)
   );
@@ -117,7 +120,7 @@ function App() {
         </div>
       ) : null}
       <Outlet />
-      {!location.pathname.startsWith('/admin') && <ComputeStatusDot />}
+      {!location.pathname.startsWith('/admin') && !isMobileWebviewRoute ? <ComputeStatusDot /> : null}
     </div>
   )
 }

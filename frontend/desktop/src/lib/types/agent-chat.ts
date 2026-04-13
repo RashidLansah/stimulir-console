@@ -337,6 +337,7 @@ export type StreamEventType =
   | 'artifact_delta'
   | 'artifact_complete'
   | 'artifact_error'
+  | 'widget_block'
   | 'reasoning_start'
   | 'reasoning_delta'
   | 'reasoning_done'

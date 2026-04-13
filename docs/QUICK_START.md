@@ -11,8 +11,8 @@ This guide will help you get Stimulir Console up and running for development.
 - **PostgreSQL 14+** (for database)
 - **Redis** (for caching and task queue)
 - **Supabase Account** (for shared authentication with Stimulir Browser)
-- **HybrIE Server** running on `localhost:9090`
-- **HybrIE-Memory** running on `localhost:3000`
+- **HybrIE repo** checked out at `../hybrie`
+- **AWS CLI credentials** only if you rely on `USE_AWS_SECRETS_MANAGER=true` for local secrets hydration
 
 ## Theme Colors
 
@@ -25,11 +25,11 @@ Stimulir Console uses the following brand colors:
 ## Architecture Overview
 
 ```
-┌─────────────────┐     ┌─────────────────┐     ┌─────────────────┐
-│  Stimulir       │────▶│  HybrIE         │────▶│  HybrIE-Memory  │
-│  Console        │     │  (gRPC)         │     │  (HTTP/gRPC)   │
-│                 │     │  localhost:9090 │     │  localhost:3000 │
-└─────────────────┘     └─────────────────┘     └─────────────────┘
+┌─────────────────┐     ┌─────────────────┐
+│  Stimulir       │────▶│  HybrIE         │
+│  Console        │     │  (HTTP /v1)     │
+│                 │     │  localhost:8001 │
+└─────────────────┘     └─────────────────┘
          │
          │ WebSocket
          │
@@ -68,13 +68,14 @@ alembic upgrade head
 
 ### 4. Configure Environment
 
-Create `.env` file:
+Create `backend/.env`:
 
 ```bash
 DATABASE_URL=postgresql://user:password@localhost/stimulir_console
 REDIS_URL=redis://localhost:6379
-HYBRIE_ENDPOINT=localhost:9090
-HYBRIE_MEMORY_URL=http://localhost:3000
+HYBRIE_ENDPOINT=http://localhost:8001
+HYBRIE_API_URL=http://localhost:8001
+HYBRIE_API_KEY=hybrie
 SECRET_KEY=your-secret-key-here
 ENVIRONMENT=development
 
@@ -82,7 +83,20 @@ ENVIRONMENT=development
 SUPABASE_URL=https://your-project.supabase.co
 SUPABASE_ANON_KEY=your-anon-key
 SUPABASE_SERVICE_ROLE_KEY=your-service-role-key
+
+# Optional HybrIE cloud-lane provider routing for local tutor/voice work
+HYBRIE_CLOUD_ALLOWED_PROVIDERS=hybrie,openai,anthropic,gemini,runware
+HYBRIE_CLOUD_DEFAULT_PROVIDER=hybrie
+HYBRIE_CLOUD_DEFAULT_LLM_PROVIDER=hybrie
+HYBRIE_CLOUD_DEFAULT_VLM_PROVIDER=hybrie
+HYBRIE_CLOUD_DEFAULT_VOICE_PROVIDER=runware
+OPENAI_API_KEY=
+ANTHROPIC_API_KEY=
+GEMINI_API_KEY=
+RUNWARE_API_KEY=
 ```
+
+If you use AWS Secrets Manager locally, keep `USE_AWS_SECRETS_MANAGER=true` and include the `backend/hybrie` secret so the provider keys are hydrated automatically.
 
 ### 5. Start Backend Server
 
@@ -158,23 +172,38 @@ npm run android
 
 ## Running Services
 
-### Start All Services (Development)
+### Recommended: start the local web app stack
 
 ```bash
-# Terminal 1: Backend
-cd backend && uvicorn app.main:app --reload
+source ~/.nvm/nvm.sh && nvm use 22
+./scripts/start.sh start
+```
 
-# Terminal 2: Frontend (Web)
-cd frontend/desktop && source ~/.nvm/nvm.sh && nvm use && npm run dev
+That starts:
+- native HybrIE from `../hybrie` on `http://localhost:8001`
+- backend on `http://localhost:8000`
+- frontend web app on `http://127.0.0.1:5174`
+- execution-engine and other required local services
 
-# Terminal 3: Electron (Desktop)
-cd frontend/desktop && source ~/.nvm/nvm.sh && nvm use && npm run electron:dev
+### Manual split startup
 
-# Terminal 4: HybrIE Server
-cd ../hybrie && cargo run --bin hybrie-server
+```bash
+# Terminal 1: latest local HybrIE
+./scripts/start.sh hybrie
 
-# Terminal 5: HybrIE-Memory
-cd ../hybrie-memory && cargo run -- serve --port 3000
+# Terminal 2: backend API
+./scripts/start.sh backend
+
+# Terminal 3: frontend web app
+source ~/.nvm/nvm.sh && nvm use 22
+cd frontend/desktop && npm run dev -- --host 127.0.0.1 --port 5174
+```
+
+### Desktop app (optional)
+
+```bash
+source ~/.nvm/nvm.sh && nvm use 22
+cd frontend/desktop && npm run electron:dev
 ```
 
 ### Docker Compose (Alternative)
@@ -182,6 +211,8 @@ cd ../hybrie-memory && cargo run -- serve --port 3000
 ```bash
 docker-compose up -d
 ```
+
+If you want HybrIE itself containerized instead of native, set `HYBRIE_NATIVE=false` before running `./scripts/start.sh hybrie` or `./scripts/start.sh start`.
 
 ## Shared Authentication Setup
 
@@ -216,7 +247,8 @@ Both Stimulir Browser and Stimulir Console use Supabase Auth:
 ### 1. Verify HybrIE Connection
 
 ```bash
-curl http://localhost:8000/api/v1/hybrie/status
+curl http://localhost:8001/v1/health
+curl http://localhost:8000/livez
 ```
 
 Expected response:

@@ -7,12 +7,17 @@ const path = require('path');
 const { spawn } = require('child_process');
 
 const STIMULIR_HOME_DIR_NAME = '.stimulir';
-const STIMULIR_HOME_SUBDIRS = ['config', 'runtime', 'voice', 'skills', 'plugins', 'logs', 'memory', 'bin'];
+const STIMULIR_HOME_SUBDIRS = ['config', 'runtime', 'voice', 'skills', 'plugins', 'logs', 'memory', 'bin', 'hybrie'];
 const VOICE_RUNTIME_DIR_NAME = 'runtime';
 const VOICE_RUNTIME_STATE_FILE = 'state.json';
 const VOICE_RUNTIME_STATE_VERSION = 1;
 const VOICE_TRANSCRIBE_TIMEOUT_MS = 90_000;
 const VOICE_TRANSCRIBE_MODEL = process.env.STIMULIR_VOICE_MODEL || 'tiny.en';
+const HYBRIE_RUNTIME_STATE_FILE = 'state.json';
+const HYBRIE_RUNTIME_STATE_VERSION = 1;
+const HYBRIE_SERVER_PORT = 9090;
+const HYBRIE_INFERENCE_API_BIND = '127.0.0.1:8001';
+const HYBRIE_HEALTH_TIMEOUT_MS = 15_000;
 const LOCAL_RUNTIME_PREFS_FILE = 'local-runtime.json';
 const LOCAL_PERMISSIONS_FILE = 'permissions.json';
 const LOCAL_DEV_EVENT_CHANNEL = 'desktop:local-dev-worker-event';
@@ -57,6 +62,7 @@ let activeVoiceSpeechProcess = null;
 let stimulirHomeReadyPromise = null;
 let voiceRuntimeMigrationPromise = null;
 let voiceAgentProcess = null;
+let hybrieServerProcess = null;
 const localDevSessions = new Map();
 const localDevActions = new Map();
 const managedAuthWindows = new Map();
@@ -245,6 +251,30 @@ function getLocalRuntimePrefsPath() {
 
 function getLocalPermissionsPath() {
   return path.join(getStimulirConfigRoot(), LOCAL_PERMISSIONS_FILE);
+}
+
+function getHybrieRuntimeRoot() {
+  return path.join(getStimulirHomeRoot(), 'hybrie');
+}
+
+function getHybrieRuntimeStatePath() {
+  return path.join(getHybrieRuntimeRoot(), HYBRIE_RUNTIME_STATE_FILE);
+}
+
+function getHybrieConfigPath() {
+  return path.join(getHybrieRuntimeRoot(), 'config', 'hybrie-config.toml');
+}
+
+function getHybrieBinaryPath() {
+  return path.join(getHybrieRuntimeRoot(), 'bin', 'hybrie-server');
+}
+
+function getHybrieLogsDir() {
+  return path.join(getStimulirHomeRoot(), 'logs', 'hybrie');
+}
+
+function getHybrieLogPath() {
+  return path.join(getHybrieLogsDir(), 'hybrie-server.log');
 }
 
 function getDefaultLocalWorkspacePath() {
@@ -1310,6 +1340,7 @@ function getStimulirDesktopPaths() {
     logs: path.join(getStimulirHomeRoot(), 'logs'),
     localRuntimePrefs: getLocalRuntimePrefsPath(),
     permissions: getLocalPermissionsPath(),
+    hybrie: getHybrieRuntimeRoot(),
   };
 }
 
@@ -1460,6 +1491,286 @@ async function ensureVoiceRuntimeDependenciesReady() {
     });
     return {
       ...buildVoiceRuntimeStatus(state),
+      installState: 'install_failed',
+    };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// HybrIE Runtime Sidecar
+// ---------------------------------------------------------------------------
+
+function resolveHybrieInstallerPath() {
+  const candidates = [];
+  const configured = String(process.env.STIMULIR_HYBRIE_INSTALLER_PATH || '').trim();
+  if (configured) {
+    candidates.push(configured);
+  }
+
+  const packagedCandidate = path.join(process.resourcesPath, 'hybrie-runtime', 'install.sh');
+  const devCandidate = path.join(app.getAppPath(), 'electron', 'hybrie-runtime', 'install.sh');
+  candidates.push(packagedCandidate, devCandidate);
+
+  return candidates.find((candidate) => {
+    try {
+      return Boolean(candidate) && fs.existsSync(candidate);
+    } catch (_error) {
+      return false;
+    }
+  }) || null;
+}
+
+async function readHybrieRuntimeState() {
+  await ensureStimulirHomeLayout();
+  const defaults = {
+    stateVersion: HYBRIE_RUNTIME_STATE_VERSION,
+    approvedAt: null,
+    approvedByAppVersion: null,
+    installedAt: null,
+    lastError: null,
+  };
+
+  try {
+    const raw = await fs.promises.readFile(getHybrieRuntimeStatePath(), 'utf8');
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') {
+      return defaults;
+    }
+    return {
+      ...defaults,
+      approvedAt: typeof parsed.approvedAt === 'string' ? parsed.approvedAt : null,
+      approvedByAppVersion: typeof parsed.approvedByAppVersion === 'string' ? parsed.approvedByAppVersion : null,
+      installedAt: typeof parsed.installedAt === 'string' ? parsed.installedAt : null,
+      lastError: typeof parsed.lastError === 'string' ? parsed.lastError : null,
+    };
+  } catch (_error) {
+    return defaults;
+  }
+}
+
+async function writeHybrieRuntimeState(nextState) {
+  await ensureStimulirHomeLayout();
+  const payload = {
+    stateVersion: HYBRIE_RUNTIME_STATE_VERSION,
+    approvedAt: nextState.approvedAt || null,
+    approvedByAppVersion: nextState.approvedByAppVersion || null,
+    installedAt: nextState.installedAt || null,
+    lastError: nextState.lastError || null,
+  };
+  await fs.promises.mkdir(getHybrieRuntimeRoot(), { recursive: true });
+  await fs.promises.mkdir(path.dirname(getHybrieRuntimeStatePath()), { recursive: true });
+  await fs.promises.writeFile(getHybrieRuntimeStatePath(), JSON.stringify(payload, null, 2), 'utf8');
+  return payload;
+}
+
+function readHybrieManifestVersion() {
+  try {
+    const raw = fs.readFileSync(path.join(getHybrieRuntimeRoot(), 'manifest.json'), 'utf8');
+    const parsed = JSON.parse(raw);
+    return parsed?.version || null;
+  } catch (_error) {
+    return null;
+  }
+}
+
+function buildHybrieRuntimeStatus(state) {
+  const installerPath = resolveHybrieInstallerPath();
+  const supported = process.platform === 'darwin' || process.platform === 'linux';
+  const approved = Boolean(state.approvedAt);
+  const binaryExists = fs.existsSync(getHybrieBinaryPath());
+  const configExists = fs.existsSync(getHybrieConfigPath());
+  const installed = Boolean(state.installedAt) && binaryExists && configExists;
+  const running = Boolean(hybrieServerProcess && !hybrieServerProcess.killed);
+
+  let installState = 'approval_required';
+  if (!supported) {
+    installState = 'unsupported';
+  } else if (installed) {
+    installState = 'ready';
+  } else if (approved) {
+    installState = installerPath ? 'not_installed' : 'installer_unavailable';
+  }
+
+  return {
+    supported,
+    approved,
+    installed,
+    running,
+    installerAvailable: Boolean(installerPath),
+    installState,
+    installPath: installerPath,
+    runtimePath: getHybrieRuntimeRoot(),
+    irohConnected: false,
+    endpointId: null,
+    version: readHybrieManifestVersion(),
+    approvedAt: state.approvedAt || null,
+    installedAt: state.installedAt || null,
+    lastError: state.lastError || null,
+    error: null,
+  };
+}
+
+async function runHybrieInstaller(installerPath) {
+  return await new Promise((resolve, reject) => {
+    const child = spawn(installerPath, [getHybrieRuntimeRoot()], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      shell: process.platform === 'win32',
+      env: {
+        ...process.env,
+        STIMULIR_HYBRIE_RUNTIME_ROOT: getHybrieRuntimeRoot(),
+      },
+    });
+
+    let stderr = '';
+
+    child.stderr.on('data', (chunk) => {
+      stderr += String(chunk || '');
+    });
+
+    child.on('error', (error) => {
+      reject(error);
+    });
+
+    child.on('close', (code) => {
+      if (code === 0) {
+        resolve();
+        return;
+      }
+      reject(new Error((stderr || `Hybrie installer exited with code ${code}`).trim()));
+    });
+  });
+}
+
+function getHybrieHealthUrl() {
+  return `http://127.0.0.1:${HYBRIE_SERVER_PORT}/v1/health`;
+}
+
+async function waitForHybrieHealthy(timeoutMs = HYBRIE_HEALTH_TIMEOUT_MS) {
+  const start = Date.now();
+  let lastError = null;
+  while (Date.now() - start < timeoutMs) {
+    try {
+      const response = await fetch(getHybrieHealthUrl(), {
+        method: 'GET',
+        headers: { accept: 'application/json' },
+      });
+      if (response.ok) {
+        return true;
+      }
+    } catch (error) {
+      lastError = error;
+    }
+    await sleep(500);
+  }
+  throw new Error(
+    lastError instanceof Error
+      ? `Hybrie server failed health check: ${lastError.message}`
+      : 'Hybrie server failed health check'
+  );
+}
+
+async function startHybrieServer() {
+  if (hybrieServerProcess && !hybrieServerProcess.killed) {
+    await waitForHybrieHealthy();
+    return;
+  }
+
+  const binaryPath = getHybrieBinaryPath();
+  const configPath = getHybrieConfigPath();
+  if (!fs.existsSync(binaryPath)) {
+    throw new Error('HybrIE server binary is not installed yet.');
+  }
+  if (!fs.existsSync(configPath)) {
+    throw new Error('HybrIE server config is not installed yet.');
+  }
+
+  const logsDir = getHybrieLogsDir();
+  await fs.promises.mkdir(logsDir, { recursive: true });
+  const logStream = fs.createWriteStream(getHybrieLogPath(), { flags: 'a' });
+
+  const child = spawn(binaryPath, ['--config', configPath, '--inference-api-bind', HYBRIE_INFERENCE_API_BIND], {
+    cwd: getHybrieRuntimeRoot(),
+    env: {
+      ...process.env,
+      HYBRIE_LOG: process.env.HYBRIE_LOG || 'info',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  child.stdout.on('data', (chunk) => {
+    logStream.write(chunk);
+  });
+  child.stderr.on('data', (chunk) => {
+    logStream.write(chunk);
+  });
+  child.on('exit', () => {
+    hybrieServerProcess = null;
+    logStream.end();
+  });
+
+  hybrieServerProcess = child;
+  try {
+    await waitForHybrieHealthy();
+  } catch (error) {
+    try {
+      child.kill('SIGTERM');
+    } catch (_killError) {
+      // Ignore best-effort cleanup.
+    }
+    throw error;
+  }
+}
+
+function stopHybrieServer() {
+  if (!hybrieServerProcess || hybrieServerProcess.killed) {
+    hybrieServerProcess = null;
+    return false;
+  }
+  try {
+    hybrieServerProcess.kill('SIGTERM');
+  } catch (_error) {
+    // Best-effort cleanup.
+  } finally {
+    hybrieServerProcess = null;
+  }
+  return true;
+}
+
+async function ensureHybrieRuntimeDependenciesReady() {
+  let state = await readHybrieRuntimeState();
+  let status = buildHybrieRuntimeStatus(state);
+  if (!status.supported) {
+    return status;
+  }
+  if (status.installed) {
+    await startHybrieServer();
+    return buildHybrieRuntimeStatus(state);
+  }
+
+  if (!status.approved) {
+    return status;
+  }
+
+  if (!status.installerAvailable || !status.installPath) {
+    return status;
+  }
+
+  try {
+    await runHybrieInstaller(status.installPath);
+    state = await writeHybrieRuntimeState({
+      ...state,
+      installedAt: new Date().toISOString(),
+      lastError: null,
+    });
+    await startHybrieServer();
+    return buildHybrieRuntimeStatus(state);
+  } catch (error) {
+    state = await writeHybrieRuntimeState({
+      ...state,
+      lastError: error instanceof Error ? error.message : 'Hybrie runtime installation failed',
+    });
+    return {
+      ...buildHybrieRuntimeStatus(state),
       installState: 'install_failed',
     };
   }
@@ -2201,6 +2512,13 @@ app.on('window-all-closed', () => {
       // Ignore best-effort cleanup.
     }
   }
+  if (hybrieServerProcess && !hybrieServerProcess.killed) {
+    try {
+      hybrieServerProcess.kill('SIGTERM');
+    } catch (_error) {
+      // Ignore best-effort cleanup.
+    }
+  }
   if (process.platform !== 'darwin') {
     app.quit();
   }
@@ -2217,6 +2535,13 @@ app.on('before-quit', () => {
   if (voiceAgentProcess && !voiceAgentProcess.killed) {
     try {
       voiceAgentProcess.kill('SIGTERM');
+    } catch (_error) {
+      // Ignore best-effort cleanup.
+    }
+  }
+  if (hybrieServerProcess && !hybrieServerProcess.killed) {
+    try {
+      hybrieServerProcess.kill('SIGTERM');
     } catch (_error) {
       // Ignore best-effort cleanup.
     }
@@ -2388,6 +2713,169 @@ ipcMain.handle('desktop:voice-dependencies-status', async () => {
 
 ipcMain.handle('desktop:prepare-voice-dependencies', async () => {
   return await ensureVoiceRuntimeDependenciesReady();
+});
+
+// ---------------------------------------------------------------------------
+// HybrIE Runtime IPC Handlers
+// ---------------------------------------------------------------------------
+
+ipcMain.handle('desktop:hybrie-status', async () => {
+  try {
+    const state = await readHybrieRuntimeState();
+    return buildHybrieRuntimeStatus(state);
+  } catch (error) {
+    return {
+      supported: false,
+      approved: false,
+      installed: false,
+      running: false,
+      installerAvailable: false,
+      installState: 'unsupported',
+      installPath: null,
+      runtimePath: '',
+      irohConnected: false,
+      endpointId: null,
+      version: null,
+      approvedAt: null,
+      installedAt: null,
+      lastError: null,
+      error: error instanceof Error ? error.message : 'Failed to read hybrie status.',
+    };
+  }
+});
+
+ipcMain.handle('desktop:hybrie-approve-install', async () => {
+  try {
+    let state = await readHybrieRuntimeState();
+    state = await writeHybrieRuntimeState({
+      ...state,
+      approvedAt: new Date().toISOString(),
+      approvedByAppVersion: app.getVersion(),
+      lastError: null,
+    });
+    return buildHybrieRuntimeStatus(state);
+  } catch (error) {
+    return {
+      supported: true,
+      approved: false,
+      installed: false,
+      running: false,
+      installerAvailable: false,
+      installState: 'approval_required',
+      installPath: null,
+      runtimePath: '',
+      irohConnected: false,
+      endpointId: null,
+      version: null,
+      approvedAt: null,
+      installedAt: null,
+      lastError: null,
+      error: error instanceof Error ? error.message : 'Failed to approve hybrie install.',
+    };
+  }
+});
+
+ipcMain.handle('desktop:hybrie-prepare', async () => {
+  try {
+    return await ensureHybrieRuntimeDependenciesReady();
+  } catch (error) {
+    return {
+      supported: true,
+      approved: false,
+      installed: false,
+      running: false,
+      installerAvailable: false,
+      installState: 'install_failed',
+      installPath: null,
+      runtimePath: '',
+      irohConnected: false,
+      endpointId: null,
+      version: null,
+      approvedAt: null,
+      installedAt: null,
+      lastError: null,
+      error: error instanceof Error ? error.message : 'Failed to prepare hybrie runtime.',
+    };
+  }
+});
+
+ipcMain.handle('desktop:hybrie-start', async () => {
+  try {
+    const state = await readHybrieRuntimeState();
+    const status = buildHybrieRuntimeStatus(state);
+    if (!status.installed) {
+      return { ...status, error: 'HybrIE runtime is not installed yet.' };
+    }
+    await startHybrieServer();
+    return buildHybrieRuntimeStatus(state);
+  } catch (error) {
+    const state = await readHybrieRuntimeState().catch(() => ({}));
+    return {
+      ...buildHybrieRuntimeStatus(state),
+      error: error instanceof Error ? error.message : 'Failed to start hybrie server.',
+    };
+  }
+});
+
+ipcMain.handle('desktop:hybrie-stop', async () => {
+  try {
+    stopHybrieServer();
+    const state = await readHybrieRuntimeState();
+    return buildHybrieRuntimeStatus(state);
+  } catch (error) {
+    return {
+      supported: true,
+      approved: false,
+      installed: false,
+      running: false,
+      installerAvailable: false,
+      installState: 'ready',
+      installPath: null,
+      runtimePath: '',
+      irohConnected: false,
+      endpointId: null,
+      version: null,
+      approvedAt: null,
+      installedAt: null,
+      lastError: null,
+      error: error instanceof Error ? error.message : 'Failed to stop hybrie server.',
+    };
+  }
+});
+
+ipcMain.handle('desktop:hybrie-health', async () => {
+  try {
+    const response = await fetch(getHybrieHealthUrl(), {
+      method: 'GET',
+      headers: { accept: 'application/json' },
+    });
+    if (response.ok) {
+      const payload = await response.json().catch(() => ({}));
+      return {
+        status: payload?.status === 'ok' ? 'ok' : 'degraded',
+        backends: payload?.backends || {},
+      };
+    }
+    return { status: 'degraded', backends: {} };
+  } catch (_error) {
+    return { status: 'unavailable', backends: {} };
+  }
+});
+
+ipcMain.handle('desktop:hybrie-peers', async () => {
+  try {
+    const response = await fetch(`http://127.0.0.1:${HYBRIE_SERVER_PORT}/v1/peers`, {
+      method: 'GET',
+      headers: { accept: 'application/json' },
+    });
+    if (response.ok) {
+      const payload = await response.json().catch(() => []);
+      return Array.isArray(payload) ? payload : payload?.peers || [];
+    }
+    return [];
+  } catch (_error) {
+    return [];
+  }
 });
 
 ipcMain.handle('desktop:microphone-access-status', async () => {

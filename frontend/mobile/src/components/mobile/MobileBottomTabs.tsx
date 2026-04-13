@@ -10,10 +10,12 @@ export function MobileBottomTabs({
   active,
   onNavigate,
   liveActive = false,
+  showHome = true,
 }: {
   active: BottomTabKey;
   onNavigate: (next: BottomTabKey) => void;
   liveActive?: boolean;
+  showHome?: boolean;
 }) {
   const { width } = useWindowDimensions();
   const compact = width <= 440;
@@ -21,8 +23,10 @@ export function MobileBottomTabs({
 
   return (
     <View style={[styles.root, compact && styles.rootCompact, tiny && styles.rootTiny]}>
-      <TabButton active={active === 'home'} compact={compact} label="Task" iconName="clipboard" onPress={() => onNavigate('home')} />
       <TabButton active={active === 'inbox'} compact={compact} label="Inbox" iconName="message-square-text" onPress={() => onNavigate('inbox')} />
+      {showHome ? (
+        <TabButton active={active === 'home'} compact={compact} label="Task" iconName="clipboard" onPress={() => onNavigate('home')} />
+      ) : null}
       <TabButton active={active === 'live'} compact={compact} label="Workers" iconName="bot" liveActive={liveActive} onPress={() => onNavigate('live')} />
       <TabButton active={active === 'more'} compact={compact} label="More" iconName="more-horizontal" onPress={() => onNavigate('more')} />
     </View>

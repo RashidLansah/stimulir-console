@@ -52,6 +52,18 @@ export interface AgentActivityItem {
   detail?: string | null;
 }
 
+export type VoiceTutorAction = 'idle' | 'point' | 'click' | 'type' | 'scroll';
+
+export interface VoiceTutorState {
+  visible: boolean;
+  targetId: string | null;
+  instruction: string | null;
+  action: VoiceTutorAction;
+  offsetX: number;
+  offsetY: number;
+  spotlightPadding: number;
+}
+
 export interface VoiceSessionState {
   sessionId: string;
   threadId: string;
@@ -59,9 +71,20 @@ export interface VoiceSessionState {
   transcript: AgentTranscriptTurn[];
   artifacts: AgentArtifactEnvelope[];
   activity: AgentActivityItem[];
+  tutor: VoiceTutorState | null;
   pendingConfirmation: AgentConfirmationRequest | null;
   lastError: string | null;
 }
+
+export const EMPTY_VOICE_TUTOR_STATE: VoiceTutorState = {
+  visible: false,
+  targetId: null,
+  instruction: null,
+  action: 'idle',
+  offsetX: 0,
+  offsetY: 0,
+  spotlightPadding: 14,
+};
 
 export const EMPTY_VOICE_SESSION_STATE: VoiceSessionState = {
   sessionId: '',
@@ -70,6 +93,7 @@ export const EMPTY_VOICE_SESSION_STATE: VoiceSessionState = {
   transcript: [],
   artifacts: [],
   activity: [],
+  tutor: null,
   pendingConfirmation: null,
   lastError: null,
 };
@@ -83,6 +107,11 @@ export function cloneVoiceSessionState(state: VoiceSessionState): VoiceSessionSt
       payload: { ...artifact.payload },
     })),
     activity: state.activity.map((item) => ({ ...item })),
+    tutor: state.tutor
+      ? {
+          ...state.tutor,
+        }
+      : null,
     pendingConfirmation: state.pendingConfirmation
       ? {
           ...state.pendingConfirmation,

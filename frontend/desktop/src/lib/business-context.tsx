@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { BusinessProfile } from '@/components/profile/BusinessProfileCard';
 import { fetchOpsBootstrap, type OpsDomain, type OpsEmptyStatePrompt } from '@/lib/api/ops-bootstrap';
@@ -26,9 +26,7 @@ export const CAPABILITY_REFRESH_EVENT = 'stimulir:capability-refresh';
 type CachedBusinessContext = {
   ts: number;
   opsDomain: OpsDomain;
-  profiles: BusinessProfile[];
   activeProfileId: string | null;
-  emptyStatePrompts?: OpsEmptyStatePrompt[];
 };
 
 function businessContextCacheKey(userId: string, opsDomain: OpsDomain): string {
@@ -41,8 +39,15 @@ function readCachedBusinessContext(userId: string, opsDomain: OpsDomain): Cached
     const raw = localStorage.getItem(businessContextCacheKey(userId, opsDomain));
     if (!raw) return null;
     const parsed = JSON.parse(raw) as CachedBusinessContext | null;
-    if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.profiles)) return null;
-    return parsed;
+    if (!parsed || typeof parsed !== 'object') return null;
+    return {
+      ts: Number((parsed as { ts?: number }).ts || 0),
+      opsDomain,
+      activeProfileId:
+        typeof (parsed as { activeProfileId?: unknown }).activeProfileId === 'string'
+          ? String((parsed as { activeProfileId?: string }).activeProfileId || '').trim() || null
+          : null,
+    };
   } catch {
     return null;
   }
@@ -51,9 +56,7 @@ function readCachedBusinessContext(userId: string, opsDomain: OpsDomain): Cached
 function writeCachedBusinessContext(
   userId: string,
   opsDomain: OpsDomain,
-  profiles: BusinessProfile[],
   activeProfileId: string | null,
-  emptyStatePrompts: OpsEmptyStatePrompt[]
 ): void {
   if (!userId) return;
   try {
@@ -62,9 +65,7 @@ function writeCachedBusinessContext(
       JSON.stringify({
         ts: Date.now(),
         opsDomain,
-        profiles,
         activeProfileId,
-        emptyStatePrompts,
       } satisfies CachedBusinessContext)
     );
   } catch {
@@ -124,25 +125,9 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
   });
   const { user, session } = useAuth();
   const userId = String(user?.id || '').trim();
-  const profilesRef = useRef<BusinessProfile[]>([]);
-  const emptyStatePromptsRef = useRef<OpsEmptyStatePrompt[]>([]);
-
-  useEffect(() => {
-    profilesRef.current = profiles;
-  }, [profiles]);
-
-  useEffect(() => {
-    emptyStatePromptsRef.current = emptyStatePrompts;
-  }, [emptyStatePrompts]);
 
   const applyResolvedActiveProfile = useCallback(
-    (
-      profile: BusinessProfile | null,
-      nextProfiles?: BusinessProfile[],
-      nextEmptyStatePrompts?: OpsEmptyStatePrompt[]
-    ) => {
-      const resolvedProfiles = nextProfiles ?? profilesRef.current;
-      const resolvedEmptyStatePrompts = nextEmptyStatePrompts ?? emptyStatePromptsRef.current;
+    (profile: BusinessProfile | null) => {
       setActiveProfileState(profile);
       const nextProfileId = profile?.id || null;
       setRuntimeBusinessProfileId(nextProfileId);
@@ -156,9 +141,7 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
       writeCachedBusinessContext(
         userId,
         currentOpsDomain,
-        resolvedProfiles,
         nextProfileId,
-        resolvedEmptyStatePrompts
       );
     },
     [currentOpsDomain, userId]
@@ -217,7 +200,7 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
     traceLoad('business.refresh.start', { hasUser: Boolean(traceUserId), userId: traceUserId });
     if (!user || !session?.access_token) {
       setProfiles([]);
-      applyResolvedActiveProfile(null, []);
+      applyResolvedActiveProfile(null);
       setLoading(false);
       traceLoad('business.refresh.no_user', {});
       return;
@@ -243,13 +226,13 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
       }
 
       if (preferredProfile) {
-        applyResolvedActiveProfile(preferredProfile, fetchedProfiles, fetchedEmptyStatePrompts);
+        applyResolvedActiveProfile(preferredProfile);
         traceLoad('business.refresh.active_profile.restored', {
           activeProfileId: preferredProfile.id,
           source: 'bootstrap',
         });
       } else if (fetchedProfiles.length > 0) {
-        applyResolvedActiveProfile(fetchedProfiles[0], fetchedProfiles, fetchedEmptyStatePrompts);
+        applyResolvedActiveProfile(fetchedProfiles[0]);
         if (fetchedProfiles[0].id !== requestedProfileId) {
           setRequestedProfileId(fetchedProfiles[0].id);
         }
@@ -258,7 +241,7 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
           source: 'first_profile',
         });
       } else {
-        applyResolvedActiveProfile(null, fetchedProfiles, fetchedEmptyStatePrompts);
+        applyResolvedActiveProfile(null);
         traceLoad('business.refresh.active_profile.none', {});
       }
     } catch (error) {
@@ -289,29 +272,25 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     if (!userId || !session?.access_token) return;
     const cached = readCachedBusinessContext(userId, currentOpsDomain);
-    if (!cached || cached.profiles.length === 0) return;
-    setProfiles(cached.profiles);
-    setEmptyStatePrompts(cached.emptyStatePrompts || []);
-    const preferredId =
-      String(requestedProfileId || cached.activeProfileId || localStorage.getItem(ACTIVE_PROFILE_STORAGE_KEY) || '').trim();
-    const preferredProfile =
-      cached.profiles.find((profile) => profile.id === preferredId) || cached.profiles[0] || null;
-    applyResolvedActiveProfile(preferredProfile, cached.profiles, cached.emptyStatePrompts || []);
-    setLoading(false);
+    if (!cached?.activeProfileId) return;
+    const preferredId = String(requestedProfileId || cached.activeProfileId).trim();
+    if (preferredId && preferredId !== requestedProfileId) {
+      setRequestedProfileId(preferredId);
+    }
     traceLoad('business.cache.restore', {
       userId,
       opsDomain: currentOpsDomain,
-      profileCount: cached.profiles.length,
-      activeProfileId: preferredProfile?.id || null,
+      profileCount: null,
+      activeProfileId: preferredId || null,
     });
-  }, [applyResolvedActiveProfile, currentOpsDomain, requestedProfileId, session?.access_token, userId]);
+  }, [currentOpsDomain, requestedProfileId, session?.access_token, userId]);
 
   useEffect(() => {
     setEmptyStatePrompts([]);
   }, [currentOpsDomain]);
 
   const setActiveProfile = (profile: BusinessProfile | null) => {
-    applyResolvedActiveProfile(profile, profiles);
+    applyResolvedActiveProfile(profile);
     if (profile) {
       setRequestedProfileId(profile.id);
       traceLoad('business.active_profile.set', { activeProfileId: profile.id });
@@ -330,7 +309,7 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
     traceLoad('business.refresh.start', { hasUser: Boolean(userId), userId });
     if (!user || !session?.access_token) {
       setProfiles([]);
-      applyResolvedActiveProfile(null, []);
+      applyResolvedActiveProfile(null);
       setLoading(false);
       traceLoad('business.refresh.no_user', {});
       return;
@@ -356,7 +335,7 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
     const preferredProfile = fetchedProfiles.find((p) => p.id === preferredId) || null;
 
     if (preferredProfile) {
-      applyResolvedActiveProfile(preferredProfile, fetchedProfiles, fetchedEmptyStatePrompts);
+      applyResolvedActiveProfile(preferredProfile);
       if (preferredProfile.id !== requestedProfileId) {
         setRequestedProfileId(preferredProfile.id);
       }
@@ -366,7 +345,7 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
       });
     } else if (fetchedProfiles.length > 0) {
       const firstProfile = fetchedProfiles[0];
-      applyResolvedActiveProfile(firstProfile, fetchedProfiles, fetchedEmptyStatePrompts);
+      applyResolvedActiveProfile(firstProfile);
       if (firstProfile.id !== requestedProfileId) {
         setRequestedProfileId(firstProfile.id);
       }
@@ -375,7 +354,7 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
         source: 'first_profile',
       });
     } else {
-      applyResolvedActiveProfile(null, [], fetchedEmptyStatePrompts);
+      applyResolvedActiveProfile(null);
       traceLoad('business.refresh.active_profile.none', {});
     }
 

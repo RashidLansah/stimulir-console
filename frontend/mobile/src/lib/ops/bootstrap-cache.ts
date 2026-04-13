@@ -1,5 +1,6 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
+import { currentMonthScope } from '../../state/month-scope';
 import type { BusinessAiAccess, OpsBootstrapResponse, OpsBootstrapTaskPage, OpsWorkspace } from '../../types/api';
 
 const AI_ACCESS_CACHE_PREFIX = 'stimulir_ai_access_cache_v1:';
@@ -25,12 +26,13 @@ export async function readCurrentOpsDomainFromStorage(): Promise<OpsWorkspace> {
 }
 
 export async function monthScopeKeyFromStorage(): Promise<string> {
-  const now = new Date();
-  const fallback = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+  const current = currentMonthScope();
+  const fallback = `${current.year}-${String(current.month).padStart(2, '0')}`;
   try {
     const raw = await AsyncStorage.getItem(MONTH_SCOPE_STORAGE_KEY);
     if (!raw) return fallback;
-    const parsed = JSON.parse(raw) as { year?: number; month?: number };
+    const parsed = JSON.parse(raw) as { year?: number; month?: number; mode?: 'auto' | 'manual' };
+    if (parsed?.mode !== 'manual') return fallback;
     const year = Number(parsed?.year);
     const month = Number(parsed?.month);
     if (!Number.isFinite(year) || !Number.isFinite(month) || month < 1 || month > 12) return fallback;

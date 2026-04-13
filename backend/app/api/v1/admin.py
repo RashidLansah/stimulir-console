@@ -86,8 +86,8 @@ ACCOUNTING_PROVIDER_KEYS = ("xero", "quickbooks", "free_agent", "truelayer")
 BUSINESS_OPS_PROVIDER_KEYS = ("attio", "stripe")
 MAIL_PROVIDER_KEYS = ("gmail", "outlook")
 COMMUNICATION_PROVIDER_KEYS = ("slack", "teams", "telegram", "whatsapp")
-MCP_PROVIDER_KEYS = ("github_mcp", "linear_mcp", "notion_mcp")
-DEPRECATED_PROVIDER_KEYS = {"sage", "meta"}
+MCP_PROVIDER_KEYS = ("github_mcp", "linear_mcp", "notion_mcp", "google_workspace")
+DEPRECATED_PROVIDER_KEYS = {"sage", "meta", "anthropic", "openai", "openai_codex"}
 PLATFORM_PROVIDER_DEFAULTS: Dict[str, Dict[str, bool]] = {
     "xero": {"enabled": True, "is_preview": False, "superadmin_only": False},
     "quickbooks": {"enabled": True, "is_preview": True, "superadmin_only": False},
@@ -105,8 +105,7 @@ PLATFORM_PROVIDER_DEFAULTS: Dict[str, Dict[str, bool]] = {
     "github_mcp": {"enabled": True, "is_preview": False, "superadmin_only": True},
     "linear_mcp": {"enabled": True, "is_preview": False, "superadmin_only": True},
     "notion_mcp": {"enabled": True, "is_preview": False, "superadmin_only": True},
-    "anthropic": {"enabled": True, "is_preview": False, "superadmin_only": False},
-    "openai": {"enabled": True, "is_preview": False, "superadmin_only": False},
+    "google_workspace": {"enabled": True, "is_preview": False, "superadmin_only": True},
 }
 ALL_PROVIDER_KEYS = tuple(PLATFORM_PROVIDER_DEFAULTS.keys())
 LEGACY_CONNECTION_SOURCE = "legacy"
@@ -222,8 +221,6 @@ AI_WORKER_DEFAULTS: Dict[str, Dict[str, Any]] = {
     "research_worker": {"label": "Research Worker", "workspace": "finance", "enabled": True, "is_preview": False, "superadmin_only": False},
     "bookkeeper_worker": {"label": "Bookkeeper Worker", "workspace": "finance", "enabled": True, "is_preview": False, "superadmin_only": False},
     "developer_worker": {"label": "Developer Worker", "workspace": "engineering", "enabled": True, "is_preview": False, "superadmin_only": False},
-    "anthropic_claude": {"label": "Anthropic (Claude Code)", "workspace": "engineering", "enabled": True, "is_preview": False, "superadmin_only": False, "business_admin_toggleable": True},
-    "openai_codex": {"label": "OpenAI (Codex)", "workspace": "engineering", "enabled": True, "is_preview": False, "superadmin_only": False, "business_admin_toggleable": True},
     "growth_worker": {"label": "Growth Worker", "workspace": "growth", "enabled": True, "is_preview": False, "superadmin_only": False},
     "growth_radar": {"label": "Growth Radar", "workspace": "growth", "enabled": True, "is_preview": False, "superadmin_only": False},
     "market_simulation": {"label": "Market Simulation", "workspace": "growth", "enabled": False, "is_preview": True, "superadmin_only": False},
@@ -253,16 +250,18 @@ AI_FEATURE_DEFAULTS: Dict[str, Dict[str, Any]] = {
         "superadmin_only": False,
         "business_admin_toggleable": True,
     },
-    "context_studio": {"label": "Context Studio", "workspace": "finance", "enabled": True, "is_preview": False, "superadmin_only": False},
-    "artifact_generation": {"label": "Artifact Generation", "workspace": "finance", "enabled": True, "is_preview": False, "superadmin_only": False},
-    "artifact_download_csv": {"label": "Artifact Download .csv", "workspace": "finance", "enabled": True, "is_preview": False, "superadmin_only": False, "business_admin_toggleable": True},
-    "artifact_download_xlsx": {"label": "Artifact Download .xlsx", "workspace": "finance", "enabled": True, "is_preview": False, "superadmin_only": False, "business_admin_toggleable": True},
-    "artifact_download_json": {"label": "Artifact Download .json", "workspace": "finance", "enabled": True, "is_preview": False, "superadmin_only": False, "business_admin_toggleable": True},
-    "artifact_download_docx": {"label": "Artifact Download .docx", "workspace": "finance", "enabled": True, "is_preview": True, "superadmin_only": False, "business_admin_toggleable": True},
-    "artifact_download_pdf": {"label": "Artifact Download .pdf", "workspace": "finance", "enabled": True, "is_preview": True, "superadmin_only": False, "business_admin_toggleable": True},
-    "artifact_publish_enabled": {"label": "Artifact Publish", "workspace": "finance", "enabled": True, "is_preview": False, "superadmin_only": False, "business_admin_toggleable": True},
-    "artifact_publish_notion": {"label": "Artifact Publish Notion", "workspace": "finance", "enabled": True, "is_preview": True, "superadmin_only": False, "business_admin_toggleable": True},
+    "context_studio": {"label": "Context Studio", "enabled": True, "is_preview": False, "superadmin_only": False},
+    "artifact_generation": {"label": "Artifact Generation", "enabled": True, "is_preview": False, "superadmin_only": False},
+    "artifact_download_csv": {"label": "Artifact Download .csv", "enabled": True, "is_preview": False, "superadmin_only": False, "business_admin_toggleable": True},
+    "artifact_download_xlsx": {"label": "Artifact Download .xlsx", "enabled": True, "is_preview": False, "superadmin_only": False, "business_admin_toggleable": True},
+    "artifact_download_json": {"label": "Artifact Download .json", "enabled": True, "is_preview": False, "superadmin_only": False, "business_admin_toggleable": True},
+    "artifact_download_docx": {"label": "Artifact Download .docx", "enabled": True, "is_preview": True, "superadmin_only": False, "business_admin_toggleable": True},
+    "artifact_download_pdf": {"label": "Artifact Download .pdf", "enabled": True, "is_preview": True, "superadmin_only": False, "business_admin_toggleable": True},
+    "artifact_publish_enabled": {"label": "Artifact Publish", "enabled": True, "is_preview": False, "superadmin_only": False, "business_admin_toggleable": True},
+    "artifact_publish_notion": {"label": "Artifact Publish Notion", "enabled": True, "is_preview": True, "superadmin_only": False, "business_admin_toggleable": True},
     "artifact_publish_email": {"label": "Artifact Publish Email", "enabled": True, "is_preview": True, "superadmin_only": False, "business_admin_toggleable": True},
+    "artifact_publish_google_docs": {"label": "Artifact Publish Google Docs", "enabled": True, "is_preview": True, "superadmin_only": False, "business_admin_toggleable": True},
+    "artifact_publish_google_sheets": {"label": "Artifact Publish Google Sheets", "enabled": True, "is_preview": True, "superadmin_only": False, "business_admin_toggleable": True},
     "agent_chat": {"label": "Agent Chat", "workspace": "engineering", "enabled": True, "is_preview": False, "superadmin_only": False},
     "auto_chase_slack": {
         "label": "Auto Chase via Slack",

@@ -832,6 +832,61 @@ function buildPinnedContextSystemMessage(attachments: ChatAttachment[]): SimpleC
   };
 }
 
+function extractDeveloperWorkerRuntimePrefs(
+  attachments?: ChatAttachment[],
+): {
+  sandboxEnabled: true;
+  sandboxMode: 'auto';
+  sandboxExecutionTarget?: 'cloud' | 'local_project';
+  sandboxPermissionProfile?: 'default' | 'full';
+  sandboxWorkspacePath?: string;
+} | null {
+  if (!attachments || attachments.length === 0) return null;
+
+  for (let index = attachments.length - 1; index >= 0; index -= 1) {
+    const attachment = attachments[index];
+    if (attachment?.type !== 'developer_worker') continue;
+
+    let payload: Record<string, any> = {};
+    if (attachment.content) {
+      try {
+        const parsed = JSON.parse(attachment.content);
+        if (parsed && typeof parsed === 'object') {
+          payload = parsed as Record<string, any>;
+        }
+      } catch {
+        payload = {};
+      }
+    }
+    if (attachment.metadata && typeof attachment.metadata === 'object') {
+      payload = {
+        ...payload,
+        ...attachment.metadata,
+      };
+    }
+
+    const sandboxExecutionTarget =
+      payload.executionTarget === 'cloud' || payload.executionTarget === 'local_project'
+        ? payload.executionTarget
+        : undefined;
+    const sandboxPermissionProfile =
+      payload.permissionProfile === 'default' || payload.permissionProfile === 'full'
+        ? payload.permissionProfile
+        : undefined;
+    const sandboxWorkspacePath = String(payload.workspacePath || '').trim() || undefined;
+
+    return {
+      sandboxEnabled: true,
+      sandboxMode: 'auto',
+      sandboxExecutionTarget,
+      sandboxPermissionProfile,
+      sandboxWorkspacePath,
+    };
+  }
+
+  return null;
+}
+
 function buildArtifactBlock(eventArtifact: {
   id?: string;
   identifier?: string;
@@ -2584,6 +2639,8 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
       const sandboxWorkspacePath = String(
         sessionMetadata.sandboxWorkspacePath ?? sessionMetadata.sandbox_workspace_path ?? ''
       ).trim();
+      const developerWorkerRuntimePrefs =
+        transport === 'engineering' ? extractDeveloperWorkerRuntimePrefs(attachments) : null;
       const sandboxRuntimeAllowedForTurn = transport === 'engineering';
       const financeContext = {
         domain: sessionMetadata.domain || 'finance_ops',
@@ -2608,17 +2665,21 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
           .map((att) => att.id),
         ...(sandboxRuntimeAllowedForTurn
           ? {
-              sandbox_enabled: sandboxEnabled,
-              sandbox_mode: sandboxMode,
+              sandbox_enabled: developerWorkerRuntimePrefs?.sandboxEnabled ?? sandboxEnabled,
+              sandbox_mode: developerWorkerRuntimePrefs?.sandboxMode ?? sandboxMode,
               sandbox_execution_target:
-                sandboxExecutionTarget === 'cloud' || sandboxExecutionTarget === 'local_project'
+                developerWorkerRuntimePrefs?.sandboxExecutionTarget ??
+                (sandboxExecutionTarget === 'cloud' || sandboxExecutionTarget === 'local_project'
                   ? sandboxExecutionTarget
-                  : undefined,
+                  : undefined),
               sandbox_permission_profile:
-                sandboxPermissionProfile === 'default' || sandboxPermissionProfile === 'full'
+                developerWorkerRuntimePrefs?.sandboxPermissionProfile ??
+                (sandboxPermissionProfile === 'default' || sandboxPermissionProfile === 'full'
                   ? sandboxPermissionProfile
-                  : undefined,
-              sandbox_workspace_path: sandboxWorkspacePath || undefined,
+                  : undefined),
+              sandbox_workspace_path:
+                developerWorkerRuntimePrefs?.sandboxWorkspacePath ??
+                (sandboxWorkspacePath ? sandboxWorkspacePath : undefined),
             }
           : {}),
       };
@@ -3510,7 +3571,32 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                 }
               }
 
-              if (eventType === 'artifact_complete' && event.artifact?.content) {
+              if (eventType === 'widget_block' && event.artifact?.content) {
+                releaseTransientSkillActivity();
+                const widgetId = String(
+                  event.artifact.identifier || event.artifact.id || `${assistantMsgId}-widget`
+                ).trim();
+                const widgetHtml = String(event.artifact.content || '');
+                setMessages(prev => prev.map(msg => {
+                  if (msg.id !== assistantMsgId) return msg;
+                  const nextParts = [...(msg.contentParts || [])];
+                  const widgetPart = {
+                    type: 'widget' as const,
+                    html: widgetHtml,
+                    streaming: false,
+                    widgetId,
+                  };
+                  const existingIndex = nextParts.findIndex(
+                    (part) => part.type === 'widget' && part.widgetId === widgetId
+                  );
+                  if (existingIndex >= 0) {
+                    nextParts[existingIndex] = widgetPart;
+                  } else {
+                    nextParts.push(widgetPart);
+                  }
+                  return { ...msg, contentParts: nextParts };
+                }));
+              } else if (eventType === 'artifact_complete' && event.artifact?.content) {
                 nonTextOutputSeen = true;
                 releaseTransientSkillActivity();
                 const artifact = {

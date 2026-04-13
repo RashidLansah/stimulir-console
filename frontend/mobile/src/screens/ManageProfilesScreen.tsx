@@ -365,6 +365,12 @@ const MCP_ITEMS: Array<{ key: McpProvider; label: string; blurb: string; domains
   { key: 'github_mcp', label: 'GitHub', blurb: 'Repos and pull requests', domains: ['engineering'] },
   { key: 'linear_mcp', label: 'Linear', blurb: 'Issues and project workflow', domains: ['engineering'] },
   { key: 'notion_mcp', label: 'Notion', blurb: 'Docs and databases', domains: ['engineering', 'finance', 'growth'] },
+  {
+    key: 'google_workspace',
+    label: 'Google Workspace',
+    blurb: 'Gmail, Calendar, Sheets and Docs for chat, scheduling, and artifact export',
+    domains: ['engineering', 'finance', 'growth'],
+  },
 ];
 
 const PROVIDER_LOGO_URI: Record<string, string> = {
@@ -377,6 +383,7 @@ const PROVIDER_LOGO_URI: Record<string, string> = {
   stripe: 'https://console.stimulir.com/assets/integrations/stripe.svg',
   gmail: 'https://console.stimulir.com/assets/integrations/gmail.svg',
   outlook: 'https://console.stimulir.com/assets/integrations/outlook.svg',
+  google_workspace: 'https://console.stimulir.com/assets/integrations/gmail.svg',
 };
 
 const PROFILE_PROVIDER_LABELS: Record<string, string> = {
@@ -389,6 +396,7 @@ const PROFILE_PROVIDER_LABELS: Record<string, string> = {
   stripe: 'Stripe',
   gmail: 'Gmail',
   outlook: 'Outlook',
+  google_workspace: 'Google Workspace',
   slack: 'Slack',
   teams: 'Teams',
   telegram: 'Telegram',
@@ -1843,6 +1851,48 @@ function OverviewStatTile({
   );
 }
 
+function WorkflowToggleRow({
+  title,
+  description,
+  value,
+  onToggle,
+  disabled = false,
+}: {
+  title: string;
+  description: string;
+  value: boolean;
+  onToggle: () => void;
+  disabled?: boolean;
+}) {
+  return (
+    <View style={styles.aiAccessRow}>
+      <View style={styles.workflowToggleTextWrap}>
+        <Text style={styles.workflowToggleTitle}>{title}</Text>
+        <Text style={styles.workflowToggleDescription}>{description}</Text>
+      </View>
+      <TouchableOpacity
+        style={[
+          styles.aiAccessToggle,
+          value && styles.aiAccessToggleActive,
+          disabled && styles.aiAccessToggleDisabled,
+        ]}
+        disabled={disabled}
+        onPress={onToggle}
+        accessibilityRole="switch"
+        accessibilityState={{ checked: value, disabled }}
+        accessibilityLabel={title}
+      >
+        <View
+          style={[
+            styles.aiAccessToggleThumb,
+            value && styles.aiAccessToggleThumbActive,
+          ]}
+        />
+      </TouchableOpacity>
+    </View>
+  );
+}
+
 function BusinessProfileEditorModal({
   visible,
   mode,
@@ -1878,7 +1928,8 @@ function BusinessProfileEditorModal({
   const [inviteRole, setInviteRole] = useState<'owner' | 'accountant' | 'staff' | 'viewer'>('staff');
   const [approvalThreshold, setApprovalThreshold] = useState('1000');
   const [requiresApproval, setRequiresApproval] = useState(true);
-  const [workflowApprovers, setWorkflowApprovers] = useState('');
+  const [requiresMfa, setRequiresMfa] = useState(false);
+  const [governModeEnabled, setGovernModeEnabled] = useState(false);
   const [loadingAuditSettings, setLoadingAuditSettings] = useState(false);
   const [auditSettings, setAuditSettings] = useState<BusinessAuditSettings>({
     finance_mode: 'timeline',
@@ -1949,6 +2000,15 @@ function BusinessProfileEditorModal({
       last_error: null,
       last_validated_at: null,
     },
+    google_workspace: {
+      provider: 'google_workspace',
+      enabled: false,
+      auth_type: 'oauth',
+      has_token: false,
+      config: {},
+      last_error: null,
+      last_validated_at: null,
+    },
   });
 
   useEffect(() => {
@@ -1965,10 +2025,8 @@ function BusinessProfileEditorModal({
     const threshold = Number(workflow.threshold ?? 1000);
     setApprovalThreshold(Number.isFinite(threshold) ? String(threshold) : '1000');
     setRequiresApproval(Boolean(workflow.requires_approval ?? true));
-    const approvers = Array.isArray(workflow.approvers)
-      ? workflow.approvers.map((item) => String(item)).join(', ')
-      : '';
-    setWorkflowApprovers(approvers);
+    setRequiresMfa(Boolean(workflow.requires_mfa ?? false));
+    setGovernModeEnabled(Boolean(workflow.govern_mode_enabled ?? false));
     setCurrentMemberRole(null);
     setAuditSettings({
       finance_mode: 'timeline',
@@ -1999,6 +2057,8 @@ function BusinessProfileEditorModal({
       growth_mode: 'timeline',
     });
     setAuditSettingsDirty(false);
+    setRequiresMfa(false);
+    setGovernModeEnabled(false);
     setLoadingAiWorkspaceAccess(false);
     setAiWorkspaceAccess(null);
     setIntegrationProviders([]);
@@ -2292,6 +2352,15 @@ function BusinessProfileEditorModal({
           last_error: null,
           last_validated_at: null,
         },
+        google_workspace: {
+          provider: 'google_workspace',
+          enabled: false,
+          auth_type: 'oauth',
+          has_token: false,
+          config: {},
+          last_error: null,
+          last_validated_at: null,
+        },
       };
       for (const row of rows || []) {
         next[row.provider] = row;
@@ -2299,8 +2368,8 @@ function BusinessProfileEditorModal({
       setMcpIntegrations(next);
       return next;
     } catch (error: any) {
-      const message = typeof error?.message === 'string' ? error.message : 'Unable to load MCP integrations';
-      Alert.alert('Unable to load MCP integrations', message);
+      const message = typeof error?.message === 'string' ? error.message : 'Unable to load workspace integrations';
+      Alert.alert('Unable to load workspace integrations', message);
       return null;
     } finally {
       setLoadingMcpIntegrations(false);
@@ -3804,6 +3873,7 @@ function BusinessProfileEditorModal({
             : 'Workspace audit is not available for this business.';
 
   const submitDisabled = !name.trim() || saving;
+  const workflowControlsDisabled = saving;
 
   const save = async () => {
     if (!name.trim()) return;
@@ -3826,10 +3896,8 @@ function BusinessProfileEditorModal({
           ...((profile?.approval_workflows as Record<string, unknown>) || {}),
           threshold: Number(approvalThreshold || '0') || 0,
           requires_approval: requiresApproval,
-          approvers: workflowApprovers
-            .split(',')
-            .map((chunk) => chunk.trim())
-            .filter(Boolean),
+          requires_mfa: requiresMfa,
+          govern_mode_enabled: governModeEnabled,
         },
       };
 
@@ -3850,7 +3918,7 @@ function BusinessProfileEditorModal({
         next = await createBusinessProfile({
           ...payload,
           vendor_patterns: {},
-          approval_workflows: { threshold: 1000, requires_approval: true },
+          approval_workflows: payload.approval_workflows,
         });
       } else {
         const profileId = profile?.id;
@@ -5060,14 +5128,14 @@ function BusinessProfileEditorModal({
 
                 {isOverlord && visibleMcpProviderItems.length > 0 ? (
                   <View style={styles.inlineSection}>
-                    <Text style={styles.inlineSectionTitle}>Agent Tools (MCP)</Text>
+                    <Text style={styles.inlineSectionTitle}>Workspace Integrations</Text>
                     <Text style={styles.tabPlaceholderBody}>
-                      Per-business MCP connections. Tools may be used by Context Studio depending on workspace.
+                      Per-business integrations for Google Workspace, GitHub, Linear, and Notion in enabled workspaces.
                       Visible to Overlord users only.
                     </Text>
 
                     {loadingMcpIntegrations ? (
-                      <Text style={styles.tabPlaceholderBody}>Loading MCP integrations...</Text>
+                      <Text style={styles.tabPlaceholderBody}>Loading workspace integrations...</Text>
                     ) : (
                       <View style={styles.integrationCardsStack}>
                         {visibleMcpProviderItems.map((item) => {
@@ -5170,40 +5238,39 @@ function BusinessProfileEditorModal({
             {activeTab === 'workflows' ? (
               <>
                 <View style={styles.inlineSection}>
-                  <Text style={styles.inlineSectionTitle}>Approval Workflow</Text>
-                  <View style={styles.doubleFieldRow}>
-                    <View style={[styles.fieldGroup, styles.halfField]}>
-                      <Text style={styles.fieldLabel}>Threshold</Text>
-                      <TextInput
-                        value={approvalThreshold}
-                        onChangeText={setApprovalThreshold}
-                        placeholder="1000"
-                        placeholderTextColor={colors.mutedForeground}
-                        style={styles.input}
-                        keyboardType="numeric"
-                      />
-                    </View>
-                    <View style={[styles.fieldGroup, styles.halfField]}>
-                      <Text style={styles.fieldLabel}>Requires Approval</Text>
-                      <TouchableOpacity
-                        style={[styles.selectField, !requiresApproval && styles.selectFieldInactive]}
-                        onPress={() => setRequiresApproval((prev) => !prev)}
-                      >
-                        <Text style={styles.selectText}>{requiresApproval ? 'Enabled' : 'Disabled'}</Text>
-                        <Icon name={requiresApproval ? 'check' : 'minus'} size={14} color={colors.mutedForeground} />
-                      </TouchableOpacity>
-                    </View>
-                  </View>
+                  <Text style={styles.tabPlaceholderBody}>Configure approval workflows and thresholds.</Text>
+                  <WorkflowToggleRow
+                    title="Require MFA"
+                    description="Require multi-factor authentication for users accessing this workspace."
+                    value={requiresMfa}
+                    disabled={workflowControlsDisabled}
+                    onToggle={() => setRequiresMfa((prev) => !prev)}
+                  />
+                  <WorkflowToggleRow
+                    title="Require Approval"
+                    description="Tasks above threshold require manual approval."
+                    value={requiresApproval}
+                    disabled={workflowControlsDisabled}
+                    onToggle={() => setRequiresApproval((prev) => !prev)}
+                  />
                   <View style={styles.fieldGroup}>
-                    <Text style={styles.fieldLabel}>Approvers (comma-separated)</Text>
+                    <Text style={styles.fieldLabel}>Approval Threshold (Amount)</Text>
                     <TextInput
-                      value={workflowApprovers}
-                      onChangeText={setWorkflowApprovers}
-                      placeholder="finance@company.com, owner@company.com"
+                      value={approvalThreshold}
+                      onChangeText={setApprovalThreshold}
+                      placeholder="1000"
                       placeholderTextColor={colors.mutedForeground}
                       style={styles.input}
+                      keyboardType="numeric"
                     />
                   </View>
+                  <WorkflowToggleRow
+                    title="Enable Govern Mode"
+                    description="Show the Govern workspace lane and let users manually switch between Swipe, List, and Board views."
+                    value={governModeEnabled}
+                    disabled={workflowControlsDisabled}
+                    onToggle={() => setGovernModeEnabled((prev) => !prev)}
+                  />
                 </View>
 
                 <View style={styles.inlineSection}>
@@ -5795,6 +5862,10 @@ function McpLogo({ provider }: { provider: McpProvider }) {
         />
       </Svg>
     );
+  }
+
+  if (provider === 'google_workspace') {
+    return <ProviderLogo provider="google_workspace" />;
   }
 
   return (
@@ -7633,6 +7704,21 @@ const styles = StyleSheet.create({
   rowWithActionText: { flex: 1 },
   rowPrimaryText: { ...typography.caption, color: colors.foreground, fontWeight: '700' },
   rowSecondaryText: { ...typography.caption, color: colors.mutedForeground, marginTop: 1 },
+  workflowToggleTextWrap: {
+    flex: 1,
+    gap: spacing.xxs,
+  },
+  workflowToggleTitle: {
+    ...typography.bodyStrong,
+    color: colors.foreground,
+    fontSize: 14,
+    lineHeight: 18,
+  },
+  workflowToggleDescription: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    fontWeight: '500',
+  },
   statsRow: {
     flexDirection: 'row',
     gap: spacing.sm,

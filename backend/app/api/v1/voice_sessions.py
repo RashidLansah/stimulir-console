@@ -10,7 +10,7 @@ from uuid import UUID
 
 import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field, model_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -33,6 +33,8 @@ class VoiceSessionBootstrapRequest(BaseModel):
     task_id: str | None = None
     context_id: str | None = None
     thread_id: str | None = None
+    session_metadata: dict[str, Any] | None = None
+    tutor_targets: list[dict[str, Any]] | None = None
 
 
 class VoiceSessionBootstrapResponse(BaseModel):
@@ -43,6 +45,10 @@ class VoiceSessionBootstrapResponse(BaseModel):
     participant_token: str
     events_url: str
     initial_state: dict[str, Any] | None = None
+
+
+class VoiceSessionContextUpdateRequest(VoiceSessionBootstrapRequest):
+    pass
 
 
 class VoiceSessionMessageRequest(BaseModel):
@@ -71,6 +77,28 @@ class VoiceSessionDecisionRequest(BaseModel):
     decision: Literal["approve", "reject"]
 
 
+class VoiceSessionSpeechRequest(BaseModel):
+    business_profile_id: UUID | None = None
+    text: str | None = Field(default=None, min_length=1, max_length=12000)
+    input: str | None = None
+    voice: str | None = Field(default=None, max_length=120)
+    response_format: Literal["mp3", "wav"] | None = "mp3"
+
+    @model_validator(mode='before')
+    @classmethod
+    def _normalize_text(cls, values: Any) -> Any:
+        if isinstance(values, dict):
+            if not values.get('text') and values.get('input'):
+                values['text'] = values['input']
+        return values
+
+    @model_validator(mode='after')
+    def _ensure_text(self) -> 'VoiceSessionSpeechRequest':
+        if not isinstance(self.text, str) or not self.text.strip():
+            raise ValueError('text is required')
+        return self
+
+
 def _voice_agent_base_url() -> str:
     base = str(getattr(settings, "VOICE_AGENT_API_BASE_URL", "") or "").strip().rstrip("/")
     if base:
@@ -90,6 +118,35 @@ def _voice_agent_headers(*, accept: str) -> dict[str, str]:
     else:
         headers["X-API-Key"] = api_key
     return headers
+
+
+def _hybrie_base_url() -> str:
+    base = str(
+        getattr(settings, "HYBRIE_API_URL", "")
+        or getattr(settings, "HYBRIE_ENDPOINT", "")
+        or ""
+    ).strip().rstrip("/")
+    if base:
+        return base
+    raise HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail="HybrIE API URL is not configured for cloud voice playback",
+    )
+
+
+def _hybrie_headers(*, accept: str) -> dict[str, str]:
+    api_key = str(getattr(settings, "HYBRIE_API_KEY", "") or "").strip()
+    if not api_key:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="HybrIE API key is not configured for cloud voice playback",
+        )
+    return {
+        "Accept": accept,
+        "Authorization": api_key if api_key.lower().startswith("bearer ") else f"Bearer {api_key}",
+        "Content-Type": "application/json",
+        "x-hybrie-execution-mode": "cloud",
+    }
 
 
 def _first_string(payload: dict[str, Any], *keys: str) -> str:
@@ -174,6 +231,8 @@ async def create_voice_session(
             task_id=payload.task_id,
             context_id=payload.context_id,
             thread_id=payload.thread_id,
+            session_metadata=payload.session_metadata,
+            tutor_targets=payload.tutor_targets,
         )
     except HTTPException:
         raise
@@ -315,6 +374,76 @@ async def stream_voice_session_events(
     return StreamingResponse(event_stream(), media_type="text/event-stream", headers=sse_headers)
 
 
+@router.patch("/voice-sessions/{session_id}/context")
+async def update_voice_session_context(
+    session_id: str,
+    payload: VoiceSessionContextUpdateRequest,
+    request: Request,
+    x_business_profile_id: str | None = Header(default=None, alias="X-Business-Profile-Id"),
+    db: AsyncSession = Depends(get_db),
+    current_user: dict[str, Any] = Depends(deps.get_current_user),
+) -> dict[str, Any]:
+    normalized_session_id = str(session_id or "").strip()
+    if not normalized_session_id:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="session_id is required")
+
+    business_profile_id = await _resolve_scope_and_guard_voice_access(
+        request=request,
+        db=db,
+        current_user=current_user,
+        x_business_profile_id=x_business_profile_id,
+        body_business_profile_id=payload.business_profile_id,
+        context="voice session context update",
+    )
+
+    try:
+        voice_context = await build_voice_session_context(
+            db,
+            business_profile_id=business_profile_id,
+            current_user=current_user,
+            ops_domain=payload.ops_domain,
+            task_id=payload.task_id,
+            context_id=payload.context_id,
+            thread_id=payload.thread_id,
+            session_metadata=payload.session_metadata,
+            tutor_targets=payload.tutor_targets,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("voice_session_context_update_failed business_profile_id=%s", business_profile_id)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Voice session context build failed: {exc}",
+        ) from exc
+
+    base_url = _voice_agent_base_url()
+    timeout_seconds = max(5.0, float(getattr(settings, "VOICE_AGENT_TIMEOUT_SECONDS", 30)))
+    async with httpx.AsyncClient(timeout=timeout_seconds) as client:
+        response = await client.patch(
+            f"{base_url}/sessions/{quote(normalized_session_id, safe='')}/context",
+            headers={
+                **_voice_agent_headers(accept="application/json"),
+                "Content-Type": "application/json",
+            },
+            json={"context": voice_context},
+        )
+
+    if response.status_code >= 400:
+        raise HTTPException(
+            status_code=response.status_code,
+            detail=f"Voice context update failed: {_parse_upstream_error(response)}",
+        )
+
+    try:
+        parsed = response.json()
+    except Exception:
+        parsed = {"status": "updated"}
+    if isinstance(parsed, dict):
+        return parsed
+    return {"status": "updated"}
+
+
 @router.post("/voice-sessions/{session_id}/messages")
 async def send_voice_session_message(
     session_id: str,
@@ -424,3 +553,68 @@ async def submit_voice_session_confirmation(
     if isinstance(parsed, dict):
         return parsed
     return {"status": "queued"}
+
+
+@router.post("/voice-sessions/{session_id}/speech")
+async def synthesize_voice_session_speech(
+    session_id: str,
+    payload: VoiceSessionSpeechRequest,
+    request: Request,
+    x_business_profile_id: str | None = Header(default=None, alias="X-Business-Profile-Id"),
+    db: AsyncSession = Depends(get_db),
+    current_user: dict[str, Any] = Depends(deps.get_current_user),
+) -> Response:
+    normalized_session_id = str(session_id or "").strip()
+    if not normalized_session_id:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="session_id is required")
+
+    await _resolve_scope_and_guard_voice_access(
+        request=request,
+        db=db,
+        current_user=current_user,
+        x_business_profile_id=x_business_profile_id,
+        body_business_profile_id=payload.business_profile_id,
+        context="voice speech synthesis",
+    )
+
+    text = str(payload.text or "").strip()
+    if not text:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Speech text cannot be empty")
+
+    upstream_payload: dict[str, Any] = {
+        "input": text,
+        "response_format": payload.response_format or "mp3",
+        "metadata": {
+            "session_id": normalized_session_id,
+            "transport": "stimulir_voice_session",
+        },
+    }
+    voice = str(payload.voice or "").strip()
+    if voice:
+        upstream_payload["voice"] = voice
+
+    base_url = _hybrie_base_url()
+    timeout_seconds = max(10.0, float(getattr(settings, "VOICE_AGENT_TIMEOUT_SECONDS", 30)))
+    timeout = httpx.Timeout(connect=timeout_seconds, read=timeout_seconds, write=timeout_seconds, pool=timeout_seconds)
+
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        response = await client.post(
+            f"{base_url}/v1/audio/speech",
+            headers=_hybrie_headers(accept="audio/mpeg, audio/wav, application/octet-stream"),
+            json=upstream_payload,
+        )
+
+    if response.status_code >= 400:
+        raise HTTPException(
+            status_code=response.status_code,
+            detail=f"Voice speech synthesis failed: {_parse_upstream_error(response)}",
+        )
+
+    content_type = response.headers.get("content-type", "").strip() or (
+        "audio/wav" if (payload.response_format or "mp3") == "wav" else "audio/mpeg"
+    )
+    return Response(
+        content=response.content,
+        media_type=content_type,
+        headers={"Cache-Control": "no-store"},
+    )

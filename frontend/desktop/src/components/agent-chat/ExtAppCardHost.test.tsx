@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { ToastProvider } from '@/components/ui/toaster';
 import { ExtAppCardHost } from '@/components/agent-chat/ExtAppCardHost';
@@ -25,7 +25,7 @@ describe('ExtAppCardHost business profile onboarding card', () => {
 
   it('submits edited business profile values through update_business_profile', async () => {
     executeSpy.mockResolvedValue({
-      invocationId: 'inv-1',
+      invocationId: 'inv-2',
       result: {
         success: true,
         cards: [
@@ -37,7 +37,7 @@ describe('ExtAppCardHost business profile onboarding card', () => {
             payload: {
               profileId: 'bp-1',
               name: 'Better Company',
-              industry: 'Salon',
+              industry: 'Technology',
             },
             sections: [
               {
@@ -45,7 +45,7 @@ describe('ExtAppCardHost business profile onboarding card', () => {
                 kind: 'summary',
                 items: [
                   { label: 'Name', value: 'Better Company' },
-                  { label: 'Industry', value: 'Salon' },
+                  { label: 'Industry', value: 'Technology' },
                 ],
               },
             ],
@@ -83,7 +83,17 @@ describe('ExtAppCardHost business profile onboarding card', () => {
             kind: 'form',
             fields: [
               { id: 'name', type: 'text', label: 'Business name', value: 'Pribodunke Hair', required: true },
-              { id: 'industry', type: 'text', label: 'Industry', value: '' },
+              {
+                id: 'industry',
+                type: 'select',
+                label: 'Industry',
+                value: '',
+                options: [
+                  { label: 'Technology', value: 'Technology' },
+                  { label: 'Finance', value: 'Finance' },
+                  { label: 'Other', value: 'Other' },
+                ],
+              },
             ],
           },
         ],
@@ -91,7 +101,7 @@ describe('ExtAppCardHost business profile onboarding card', () => {
       },
     ];
 
-    render(
+    const { rerender } = render(
       <MemoryRouter>
         <ToastProvider>
           <ExtAppCardHost cards={cards} />
@@ -99,23 +109,66 @@ describe('ExtAppCardHost business profile onboarding card', () => {
       </MemoryRouter>
     );
 
-    const textboxes = screen.getAllByRole('textbox');
-    fireEvent.change(textboxes[0], { target: { value: 'Better Company' } });
-    fireEvent.change(textboxes[1], { target: { value: 'Salon' } });
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Better Company' } });
+    fireEvent.change(screen.getByRole('combobox'), { target: { value: 'Technology' } });
     fireEvent.click(screen.getByText('Save profile'));
 
-    expect(executeSpy).toHaveBeenCalledWith(
-      expect.objectContaining({
-        key: 'update_business_profile',
-        args: expect.objectContaining({
-          profileId: 'bp-1',
-          name: 'Better Company',
-          industry: 'Salon',
-          returnCard: true,
-          returnCardInvocationId: 'inv-1',
-        }),
-      })
+    await waitFor(() => {
+      expect(executeSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          key: 'update_business_profile',
+          args: expect.objectContaining({
+            profileId: 'bp-1',
+            name: 'Better Company',
+            industry: 'Technology',
+            returnCard: true,
+            returnCardInvocationId: 'inv-1',
+          }),
+        })
+      );
+    });
+
+    rerender(
+      <MemoryRouter>
+        <ToastProvider>
+          <ExtAppCardHost
+            cards={[
+              cards[0],
+              {
+                ...cards[0],
+                invocationId: 'inv-2',
+                status: 'complete',
+                title: 'Business profile ready',
+                description: 'Your business profile is confirmed.',
+                payload: {
+                  ...cards[0].payload,
+                  name: 'Better Company',
+                  industry: 'Technology',
+                },
+                sections: [
+                  {
+                    id: 'profile-summary',
+                    kind: 'summary',
+                    items: [
+                      { label: 'Name', value: 'Better Company' },
+                      { label: 'Industry', value: 'Technology' },
+                    ],
+                  },
+                ],
+                actions: [],
+              },
+            ]}
+          />
+        </ToastProvider>
+      </MemoryRouter>
     );
+
+    await waitFor(() => {
+      expect(screen.getByText('Business profile ready')).toBeTruthy();
+    });
+    expect(screen.queryByText('Edit business profile')).toBeNull();
+    expect(screen.queryByText('Save profile')).toBeNull();
+    expect(screen.getAllByText(/Technology/)).toHaveLength(1);
   });
 });
 

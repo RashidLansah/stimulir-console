@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { Navigate, useNavigate } from 'react-router-dom';
 import { Filter, RefreshCw, ChevronDown, List, Columns3, Layers, CheckSquare, Square, X, Building2, Check, Zap, MessageSquareText, SlidersHorizontal } from 'lucide-react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { cn } from '@/lib/utils';
@@ -20,6 +20,7 @@ import { resyncIntegrationViaCapability } from '@/lib/api/integrations';
 import type { PipelineStage } from '@/lib/types/growth';
 import { useBusinessAiAccess, type OpsWorkspace } from '@/lib/hooks/useBusinessAiAccess';
 import { Badge } from '@/components/ui/badge';
+import { isGovernModeEnabled } from '@/lib/govern-mode';
 
 interface IntegrationConnectionSummary {
   id: string;
@@ -50,6 +51,7 @@ export function MobileHome({ opsDomain }: { opsDomain: OpsDomain }) {
   const { activeProfile, profiles, setActiveProfile } = useBusiness();
   const { addToast } = useToast();
   const { availableWorkspaceDomains, getFeature, getWorkspace } = useBusinessAiAccess();
+  const governModeEnabled = isGovernModeEnabled(activeProfile);
 
   const [viewMode, setViewMode] = useState<MobileViewMode>(opsDomain === 'engineering' || opsDomain === 'growth' ? 'kanban' : 'swipe');
   const [filtersOpen, setFiltersOpen] = useState(false);
@@ -338,6 +340,10 @@ export function MobileHome({ opsDomain }: { opsDomain: OpsDomain }) {
     }
   }, [viewMode, viewModeStorageKey]);
 
+  if (!governModeEnabled) {
+    return <Navigate to={`${basePath}/inbox/new`} replace />;
+  }
+
   return (
     <div className="flex h-full flex-col overflow-hidden">
       <header className="flex-shrink-0 border-b border-border bg-card px-3 pt-3 pb-2">
@@ -345,7 +351,7 @@ export function MobileHome({ opsDomain }: { opsDomain: OpsDomain }) {
           <button
             type="button"
             onClick={() => setBusinessOpen(true)}
-            className="min-w-0 inline-flex items-center gap-2 rounded-xl border border-border bg-card px-3 py-2 text-sm font-semibold text-foreground shadow-sm"
+            className="min-w-0 max-w-[calc(50%-2.75rem)] inline-flex items-center gap-2 rounded-xl border border-border bg-card px-3 py-2 text-sm font-semibold text-foreground shadow-sm"
           >
             <span className="truncate">{headerTitle}</span>
             <ChevronDown className="h-4 w-4 text-muted-foreground" />

@@ -31,26 +31,36 @@ services:
   # On macOS, run HybrIE natively with Metal instead (HYBRIE_NATIVE=true).
   # This service is in the "hybrie-docker" profile so it does NOT start by default.
   hybrie:
-    image: ghcr.io/tosi-n/hybrie-server:${HYBRIE_SERVER_IMAGE_TAG:-0.1.14}
+    image: ghcr.io/tosi-n/hybrie-server:${HYBRIE_SERVER_IMAGE_TAG:-0.1.15}
     platform: linux/amd64
     profiles:
       - hybrie-docker
     environment:
       - RUST_LOG=info
       - HYBRIE_API_KEY=${HYBRIE_API_KEY:-hybrie}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - RUNWARE_API_KEY=${RUNWARE_API_KEY:-}
       - NEBIUS_API_KEY=${NEBIUS_API_KEY:-}
       - HYBRIE_CLOUD_API_KEY=${HYBRIE_CLOUD_API_KEY:-}
       - NEBIUS_BASE_URL=${NEBIUS_BASE_URL:-}
       - HYBRIE_CLOUD_BASE_URL=${HYBRIE_CLOUD_BASE_URL:-}
+      - HYBRIE_CLOUD_ALLOWED_PROVIDERS=${HYBRIE_CLOUD_ALLOWED_PROVIDERS:-hybrie,openai,anthropic,gemini,runware}
+      - HYBRIE_CLOUD_DEFAULT_PROVIDER=${HYBRIE_CLOUD_DEFAULT_PROVIDER:-hybrie}
+      - HYBRIE_CLOUD_DEFAULT_LLM_PROVIDER=${HYBRIE_CLOUD_DEFAULT_LLM_PROVIDER:-hybrie}
+      - HYBRIE_CLOUD_DEFAULT_VLM_PROVIDER=${HYBRIE_CLOUD_DEFAULT_VLM_PROVIDER:-hybrie}
+      - HYBRIE_CLOUD_DEFAULT_EMBEDDINGS_PROVIDER=${HYBRIE_CLOUD_DEFAULT_EMBEDDINGS_PROVIDER:-hybrie}
+      - HYBRIE_CLOUD_DEFAULT_VOICE_PROVIDER=${HYBRIE_CLOUD_DEFAULT_VOICE_PROVIDER:-runware}
       - NEBIUS_DEFAULT_MODEL=${NEBIUS_DEFAULT_MODEL:-}
       - HYBRIE_CLOUD_DEFAULT_MODEL=${HYBRIE_CLOUD_DEFAULT_MODEL:-}
       - HYBRIE_INFERENCE_API_ENABLED=true
       - HYBRIE_INFERENCE_API_BIND=0.0.0.0:8080
       - HYBRIE_REQUIRE_BUCKET_MOUNT=true
       - HYBRIE_CLOUD_REQUEST_TIMEOUT_SECONDS=${HYBRIE_CLOUD_REQUEST_TIMEOUT_SECONDS:-600}
-      - INFERENCE_DEFAULT_PROVIDER=local
-      - INFERENCE_ALLOWED_PROVIDERS=local,cloud,hybrid
-      - INFERENCE_STRICT_PROVIDER_MODE=true
+      - INFERENCE_DEFAULT_PROVIDER=${HYBRIE_EXECUTION_DEFAULT_PROVIDER:-cloud}
+      - INFERENCE_ALLOWED_PROVIDERS=${HYBRIE_EXECUTION_ALLOWED_PROVIDERS:-cloud}
+      - INFERENCE_STRICT_PROVIDER_MODE=${HYBRIE_INFERENCE_STRICT_PROVIDER_MODE:-true}
     volumes:
       - ${HYBRIE_MOUNT_ROOT_HOST:-/Users/tosi-n/hybrie-mounts}:/hybrie-mounts
     ports:
@@ -69,7 +79,7 @@ services:
   # D2L Bridge - LoRA adapter generation (pure Python, no GPU requirement).
   # Always starts as a core service — shared mount lets native HybrIE read generated adapters.
   d2l-bridge:
-    image: ghcr.io/tosi-n/hybrie-d2l-bridge:${HYBRIE_D2L_BRIDGE_IMAGE_TAG:-0.1.14}
+    image: ghcr.io/tosi-n/hybrie-d2l-bridge:${HYBRIE_D2L_BRIDGE_IMAGE_TAG:-0.1.15}
     platform: linux/amd64
     environment:
       - HYBRIE_HF_BUCKET=${HYBRIE_HF_BUCKET:-tosi-n/hybrie-mount}
@@ -382,8 +392,8 @@ services:
       - CHOREO_BATCH_SIZE=${CHOREO_BATCH_SIZE:-4}
       - GROWTH_WORKER_MAX_PARALLEL_TASKS=${GROWTH_WORKER_MAX_PARALLEL_TASKS:-10}
       - GROWTH_CHOREO_MAX_LEASES=${GROWTH_CHOREO_MAX_LEASES:-10}
-      - GROWTH_WORKER_ENABLED=${GROWTH_WORKER_ENABLED:-true}
-      - APP_ROLE=${APP_ROLE:-all}
+      - GROWTH_WORKER_ENABLED=${GROWTH_WORKER_ENABLED:-false}
+      - APP_ROLE=${APP_ROLE:-api}
       - CODE_RUNTIME_BASE_URL=${BACKEND_CODE_RUNTIME_BASE_URL:-http://code-runtime:2468}
       - CODE_RUNTIME_API_KEY=${CODE_RUNTIME_API_KEY:-code-runtime-dev-token}
       - CODE_RUNTIME_DEFAULT_AGENT=opencode

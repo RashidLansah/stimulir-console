@@ -1151,6 +1151,8 @@ export function ExtAppCardHost({ cards, className, onSendPrompt }: { cards: Runt
           confirmed: true,
         });
         applyUiActions(response);
+        const originalKey = runtimeCardKey(card);
+        setCardLocks((prev) => ({ ...prev, [originalKey]: null }));
         replaceFromResponse(card, response);
         return;
       }

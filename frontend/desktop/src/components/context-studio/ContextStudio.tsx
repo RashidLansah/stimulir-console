@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import {
   Beaker,
   Camera,
+  Check,
   ChevronLeft,
   ChevronRight,
   ChevronsDown,
@@ -37,6 +38,7 @@ import {
   type ArtifactRenderSnapshot,
 } from '@/components/context-studio/ArtifactPane';
 import { TaskCardMini } from '@/components/tasks/TaskCardMini';
+import type { Task } from '@/components/tasks/TaskCard';
 import { useAgentChat } from '@/lib/hooks/useAgentChat';
 import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
 import { useBusiness } from '@/lib/business-context';
@@ -50,7 +52,12 @@ import {
   type RuntimeExtAppCard,
 } from '@/lib/api/capabilities';
 import { buildChatCapabilityScopeFromMetadata } from '@/lib/capabilities/scope';
-import { normalizeArtifactContentForType, parseArtifactsFromText, toArtifactType } from '@/lib/artifacts/parser';
+import {
+  isInlineWidgetArtifactPayload,
+  normalizeArtifactContentForType,
+  parseArtifactsFromText,
+  toArtifactType,
+} from '@/lib/artifacts/parser';
 import type { ParsedArtifactPayload, ArtifactRecord, StudioMode } from '@/lib/types/artifacts';
 import type {
   ActionProposal,
@@ -67,6 +74,8 @@ import { HoverTooltip } from '@/components/ui/hover-tooltip';
 import { AgentInputForm } from '@/components/context/AgentInputForm';
 import { useAppDialog } from '@/components/ui/app-dialog';
 import { formatNotionTargetScope, notionToolsApi, type NotionTarget, type OpsDomainTag } from '@/lib/api/notion-tools';
+import { googleWorkspaceApi } from '@/lib/api/google-workspace';
+import { connectIntegrationViaCapability } from '@/lib/api/integrations';
 import { toolMailApi } from '@/lib/api/tool-mail';
 import { storeReturnTo } from '@/lib/navigation/continuity';
 import {
@@ -80,6 +89,7 @@ import { useDesktopVoiceMode } from '@/lib/voice/use-desktop-voice-mode';
 import {
   sendVoiceSessionConfirmation,
   sendVoiceSessionMessage,
+  updateVoiceSessionContext,
 } from '@/lib/api/voice-sessions';
 import { fetchChatInputRequests } from '@/lib/api/chat-input-requests';
 import {
@@ -104,8 +114,26 @@ import {
   requestDesktopLocalSystemAccessApproval,
 } from '@/lib/local-runtime/preferences';
 import { readOverlayState, writeOverlayState } from '@/lib/ui/popover-continuity';
+import { SETUP_TUTOR_TARGETS } from '@/lib/onboarding-tutor';
 import { useLocation } from 'react-router-dom';
+import apiClient from '@/lib/api/client';
 import type { DesktopHeaderDensity } from '@/lib/hooks/useDesktopHeaderLayout';
+import { TutorModeOverlay } from '@/components/context-studio/TutorModeOverlay';
+import {
+  readTutorModePreference,
+  TUTOR_MODE_PREFERENCE_EVENT,
+} from '@/lib/voice/tutor-mode-preference';
+import { shouldAutoStartTutorVoiceSession } from '@/lib/voice/tutor-mode';
+import {
+  buildWorkspaceTutorTargets,
+  isTutorEligibleThreadType,
+  WORKSPACE_TUTOR_TARGET_IDS,
+  workspaceTutorPromptTargetId,
+} from '@/lib/workspace-tutor';
+import { useTutorDirective } from '@/lib/use-tutor-directive';
+import { useTutorPlanner } from '@/lib/tutor/use-tutor-planner';
+import { useTutorCompletion, reportChatMessageSent, reportFirstArtifactGenerated } from '@/lib/tutor/use-tutor-completion';
+import { readDesktopWorkspaceTasks } from '@/lib/ops/bootstrap-cache';
 
 function makeArtifactId(scopeKey: string, parsed: ParsedArtifactPayload): string {
   const rawIdentifier = String(parsed.identifier || parsed.id || '').trim().toLowerCase();
@@ -125,6 +153,14 @@ function makeArtifactId(scopeKey: string, parsed: ParsedArtifactPayload): string
     .replace(/[^a-z0-9_-]+/g, '-')
     .replace(/^-+|-+$/g, '') || 'generated-artifact';
   return `${scopeKey}:${safeBase}`;
+}
+
+function artifactSupportsGoogleDocsExport(artifact: ArtifactRecord): boolean {
+  return artifact.type === 'text/markdown' || artifact.type === 'text/html';
+}
+
+function artifactSupportsGoogleSheetsExport(artifact: ArtifactRecord): boolean {
+  return artifact.type === GRID_ARTIFACT_MIME;
 }
 
 function buildGridArtifactRepairPrompt(artifact: ArtifactRecord, attempt: number): string {
@@ -334,8 +370,13 @@ export interface ContextStudioPinnedItem {
 }
 
 export type ContextStudioTool = 'growth_radar' | 'growth_experiment' | 'growth_apply_lead';
+type ContextStudioPinnedTool = 'github' | 'linear' | 'notion' | 'accounting' | 'google_workspace';
 
-type SoftToolTag = 'github' | 'linear' | 'notion' | 'accounting' | 'radar' | 'leads' | 'experiment_lab';
+type SoftToolTag =
+  | ContextStudioPinnedTool
+  | 'radar'
+  | 'leads'
+  | 'experiment_lab';
 
 type VoiceComposerControl = {
   visible: boolean;
@@ -355,6 +396,188 @@ type DevWorkerPinnedPayload = {
   workspacePath?: string;
   clientPlatform: 'desktop' | 'web' | 'mobile';
 };
+
+function mapContextStudioTaskRow(task: Record<string, any>): Task {
+  const rawTags = Array.isArray(task.tags) ? [...task.tags] : [];
+  const normalizedStatus = normalizeContextStudioTaskStatus({
+    status: task.status,
+    tags: rawTags,
+  });
+  return {
+    id: String(task.id || ''),
+    type: task.task_type,
+    summary: task.summary,
+    amount: task.extracted_data?.amount,
+    currency: task.extracted_data?.currency,
+    confidence: task.confidence_score,
+    status: normalizedStatus,
+    createdAt: task.created_at,
+    extractedData: task.extracted_data,
+    sourceStatus: task.source_status || 'active',
+    executionMode: task.execution_mode,
+    sessionRecordingUrl: task.session_recording_url,
+    sessionRecordingDuration: task.session_recording_duration,
+    sourceTaskId: task.source_task_id,
+    tags: rawTags,
+    leaseExpiresAt: task.lease_expires_at,
+    leasedBy: task.leased_by,
+  };
+}
+
+function normalizeContextStudioTaskStatus(input: { status?: unknown; tags?: unknown[] }): Task['status'] {
+  const rawStatus = String(input.status || '').trim().toLowerCase();
+  const tags = Array.isArray(input.tags)
+    ? input.tags.map((tag) => String(tag || '').trim().toLowerCase())
+    : [];
+
+  if (rawStatus === 'needs_context' || tags.includes('needs_context') || tags.includes('needs_reauth')) {
+    return 'needs_context';
+  }
+
+  if (
+    rawStatus === 'approved' ||
+    rawStatus === 'rejected' ||
+    rawStatus === 'completed' ||
+    rawStatus === 'leased' ||
+    rawStatus === 'booked' ||
+    rawStatus === 'failed' ||
+    rawStatus === 'needs_context'
+  ) {
+    return rawStatus;
+  }
+
+  return 'pending';
+}
+
+function sortContextStudioTasks(tasks: Task[]): Task[] {
+  const statusPriority = (status: Task['status']): number => {
+    if (status === 'needs_context') return 0;
+    if (status === 'pending') return 1;
+    if (status === 'approved') return 2;
+    if (status === 'rejected') return 3;
+    return 4;
+  };
+
+  return [...tasks].sort((left, right) => {
+    const statusDelta = statusPriority(left.status) - statusPriority(right.status);
+    if (statusDelta !== 0) return statusDelta;
+    const rightCreatedAt = Date.parse(String(right.createdAt || ''));
+    const leftCreatedAt = Date.parse(String(left.createdAt || ''));
+    const safeRight = Number.isFinite(rightCreatedAt) ? rightCreatedAt : 0;
+    const safeLeft = Number.isFinite(leftCreatedAt) ? leftCreatedAt : 0;
+    return safeRight - safeLeft;
+  });
+}
+
+function isEngineeringTaskForContextStudio(task: Task): boolean {
+  const extracted = (task.extractedData || {}) as Record<string, any>;
+  const rawDomain = String(
+    extracted.ops_domain ??
+      extracted.operation_domain ??
+      extracted.domain ??
+      ''
+  )
+    .toLowerCase()
+    .trim();
+  const tagSet = new Set((task.tags || []).map((tag) => String(tag).toLowerCase().trim()));
+  const taskType = String(task.type || '').toLowerCase().trim();
+
+  if (rawDomain === 'engineering_ops' || rawDomain === 'engineering') return true;
+  if (tagSet.has('engineering_ops') || tagSet.has('engineering')) return true;
+  if (taskType === 'developer_task' || taskType.startsWith('engineering_')) return true;
+  return false;
+}
+
+function isGrowthTaskForContextStudio(task: Task): boolean {
+  const extracted = (task.extractedData || {}) as Record<string, any>;
+  const rawDomain = String(
+    extracted.ops_domain ??
+      extracted.operation_domain ??
+      extracted.domain ??
+      ''
+  )
+    .toLowerCase()
+    .trim();
+  const tagSet = new Set((task.tags || []).map((tag) => String(tag).toLowerCase().trim()));
+  const taskType = String(task.type || '').toLowerCase().trim();
+
+  if (rawDomain === 'growth_ops' || rawDomain === 'growth') return true;
+  if (tagSet.has('growth_ops') || tagSet.has('growth')) return true;
+  if (taskType === 'growth_task' || taskType.startsWith('growth_')) return true;
+  return false;
+}
+
+function matchesTaskToContextStudioDomain(task: Task, transport: 'finance' | 'engineering' | 'growth'): boolean {
+  if (transport === 'engineering') return isEngineeringTaskForContextStudio(task);
+  if (transport === 'growth') return isGrowthTaskForContextStudio(task);
+  return !isEngineeringTaskForContextStudio(task) && !isGrowthTaskForContextStudio(task);
+}
+
+function parseMonthKey(monthKey: string): { year: number; month: number } | null {
+  const match = String(monthKey || '').match(/^(\d{4})-(\d{2})$/);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  if (!Number.isFinite(year) || !Number.isFinite(month) || month < 1 || month > 12) return null;
+  return { year, month };
+}
+
+function formatContextStudioMonth(monthKey: string): string {
+  const parsed = parseMonthKey(monthKey);
+  if (!parsed) return 'this month';
+  return new Date(parsed.year, parsed.month - 1, 1).toLocaleString(undefined, {
+    month: 'short',
+    year: 'numeric',
+  });
+}
+
+function taskMatchesMonthKey(task: Task, monthKey: string): boolean {
+  const parsed = parseMonthKey(monthKey);
+  if (!parsed) return true;
+  const createdAt = Date.parse(String(task.createdAt || ''));
+  if (!Number.isFinite(createdAt)) return false;
+  const date = new Date(createdAt);
+  return date.getFullYear() === parsed.year && date.getMonth() + 1 === parsed.month;
+}
+
+function buildRuntimeTaskAttachment(task: Task): ContextTaskAttachment {
+  const extracted = (task.extractedData || {}) as Record<string, any>;
+  return {
+    id: task.id,
+    summary: task.summary,
+    status: task.status,
+    type: task.type,
+    vendor:
+      typeof extracted.vendor === 'string'
+        ? extracted.vendor
+        : typeof extracted.vendor_name === 'string'
+          ? extracted.vendor_name
+          : null,
+    company_name:
+      typeof extracted.company_name === 'string'
+        ? extracted.company_name
+        : typeof extracted.companyName === 'string'
+          ? extracted.companyName
+          : null,
+    company_domain:
+      typeof extracted.company_domain === 'string'
+        ? extracted.company_domain
+        : typeof extracted.companyDomain === 'string'
+          ? extracted.companyDomain
+          : null,
+    description: typeof extracted.description === 'string' ? extracted.description : null,
+    reference:
+      typeof extracted.reference === 'string'
+        ? extracted.reference
+        : typeof extracted.invoice_number === 'string'
+          ? extracted.invoice_number
+          : null,
+    amount: typeof task.amount === 'number' ? task.amount : undefined,
+    currency: task.currency,
+    confidence: typeof task.confidence === 'number' ? task.confidence : null,
+    tags: task.tags,
+  };
+}
 
 type ChatAgentInputRequest = {
   id: string;
@@ -411,24 +634,46 @@ const TOOL_DESCRIPTORS: Array<{
 const DEV_WORKER_PIN_ID = 'tool:developer-worker';
 const TOOL_PIN_PREFIX = 'tool:';
 const DEV_WORKER_MENTION_ALIASES = ['@developer', '@dev', '@developer-worker', '@dev-worker', '@developer_worker'];
-const SOFT_TOOL_COMMANDS: Array<{ tag: SoftToolTag; command: string }> = [
+const SOFT_TOOL_COMMANDS: Array<{ tag: ContextStudioPinnedTool; command: string }> = [
   { tag: 'github', command: '@github' },
   { tag: 'linear', command: '@linear' },
   { tag: 'notion', command: '@notion' },
   { tag: 'accounting', command: '@accounting' },
+  { tag: 'google_workspace', command: '@google' },
+  { tag: 'google_workspace', command: '@gmail' },
+  { tag: 'google_workspace', command: '@calendar' },
+  { tag: 'google_workspace', command: '@sheets' },
+  { tag: 'google_workspace', command: '@docs' },
 ];
 
 const SOFT_TOOL_DESCRIPTORS: Array<{
-  tag: SoftToolTag;
+  tag: ContextStudioPinnedTool;
   command: string;
   label: string;
+  aliases?: string[];
   description?: string;
 }> = [
   { tag: 'github', command: '@github', label: 'GitHub', description: 'Repos and pull requests' },
   { tag: 'linear', command: '@linear', label: 'Linear', description: 'Issues and workflow' },
   { tag: 'notion', command: '@notion', label: 'Notion', description: 'Docs and databases' },
   { tag: 'accounting', command: '@accounting', label: 'Accounting', description: 'Use connected accounting integration context' },
+  {
+    tag: 'google_workspace',
+    command: '@google',
+    label: 'Google Workspace',
+    aliases: ['@gmail', '@calendar', '@sheets', '@docs'],
+    description: 'Gmail, Calendar, Sheets and Docs',
+  },
 ];
+
+function normalizeSoftToolTag(value: unknown): string {
+  const normalized = String(value || '').trim().toLowerCase();
+  if (normalized === 'xero') return 'accounting';
+  if (['google', 'gmail', 'calendar', 'sheets', 'docs'].includes(normalized)) {
+    return 'google_workspace';
+  }
+  return normalized;
+}
 
 // Persistence helpers for runtime pinned items
 const RUNTIME_PINS_KEY = 'stimulir_runtime_pins';
@@ -768,6 +1013,7 @@ function ChatInputArea({
   pinnedItems,
   onRemovePinnedItem,
   onClearPinnedItems,
+  onReplaceRuntimeTaskPins,
   pinnedTrayCollapsed,
   onTogglePinnedTray,
   input,
@@ -786,6 +1032,10 @@ function ChatInputArea({
   voiceControl,
   onAttachBankStatement,
   bankStatementUploadBusy = false,
+  taskPickerBusinessProfileId,
+  taskPickerTransport,
+  taskPickerMonthKey,
+  taskPickerThreadType,
   executionTarget,
   permissionProfile,
   localModeAllowed,
@@ -800,6 +1050,7 @@ function ChatInputArea({
   pinnedItems: ContextStudioPinnedItem[];
   onRemovePinnedItem?: (id: string) => void;
   onClearPinnedItems?: () => void;
+  onReplaceRuntimeTaskPins?: (tasks: Task[]) => void;
   pinnedTrayCollapsed: boolean;
   onTogglePinnedTray: () => void;
   input: string;
@@ -809,7 +1060,7 @@ function ChatInputArea({
   developerWorkerEnabled?: boolean;
   developerWorkerAttached?: boolean;
   onEnsureDeveloperWorker?: () => void;
-  onEnsureTool?: (tool: 'notion' | 'github' | 'linear' | 'accounting') => void;
+  onEnsureTool?: (tool: ContextStudioPinnedTool) => void;
   availableTools?: ContextStudioTool[];
   toolTags?: string[];
   onInvokeTool?: (tool: ContextStudioTool) => void;
@@ -818,6 +1069,10 @@ function ChatInputArea({
   voiceControl?: VoiceComposerControl;
   onAttachBankStatement?: (file: File) => Promise<void>;
   bankStatementUploadBusy?: boolean;
+  taskPickerBusinessProfileId?: string;
+  taskPickerTransport: 'finance' | 'engineering' | 'growth';
+  taskPickerMonthKey?: string;
+  taskPickerThreadType?: string;
   executionTarget: 'cloud' | 'local_project';
   permissionProfile: 'default' | 'full';
   localModeAllowed: boolean;
@@ -830,8 +1085,21 @@ function ChatInputArea({
   onScheduleFlagChange?: (flag: boolean) => void;
 }) {
   const showPinnedTray = pinnedItems.length > 0;
+  const normalizedTaskPickerMonthKey = String(taskPickerMonthKey || '').trim();
+  const taskPickerMonthLabel = useMemo(
+    () => formatContextStudioMonth(normalizedTaskPickerMonthKey),
+    [normalizedTaskPickerMonthKey]
+  );
+  const taskPickerAvailable = Boolean(
+    taskPickerBusinessProfileId &&
+      normalizedTaskPickerMonthKey &&
+      String(taskPickerThreadType || '').trim() !== 'setup_thread'
+  );
   const canOpenTools = Boolean(
-    developerWorkerEnabled || (availableTools && availableTools.length > 0) || (toolTags && toolTags.length > 0)
+    taskPickerAvailable ||
+      developerWorkerEnabled ||
+      (availableTools && availableTools.length > 0) ||
+      (toolTags && toolTags.length > 0)
   );
   const [mentionSelectedIndex, setMentionSelectedIndex] = useState(0);
   const [mentionDismissed, setMentionDismissed] = useState(false);
@@ -839,9 +1107,16 @@ function ChatInputArea({
   const [composerRect, setComposerRect] = useState<DOMRect | null>(null);
 
   const [toolsDrawerOpen, setToolsDrawerOpen] = useState(false);
+  const [toolsDrawerPanel, setToolsDrawerPanel] = useState<'root' | 'tasks'>('root');
   const [toolsDrawerQuery, setToolsDrawerQuery] = useState('');
+  const [taskPickerQuery, setTaskPickerQuery] = useState('');
+  const [taskPickerLoading, setTaskPickerLoading] = useState(false);
+  const [taskPickerError, setTaskPickerError] = useState<string | null>(null);
+  const [taskPickerTasks, setTaskPickerTasks] = useState<Task[]>([]);
+  const [taskPickerDraftIds, setTaskPickerDraftIds] = useState<string[]>([]);
   const continuityHydratedRef = useRef<string | null>(null);
   const toolsSearchRef = useRef<HTMLInputElement | null>(null);
+  const taskPickerSearchRef = useRef<HTMLInputElement | null>(null);
   const statementFileInputRef = useRef<HTMLInputElement | null>(null);
   const statementImageInputRef = useRef<HTMLInputElement | null>(null);
   const statementCameraInputRef = useRef<HTMLInputElement | null>(null);
@@ -871,6 +1146,131 @@ function ChatInputArea({
           : `Local runtime (${workspacePath})`
         : 'Local mode disabled on web'
       : 'Cloud runtime';
+  const runtimePinnedTaskIds = useMemo(
+    () =>
+      pinnedItems
+        .filter((item) => isContextTaskAttachment(item.json))
+        .map((item) => String(item.json?.id || item.id))
+        .filter(Boolean),
+    [pinnedItems]
+  );
+  const taskPickerTaskMap = useMemo(
+    () => new Map(taskPickerTasks.map((task) => [String(task.id), task])),
+    [taskPickerTasks]
+  );
+  const taskPickerVisibleTasks = useMemo(() => {
+    const needle = taskPickerQuery.trim().toLowerCase();
+    if (!needle) return taskPickerTasks;
+    return taskPickerTasks.filter((task) =>
+      [
+        task.summary,
+        task.type,
+        task.status,
+        task.createdAt,
+        typeof task.extractedData?.vendor === 'string' ? task.extractedData.vendor : '',
+        typeof task.extractedData?.company_name === 'string' ? task.extractedData.company_name : '',
+      ]
+        .join(' ')
+        .toLowerCase()
+        .includes(needle)
+    );
+  }, [taskPickerQuery, taskPickerTasks]);
+
+  const closeToolsDrawer = useCallback(() => {
+    setToolsDrawerOpen(false);
+    setToolsDrawerPanel('root');
+    setToolsDrawerQuery('');
+    setTaskPickerQuery('');
+    setTaskPickerError(null);
+  }, []);
+
+  const openToolsDrawer = useCallback(() => {
+    setToolsDrawerPanel('root');
+    setToolsDrawerQuery('');
+    setTaskPickerQuery('');
+    setTaskPickerError(null);
+    setToolsDrawerOpen(true);
+  }, []);
+
+  const loadTaskPickerTasks = useCallback(
+    async (manual = false) => {
+      if (!taskPickerAvailable || !taskPickerBusinessProfileId) {
+        setTaskPickerTasks([]);
+        setTaskPickerError('Select a business profile to browse tasks.');
+        return;
+      }
+
+      setTaskPickerLoading(true);
+      if (manual) setTaskPickerError(null);
+      const cached =
+        readDesktopWorkspaceTasks<Task>(
+          taskPickerBusinessProfileId,
+          taskPickerTransport,
+          normalizedTaskPickerMonthKey
+        ) || [];
+      const cachedScoped = sortContextStudioTasks(
+        cached.filter((task) => taskMatchesMonthKey(task, normalizedTaskPickerMonthKey))
+      );
+      if (!manual && cachedScoped.length > 0) {
+        setTaskPickerTasks(cachedScoped);
+        setTaskPickerError(null);
+      }
+
+      try {
+        const rows: Array<Record<string, any>> = [];
+        const limit = 200;
+        for (let skip = 0; ; skip += limit) {
+          // eslint-disable-next-line no-await-in-loop
+          const response = await apiClient.get('/api/v1/tasks/', {
+            params: {
+              skip,
+              limit,
+              business_profile_id: taskPickerBusinessProfileId,
+            },
+          });
+          const page = Array.isArray(response.data) ? response.data : [];
+          rows.push(...page);
+          if (page.length < limit) break;
+        }
+
+        const scoped = sortContextStudioTasks(
+          rows
+            .map(mapContextStudioTaskRow)
+            .filter((task) => matchesTaskToContextStudioDomain(task, taskPickerTransport))
+            .filter((task) => taskMatchesMonthKey(task, normalizedTaskPickerMonthKey))
+        );
+        setTaskPickerTasks(scoped);
+        setTaskPickerError(null);
+      } catch (error: any) {
+        if (cachedScoped.length === 0) {
+          setTaskPickerTasks([]);
+          setTaskPickerError(String(error?.message || 'Failed to load tasks for this month.'));
+        }
+      } finally {
+        setTaskPickerLoading(false);
+      }
+    },
+    [normalizedTaskPickerMonthKey, taskPickerAvailable, taskPickerBusinessProfileId, taskPickerTransport]
+  );
+
+  const openTaskPicker = useCallback(() => {
+    if (!taskPickerAvailable) return;
+    setTaskPickerDraftIds(runtimePinnedTaskIds);
+    setTaskPickerQuery('');
+    setTaskPickerError(null);
+    setToolsDrawerPanel('tasks');
+    void loadTaskPickerTasks(false);
+  }, [loadTaskPickerTasks, runtimePinnedTaskIds, taskPickerAvailable]);
+
+  const applyTaskPickerSelection = useCallback(() => {
+    const selectedTasks = taskPickerDraftIds
+      .map((id) => taskPickerTaskMap.get(id))
+      .filter((task): task is Task => Boolean(task));
+
+    onReplaceRuntimeTaskPins?.(selectedTasks);
+    setToolsDrawerPanel('root');
+    setTaskPickerQuery('');
+  }, [onReplaceRuntimeTaskPins, taskPickerDraftIds, taskPickerTaskMap]);
 
   useEffect(() => {
     if (!continuityKey || continuityHydratedRef.current === continuityKey) return;
@@ -913,8 +1313,8 @@ function ChatInputArea({
     event.target.value = '';
     if (!file || !onAttachBankStatement) return;
     await onAttachBankStatement(file);
-    setToolsDrawerOpen(false);
-  }, [onAttachBankStatement]);
+    closeToolsDrawer();
+  }, [closeToolsDrawer, onAttachBankStatement]);
 
   const insertSuggestion = useCallback((command: string) => {
     setInput((prev) => prev.replace(/(^|\\s)@\\S*$/, `$1${command} `));
@@ -996,13 +1396,13 @@ function ChatInputArea({
       if (toolTags && toolTags.length > 0) {
         const allowed = new Set(
           toolTags
-            .map((t) => String(t).trim().toLowerCase())
+            .map(normalizeSoftToolTag)
             .filter(Boolean)
-            .map((t) => (t === 'xero' ? 'accounting' : t))
         );
         for (const soft of SOFT_TOOL_DESCRIPTORS) {
           if (!allowed.has(soft.tag)) continue;
-          if (!soft.command.toLowerCase().startsWith(needle) && !soft.label.toLowerCase().startsWith(needle.slice(1))) continue;
+          const candidates = [soft.command, soft.label, soft.tag, ...(soft.aliases || [])];
+          if (!candidates.some((candidate) => String(candidate).toLowerCase().startsWith(needle))) continue;
           suggestions.push({
           key: soft.command,
           command: soft.command,
@@ -1014,18 +1414,7 @@ function ChatInputArea({
             </span>
           ),
             onSelect: () => {
-              if (soft.tag === 'notion') {
-                onEnsureTool?.('notion');
-              }
-              if (soft.tag === 'github') {
-                onEnsureTool?.('github');
-              }
-              if (soft.tag === 'linear') {
-                onEnsureTool?.('linear');
-              }
-              if (soft.tag === 'accounting') {
-                onEnsureTool?.('accounting');
-              }
+              onEnsureTool?.(soft.tag);
               setMentionDismissed(false);
               insertSuggestion(soft.command);
             },
@@ -1045,6 +1434,14 @@ function ChatInputArea({
     insertSuggestion,
     toolTags,
   ]);
+
+  const showTaskPickerEntry = useMemo(() => {
+    if (!taskPickerAvailable) return false;
+    const needle = toolsDrawerQuery.trim().toLowerCase();
+    if (!needle) return true;
+    return ['task', 'tasks', 'pin task', taskPickerMonthLabel]
+      .some((value) => value.toLowerCase().includes(needle));
+  }, [taskPickerAvailable, taskPickerMonthLabel, toolsDrawerQuery]);
 
   const toolsDrawerSuggestions = useMemo(() => {
     const needle = toolsDrawerQuery.trim().toLowerCase();
@@ -1121,13 +1518,12 @@ function ChatInputArea({
     if (toolTags && toolTags.length > 0) {
       const allowed = new Set(
         toolTags
-          .map((t) => String(t).trim().toLowerCase())
+          .map(normalizeSoftToolTag)
           .filter(Boolean)
-          .map((t) => (t === 'xero' ? 'accounting' : t))
       );
       for (const soft of SOFT_TOOL_DESCRIPTORS) {
         if (!allowed.has(soft.tag)) continue;
-        const candidates = [soft.command, soft.label, soft.tag];
+        const candidates = [soft.command, soft.label, soft.tag, ...(soft.aliases || [])];
         if (!candidates.some((c) => matches(String(c)))) continue;
         suggestions.push({
           key: soft.command,
@@ -1140,10 +1536,7 @@ function ChatInputArea({
             </span>
           ),
           onSelect: () => {
-            if (soft.tag === 'notion') onEnsureTool?.('notion');
-            if (soft.tag === 'github') onEnsureTool?.('github');
-            if (soft.tag === 'linear') onEnsureTool?.('linear');
-            if (soft.tag === 'accounting') onEnsureTool?.('accounting');
+            onEnsureTool?.(soft.tag);
             setMentionDismissed(false);
             appendCommand(soft.command);
           },
@@ -1165,8 +1558,21 @@ function ChatInputArea({
 
   useEffect(() => {
     if (!toolsDrawerOpen) return;
-    const t = setTimeout(() => toolsSearchRef.current?.focus(), 60);
+    const t = setTimeout(() => {
+      if (toolsDrawerPanel === 'tasks') {
+        taskPickerSearchRef.current?.focus();
+      } else {
+        toolsSearchRef.current?.focus();
+      }
+    }, 60);
     return () => clearTimeout(t);
+  }, [toolsDrawerOpen, toolsDrawerPanel]);
+
+  useEffect(() => {
+    if (toolsDrawerOpen) return;
+    setToolsDrawerPanel('root');
+    setTaskPickerQuery('');
+    setTaskPickerError(null);
   }, [toolsDrawerOpen]);
 
   useEffect(() => {
@@ -1214,6 +1620,107 @@ function ChatInputArea({
       vv?.removeEventListener('scroll', update);
     };
   }, [overlayOpen]);
+
+  const taskPickerBody = (
+    <>
+      <div className="border-b border-[hsl(var(--chat-border,30_15%_90%))] px-3 py-2.5">
+        <div className="flex items-center gap-2">
+          <input
+            ref={taskPickerSearchRef}
+            value={taskPickerQuery}
+            onChange={(e) => setTaskPickerQuery(e.target.value)}
+            placeholder={`Search ${taskPickerTransport} tasks in ${taskPickerMonthLabel}`}
+            className="w-full rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-bg,30_25%_98%))] px-3 py-2 text-[14px] outline-none"
+          />
+          <button
+            type="button"
+            onClick={() => void loadTaskPickerTasks(true)}
+            className="inline-flex h-10 items-center justify-center rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] px-3 text-[12px] font-semibold text-foreground hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))]"
+          >
+            Refresh
+          </button>
+        </div>
+        <div className="mt-2 text-[11px] font-medium text-[hsl(var(--chat-muted,30_10%_55%))]">
+          {taskPickerDraftIds.length} selected
+        </div>
+      </div>
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        {taskPickerLoading ? (
+          <div className="px-4 py-6 text-sm text-[hsl(var(--chat-muted,30_10%_55%))]">Loading tasks…</div>
+        ) : taskPickerError ? (
+          <div className="px-4 py-6 text-sm text-rose-600">{taskPickerError}</div>
+        ) : taskPickerVisibleTasks.length === 0 ? (
+          <div className="px-4 py-6 text-sm text-[hsl(var(--chat-muted,30_10%_55%))]">
+            No tasks found for {taskPickerMonthLabel}.
+          </div>
+        ) : (
+          taskPickerVisibleTasks.map((task) => {
+            const selected = taskPickerDraftIds.includes(String(task.id));
+            return (
+              <button
+                key={task.id}
+                type="button"
+                onClick={() =>
+                  setTaskPickerDraftIds((current) =>
+                    current.includes(String(task.id))
+                      ? current.filter((value) => value !== String(task.id))
+                      : [...current, String(task.id)]
+                  )
+                }
+                className={cn(
+                  'flex w-full items-start gap-3 border-b border-[hsl(var(--chat-border,30_15%_90%))] px-3 py-3 text-left transition-colors',
+                  selected ? 'bg-[hsl(var(--chat-accent-soft,27_40%_94%))]' : 'hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))]'
+                )}
+              >
+                <span
+                  className={cn(
+                    'mt-0.5 inline-flex h-5 w-5 flex-shrink-0 items-center justify-center rounded-md border',
+                    selected
+                      ? 'border-[hsl(var(--chat-accent,27_55%_63%))] bg-[hsl(var(--chat-accent,27_55%_63%))] text-white'
+                      : 'border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] text-transparent'
+                  )}
+                >
+                  <Check className="h-3.5 w-3.5" />
+                </span>
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="line-clamp-2 text-sm font-semibold text-foreground">{task.summary}</div>
+                    <div className="rounded-full border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-bg,30_25%_98%))] px-2 py-0.5 text-[10px] font-semibold text-[hsl(var(--chat-muted,30_10%_55%))]">
+                      {String(task.status || 'pending').replace(/_/g, ' ')}
+                    </div>
+                  </div>
+                  <div className="mt-1 text-[11px] text-[hsl(var(--chat-muted,30_10%_55%))]">
+                    {String(task.type || 'task').replace(/_/g, ' ')}
+                    {task.createdAt ? ` · ${new Date(task.createdAt).toLocaleDateString()}` : ''}
+                  </div>
+                </div>
+              </button>
+            );
+          })
+        )}
+      </div>
+      <div className="flex items-center justify-between gap-3 border-t border-[hsl(var(--chat-border,30_15%_90%))] px-3 py-2.5">
+        <button
+          type="button"
+          onClick={() => setToolsDrawerPanel('root')}
+          className="inline-flex h-9 items-center rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] px-3 text-xs font-semibold text-foreground hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))]"
+        >
+          Back
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            applyTaskPickerSelection();
+            closeToolsDrawer();
+          }}
+          disabled={taskPickerDraftIds.length === 0}
+          className="inline-flex h-9 items-center rounded-xl bg-[hsl(var(--chat-accent,27_55%_63%))] px-3 text-xs font-semibold text-white hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          Pin selected
+        </button>
+      </div>
+    </>
+  );
 
   return (
     <div
@@ -1331,10 +1838,10 @@ function ChatInputArea({
 	                <>
 	                  <div
 	                    className="fixed inset-0 z-[1090] bg-black/10"
-	                    onMouseDown={() => setToolsDrawerOpen(false)}
+	                    onMouseDown={closeToolsDrawer}
 	                  />
-	                  <div
-	                    className="z-[1100] overflow-hidden rounded-2xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] shadow-[var(--chat-shadow-lg)]"
+		                  <div
+		                    className="z-[1100] flex flex-col overflow-hidden rounded-2xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] shadow-[var(--chat-shadow-lg)]"
 	                    style={{
 	                      position: 'fixed',
 	                      left: Math.max(12, composerRect.left),
@@ -1348,98 +1855,148 @@ function ChatInputArea({
 	                  >
 	                    <div className="flex items-start justify-between gap-3 border-b border-[hsl(var(--chat-border,30_15%_90%))] px-3 py-2.5">
 	                      <div className="min-w-0">
-	                        <div className="text-[12px] font-bold text-foreground">Tools</div>
-	                        <div className="mt-0.5 text-[11px] text-[hsl(var(--chat-muted,30_10%_55%))]/70">
-                          Type to filter, click to insert. Attach bank statements with photos/files.
-	                        </div>
+                          {toolsDrawerPanel === 'tasks' ? (
+                            <>
+                              <div className="flex items-center gap-2 text-[12px] font-bold text-foreground">
+                                <button
+                                  type="button"
+                                  onClick={() => setToolsDrawerPanel('root')}
+                                  className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))]"
+                                  aria-label="Back to tools"
+                                >
+                                  <ChevronLeft className="h-4 w-4" />
+                                </button>
+                                <span>Tasks</span>
+                              </div>
+                              <div className="mt-0.5 text-[11px] text-[hsl(var(--chat-muted,30_10%_55%))]/70">
+                                Browse {taskPickerTransport} tasks from {taskPickerMonthLabel} and pin them into chat.
+                              </div>
+                            </>
+                          ) : (
+                            <>
+	                            <div className="text-[12px] font-bold text-foreground">Tools</div>
+	                            <div className="mt-0.5 text-[11px] text-[hsl(var(--chat-muted,30_10%_55%))]/70">
+                              Type to filter, click to insert. Attach bank statements with photos/files.
+	                            </div>
+                            </>
+                          )}
 	                      </div>
 	                      <button
 	                        type="button"
-	                        onClick={() => setToolsDrawerOpen(false)}
+	                        onClick={closeToolsDrawer}
 	                        className="inline-flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))]"
 	                        aria-label="Close tools"
 	                      >
 	                        <X className="h-4 w-4" />
 	                      </button>
 	                    </div>
-                <div className="border-b border-[hsl(var(--chat-border,30_15%_90%))] px-3 py-2.5">
-                  <input
-                    ref={toolsSearchRef}
-                    value={toolsDrawerQuery}
-                    onChange={(e) => setToolsDrawerQuery(e.target.value)}
-                    placeholder="Search tools (e.g. developer, notion, accounting, radar, experiment, lead)"
-                    className="w-full rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-bg,30_25%_98%))] px-3 py-2 text-[14px] outline-none"
-                  />
-                </div>
-                <div className="border-b border-[hsl(var(--chat-border,30_15%_90%))] px-3 py-2">
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => openStatementPicker('camera')}
-                      disabled={!canAttachStatement || !cameraCaptureEnabled}
-                      className="flex-1 rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-accent-soft,27_40%_94%))] px-3 py-2 text-[12px] font-semibold text-foreground disabled:cursor-not-allowed disabled:text-[hsl(var(--chat-muted,30_10%_55%))]/70"
-                      title="Camera/Screenshot currently unavailable"
-                    >
-                      <span className="inline-flex items-center justify-center gap-1.5">
-                        {isMobilePlatform ? <Camera className="h-3.5 w-3.5" /> : <Monitor className="h-3.5 w-3.5" />}
-                        {isMobilePlatform ? 'Camera' : 'Screenshot'}
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => openStatementPicker('photos')}
-                      disabled={!canAttachStatement}
-                      className="flex-1 rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-accent-soft,27_40%_94%))] px-3 py-2 text-[12px] font-semibold text-foreground disabled:cursor-not-allowed disabled:text-[hsl(var(--chat-muted,30_10%_55%))]/70"
-                      title={onAttachBankStatement ? "Select statement photo" : "Bank statement intake available in Finance workspace"}
-                    >
-                      <span className="inline-flex items-center justify-center gap-1.5">
-                        <Image className="h-3.5 w-3.5" />
-                        Photos
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => openStatementPicker('files')}
-                      disabled={!canAttachStatement}
-                      className="flex-1 rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-accent-soft,27_40%_94%))] px-3 py-2 text-[12px] font-semibold text-foreground disabled:cursor-not-allowed disabled:text-[hsl(var(--chat-muted,30_10%_55%))]/70"
-                      title={onAttachBankStatement ? "Select statement PDF" : "Bank statement intake available in Finance workspace"}
-                    >
-                      <span className="inline-flex items-center justify-center gap-1.5">
-                        <FileText className="h-3.5 w-3.5" />
-                        {bankStatementUploadBusy ? 'Processing...' : 'Files'}
-                      </span>
-                    </button>
-                  </div>
-                </div>
-	                    <div className="overflow-auto">
-	                      {toolsDrawerSuggestions.length === 0 ? (
-	                        <div className="px-3 py-6 text-sm text-[hsl(var(--chat-muted,30_10%_55%))]">No matching tools.</div>
-	                      ) : (
-	                        toolsDrawerSuggestions.map((suggestion: { key: string; label: string; command: string; description?: string; icon?: ReactNode; onSelect: () => void }) => (
-	                          <button
-	                            key={suggestion.key}
-	                            type="button"
-	                            onMouseDown={(e) => e.preventDefault()} // keep textarea focus
-	                            onClick={() => {
-	                              suggestion.onSelect();
-	                              setToolsDrawerOpen(false);
-	                            }}
-	                            className="flex w-full items-center gap-3 px-3 py-3 text-left hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] transition-colors"
-	                          >
-	                            <div className="flex-shrink-0">{suggestion.icon}</div>
-	                            <div className="min-w-0 flex-1">
-	                              <div className="flex items-center justify-between gap-2">
-	                                <div className="truncate text-sm font-semibold text-foreground">{suggestion.label}</div>
-	                                <div className="font-mono text-[11px] text-[hsl(var(--chat-muted,30_10%_55%))]">{suggestion.command}</div>
-	                              </div>
-	                              {suggestion.description ? (
-	                                <div className="mt-0.5 truncate text-xs text-[hsl(var(--chat-muted,30_10%_55%))]/75">{suggestion.description}</div>
-	                              ) : null}
-	                            </div>
-	                          </button>
-	                        ))
-	                      )}
-	                    </div>
+                        {toolsDrawerPanel === 'tasks' ? (
+                          taskPickerBody
+                        ) : (
+                          <>
+                            <div className="border-b border-[hsl(var(--chat-border,30_15%_90%))] px-3 py-2.5">
+                              <input
+                                ref={toolsSearchRef}
+                                value={toolsDrawerQuery}
+                                onChange={(e) => setToolsDrawerQuery(e.target.value)}
+	                                placeholder="Search tools or context (e.g. task, developer, google, notion, accounting)"
+                                className="w-full rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-bg,30_25%_98%))] px-3 py-2 text-[14px] outline-none"
+                              />
+                            </div>
+                            <div className="border-b border-[hsl(var(--chat-border,30_15%_90%))] px-3 py-2">
+                              <div className="flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => openStatementPicker('camera')}
+                                  disabled={!canAttachStatement || !cameraCaptureEnabled}
+                                  className="flex-1 rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-accent-soft,27_40%_94%))] px-3 py-2 text-[12px] font-semibold text-foreground disabled:cursor-not-allowed disabled:text-[hsl(var(--chat-muted,30_10%_55%))]/70"
+                                  title="Camera/Screenshot currently unavailable"
+                                >
+                                  <span className="inline-flex items-center justify-center gap-1.5">
+                                    {isMobilePlatform ? <Camera className="h-3.5 w-3.5" /> : <Monitor className="h-3.5 w-3.5" />}
+                                    {isMobilePlatform ? 'Camera' : 'Screenshot'}
+                                  </span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => openStatementPicker('photos')}
+                                  disabled={!canAttachStatement}
+                                  className="flex-1 rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-accent-soft,27_40%_94%))] px-3 py-2 text-[12px] font-semibold text-foreground disabled:cursor-not-allowed disabled:text-[hsl(var(--chat-muted,30_10%_55%))]/70"
+                                  title={onAttachBankStatement ? "Select statement photo" : "Bank statement intake available in Finance workspace"}
+                                >
+                                  <span className="inline-flex items-center justify-center gap-1.5">
+                                    <Image className="h-3.5 w-3.5" />
+                                    Photos
+                                  </span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => openStatementPicker('files')}
+                                  disabled={!canAttachStatement}
+                                  className="flex-1 rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-accent-soft,27_40%_94%))] px-3 py-2 text-[12px] font-semibold text-foreground disabled:cursor-not-allowed disabled:text-[hsl(var(--chat-muted,30_10%_55%))]/70"
+                                  title={onAttachBankStatement ? "Select statement PDF" : "Bank statement intake available in Finance workspace"}
+                                >
+                                  <span className="inline-flex items-center justify-center gap-1.5">
+                                    <FileText className="h-3.5 w-3.5" />
+                                    {bankStatementUploadBusy ? 'Processing...' : 'Files'}
+                                  </span>
+                                </button>
+                              </div>
+                            </div>
+	                          <div className="min-h-0 flex-1 overflow-y-auto">
+                                {showTaskPickerEntry ? (
+                                  <button
+                                    type="button"
+                                    onMouseDown={(e) => e.preventDefault()}
+                                    onClick={openTaskPicker}
+                                    className="flex w-full items-center gap-3 px-3 py-3 text-left hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] transition-colors"
+                                  >
+                                    <div className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-[hsl(var(--chat-accent-soft,27_40%_94%))] text-[hsl(var(--chat-accent,27_55%_63%))]">
+                                      <FileText className="h-4 w-4" />
+                                    </div>
+                                    <div className="min-w-0 flex-1">
+                                      <div className="flex items-center justify-between gap-2">
+                                        <div className="truncate text-sm font-semibold text-foreground">Tasks</div>
+                                        <div className="text-[11px] text-[hsl(var(--chat-muted,30_10%_55%))]">
+                                          {runtimePinnedTaskIds.length > 0 ? `${runtimePinnedTaskIds.length} pinned` : taskPickerMonthLabel}
+                                        </div>
+                                      </div>
+                                      <div className="mt-0.5 truncate text-xs text-[hsl(var(--chat-muted,30_10%_55%))]/75">
+                                        Browse and multi-select {taskPickerTransport} tasks from {taskPickerMonthLabel}.
+                                      </div>
+                                    </div>
+                                  </button>
+                                ) : null}
+	                            {toolsDrawerSuggestions.length === 0 && !showTaskPickerEntry ? (
+	                              <div className="px-3 py-6 text-sm text-[hsl(var(--chat-muted,30_10%_55%))]">No matching tools.</div>
+	                            ) : (
+	                              toolsDrawerSuggestions.map((suggestion: { key: string; label: string; command: string; description?: string; icon?: ReactNode; onSelect: () => void }) => (
+	                                <button
+	                                  key={suggestion.key}
+	                                  type="button"
+	                                  onMouseDown={(e) => e.preventDefault()}
+	                                  onClick={() => {
+	                                    suggestion.onSelect();
+	                                    closeToolsDrawer();
+	                                  }}
+	                                  className="flex w-full items-center gap-3 px-3 py-3 text-left hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] transition-colors"
+	                                >
+	                                  <div className="flex-shrink-0">{suggestion.icon}</div>
+	                                  <div className="min-w-0 flex-1">
+	                                    <div className="flex items-center justify-between gap-2">
+	                                      <div className="truncate text-sm font-semibold text-foreground">{suggestion.label}</div>
+	                                      <div className="font-mono text-[11px] text-[hsl(var(--chat-muted,30_10%_55%))]">{suggestion.command}</div>
+	                                    </div>
+	                                    {suggestion.description ? (
+	                                      <div className="mt-0.5 truncate text-xs text-[hsl(var(--chat-muted,30_10%_55%))]/75">{suggestion.description}</div>
+	                                    ) : null}
+	                                  </div>
+	                                </button>
+	                              ))
+	                            )}
+	                          </div>
+                          </>
+                        )}
 	                  </div>
 	                </>,
 	                document.body
@@ -1551,11 +2108,10 @@ function ChatInputArea({
 	                type="button"
 	                onClick={() => {
 	                  if (toolsDrawerOpen) {
-	                    setToolsDrawerOpen(false);
+	                    closeToolsDrawer();
 	                    return;
 	                  }
-	                  setToolsDrawerQuery('');
-	                  setToolsDrawerOpen(true);
+	                  openToolsDrawer();
 	                }}
 	                className="inline-flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] text-[hsl(var(--chat-muted,30_10%_55%))] hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] hover:text-foreground transition-colors"
 	                aria-label="Open tools"
@@ -1624,31 +2180,6 @@ function ChatInputArea({
                 <Timer className="h-4 w-4" />
               </button>
             </HoverTooltip>
-            {voiceControl?.visible ? (
-              <HoverTooltip
-                content={voiceControl.helperText || voiceControl.title}
-                align="end"
-                bubbleClassName="max-w-none whitespace-nowrap"
-              >
-                <button
-                  type="button"
-                  onClick={voiceControl.onToggle}
-                  disabled={!voiceControl.actionable || voiceControl.busy}
-                  aria-pressed={voiceControl.active}
-                  aria-label={voiceControl.title}
-                  className={cn(
-                    'inline-flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-xl border transition-all',
-                    voiceControl.active
-                      ? 'border-[hsl(var(--chat-accent,27_55%_63%))] bg-[hsl(var(--chat-accent,27_55%_63%))] text-white shadow-[var(--chat-shadow-sm)]'
-                      : voiceControl.actionable
-                        ? 'border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] text-[hsl(var(--chat-accent,27_55%_63%))] hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))]'
-                        : 'border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] text-[hsl(var(--chat-muted,30_10%_55%))]/60'
-                  )}
-                >
-                  <VoiceModeGlyph active={voiceControl.active} busy={voiceControl.busy} />
-                </button>
-              </HoverTooltip>
-            ) : null}
             <button
               type="button"
               onClick={handleSend}
@@ -1703,7 +2234,7 @@ function ChatInputArea({
                 animate={{ opacity: 1 }}
                 exit={{ opacity: 0 }}
                 className="fixed inset-0 z-[1000] bg-black/20"
-                onClick={() => setToolsDrawerOpen(false)}
+                onClick={closeToolsDrawer}
               />
               <motion.div
                 key="tools-drawer"
@@ -1714,88 +2245,139 @@ function ChatInputArea({
                 className="fixed inset-x-0 bottom-0 z-[1010] flex h-[min(52svh,460px)] flex-col overflow-hidden rounded-t-3xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] shadow-[var(--chat-shadow-lg)] pb-[calc(env(safe-area-inset-bottom)+12px)]"
               >
                 <div className="px-4 pt-3 pb-2 border-b border-[hsl(var(--chat-border,30_15%_90%))]">
-                  <div className="flex items-center justify-between">
-                    <div>
-                      <div className="text-sm font-bold text-foreground">Tools</div>
-                      <div className="text-xs text-[hsl(var(--chat-muted,30_10%_55%))]/70">Type to filter, tap to insert. Attach bank statements with photos/files.</div>
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      {toolsDrawerPanel === 'tasks' ? (
+                        <>
+                          <div className="flex items-center gap-2 text-sm font-bold text-foreground">
+                            <button
+                              type="button"
+                              onClick={() => setToolsDrawerPanel('root')}
+                              className="inline-flex h-8 w-8 items-center justify-center rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))]"
+                              aria-label="Back to tools"
+                            >
+                              <ChevronLeft className="h-4 w-4" />
+                            </button>
+                            <span>Tasks</span>
+                          </div>
+                          <div className="text-xs text-[hsl(var(--chat-muted,30_10%_55%))]/70">
+                            Browse {taskPickerTransport} tasks from {taskPickerMonthLabel} and pin them into chat.
+                          </div>
+                        </>
+                      ) : (
+                        <>
+                          <div className="text-sm font-bold text-foreground">Tools</div>
+                          <div className="text-xs text-[hsl(var(--chat-muted,30_10%_55%))]/70">Type to filter, tap to insert. Attach bank statements with photos/files.</div>
+                        </>
+                      )}
                     </div>
                     <button
                       type="button"
-                      onClick={() => setToolsDrawerOpen(false)}
+                      onClick={closeToolsDrawer}
                       className="inline-flex h-9 w-9 items-center justify-center rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))]"
                       aria-label="Close tools"
                     >
                       <X className="h-4 w-4" />
                     </button>
                   </div>
+                  {toolsDrawerPanel === 'tasks' ? null : (
                     <input
                       ref={toolsSearchRef}
                       value={toolsDrawerQuery}
                       onChange={(e) => setToolsDrawerQuery(e.target.value)}
-                      placeholder="Search tools (e.g. developer, notion, accounting, radar, experiment, lead)"
+	                      placeholder="Search tools or context (e.g. task, developer, google, notion, accounting)"
                       className="mt-3 w-full rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-bg,30_25%_98%))] px-3 py-2 text-[16px] outline-none"
                     />
-                  </div>
-                <div className="px-4 pb-2 border-b border-[hsl(var(--chat-border,30_15%_90%))]">
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => openStatementPicker('camera')}
-                      disabled={!canAttachStatement || !cameraCaptureEnabled}
-                      className="flex-1 rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-accent-soft,27_40%_94%))] px-3 py-2 text-[12px] font-semibold text-foreground disabled:cursor-not-allowed disabled:text-[hsl(var(--chat-muted,30_10%_55%))]/70"
-                      title="Camera/Screenshot currently unavailable"
-                    >
-                      Camera
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => openStatementPicker('photos')}
-                      disabled={!canAttachStatement}
-                      className="flex-1 rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-accent-soft,27_40%_94%))] px-3 py-2 text-[12px] font-semibold text-foreground disabled:cursor-not-allowed disabled:text-[hsl(var(--chat-muted,30_10%_55%))]/70"
-                      title={onAttachBankStatement ? "Select statement photo" : "Bank statement intake available in Finance workspace"}
-                    >
-                      Photos
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => openStatementPicker('files')}
-                      disabled={!canAttachStatement}
-                      className="flex-1 rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-accent-soft,27_40%_94%))] px-3 py-2 text-[12px] font-semibold text-foreground disabled:cursor-not-allowed disabled:text-[hsl(var(--chat-muted,30_10%_55%))]/70"
-                      title={onAttachBankStatement ? "Select statement PDF" : "Bank statement intake available in Finance workspace"}
-                    >
-                      {bankStatementUploadBusy ? 'Processing...' : 'Files'}
-                    </button>
-                  </div>
-                </div>
-
-                <div className="min-h-0 flex-1 overflow-y-auto">
-                  {toolsDrawerSuggestions.length === 0 ? (
-                    <div className="px-4 py-6 text-sm text-[hsl(var(--chat-muted,30_10%_55%))]">No matching tools.</div>
-                  ) : (
-                    toolsDrawerSuggestions.map((suggestion: { key: string; label: string; command: string; description?: string; icon?: ReactNode; onSelect: () => void }) => (
-                      <button
-                        key={suggestion.key}
-                        type="button"
-                        onClick={() => {
-                          suggestion.onSelect();
-                          setToolsDrawerOpen(false);
-                        }}
-                        className="flex w-full items-center gap-3 px-4 py-3 text-left hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] transition-colors"
-                      >
-                        <div className="flex-shrink-0">{suggestion.icon}</div>
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center justify-between gap-2">
-                            <div className="truncate text-sm font-semibold text-foreground">{suggestion.label}</div>
-                            <div className="font-mono text-[11px] text-[hsl(var(--chat-muted,30_10%_55%))]">{suggestion.command}</div>
-                          </div>
-                          {suggestion.description ? (
-                            <div className="mt-0.5 truncate text-xs text-[hsl(var(--chat-muted,30_10%_55%))]/75">{suggestion.description}</div>
-                          ) : null}
-                        </div>
-                      </button>
-                    ))
                   )}
-                </div>
+                  </div>
+                {toolsDrawerPanel === 'tasks' ? (
+                  taskPickerBody
+                ) : (
+                  <>
+                    <div className="px-4 pb-2 border-b border-[hsl(var(--chat-border,30_15%_90%))]">
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => openStatementPicker('camera')}
+                          disabled={!canAttachStatement || !cameraCaptureEnabled}
+                          className="flex-1 rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-accent-soft,27_40%_94%))] px-3 py-2 text-[12px] font-semibold text-foreground disabled:cursor-not-allowed disabled:text-[hsl(var(--chat-muted,30_10%_55%))]/70"
+                          title="Camera/Screenshot currently unavailable"
+                        >
+                          Camera
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openStatementPicker('photos')}
+                          disabled={!canAttachStatement}
+                          className="flex-1 rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-accent-soft,27_40%_94%))] px-3 py-2 text-[12px] font-semibold text-foreground disabled:cursor-not-allowed disabled:text-[hsl(var(--chat-muted,30_10%_55%))]/70"
+                          title={onAttachBankStatement ? "Select statement photo" : "Bank statement intake available in Finance workspace"}
+                        >
+                          Photos
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openStatementPicker('files')}
+                          disabled={!canAttachStatement}
+                          className="flex-1 rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-accent-soft,27_40%_94%))] px-3 py-2 text-[12px] font-semibold text-foreground disabled:cursor-not-allowed disabled:text-[hsl(var(--chat-muted,30_10%_55%))]/70"
+                          title={onAttachBankStatement ? "Select statement PDF" : "Bank statement intake available in Finance workspace"}
+                        >
+                          {bankStatementUploadBusy ? 'Processing...' : 'Files'}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="min-h-0 flex-1 overflow-y-auto">
+                      {showTaskPickerEntry ? (
+                        <button
+                          type="button"
+                          onClick={openTaskPicker}
+                          className="flex w-full items-center gap-3 px-4 py-3 text-left hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] transition-colors"
+                        >
+                          <div className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-[hsl(var(--chat-accent-soft,27_40%_94%))] text-[hsl(var(--chat-accent,27_55%_63%))]">
+                            <FileText className="h-4 w-4" />
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="truncate text-sm font-semibold text-foreground">Tasks</div>
+                              <div className="text-[11px] text-[hsl(var(--chat-muted,30_10%_55%))]">
+                                {runtimePinnedTaskIds.length > 0 ? `${runtimePinnedTaskIds.length} pinned` : taskPickerMonthLabel}
+                              </div>
+                            </div>
+                            <div className="mt-0.5 truncate text-xs text-[hsl(var(--chat-muted,30_10%_55%))]/75">
+                              Browse and multi-select {taskPickerTransport} tasks from {taskPickerMonthLabel}.
+                            </div>
+                          </div>
+                        </button>
+                      ) : null}
+                      {toolsDrawerSuggestions.length === 0 && !showTaskPickerEntry ? (
+                        <div className="px-4 py-6 text-sm text-[hsl(var(--chat-muted,30_10%_55%))]">No matching tools.</div>
+                      ) : (
+                        toolsDrawerSuggestions.map((suggestion: { key: string; label: string; command: string; description?: string; icon?: ReactNode; onSelect: () => void }) => (
+                          <button
+                            key={suggestion.key}
+                            type="button"
+                            onClick={() => {
+                              suggestion.onSelect();
+                              closeToolsDrawer();
+                            }}
+                            className="flex w-full items-center gap-3 px-4 py-3 text-left hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] transition-colors"
+                          >
+                            <div className="flex-shrink-0">{suggestion.icon}</div>
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="truncate text-sm font-semibold text-foreground">{suggestion.label}</div>
+                                <div className="font-mono text-[11px] text-[hsl(var(--chat-muted,30_10%_55%))]">{suggestion.command}</div>
+                              </div>
+                              {suggestion.description ? (
+                                <div className="mt-0.5 truncate text-xs text-[hsl(var(--chat-muted,30_10%_55%))]/75">{suggestion.description}</div>
+                              ) : null}
+                            </div>
+                          </button>
+                        ))
+                      )}
+                    </div>
+                  </>
+                )}
               </motion.div>
             </>
           ) : null}
@@ -1812,6 +2394,7 @@ export interface ContextStudioProps {
     title: string;
     subtitle?: string;
     leftControls?: React.ReactNode;
+    centerControls?: React.ReactNode;
     rightControls?: React.ReactNode;
     trailingControls?: React.ReactNode;
     showPanelToggle?: boolean;
@@ -1928,6 +2511,11 @@ export function ContextStudio({
   const voiceAutoStartAttemptedRef = useRef(false);
   const voiceArtifactHashesRef = useRef<Record<string, string>>({});
   const voiceSessionIdRef = useRef('');
+  const voiceConversationActiveRef = useRef(false);
+  const inlineCardsContainerRef = useRef<HTMLDivElement | null>(null);
+  const tutorSurfaceContainerRef = useRef<HTMLDivElement | null>(null);
+  const setupTutorContextSyncTimeoutRef = useRef<number | null>(null);
+  const setupTutorContextSyncSignatureRef = useRef('');
   const [voiceAgentState, setVoiceAgentState] = useState<VoiceSessionState>(EMPTY_VOICE_SESSION_STATE);
   const [voiceConfirming, setVoiceConfirming] = useState(false);
 
@@ -1965,6 +2553,7 @@ export function ContextStudio({
   const userInitials = useMemo(() => initialsFromUser(user), [user]);
   const developerWorkerAttached = runtimePinnedItems.some((item) => item.id === DEV_WORKER_PIN_ID);
   const publishBusinessProfileId = String(chat.sessionMetadata?.businessProfileId || activeProfile?.id || '').trim();
+  useTutorCompletion(publishBusinessProfileId || null);
   const {
     data: aiAccessData,
     loading: aiAccessLoading,
@@ -2017,8 +2606,31 @@ export function ContextStudio({
     clientPlatform !== 'mobile' &&
     Boolean(publishBusinessProfileId) &&
     (voiceModeConfigured || voiceModeAccessPending);
-  const voiceModeDesktopOnly = clientPlatform !== 'desktop';
   const voiceModePreview = Boolean(voiceModeFeature?.is_preview);
+  const [tutorModeEnabled, setTutorModeEnabled] = useState<boolean>(() =>
+    readTutorModePreference(publishBusinessProfileId || null),
+  );
+
+  useEffect(() => {
+    setTutorModeEnabled(readTutorModePreference(publishBusinessProfileId || null));
+  }, [publishBusinessProfileId]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const handleTutorModePreferenceChange = (event: Event) => {
+      const detail = (event as CustomEvent<{ businessProfileId?: string; enabled?: boolean }>).detail;
+      const changedProfileId = String(detail?.businessProfileId || '').trim();
+      const activeBusinessProfileId = String(publishBusinessProfileId || '').trim();
+      if (!activeBusinessProfileId || (changedProfileId && changedProfileId !== activeBusinessProfileId)) {
+        return;
+      }
+      setTutorModeEnabled(readTutorModePreference(activeBusinessProfileId));
+    };
+    window.addEventListener(TUTOR_MODE_PREFERENCE_EVENT, handleTutorModePreferenceChange as EventListener);
+    return () => {
+      window.removeEventListener(TUTOR_MODE_PREFERENCE_EVENT, handleTutorModePreferenceChange as EventListener);
+    };
+  }, [publishBusinessProfileId]);
   const artifactDownloadActions = useMemo<ArtifactDownloadActions>(() => {
     const docx = getAiFeatureControlState('artifact_download_docx');
     const pdf = getAiFeatureControlState('artifact_download_pdf');
@@ -2041,8 +2653,9 @@ export function ContextStudio({
     () => ({
       ...chat.sessionMetadata,
       platformModelMode,
+      tutorModeEnabled,
     }),
-    [chat.sessionMetadata, platformModelMode]
+    [chat.sessionMetadata, platformModelMode, tutorModeEnabled]
   );
   const buildSessionContext = useCallback(
     (): { topicId: string; metadata: Record<string, any> } => ({
@@ -2073,6 +2686,8 @@ export function ContextStudio({
     const actions: ArtifactPublishAction[] = [];
     const notion = getAiFeatureControlState('artifact_publish_notion');
     const email = getAiFeatureControlState('artifact_publish_email');
+    const googleDocs = getAiFeatureControlState('artifact_publish_google_docs');
+    const googleSheets = getAiFeatureControlState('artifact_publish_google_sheets');
 
     if (notion.visible) {
       actions.push({
@@ -2096,6 +2711,30 @@ export function ContextStudio({
       });
     }
 
+    if (googleDocs.visible) {
+      actions.push({
+        id: 'google_docs',
+        label: 'Export to Google Docs',
+        description: 'Create a Google Doc from this artifact',
+        enabled: googleDocs.enabled,
+        preview: googleDocs.preview,
+        disabledReason: googleDocs.disabledReason,
+        supportsArtifact: artifactSupportsGoogleDocsExport,
+      });
+    }
+
+    if (googleSheets.visible) {
+      actions.push({
+        id: 'google_sheets',
+        label: 'Export to Google Sheets',
+        description: 'Create a Google Sheet from spreadsheet artifacts',
+        enabled: googleSheets.enabled,
+        preview: googleSheets.preview,
+        disabledReason: googleSheets.disabledReason,
+        supportsArtifact: artifactSupportsGoogleSheetsExport,
+      });
+    }
+
     if (onPinArtifactToContext) {
       actions.push({
         id: 'context',
@@ -2114,6 +2753,16 @@ export function ContextStudio({
       renderSnapshot?: ArtifactRenderSnapshot
     ): Promise<boolean> => {
       try {
+        const extractFailureDetail = (input: any): string => {
+          return String(
+            input?.response?.data?.detail ||
+            input?.response?.data?.error ||
+            input?.error ||
+            input?.message ||
+            ''
+          ).trim();
+        };
+
         if (actionId === 'context') {
           if (!onPinArtifactToContext) return false;
           onPinArtifactToContext(artifact);
@@ -2130,16 +2779,67 @@ export function ContextStudio({
           return false;
         }
 
-        if (actionId === 'notion') {
-          const extractFailureDetail = (input: any): string => {
-            return String(
-              input?.response?.data?.detail ||
-              input?.error ||
-              input?.message ||
-              ''
-            ).trim();
-          };
+        const startGoogleWorkspaceOAuth = async (reason?: string): Promise<boolean> => {
+          const approved = await confirm({
+            title: 'Connect Google Workspace',
+            message:
+              reason ||
+              'This action needs Google Workspace access to Gmail, Calendar, Sheets, and Docs. Continue to Google OAuth?',
+            confirmText: 'Continue',
+            cancelText: 'Cancel',
+          });
+          if (!approved) return false;
 
+          const currentPath =
+            typeof window === 'undefined'
+              ? `${location.pathname}${location.search}${location.hash}`
+              : `${window.location.pathname}${window.location.search}${window.location.hash}`;
+          storeReturnTo(currentPath);
+
+          const response = await connectIntegrationViaCapability({
+            provider: 'google_workspace',
+            businessProfileId: publishBusinessProfileId,
+            opsDomain: voiceOpsDomain,
+          });
+          const authUrl = String(response.authUrl || '').trim();
+          if (!authUrl) {
+            throw new Error('No Google Workspace OAuth URL was returned.');
+          }
+
+          if (typeof window === 'undefined') return false;
+          const popup = window.open(authUrl, '_blank', 'popup=yes,width=720,height=840');
+          if (!popup) {
+            window.location.assign(authUrl);
+            return false;
+          }
+          addToast('Continue Google Workspace OAuth in the new window.', 'info');
+          return false;
+        };
+
+        const ensureGoogleWorkspaceReady = async (): Promise<boolean> => {
+          const status = await googleWorkspaceApi.status(publishBusinessProfileId);
+          if (status.connected && (status.missing_scopes || []).length === 0) {
+            return true;
+          }
+
+          const missingScopes = Array.isArray(status.missing_scopes) ? status.missing_scopes : [];
+          if (missingScopes.length > 0) {
+            return startGoogleWorkspaceOAuth(
+              'Google Workspace is connected but missing one or more required scopes. Reconnect to grant Gmail, Calendar, Sheets, and Docs access.'
+            );
+          }
+          return startGoogleWorkspaceOAuth(
+            'Connect Google Workspace to let chat read Gmail, schedule Calendar events, and export artifacts to Docs and Sheets.'
+          );
+        };
+
+        const openPublishedGoogleUrl = (url?: string | null) => {
+          const targetUrl = String(url || '').trim();
+          if (!targetUrl || typeof window === 'undefined') return;
+          window.open(targetUrl, '_blank', 'noopener,noreferrer');
+        };
+
+        if (actionId === 'notion') {
           const isDestinationIssue = (message: string): boolean =>
             /no default notion destination configured/i.test(message) ||
             /object_not_found/i.test(message) ||
@@ -2314,6 +3014,57 @@ export function ContextStudio({
           return true;
         }
 
+        if (actionId === 'google_docs') {
+          const ready = await ensureGoogleWorkspaceReady();
+          if (!ready) return false;
+
+          const res = await googleWorkspaceApi.publishDoc({
+            business_profile_id: publishBusinessProfileId,
+            domain: publishDomain,
+            artifact_title: artifact.title,
+            artifact_type: artifact.type,
+            artifact_content: artifact.content,
+            artifact_rendered_html: renderSnapshot?.html,
+            artifact_rendered_text: renderSnapshot?.text,
+          });
+          if (!res?.success) {
+            throw new Error(extractFailureDetail(res) || 'Unable to export artifact to Google Docs');
+          }
+          openPublishedGoogleUrl(res.url);
+          addToast('Artifact exported to Google Docs', 'success');
+          return true;
+        }
+
+        if (actionId === 'google_sheets') {
+          if (artifact.type !== GRID_ARTIFACT_MIME) {
+            await alert({
+              title: 'Spreadsheet required',
+              message: 'Google Sheets export only works for spreadsheet artifacts.',
+              confirmText: 'OK',
+            });
+            return false;
+          }
+
+          const ready = await ensureGoogleWorkspaceReady();
+          if (!ready) return false;
+
+          const res = await googleWorkspaceApi.publishSheet({
+            business_profile_id: publishBusinessProfileId,
+            domain: publishDomain,
+            artifact_title: artifact.title,
+            artifact_type: artifact.type,
+            artifact_content: artifact.content,
+            artifact_rendered_html: renderSnapshot?.html,
+            artifact_rendered_text: renderSnapshot?.text,
+          });
+          if (!res?.success) {
+            throw new Error(extractFailureDetail(res) || 'Unable to export artifact to Google Sheets');
+          }
+          openPublishedGoogleUrl(res.url);
+          addToast('Artifact exported to Google Sheets', 'success');
+          return true;
+        }
+
         return false;
       } catch (err: any) {
         const detail = String(err?.response?.data?.detail || err?.message || 'Publish failed').trim();
@@ -2330,11 +3081,15 @@ export function ContextStudio({
       addToast,
       alert,
       confirm,
+      location.hash,
+      location.pathname,
+      location.search,
       onPinArtifactToContext,
       prompt,
       selectDialog,
       publishBusinessProfileId,
       publishDomain,
+      voiceOpsDomain,
     ]
   );
   const toolTags = useMemo(() => {
@@ -2468,7 +3223,7 @@ export function ContextStudio({
   }, [clientPlatform, executionTarget, localModeAllowed, permissionProfile, workspacePath]);
 
   const buildToolPin = useCallback(
-    (tool: 'notion' | 'github' | 'linear' | 'accounting'): { pinnedItem: ContextStudioPinnedItem; attachment: ChatAttachment } => {
+    (tool: ContextStudioPinnedTool): { pinnedItem: ContextStudioPinnedItem; attachment: ChatAttachment } => {
       const label =
         tool === 'notion'
           ? 'Notion'
@@ -2476,6 +3231,8 @@ export function ContextStudio({
           ? 'GitHub'
           : tool === 'linear'
           ? 'Linear'
+          : tool === 'google_workspace'
+          ? 'Google Workspace'
           : 'Accounting';
       const pinId = `${TOOL_PIN_PREFIX}${tool}`;
       const payload = {
@@ -2504,7 +3261,7 @@ export function ContextStudio({
   );
 
   const ensureToolPinned = useCallback(
-    (tool: 'notion' | 'github' | 'linear' | 'accounting') => {
+    (tool: ContextStudioPinnedTool) => {
       const pin = buildToolPin(tool);
       setRuntimePinnedItems((prev) => [pin.pinnedItem, ...prev.filter((item) => item.id !== pin.pinnedItem.id)]);
       setRuntimePinnedAttachments((prev) => [
@@ -2516,15 +3273,47 @@ export function ContextStudio({
     [buildToolPin]
   );
 
+  const replaceRuntimeTaskPins = useCallback((tasks: Task[]) => {
+    const selectedPins = tasks.map((task) => {
+      const contextTask = buildRuntimeTaskAttachment(task);
+      return {
+        pinnedItem: {
+          id: contextTask.id,
+          title: contextTask.summary,
+          subtitle: `${contextTask.status || 'unknown'}${contextTask.type ? ` · ${contextTask.type}` : ''}`,
+          json: contextTask,
+        } satisfies ContextStudioPinnedItem,
+        attachment: {
+          id: contextTask.id,
+          type: 'task' as const,
+          name: contextTask.summary,
+          content: JSON.stringify(contextTask),
+          metadata: {
+            status: contextTask.status,
+            taskType: contextTask.type,
+          },
+        } satisfies ChatAttachment,
+      };
+    });
+
+    setRuntimePinnedItems((prev) => [
+      ...selectedPins.map((pin) => pin.pinnedItem),
+      ...prev.filter((item) => !isContextTaskAttachment(item.json)),
+    ]);
+    setRuntimePinnedAttachments((prev) => [
+      ...selectedPins.map((pin) => pin.attachment),
+      ...prev.filter((attachment) => attachment.type !== 'task'),
+    ]);
+  }, []);
+
   // Keep tool behavior consistent with Developer Worker: if the user types a tool mention
   // into the composer, pin that tool to the attached context tray immediately.
   useEffect(() => {
     const tagsRaw = (chat.sessionMetadata as any)?.toolsIntended;
     const allowed = new Set(
       (Array.isArray(tagsRaw) ? tagsRaw : [])
-        .map((t: any) => String(t || '').trim().toLowerCase())
+        .map((t: any) => normalizeSoftToolTag(t))
         .filter(Boolean)
-        .map((t: string) => (t === 'xero' ? 'accounting' : t))
     );
     if (!allowed.size) return;
 
@@ -2543,10 +3332,7 @@ export function ContextStudio({
     for (const soft of SOFT_TOOL_COMMANDS) {
       if (!allowed.has(soft.tag)) continue;
       if (!normalized.includes(soft.command)) continue;
-      if (soft.tag === 'notion') ensureToolPinned('notion');
-      if (soft.tag === 'github') ensureToolPinned('github');
-      if (soft.tag === 'linear') ensureToolPinned('linear');
-      if (soft.tag === 'accounting') ensureToolPinned('accounting');
+      ensureToolPinned(soft.tag);
     }
   }, [buildDeveloperWorkerPin, chat.sessionMetadata, ensureToolPinned, input]);
 
@@ -2571,6 +3357,14 @@ export function ContextStudio({
         setRuntimePinnedAttachments((prev) => prev.filter((att) => att.id !== id));
         return;
       }
+      if (
+        runtimePinnedItems.some((item) => item.id === id && isContextTaskAttachment(item.json)) ||
+        runtimePinnedAttachments.some((attachment) => attachment.type === 'task' && attachment.id === id)
+      ) {
+        setRuntimePinnedItems((prev) => prev.filter((item) => item.id !== id));
+        setRuntimePinnedAttachments((prev) => prev.filter((attachment) => attachment.id !== id));
+        return;
+      }
       if (id.startsWith(TOOL_PIN_PREFIX) || id.startsWith('artifact-email:')) {
         setRuntimePinnedItems((prev) => prev.filter((item) => item.id !== id));
         setRuntimePinnedAttachments((prev) => prev.filter((att) => att.id !== id));
@@ -2578,7 +3372,7 @@ export function ContextStudio({
       }
       pinnedContext?.onRemoveItem?.(id);
     },
-    [pinnedContext?.onRemoveItem]
+    [pinnedContext?.onRemoveItem, runtimePinnedAttachments, runtimePinnedItems]
   );
 
   const handleClearPinnedItems = useCallback(() => {
@@ -2805,6 +3599,10 @@ export function ContextStudio({
       sourceMessageId?: string,
       options?: { autoOpen?: boolean; artifactIdOverride?: string }
     ) => {
+      if (isInlineWidgetArtifactPayload(payload)) {
+        return;
+      }
+
       const id = options?.artifactIdOverride || makeArtifactId(scopeKey, payload);
       // IMPORTANT: Don't depend on `artifacts` array identity here. If this callback
       // changes on every artifact upsert, it can cascade into useAgentChat callback
@@ -2863,6 +3661,7 @@ export function ContextStudio({
         sourceMessageId,
       };
       upsertArtifact(scopeKey, artifact);
+      if (publishBusinessProfileId) reportFirstArtifactGenerated(publishBusinessProfileId);
 
       const autoOpen = options?.autoOpen ?? !isMobilePlatform;
       if (autoOpen) {
@@ -3196,9 +3995,8 @@ export function ContextStudio({
       const extraPinnedAttachments: ChatAttachment[] = [];
       const allowedSoftTags = new Set(
         toolTags
-          .map((t) => String(t || '').trim().toLowerCase())
+          .map(normalizeSoftToolTag)
           .filter(Boolean)
-          .map((t) => (t === 'xero' ? 'accounting' : t))
       );
 
       if (normalized.some((t) => DEV_WORKER_MENTION_ALIASES.includes(t))) {
@@ -3219,6 +4017,12 @@ export function ContextStudio({
       }
       if (allowedSoftTags.has('accounting') && normalized.includes('@accounting')) {
         extraPinnedAttachments.push(ensureToolPinned('accounting').attachment);
+      }
+      if (
+        allowedSoftTags.has('google_workspace') &&
+        normalized.some((token) => ['@google', '@gmail', '@calendar', '@sheets', '@docs'].includes(token))
+      ) {
+        extraPinnedAttachments.push(ensureToolPinned('google_workspace').attachment);
       }
 
       const allowed = new Set(chat.availableTools || []);
@@ -3249,7 +4053,7 @@ export function ContextStudio({
         .replace(
           // Note: do NOT strip @notion here. The shared chat hook intercepts it
           // to run the Notion propose/confirm/execute workflow.
-          /@radar|@demand-radar|@growth_radar|@experiment|@market-sim|@market-simulation|@growth_experiment|@lead-apply|@apply-lead|@apply_lead|@lead|@github|@linear|@accounting|@developer|@dev|@developer-worker|@dev-worker|@developer_worker/gi,
+          /@radar|@demand-radar|@growth_radar|@experiment|@market-sim|@market-simulation|@growth_experiment|@lead-apply|@apply-lead|@apply_lead|@lead|@github|@linear|@accounting|@google|@gmail|@calendar|@sheets|@docs|@developer|@dev|@developer-worker|@dev-worker|@developer_worker/gi,
           ''
         )
         .replace(/\s{2,}/g, ' ')
@@ -3284,8 +4088,11 @@ export function ContextStudio({
     async (rawPrompt: string) => {
       const promptText = String(rawPrompt || '').trim();
       if (!promptText) return;
+      if (publishBusinessProfileId) reportChatMessageSent(publishBusinessProfileId);
 
-      const activeVoiceSessionId = String(resolvedVoiceSessionId || '').trim();
+      const activeVoiceSessionId = voiceConversationActiveRef.current
+        ? String(voiceSessionIdRef.current || '').trim()
+        : '';
       if (activeVoiceSessionId) {
         if (!businessProfileId) {
           throw new Error('Voice Mode requires an active business profile.');
@@ -3317,7 +4124,6 @@ export function ContextStudio({
       chat,
       createSession,
       processMentionsAndTools,
-      scopeKey,
       sendMessage,
       session,
     ]
@@ -3408,8 +4214,20 @@ export function ContextStudio({
     [getArtifactsForScope, scopeKey, upsertArtifact]
   );
 
+  const activeTutorTargets = useMemo<Array<Record<string, any>> | undefined>(() => {
+    const threadType = String(chat.sessionMetadata?.threadType || '').trim()
+    if (threadType === 'setup_thread') {
+      return SETUP_TUTOR_TARGETS as unknown as Array<Record<string, any>>
+    }
+    if (!isTutorEligibleThreadType(threadType)) {
+      return undefined
+    }
+    return buildWorkspaceTutorTargets(emptyStatePrompts) as unknown as Array<Record<string, any>>
+  }, [chat.sessionMetadata?.threadType, emptyStatePrompts])
+
   const {
     sessionId: voiceSessionId,
+    sessionMode: voiceSessionMode,
     phase: voiceHookPhase,
     active: voiceActive,
     busy: voiceBusy,
@@ -3417,18 +4235,20 @@ export function ContextStudio({
     title: voiceButtonTitle,
     actionable: voiceActionable,
     toggle: toggleVoiceMode,
+    startPassiveTutor: startPassiveTutorMode,
     stop: stopVoiceMode,
   } = useDesktopVoiceMode({
     visible: voiceModeVisible,
     configured: voiceModeConfigured,
     accessPending: voiceModeAccessPending,
-    desktopOnly: voiceModeDesktopOnly,
     preview: voiceModePreview,
     businessProfileId: publishBusinessProfileId || null,
     opsDomain: voiceOpsDomain,
     taskId: voiceTaskId || null,
     contextId: voiceContextId || null,
     threadId: activeChatSessionId || null,
+    sessionMetadata: sessionMetadataWithPlatformMode,
+    tutorTargets: activeTutorTargets,
     addToast,
     onEvent: handleVoiceAgentEvent,
     onSessionStarted: ({ sessionId, threadId, initialState }) => {
@@ -3487,6 +4307,90 @@ export function ContextStudio({
     return '';
   }, [voiceAgentState.sessionId, voiceSessionId]);
 
+  useEffect(() => {
+    return () => {
+      if (setupTutorContextSyncTimeoutRef.current !== null) {
+        window.clearTimeout(setupTutorContextSyncTimeoutRef.current);
+        setupTutorContextSyncTimeoutRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (setupTutorContextSyncTimeoutRef.current !== null) {
+      window.clearTimeout(setupTutorContextSyncTimeoutRef.current);
+      setupTutorContextSyncTimeoutRef.current = null;
+    }
+
+    const normalizedSessionId = String(resolvedVoiceSessionId || '').trim();
+    const normalizedBusinessProfileId = String(publishBusinessProfileId || '').trim();
+    const threadType = String(chat.sessionMetadata?.threadType || '').trim();
+    if (
+      !voiceActive ||
+      !normalizedSessionId ||
+      !normalizedBusinessProfileId ||
+      !isTutorEligibleThreadType(threadType) ||
+      !Array.isArray(activeTutorTargets) ||
+      activeTutorTargets.length === 0
+    ) {
+      if (!normalizedSessionId) {
+        setupTutorContextSyncSignatureRef.current = '';
+      }
+      return;
+    }
+
+    const signature = JSON.stringify({
+      sessionId: normalizedSessionId,
+      businessProfileId: normalizedBusinessProfileId,
+      opsDomain: voiceOpsDomain || null,
+      taskId: voiceTaskId || null,
+      contextId: voiceContextId || null,
+      threadId: activeChatSessionId || null,
+      sessionMetadata: sessionMetadataWithPlatformMode || null,
+      tutorTargets: activeTutorTargets,
+    });
+    if (setupTutorContextSyncSignatureRef.current === signature) {
+      return;
+    }
+
+    setupTutorContextSyncTimeoutRef.current = window.setTimeout(() => {
+      setupTutorContextSyncSignatureRef.current = signature;
+      void updateVoiceSessionContext({
+        sessionId: normalizedSessionId,
+        businessProfileId: normalizedBusinessProfileId,
+        opsDomain: voiceOpsDomain,
+        taskId: voiceTaskId || null,
+        contextId: voiceContextId || null,
+        threadId: activeChatSessionId || null,
+        sessionMetadata: sessionMetadataWithPlatformMode,
+        tutorTargets: activeTutorTargets,
+      }).catch((error) => {
+        if (setupTutorContextSyncSignatureRef.current === signature) {
+          setupTutorContextSyncSignatureRef.current = '';
+        }
+        console.warn('[ContextStudio] setup tutor context sync failed', error);
+      });
+      setupTutorContextSyncTimeoutRef.current = null;
+    }, 250);
+
+    return () => {
+      if (setupTutorContextSyncTimeoutRef.current !== null) {
+        window.clearTimeout(setupTutorContextSyncTimeoutRef.current);
+        setupTutorContextSyncTimeoutRef.current = null;
+      }
+    };
+  }, [
+    activeChatSessionId,
+    publishBusinessProfileId,
+    resolvedVoiceSessionId,
+    sessionMetadataWithPlatformMode,
+    activeTutorTargets,
+    voiceActive,
+    voiceContextId,
+    voiceOpsDomain,
+    voiceTaskId,
+  ]);
+
   const effectiveVoicePhase = useMemo<AgentPhase>(() => {
     if (voiceAgentState.phase && voiceAgentState.phase !== 'ended') return voiceAgentState.phase;
     const phase = String(voiceHookPhase || '').trim().toLowerCase();
@@ -3510,7 +4414,7 @@ export function ContextStudio({
     return {
       visible: true,
       actionable: voiceActionable,
-      active: voiceActive,
+      active: voiceSessionMode === 'conversation' && voiceActive,
       busy: voiceBusy,
       preview: voiceModePreview,
       title: voiceButtonTitle,
@@ -3519,23 +4423,84 @@ export function ContextStudio({
         toggleVoiceMode();
       },
     };
-  }, [toggleVoiceMode, voiceActionable, voiceActive, voiceBusy, voiceButtonTitle, voiceHelperText, voiceModePreview, voiceModeVisible]);
+  }, [toggleVoiceMode, voiceActionable, voiceActive, voiceBusy, voiceButtonTitle, voiceHelperText, voiceModePreview, voiceModeVisible, voiceSessionMode]);
+
+  const shouldAutoStartTutorVoice = shouldAutoStartTutorVoiceSession({
+    explicitAutoStartVoice: chat.autoStartVoiceOnMount,
+    threadType: String(chat.sessionMetadata?.threadType || '').trim(),
+    tutorModeEnabled,
+    voiceModeVisible,
+  });
+  const shouldAutoStartConversationVoice = Boolean(chat.autoStartVoiceOnMount);
+  const shouldAutoStartPassiveTutor = shouldAutoStartTutorVoice && !shouldAutoStartConversationVoice;
+  const voiceConversationActive = voiceSessionMode === 'conversation' && Boolean(voiceActive || resolvedVoiceSessionId);
+
+  useEffect(() => {
+    voiceConversationActiveRef.current = voiceConversationActive;
+  }, [voiceConversationActive]);
+
+  const clientTutorDirective = useTutorDirective({
+    enabled: tutorModeEnabled,
+    threadType: chat.sessionMetadata?.threadType,
+    setupChecklist: chat.sessionMetadata?.setupChecklist,
+    businessProfile: activeProfile,
+    targets: activeTutorTargets,
+    voiceTutor: voiceAgentState.tutor,
+  });
+
+  const tutorAvailableTargetIds = useMemo(() => {
+    return (activeTutorTargets ?? []).map((t) => String(t.id || '')).filter(Boolean);
+  }, [activeTutorTargets]);
+
+  const { directive: resolvedTutorDirective, featureKey: tutorFeatureKey } = useTutorPlanner({
+    enabled: tutorModeEnabled,
+    businessProfileId: publishBusinessProfileId || null,
+    route: location.pathname,
+    availableTargetIds: tutorAvailableTargetIds,
+    clientDirective: clientTutorDirective,
+    voiceTutor: voiceAgentState.tutor,
+  });
+
+  const tutorOverlayVisible = Boolean(
+    resolvedTutorDirective?.visible && resolvedTutorDirective?.targetId,
+  );
+
+  const handleTutorDismiss = useCallback(() => {
+    if (tutorFeatureKey && publishBusinessProfileId) {
+      void import('@/lib/tutor/proficiency-events').then(({ reportTutorEvent }) =>
+        reportTutorEvent(publishBusinessProfileId, tutorFeatureKey, 'dismissed'),
+      );
+    }
+  }, [tutorFeatureKey, publishBusinessProfileId]);
+
+  const inlineCardsBlock = inlineCards ? (
+    <div ref={inlineCardsContainerRef} className="relative">
+      {inlineCards}
+    </div>
+  ) : null;
 
   useEffect(() => {
     voiceAutoStartAttemptedRef.current = false;
-  }, [scopeKey, chat.autoStartVoiceOnMount]);
+  }, [scopeKey, chat.autoStartVoiceOnMount, shouldAutoStartTutorVoice, shouldAutoStartPassiveTutor]);
 
   useEffect(() => {
-    if (!chat.autoStartVoiceOnMount) return;
-    if (!voiceModeVisible || !voiceActionable) return;
+    if (!shouldAutoStartTutorVoice) return;
+    if (!voiceModeVisible) return;
     if (voiceBusy || voiceActive) return;
     if (voiceAutoStartAttemptedRef.current) return;
     voiceAutoStartAttemptedRef.current = true;
-    toggleVoiceMode();
+    if (shouldAutoStartConversationVoice) {
+      toggleVoiceMode();
+      return;
+    }
+    void startPassiveTutorMode();
   }, [
     chat.autoStartVoiceOnMount,
+    shouldAutoStartConversationVoice,
+    shouldAutoStartPassiveTutor,
+    shouldAutoStartTutorVoice,
+    startPassiveTutorMode,
     toggleVoiceMode,
-    voiceActionable,
     voiceActive,
     voiceBusy,
     voiceModeVisible,
@@ -3877,9 +4842,9 @@ export function ContextStudio({
   ]);
 
   const renderMessages = useMemo<AgentChatMessage[]>(() => {
-    if (voiceActive || resolvedVoiceSessionId) return canonicalVoiceMessages;
+    if (voiceConversationActive) return canonicalVoiceMessages;
     return messages;
-  }, [canonicalVoiceMessages, messages, resolvedVoiceSessionId, voiceActive]);
+  }, [canonicalVoiceMessages, messages, voiceConversationActive]);
 
   const latestAssistantDisplayIndex = useMemo(() => {
     for (let index = renderMessages.length - 1; index >= 0; index -= 1) {
@@ -3895,7 +4860,7 @@ export function ContextStudio({
     pendingActions.length === 0 &&
     !inlineCards &&
     onboardingPromptCards.length === 0 &&
-    !resolvedVoiceSessionId &&
+    !voiceConversationActive &&
     !chatError &&
     chatInputRequests.length === 0;
   const floatingSuggestedPromptsBlock = (
@@ -3903,6 +4868,7 @@ export function ContextStudio({
       prompts={emptyStatePrompts}
       hasMessages={messages.length > 0}
       onSelectPrompt={handleSuggestedPrompt}
+      resolveTutorTargetId={(prompt) => workspaceTutorPromptTargetId(prompt.key)}
       className="mt-3 px-4 pb-2"
     />
   );
@@ -3917,7 +4883,7 @@ export function ContextStudio({
   /* Chat messages list (shared between split and chat-only) */
   const chatMessages = (
     <div className="min-h-0 flex-1 overflow-y-auto bg-[hsl(var(--chat-bg,30_25%_98%))]">
-      {resolvedVoiceSessionId ? (
+      {voiceConversationActive && resolvedVoiceSessionId ? (
         <div className="px-4 sm:px-5">
           <VoiceLiveShell
             sessionId={resolvedVoiceSessionId}
@@ -4013,7 +4979,7 @@ export function ContextStudio({
           >
             <div
               className={cn(
-                'flex min-w-0 flex-[1_1_auto] items-center',
+                'flex min-w-0 flex-[1_1_0] items-center',
                 workspace.headerDensity === 'dense' ? 'gap-2' : 'gap-3'
               )}
             >
@@ -4060,9 +5026,14 @@ export function ContextStudio({
                 </>
               )}
             </div>
+            {workspace.centerControls ? (
+              <div className="mx-3 flex shrink-0 items-center justify-center">
+                {workspace.centerControls}
+              </div>
+            ) : null}
             <div
               className={cn(
-                'ml-auto flex min-w-0 items-center justify-end overflow-visible',
+                'flex min-w-0 flex-[1_1_0] items-center justify-end overflow-visible',
                 workspace.chromeVariant === 'ops'
                   ? workspace.headerDensity === 'dense'
                     ? 'gap-1.5 flex-wrap'
@@ -4311,17 +5282,18 @@ export function ContextStudio({
               }}
             >
               <Panel id="chat" minSize="22" maxSize="78" className="min-h-0">
-                <div className="flex h-full min-h-0 flex-col">
+                <div ref={tutorSurfaceContainerRef} className="relative flex h-full min-h-0 flex-col">
                   {chatMessages}
-                  {inlineCards}
+                  {inlineCardsBlock}
                   {onboardingPromptCardBlock}
                   {/* ext-app cards now render inline within tool call blocks */}
                   {pendingActionCards}
-                  <div>
+                  <div data-tutor-target-id={WORKSPACE_TUTOR_TARGET_IDS.composer}>
                     <ChatInputArea
                       pinnedItems={mergedPinnedItems}
                       onRemovePinnedItem={handleRemovePinnedItem}
                       onClearPinnedItems={handleClearPinnedItems}
+                      onReplaceRuntimeTaskPins={replaceRuntimeTaskPins}
                       pinnedTrayCollapsed={pinnedTrayCollapsed}
                       onTogglePinnedTray={() => setPinnedTrayCollapsed(!pinnedTrayCollapsed)}
                       input={input}
@@ -4340,6 +5312,10 @@ export function ContextStudio({
                       voiceControl={voiceControl}
                       onAttachBankStatement={chat.transport === 'finance' ? handleAttachBankStatement : undefined}
                       bankStatementUploadBusy={bankStatementUploadBusy}
+                      taskPickerBusinessProfileId={businessProfileId}
+                      taskPickerTransport={chat.transport}
+                      taskPickerMonthKey={chat.sessionMetadata?.monthKey}
+                      taskPickerThreadType={chat.sessionMetadata?.threadType}
                       executionTarget={executionTarget}
                       permissionProfile={permissionProfile}
                       localModeAllowed={localModeAllowed}
@@ -4351,6 +5327,13 @@ export function ContextStudio({
                       onScheduleFlagChange={setScheduleFlag}
                     />
                   </div>
+                  {tutorOverlayVisible ? (
+                    <TutorModeOverlay
+                      tutor={resolvedTutorDirective}
+                      active={tutorOverlayVisible}
+                      onDismiss={handleTutorDismiss}
+                    />
+                  ) : null}
                 </div>
               </Panel>
               <Separator className="group relative h-full w-5 cursor-col-resize touch-none bg-transparent">
@@ -4359,7 +5342,7 @@ export function ContextStudio({
                   <GripVertical className="h-3 w-3" />
                 </div>
               </Separator>
-              <Panel id="artifact" minSize="22" maxSize="78" className="min-h-0">
+              <Panel id="artifact" minSize="22" maxSize="78" className="min-h-0" data-tutor-target-id="workspace.artifact.pane">
                 <ArtifactPane
                   artifact={openArtifactRecord}
                   onClose={closeArtifact}
@@ -4374,14 +5357,16 @@ export function ContextStudio({
               </Panel>
             </Group>
           ) : (
-            <div className="flex h-full min-h-0 flex-col">
+            <div ref={tutorSurfaceContainerRef} className="relative flex h-full min-h-0 flex-col">
               {shouldFloatComposer ? (
                 <div className="flex min-h-0 flex-1 justify-center overflow-y-auto px-4 pt-10 sm:px-6 sm:pt-14">
                   <div className="w-full max-w-3xl">
-                    <ChatInputArea
+                    <div data-tutor-target-id={WORKSPACE_TUTOR_TARGET_IDS.composer}>
+                      <ChatInputArea
                       pinnedItems={mergedPinnedItems}
                       onRemovePinnedItem={handleRemovePinnedItem}
                       onClearPinnedItems={handleClearPinnedItems}
+                      onReplaceRuntimeTaskPins={replaceRuntimeTaskPins}
                       pinnedTrayCollapsed={pinnedTrayCollapsed}
                       onTogglePinnedTray={() => setPinnedTrayCollapsed(!pinnedTrayCollapsed)}
                       input={input}
@@ -4400,6 +5385,10 @@ export function ContextStudio({
                       voiceControl={voiceControl}
                       onAttachBankStatement={chat.transport === 'finance' ? handleAttachBankStatement : undefined}
                       bankStatementUploadBusy={bankStatementUploadBusy}
+                      taskPickerBusinessProfileId={businessProfileId}
+                      taskPickerTransport={chat.transport}
+                      taskPickerMonthKey={chat.sessionMetadata?.monthKey}
+                      taskPickerThreadType={chat.sessionMetadata?.threadType}
                       executionTarget={executionTarget}
                       permissionProfile={permissionProfile}
                       localModeAllowed={localModeAllowed}
@@ -4411,21 +5400,23 @@ export function ContextStudio({
                       scheduleFlag={scheduleFlag}
                       onScheduleFlagChange={setScheduleFlag}
                     />
+                    </div>
                     {floatingSuggestedPromptsBlock}
                   </div>
                 </div>
               ) : (
                 <>
                   {chatMessages}
-                  {inlineCards}
+                  {inlineCardsBlock}
                   {onboardingPromptCardBlock}
                   {/* ext-app cards now render inline within tool call blocks */}
                   {pendingActionCards}
-                  <div>
+                  <div data-tutor-target-id={WORKSPACE_TUTOR_TARGET_IDS.composer}>
                     <ChatInputArea
                       pinnedItems={mergedPinnedItems}
                       onRemovePinnedItem={handleRemovePinnedItem}
                       onClearPinnedItems={handleClearPinnedItems}
+                      onReplaceRuntimeTaskPins={replaceRuntimeTaskPins}
                       pinnedTrayCollapsed={pinnedTrayCollapsed}
                       onTogglePinnedTray={() => setPinnedTrayCollapsed(!pinnedTrayCollapsed)}
                       input={input}
@@ -4444,6 +5435,10 @@ export function ContextStudio({
                       voiceControl={voiceControl}
                       onAttachBankStatement={chat.transport === 'finance' ? handleAttachBankStatement : undefined}
                       bankStatementUploadBusy={bankStatementUploadBusy}
+                      taskPickerBusinessProfileId={businessProfileId}
+                      taskPickerTransport={chat.transport}
+                      taskPickerMonthKey={chat.sessionMetadata?.monthKey}
+                      taskPickerThreadType={chat.sessionMetadata?.threadType}
                       executionTarget={executionTarget}
                       permissionProfile={permissionProfile}
                       localModeAllowed={localModeAllowed}
@@ -4457,6 +5452,13 @@ export function ContextStudio({
                   </div>
                 </>
               )}
+              {tutorOverlayVisible ? (
+                <TutorModeOverlay
+                  tutor={resolvedTutorDirective}
+                  active={tutorOverlayVisible}
+                  onDismiss={handleTutorDismiss}
+                />
+              ) : null}
             </div>
           )}
         </div>

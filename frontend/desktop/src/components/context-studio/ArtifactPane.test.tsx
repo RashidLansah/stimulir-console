@@ -731,6 +731,60 @@ describe('ArtifactPane', () => {
       const action = screen.getByRole('button', { name: /Send via Email/ });
       expect(action.getAttribute('disabled')).not.toBeNull();
     });
+
+    it('filters Google export actions by artifact type before rendering the publish menu', () => {
+      const onPublishAction = vi.fn().mockResolvedValue(true);
+      const docsAction = {
+        id: 'google_docs',
+        label: 'Export to Google Docs',
+        supportsArtifact: (artifact: ArtifactRecord) => artifact.type === 'text/markdown' || artifact.type === 'text/html',
+      };
+      const sheetsAction = {
+        id: 'google_sheets',
+        label: 'Export to Google Sheets',
+        supportsArtifact: (artifact: ArtifactRecord) => artifact.type === 'application/vnd.stimulir.grid+json',
+      };
+
+      const { unmount } = render(
+        <ArtifactPane
+          artifact={makeArtifact()}
+          {...defaultProps}
+          publishActions={[docsAction, sheetsAction]}
+          onPublishAction={onPublishAction}
+        />
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: 'Publish artifact' }));
+      expect(screen.getByText('Export to Google Docs')).toBeTruthy();
+      expect(screen.queryByText('Export to Google Sheets')).toBeNull();
+
+      unmount();
+
+      render(
+        <ArtifactPane
+          artifact={makeArtifact({
+            type: 'application/vnd.stimulir.grid+json',
+            content: JSON.stringify({
+              type: 'application/vnd.stimulir.grid+json',
+              schema_version: '1.0.0',
+              grid_id: 'grid-1',
+              model: {
+                kind: 'record',
+                columns: [{ id: 'company', label: 'Company' }],
+                rows: [{ row_id: 'row-1', company: 'Acme' }],
+              },
+            }),
+          })}
+          {...defaultProps}
+          publishActions={[docsAction, sheetsAction]}
+          onPublishAction={onPublishAction}
+        />
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: 'Publish artifact' }));
+      expect(screen.getByText('Export to Google Sheets')).toBeTruthy();
+      expect(screen.queryByText('Export to Google Docs')).toBeNull();
+    });
   });
 });
 

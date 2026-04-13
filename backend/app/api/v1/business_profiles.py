@@ -47,6 +47,7 @@ PROFILE_INTEGRATION_PRIORITY = (
     "stripe",
     "gmail",
     "outlook",
+    "google_workspace",
     "slack",
     "teams",
     "telegram",
@@ -245,10 +246,11 @@ def _serialize_business_profile(
     integration: Optional[dict] = None,
     integrations: Optional[list[dict]] = None,
 ) -> dict:
+    normalized_industry = _normalize_business_profile_industry(profile.industry)
     return {
         "id": str(profile.id),
         "name": profile.name,
-        "industry": profile.industry,
+        "industry": normalized_industry,
         "metadata": profile.metadata_ or {},
         "vendor_patterns": profile.vendor_patterns or {},
         "approval_workflows": profile.approval_workflows or {},
@@ -261,6 +263,15 @@ def _serialize_business_profile(
         "integration": integration,
         "integrations": integrations or [],
     }
+
+
+def _normalize_business_profile_industry(industry: Optional[str]) -> Optional[str]:
+    normalized = str(industry or "").strip()
+    if not normalized:
+        return None
+    if normalized.casefold() == "saas":
+        return "Technology"
+    return normalized
 
 
 def _get_primary_profile_integration(integrations: list[dict]) -> Optional[dict]:
@@ -464,6 +475,7 @@ class ApprovalWorkflow(BaseModel):
     threshold: float = Field(default=1000.0, description="Amount threshold requiring approval")
     requires_approval: bool = True
     requires_mfa: bool = False
+    govern_mode_enabled: bool = False
     approvers: List[str] = []
     auto_approve_categories: List[str] = []
 
@@ -582,7 +594,7 @@ async def create_business_profile(
     db_profile = BusinessProfile(
         id=uuid.uuid4(),
         name=profile.name,
-        industry=profile.industry,
+        industry=_normalize_business_profile_industry(profile.industry),
         metadata_=profile.metadata_,
         vendor_patterns=profile.vendor_patterns,
         approval_workflows=profile.approval_workflows,
@@ -732,6 +744,8 @@ async def update_business_profile(
     update_data = profile_update.model_dump(exclude_unset=True, by_alias=False)
     for key, value in update_data.items():
         if value is not None:
+            if key == "industry":
+                value = _normalize_business_profile_industry(value)
             setattr(db_profile, key, value)
 
     # Increment version on update
@@ -1005,6 +1019,7 @@ async def update_approval_workflow(
         "threshold": workflow.threshold,
         "requires_approval": workflow.requires_approval,
         "requires_mfa": workflow.requires_mfa,
+        "govern_mode_enabled": workflow.govern_mode_enabled,
         "approvers": workflow.approvers,
         "auto_approve_categories": workflow.auto_approve_categories,
     }

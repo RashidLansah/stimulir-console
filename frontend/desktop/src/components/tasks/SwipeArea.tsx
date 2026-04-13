@@ -58,6 +58,7 @@ export function SwipeArea({ task, onSwipe, onClick, allowHorizontalSwipe = true 
   const y = useMotionValue(0);
   const rotate = useTransform(x, [-200, 200], [-15, 15]);
   const lockedAxisRef = useRef<"x" | "y" | null>(null);
+  const suppressTapUntilRef = useRef(0);
 
   // Opacity for the card as it's being swiped
   const cardOpacity = useTransform(
@@ -74,6 +75,10 @@ export function SwipeArea({ task, onSwipe, onClick, allowHorizontalSwipe = true 
 
   const handleDragEnd = (event: MouseEvent | TouchEvent | PointerEvent, info: PanInfo) => {
     const direction = resolveSwipeDirection(info, allowHorizontalSwipe, lockedAxisRef.current);
+    const movedEnoughForGesture = Math.abs(info.offset.x) > 12 || Math.abs(info.offset.y) > 12;
+    if (movedEnoughForGesture) {
+      suppressTapUntilRef.current = Date.now() + 250;
+    }
     lockedAxisRef.current = null;
     if (direction) {
       onSwipe(direction);
@@ -139,7 +144,12 @@ export function SwipeArea({ task, onSwipe, onClick, allowHorizontalSwipe = true 
             lockedAxisRef.current = axis;
           }}
           onDragEnd={handleDragEnd}
-          onTap={() => onClick?.()}
+          onTap={() => {
+            if (Date.now() < suppressTapUntilRef.current) {
+              return;
+            }
+            onClick?.();
+          }}
           initial={{ scale: 0.95, opacity: 0 }}
           animate={{ scale: 1, opacity: 1 }}
           exit={{ scale: 0.8, opacity: 0 }}

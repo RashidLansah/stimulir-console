@@ -42,7 +42,11 @@ const stateLabel: Record<ComputeState, string> = {
  * Compact compute indicator for the bottom-left corner of the app.
  * Shows: status dot, expand chevron, on/off toggle — all inline.
  */
-export function ComputeStatusDot() {
+export function ComputeStatusDot({
+  placement = 'desktop-bottom-left',
+}: {
+  placement?: 'desktop-bottom-left' | 'mobile-top-center'
+}) {
   const [enabled, setEnabled] = useState(false)
   const [status, setStatus] = useState<HybrieRuntimeStatus | null>(null)
   const [installing, setInstalling] = useState(false)
@@ -51,6 +55,7 @@ export function ComputeStatusDot() {
   const { peers } = usePeerTopology(enabled)
 
   const state = resolveState(enabled, installing, status)
+  const isMobileTopCenter = placement === 'mobile-top-center'
 
   useEffect(() => {
     getHybrieStatus().then((s) => {
@@ -91,44 +96,144 @@ export function ComputeStatusDot() {
   }, [enabled])
 
   return (
-    <div className="fixed bottom-2 left-3 z-50" ref={rootRef}>
+    <div
+      className={cn(isMobileTopCenter ? 'fixed inset-x-0 z-[70] flex justify-center pointer-events-none' : 'fixed bottom-2 left-3 z-50')}
+      style={isMobileTopCenter ? { top: 'calc(env(safe-area-inset-top) + 0.75rem)' } : undefined}
+      ref={rootRef}
+    >
       {/* Popover — opens upward */}
       {expanded && (
-        <div className="absolute bottom-full left-0 mb-2 w-72 rounded-xl border border-border bg-card p-3 shadow-xl animate-in slide-in-from-bottom-2 fade-in-0 duration-150">
-          <p className="mb-1 text-xs font-medium">{stateLabel[state]}</p>
+        isMobileTopCenter ? (
+          <div
+            className="pointer-events-auto fixed inset-0 z-[80] bg-black/45 backdrop-blur-sm"
+            onClick={() => setExpanded(false)}
+          >
+            <div className="flex min-h-full items-start justify-center px-3 pb-[calc(var(--mobile-tabs-h,4rem)+env(safe-area-inset-bottom)+1rem)] pt-[calc(env(safe-area-inset-top)+3.75rem)]">
+              <div
+                className="pointer-events-auto w-full max-w-sm rounded-2xl border border-border bg-card p-4 shadow-2xl animate-in slide-in-from-top-2 fade-in-0 duration-150"
+                onClick={(event) => event.stopPropagation()}
+              >
+                <div className="mb-3 flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <p className="text-sm font-semibold text-foreground">{stateLabel[state]}</p>
+                    {state === 'connected' ? (
+                      <p className="mt-1 text-xs text-muted-foreground">
+                        GPU active, adapters ready, and peer connected.
+                      </p>
+                    ) : state === 'cloud' ? (
+                      <p className="mt-1 text-xs text-muted-foreground">
+                        Toggle on to enable local GPU and adaptive compute.
+                      </p>
+                    ) : !status?.supported ? (
+                      <p className="mt-1 text-xs text-muted-foreground">
+                        Local runtime is unavailable in this webview.
+                      </p>
+                    ) : null}
+                  </div>
 
-          {state === 'connected' && (
-            <p className="mb-2 text-[10px] text-muted-foreground">
-              GPU active &middot; D2L ready &middot; Tailscale paired
-            </p>
-          )}
-          {state === 'cloud' && (
-            <p className="mb-2 text-[10px] text-muted-foreground">
-              Toggle on to enable local GPU and D2L adapters
-            </p>
-          )}
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={enabled}
+                    aria-label="Toggle adaptive compute"
+                    onClick={toggle}
+                    disabled={installing}
+                    className={cn(
+                      'relative inline-flex h-6 w-10 shrink-0 cursor-pointer rounded-full transition-colors',
+                      'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                      'disabled:cursor-not-allowed disabled:opacity-50',
+                      enabled ? 'bg-emerald-500' : 'bg-input',
+                    )}
+                  >
+                    <span
+                      className={cn(
+                        'pointer-events-none inline-block h-[18px] w-[18px] translate-y-[3px] rounded-full bg-white shadow-sm transition-transform',
+                        enabled ? 'translate-x-5' : 'translate-x-[2px]',
+                      )}
+                    />
+                  </button>
+                </div>
 
-          {status?.error && (
-            <div className="mb-2 rounded-md bg-destructive/10 px-2 py-1 text-[10px] text-destructive">
-              {status.error}
+                {status?.error ? (
+                  <div className="mb-3 rounded-md bg-destructive/10 px-2 py-1.5 text-[11px] text-destructive">
+                    {status.error}
+                  </div>
+                ) : null}
+
+                <PeerTopology
+                  peers={peers}
+                  className="h-[220px] w-full rounded-xl border border-border bg-background"
+                />
+              </div>
             </div>
-          )}
+          </div>
+        ) : (
+          <div
+            className={cn(
+              'absolute z-50 rounded-xl border border-border bg-card p-3 shadow-xl animate-in fade-in-0 duration-150',
+              'bottom-full left-0 mb-2 w-72 slide-in-from-bottom-2'
+            )}
+          >
+            <div className="mb-3 flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <p className="text-xs font-medium">{stateLabel[state]}</p>
+                {state === 'connected' ? (
+                  <p className="mt-1 text-[10px] text-muted-foreground">
+                    GPU active &middot; Adapters ready &middot; Peer connected
+                  </p>
+                ) : state === 'cloud' ? (
+                  <p className="mt-1 text-[10px] text-muted-foreground">
+                    Toggle on to enable local GPU and adaptive compute
+                  </p>
+                ) : !status?.supported ? (
+                  <p className="mt-1 text-[10px] text-muted-foreground">
+                    Local runtime is unavailable in this webview.
+                  </p>
+                ) : null}
+              </div>
 
-          <PeerTopology
-            peers={peers}
-            className="h-[180px] w-full rounded-lg border border-border bg-background"
-          />
-        </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={enabled}
+                aria-label="Toggle adaptive compute"
+                onClick={toggle}
+                disabled={installing}
+                className={cn(
+                  'relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full transition-colors',
+                  'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                  'disabled:cursor-not-allowed disabled:opacity-50',
+                  enabled ? 'bg-emerald-500' : 'bg-input',
+                )}
+              >
+                <span
+                  className={cn(
+                    'pointer-events-none inline-block h-4 w-4 translate-y-[2px] rounded-full bg-white shadow-sm transition-transform',
+                    enabled ? 'translate-x-4' : 'translate-x-[2px]',
+                  )}
+                />
+              </button>
+            </div>
+
+            {status?.error && (
+              <div className="mb-2 rounded-md bg-destructive/10 px-2 py-1 text-[10px] text-destructive">
+                {status.error}
+              </div>
+            )}
+
+            <PeerTopology
+              peers={peers}
+              className="h-[180px] w-full rounded-lg border border-border bg-background"
+            />
+          </div>
+        )
       )}
 
-      {/* The compact indicator row */}
-      <div className="flex items-center gap-1.5 rounded-full border border-border bg-card/90 px-2 py-1 shadow-sm backdrop-blur-sm">
-        {/* Status dot */}
+      <div className={cn('flex items-center gap-1.5 rounded-full border border-border bg-card/90 px-2 py-1 shadow-sm backdrop-blur-sm', isMobileTopCenter && 'pointer-events-auto')}>
         <span className={cn('h-2 w-2 shrink-0 rounded-full', dotColor[state])} />
 
         {installing && <Loader2 className="h-2.5 w-2.5 animate-spin text-muted-foreground" />}
 
-        {/* Expand chevron */}
         <button
           type="button"
           onClick={() => setExpanded((v) => !v)}
@@ -140,7 +245,6 @@ export function ComputeStatusDot() {
           />
         </button>
 
-        {/* On/off toggle */}
         <button
           type="button"
           role="switch"

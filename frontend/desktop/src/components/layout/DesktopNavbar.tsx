@@ -1,10 +1,10 @@
-import type { ReactNode } from 'react';
+import type { ReactNode, RefObject } from 'react';
 import { PanelRightClose, PanelRightOpen, RefreshCw } from 'lucide-react';
 import { BusinessSwitcher } from '@/components/profile/BusinessSwitcher';
 import { InboxPopover } from '@/components/inbox/InboxPopover';
 import { UserProfile } from '@/components/auth/UserProfile';
 import { LiveButton } from '@/components/tasks/WorkerStatusPanel';
-import { TaskFilters, type TaskFiltersState } from '@/components/tasks/TaskFilters';
+import { TaskFilters, type TaskFilterStatusOption, type TaskFiltersState } from '@/components/tasks/TaskFilters';
 import { StimulirLogo } from '@/components/brand/StimulirLogo';
 import type { DesktopHeaderDensity } from '@/lib/hooks/useDesktopHeaderLayout';
 import { cn } from '@/lib/utils';
@@ -53,12 +53,19 @@ export function DesktopNavbarIdentity({
 export function DesktopNavbarActionStrip({
   density,
   allowWrap = true,
+  showWorkerButton = true,
+  showPills = true,
+  workerButtonPlacement = 'start',
   compactStatusPills = false,
   iconOnlyFilters = false,
+  showFilters = true,
+  showRefresh = true,
   workersOpen,
   onToggleWorkers,
+  workerButtonRef,
   pills,
   filters,
+  filterStatusOptions,
   onChangeFilters,
   filtersOpen,
   onToggleFilters,
@@ -72,12 +79,19 @@ export function DesktopNavbarActionStrip({
 }: {
   density: DesktopHeaderDensity;
   allowWrap?: boolean;
+  showWorkerButton?: boolean;
+  showPills?: boolean;
+  workerButtonPlacement?: 'start' | 'before-panel-toggle';
   compactStatusPills?: boolean;
   iconOnlyFilters?: boolean;
+  showFilters?: boolean;
+  showRefresh?: boolean;
   workersOpen: boolean;
   onToggleWorkers: () => void;
+  workerButtonRef?: RefObject<HTMLButtonElement | null>;
   pills: DesktopNavbarStatusPill[];
   filters: TaskFiltersState;
+  filterStatusOptions?: TaskFilterStatusOption[];
   onChangeFilters: (filters: TaskFiltersState) => void;
   filtersOpen: boolean;
   onToggleFilters: () => void;
@@ -111,6 +125,15 @@ export function DesktopNavbarActionStrip({
       : density === 'compact'
         ? 'rounded-full border px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap transition-colors'
         : 'rounded-full border px-2.5 py-1 text-[11px] font-medium whitespace-nowrap transition-colors';
+  const renderWorkerButton = () =>
+    showWorkerButton ? <LiveButton onClick={onToggleWorkers} isActive={workersOpen} density={density} buttonRef={workerButtonRef} /> : null;
+  const showLeadingWorkerButton = workerButtonPlacement === 'start';
+  const showWorkerBeforePanelToggle = workerButtonPlacement === 'before-panel-toggle' && Boolean(panelToggle);
+  const showTrailingWorkerButton = workerButtonPlacement === 'before-panel-toggle' && !panelToggle;
+  const showWorkerDivider =
+    showLeadingWorkerButton &&
+    showWorkerButton &&
+    (showPills || showFilters || showRefresh || Boolean(panelToggle) || Boolean(inbox) || showProfile || Boolean(trailingExtras));
 
   return (
     <div
@@ -121,47 +144,55 @@ export function DesktopNavbarActionStrip({
       )}
     >
       {leadingExtras}
-      <LiveButton onClick={onToggleWorkers} isActive={workersOpen} density={density} />
-      <div className={cn('h-6 w-px bg-border', density === 'dense' && 'hidden')} />
-      <div className="flex shrink-0 items-center gap-1">
-        {pills.map((pill) => (
-          <button
-            key={pill.id}
-            type="button"
-            onClick={pill.onClick}
-            className={cn(pillClass, pill.active ? pill.activeClassName : pill.idleClassName)}
-            title={compactStatusPills ? pill.label : undefined}
-            aria-label={pill.label}
-          >
-            {compactStatusPills ? (
-              <span className="flex items-center gap-1.5">
-                <span className={cn('h-2 w-2 rounded-full', STATUS_DOT_CLASS[pill.id] ?? 'bg-muted-foreground')} />
-                <span>{pill.count}</span>
-              </span>
-            ) : (
-              <>
-                {pill.count} {pill.label}
-              </>
-            )}
-          </button>
-        ))}
-      </div>
-      <TaskFilters
-        filters={filters}
-        onChange={onChangeFilters}
-        isOpen={filtersOpen}
-        onToggle={onToggleFilters}
-        density={density}
-        iconOnly={iconOnlyFilters}
-      />
-      <button type="button" onClick={onRefresh} disabled={refreshing} className={iconButtonClass} title="Refresh task counts">
-        <RefreshCw
-          className={cn(
-            density === 'dense' ? 'h-3.5 w-3.5 text-muted-foreground' : 'h-4 w-4 text-muted-foreground',
-            refreshing && 'animate-spin'
-          )}
+      {showLeadingWorkerButton ? renderWorkerButton() : null}
+      {showWorkerDivider ? <div className={cn('h-6 w-px bg-border', density === 'dense' && 'hidden')} /> : null}
+      {showPills ? (
+        <div className="flex shrink-0 items-center gap-1">
+          {pills.map((pill) => (
+            <button
+              key={pill.id}
+              type="button"
+              onClick={pill.onClick}
+              className={cn(pillClass, pill.active ? pill.activeClassName : pill.idleClassName)}
+              title={compactStatusPills ? pill.label : undefined}
+              aria-label={pill.label}
+            >
+              {compactStatusPills ? (
+                <span className="flex items-center gap-1.5">
+                  <span className={cn('h-2 w-2 rounded-full', STATUS_DOT_CLASS[pill.id] ?? 'bg-muted-foreground')} />
+                  <span>{pill.count}</span>
+                </span>
+              ) : (
+                <>
+                  {pill.count} {pill.label}
+                </>
+              )}
+            </button>
+          ))}
+        </div>
+      ) : null}
+      {showFilters ? (
+        <TaskFilters
+          filters={filters}
+          onChange={onChangeFilters}
+          isOpen={filtersOpen}
+          onToggle={onToggleFilters}
+          density={density}
+          iconOnly={iconOnlyFilters}
+          statusOptions={filterStatusOptions}
         />
-      </button>
+      ) : null}
+      {showRefresh ? (
+        <button type="button" onClick={onRefresh} disabled={refreshing} className={iconButtonClass} title="Refresh task counts">
+          <RefreshCw
+            className={cn(
+              density === 'dense' ? 'h-3.5 w-3.5 text-muted-foreground' : 'h-4 w-4 text-muted-foreground',
+              refreshing && 'animate-spin'
+            )}
+          />
+        </button>
+      ) : null}
+      {showWorkerBeforePanelToggle ? renderWorkerButton() : null}
       {panelToggle ? (
         <button
           type="button"
@@ -179,6 +210,7 @@ export function DesktopNavbarActionStrip({
           )}
         </button>
       ) : null}
+      {showTrailingWorkerButton ? renderWorkerButton() : null}
       {inbox || showProfile ? <div className={cn('h-6 w-px bg-border', density === 'dense' && 'hidden')} /> : null}
       {inbox ? (
         <InboxPopover

@@ -6,8 +6,6 @@ import { cn } from '@/lib/utils';
 import { getToolsIntendedForOpsDomain } from '@/lib/context-studio/intended-tools';
 import { useToast } from '@/components/ui/toaster';
 import { HoverTooltip } from '@/components/ui/hover-tooltip';
-import { useDesktopVoiceMode } from '@/lib/voice/use-desktop-voice-mode';
-import { useBusiness } from '@/lib/business-context';
 import {
   chooseDesktopWorkspace,
   detectLocalRuntimeClientPlatform,
@@ -35,11 +33,6 @@ interface TaskValidationChatBarProps {
   onError: (message: string) => void;
   onAttachBankStatement?: (file: File) => Promise<void> | void;
   bankStatementUploadBusy?: boolean;
-  voiceModeVisible?: boolean;
-  voiceModeEnabled?: boolean;
-  voiceModePending?: boolean;
-  voiceModePreview?: boolean;
-  onVoiceModeRequested?: () => Promise<void> | void;
   extraActions?: Array<{
     id: string;
     label: string;
@@ -76,23 +69,6 @@ function appendCommand(text: string, command: string): string {
   return `${text} ${command} `;
 }
 
-function VoiceModeGlyph({ active, busy }: { active: boolean; busy: boolean }) {
-  return (
-    <span
-      className={cn(
-        'inline-flex h-4 w-4 items-end justify-center gap-0.5',
-        (active || busy) && 'motion-safe:animate-pulse'
-      )}
-      aria-hidden="true"
-    >
-      <span className={cn('w-0.5 rounded-full bg-current', busy ? 'h-2.5' : active ? 'h-2' : 'h-1.5 opacity-75')} />
-      <span className={cn('w-0.5 rounded-full bg-current', busy ? 'h-4' : active ? 'h-3.5' : 'h-2.5 opacity-85')} />
-      <span className={cn('w-0.5 rounded-full bg-current', busy ? 'h-3' : active ? 'h-4' : 'h-3 opacity-90')} />
-      <span className={cn('w-0.5 rounded-full bg-current', busy ? 'h-2' : active ? 'h-2.5' : 'h-2 opacity-80')} />
-    </span>
-  );
-}
-
 export function TaskValidationChatBar({
   opsDomain = 'finance',
   viewMode,
@@ -108,15 +84,9 @@ export function TaskValidationChatBar({
   onError,
   onAttachBankStatement,
   bankStatementUploadBusy = false,
-  voiceModeVisible = false,
-  voiceModeEnabled = false,
-  voiceModePending = false,
-  voiceModePreview = false,
-  onVoiceModeRequested,
   extraActions,
 }: TaskValidationChatBarProps) {
   const { addToast } = useToast();
-  const { activeProfile } = useBusiness();
   const [input, setInput] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -146,9 +116,6 @@ export function TaskValidationChatBar({
   const canAttachStatement = Boolean(onAttachBankStatement) && !bankStatementUploadBusy;
   const cameraCaptureEnabled = false;
   const primaryAttachLabel = isMobileClient ? 'Camera' : 'Screenshot';
-  const shouldRenderVoiceMode = !isMobileClient && voiceModeVisible;
-  const voiceModeDesktopOnly = clientPlatform !== 'desktop';
-  const voiceDelegatedToContextStudio = typeof onVoiceModeRequested === 'function';
 
   const openStatementPicker = useCallback(
     (mode: 'camera' | 'photos' | 'files') => {
@@ -564,77 +531,6 @@ export function TaskValidationChatBar({
     void apply();
   };
 
-  const ensureVoiceLocalPreflight = useCallback(async (): Promise<boolean> => {
-    if (!localModeAllowed || executionTarget !== 'local_project') return true;
-    let effectiveWorkspacePath = workspacePath;
-    if (isPlaceholderWorkspacePath(workspacePath)) {
-      const selected = await chooseWorkspace();
-      if (!selected) {
-        addToast('Select a local workspace to use Voice Mode locally.', 'info');
-        return false;
-      }
-      effectiveWorkspacePath = selected;
-    }
-    if (permissionProfile === 'full') {
-      const approval = await requestDesktopLocalSystemAccessApproval(effectiveWorkspacePath);
-      if (approval && !approval.approved) {
-        if (approval.settingsOpened) {
-          addToast('Review Full Disk Access in System Settings, then try Voice Mode again.', 'info');
-        } else {
-          addToast('Full local access was not approved.', 'warning');
-        }
-        return false;
-      }
-      if (approval?.approved) {
-        await openSystemAccessSettings('elevated');
-      }
-    }
-    return true;
-  }, [addToast, executionTarget, localModeAllowed, openSystemAccessSettings, permissionProfile, workspacePath, chooseWorkspace]);
-
-  const {
-    active: voiceActive,
-    busy: voiceBusy,
-    helperText: voiceHelperText,
-    title: voiceButtonTitle,
-    actionable: voiceActionable,
-    toggle: toggleVoiceMode,
-  } = useDesktopVoiceMode({
-    visible: shouldRenderVoiceMode && !voiceDelegatedToContextStudio,
-    configured: voiceModeEnabled,
-    accessPending: voiceModePending,
-    desktopOnly: voiceModeDesktopOnly,
-    preview: voiceModePreview,
-    businessProfileId: activeProfile?.id ?? null,
-    opsDomain,
-    taskId: targetTask?.id ?? null,
-    contextId: targetTask?.id ?? null,
-    threadId: null,
-    addToast,
-    onBeforeStart: ensureVoiceLocalPreflight,
-    onError,
-  });
-
-  const effectiveVoiceActive = voiceDelegatedToContextStudio ? false : voiceActive;
-  const effectiveVoiceBusy = voiceDelegatedToContextStudio ? false : voiceBusy;
-  const effectiveVoiceActionable = voiceDelegatedToContextStudio
-    ? shouldRenderVoiceMode && voiceModeEnabled && !voiceModePending
-    : voiceActionable;
-  const effectiveVoiceButtonTitle = voiceDelegatedToContextStudio
-    ? 'Open Context Studio and start Voice Mode'
-    : voiceButtonTitle;
-  const effectiveVoiceHelperText = voiceDelegatedToContextStudio
-    ? 'Voice starts in Context Studio live shell.'
-    : voiceHelperText;
-
-  const handleVoiceButtonClick = useCallback(() => {
-    if (voiceDelegatedToContextStudio) {
-      void onVoiceModeRequested?.();
-      return;
-    }
-    toggleVoiceMode();
-  }, [onVoiceModeRequested, toggleVoiceMode, voiceDelegatedToContextStudio]);
-
   const toggleComposerCollapsed = useCallback(() => {
     setComposerCollapsed((prev) => {
       const next = !prev;
@@ -922,34 +818,6 @@ export function TaskValidationChatBar({
               />
             </div>
           </div>
-          <HoverTooltip
-            content={shouldRenderVoiceMode ? effectiveVoiceHelperText || effectiveVoiceButtonTitle : undefined}
-            align="end"
-            bubbleClassName="max-w-none whitespace-nowrap"
-          >
-            <button
-              type="button"
-              onClick={handleVoiceButtonClick}
-              aria-pressed={effectiveVoiceActive}
-              aria-disabled={!shouldRenderVoiceMode || !effectiveVoiceActionable || effectiveVoiceBusy}
-              disabled={!shouldRenderVoiceMode || !effectiveVoiceActionable}
-              title={effectiveVoiceButtonTitle}
-              className={cn(
-                'inline-flex h-9 w-9 flex-shrink-0 items-center justify-center rounded-xl border transition-all',
-                !shouldRenderVoiceMode
-                  ? 'hidden'
-                  : effectiveVoiceActive
-                    ? 'border-[hsl(var(--primary,28_41%_63%))] bg-[hsl(var(--primary,28_41%_63%))] text-white shadow-sm'
-                    : voiceModePending || !effectiveVoiceActionable
-                      ? 'border-border bg-card text-muted-foreground/60 cursor-not-allowed'
-                      : effectiveVoiceActionable
-                        ? 'border-border bg-card text-[hsl(var(--primary,28_41%_63%))] hover:bg-secondary/60'
-                        : 'border-border bg-card text-muted-foreground/60 cursor-not-allowed'
-              )}
-            >
-              <VoiceModeGlyph active={effectiveVoiceActive} busy={effectiveVoiceBusy} />
-            </button>
-          </HoverTooltip>
           <button
             type="button"
             onClick={submit}

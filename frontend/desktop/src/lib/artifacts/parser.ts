@@ -536,6 +536,27 @@ export function normalizeArtifactContentForType(type: ArtifactType | string | un
   return normalizeArtifactContent(normalizeType(type), content);
 }
 
+export function isInlineWidgetArtifactPayload(
+  artifact: Pick<ParsedArtifactPayload, 'type' | 'content'> | null | undefined,
+): boolean {
+  if (!artifact) return false;
+  const normalizedType = String(artifact.type || '').trim().toLowerCase();
+  if (
+    normalizedType === 'application/vnd.stimulir.widget+html' ||
+    normalizedType === 'application/vnd.stimulir.widget+svg'
+  ) {
+    return true;
+  }
+
+  const isHtmlLike =
+    !normalizedType ||
+    normalizedType === 'text/html' ||
+    normalizedType === 'image/svg+xml';
+  if (!isHtmlLike) return false;
+
+  return /(?:^|[^A-Za-z0-9_])sendPrompt\s*\(/.test(String(artifact.content || ''));
+}
+
 function artifactAttr(attrs: string, name: string): string | undefined {
   return new RegExp(`\\b${name}="([^"]+)"`, 'i').exec(attrs)?.[1];
 }

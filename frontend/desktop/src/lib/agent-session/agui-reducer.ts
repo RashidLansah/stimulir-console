@@ -1,11 +1,14 @@
 import {
   EMPTY_VOICE_SESSION_STATE,
+  EMPTY_VOICE_TUTOR_STATE,
   type AgentActivityItem,
   type AgentArtifactEnvelope,
   type AgentConfirmationRequest,
   type AgentPhase,
   type AgentTranscriptRole,
   type AgentTranscriptTurn,
+  type VoiceTutorAction,
+  type VoiceTutorState,
   type VoiceSessionState,
   cloneVoiceSessionState,
 } from './agui-state';
@@ -30,6 +33,7 @@ type SessionSnapshotLike = {
   transcript?: unknown;
   artifacts?: unknown;
   activity?: unknown;
+  tutor?: unknown;
   pendingConfirmation?: unknown;
   pending_confirmation?: unknown;
   lastError?: string | null;
@@ -199,6 +203,40 @@ function toConfirmation(value: unknown): AgentConfirmationRequest | null {
   };
 }
 
+function toTutorAction(value: unknown): VoiceTutorAction {
+  const action = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  if (action === 'point' || action === 'click' || action === 'type' || action === 'scroll') {
+    return action;
+  }
+  return 'idle';
+}
+
+function toNumber(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+}
+
+function toTutorState(value: unknown): VoiceTutorState | null {
+  const record = toRecord(value);
+  if (!record) {
+    return null;
+  }
+
+  return {
+    visible: Boolean(record.visible ?? record.active ?? true),
+    targetId:
+      toString(record.targetId) ?? toString(record.target_id) ?? null,
+    instruction:
+      toString(record.instruction) ?? toString(record.message) ?? null,
+    action: toTutorAction(record.action),
+    offsetX: toNumber(record.offsetX ?? record.offset_x, 0),
+    offsetY: toNumber(record.offsetY ?? record.offset_y, 0),
+    spotlightPadding: toNumber(
+      record.spotlightPadding ?? record.spotlight_padding,
+      EMPTY_VOICE_TUTOR_STATE.spotlightPadding,
+    ),
+  };
+}
+
 export function toVoiceSessionStateSnapshot(value: unknown): VoiceSessionState {
   const record = toRecord(value) as SessionSnapshotLike | null;
   if (!record) {
@@ -218,6 +256,7 @@ export function toVoiceSessionStateSnapshot(value: unknown): VoiceSessionState {
     activity: Array.isArray(record.activity)
       ? record.activity.map(toActivityItem).filter((item): item is AgentActivityItem => Boolean(item))
       : [],
+    tutor: toTutorState(record.tutor),
     pendingConfirmation: toConfirmation(
       record.pendingConfirmation ?? record.pending_confirmation ?? null,
     ),
@@ -267,7 +306,10 @@ function applyVoiceDeltaOperation(next: VoiceSessionState, operation: DeltaOpera
     return;
   }
 
-  const normalizedPath = path.replace(/\[(\d+)\]/g, '.$1').replace(/^\./, '');
+  const normalizedPath = path
+    .replace(/\//g, '.')
+    .replace(/\[(\d+)\]/g, '.$1')
+    .replace(/^\./, '');
   const segments = normalizedPath.split('.').filter(Boolean);
   if (segments.length === 0) {
     return;
@@ -292,6 +334,71 @@ function applyVoiceDeltaOperation(next: VoiceSessionState, operation: DeltaOpera
       next.pendingConfirmation = null;
     } else if (op === 'replace' || op === 'set') {
       next.pendingConfirmation = toConfirmation(operation.value);
+    }
+    return;
+  }
+
+  if (segments[0] === 'tutor') {
+    if (op === 'remove') {
+      next.tutor = null;
+      return;
+    }
+    if ((op === 'replace' || op === 'set') && segments.length === 1) {
+      next.tutor = toTutorState(operation.value);
+      return;
+    }
+
+    const tutor = next.tutor
+      ? { ...next.tutor }
+      : { ...EMPTY_VOICE_TUTOR_STATE };
+    const field = segments[1];
+    if (!field) {
+      next.tutor = tutor;
+      return;
+    }
+
+    if ((field === 'visible' || field === 'active') && (op === 'replace' || op === 'set')) {
+      tutor.visible = Boolean(operation.value);
+      next.tutor = tutor;
+      return;
+    }
+
+    if ((field === 'targetId' || field === 'target_id') && (op === 'replace' || op === 'set')) {
+      tutor.targetId = toString(operation.value) ?? null;
+      next.tutor = tutor;
+      return;
+    }
+
+    if ((field === 'instruction' || field === 'message') && (op === 'replace' || op === 'set')) {
+      tutor.instruction = toString(operation.value) ?? null;
+      next.tutor = tutor;
+      return;
+    }
+
+    if (field === 'action' && (op === 'replace' || op === 'set')) {
+      tutor.action = toTutorAction(operation.value);
+      next.tutor = tutor;
+      return;
+    }
+
+    if ((field === 'offsetX' || field === 'offset_x') && (op === 'replace' || op === 'set')) {
+      tutor.offsetX = toNumber(operation.value, tutor.offsetX);
+      next.tutor = tutor;
+      return;
+    }
+
+    if ((field === 'offsetY' || field === 'offset_y') && (op === 'replace' || op === 'set')) {
+      tutor.offsetY = toNumber(operation.value, tutor.offsetY);
+      next.tutor = tutor;
+      return;
+    }
+
+    if (
+      (field === 'spotlightPadding' || field === 'spotlight_padding') &&
+      (op === 'replace' || op === 'set')
+    ) {
+      tutor.spotlightPadding = toNumber(operation.value, tutor.spotlightPadding);
+      next.tutor = tutor;
     }
     return;
   }
@@ -536,6 +643,24 @@ export function reduceVoiceAgentEvent(
           .map((item) => (typeof item === 'string' ? item : null))
           .filter((item): item is string => Boolean(item));
       }
+      return next;
+    }
+
+    case 'TUTOR_STATE_SNAPSHOT': {
+      const next = cloneVoiceSessionState(state);
+      next.tutor = toTutorState(payload);
+      return next;
+    }
+
+    case 'TUTOR_POINTER': {
+      const next = cloneVoiceSessionState(state);
+      next.tutor = toTutorState(payload);
+      return next;
+    }
+
+    case 'TUTOR_CLEAR': {
+      const next = cloneVoiceSessionState(state);
+      next.tutor = null;
       return next;
     }
 

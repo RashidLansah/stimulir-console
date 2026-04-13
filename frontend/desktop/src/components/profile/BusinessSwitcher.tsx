@@ -18,6 +18,7 @@ import { readOverlayState, writeOverlayState } from '@/lib/ui/popover-continuity
 import { type OpsWorkspace, useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
 import { Badge } from '@/components/ui/badge';
 import { getOpsChatPath, writeLastOpsPrimaryMode } from '@/lib/ops/routing';
+import { reportDomainSwitched } from '@/lib/tutor/use-tutor-completion';
 
 type BusinessSwitcherVariant = 'default' | 'header';
 
@@ -198,6 +199,12 @@ export function BusinessSwitcher({
             freshToken: buildFreshChatToken(domain, activeProfile?.id, month),
           });
     writeLastOpsPrimaryMode(domain, 'chat', activeProfile?.id, month || undefined);
+
+    // Report tutor completion when user switches between domains
+    if (activeProfile?.id) {
+      reportDomainSwitched(activeProfile.id);
+    }
+
     setIsOpen(false);
     navigate(target);
   };
@@ -255,7 +262,6 @@ export function BusinessSwitcher({
           )}
         />
       </button>
-
       <AnimatePresence>
         {isOpen && (
           <motion.div
@@ -318,7 +324,7 @@ export function BusinessSwitcher({
               )}
             </div>
 
-            <div className="p-2 border-t border-border bg-secondary/20">
+            <div className="p-2 border-t border-border bg-secondary/20" data-tutor-target-id="business.switcher.domain">
               <p className="px-2 py-1 text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
                 Operations
               </p>

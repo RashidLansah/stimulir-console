@@ -10,6 +10,8 @@ import { LiveScreen } from '../screens/LiveScreen';
 import { MoreScreen } from '../screens/MoreScreen';
 import { ManageProfilesScreen } from '../screens/ManageProfilesScreen';
 import { MobileBottomTabs, type BottomTabKey } from '../components/mobile/MobileBottomTabs';
+import { useProfiles } from '../state/profile';
+import { isGovernModeEnabled } from '../lib/govern-mode';
 
 const Tab = createBottomTabNavigator<MainTabParamList>();
 const MoreStack = createNativeStackNavigator<MoreStackParamList>();
@@ -29,10 +31,18 @@ function routeForTabKey(key: BottomTabKey): keyof MainTabParamList {
 }
 
 function AppTabBar({ state, navigation }: BottomTabBarProps) {
+  const { profiles, selectedProfileId } = useProfiles();
   const activeRoute = state.routeNames[state.index] as keyof MainTabParamList;
+  const activeProfile = profiles.find((profile) => profile.id === selectedProfileId) || null;
+  const governModeEnabled = isGovernModeEnabled(activeProfile);
+  const activeTab =
+    !governModeEnabled && activeRoute === 'Home'
+      ? 'inbox'
+      : tabKeyForRoute(activeRoute);
   return (
     <MobileBottomTabs
-      active={tabKeyForRoute(activeRoute)}
+      active={activeTab}
+      showHome={governModeEnabled}
       onNavigate={(next) => {
         if (next === 'more') {
           navigation.dispatch(CommonActions.navigate('More', { screen: 'MoreHome' }));

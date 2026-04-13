@@ -40,6 +40,7 @@ import { MobileActionBar } from '../components/mobile/MobileActionBar';
 import { MobileCard } from '../components/mobile/MobileCard';
 import { Icon, type IconName } from '../components/mobile/Icon';
 import { colors, mobileMetrics, radii, spacing, typography } from '../lib/theme';
+import { isGovernModeEnabled } from '../lib/govern-mode';
 
 type Nav = NativeStackNavigationProp<RootStackParamList>;
 type HomeRoute = RouteProp<MainTabParamList, 'Home'>;
@@ -498,6 +499,7 @@ export function OpsScreen() {
     () => profiles.find((profile) => profile.id === selectedProfileId) || null,
     [profiles, selectedProfileId]
   );
+  const governModeEnabled = useMemo(() => isGovernModeEnabled(activeProfile), [activeProfile]);
   const workspaceOptions = useMemo(
     () =>
       availableWorkspaces.map((value) => ({
@@ -513,6 +515,11 @@ export function OpsScreen() {
     if (isWorkspaceAccessible(opsDomain)) return;
     void setOpsDomain(defaultWorkspace);
   }, [aiAccessData, aiAccessLoading, defaultWorkspace, isWorkspaceAccessible, opsDomain, setOpsDomain]);
+
+  useEffect(() => {
+    if (governModeEnabled) return;
+    navigation.navigate('Main', { screen: 'Inbox', params: { opsDomain } });
+  }, [governModeEnabled, navigation, opsDomain]);
 
   const headerStats = useMemo(
     () => buildHeaderStats(opsDomain, attentionCounts, board.counts as Record<string, number>),
@@ -776,26 +783,28 @@ export function OpsScreen() {
           <Icon name="chevron-down" size={topChevronSize} color={colors.mutedForeground} />
         </TouchableOpacity>
 
-        <View style={styles.topBarModeSlot}>
-          <MobileSegmentedControl<PrimaryMode>
-            value="govern"
-            onChange={handleSelectPrimaryMode}
-            compact={compactUi}
-            style={styles.topBarModeControl}
-            items={[
-              {
-                value: 'chat',
-                label: 'Chat',
-                icon: <Icon name="message-square-text" size={toolbarIconSize} color={colors.mutedForeground} />,
-              },
-              {
-                value: 'govern',
-                label: 'Govern',
-                icon: <Icon name="settings" size={toolbarIconSize} color={colors.foreground} />,
-              },
-            ]}
-          />
-        </View>
+        {governModeEnabled ? (
+          <View style={styles.topBarModeSlot}>
+            <MobileSegmentedControl<PrimaryMode>
+              value="govern"
+              onChange={handleSelectPrimaryMode}
+              compact={compactUi}
+              style={styles.topBarModeControl}
+              items={[
+                {
+                  value: 'chat',
+                  label: 'Chat',
+                  icon: <Icon name="message-square-text" size={toolbarIconSize} color={colors.mutedForeground} />,
+                },
+                {
+                  value: 'govern',
+                  label: 'Govern',
+                  icon: <Icon name="settings" size={toolbarIconSize} color={colors.foreground} />,
+                },
+              ]}
+            />
+          </View>
+        ) : null}
       </View>
 
       <View style={[styles.toolbar, compactUi && styles.toolbarCompact]}>

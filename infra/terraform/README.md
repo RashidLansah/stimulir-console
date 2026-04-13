@@ -80,6 +80,26 @@ aws secretsmanager put-secret-value \
 
 The backend reads `backend/finance` through `AWS_SECRETS_MANAGER_SECRET_IDS`, and business-specific connection tokens are written at runtime under the emitted `business_integration_secret_prefix`.
 
+## HybrIE provider secrets
+
+`dev`, `staging`, and `prod` all reference the existing `backend/hybrie` secret for HybrIE auth and cloud-provider credentials.
+
+After Terraform apply, update that secret in AWS Secrets Manager with the keys required by your deployment or local secret hydration flow:
+
+```bash
+aws secretsmanager put-secret-value \
+  --secret-id "stimulir-dev/backend/hybrie" \
+  --secret-string '{
+    "HYBRIE_API_KEY":"REPLACE_ME",
+    "OPENAI_API_KEY":"REPLACE_ME",
+    "ANTHROPIC_API_KEY":"REPLACE_ME",
+    "GEMINI_API_KEY":"REPLACE_ME",
+    "RUNWARE_API_KEY":"REPLACE_ME"
+  }'
+```
+
+If the secret already has values, read it first and merge the new keys instead of overwriting unrelated entries.
+
 ## Notes
 
 - Fill in production values via `.tfvars` or CI variables before apply.

@@ -68,6 +68,14 @@ describe('business context', () => {
     refetchSpy.mockClear();
     useQueryMock.mockClear();
     setRuntimeBusinessProfileIdSpy.mockClear();
+    queryState.data = {
+      profiles: [{ id: 'bp-1', name: 'Pribodunke Hair', industry: null }],
+      empty_state_prompts: [],
+      active_profile_id: 'bp-1',
+    };
+    queryState.isPending = false;
+    queryState.isFetching = false;
+    queryState.error = null;
     const store = new Map<string, string>();
     Object.defineProperty(window, 'localStorage', {
       configurable: true,
@@ -121,5 +129,28 @@ describe('business context', () => {
     await waitFor(() => {
       expect(screen.getByText('Better Company')).toBeTruthy();
     });
+  });
+
+  it('does not restore cached profile rows from localStorage before bootstrap returns', async () => {
+    (queryState as { data: unknown }).data = null;
+    queryState.isPending = true;
+    queryState.isFetching = true;
+
+    window.localStorage.setItem(
+      'stimulir:business_context:v1:user-1:finance',
+      JSON.stringify({
+        ts: Date.now(),
+        opsDomain: 'finance',
+        profiles: [{ id: 'bp-cached', name: 'Cached Company', industry: 'Cached' }],
+        activeProfileId: 'bp-cached',
+      })
+    );
+
+    render(
+      createElement(BusinessProvider, null, createElement(Probe))
+    );
+
+    expect(screen.getByText('none')).toBeTruthy();
+    expect(setRuntimeBusinessProfileIdSpy).not.toHaveBeenCalledWith('bp-cached');
   });
 });

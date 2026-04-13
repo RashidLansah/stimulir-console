@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { normalizeMarkdownForDisplay, parseArtifactsFromText, stripArtifactMarkupFromText, toArtifactType } from './parser';
+import {
+  isInlineWidgetArtifactPayload,
+  normalizeMarkdownForDisplay,
+  parseArtifactsFromText,
+  stripArtifactMarkupFromText,
+  toArtifactType,
+} from './parser';
 
 describe('artifact parser', () => {
   it('extracts antArtifact blocks', () => {
@@ -49,6 +55,30 @@ describe('artifact parser', () => {
     expect(toArtifactType('application/vnd.ant.react')).toBe('application/vnd.ant.react');
     expect(toArtifactType('application/vnd.stimulir.finance+json')).toBe('application/vnd.stimulir.finance+json');
     expect(toArtifactType('application/vnd.stimulir.grid+json')).toBe('application/vnd.stimulir.grid+json');
+  });
+
+  it('classifies stimulir widget payloads as inline widgets', () => {
+    expect(
+      isInlineWidgetArtifactPayload({
+        type: 'application/vnd.stimulir.widget+html',
+        content: '<div style="padding:12px">Widget</div>',
+      })
+    ).toBe(true);
+  });
+
+  it('classifies interactive html artifacts with sendPrompt as inline widgets but keeps plain html artifacts eligible', () => {
+    expect(
+      isInlineWidgetArtifactPayload({
+        type: 'text/html',
+        content: '<div style="padding:12px"><button onclick="sendPrompt(\'Review\')">Review</button></div>',
+      })
+    ).toBe(true);
+    expect(
+      isInlineWidgetArtifactPayload({
+        type: 'text/html',
+        content: '<div style="padding:12px">Static chart</div>',
+      })
+    ).toBe(false);
   });
 
   it('strips complete artifact markup from visible content', () => {

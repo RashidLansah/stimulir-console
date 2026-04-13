@@ -22,6 +22,7 @@ import {
   type OnboardingOpsDomain,
   type SetupStepDescriptor,
 } from '@/lib/onboarding';
+import { SETUP_TUTOR_TARGET_IDS } from '@/lib/onboarding-tutor';
 import { toCapabilityOpsDomain } from '@/lib/capabilities/scope';
 import { cn } from '@/lib/utils';
 import {
@@ -82,6 +83,7 @@ function StepShell({
   icon,
   status,
   optional = false,
+  targetId,
   children,
 }: {
   title: string;
@@ -89,10 +91,14 @@ function StepShell({
   icon: React.ReactNode;
   status: 'pending' | 'in_progress' | 'complete';
   optional?: boolean;
+  targetId?: string;
   children: React.ReactNode;
 }) {
   return (
-    <div className="rounded-2xl border border-border bg-card/95 p-4 shadow-sm">
+    <div
+      className="rounded-2xl border border-border bg-card/95 p-4 shadow-sm"
+      data-tutor-target-id={targetId}
+    >
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="flex min-w-0 items-start gap-3">
           <div className="mt-0.5 flex h-10 w-10 items-center justify-center rounded-xl bg-primary/10 text-primary">
@@ -143,15 +149,14 @@ export function SetupFlowCards({
 }) {
   const processedEventIdsRef = useRef<Set<string>>(new Set());
   const draftCreationAttemptedRef = useRef(false);
+  const seededProfileCardKeyRef = useRef('');
   const { user, updateUserMetadata, completePlanOnboarding } = useAuth();
   const { activeProfile, profiles, loading: businessLoading, refreshProfiles, setActiveProfile } = useBusiness();
   const { addToast } = useToast();
   const { confirm } = useAppDialog();
 
   const profile = resolveSetupProfile(activeProfile, profiles);
-  const [profileName, setProfileName] = useState('');
-  const [industry, setIndustry] = useState('');
-  const [savingProfile, setSavingProfile] = useState(false);
+  const [loadingProfileCard, setLoadingProfileCard] = useState(false);
   const [loadingBilling, setLoadingBilling] = useState(false);
   const [products, setProducts] = useState<BillingProduct[]>([]);
   const [customerSnapshot, setCustomerSnapshot] = useState<BillingCustomerResponse | null>(null);
@@ -181,6 +186,8 @@ export function SetupFlowCards({
       (row) => row.provider === 'attio' || row.provider === 'stripe',
     );
   }, [profile]);
+  const profileDraftName = String(profile?.name || user?.signup_business_name || '').trim();
+  const profileDraftIndustry = String(profile?.industry || user?.signup_industry || '').trim();
   const setupReady = profileConfirmed && planSelected && goalSelected && explicitDefaultDomain;
   const setupCapabilityScope = useMemo(
     () => ({
@@ -200,13 +207,6 @@ export function SetupFlowCards({
       onExtAppCards(cards);
     }
   }, [onExtAppCards, setupCapabilityScope]);
-
-  useEffect(() => {
-    const nextName = profile?.name || user?.signup_business_name || '';
-    const nextIndustry = profile?.industry || user?.signup_industry || '';
-    setProfileName((current) => (current || nextName ? current || nextName : ''));
-    setIndustry((current) => (current || nextIndustry ? current || nextIndustry : ''));
-  }, [profile?.industry, profile?.name, user?.signup_business_name, user?.signup_industry]);
 
   useEffect(() => {
     setDefaultDomain(getDefaultOpsDomain(user));
@@ -265,6 +265,52 @@ export function SetupFlowCards({
       }
     })();
   }, [addToast, businessLoading, emitExtAppCards, profile, refreshProfiles, setActiveProfile, setupCapabilityScope, user]);
+
+  useEffect(() => {
+    if (!onExtAppCards) return;
+    if (profileConfirmed) {
+      setLoadingProfileCard(false);
+      return;
+    }
+
+    const profileId = String(profile?.id || '').trim();
+    if (!profileId) {
+      setLoadingProfileCard(false);
+      return;
+    }
+
+    const seedKey = `${sessionId || 'setup'}:${profileId}`;
+    if (seededProfileCardKeyRef.current === seedKey) return;
+    seededProfileCardKeyRef.current = seedKey;
+
+    let cancelled = false;
+    setLoadingProfileCard(true);
+
+    void capabilitiesApi.execute({
+      key: 'get_business_profile_confirmation_card',
+      scope: {
+        ...setupCapabilityScope,
+        businessProfileId: profileId,
+      },
+      args: {
+        profileId,
+      },
+      confirmed: true,
+    }).then((response) => {
+      if (cancelled) return;
+      emitExtAppCards(response);
+    }).catch((error) => {
+      if (cancelled) return;
+      seededProfileCardKeyRef.current = '';
+      console.error('Failed to seed setup business profile confirmation card:', error);
+    }).finally(() => {
+      if (!cancelled) setLoadingProfileCard(false);
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [emitExtAppCards, onExtAppCards, profile?.id, profileConfirmed, sessionId, setupCapabilityScope]);
 
   useEffect(() => {
     let mounted = true;
@@ -384,8 +430,8 @@ export function SetupFlowCards({
         resumeToken: `${sessionId || 'setup'}:business_profile_confirm`,
         payload: {
           businessProfileId: profile?.id || null,
-          name: profileName,
-          industry,
+          name: profileDraftName,
+          industry: profileDraftIndustry,
         },
         requiresConfirmation: true,
       },
@@ -445,12 +491,12 @@ export function SetupFlowCards({
     defaultDomain,
     explicitDefaultDomain,
     goalSelected,
-    industry,
     loadingBilling,
     planSelected,
     profile,
     profileConfirmed,
-    profileName,
+    profileDraftIndustry,
+    profileDraftName,
     providerConnections,
     savingGoal,
     savingDomain,
@@ -467,63 +513,6 @@ export function SetupFlowCards({
       sessionId,
     });
   }, [checklist, defaultDomain, onStateChange, sessionId, setupReady]);
-
-  const saveProfile = useCallback(async () => {
-    const nextName = profileName.trim();
-    const nextIndustry = industry.trim();
-    if (!nextName) {
-      addToast('Business name is required.', 'warning');
-      return;
-    }
-    setSavingProfile(true);
-    try {
-      const payload = {
-        name: nextName,
-        industry: nextIndustry || undefined,
-        metadata: {
-          ...(profile?.metadata || {}),
-          setup_draft: false,
-          onboarding_status: 'confirmed',
-        },
-      };
-      if (profile?.id) {
-        const response = await capabilitiesApi.execute({
-          key: 'update_business_profile',
-          scope: setupCapabilityScope,
-          args: {
-            profileId: profile.id,
-            ...payload,
-          },
-          confirmed: true,
-        });
-        emitExtAppCards(response);
-        const businessProfile = (response.result.data?.businessProfile || null) as BusinessProfile | null;
-        if (businessProfile) {
-          setActiveProfile(businessProfile);
-        }
-      } else {
-        const response = await capabilitiesApi.execute({
-          key: 'create_business_profile',
-          scope: setupCapabilityScope,
-          args: payload,
-          confirmed: true,
-        });
-        emitExtAppCards(response);
-        const businessProfile = (response.result.data?.businessProfile || null) as BusinessProfile | null;
-        if (businessProfile) {
-          setActiveProfile(businessProfile);
-        }
-      }
-      await refreshProfiles();
-      await updateUserMetadata({ stimulir_onboarding_stage: 'business_profile_confirmed' });
-      addToast('Business profile confirmed.', 'success');
-    } catch (error: any) {
-      console.error('Failed to save business profile during setup:', error);
-      addToast(error?.response?.data?.detail || 'Failed to save business profile.', 'error');
-    } finally {
-      setSavingProfile(false);
-    }
-  }, [addToast, industry, profile?.id, profile?.metadata, profileName, refreshProfiles, setActiveProfile]);
 
   const saveDomainPreference = useCallback(async () => {
     setSavingDomain(true);
@@ -770,40 +759,44 @@ export function SetupFlowCards({
             description="We created a draft business profile from your signup details. Confirm it before entering the workspace."
             icon={<Building2 className="h-5 w-5" />}
             status={profileConfirmed ? 'complete' : profile ? 'in_progress' : 'pending'}
+            targetId={SETUP_TUTOR_TARGET_IDS.businessProfileSection}
           >
-            <div className="grid gap-3 sm:grid-cols-2">
-              <label className="space-y-1">
-                <span className="text-xs font-medium text-muted-foreground">Business name</span>
-                <input
-                  value={profileName}
-                  onChange={(event) => setProfileName(event.target.value)}
-                  className="h-11 w-full rounded-xl border border-border bg-card px-3 text-sm text-foreground outline-none transition-colors focus:border-primary/40"
-                  placeholder="Acme Corporation"
-                />
-              </label>
-              <label className="space-y-1">
-                <span className="text-xs font-medium text-muted-foreground">Industry</span>
-                <input
-                  value={industry}
-                  onChange={(event) => setIndustry(event.target.value)}
-                  className="h-11 w-full rounded-xl border border-border bg-card px-3 text-sm text-foreground outline-none transition-colors focus:border-primary/40"
-                  placeholder="SaaS"
-                />
-              </label>
-            </div>
-            <div className="mt-3 flex items-center justify-between gap-3">
-              <p className="text-xs text-muted-foreground">
-                {profileConfirmed ? 'This profile is ready for setup.' : 'Confirming the profile also clears the draft flag.'}
-              </p>
-              <button
-                type="button"
-                onClick={() => void saveProfile()}
-                disabled={savingProfile || !profileName.trim()}
-                className="inline-flex h-10 items-center gap-2 rounded-xl bg-primary px-4 text-sm font-semibold text-primary-foreground transition-colors hover:brightness-95 disabled:cursor-not-allowed disabled:opacity-60"
-              >
-                {savingProfile ? <Loader2 className="h-4 w-4 animate-spin" /> : <CheckCircle2 className="h-4 w-4" />}
-                <span>{profileConfirmed ? 'Update profile' : 'Confirm profile'}</span>
-              </button>
+            <div className="rounded-2xl border border-border bg-card/70 p-4">
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div className="space-y-1">
+                  <span className="text-xs font-medium text-muted-foreground">Business name</span>
+                  <div
+                    className="min-h-11 rounded-xl border border-border bg-background px-3 py-3 text-sm text-foreground"
+                    data-tutor-target-id={SETUP_TUTOR_TARGET_IDS.businessProfileNameInput}
+                  >
+                    {profileDraftName || 'Waiting for draft details'}
+                  </div>
+                </div>
+                <div className="space-y-1">
+                  <span className="text-xs font-medium text-muted-foreground">Industry</span>
+                  <div
+                    className="min-h-11 rounded-xl border border-border bg-background px-3 py-3 text-sm text-foreground"
+                    data-tutor-target-id={SETUP_TUTOR_TARGET_IDS.businessProfileIndustryInput}
+                  >
+                    {profileDraftIndustry || 'Add this in the confirmation mini-app'}
+                  </div>
+                </div>
+              </div>
+              <div className="mt-3 flex items-center justify-between gap-3">
+                <p className="text-xs text-muted-foreground">
+                  {profileConfirmed
+                    ? 'This profile is ready for setup.'
+                    : loadingProfileCard
+                      ? 'Opening the confirmation mini-app in the chat flow below.'
+                      : 'Review and save this draft in the confirmation mini-app below.'}
+                </p>
+                {loadingProfileCard ? (
+                  <div className="inline-flex items-center gap-2 rounded-full bg-secondary px-3 py-1 text-xs font-semibold text-muted-foreground">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    <span>Loading</span>
+                  </div>
+                ) : null}
+              </div>
             </div>
           </StepShell>
 
@@ -812,6 +805,7 @@ export function SetupFlowCards({
             description="Your workspace starts on Free so you can get to value immediately. Upgrade later when you need more automation or usage."
             icon={<CreditCard className="h-5 w-5" />}
             status={planSelected ? 'complete' : loadingBilling ? 'in_progress' : 'pending'}
+            targetId={SETUP_TUTOR_TARGET_IDS.freeTierSection}
           >
             <div className="rounded-2xl border border-emerald-200 bg-emerald-50/70 p-4">
               <div className="flex items-center justify-between gap-3">
@@ -843,18 +837,32 @@ export function SetupFlowCards({
             description="Pick the main job for this workspace so the agent can route you to the fastest first result."
             icon={<Sparkles className="h-5 w-5" />}
             status={goalSelected ? 'complete' : savingGoal ? 'in_progress' : 'pending'}
+            targetId={SETUP_TUTOR_TARGET_IDS.onboardingGoalSection}
           >
             <div className="flex flex-wrap gap-2">
               {[
-                { key: 'chase_invoices', label: 'Chase invoices / AP' },
-                { key: 'reconcile_books', label: 'Reconcile / bookkeeping' },
-                { key: 'reporting_insights', label: 'Reporting & insights' },
+                {
+                  key: 'chase_invoices',
+                  label: 'Chase invoices / AP',
+                  tutorTargetId: SETUP_TUTOR_TARGET_IDS.onboardingGoalChaseInvoices,
+                },
+                {
+                  key: 'reconcile_books',
+                  label: 'Reconcile / bookkeeping',
+                  tutorTargetId: SETUP_TUTOR_TARGET_IDS.onboardingGoalReconcileBooks,
+                },
+                {
+                  key: 'reporting_insights',
+                  label: 'Reporting & insights',
+                  tutorTargetId: SETUP_TUTOR_TARGET_IDS.onboardingGoalReportingInsights,
+                },
               ].map((item) => (
                 <button
                   key={item.key}
                   type="button"
                   onClick={() => void saveGoalPreference(item.key)}
                   disabled={savingGoal}
+                  data-tutor-target-id={item.tutorTargetId}
                   className={cn(
                     'rounded-xl border px-4 py-2 text-sm font-medium transition-colors',
                     onboardingGoal === item.key
@@ -874,6 +882,7 @@ export function SetupFlowCards({
             icon={<Link2 className="h-5 w-5" />}
             status={providerConnections.length > 0 ? 'complete' : connectingProvider ? 'in_progress' : 'pending'}
             optional
+            targetId={SETUP_TUTOR_TARGET_IDS.integrationsSection}
           >
             <div className="grid gap-3 md:grid-cols-2">
               {[
@@ -881,11 +890,13 @@ export function SetupFlowCards({
                   key: 'attio' as const,
                   title: 'Attio',
                   blurb: 'Sync business CRM context into the finance workspace.',
+                  tutorTargetId: SETUP_TUTOR_TARGET_IDS.integrationsAttio,
                 },
                 {
                   key: 'stripe' as const,
                   title: 'Stripe',
                   blurb: 'Connect revenue data and customer payment activity.',
+                  tutorTargetId: SETUP_TUTOR_TARGET_IDS.integrationsStripe,
                 },
               ].map((providerOption) => {
                 const connected = providerConnections.some((item) => item.provider === providerOption.key);
@@ -895,6 +906,7 @@ export function SetupFlowCards({
                     type="button"
                     onClick={() => void startFinanceOAuth(providerOption.key)}
                     disabled={!profile?.id || Boolean(connectingProvider)}
+                    data-tutor-target-id={providerOption.tutorTargetId}
                     className="rounded-2xl border border-border bg-card p-4 text-left transition-colors hover:border-primary/35 hover:bg-secondary/30 disabled:cursor-not-allowed disabled:opacity-60"
                   >
                     <div className="flex items-center justify-between gap-3">
@@ -919,13 +931,19 @@ export function SetupFlowCards({
             description="This becomes the default Chat Agent domain after setup. You can still switch domains later."
             icon={<BriefcaseBusiness className="h-5 w-5" />}
             status={explicitDefaultDomain ? 'complete' : savingDomain ? 'in_progress' : 'pending'}
+            targetId={SETUP_TUTOR_TARGET_IDS.defaultWorkspaceSection}
           >
             <div className="flex flex-wrap gap-2">
-              {(['finance', 'engineering', 'growth'] as const).map((domain) => (
+              {([
+                { domain: 'finance', tutorTargetId: SETUP_TUTOR_TARGET_IDS.defaultWorkspaceFinance },
+                { domain: 'engineering', tutorTargetId: SETUP_TUTOR_TARGET_IDS.defaultWorkspaceEngineering },
+                { domain: 'growth', tutorTargetId: SETUP_TUTOR_TARGET_IDS.defaultWorkspaceGrowth },
+              ] as const).map(({ domain, tutorTargetId }) => (
                 <button
                   key={domain}
                   type="button"
                   onClick={() => setDefaultDomain(domain)}
+                  data-tutor-target-id={tutorTargetId}
                   className={cn(
                     'rounded-xl border px-4 py-2 text-sm font-medium transition-colors',
                     defaultDomain === domain
@@ -943,6 +961,7 @@ export function SetupFlowCards({
                 type="button"
                 onClick={() => void saveDomainPreference()}
                 disabled={savingDomain}
+                data-tutor-target-id={SETUP_TUTOR_TARGET_IDS.defaultWorkspaceSaveButton}
                 className="inline-flex h-10 items-center gap-2 rounded-xl border border-border bg-card px-4 text-sm font-semibold text-foreground transition-colors hover:bg-secondary/60 disabled:cursor-not-allowed disabled:opacity-60"
               >
                 {savingDomain ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4 text-primary" />}
@@ -956,6 +975,7 @@ export function SetupFlowCards({
             description="Finish setup and promote this chat into your default workspace."
             icon={<ArrowRight className="h-5 w-5" />}
             status={hasCompletedSetupCheckpoint(user) ? 'complete' : setupReady ? 'in_progress' : 'pending'}
+            targetId={SETUP_TUTOR_TARGET_IDS.enterWorkspaceSection}
           >
             <div className="flex flex-wrap items-center justify-between gap-3">
               <p className="text-xs text-muted-foreground">
@@ -967,6 +987,7 @@ export function SetupFlowCards({
                 type="button"
                 onClick={() => void enterWorkspace()}
                 disabled={!setupReady || enteringWorkspace}
+                data-tutor-target-id={SETUP_TUTOR_TARGET_IDS.enterWorkspaceButton}
                 className="inline-flex h-10 items-center gap-2 rounded-xl bg-primary px-4 text-sm font-semibold text-primary-foreground transition-colors hover:brightness-95 disabled:cursor-not-allowed disabled:opacity-60"
               >
                 {enteringWorkspace ? <Loader2 className="h-4 w-4 animate-spin" /> : <ArrowRight className="h-4 w-4" />}

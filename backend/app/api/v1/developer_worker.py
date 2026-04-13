@@ -120,6 +120,15 @@ async def list_agents(
     try:
         return await code_runtime_service.list_agents()
     except Exception as exc:
+        if isinstance(exc, CodeRuntimeUnavailableError):
+            logger.warning(
+                "Developer worker agents unavailable (code=%s retryable=%s status=%s): %s",
+                exc.error_code,
+                exc.retryable,
+                exc.status_code,
+                str(exc),
+            )
+            return []
         raise _service_error(exc)
 
 

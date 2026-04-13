@@ -11,6 +11,12 @@ export interface TaskFiltersState {
   confidenceRange: [number, number];
 }
 
+export interface TaskFilterStatusOption {
+  value: string;
+  label: string;
+  color: string;
+}
+
 interface TaskFiltersProps {
   filters: TaskFiltersState;
   onChange: (filters: TaskFiltersState) => void;
@@ -18,6 +24,7 @@ interface TaskFiltersProps {
   onToggle: () => void;
   density?: DesktopHeaderDensity;
   iconOnly?: boolean;
+  statusOptions?: TaskFilterStatusOption[];
 }
 
 const FILTER_BUTTON_DENSITY_STYLES: Record<
@@ -45,7 +52,7 @@ const FILTER_BUTTON_DENSITY_STYLES: Record<
   },
 };
 
-const STATUS_OPTIONS = [
+const STATUS_OPTIONS: TaskFilterStatusOption[] = [
   { value: 'pending', label: 'Pending', color: 'bg-yellow-100 text-yellow-800 border-yellow-200' },
   { value: 'approved', label: 'Approved', color: 'bg-green-100 text-green-800 border-green-200' },
   { value: 'rejected', label: 'Rejected', color: 'bg-red-100 text-red-800 border-red-200' },
@@ -77,6 +84,7 @@ export function TaskFilters({
   onToggle,
   density = 'roomy',
   iconOnly = false,
+  statusOptions,
 }: TaskFiltersProps) {
   const activeFiltersCount =
     filters.status.length +
@@ -85,6 +93,7 @@ export function TaskFilters({
   const panelRef = useRef<HTMLDivElement | null>(null);
   const toggleRef = useRef<HTMLButtonElement | null>(null);
   const buttonStyles = FILTER_BUTTON_DENSITY_STYLES[density];
+  const resolvedStatusOptions = statusOptions ?? STATUS_OPTIONS;
 
   useEffect(() => {
     if (!isOpen) return;
@@ -206,7 +215,7 @@ export function TaskFilters({
                   >
                     All
                   </button>
-                  {STATUS_OPTIONS.map(option => (
+                  {resolvedStatusOptions.map(option => (
                     <button
                       key={option.value}
                       onClick={() => toggleStatus(option.value)}

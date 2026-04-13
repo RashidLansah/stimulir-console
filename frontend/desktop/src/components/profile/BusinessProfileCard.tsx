@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { motion } from 'framer-motion';
 import { PROVIDER_ICONS } from '@/lib/types/integration';
+import { normalizeBusinessProfileIndustry } from './business-profile-industry';
 
 // Integration status for business profiles
 export interface ProfileIntegration {
@@ -38,6 +39,7 @@ export interface BusinessProfile {
     threshold?: number;
     requires_approval?: boolean;
     requires_mfa?: boolean;
+    govern_mode_enabled?: boolean;
     approvers?: string[];
     auto_approve_categories?: string[];
   };
@@ -71,6 +73,7 @@ const PROFILE_PROVIDER_LABELS: Record<string, string> = {
   stripe: 'Stripe',
   gmail: 'Gmail',
   outlook: 'Outlook',
+  google_workspace: 'Google Workspace',
   github_mcp: 'GitHub',
   linear_mcp: 'Linear',
   notion_mcp: 'Notion',
@@ -166,6 +169,7 @@ export function BusinessProfileCard({ profile, isSelected, onClick, onSettings }
   const patternCount = Object.keys(profile.context_patterns || {}).length;
   const activeIntegrations = getActiveProfileIntegrations(profile);
   const connectedSummary = activeIntegrations.map(getProfileIntegrationDisplayName).join(' · ');
+  const industryLabel = normalizeBusinessProfileIndustry(profile.industry);
 
   return (
     <motion.div
@@ -173,28 +177,28 @@ export function BusinessProfileCard({ profile, isSelected, onClick, onSettings }
       whileTap={{ scale: 0.98 }}
       onClick={onClick}
       className={cn(
-        "bg-card border rounded-xl p-5 cursor-pointer transition-all",
+        "bg-card border rounded-xl p-4 sm:p-5 cursor-pointer transition-all",
         isSelected
           ? "border-primary ring-2 ring-primary/20 shadow-lg"
           : "border-border hover:border-primary/50 hover:shadow-md"
       )}
     >
       {/* Header */}
-      <div className="flex items-start justify-between mb-4">
-        <div className="flex items-center gap-3">
+      <div className="mb-4 flex items-start justify-between gap-3">
+        <div className="flex min-w-0 items-center gap-3">
           <div className="p-2.5 bg-primary/10 rounded-lg">
             <Building2 className="w-6 h-6 text-primary" />
           </div>
-          <div>
-            <h3 className="font-semibold text-foreground text-lg">{profile.name}</h3>
-            {profile.industry && (
-              <p className="text-sm text-muted-foreground">{profile.industry}</p>
+          <div className="min-w-0">
+            <h3 className="truncate text-lg font-semibold text-foreground">{profile.name}</h3>
+            {industryLabel && (
+              <p className="truncate text-sm text-muted-foreground">{industryLabel}</p>
             )}
           </div>
         </div>
         <button
           onClick={(e) => { e.stopPropagation(); onSettings?.(); }}
-          className="p-2 hover:bg-secondary rounded-lg transition-colors"
+          className="shrink-0 rounded-lg p-2 transition-colors hover:bg-secondary"
         >
           <Settings className="w-4 h-4 text-muted-foreground" />
         </button>
@@ -202,7 +206,7 @@ export function BusinessProfileCard({ profile, isSelected, onClick, onSettings }
 
       {/* Integration Status Badge */}
       {activeIntegrations.length > 0 ? (
-        <div className="flex items-center gap-3 px-3 py-2 rounded-lg mb-4 border bg-green-50 border-green-200 dark:bg-green-900/20 dark:border-green-800">
+        <div className="mb-4 flex flex-col items-start gap-3 rounded-lg border border-green-200 bg-green-50 px-3 py-2 dark:border-green-800 dark:bg-green-900/20 sm:flex-row sm:items-center">
           <ConnectedIntegrationStack integrations={activeIntegrations} />
           <div className="flex-1 min-w-0">
             <p className="text-xs font-medium truncate">
@@ -214,11 +218,11 @@ export function BusinessProfileCard({ profile, isSelected, onClick, onSettings }
               {activeIntegrations.length === 1 ? 'Connected' : connectedSummary}
             </p>
           </div>
-          <CheckCircle2 className="w-4 h-4 text-green-600 flex-shrink-0" />
+          <CheckCircle2 className="h-4 w-4 shrink-0 self-end text-green-600 sm:self-auto" />
         </div>
       ) : profile.integration ? (
         <div className={cn(
-          "flex items-center gap-2 px-3 py-2 rounded-lg mb-4 border",
+          "mb-4 flex flex-col items-start gap-2 rounded-lg border px-3 py-2 sm:flex-row sm:items-center",
           profile.integration.status === 'active'
             ? "bg-green-50 border-green-200 dark:bg-green-900/20 dark:border-green-800"
             : profile.integration.status === 'expired'
@@ -262,7 +266,7 @@ export function BusinessProfileCard({ profile, isSelected, onClick, onSettings }
       )}
 
       {/* Stats */}
-      <div className="grid grid-cols-3 gap-3 mb-4">
+      <div className="mb-4 grid grid-cols-3 gap-2 sm:gap-3">
         <div className="bg-secondary/50 rounded-lg p-3 text-center">
           <FileCheck className="w-4 h-4 mx-auto mb-1 text-blue-500" />
           <p className="text-lg font-semibold text-foreground">{profile.task_count || 0}</p>
@@ -282,7 +286,7 @@ export function BusinessProfileCard({ profile, isSelected, onClick, onSettings }
 
       {/* Metadata */}
       {(profile.metadata?.size || profile.metadata?.location) && (
-        <div className="flex items-center gap-4 text-sm text-muted-foreground mb-4">
+        <div className="mb-4 flex flex-wrap items-center gap-x-4 gap-y-2 text-sm text-muted-foreground">
           {profile.metadata?.size && (
             <span className="flex items-center gap-1">
               <Users className="w-3.5 h-3.5" />
@@ -299,12 +303,12 @@ export function BusinessProfileCard({ profile, isSelected, onClick, onSettings }
       )}
 
       {/* Footer */}
-      <div className="flex items-center justify-between pt-3 border-t border-border">
-        <div className="flex items-center gap-2 text-xs text-muted-foreground">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3">
+        <div className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
           <Clock className="w-3.5 h-3.5" />
-          <span>Updated {formatDate(profile.updated_at)}</span>
+          <span className="truncate">Updated {formatDate(profile.updated_at)}</span>
         </div>
-        <ChevronRight className="w-4 h-4 text-muted-foreground" />
+        <ChevronRight className="h-4 w-4 shrink-0 text-muted-foreground" />
       </div>
     </motion.div>
   );

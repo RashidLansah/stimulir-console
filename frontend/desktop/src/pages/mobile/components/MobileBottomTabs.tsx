@@ -3,25 +3,29 @@ import { useEffect, useRef } from 'react';
 import { cn } from '@/lib/utils';
 
 type TabId = 'home' | 'inbox' | 'live' | 'more';
+type TabItem = { id: TabId; label: string; icon: React.ReactNode };
 
 export function MobileBottomTabs({
   active,
   onNavigate,
   liveActive = false,
+  showHome = true,
   variant = 'fixed',
 }: {
   active: TabId;
   onNavigate: (tab: TabId) => void;
   liveActive?: boolean;
+  showHome?: boolean;
   variant?: 'fixed' | 'inline';
 }) {
   const navRef = useRef<HTMLElement | null>(null);
-  const items: Array<{ id: TabId; label: string; icon: React.ReactNode }> = [
-    { id: 'home', label: 'Task', icon: <ClipboardList className="h-5 w-5" /> },
+  const allItems: TabItem[] = [
     { id: 'inbox', label: 'Inbox', icon: <MessageSquareText className="h-5 w-5" /> },
+    { id: 'home', label: 'Task', icon: <ClipboardList className="h-5 w-5" /> },
     { id: 'live', label: 'Workers', icon: <Bot className="h-5 w-5" /> },
     { id: 'more', label: 'More', icon: <MoreHorizontal className="h-5 w-5" /> },
   ];
+  const items = showHome ? allItems : allItems.filter((item) => item.id !== 'home');
 
   useEffect(() => {
     const el = navRef.current;
@@ -53,7 +57,7 @@ export function MobileBottomTabs({
       )}
       aria-label="Primary"
     >
-      <div className="grid h-full grid-cols-4 px-2 py-2">
+      <div className={cn('grid h-full px-2 py-2', showHome ? 'grid-cols-4' : 'grid-cols-3')}>
         {items.map((item) => {
           const isActive = item.id === active;
           const isLiveHighlighted = item.id === 'live' && liveActive;

@@ -1,11 +1,11 @@
-import { useState, useEffect, useMemo, useRef, useCallback } from 'react';
+import { useState, useEffect, useMemo, useRef, useCallback, type CSSProperties, type ReactNode, type RefObject } from 'react';
+import { createPortal } from 'react-dom';
 import { Clock, Globe, Cpu, RefreshCw, X, ChevronRight, Zap, Search, ArrowLeft, FileText, Brain, CheckCircle, XCircle, AlertTriangle, Eye, Play, Terminal, Bot, Activity } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import apiClient from '@/lib/api/client';
 import { useAuth } from '@/lib/auth/auth-context';
 import { useBusiness } from '@/lib/business-context';
 import { useLocation } from 'react-router-dom';
-import { DeveloperWorker } from '@/components/developer-worker/DeveloperWorker';
 import { DemandRadar } from '@/components/growth/DemandRadar';
 import { ExperimentLab } from '@/components/growth/ExperimentLab';
 import { GrowthOverview } from '@/components/growth/GrowthOverview';
@@ -88,6 +88,7 @@ interface WorkerStatusPopoverProps {
   onClose: () => void;
   opsDomain?: 'finance' | 'engineering' | 'growth';
   variant?: 'popover' | 'screen';
+  triggerRef?: RefObject<HTMLElement | null>;
   onGrowthItemSelect?: (selection: GrowthContextSelection) => void;
   engineeringSnapshot?: {
     backlog: number;
@@ -100,6 +101,11 @@ interface WorkerStatusPopoverProps {
       summary: string;
       status: string;
       taskType?: string;
+      linearIdentifier?: string;
+      leasedBy?: string;
+      leaseExpiresAt?: string;
+      attemptCount?: number;
+      source?: string;
     } | null;
   };
 }
@@ -171,23 +177,118 @@ const EMPTY_INGESTION_STATUS: IngestionStatus = {
 
 type WorkerTab = 'ingestion' | 'research' | 'bookkeeper';
 type GrowthWorkerTab = 'overview' | 'radar' | 'simulation' | 'leads' | 'playbook';
+type EngineeringWorkerSnapshot = NonNullable<WorkerStatusPopoverProps['engineeringSnapshot']>;
 const WORKER_TABS: WorkerTab[] = ['ingestion', 'research', 'bookkeeper'];
 const VIEW_MODES: ViewMode[] = ['overview', 'researched', 'failed', 'task-detail'];
+
+function renderWorkerOverlay(variant: 'popover' | 'screen', content: ReactNode): ReactNode {
+  if (variant === 'screen' || typeof document === 'undefined') return content;
+  return createPortal(content, document.body);
+}
+
+function parseMonthKey(monthKey: string | null): { year: number; month: number } | null {
+  if (!monthKey || !/^\d{4}-\d{2}$/.test(monthKey)) return null;
+  const [year, month] = monthKey.split('-').map((value) => Number.parseInt(value, 10));
+  if (!Number.isFinite(year) || !Number.isFinite(month) || month < 1 || month > 12) return null;
+  return { year, month };
+}
+
+function isEngineeringTaskRow(task: Record<string, any>): boolean {
+  const extracted = (task.extracted_data || {}) as Record<string, any>;
+  const rawDomain = String(
+    extracted.ops_domain ??
+    extracted.operation_domain ??
+    extracted.domain ??
+    ''
+  )
+    .toLowerCase()
+    .trim();
+  const tagSet = new Set((Array.isArray(task.tags) ? task.tags : []).map((tag: unknown) => String(tag).toLowerCase().trim()));
+  const taskType = String(task.task_type || task.type || '').toLowerCase().trim();
+
+  if (rawDomain === 'engineering_ops' || rawDomain === 'engineering') return true;
+  if (tagSet.has('engineering_ops') || tagSet.has('engineering')) return true;
+  if (taskType === 'developer_task' || taskType.startsWith('engineering_')) return true;
+  return false;
+}
+
+function taskMatchesMonth(task: Record<string, any>, monthScope: { year: number; month: number } | null): boolean {
+  if (!monthScope) return true;
+  const createdAt = new Date(String(task.created_at || ''));
+  if (Number.isNaN(createdAt.getTime())) return false;
+  return createdAt.getFullYear() === monthScope.year && createdAt.getMonth() + 1 === monthScope.month;
+}
+
+function buildEngineeringSnapshotFromRows(
+  rows: Array<Record<string, any>>,
+  monthKey: string | null,
+): EngineeringWorkerSnapshot {
+  const monthScope = parseMonthKey(monthKey);
+  const engineeringRows = rows.filter((task) => isEngineeringTaskRow(task) && taskMatchesMonth(task, monthScope));
+  const activeTask =
+    engineeringRows.find((task) => String(task.status || '').trim().toLowerCase() === 'leased') || null;
+  const extracted = (activeTask?.extracted_data || {}) as Record<string, any>;
+  const linear = (extracted.linear || {}) as Record<string, any>;
+
+  const counts = {
+    backlog: 0,
+    executing: 0,
+    blocked: 0,
+    completed: 0,
+    failed: 0,
+  };
+
+  for (const task of engineeringRows) {
+    const status = String(task.status || '').trim().toLowerCase();
+    if (status === 'pending') counts.backlog += 1;
+    else if (status === 'leased') counts.executing += 1;
+    else if (status === 'needs_context') counts.blocked += 1;
+    else if (status === 'approved' || status === 'completed' || status === 'booked') counts.completed += 1;
+    else if (status === 'failed') counts.failed += 1;
+  }
+
+  return {
+    ...counts,
+    currentTask: activeTask
+      ? {
+          id: String(activeTask.id || ''),
+          summary: String(activeTask.summary || ''),
+          status: String(activeTask.status || ''),
+          taskType: String(activeTask.task_type || activeTask.type || 'engineering_task'),
+          linearIdentifier: String(
+            linear.identifier ||
+            linear.issue_identifier ||
+            extracted.identifier ||
+            ''
+          ).trim() || undefined,
+          leasedBy: String(activeTask.leased_by || '').trim() || undefined,
+          leaseExpiresAt: String(activeTask.lease_expires_at || '').trim() || undefined,
+          attemptCount:
+            typeof activeTask.attempt_count === 'number' && Number.isFinite(activeTask.attempt_count)
+              ? activeTask.attempt_count
+              : undefined,
+          source:
+            String(extracted.source || extracted.source_kind || '').trim() ||
+            (linear.identifier ? 'linear' : ''),
+        }
+      : null,
+  };
+}
 
 export function WorkerStatusPopover({
   isOpen,
   onClose,
   opsDomain = 'finance',
   variant = 'popover',
+  triggerRef,
   onGrowthItemSelect: _onGrowthItemSelect,
   engineeringSnapshot,
 }: WorkerStatusPopoverProps) {
-  const { session, user } = useAuth();
+  const { session } = useAuth();
   const { activeProfile } = useBusiness();
   const location = useLocation();
   const isEngineeringOps = opsDomain === 'engineering';
   const isGrowthOps = opsDomain === 'growth';
-  const developerChatSessionId = `engineering-ops:${(user as any)?.id || 'anonymous'}:${activeProfile?.id || 'global'}`;
   const [status, setStatus] = useState<WorkerStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -203,9 +304,11 @@ export function WorkerStatusPopover({
   const [bookkeeperStatus, setBookkeeperStatus] = useState<BookkeeperStatus | null>(null);
   const [bookkeeperLoading, setBookkeeperLoading] = useState(true);
   const [bookkeeperError, setBookkeeperError] = useState<string | null>(null);
-  const [handoffNonce, setHandoffNonce] = useState(0);
-  const [selectedAgent, setSelectedAgent] = useState<'opencode' | 'claude' | 'codex'>('opencode');
-  const [agentSaving, setAgentSaving] = useState(false);
+  const [engineeringRuntimeSnapshot, setEngineeringRuntimeSnapshot] = useState<EngineeringWorkerSnapshot | null>(
+    engineeringSnapshot ?? null
+  );
+  const [engineeringLoading, setEngineeringLoading] = useState(false);
+  const [engineeringError, setEngineeringError] = useState<string | null>(null);
   const [growthStatus, setGrowthStatus] = useState<GrowthOpsStatusResponse | null>(null);
   const [growthActivity, setGrowthActivity] = useState<GrowthWorkerActivityResponse | null>(null);
   const growthStatusInFlightRef = useRef(false);
@@ -218,57 +321,10 @@ export function WorkerStatusPopover({
     () => `stimulir_overlay:worker-status:${variant}:${opsDomain}:${activeProfile?.id || 'no-profile'}:${location.pathname}`,
     [activeProfile?.id, location.pathname, opsDomain, variant]
   );
-
-  const [agentCredentials, setAgentCredentials] = useState<Record<string, boolean>>({});
-
-  // Load saved agent preference and credential status
-  useEffect(() => {
-    if (!isEngineeringOps || !activeProfile?.id) return;
-    apiClient
-      .get(`/api/v1/business-settings/${activeProfile.id}`)
-      .then((res) => {
-        const overrides = res.data?.ai_workspace_overrides;
-        const saved = typeof overrides === 'object' ? overrides?.engineering_agent : null;
-        if (saved === 'opencode' || saved === 'claude' || saved === 'codex') {
-          setSelectedAgent(saved);
-        }
-      })
-      .catch(() => {});
-    // Fetch credential status from code-runtime
-    apiClient
-      .get('/api/v1/developer-worker/agents')
-      .then((res) => {
-        const agents = Array.isArray(res.data) ? res.data : [];
-        const creds: Record<string, boolean> = {};
-        for (const agent of agents) {
-          if (agent?.id) creds[agent.id] = Boolean(agent.credentialsAvailable);
-        }
-        setAgentCredentials(creds);
-      })
-      .catch(() => {});
-  }, [activeProfile?.id, isEngineeringOps]);
-
-  const handleAgentChange = useCallback(
-    async (agent: 'opencode' | 'claude' | 'codex') => {
-      setSelectedAgent(agent);
-      if (!activeProfile?.id) return;
-      setAgentSaving(true);
-      try {
-        // Read current overrides, merge in new agent, save back
-        const res = await apiClient.get(`/api/v1/business-settings/${activeProfile.id}`);
-        const currentOverrides =
-          typeof res.data?.ai_workspace_overrides === 'object' ? res.data.ai_workspace_overrides : {};
-        await apiClient.put(`/api/v1/business-settings/${activeProfile.id}`, {
-          ai_workspace_overrides: { ...currentOverrides, engineering_agent: agent },
-        });
-      } catch {
-        // Best-effort — selection is still applied locally
-      } finally {
-        setAgentSaving(false);
-      }
-    },
-    [activeProfile?.id]
-  );
+  const currentMonthKey = useMemo(() => {
+    const month = new URLSearchParams(location.search).get('month');
+    return month && /^\d{4}-\d{2}$/.test(month) ? month : null;
+  }, [location.search]);
 
   const growthWorkerRow = getWorker('growth_worker');
   const growthWorkerEnabled = isWorkerActionable('growth_worker');
@@ -380,6 +436,54 @@ export function WorkerStatusPopover({
     }
     return `${fallback} (${response.status})`;
   };
+
+  useEffect(() => {
+    if (!isEngineeringOps) return;
+    setEngineeringRuntimeSnapshot(engineeringSnapshot ?? null);
+    if (engineeringSnapshot) {
+      setEngineeringError(null);
+      setEngineeringLoading(false);
+    }
+  }, [engineeringSnapshot, isEngineeringOps]);
+
+  const fetchEngineeringSnapshot = useCallback(
+    async (isManualRefresh = false) => {
+      if (!activeProfile?.id) {
+        setEngineeringRuntimeSnapshot(null);
+        setEngineeringLoading(false);
+        setEngineeringError(null);
+        return;
+      }
+
+      if (isManualRefresh) setRefreshing(true);
+      setEngineeringLoading(true);
+      try {
+        const limit = 200;
+        const rows: Array<Record<string, any>> = [];
+        for (let skip = 0; ; skip += limit) {
+          // eslint-disable-next-line no-await-in-loop
+          const response = await apiClient.get('/api/v1/tasks/', {
+            params: {
+              skip,
+              limit,
+              business_profile_id: activeProfile.id,
+            },
+          });
+          const page = Array.isArray(response.data) ? response.data : [];
+          rows.push(...page);
+          if (page.length < limit) break;
+        }
+        setEngineeringRuntimeSnapshot(buildEngineeringSnapshotFromRows(rows, currentMonthKey));
+        setEngineeringError(null);
+      } catch (err) {
+        setEngineeringError(err instanceof Error ? err.message : 'Failed to load engineering worker status');
+      } finally {
+        setEngineeringLoading(false);
+        if (isManualRefresh) setRefreshing(false);
+      }
+    },
+    [activeProfile?.id, currentMonthKey]
+  );
 
 
   const resetTask = async (taskId: string, options: { resetAttempts?: boolean; resetConfidence?: boolean } = {}) => {
@@ -555,6 +659,15 @@ export function WorkerStatusPopover({
       if (isManualRefresh) setRefreshing(false);
     }
   };
+
+  useEffect(() => {
+    if (!isEngineeringOps || !isOpen || engineeringSnapshot) return;
+    void fetchEngineeringSnapshot();
+    const interval = setInterval(() => {
+      void fetchEngineeringSnapshot();
+    }, GROWTH_STATUS_POLL_MS);
+    return () => clearInterval(interval);
+  }, [engineeringSnapshot, fetchEngineeringSnapshot, isEngineeringOps, isOpen]);
 
   // Use SSE for real-time streaming when popover is open
   useEffect(() => {
@@ -776,6 +889,9 @@ export function WorkerStatusPopover({
       if (target instanceof Element && target.closest('[data-sim-results-overlay="true"]')) {
         return;
       }
+      if (triggerRef?.current?.contains(target)) {
+        return;
+      }
       if (panelRef.current && !panelRef.current.contains(target)) {
         onClose();
       }
@@ -787,241 +903,249 @@ export function WorkerStatusPopover({
       document.removeEventListener('mousedown', handlePointerDown);
       document.removeEventListener('touchstart', handlePointerDown);
     };
-  }, [isOpen, isScreen, variant, onClose]);
+  }, [isOpen, isScreen, variant, onClose, triggerRef]);
 
   if (!isOpen) return null;
 
   const unifiedPanelClassName = isScreen
     ? 'relative z-10 h-full w-full overflow-hidden bg-card'
-    : 'fixed top-16 left-4 right-4 md:left-auto md:right-4 md:w-[420px] z-50 h-[min(82vh,720px)] overflow-hidden rounded-xl border border-border bg-card shadow-2xl';
+    : 'overflow-hidden rounded-xl border border-border bg-card shadow-2xl';
   const developerPanelClassName = isScreen
     ? 'relative z-10 flex h-full w-full flex-col overflow-hidden bg-card'
-    : 'fixed inset-2 z-50 flex flex-col overflow-hidden rounded-xl border border-border bg-card shadow-2xl md:inset-auto md:top-16 md:right-4 md:left-auto md:w-[min(96vw,1100px)] md:h-[min(86vh,820px)]';
+    : 'flex flex-col overflow-hidden rounded-xl border border-border bg-card shadow-2xl';
   const growthPanelClassName = isScreen
     ? 'relative z-10 h-full w-full overflow-hidden bg-white dark:bg-card'
-    : 'fixed top-16 left-4 right-4 md:left-auto md:right-4 md:w-[420px] z-50 h-[min(82vh,720px)] overflow-hidden rounded-xl border border-border bg-card shadow-2xl';
+    : 'overflow-hidden rounded-xl border border-border bg-card shadow-2xl';
+  const unifiedPanelStyle = isScreen
+    ? undefined
+    : ({
+        position: 'fixed',
+        top: '64px',
+        right: '16px',
+        width: '420px',
+        maxWidth: 'calc(100vw - 32px)',
+        height: '720px',
+        maxHeight: 'calc(100vh - 80px)',
+        zIndex: 11000,
+      } satisfies CSSProperties);
+  const developerPanelStyle = isScreen
+    ? undefined
+    : ({
+        position: 'fixed',
+        top: '64px',
+        right: '16px',
+        width: '420px',
+        maxWidth: 'calc(100vw - 32px)',
+        height: '640px',
+        maxHeight: 'calc(100vh - 80px)',
+        zIndex: 11000,
+      } satisfies CSSProperties);
+  const growthPanelStyle = isScreen
+    ? undefined
+    : ({
+        position: 'fixed',
+        top: '64px',
+        right: '16px',
+        width: '420px',
+        maxWidth: 'calc(100vw - 32px)',
+        height: '640px',
+        maxHeight: 'calc(100vh - 80px)',
+        zIndex: 11000,
+      } satisfies CSSProperties);
 
   if (isEngineeringOps) {
+    const effectiveEngineeringSnapshot = engineeringSnapshot ?? engineeringRuntimeSnapshot;
+    const backlogCount = effectiveEngineeringSnapshot?.backlog ?? 0;
+    const reviewCount = (effectiveEngineeringSnapshot?.blocked ?? 0) + (effectiveEngineeringSnapshot?.completed ?? 0);
     const runStateLabel =
-      engineeringSnapshot?.executing && engineeringSnapshot.executing > 0
+      effectiveEngineeringSnapshot?.executing && effectiveEngineeringSnapshot.executing > 0
         ? 'Running'
+        : engineeringLoading
+          ? 'Syncing'
         : 'Idle';
-    const handoffTask = engineeringSnapshot?.currentTask
-      ? {
-          task_id: engineeringSnapshot.currentTask.id,
-          task_type: engineeringSnapshot.currentTask.taskType || 'engineering_task',
-          summary: engineeringSnapshot.currentTask.summary,
-          status: engineeringSnapshot.currentTask.status,
-          lane: 'executing',
-          business_profile_id: activeProfile?.id,
-        }
-      : null;
-    return (
+    const currentTask = effectiveEngineeringSnapshot?.currentTask ?? null;
+    const leaseRemaining = formatTimeRemaining(currentTask?.leaseExpiresAt);
+    const workerDiagnosticLabel = currentTask
+      ? 'Developer run active'
+      : backlogCount > 0
+        ? `${backlogCount} queued for dispatch`
+        : reviewCount > 0
+          ? `${reviewCount} waiting on review`
+          : 'No active lease';
+    const executionDiagnosticLabel = currentTask
+      ? currentTask.summary
+      : 'No active run';
+    const executionSecondaryLabel = currentTask
+      ? `${currentTask.linearIdentifier || currentTask.id.slice(0, 8)}${leaseRemaining ? ` · lease ${leaseRemaining}` : ''}`
+      : `${backlogCount} queued`;
+    return renderWorkerOverlay(
+      variant,
       <>
-        <div ref={panelRef} className={developerPanelClassName}>
+        <div
+          ref={panelRef}
+          data-testid="worker-status-popover"
+          className={developerPanelClassName}
+          style={developerPanelStyle}
+        >
           <div className="flex shrink-0 items-center justify-between border-b border-border bg-white px-4 py-3 dark:bg-card">
             <div className="flex items-center gap-2">
-              <div className="h-2 w-2 rounded-full bg-indigo-500" />
+              <div className={cn('h-2 w-2 rounded-full', runStateLabel === 'Running' ? 'bg-emerald-500 animate-pulse' : 'bg-indigo-500')} />
               <span className="text-sm font-semibold text-foreground">Developer Worker</span>
             </div>
-            <div className="rounded-full border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
-              Worker {runStateLabel}
-            </div>
-            {!isScreen ? (
+            <div className="flex items-center gap-2">
+              <div className="rounded-full border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                Worker {runStateLabel}
+              </div>
               <button
-                onClick={onClose}
-                className="p-1.5 rounded-xl border border-border bg-card hover:bg-secondary/60 transition-colors"
-                title="Close"
+                onClick={() => void fetchEngineeringSnapshot(true)}
+                disabled={refreshing || Boolean(engineeringSnapshot)}
+                className="p-1.5 rounded-xl border border-border bg-card hover:bg-secondary/60 transition-colors disabled:opacity-50"
+                title={engineeringSnapshot ? 'Status follows the active engineering board' : 'Refresh developer worker'}
               >
-                <X className="w-4 h-4 text-muted-foreground" />
+                <RefreshCw className={cn('w-4 h-4 text-muted-foreground', refreshing && !engineeringSnapshot && 'animate-spin')} />
               </button>
-            ) : (
-              <div className="w-8" />
-            )}
+              {!isScreen ? (
+                <button
+                  onClick={onClose}
+                  className="p-1.5 rounded-xl border border-border bg-card hover:bg-secondary/60 transition-colors"
+                  title="Close"
+                >
+                  <X className="w-4 h-4 text-muted-foreground" />
+                </button>
+              ) : (
+                <div className="w-8" />
+              )}
+            </div>
           </div>
           <div className="min-h-0 flex-1 overflow-y-auto p-3 scrollbar-hide">
-            <div className="mb-3 grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-5">
+            <div className="mb-3 grid grid-cols-2 gap-2">
               <div className="rounded-lg border border-yellow-200 bg-yellow-100/40 p-2 text-center">
-                <div className="text-lg font-semibold text-yellow-700">{engineeringSnapshot?.backlog ?? 0}</div>
+                <div className="text-lg font-semibold text-yellow-700">{effectiveEngineeringSnapshot?.backlog ?? 0}</div>
                 <div className="text-[10px] uppercase text-yellow-800/80">Backlog</div>
               </div>
               <div className="rounded-lg border border-indigo-200 bg-indigo-100/40 p-2 text-center">
-                <div className="text-lg font-semibold text-indigo-700">{engineeringSnapshot?.executing ?? 0}</div>
+                <div className="text-lg font-semibold text-indigo-700">{effectiveEngineeringSnapshot?.executing ?? 0}</div>
                 <div className="text-[10px] uppercase text-indigo-800/80">Executing</div>
               </div>
               <div className="rounded-lg border border-amber-200 bg-amber-100/40 p-2 text-center">
-                <div className="text-lg font-semibold text-amber-700">{engineeringSnapshot?.blocked ?? 0}</div>
+                <div className="text-lg font-semibold text-amber-700">{effectiveEngineeringSnapshot?.blocked ?? 0}</div>
                 <div className="text-[10px] uppercase text-amber-800/80">Blocked</div>
               </div>
               <div className="rounded-lg border border-emerald-200 bg-emerald-100/35 p-2 text-center">
-                <div className="text-lg font-semibold text-emerald-700">{engineeringSnapshot?.completed ?? 0}</div>
+                <div className="text-lg font-semibold text-emerald-700">{effectiveEngineeringSnapshot?.completed ?? 0}</div>
                 <div className="text-[10px] uppercase text-emerald-800/80">Completed</div>
               </div>
-              <div className="rounded-lg border border-red-200 bg-red-100/35 p-2 text-center">
-                <div className="text-lg font-semibold text-red-700">{engineeringSnapshot?.failed ?? 0}</div>
+              <div className="col-span-2 rounded-lg border border-red-200 bg-red-100/35 p-2 text-center">
+                <div className="text-lg font-semibold text-red-700">{effectiveEngineeringSnapshot?.failed ?? 0}</div>
                 <div className="text-[10px] uppercase text-red-800/80">Failed</div>
               </div>
             </div>
-
-            {/* Agent selector */}
-            <div className="mb-3 flex items-center gap-2 rounded-lg border border-border bg-secondary/20 px-3 py-2">
-              <span className="text-[11px] font-medium text-muted-foreground uppercase tracking-wide">Agent</span>
-              <select
-                value={selectedAgent}
-                onChange={(e) => handleAgentChange(e.target.value as typeof selectedAgent)}
-                disabled={agentSaving}
-                className="flex-1 rounded-md border border-border bg-card px-2 py-1 text-xs font-medium text-foreground focus:outline-none focus:ring-1 focus:ring-primary/40 disabled:opacity-50"
-              >
-                <option value="opencode">
-                  OpenCode{agentCredentials.opencode === false ? ' (no creds)' : ''}
-                </option>
-                <option value="claude">
-                  Claude Code{agentCredentials.claude === false ? ' (no creds)' : ''}
-                </option>
-                <option value="codex">
-                  Codex{agentCredentials.codex === false ? ' (no creds)' : ''}
-                </option>
-              </select>
-              <div className="flex items-center gap-1.5">
-                {agentSaving ? (
-                  <span className="text-[9px] text-muted-foreground">saving...</span>
-                ) : agentCredentials[selectedAgent] === true ? (
-                  <span className="h-2 w-2 rounded-full bg-green-500" title="Credentials available on code-runtime" />
-                ) : agentCredentials[selectedAgent] === false ? (
-                  <span className="h-2 w-2 rounded-full bg-amber-500" title="No credentials — run CLI auth on the code-runtime host" />
-                ) : (
-                  <span className="h-2 w-2 rounded-full bg-gray-300" title="Credential status unknown — click refresh" />
-                )}
-                <button
-                  type="button"
-                  onClick={async () => {
-                    try {
-                      const res = await apiClient.post('/api/v1/developer-worker/agents/refresh-credentials');
-                      const agents = Array.isArray(res.data?.agents) ? res.data.agents : [];
-                      const creds: Record<string, boolean> = {};
-                      for (const a of agents) {
-                        if (a?.id) creds[a.id] = Boolean(a.credentialsAvailable);
-                      }
-                      setAgentCredentials(creds);
-                    } catch { /* best-effort */ }
-                  }}
-                  className="rounded-md border border-border bg-card px-1.5 py-0.5 text-[9px] font-medium text-muted-foreground hover:bg-secondary/60 transition-colors"
-                  title="Re-scan credentials on code-runtime (after CLI login)"
-                >
-                  <RefreshCw className="inline h-2.5 w-2.5" />
-                </button>
+            <div className="mb-3">
+              <div className="mb-2 text-[10px] font-medium uppercase text-muted-foreground">Diagnostics</div>
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-3 rounded-lg bg-secondary/20 p-2">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <RefreshCw className={cn('h-3.5 w-3.5', currentTask ? 'text-green-600' : backlogCount > 0 ? 'text-amber-600' : 'text-muted-foreground')} />
+                    <div className="min-w-0">
+                      <div className="text-[10px] uppercase text-muted-foreground">Choreo Worker</div>
+                      <div className="truncate text-xs font-medium text-foreground">{workerDiagnosticLabel}</div>
+                    </div>
+                  </div>
+                  <span className={cn('text-xs font-semibold', currentTask ? 'text-green-600' : backlogCount > 0 ? 'text-amber-600' : 'text-muted-foreground')}>
+                    {currentTask ? 'Running' : backlogCount > 0 ? 'Queued' : 'Idle'}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-3 rounded-lg bg-secondary/20 p-2">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <Play className={cn('h-3.5 w-3.5', currentTask ? 'text-primary' : 'text-muted-foreground')} />
+                    <div className="min-w-0">
+                      <div className="text-[10px] uppercase text-muted-foreground">Execution</div>
+                      <div className="truncate text-xs font-medium text-foreground">{executionDiagnosticLabel}</div>
+                    </div>
+                  </div>
+                  <div className="text-right">
+                    <div className={cn('text-xs font-semibold', currentTask ? 'text-primary' : 'text-muted-foreground')}>
+                      {currentTask ? 'Executing' : 'Idle'}
+                    </div>
+                    <div className="text-[10px] text-muted-foreground">{executionSecondaryLabel}</div>
+                  </div>
+                </div>
               </div>
             </div>
 
-            {/* Agent credential auth prompt */}
-            {agentCredentials[selectedAgent] === false && (
-              <div className="mb-3 rounded-lg border border-amber-200 bg-amber-50/60 px-3 py-2.5">
-                <p className="text-xs font-medium text-amber-900 mb-1.5">
-                  {selectedAgent === 'claude' ? 'Claude Code' : selectedAgent === 'codex' ? 'Codex' : 'OpenCode'} needs authentication
-                </p>
-                <p className="text-[11px] text-amber-800/80 mb-2">
-                  Run this on the code-runtime host, then click refresh:
-                </p>
-                <div className="flex items-center gap-1.5">
-                  <code className="flex-1 rounded-md bg-amber-100/80 px-2 py-1 text-[11px] font-mono text-amber-900 select-all">
-                    {selectedAgent === 'claude'
-                      ? 'claude auth login'
-                      : selectedAgent === 'codex'
-                        ? 'codex auth login'
-                        : 'opencode auth login'}
-                  </code>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const cmd = selectedAgent === 'claude'
-                        ? 'claude auth login'
-                        : selectedAgent === 'codex'
-                          ? 'codex auth login'
-                          : 'opencode auth login';
-                      navigator.clipboard?.writeText(cmd).catch(() => {});
-                    }}
-                    className="shrink-0 rounded-md border border-amber-300 bg-amber-100 px-2 py-1 text-[10px] font-medium text-amber-800 hover:bg-amber-200 transition-colors"
-                    title="Copy command"
-                  >
-                    Copy
-                  </button>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      try {
-                        const res = await apiClient.post('/api/v1/developer-worker/agents/refresh-credentials');
-                        const agents = Array.isArray(res.data?.agents) ? res.data.agents : [];
-                        const creds: Record<string, boolean> = {};
-                        for (const a of agents) {
-                          if (a?.id) creds[a.id] = Boolean(a.credentialsAvailable);
-                        }
-                        setAgentCredentials(creds);
-                      } catch { /* best-effort */ }
-                    }}
-                    className="shrink-0 rounded-md border border-amber-300 bg-amber-100 px-2 py-1 text-[10px] font-medium text-amber-800 hover:bg-amber-200 transition-colors"
-                    title="Check if credentials are now available"
-                  >
-                    <RefreshCw className="inline h-2.5 w-2.5 mr-0.5" />
-                    Refresh
-                  </button>
+            {currentTask ? (
+              <div className="rounded-lg border border-border bg-card p-3 shadow-sm">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <p className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">Active Task</p>
+                    <p className="mt-1 text-sm font-semibold text-foreground">{currentTask.summary}</p>
+                  </div>
+                  <span className="rounded-full border border-indigo-200 bg-indigo-100 px-2 py-0.5 text-[10px] font-semibold uppercase text-indigo-700">
+                    Executing
+                  </span>
                 </div>
-                <p className="mt-1.5 text-[10px] text-amber-700/70">
-                  Or extract existing tokens: <code className="bg-amber-100/80 px-1 rounded text-[10px]">code-runtime credentials extract-env --export</code>
-                </p>
-              </div>
-            )}
-
-            {/* Choreo pipeline step indicator */}
-            {handoffTask ? (
-              <div className="mb-3 rounded-lg border border-indigo-200 bg-indigo-50/50 px-3 py-2">
-                <div className="mb-1.5 flex items-center justify-between">
-                  <p className="text-xs font-medium text-foreground truncate max-w-[70%]">
-                    {handoffTask.summary}
-                  </p>
-                  <span className="rounded-full bg-indigo-100 px-1.5 py-0.5 text-[9px] font-semibold text-indigo-700 uppercase">executing</span>
+                <div className="mt-3 grid grid-cols-2 gap-2 text-[11px]">
+                  <div className="rounded-md border border-border bg-secondary/20 px-2.5 py-2">
+                    <p className="text-muted-foreground">Issue</p>
+                    <p className="mt-0.5 font-medium text-foreground">{currentTask.linearIdentifier || currentTask.taskType || 'engineering task'}</p>
+                  </div>
+                  <div className="rounded-md border border-border bg-secondary/20 px-2.5 py-2">
+                    <p className="text-muted-foreground">Worker</p>
+                    <p className="mt-0.5 font-medium text-foreground">{currentTask.leasedBy || 'engineering-choreo-worker'}</p>
+                  </div>
+                  <div className="rounded-md border border-border bg-secondary/20 px-2.5 py-2">
+                    <p className="text-muted-foreground">Task</p>
+                    <p className="mt-0.5 font-medium text-foreground">{currentTask.id.slice(0, 8)}...</p>
+                  </div>
+                  <div className="rounded-md border border-border bg-secondary/20 px-2.5 py-2">
+                    <p className="text-muted-foreground">Lease</p>
+                    <p className="mt-0.5 font-medium text-foreground">{leaseRemaining || 'active'}</p>
+                  </div>
                 </div>
-                <p className="text-[10px] text-muted-foreground mb-2">Task {handoffTask.task_id?.slice(0, 8)}...</p>
-                {/* Pipeline steps */}
-                <div className="flex items-center gap-1">
-                  {['load', 'agent', 'session', 'bootstrap', 'execute', 'finalize'].map((step, i) => (
-                    <div key={step} className="flex items-center gap-1">
-                      {i > 0 && <div className="h-px w-2 bg-indigo-200" />}
-                      <div className={cn(
-                        "rounded-full px-1.5 py-0.5 text-[8px] font-medium uppercase",
-                        i < 4 ? "bg-indigo-200 text-indigo-800" : "bg-indigo-100 text-indigo-400"
-                      )}>
-                        {step}
-                      </div>
-                    </div>
-                  ))}
+                <div className="mt-3 flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
+                  <span className="inline-flex items-center gap-1">
+                    <Activity className="h-3.5 w-3.5" />
+                    Choreo orchestration
+                  </span>
+                  {currentTask.source ? (
+                    <span className="inline-flex items-center gap-1">
+                      <Bot className="h-3.5 w-3.5" />
+                      Source {currentTask.source}
+                    </span>
+                  ) : null}
+                  {typeof currentTask.attemptCount === 'number' ? (
+                    <span className="inline-flex items-center gap-1">
+                      <RefreshCw className="h-3.5 w-3.5" />
+                      Attempt {currentTask.attemptCount}
+                    </span>
+                  ) : null}
                 </div>
-                <button
-                  onClick={() => setHandoffNonce((value) => value + 1)}
-                  className="mt-2 w-full rounded-lg border border-border bg-card px-2.5 py-1 text-xs font-medium text-foreground hover:bg-secondary/60 transition-colors"
-                >
-                  Send to Worker
-                </button>
               </div>
             ) : (
-              <div className="mb-3 flex flex-col gap-1 rounded-lg border border-border bg-secondary/20 px-3 py-2">
-                <p className="text-xs text-muted-foreground">
-                  No task in executing lane. Choreo auto-dispatches pending tasks.
+              <div className="rounded-lg border border-border bg-secondary/20 px-3 py-3">
+                <p className="text-xs font-medium text-foreground">
+                  No task is currently executing.
                 </p>
-                <p className="text-[10px] text-muted-foreground/70">
-                  Agent: <span className="font-medium text-foreground">{selectedAgent}</span> — tasks from Linear and communication channels are auto-executed.
+                <p className="mt-1 text-[11px] text-muted-foreground">
+                  Pending engineering issues are auto-claimed by choreo and moved into developer execution without opening the full code-runtime UI here.
                 </p>
               </div>
             )}
 
-            <div className="h-[min(50vh,480px)]">
-              <DeveloperWorker
-                chatSessionId={developerChatSessionId}
-                embedded
-                autoStart={Boolean(handoffTask)}
-                handoffTask={handoffTask}
-                handoffNonce={handoffNonce}
-              />
+            <div className="mt-3 border-t border-border px-1 pt-3 text-center text-[11px] text-muted-foreground">
+              Developer worker runs asynchronously and hands completed execution back for review.
             </div>
+
+            {engineeringLoading && !effectiveEngineeringSnapshot ? (
+              <div className="mt-3 rounded-lg border border-border bg-secondary/10 px-3 py-2 text-[11px] text-muted-foreground">
+                Loading engineering worker status…
+              </div>
+            ) : null}
+            {engineeringError ? (
+              <div className="mt-3 rounded-lg border border-red-200 bg-red-50/60 px-3 py-2 text-[11px] text-red-700">
+                {engineeringError}
+              </div>
+            ) : null}
           </div>
         </div>
       </>
@@ -1032,9 +1156,15 @@ export function WorkerStatusPopover({
     const runStateLabel = !growthWorkerEnabled ? 'Disabled' : growthActivity?.has_activity ? 'Running' : 'Idle';
     const queueByStatus = growthActivity?.queue?.by_status || {};
 
-    return (
+    return renderWorkerOverlay(
+      variant,
       <>
-        <div ref={panelRef} className={growthPanelClassName}>
+        <div
+          ref={panelRef}
+          data-testid="worker-status-popover"
+          className={growthPanelClassName}
+          style={growthPanelStyle}
+        >
           <div className="flex items-center justify-between border-b border-border bg-card px-4 py-3">
             <div className="flex items-center gap-2">
               <div className={cn('h-2 w-2 rounded-full', growthActivity?.has_activity ? 'bg-emerald-500 animate-pulse' : 'bg-indigo-500')} />
@@ -1113,11 +1243,9 @@ export function WorkerStatusPopover({
                 </div>
               ) : null}
               {growthWorkerEnabled && growthWorkerTab === 'overview' ? (
-                <div className="flex h-full min-h-0 flex-col">
-                  <div className="min-h-0 flex-1 overflow-auto p-3 [touch-action:pan-y] [overscroll-behavior:contain] [-webkit-overflow-scrolling:touch]">
-                    <GrowthOverview compact />
-                  </div>
-                  <details className="border-t border-border bg-white dark:bg-card">
+                <div className="h-full overflow-auto bg-white p-3 [touch-action:pan-y] [overscroll-behavior:contain] [-webkit-overflow-scrolling:touch] dark:bg-card">
+                  <GrowthOverview compact />
+                  <details className="mt-3 rounded-lg border border-border bg-white dark:bg-card">
                     <summary className="cursor-pointer list-none px-3 py-2 text-xs font-semibold text-foreground">
                       Diagnostics (raw queue states)
                     </summary>
@@ -1201,10 +1329,16 @@ export function WorkerStatusPopover({
     currentTaskType === 'bookkeeping' ||
     currentTaskType === 'reconciliation';
 
-	  return (
-	    <>
+	  return renderWorkerOverlay(
+      variant,
+      <>
 	      {/* Popover */}
-	      <div ref={panelRef} className={unifiedPanelClassName}>
+      <div
+        ref={panelRef}
+        data-testid="worker-status-popover"
+        className={unifiedPanelClassName}
+        style={unifiedPanelStyle}
+      >
 	        {/* Header with Tabs */}
 	        <div className="px-4 py-3 border-b border-border bg-card">
 	          <div className="flex items-center justify-between mb-2">
@@ -2061,10 +2195,10 @@ export function WorkerStatusPopover({
               ? 'Research improves confidence | Human review required for approval'
               : 'Bookkeeper syncs verified tasks to your systems automatically'}
           </span>
-        </div>
-      </div>
-    </>
-  );
+	        </div>
+	      </div>
+      </>
+    );
 }
 
 // Export the Live button component for use in header
@@ -2097,10 +2231,12 @@ export function LiveButton({
   onClick,
   isActive,
   density = 'roomy',
+  buttonRef,
 }: {
   onClick: () => void;
   isActive: boolean;
   density?: DesktopHeaderDensity;
+  buttonRef?: RefObject<HTMLButtonElement | null>;
 }) {
   const { session } = useAuth();
   const { activeProfile } = useBusiness();
@@ -2225,6 +2361,8 @@ export function LiveButton({
 
   return (
     <button
+      ref={buttonRef}
+      data-worker-trigger="true"
       onClick={onClick}
       aria-label="Open worker status"
       title={hasActivity ? 'Worker activity is live' : 'Open worker status'}

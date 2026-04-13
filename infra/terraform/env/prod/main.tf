@@ -459,23 +459,33 @@ locals {
       }
     }
     "stimulir-hybrie" = {
-      image         = trimspace(var.hybrie_image) != "" ? trimspace(var.hybrie_image) : "ghcr.io/tosi-n/hybrie-server:0.1.14"
+      image         = trimspace(var.hybrie_image) != "" ? trimspace(var.hybrie_image) : "ghcr.io/tosi-n/hybrie-server:0.1.15"
       cpu           = 256
       memory        = 512
       port          = 8080
       ports         = [8080, 9090]
       desired_count = var.hybrie_desired_count
       environment = {
-        RUST_LOG                       = "info"
-        RUST_BACKTRACE                 = "1"
-        HYBRIE_INFERENCE_API_ENABLED   = "true"
-        HYBRIE_INFERENCE_API_BIND      = "0.0.0.0:8080"
-        INFERENCE_DEFAULT_PROVIDER     = "hybrie"
-        INFERENCE_ALLOWED_PROVIDERS    = "hybrie"
-        INFERENCE_STRICT_PROVIDER_MODE = "true"
+        RUST_LOG                                 = "info"
+        RUST_BACKTRACE                           = "1"
+        HYBRIE_INFERENCE_API_ENABLED             = "true"
+        HYBRIE_INFERENCE_API_BIND                = "0.0.0.0:8080"
+        INFERENCE_DEFAULT_PROVIDER               = "cloud"
+        INFERENCE_ALLOWED_PROVIDERS              = "cloud"
+        INFERENCE_STRICT_PROVIDER_MODE           = "true"
+        HYBRIE_CLOUD_ALLOWED_PROVIDERS           = "hybrie,openai,anthropic,gemini,runware"
+        HYBRIE_CLOUD_DEFAULT_PROVIDER            = "hybrie"
+        HYBRIE_CLOUD_DEFAULT_LLM_PROVIDER        = "hybrie"
+        HYBRIE_CLOUD_DEFAULT_VLM_PROVIDER        = "hybrie"
+        HYBRIE_CLOUD_DEFAULT_EMBEDDINGS_PROVIDER = "hybrie"
+        HYBRIE_CLOUD_DEFAULT_VOICE_PROVIDER      = "runware"
       }
       secrets = {
-        HYBRIE_API_KEY = "${try(module.secrets_manager.secret_arns["backend/hybrie"], "")}:HYBRIE_API_KEY::"
+        HYBRIE_API_KEY    = "${try(module.secrets_manager.secret_arns["backend/hybrie"], "")}:HYBRIE_API_KEY::"
+        OPENAI_API_KEY    = "${try(module.secrets_manager.secret_arns["backend/hybrie"], "")}:OPENAI_API_KEY::"
+        ANTHROPIC_API_KEY = "${try(module.secrets_manager.secret_arns["backend/hybrie"], "")}:ANTHROPIC_API_KEY::"
+        GEMINI_API_KEY    = "${try(module.secrets_manager.secret_arns["backend/hybrie"], "")}:GEMINI_API_KEY::"
+        RUNWARE_API_KEY   = "${try(module.secrets_manager.secret_arns["backend/hybrie"], "")}:RUNWARE_API_KEY::"
       }
       autoscaling = {
         min_capacity       = 1
@@ -1063,6 +1073,9 @@ module "secrets_manager" {
       GMAIL_CLIENT_ID              = "REPLACE_ME"
       GMAIL_CLIENT_SECRET          = "REPLACE_ME"
       GMAIL_SCOPE                  = "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send"
+      GOOGLE_OAUTH_CLIENT_ID       = "REPLACE_ME"
+      GOOGLE_OAUTH_CLIENT_SECRET   = "REPLACE_ME"
+      GOOGLE_OAUTH_SCOPES          = "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send https://www.googleapis.com/auth/calendar.events https://www.googleapis.com/auth/calendar.events.readonly https://www.googleapis.com/auth/spreadsheets https://www.googleapis.com/auth/spreadsheets.readonly https://www.googleapis.com/auth/documents https://www.googleapis.com/auth/documents.readonly"
       GMAIL_AUTHORIZATION_URL      = "https://accounts.google.com/o/oauth2/v2/auth"
       GMAIL_TOKEN_URL              = "https://oauth2.googleapis.com/token"
       GMAIL_BASE_URL               = "https://gmail.googleapis.com"

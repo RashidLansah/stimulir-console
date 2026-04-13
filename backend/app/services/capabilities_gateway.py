@@ -39,6 +39,16 @@ from app.models.growth import DemandSignal, GrowthLead, PipelineStage
 from app.models.integration import ConnectionStatus, IntegrationConnection
 from app.models.task import Task, TaskStatus
 from app.services.audit_mode import infer_task_audit_domain
+from app.services.google_workspace import (
+    GoogleWorkspaceError,
+    create_google_calendar_event,
+    get_google_workspace_config,
+    google_workspace_status_payload,
+    list_google_calendar_events,
+    publish_document_artifact_to_google_doc,
+    publish_grid_artifact_to_google_sheet,
+    search_google_emails,
+)
 from app.services.integration_crypto import decrypt_secret, has_configured_key
 
 logger = logging.getLogger(__name__)
@@ -99,6 +109,8 @@ def _json_safe(value: Any) -> Any:
 ENGINEERING_PROVIDER_ALIASES: dict[str, str] = {
     "github": "github_mcp",
     "github_mcp": "github_mcp",
+    "google": "google_workspace",
+    "google_workspace": "google_workspace",
     "linear": "linear_mcp",
     "linear_mcp": "linear_mcp",
     "notion": "notion_mcp",
@@ -119,9 +131,9 @@ def _integration_provider_label(provider: str | None) -> str:
         return "Integration"
     labels = {
         "github_mcp": "GitHub",
+        "google_workspace": "Google Workspace",
         "linear_mcp": "Linear",
         "notion_mcp": "Notion",
-        "openai_codex": "OpenAI Codex",
     }
     return labels.get(normalized, normalized.replace("_", " ").title())
 
@@ -575,6 +587,122 @@ CAPABILITY_REGISTRY: dict[str, CapabilityDefinition] = {
             required=("provider",),
         ),
         output_schema=_object_schema({"status": {"type": "object"}}, required=("status",)),
+    ),
+    "get_google_workspace_status": CapabilityDefinition(
+        key="get_google_workspace_status",
+        kind="query",
+        title="Get Google Workspace status",
+        description="Check whether Google Workspace is connected for Gmail, Calendar, Sheets, and Docs actions.",
+        domains=("finance_ops", "growth_ops", "engineering_ops"),
+        mutates=False,
+        requires_confirmation=False,
+        audit_level="standard",
+        ext_app_supported=False,
+        input_schema=_object_schema({}),
+        output_schema=_object_schema({"status": {"type": "object"}}, required=("status",)),
+    ),
+    "search_google_emails": CapabilityDefinition(
+        key="search_google_emails",
+        kind="query",
+        title="Search Gmail messages",
+        description="Search recent Gmail messages for the active workspace connection.",
+        domains=("finance_ops", "growth_ops", "engineering_ops"),
+        mutates=False,
+        requires_confirmation=False,
+        audit_level="standard",
+        ext_app_supported=False,
+        input_schema=_object_schema(
+            {
+                "query": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 25},
+            }
+        ),
+        output_schema=_object_schema({"emails": {"type": "array"}}, required=("emails",)),
+    ),
+    "list_google_calendar_events": CapabilityDefinition(
+        key="list_google_calendar_events",
+        kind="query",
+        title="List Google Calendar events",
+        description="List Google Calendar events from the connected workspace calendar.",
+        domains=("finance_ops", "growth_ops", "engineering_ops"),
+        mutates=False,
+        requires_confirmation=False,
+        audit_level="standard",
+        ext_app_supported=False,
+        input_schema=_object_schema(
+            {
+                "query": {"type": "string"},
+                "timeMin": {"type": "string"},
+                "timeMax": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 25},
+            }
+        ),
+        output_schema=_object_schema({"events": {"type": "array"}}, required=("events",)),
+    ),
+    "create_google_calendar_event": CapabilityDefinition(
+        key="create_google_calendar_event",
+        kind="action",
+        title="Create Google Calendar event",
+        description="Create a Google Calendar event in the connected workspace calendar.",
+        domains=("finance_ops", "growth_ops", "engineering_ops"),
+        mutates=True,
+        requires_confirmation=True,
+        audit_level="high",
+        ext_app_supported=False,
+        input_schema=_object_schema(
+            {
+                "title": {"type": "string"},
+                "start": {"type": "string"},
+                "end": {"type": "string"},
+                "timezone": {"type": "string"},
+                "description": {"type": "string"},
+                "location": {"type": "string"},
+                "attendees": {"type": "array", "items": {"type": "string"}},
+            },
+            required=("title", "start", "end"),
+        ),
+        output_schema=_object_schema({"event": {"type": "object"}}, required=("event",)),
+    ),
+    "publish_artifact_google_doc": CapabilityDefinition(
+        key="publish_artifact_google_doc",
+        kind="action",
+        title="Export artifact to Google Docs",
+        description="Create a new Google Doc from the supplied artifact content.",
+        domains=("finance_ops", "growth_ops", "engineering_ops"),
+        mutates=True,
+        requires_confirmation=False,
+        audit_level="standard",
+        ext_app_supported=False,
+        input_schema=_object_schema(
+            {
+                "artifactTitle": {"type": "string"},
+                "artifactType": {"type": "string"},
+                "artifactContent": {"type": "string"},
+                "artifactRenderedHtml": {"type": "string"},
+                "artifactRenderedText": {"type": "string"},
+            },
+            required=("artifactTitle", "artifactType", "artifactContent"),
+        ),
+        output_schema=_object_schema({"document": {"type": "object"}}, required=("document",)),
+    ),
+    "publish_artifact_google_sheet": CapabilityDefinition(
+        key="publish_artifact_google_sheet",
+        kind="action",
+        title="Export artifact to Google Sheets",
+        description="Create a new Google Sheet from a grid artifact.",
+        domains=("finance_ops", "growth_ops", "engineering_ops"),
+        mutates=True,
+        requires_confirmation=False,
+        audit_level="standard",
+        ext_app_supported=False,
+        input_schema=_object_schema(
+            {
+                "artifactTitle": {"type": "string"},
+                "artifactContent": {"type": "string"},
+            },
+            required=("artifactTitle", "artifactContent"),
+        ),
+        output_schema=_object_schema({"spreadsheet": {"type": "object"}}, required=("spreadsheet",)),
     ),
     "connect_integration": CapabilityDefinition(
         key="connect_integration",
@@ -1807,6 +1935,13 @@ def _confirmation_copy(definition: CapabilityDefinition, args: dict[str, Any]) -
         return ("Update schedule", "Update this schedule's settings. The change takes effect on the next run.")
     if definition.key == "delete_schedule":
         return ("Delete schedule", "Permanently remove this schedule. This cannot be undone.")
+    if definition.key == "create_google_calendar_event":
+        title = str(args.get("title") or "calendar event").strip()
+        start = str(args.get("start") or "").strip()
+        return (
+            f"Create event: {title}",
+            f"Create this Google Calendar event{f' starting at {start}' if start else ''}. Confirm before it is added to the calendar.",
+        )
     return (
         definition.title,
         f"{definition.title} requires explicit confirmation before execution.",
@@ -2547,10 +2682,32 @@ def _business_profile_confirm_card(
     industry: str | None,
     metadata: dict[str, Any] | None,
     completed: bool,
+    force_editable: bool = False,
 ) -> dict[str, Any]:
     profile_metadata = dict(metadata or {})
     normalized_industry = str(industry or "").strip()
     card_id_suffix = str(profile_id or invocation_id)
+    editable = force_editable or not completed
+    default_industry_options = [
+        "Technology",
+        "Finance",
+        "Healthcare",
+        "Retail",
+        "Manufacturing",
+        "Professional Services",
+        "Other",
+    ]
+    industry_options: list[dict[str, str]] = []
+    seen_industries: set[str] = set()
+    for option in ([normalized_industry] if normalized_industry else []) + default_industry_options:
+        normalized_option = str(option or "").strip()
+        if not normalized_option:
+            continue
+        option_key = normalized_option.casefold()
+        if option_key in seen_industries:
+            continue
+        seen_industries.add(option_key)
+        industry_options.append({"label": normalized_option, "value": normalized_option})
     form_fields = [
         {
             "id": "name",
@@ -2562,20 +2719,29 @@ def _business_profile_confirm_card(
         },
         {
             "id": "industry",
-            "type": "text",
+            "type": "select",
             "label": "Industry",
-            "placeholder": "SaaS",
+            "placeholder": "Technology",
             "value": normalized_industry,
+            "options": industry_options,
         },
     ]
     return {
         "cardId": f"business-profile:{card_id_suffix}",
         "type": "business_profile_confirm",
-        "status": "complete" if completed else "active",
-        "title": "Business profile ready" if completed else "Confirm business profile",
+        "status": "active" if editable else "complete",
+        "title": (
+            "Edit business profile"
+            if completed and editable
+            else "Business profile ready"
+            if completed
+            else "Confirm business profile"
+        ),
         "subtitle": "Onboarding mini-app",
         "description": (
-            "Your business profile is confirmed."
+            "Your business profile is confirmed. Update the details below and save changes."
+            if completed and editable
+            else "Your business profile is confirmed."
             if completed
             else "We drafted this from signup details. Edit it here before you continue."
         ),
@@ -2584,6 +2750,7 @@ def _business_profile_confirm_card(
             "name": str(name or "").strip(),
             "industry": normalized_industry,
             "metadata": profile_metadata,
+            "confirmed": completed,
             "draftValues": {
                 "name": str(name or "").strip(),
                 "industry": normalized_industry,
@@ -2598,7 +2765,7 @@ def _business_profile_confirm_card(
                 "fields": form_fields,
             }
         ]
-        if not completed
+        if editable
         else [
             {
                 "id": "profile-summary",
@@ -2613,7 +2780,7 @@ def _business_profile_confirm_card(
         ],
         "actions": (
             [{"id": "save_profile", "label": "Save profile", "kind": "primary", "eventType": "submit"}]
-            if not completed
+            if editable
             else []
         ),
         "resumeToken": str(profile_id or invocation_id),
@@ -4837,6 +5004,195 @@ async def _handle_get_mail_oauth_status(
     return {"success": True, "data": {"status": payload}}
 
 
+async def _handle_get_google_workspace_status(
+    *,
+    db: AsyncSession,
+    current_user: dict[str, Any],
+    authorized_scope: BusinessScope | None,
+    **_: Any,
+) -> dict[str, Any]:
+    tenant_scope = _require_authorized_scope(authorized_scope, "get_google_workspace_status")
+    raw_user_id = str(current_user.get("id") or "").strip()
+    try:
+        owner_user_id = UUID(raw_user_id)
+    except Exception as exc:
+        raise CapabilityExecutionError("Invalid authenticated user id", status_code=401) from exc
+
+    row = await get_google_workspace_config(
+        db,
+        business_profile_id=tenant_scope.business_profile_id,
+        owner_user_id=owner_user_id,
+    )
+    return {"success": True, "data": {"status": google_workspace_status_payload(row)}}
+
+
+async def _handle_search_google_emails(
+    *,
+    db: AsyncSession,
+    args: dict[str, Any],
+    current_user: dict[str, Any],
+    authorized_scope: BusinessScope | None,
+    **_: Any,
+) -> dict[str, Any]:
+    tenant_scope = _require_authorized_scope(authorized_scope, "search_google_emails")
+    raw_user_id = str(current_user.get("id") or "").strip()
+    try:
+        owner_user_id = UUID(raw_user_id)
+    except Exception as exc:
+        raise CapabilityExecutionError("Invalid authenticated user id", status_code=401) from exc
+
+    try:
+        emails = await search_google_emails(
+            db,
+            business_profile_id=tenant_scope.business_profile_id,
+            owner_user_id=owner_user_id,
+            query=str(args.get("query") or "").strip() or None,
+            limit=int(args.get("limit") or 10),
+        )
+    except GoogleWorkspaceError as exc:
+        raise CapabilityExecutionError(exc.message, status_code=exc.status_code) from exc
+
+    return {"success": True, "data": {"emails": emails}}
+
+
+async def _handle_list_google_calendar_events(
+    *,
+    db: AsyncSession,
+    args: dict[str, Any],
+    current_user: dict[str, Any],
+    authorized_scope: BusinessScope | None,
+    **_: Any,
+) -> dict[str, Any]:
+    tenant_scope = _require_authorized_scope(authorized_scope, "list_google_calendar_events")
+    raw_user_id = str(current_user.get("id") or "").strip()
+    try:
+        owner_user_id = UUID(raw_user_id)
+    except Exception as exc:
+        raise CapabilityExecutionError("Invalid authenticated user id", status_code=401) from exc
+
+    try:
+        events = await list_google_calendar_events(
+            db,
+            business_profile_id=tenant_scope.business_profile_id,
+            owner_user_id=owner_user_id,
+            query=str(args.get("query") or "").strip() or None,
+            time_min=str(args.get("timeMin") or "").strip() or None,
+            time_max=str(args.get("timeMax") or "").strip() or None,
+            limit=int(args.get("limit") or 10),
+        )
+    except GoogleWorkspaceError as exc:
+        raise CapabilityExecutionError(exc.message, status_code=exc.status_code) from exc
+
+    return {"success": True, "data": {"events": events}}
+
+
+async def _handle_create_google_calendar_event(
+    *,
+    db: AsyncSession,
+    args: dict[str, Any],
+    current_user: dict[str, Any],
+    authorized_scope: BusinessScope | None,
+    **_: Any,
+) -> dict[str, Any]:
+    tenant_scope = _require_authorized_scope(authorized_scope, "create_google_calendar_event")
+    raw_user_id = str(current_user.get("id") or "").strip()
+    try:
+        owner_user_id = UUID(raw_user_id)
+    except Exception as exc:
+        raise CapabilityExecutionError("Invalid authenticated user id", status_code=401) from exc
+
+    try:
+        event = await create_google_calendar_event(
+            db,
+            business_profile_id=tenant_scope.business_profile_id,
+            owner_user_id=owner_user_id,
+            title=str(args.get("title") or "").strip(),
+            start=str(args.get("start") or "").strip(),
+            end=str(args.get("end") or "").strip(),
+            timezone_name=str(args.get("timezone") or "").strip() or None,
+            description=str(args.get("description") or "").strip() or None,
+            location=str(args.get("location") or "").strip() or None,
+            attendees=[str(item).strip() for item in (args.get("attendees") or []) if str(item).strip()],
+        )
+    except GoogleWorkspaceError as exc:
+        raise CapabilityExecutionError(exc.message, status_code=exc.status_code) from exc
+
+    return {
+        "success": True,
+        "data": {"event": event},
+        "uiActions": [_toast("success", "Calendar event created.")],
+    }
+
+
+async def _handle_publish_artifact_google_doc(
+    *,
+    db: AsyncSession,
+    args: dict[str, Any],
+    current_user: dict[str, Any],
+    authorized_scope: BusinessScope | None,
+    **_: Any,
+) -> dict[str, Any]:
+    tenant_scope = _require_authorized_scope(authorized_scope, "publish_artifact_google_doc")
+    raw_user_id = str(current_user.get("id") or "").strip()
+    try:
+        owner_user_id = UUID(raw_user_id)
+    except Exception as exc:
+        raise CapabilityExecutionError("Invalid authenticated user id", status_code=401) from exc
+
+    try:
+        document = await publish_document_artifact_to_google_doc(
+            db,
+            business_profile_id=tenant_scope.business_profile_id,
+            owner_user_id=owner_user_id,
+            artifact_title=str(args.get("artifactTitle") or "").strip(),
+            artifact_type=str(args.get("artifactType") or "").strip(),
+            artifact_content=str(args.get("artifactContent") or ""),
+            artifact_rendered_html=str(args.get("artifactRenderedHtml") or "").strip() or None,
+            artifact_rendered_text=str(args.get("artifactRenderedText") or "").strip() or None,
+        )
+    except GoogleWorkspaceError as exc:
+        raise CapabilityExecutionError(exc.message, status_code=exc.status_code) from exc
+
+    return {
+        "success": True,
+        "data": {"document": document},
+        "uiActions": [_toast("success", "Exported to Google Docs.")],
+    }
+
+
+async def _handle_publish_artifact_google_sheet(
+    *,
+    db: AsyncSession,
+    args: dict[str, Any],
+    current_user: dict[str, Any],
+    authorized_scope: BusinessScope | None,
+    **_: Any,
+) -> dict[str, Any]:
+    tenant_scope = _require_authorized_scope(authorized_scope, "publish_artifact_google_sheet")
+    raw_user_id = str(current_user.get("id") or "").strip()
+    try:
+        owner_user_id = UUID(raw_user_id)
+    except Exception as exc:
+        raise CapabilityExecutionError("Invalid authenticated user id", status_code=401) from exc
+
+    try:
+        spreadsheet = await publish_grid_artifact_to_google_sheet(
+            db,
+            business_profile_id=tenant_scope.business_profile_id,
+            owner_user_id=owner_user_id,
+            artifact_title=str(args.get("artifactTitle") or "").strip(),
+            artifact_content=str(args.get("artifactContent") or ""),
+        )
+    except GoogleWorkspaceError as exc:
+        raise CapabilityExecutionError(exc.message, status_code=exc.status_code) from exc
+
+    return {
+        "success": True,
+        "data": {"spreadsheet": spreadsheet},
+        "uiActions": [_toast("success", "Exported to Google Sheets.")],
+    }
+
+
 async def _handle_connect_integration(
     *,
     db: AsyncSession,
@@ -5377,6 +5733,7 @@ async def _handle_get_business_profile_confirmation_card(
                 industry=str(profile_dict.get("industry") or "").strip() or None,
                 metadata=profile_metadata,
                 completed=completed,
+                force_editable=True,
             )
         ],
     }
@@ -7691,6 +8048,12 @@ CAPABILITY_HANDLERS: dict[str, CapabilityHandler] = {
     "sync_linear_issues": _handle_sync_linear_issues,
     "list_finance_oauth_connections": _handle_list_finance_oauth_connections,
     "get_mail_oauth_status": _handle_get_mail_oauth_status,
+    "get_google_workspace_status": _handle_get_google_workspace_status,
+    "search_google_emails": _handle_search_google_emails,
+    "list_google_calendar_events": _handle_list_google_calendar_events,
+    "create_google_calendar_event": _handle_create_google_calendar_event,
+    "publish_artifact_google_doc": _handle_publish_artifact_google_doc,
+    "publish_artifact_google_sheet": _handle_publish_artifact_google_sheet,
     "connect_integration": _handle_connect_integration,
     "disconnect_integration": _handle_disconnect_integration,
     "cancel_connect_integration": _handle_cancel_connect_integration,

@@ -3232,6 +3232,7 @@ async def stream_worker_status(
                 break
 
             try:
+                payload: str
                 # Get fresh db session for each iteration and release it immediately.
                 async with get_async_session() as session:
                     data = await get_status_data(session, resolved_business_profile_id)
@@ -3239,10 +3240,14 @@ async def stream_worker_status(
                     # Only send if data changed
                     if data != last_data:
                         last_data = data
-                        yield f"data: {json.dumps(data)}\n\n"
+                        payload = f"data: {json.dumps(data)}\n\n"
                     else:
                         # Send keepalive
-                        yield ": keepalive\n\n"
+                        payload = ": keepalive\n\n"
+
+                # Close the DB session before yielding so the SSE stream does
+                # not leave an open transaction parked between client reads.
+                yield payload
 
             except Exception as e:
                 yield f"data: {json.dumps({'error': str(e)})}\n\n"
@@ -3638,6 +3643,7 @@ async def bookkeeper_status_stream(
     async def event_generator():
         while True:
             try:
+                payload: str
                 async with get_async_session() as db_session:
                     # Get current counts
                     pending = await db_session.execute(
@@ -3688,8 +3694,11 @@ async def bookkeeper_status_stream(
                         "tasks_failed": failed.scalar() or 0,
                         "timestamp": datetime.utcnow().isoformat(),
                     }
+                    payload = f"data: {json.dumps(data)}\n\n"
 
-                    yield f"data: {json.dumps(data)}\n\n"
+                # Close the DB session before yielding so the SSE stream does
+                # not leave an open transaction parked between client reads.
+                yield payload
 
             except Exception as e:
                 yield f"data: {json.dumps({'error': str(e)})}\n\n"

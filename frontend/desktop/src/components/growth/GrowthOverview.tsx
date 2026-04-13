@@ -145,16 +145,16 @@ export function GrowthOverview({ compact = false }: GrowthOverviewProps) {
   }
 
   return (
-    <div className={cn("space-y-8", compact && "space-y-5")}>
+    <div className={cn("space-y-6", compact && "space-y-3")}>
       {/* Header */}
-      <div className={cn("flex items-center justify-between gap-3", compact && "flex-wrap items-start")}>
+      <div className={cn("flex flex-col justify-between gap-4", compact && "gap-2", !compact && "sm:flex-row sm:items-center")}>
         <div className="min-w-0">
-          <h2 className={cn("font-bold", compact ? "text-xl" : "text-2xl")}>Growth Scorecard</h2>
-          <p className="text-muted-foreground mt-1">
+          <h2 className={cn("font-bold", compact ? "text-lg" : "text-2xl")}>Growth Scorecard</h2>
+          <p className={cn("text-muted-foreground mt-1", compact && "mt-0.5 text-sm")}>
             Real-time health metrics for your growth engine
           </p>
         </div>
-        <div className="flex items-center gap-2 shrink-0">
+        <div className={cn("flex items-center gap-2", compact ? "self-start" : "shrink-0")}>
           <CurrencySelector compact />
           <button
             onClick={fetchData}
@@ -167,7 +167,7 @@ export function GrowthOverview({ compact = false }: GrowthOverviewProps) {
       </div>
 
       {/* Primary Metrics */}
-      <div className={cn("grid gap-3", compact ? "grid-cols-2" : "grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4")}>
+      <div className={cn("grid gap-3", compact ? "grid-cols-2 gap-2" : "grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4")}>
         <MetricCard
           label="Pipeline Value"
           value={formatCurrencyCompact(metrics?.pipeline_value || 0, currency)}
@@ -202,7 +202,7 @@ export function GrowthOverview({ compact = false }: GrowthOverviewProps) {
       </div>
 
       {/* Bottlenecks Section */}
-      {bottlenecks.length > 0 && (
+      {!compact && bottlenecks.length > 0 && (
         <div>
           <div className="flex items-center justify-between mb-4">
             <div className="flex items-center gap-2">
@@ -233,8 +233,8 @@ export function GrowthOverview({ compact = false }: GrowthOverviewProps) {
 
       {/* Secondary Metrics Grid */}
       <div>
-        <h3 className={cn("font-semibold mb-4", compact ? "text-base" : "text-lg")}>Activity Metrics</h3>
-        <div className={cn("grid gap-3", compact ? "grid-cols-3" : "grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4")}>
+        <h3 className={cn("font-semibold mb-4", compact ? "mb-2 text-sm" : "text-lg")}>Activity Metrics</h3>
+        <div className={cn("grid gap-3", compact ? "grid-cols-3 gap-2" : "grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4")}>
           <MetricCard
             label="Signals Captured"
             value={metrics?.signals_captured || 0}
@@ -278,10 +278,10 @@ export function GrowthOverview({ compact = false }: GrowthOverviewProps) {
       </div>
 
       {/* Pipeline Funnel Visualization */}
-      <div className={cn("bg-card border border-border rounded-xl", compact ? "p-4" : "p-6")}>
-        <h3 className={cn("font-semibold mb-4", compact ? "text-base" : "text-lg")}>Pipeline Funnel</h3>
+      <div className={cn("bg-card border border-border rounded-xl", compact ? "p-3" : "p-6")}>
+        <h3 className={cn("font-semibold mb-4", compact ? "mb-2 text-sm" : "text-lg")}>Pipeline Funnel</h3>
         <div className={cn(compact ? "overflow-x-auto" : "")}>
-          <div className={cn("flex items-end justify-between gap-4", compact ? "h-40 min-w-[420px]" : "h-48")}>
+          <div className={cn("flex items-end justify-between gap-4", compact ? "h-28 min-w-[360px] gap-2" : "h-48")}>
           {[
             { label: 'Signal', count: metrics?.leads_by_stage?.signal || 0, color: 'bg-blue-500' },
             { label: 'Qualified', count: metrics?.leads_by_stage?.qualified || 0, color: 'bg-cyan-500' },
@@ -294,13 +294,13 @@ export function GrowthOverview({ compact = false }: GrowthOverviewProps) {
             const maxCount = stageValues.length > 0 ? Math.max(...stageValues) : 1;
             const height = maxCount > 0 ? (stage.count / maxCount) * 100 : 0;
             return (
-              <div key={stage.label} className="flex-1 flex flex-col items-center gap-2">
-                <div className="text-sm font-semibold">{stage.count}</div>
+              <div key={stage.label} className={cn("flex-1 flex flex-col items-center gap-2", compact && "gap-1")}>
+                <div className={cn("font-semibold", compact ? "text-xs" : "text-sm")}>{stage.count}</div>
                 <div
                   className={cn("w-full rounded-t-lg transition-all", stage.color)}
                   style={{ height: `${Math.max(height, 10)}%` }}
                 />
-                <div className="text-xs text-muted-foreground text-center">{stage.label}</div>
+                <div className={cn("text-muted-foreground text-center", compact ? "text-[10px]" : "text-xs")}>{stage.label}</div>
               </div>
             );
           })}
@@ -309,7 +309,7 @@ export function GrowthOverview({ compact = false }: GrowthOverviewProps) {
       </div>
 
       {/* AI Recommendations */}
-      {recommendations.length > 0 && (
+      {!compact && recommendations.length > 0 && (
         <div className="bg-gradient-to-br from-primary/5 to-primary/10 border border-primary/20 rounded-xl p-6">
           <div className="flex items-center gap-2 mb-4">
             <div className="p-2 bg-primary/10 rounded-lg">

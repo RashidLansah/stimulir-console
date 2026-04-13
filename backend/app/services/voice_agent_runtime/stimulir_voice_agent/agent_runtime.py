@@ -11,6 +11,7 @@ from .models import (
     ActivityItem,
     ConfirmationRequest,
     TranscriptTurn,
+    TutorState,
     VoiceSession,
     new_id,
     utc_now_iso,
@@ -19,6 +20,7 @@ from .session_registry import SessionRegistry
 
 
 ResponseKind = Literal["answer", "artifact", "confirmation", "artifact_after_confirmation"]
+TutorAction = Literal["idle", "point", "click", "type", "scroll"]
 
 
 @dataclass
@@ -28,6 +30,18 @@ class RuntimePlan:
     response_kind: ResponseKind
     artifact_request: dict[str, Any] | None
     confirmation_request: dict[str, Any] | None
+
+
+@dataclass
+class TutorDirective:
+    step_key: str
+    target_id: str | None
+    instruction: str
+    spoken_hint: str
+    action: TutorAction = "point"
+    offset_x: int = 0
+    offset_y: int = 0
+    spotlight_padding: int = 14
 
 
 class AgentRuntime:
@@ -64,6 +78,318 @@ class AgentRuntime:
             return []
         return [str(item).strip() for item in value if str(item).strip()]
 
+    def _setup_flow(self, session: VoiceSession) -> dict[str, Any]:
+        value = session.context.get("setup_flow") or {}
+        return value if isinstance(value, dict) else {}
+
+    def _setup_checklist(self, session: VoiceSession) -> list[dict[str, Any]]:
+        checklist = self._setup_flow(session).get("checklist") or []
+        return [item for item in checklist if isinstance(item, dict)]
+
+    def _setup_step_map(self, session: VoiceSession) -> dict[str, dict[str, Any]]:
+        items: dict[str, dict[str, Any]] = {}
+        for entry in self._setup_checklist(session):
+            step_type = str(entry.get("type") or "").strip()
+            if step_type:
+                items[step_type] = entry
+        return items
+
+    def _tutor_mode(self, session: VoiceSession) -> dict[str, Any]:
+        value = session.context.get("tutor_mode") or {}
+        return value if isinstance(value, dict) else {}
+
+    def _tutor_targets(self, session: VoiceSession) -> list[dict[str, Any]]:
+        targets = self._tutor_mode(session).get("targets") or []
+        return [item for item in targets if isinstance(item, dict)]
+
+    def _tutor_thread_type(self, session: VoiceSession) -> str:
+        tutor_mode = self._tutor_mode(session)
+        return str(tutor_mode.get("thread_type") or "").strip().lower()
+
+    def _is_tutor_enabled(self, session: VoiceSession) -> bool:
+        tutor_mode = self._tutor_mode(session)
+        return bool(tutor_mode.get("enabled"))
+
+    def _has_active_integrations(self, session: VoiceSession) -> bool:
+        integrations = session.context.get("integrations") or {}
+        if isinstance(integrations, dict):
+            for value in integrations.values():
+                if not isinstance(value, dict):
+                    continue
+                if bool(value.get("connected")) and bool(value.get("enabled", True)):
+                    return True
+        return False
+
+    def _profile_is_setup_draft(self, session: VoiceSession) -> bool:
+        business_profile = session.context.get("business_profile") or {}
+        metadata = business_profile.get("metadata") if isinstance(business_profile, dict) else {}
+        if not isinstance(metadata, dict):
+            return False
+        return metadata.get("setup_draft") is True or metadata.get("onboarding_status") == "draft"
+
+    def _find_tutor_target(
+        self,
+        session: VoiceSession,
+        *,
+        step: str,
+        kind: str | None = None,
+        keywords: tuple[str, ...] = (),
+    ) -> str | None:
+        normalized_kind = str(kind or "").strip().lower() or None
+        lowered_keywords = tuple(keyword.strip().lower() for keyword in keywords if keyword.strip())
+        fallback_id: str | None = None
+        for target in self._tutor_targets(session):
+            target_step = str(target.get("step") or "").strip()
+            if target_step != step:
+                continue
+            target_id = str(target.get("id") or "").strip()
+            if not target_id:
+                continue
+            target_kind = str(target.get("kind") or "").strip().lower() or None
+            if normalized_kind and target_kind == normalized_kind and fallback_id is None:
+                fallback_id = target_id
+            haystack = " ".join(
+                [
+                    target_id.lower(),
+                    str(target.get("label") or "").strip().lower(),
+                    str(target.get("action_hint") or "").strip().lower(),
+                ]
+            )
+            if normalized_kind and target_kind != normalized_kind:
+                continue
+            if lowered_keywords and not all(keyword in haystack for keyword in lowered_keywords):
+                continue
+            return target_id
+        return fallback_id
+
+    def _build_tutor_state(self, directive: TutorDirective | None) -> TutorState | None:
+        if directive is None:
+            return None
+        return TutorState(
+            visible=bool(directive.target_id),
+            target_id=directive.target_id,
+            instruction=directive.instruction,
+            action=directive.action,
+            offset_x=directive.offset_x,
+            offset_y=directive.offset_y,
+            spotlight_padding=directive.spotlight_padding,
+            step_key=directive.step_key,
+        )
+
+    def _resolve_setup_tutor(self, session: VoiceSession) -> TutorDirective | None:
+        if not self._is_tutor_enabled(session) or self._tutor_thread_type(session) != "setup_thread":
+            return None
+
+        steps = self._setup_step_map(session)
+        business_profile = session.context.get("business_profile") or {}
+
+        business_step = steps.get("business_profile_confirm") or {}
+        business_status = str(business_step.get("status") or "pending").strip().lower()
+        business_payload = business_step.get("payload") if isinstance(business_step.get("payload"), dict) else {}
+        business_name = str(
+            business_payload.get("name") or business_profile.get("name") or ""
+        ).strip()
+        business_industry = str(
+            business_payload.get("industry") or business_profile.get("industry") or ""
+        ).strip()
+        if business_status != "complete":
+            if not business_name:
+                return TutorDirective(
+                    step_key="business_profile_confirm",
+                    target_id=self._find_tutor_target(
+                        session, step="business_profile_confirm", kind="control", keywords=("name",)
+                    ),
+                    instruction="Type the business name first.",
+                    spoken_hint="Let's finish setup together. Start by typing the business name.",
+                    action="type",
+                )
+            if not business_industry:
+                return TutorDirective(
+                    step_key="business_profile_confirm",
+                    target_id=self._find_tutor_target(
+                        session, step="business_profile_confirm", kind="control", keywords=("industry",)
+                    ),
+                    instruction="Add the industry next.",
+                    spoken_hint="Good. Add the industry next so the profile is complete.",
+                    action="type",
+                )
+            return TutorDirective(
+                step_key="business_profile_confirm",
+                target_id=self._find_tutor_target(
+                    session, step="business_profile_confirm", kind="control", keywords=("confirm",)
+                )
+                or self._find_tutor_target(session, step="business_profile_confirm", kind="section"),
+                instruction="Confirm the profile to continue.",
+                spoken_hint="The profile looks good. Confirm it and we'll move to the next step.",
+                action="click",
+                offset_x=6,
+                offset_y=4,
+            )
+
+        goal_step = steps.get("onboarding_goal_select") or {}
+        goal_status = str(goal_step.get("status") or "pending").strip().lower()
+        goal_payload = goal_step.get("payload") if isinstance(goal_step.get("payload"), dict) else {}
+        onboarding_goal = str(goal_payload.get("onboardingGoal") or "").strip().lower()
+        if goal_status != "complete":
+            goal_target = {
+                "chase_invoices": self._find_tutor_target(
+                    session, step="onboarding_goal_select", kind="control", keywords=("chase",)
+                ),
+                "reconcile_books": self._find_tutor_target(
+                    session, step="onboarding_goal_select", kind="control", keywords=("reconcile",)
+                ),
+                "reporting_insights": self._find_tutor_target(
+                    session, step="onboarding_goal_select", kind="control", keywords=("reporting",)
+                ),
+            }.get(onboarding_goal) or self._find_tutor_target(
+                session, step="onboarding_goal_select", kind="control"
+            )
+            return TutorDirective(
+                step_key="onboarding_goal_select",
+                target_id=goal_target or self._find_tutor_target(
+                    session, step="onboarding_goal_select", kind="section"
+                ),
+                instruction="Pick the main goal for this workspace.",
+                spoken_hint="Next, choose the main goal for this workspace so I can route the first result properly.",
+                action="click",
+            )
+
+        domain_step = steps.get("domain_preferences") or {}
+        domain_status = str(domain_step.get("status") or "pending").strip().lower()
+        domain_payload = domain_step.get("payload") if isinstance(domain_step.get("payload"), dict) else {}
+        default_ops_domain = str(domain_payload.get("defaultOpsDomain") or session.ops_domain or "finance").strip().lower()
+        if domain_status != "complete":
+            domain_target = self._find_tutor_target(
+                session,
+                step="domain_preferences",
+                kind="control",
+                keywords=(default_ops_domain,),
+            )
+            if domain_target:
+                return TutorDirective(
+                    step_key="domain_preferences",
+                    target_id=domain_target,
+                    instruction="Choose the default workspace.",
+                    spoken_hint="Now choose the default workspace you want this chat to open into.",
+                    action="click",
+                )
+            return TutorDirective(
+                step_key="domain_preferences",
+                target_id=self._find_tutor_target(
+                    session, step="domain_preferences", kind="control", keywords=("save",)
+                )
+                or self._find_tutor_target(session, step="domain_preferences", kind="section"),
+                instruction="Save the default workspace.",
+                spoken_hint="Good. Save the default workspace and we can enter the app.",
+                action="click",
+                offset_x=6,
+                offset_y=4,
+            )
+
+        enter_step = steps.get("enter_workspace") or {}
+        enter_status = str(enter_step.get("status") or "pending").strip().lower()
+        if enter_status != "complete":
+            return TutorDirective(
+                step_key="enter_workspace",
+                target_id=self._find_tutor_target(
+                    session, step="enter_workspace", kind="control", keywords=("enter",)
+                )
+                or self._find_tutor_target(session, step="enter_workspace", kind="section"),
+                instruction="Enter the workspace when you're ready.",
+                spoken_hint="Setup is ready. Enter the workspace and I'll keep guiding you there.",
+                action="click",
+                offset_x=8,
+                offset_y=6,
+            )
+
+        return None
+
+    def _resolve_workspace_tutor(self, session: VoiceSession) -> TutorDirective | None:
+        if not self._is_tutor_enabled(session):
+            return None
+
+        thread_type = self._tutor_thread_type(session)
+        if thread_type not in {"month_workspace", "task_thread", "task_list_thread"}:
+            return None
+
+        composer_target = self._find_tutor_target(session, step="composer", kind="control")
+        if self._profile_is_setup_draft(session):
+            business_profile_target = self._find_tutor_target(
+                session,
+                step="business_profile_confirm",
+                kind="control",
+                keywords=("confirm-business-profile",),
+            )
+            return TutorDirective(
+                step_key="business_profile_confirm",
+                target_id=business_profile_target or composer_target,
+                instruction="Start with the business profile prompt.",
+                spoken_hint="Let's get you oriented quickly. Start with Confirm business profile and I'll guide the next step from there.",
+                action="click" if business_profile_target else "type",
+            )
+
+        if not self._has_active_integrations(session):
+            integration_target = self._find_tutor_target(
+                session,
+                step="integration_connect",
+                kind="control",
+                keywords=("connect-first-integration",),
+            )
+            return TutorDirective(
+                step_key="integration_connect",
+                target_id=integration_target or composer_target,
+                instruction="Use the integration prompt to connect your first source.",
+                spoken_hint="Next, connect your first integration so this workspace has live data to work with.",
+                action="click" if integration_target else "type",
+            )
+
+        first_task_target = self._find_tutor_target(
+            session,
+            step="first_task",
+            kind="control",
+            keywords=("run-first-task",),
+        )
+        if first_task_target:
+            return TutorDirective(
+                step_key="first_task",
+                target_id=first_task_target,
+                instruction="Use the first-task prompt to run something quickly.",
+                spoken_hint="You're ready to run your first task. Use Choose first task and I'll keep guiding you in this workspace.",
+                action="click",
+            )
+
+        prompt_target = self._find_tutor_target(session, step="prompt_example", kind="control")
+        if prompt_target:
+            domain_prompts = {
+                "finance": "Pick one of these finance prompts and I'll walk you through the result.",
+                "growth": "Pick one of these growth prompts and I'll show you how to work the pipeline from here.",
+                "engineering": "Pick one of these engineering prompts and I'll guide you through the workflow.",
+            }
+            return TutorDirective(
+                step_key=f"{session.ops_domain}_prompt_example",
+                target_id=prompt_target,
+                instruction="Start with one of the example prompts.",
+                spoken_hint=domain_prompts.get(
+                    session.ops_domain,
+                    "Start with one of these example prompts and I'll teach you the flow in context.",
+                ),
+                action="click",
+            )
+
+        if composer_target:
+            return TutorDirective(
+                step_key="composer",
+                target_id=composer_target,
+                instruction="Ask directly in chat.",
+                spoken_hint="You can ask directly in chat and I'll guide the next step from the live workspace context.",
+                action="type",
+            )
+
+        return None
+
+    def _resolve_tutor_directive(self, session: VoiceSession) -> TutorDirective | None:
+        return self._resolve_setup_tutor(session) or self._resolve_workspace_tutor(session)
+
     def _public_context(self, session: VoiceSession) -> dict[str, Any]:
         return {
             "session_id": session.session_id,
@@ -72,6 +398,9 @@ class AgentRuntime:
             "business_profile": session.context.get("business_profile") or {},
             "task": session.context.get("task") or {},
             "integrations": session.context.get("integrations") or {},
+            "setup_flow": self._setup_flow(session),
+            "tutor_mode": self._tutor_mode(session),
+            "tutor": session.tutor.to_dict() if session.tutor else None,
             "tools": self._tool_list(session),
             "pending_confirmation": (
                 session.pending_confirmation.to_dict() if session.pending_confirmation else None
@@ -88,17 +417,20 @@ class AgentRuntime:
         return "\n".join(lines) if lines else "(no transcript yet)"
 
     def _fallback_greeting(self, session: VoiceSession) -> str:
+        tutor_directive = self._resolve_tutor_directive(session)
+        if tutor_directive is not None:
+            return tutor_directive.spoken_hint
         task_summary = self._task_summary(session)
         tools = self._tool_list(session)
         tool_text = f" I can work with {', '.join(tools[:4])}." if tools else ""
         if task_summary:
             return (
-                f"Hi, I’m Stimulir for {self._business_name(session)}. "
-                f"I’m live in {session.ops_domain} and already focused on {task_summary}.{tool_text} "
+                f"Hi, I'm Stimulir for {self._business_name(session)}. "
+                f"I'm live in {session.ops_domain} and already focused on {task_summary}.{tool_text} "
                 "Tell me what you want to review next."
             )
         return (
-            f"Hi, I’m Stimulir for {self._business_name(session)}. "
+            f"Hi, I'm Stimulir for {self._business_name(session)}. "
             f"Voice mode is live in {session.ops_domain}.{tool_text} "
             "Tell me what you want to move next."
         )
@@ -137,6 +469,16 @@ class AgentRuntime:
             artifact_request=None,
             confirmation_request=None,
         )
+
+    async def refresh_tutor_state(self, session: VoiceSession) -> TutorDirective | None:
+        next_directive = self._resolve_tutor_directive(session)
+        next_state = self._build_tutor_state(next_directive)
+        current_state = session.tutor.to_dict() if session.tutor else None
+        if current_state == (next_state.to_dict() if next_state else None):
+            return next_directive
+        session.tutor = next_state
+        await self.publish_snapshot(session)
+        return next_directive
 
     async def _generate_initial_greeting(self, session: VoiceSession) -> str:
         if not self.llm_client.is_configured():
@@ -219,12 +561,12 @@ class AgentRuntime:
         if not self.llm_client.is_configured():
             if plan.response_kind == "artifact" and tool_result:
                 title = str(tool_result.get("title") or "artifact").strip()
-                return f"I created {title}. It’s attached in this thread and I’m ready for the next step."
+                return f"I created {title}. It's attached in this thread and I'm ready for the next step."
             if decision == "approve":
-                return "Approved. I’ve continued the action in this same thread."
+                return "Approved. I've continued the action in this same thread."
             if decision == "reject":
-                return "Understood. I’ve left the action uncommitted and kept the thread intact."
-            return "I’ve updated this live thread with the next step from your request."
+                return "Understood. I've left the action uncommitted and kept the thread intact."
+            return "I've updated this live thread with the next step from your request."
         try:
             return await self.llm_client.complete_text(
                 system_prompt=self._system_prompt(session),
@@ -260,12 +602,12 @@ class AgentRuntime:
         except Exception:
             if plan.response_kind == "artifact" and tool_result:
                 title = str(tool_result.get("title") or "artifact").strip()
-                return f"I created {title}. It’s attached in this thread."
+                return f"I created {title}. It's attached in this thread."
             if decision == "approve":
-                return "Approved. I’ve continued the request in this same thread."
+                return "Approved. I've continued the request in this same thread."
             if decision == "reject":
-                return "Understood. I’ve cancelled the pending action and kept the session open."
-            return "I’ve updated this live thread with the next step."
+                return "Understood. I've cancelled the pending action and kept the session open."
+            return "I've updated this live thread with the next step."
 
     async def publish_run_started(self, session: VoiceSession) -> None:
         await self.registry.publish(
@@ -448,9 +790,32 @@ class AgentRuntime:
             state="completed",
             detail="Session booted with assembled prompt context and live transcript state.",
         )
+        initial_directive = await self.refresh_tutor_state(session)
         await self.set_phase(session, "speaking")
-        greeting = await self._generate_initial_greeting(session)
+        greeting = initial_directive.spoken_hint if initial_directive is not None else await self._generate_initial_greeting(session)
         await self.stream_assistant_turn(session, greeting)
+        if initial_directive is not None:
+            session.last_announced_tutor_step = initial_directive.step_key
+        await self.set_phase(session, "listening")
+
+    async def update_context(self, session: VoiceSession, context: dict[str, Any]) -> None:
+        previous_step = session.tutor.step_key if session.tutor else None
+        session.context = context if isinstance(context, dict) else session.context
+        next_directive = await self.refresh_tutor_state(session)
+        next_step = next_directive.step_key if next_directive else None
+        should_announce = (
+            next_directive is not None
+            and bool(next_step)
+            and next_step != previous_step
+            and next_step != session.last_announced_tutor_step
+            and session.phase == "listening"
+            and session.pending_confirmation is None
+        )
+        if not should_announce:
+            return
+        await self.set_phase(session, "speaking")
+        await self.stream_assistant_turn(session, next_directive.spoken_hint)
+        session.last_announced_tutor_step = next_step
         await self.set_phase(session, "listening")
 
     async def respond_to_message(self, session: VoiceSession, text: str, transport: str = "text") -> None:
@@ -516,6 +881,7 @@ class AgentRuntime:
                 state="completed",
                 detail=plan.activity_detail or None,
             )
+            await self.refresh_tutor_state(session)
             await self.set_phase(session, "listening")
 
     async def apply_confirmation(self, session: VoiceSession, confirmation_id: str, decision: str) -> None:
@@ -584,4 +950,5 @@ class AgentRuntime:
             state="completed",
             detail=plan.activity_detail,
         )
+        await self.refresh_tutor_state(session)
         await self.set_phase(session, "listening")

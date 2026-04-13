@@ -90,6 +90,30 @@ class ActivityItem:
 
 
 @dataclass
+class TutorState:
+    visible: bool = False
+    target_id: str | None = None
+    instruction: str | None = None
+    action: str = "idle"
+    offset_x: int = 0
+    offset_y: int = 0
+    spotlight_padding: int = 14
+    step_key: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "visible": self.visible,
+            "targetId": self.target_id,
+            "instruction": self.instruction,
+            "action": self.action,
+            "offsetX": self.offset_x,
+            "offsetY": self.offset_y,
+            "spotlightPadding": self.spotlight_padding,
+            "stepKey": self.step_key,
+        }
+
+
+@dataclass
 class VoiceSession:
     session_id: str
     thread_id: str
@@ -103,8 +127,10 @@ class VoiceSession:
     transcript: list[TranscriptTurn] = field(default_factory=list)
     artifacts: list[ArtifactEnvelope] = field(default_factory=list)
     activity: list[ActivityItem] = field(default_factory=list)
+    tutor: TutorState | None = None
     pending_confirmation: ConfirmationRequest | None = None
     last_error: str | None = None
+    last_announced_tutor_step: str | None = None
 
     def to_state_snapshot(self) -> dict[str, Any]:
         return {
@@ -114,6 +140,7 @@ class VoiceSession:
             "transcript": [turn.to_dict() for turn in self.transcript],
             "artifacts": [artifact.to_dict() for artifact in self.artifacts],
             "activity": [item.to_dict() for item in self.activity],
+            "tutor": self.tutor.to_dict() if self.tutor else None,
             "pendingConfirmation": (
                 self.pending_confirmation.to_dict() if self.pending_confirmation else None
             ),

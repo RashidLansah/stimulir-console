@@ -11,6 +11,8 @@ import { MobileNavProvider } from './MobileNavContext';
 import { workerApi } from '@/lib/api/growth';
 import { useAuth } from '@/lib/auth/auth-context';
 import { publishOpsDomainContext, useBusiness } from '@/lib/business-context';
+import { isGovernModeEnabled } from '@/lib/govern-mode';
+import { ComputeStatusDot } from '@/components/settings/DesktopComputeToggle';
 
 export type OpsDomain = 'finance' | 'engineering' | 'growth';
 const VISIBILITY_RESUME_REFRESH_MS = 60_000;
@@ -25,6 +27,7 @@ export function MobileOpsShell({ opsDomain, basePath }: { opsDomain: OpsDomain; 
   const refreshInFlightRef = useRef(false);
   const { session } = useAuth();
   const { activeProfile } = useBusiness();
+  const governModeEnabled = isGovernModeEnabled(activeProfile);
 
   const base = basePath || `/ops/${opsDomain}`;
 
@@ -46,7 +49,7 @@ export function MobileOpsShell({ opsDomain, basePath }: { opsDomain: OpsDomain; 
   const routes = useMemo(
     () => [
       { path: '', element: <Navigate to="inbox/new" replace /> },
-      { path: 'govern', element: <MobileHome opsDomain={opsDomain} /> },
+      { path: 'govern', element: governModeEnabled ? <MobileHome opsDomain={opsDomain} /> : <Navigate to="inbox/new" replace /> },
       { path: 'task/:taskId', element: <MobileTaskDetail opsDomain={opsDomain} /> },
       { path: 'inbox', element: <MobileInbox opsDomain={opsDomain} /> },
       { path: 'inbox/new', element: <MobileChatThread opsDomain={opsDomain} mode="new" /> },
@@ -54,9 +57,9 @@ export function MobileOpsShell({ opsDomain, basePath }: { opsDomain: OpsDomain; 
       { path: 'live', element: <MobileLive opsDomain={opsDomain} /> },
       { path: 'more', element: <MobileMore opsDomain={opsDomain} /> },
       // Fallback
-      { path: '*', element: <MobileHome opsDomain={opsDomain} /> },
+      { path: '*', element: governModeEnabled ? <MobileHome opsDomain={opsDomain} /> : <Navigate to="inbox/new" replace /> },
     ],
-    [opsDomain]
+    [governModeEnabled, opsDomain]
   );
 
   const element = useRoutes(routes);
@@ -68,8 +71,8 @@ export function MobileOpsShell({ opsDomain, basePath }: { opsDomain: OpsDomain; 
     if (rel.startsWith('/inbox')) return 'inbox';
     if (rel.startsWith('/live')) return 'live';
     if (rel.startsWith('/more')) return 'more';
-    if (rel === '/govern' || rel.startsWith('/task/')) return 'home';
-    return 'home';
+    if (rel === '/govern' || rel.startsWith('/task/')) return governModeEnabled ? 'home' : 'inbox';
+    return governModeEnabled ? 'home' : 'inbox';
   })();
 
   useEffect(() => {
@@ -177,13 +180,17 @@ export function MobileOpsShell({ opsDomain, basePath }: { opsDomain: OpsDomain; 
       <div className="flex-1 min-h-0 overflow-hidden">
         <MobileNavProvider basePath={base}>{element}</MobileNavProvider>
       </div>
+      <ComputeStatusDot placement="mobile-top-center" />
       <MobileBottomTabs
         active={activeTab}
         liveActive={liveActive}
+        showHome={governModeEnabled}
         onNavigate={(tab) => {
           const next =
             tab === 'home'
-              ? `${base}/govern`
+              ? governModeEnabled
+                ? `${base}/govern`
+                : `${base}/inbox/new`
               : tab === 'inbox'
                 ? `${base}/inbox`
                 : tab === 'live'

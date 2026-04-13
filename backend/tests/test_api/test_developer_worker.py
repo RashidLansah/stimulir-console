@@ -50,6 +50,22 @@ def test_create_session_returns_503_when_code_runtime_unavailable(developer_work
     assert payload["retryable"] is True
 
 
+def test_list_agents_returns_empty_when_code_runtime_unavailable(developer_worker_client):
+    with patch.object(
+        developer_worker.code_runtime_service,
+        "list_agents",
+        side_effect=CodeRuntimeUnavailableError(
+            "code-runtime unavailable",
+            error_code="UPSTREAM_UNREACHABLE",
+            retryable=True,
+        ),
+    ):
+        response = developer_worker_client.get("/api/v1/developer-worker/agents")
+
+    assert response.status_code == 200
+    assert response.json() == []
+
+
 def test_create_session_rejects_local_project_for_web_client(developer_worker_client):
     with patch.object(developer_worker.code_runtime_service, "create_session") as mocked_create:
         response = developer_worker_client.post(

@@ -1462,10 +1462,10 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
       )}
 
       {/* Header */}
-      <div className={cn("flex flex-col justify-between gap-4", !compact && "sm:flex-row sm:items-center")}>
+      <div className={cn("flex flex-col justify-between gap-4", compact && "gap-2", !compact && "sm:flex-row sm:items-center")}>
         <div className="min-w-0">
-          <h2 className={cn("font-bold", compact ? "text-xl" : "text-2xl")}>Demand Radar</h2>
-          <p className="text-muted-foreground mt-1">
+          <h2 className={cn("font-bold", compact ? "text-lg" : "text-2xl")}>Demand Radar</h2>
+          <p className={cn("text-muted-foreground mt-1", compact && "mt-0.5 text-sm")}>
             Capture buying signals from communities and social platforms
           </p>
         </div>
@@ -1557,7 +1557,7 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
             <div
               className={cn(
                 'space-y-2 overflow-y-auto pr-1 [touch-action:pan-y] [overscroll-behavior:contain] [-webkit-overflow-scrolling:touch]',
-                compact ? 'max-h-[42vh]' : 'max-h-[26rem]'
+                compact ? 'max-h-[30vh]' : 'max-h-[26rem]'
               )}
             >
               {radarTasks.map((task) => (
@@ -1587,7 +1587,7 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
       )}
 
       {/* Platform Tabs & Direct Search */}
-      <div className={cn("bg-card border border-border rounded-xl space-y-4", compact ? "p-3" : "p-4")}>
+      <div className={cn("bg-card border border-border rounded-xl space-y-4", compact ? "space-y-3 p-2.5" : "p-4")}>
         {/* Platform Tabs */}
         <div className={cn('items-center gap-2 pb-2', compact ? 'flex flex-wrap overflow-visible' : 'flex overflow-x-auto')}>
           {PLATFORMS.map((platform) => {
@@ -1675,19 +1675,21 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
       </div>
 
       {/* Project Selector */}
-      <div className="bg-card border border-border rounded-xl p-4">
+      <div className={cn("bg-card border border-border rounded-xl", compact ? "p-3" : "p-4")}>
         <div className="flex items-center justify-between mb-3">
           <div className="flex items-center gap-2">
             <FolderKanban className="w-5 h-5 text-muted-foreground" />
             <h3 className="font-semibold">Project</h3>
           </div>
-          <button
-            onClick={() => setShowProjectForm(!showProjectForm)}
-            className="flex items-center gap-1 text-sm text-primary hover:text-primary/80 transition-colors"
-          >
-            <Plus className="w-4 h-4" />
-            New Project
-          </button>
+          {!compact ? (
+            <button
+              onClick={() => setShowProjectForm(!showProjectForm)}
+              className="flex items-center gap-1 text-sm text-primary hover:text-primary/80 transition-colors"
+            >
+              <Plus className="w-4 h-4" />
+              New Project
+            </button>
+          ) : null}
         </div>
 
         {/* Project Dropdown */}

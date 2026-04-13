@@ -18,6 +18,8 @@ import { useIsMobile } from '@/lib/hooks/useIsMobile';
 import { resolveLastOpsLaunchPath } from '@/lib/ops/routing';
 import { MobileBottomTabs } from '@/pages/mobile/components/MobileBottomTabs';
 import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
+import { useBusiness } from '@/lib/business-context';
+import { isGovernModeEnabled } from '@/lib/govern-mode';
 import { BillingPlansPanel } from '@/pages/Billing';
 import {
   AdaptiveExecutionLineageCard,
@@ -86,6 +88,8 @@ export function BusinessProfiles() {
   const editorStateKey = 'stimulir:business_profiles_editor:v1';
   const [editorRestoreDone, setEditorRestoreDone] = useState(false);
   const { availableWorkspaceDomains, defaultWorkspace } = useBusinessAiAccess();
+  const { activeProfile: contextActiveProfile, refreshProfiles, setActiveProfile } = useBusiness();
+  const governModeEnabled = isGovernModeEnabled(contextActiveProfile);
 
   const resolveOpsDomain = (): 'finance' | 'engineering' | 'growth' => {
     const available: Array<'finance' | 'engineering' | 'growth'> =
@@ -141,6 +145,26 @@ export function BusinessProfiles() {
       document.body.classList.remove('finance-ops-theme');
     };
   }, []);
+
+  useEffect(() => {
+    if (!isMobile || !isEditorOpen) return;
+
+    const html = document.documentElement;
+    const body = document.body;
+    const previousHtmlOverflow = html.style.overflow;
+    const previousBodyOverflow = body.style.overflow;
+    const previousBodyOverscroll = body.style.overscrollBehavior;
+
+    html.style.overflow = 'hidden';
+    body.style.overflow = 'hidden';
+    body.style.overscrollBehavior = 'none';
+
+    return () => {
+      html.style.overflow = previousHtmlOverflow;
+      body.style.overflow = previousBodyOverflow;
+      body.style.overscrollBehavior = previousBodyOverscroll;
+    };
+  }, [isEditorOpen, isMobile]);
 
   useEffect(() => {
     fetchProfiles();
@@ -301,6 +325,7 @@ export function BusinessProfiles() {
     try {
       const response = await apiClient.post('/api/v1/business-profiles/', data);
       setProfiles(prev => [response.data, ...prev]);
+      await refreshProfiles();
       addToast('Business profile created successfully', 'success');
     } catch (error) {
       console.error('Failed to create profile:', error);
@@ -316,6 +341,10 @@ export function BusinessProfiles() {
       const response = await apiClient.put(`/api/v1/business-profiles/${selectedProfile.id}`, data);
       setProfiles(prev => prev.map(p => p.id === selectedProfile.id ? response.data : p));
       setSelectedProfile(response.data);
+      if (contextActiveProfile?.id === response.data.id) {
+        setActiveProfile(response.data);
+      }
+      await refreshProfiles();
       addToast('Profile updated successfully', 'success');
     } catch (error: any) {
       console.error('Failed to update profile:', error);
@@ -435,7 +464,12 @@ export function BusinessProfiles() {
       <div
         className={cn(
           'max-w-7xl mx-auto px-3 pt-24 sm:px-6 sm:pt-28 lg:pt-32 py-4 sm:py-6',
-          isMobile ? 'flex-1 min-h-0 overflow-y-auto pb-[calc(4rem+env(safe-area-inset-bottom)+12px)]' : ''
+          isMobile
+            ? cn(
+                'flex-1 min-h-0 pb-[calc(4rem+env(safe-area-inset-bottom)+12px)]',
+                isEditorOpen ? 'overflow-hidden overscroll-none' : 'overflow-y-auto'
+              )
+            : ''
         )}
       >
         <div className="flex flex-col lg:flex-row gap-4 lg:gap-6">
@@ -490,7 +524,7 @@ export function BusinessProfiles() {
               <motion.div
                 initial={{ opacity: 0, x: 20 }}
                 animate={{ opacity: 1, x: 0 }}
-                className="bg-card border border-border rounded-xl p-4 sm:p-6"
+                className="min-w-0 overflow-hidden rounded-xl border border-border bg-card p-4 sm:p-6"
               >
                 <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between mb-5 sm:mb-6">
                   <div className="min-w-0">
@@ -510,40 +544,31 @@ export function BusinessProfiles() {
                 </div>
 
                 <div className="mb-5">
-                  <div className="inline-flex rounded-xl border border-border bg-secondary/35 p-1">
-                    <button
-                      onClick={() => setBusinessViewTab('overview')}
-                      className={cn(
-                        'min-w-[108px] rounded-lg px-4 py-2 text-sm font-semibold transition-colors',
-                        profileViewTab === 'overview'
-                          ? 'bg-card text-foreground shadow-sm ring-1 ring-primary/20'
-                          : 'text-muted-foreground hover:bg-card/70 hover:text-foreground',
-                      )}
-                    >
-                      Overview
-                    </button>
-                    <button
-                      onClick={() => setBusinessViewTab('adaptive-memory')}
-                      className={cn(
-                        'min-w-[138px] rounded-lg px-4 py-2 text-sm font-semibold transition-colors',
-                        profileViewTab === 'adaptive-memory'
-                          ? 'bg-card text-foreground shadow-sm ring-1 ring-primary/20'
-                          : 'text-muted-foreground hover:bg-card/70 hover:text-foreground',
-                      )}
-                    >
-                      Adaptive Memory
-                    </button>
-                    <button
-                      onClick={() => setBusinessViewTab('billing')}
-                      className={cn(
-                        'min-w-[108px] rounded-lg px-4 py-2 text-sm font-semibold transition-colors',
-                        profileViewTab === 'billing'
-                          ? 'bg-card text-foreground shadow-sm ring-1 ring-primary/20'
-                          : 'text-muted-foreground hover:bg-card/70 hover:text-foreground',
-                      )}
-                    >
-                      Billing
-                    </button>
+                  <div
+                    className={cn(
+                      'rounded-xl border border-border bg-secondary/35 p-1',
+                      isMobile ? 'grid grid-cols-3 gap-1' : 'inline-flex'
+                    )}
+                  >
+                    {[
+                      { key: 'overview' as const, label: 'Overview' },
+                      { key: 'adaptive-memory' as const, label: isMobile ? 'Memory' : 'Adaptive Memory' },
+                      { key: 'billing' as const, label: 'Billing' },
+                    ].map((tab) => (
+                      <button
+                        key={tab.key}
+                        onClick={() => setBusinessViewTab(tab.key)}
+                        className={cn(
+                          'rounded-lg px-3 py-2 text-sm font-semibold transition-colors',
+                          isMobile ? 'min-w-0 text-center' : tab.key === 'adaptive-memory' ? 'min-w-[138px]' : 'min-w-[108px]',
+                          profileViewTab === tab.key
+                            ? 'bg-card text-foreground shadow-sm ring-1 ring-primary/20'
+                            : 'text-muted-foreground hover:bg-card/70 hover:text-foreground',
+                        )}
+                      >
+                        {tab.label}
+                      </button>
+                    ))}
                   </div>
                 </div>
 
@@ -667,7 +692,7 @@ export function BusinessProfiles() {
                           </>
                         )}
                       </div>
-                      <div className="flex items-center gap-4 mt-2 text-xs text-muted-foreground">
+                      <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
                         <span className="flex items-center gap-1"><span className="w-2 h-2 bg-yellow-500 rounded-full" /> Pending</span>
                         <span className="flex items-center gap-1"><span className="w-2 h-2 bg-green-500 rounded-full" /> Approved</span>
                         <span className="flex items-center gap-1"><span className="w-2 h-2 bg-red-500 rounded-full" /> Rejected</span>
@@ -690,7 +715,7 @@ export function BusinessProfiles() {
                       </div>
 
                       {selectedActiveIntegrations.length > 0 ? (
-                        <div className="flex items-center gap-3 p-3 bg-green-50 dark:bg-green-950/30 rounded-lg border border-green-200 dark:border-green-800">
+                        <div className="flex flex-col items-start gap-3 rounded-lg border border-green-200 bg-green-50 p-3 dark:border-green-800 dark:bg-green-950/30 sm:flex-row sm:items-center">
                           <ConnectedIntegrationStack integrations={selectedActiveIntegrations} size="sm" />
                           <div className="flex-1 min-w-0">
                             <p className="text-sm font-medium truncate">
@@ -698,7 +723,7 @@ export function BusinessProfiles() {
                                 ? getProfileIntegrationDisplayName(selectedActiveIntegrations[0])
                                 : `${selectedActiveIntegrations.length} connected integrations`}
                             </p>
-                            <p className="text-xs text-green-600 flex items-center gap-1">
+                            <p className="flex items-center gap-1 text-xs text-green-600">
                               <CheckCircle2 className="w-3 h-3" /> Connected
                             </p>
                           </div>
@@ -775,6 +800,7 @@ export function BusinessProfiles() {
       {isMobile ? (
         <MobileBottomTabs
           active="more"
+          showHome={governModeEnabled}
           onNavigate={(tab) => {
             const base = resolveBasePath();
             const from = (location.state as any)?.from;
@@ -784,7 +810,7 @@ export function BusinessProfiles() {
                 : `${base}/more?section=business`;
             const next =
               tab === 'home'
-                ? base
+                ? `${base}/govern`
                 : tab === 'inbox'
                   ? `${base}/inbox`
                   : tab === 'live'

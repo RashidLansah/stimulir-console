@@ -4,6 +4,7 @@ export type IntendedToolTag =
   | 'linear'
   | 'github'
   | 'notion'
+  | 'google_workspace'
   | 'accounting'
   | 'developer_worker'
   | 'radar'
@@ -12,10 +13,10 @@ export type IntendedToolTag =
 
 export function getToolsIntendedForOpsDomain(opsDomain: OpsDomain): IntendedToolTag[] {
   if (opsDomain === 'engineering') {
-    return ['linear', 'github', 'notion', 'developer_worker'];
+    return ['linear', 'github', 'notion', 'google_workspace', 'developer_worker'];
   }
   if (opsDomain === 'growth') {
-    return ['radar', 'leads', 'experiment_lab', 'developer_worker', 'notion'];
+    return ['radar', 'leads', 'experiment_lab', 'developer_worker', 'notion', 'google_workspace'];
   }
-  return ['accounting', 'notion', 'developer_worker'];
+  return ['accounting', 'notion', 'google_workspace', 'developer_worker'];
 }

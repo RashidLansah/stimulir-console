@@ -29,7 +29,13 @@ import {
 import type { ChatMessage as ChatMessageType, ToolCall, ChatAttachment } from '@/lib/types/agent-chat';
 import { ThinkingBlock } from './ThinkingBlock';
 import { ExtAppCardHost } from './ExtAppCardHost';
-import { normalizeMarkdownForDisplay, parseArtifactsFromText, parseInlineContentBlocks, stripArtifactMarkupFromText } from '@/lib/artifacts/parser';
+import {
+  isInlineWidgetArtifactPayload,
+  normalizeMarkdownForDisplay,
+  parseArtifactsFromText,
+  parseInlineContentBlocks,
+  stripArtifactMarkupFromText,
+} from '@/lib/artifacts/parser';
 import type { ParsedArtifactPayload } from '@/lib/types/artifacts';
 import { StimulirLogo } from '@/components/brand/StimulirLogo';
 import { coalesceFinanceParsedArtifacts } from '@/lib/types/finance-artifacts';
@@ -235,8 +241,9 @@ export function ChatMessage({
   const inlineArtifacts = useMemo(() => {
     if (!isAssistant) return [];
     const parsed = coalesceFinanceParsedArtifacts(parseArtifactsFromText(message.content || ''));
+    const nonWidgetArtifacts = parsed.filter((artifact) => !isInlineWidgetArtifactPayload(artifact));
     const artifactStreamingNow = isStreaming && /artifact/i.test(String(message.activity || ''));
-    const visible = parsed.filter((artifact) => {
+    const visible = nonWidgetArtifacts.filter((artifact) => {
       const content = String(artifact.content || '').trim();
       const identifier = String(artifact.identifier || artifact.id || '').trim().toLowerCase();
       const title = String(artifact.title || '').trim().toLowerCase();

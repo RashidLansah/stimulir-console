@@ -22,12 +22,20 @@ from app.core.database import get_db
 from app.models.capability_invocation import CapabilityInvocation
 from app.models.engineering_oauth import EngineeringOAuthState
 from app.models.engineering_ops import EngineeringIntegrationConfig
+from app.services.google_workspace import (
+    GOOGLE_WORKSPACE_PROVIDER,
+    GoogleWorkspaceError,
+    build_google_authorize_url,
+    exchange_google_code_for_tokens,
+    google_redirect_uri,
+    store_google_workspace_oauth,
+)
 from app.services.integration_crypto import encrypt_secret, has_configured_key
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
-Provider = Literal["github_mcp", "linear_mcp", "notion_mcp", "anthropic", "openai_codex"]
+Provider = Literal["github_mcp", "linear_mcp", "notion_mcp", "google_workspace"]
 
 
 class OAuthStartResponse(BaseModel):
@@ -116,6 +124,8 @@ def _provider_redirect_uri(provider: str) -> str:
         explicit_redirect_uri = str(settings.LINEAR_OAUTH_REDIRECT_URI or "").strip()
     elif provider == "notion_mcp":
         explicit_redirect_uri = str(settings.NOTION_OAUTH_REDIRECT_URI or "").strip()
+    elif provider == GOOGLE_WORKSPACE_PROVIDER:
+        explicit_redirect_uri = google_redirect_uri()
 
     return explicit_redirect_uri or _callback_url(provider)
 
@@ -357,32 +367,14 @@ async def start_oauth(
             "owner": "user",
         }
         auth_url = f"https://api.notion.com/v1/oauth/authorize?{urlencode(q)}"
-    elif provider == "anthropic":
-        if not settings.ANTHROPIC_OAUTH_CLIENT_ID or not settings.ANTHROPIC_OAUTH_CLIENT_SECRET:
-            raise HTTPException(status_code=400, detail="Anthropic OAuth client not configured")
-        scopes = (settings.ANTHROPIC_OAUTH_SCOPES or "").strip()
-        q = {
-            "client_id": settings.ANTHROPIC_OAUTH_CLIENT_ID,
-            "redirect_uri": redirect_uri,
-            "response_type": "code",
-            "state": state_token,
-        }
-        if scopes:
-            q["scope"] = scopes
-        auth_url = f"https://console.anthropic.com/oauth/authorize?{urlencode(q)}"
-    elif provider == "openai_codex":
-        if not settings.OPENAI_OAUTH_CLIENT_ID or not settings.OPENAI_OAUTH_CLIENT_SECRET:
-            raise HTTPException(status_code=400, detail="OpenAI OAuth client not configured")
-        scopes = (settings.OPENAI_OAUTH_SCOPES or "").strip()
-        q = {
-            "client_id": settings.OPENAI_OAUTH_CLIENT_ID,
-            "redirect_uri": redirect_uri,
-            "response_type": "code",
-            "state": state_token,
-        }
-        if scopes:
-            q["scope"] = scopes
-        auth_url = f"https://auth.openai.com/authorize?{urlencode(q)}"
+    elif provider == GOOGLE_WORKSPACE_PROVIDER:
+        try:
+            auth_url = build_google_authorize_url(
+                state=state_token,
+                redirect_uri=redirect_uri,
+            )
+        except GoogleWorkspaceError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
     else:
         raise HTTPException(status_code=400, detail="Unsupported provider")
 
@@ -527,35 +519,11 @@ async def oauth_callback(
             resp.raise_for_status()
             token_payload = resp.json()
             access_token = str(token_payload.get("access_token") or "").strip()
-        elif provider == "anthropic":
-            token_url = "https://console.anthropic.com/v1/oauth/token"
-            data = {
-                "client_id": settings.ANTHROPIC_OAUTH_CLIENT_ID,
-                "client_secret": settings.ANTHROPIC_OAUTH_CLIENT_SECRET,
-                "code": code,
-                "redirect_uri": redirect_uri,
-                "grant_type": "authorization_code",
-            }
-            headers = {"Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded"}
-            async with httpx.AsyncClient(timeout=20.0) as client:
-                resp = await client.post(token_url, data=data, headers=headers)
-            resp.raise_for_status()
-            token_payload = resp.json()
-            access_token = str(token_payload.get("access_token") or "").strip()
-        elif provider == "openai_codex":
-            token_url = "https://auth.openai.com/oauth/token"
-            data = {
-                "client_id": settings.OPENAI_OAUTH_CLIENT_ID,
-                "client_secret": settings.OPENAI_OAUTH_CLIENT_SECRET,
-                "code": code,
-                "redirect_uri": redirect_uri,
-                "grant_type": "authorization_code",
-            }
-            headers = {"Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded"}
-            async with httpx.AsyncClient(timeout=20.0) as client:
-                resp = await client.post(token_url, data=data, headers=headers)
-            resp.raise_for_status()
-            token_payload = resp.json()
+        elif provider == GOOGLE_WORKSPACE_PROVIDER:
+            token_payload = await exchange_google_code_for_tokens(
+                code=code,
+                redirect_uri=redirect_uri,
+            )
             access_token = str(token_payload.get("access_token") or "").strip()
         else:
             raise ValueError("Unsupported provider")
@@ -645,20 +613,53 @@ async def oauth_callback(
         )
         db.add(cfg)
 
-    cfg.owner_user_id = owner_user_id
-    cfg.enabled = True
-    cfg.auth_type = "oauth"
-    cfg.token_encrypted = encrypt_secret(access_token).value
-    # Keep a small audit trail without leaking the token.
-    config = cfg.config if isinstance(cfg.config, dict) else {}
-    config["oauth"] = {
-        "provider": provider,
-        "connected_at": datetime.utcnow().isoformat(),
-        "raw": {k: token_payload.get(k) for k in ["token_type", "scope", "expires_in"] if k in token_payload},
-    }
-    cfg.config = config
-    cfg.last_error = None
-    cfg.updated_at = datetime.utcnow()
+    if provider == GOOGLE_WORKSPACE_PROVIDER:
+        try:
+            cfg = await store_google_workspace_oauth(
+                db,
+                business_profile_id=business_profile_id,
+                owner_user_id=owner_user_id,
+                token_payload=token_payload,
+            )
+        except GoogleWorkspaceError as exc:
+            if pending_invocation is not None:
+                try:
+                    await _finalize_invocation_from_oauth_callback(
+                        db,
+                        invocation=pending_invocation,
+                        provider=provider,
+                        success=False,
+                        source="engineering_oauth",
+                        business_profile_id=str(business_profile_id),
+                        error=exc.message,
+                    )
+                    await db.commit()
+                except Exception:
+                    await db.rollback()
+            return RedirectResponse(
+                _frontend_callback_redirect(
+                    provider,
+                    ok=False,
+                    error=exc.message,
+                    source="engineering_oauth",
+                    business_profile_id=business_profile_id,
+                )
+            )
+    else:
+        cfg.owner_user_id = owner_user_id
+        cfg.enabled = True
+        cfg.auth_type = "oauth"
+        cfg.token_encrypted = encrypt_secret(access_token).value
+        # Keep a small audit trail without leaking the token.
+        config = cfg.config if isinstance(cfg.config, dict) else {}
+        config["oauth"] = {
+            "provider": provider,
+            "connected_at": datetime.utcnow().isoformat(),
+            "raw": {k: token_payload.get(k) for k in ["token_type", "scope", "expires_in"] if k in token_payload},
+        }
+        cfg.config = config
+        cfg.last_error = None
+        cfg.updated_at = datetime.utcnow()
     if pending_invocation is not None:
         await _finalize_invocation_from_oauth_callback(
             db,

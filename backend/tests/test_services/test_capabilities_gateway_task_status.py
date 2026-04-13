@@ -752,6 +752,59 @@ async def test_handle_get_business_profile_confirmation_card_returns_editable_ca
     assert result["cards"][0]["actions"][0]["id"] == "save_profile"
     assert result["cards"][0]["sections"][0]["kind"] == "form"
     assert result["cards"][0]["sections"][0]["fields"][0]["value"] == "Pribodunke Hair"
+    assert result["cards"][0]["sections"][0]["fields"][1]["type"] == "select"
+    assert any(
+        option["value"] == "Technology"
+        for option in result["cards"][0]["sections"][0]["fields"][1]["options"]
+    )
+    assert not any(
+        option["value"] == "SaaS"
+        for option in result["cards"][0]["sections"][0]["fields"][1]["options"]
+    )
+    get_profile_mock.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_handle_get_business_profile_confirmation_card_keeps_confirmed_profile_editable(monkeypatch):
+    invocation_id = uuid4()
+    profile_id = str(uuid4())
+    get_profile_mock = AsyncMock(
+        return_value=_ModelDumpResponse(
+            {
+                "id": profile_id,
+                "name": "Acme Corporation",
+                "industry": "Technology",
+                "metadata": {"setup_draft": False, "onboarding_status": "confirmed"},
+            }
+        )
+    )
+    monkeypatch.setattr(cg.business_profiles_api, "get_business_profile", get_profile_mock)
+
+    result = await cg._handle_get_business_profile_confirmation_card(
+        db=AsyncMock(),
+        args={"profileId": profile_id},
+        current_user={"id": str(uuid4())},
+        scope={"businessProfileId": profile_id},
+        invocation=SimpleNamespace(id=invocation_id),
+    )
+
+    assert result["success"] is True
+    assert result["cards"][0]["type"] == "business_profile_confirm"
+    assert result["cards"][0]["status"] == "active"
+    assert result["cards"][0]["title"] == "Edit business profile"
+    assert result["cards"][0]["actions"][0]["id"] == "save_profile"
+    assert result["cards"][0]["sections"][0]["kind"] == "form"
+    assert result["cards"][0]["sections"][0]["fields"][0]["value"] == "Acme Corporation"
+    assert result["cards"][0]["sections"][0]["fields"][1]["type"] == "select"
+    assert any(
+        option["value"] == "Technology"
+        for option in result["cards"][0]["sections"][0]["fields"][1]["options"]
+    )
+    assert not any(
+        option["value"] == "SaaS"
+        for option in result["cards"][0]["sections"][0]["fields"][1]["options"]
+    )
+    assert result["cards"][0]["payload"]["confirmed"] is True
     get_profile_mock.assert_awaited_once()
 
 

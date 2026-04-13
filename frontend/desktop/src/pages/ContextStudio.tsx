@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { MonthYearSelector } from '@/components/layout/MonthYearSelector';
 import { PrimaryModeSwitcher } from '@/components/layout/ModeSwitchers';
 import { type TaskFiltersState } from '@/components/tasks/TaskFilters';
 import { WorkerStatusPopover } from '@/components/tasks/WorkerStatusPanel';
@@ -41,6 +40,8 @@ import {
 import { buildGrowthBoardCards, mapGrowthBoardCardToTask } from '@/lib/growth/board-mapper';
 import { applyMonthScopeToTasks } from '@/lib/tasks/month-filter';
 import { mergeRuntimeExtAppCards, type RuntimeExtAppCard } from '@/lib/api/capabilities';
+import { isGovernModeEnabled } from '@/lib/govern-mode';
+import { reportGovernModeUsed } from '@/lib/tutor/use-tutor-completion';
 
 function toMonthKey(year: number, month: number): string {
   return `${year}-${String(month).padStart(2, '0')}`;
@@ -582,6 +583,7 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
   const [opsHeaderFilters, setOpsHeaderFilters] = useState<TaskFiltersState>(DEFAULT_HEADER_FILTERS);
   const [opsHeaderFiltersOpen, setOpsHeaderFiltersOpen] = useState(false);
   const [showLivePopover, setShowLivePopover] = useState(false);
+  const workerButtonRef = useRef<HTMLButtonElement | null>(null);
   const [opsHeaderRefreshing, setOpsHeaderRefreshing] = useState(false);
   const [opsHeaderCounts, setOpsHeaderCounts] = useState<Record<'pending' | 'approved' | 'rejected', number>>({
     pending: 0,
@@ -592,7 +594,9 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
     () => readLastGovernViewMode(opsDomain, activeProfile?.id) || getDefaultGovernViewMode(opsDomain),
     [activeProfile?.id, opsDomain]
   );
+  const governModeEnabled = isGovernModeEnabled(activeProfile);
   const headerGroupGapClass = headerLayout.density === 'dense' ? 'gap-1' : headerLayout.density === 'compact' ? 'gap-1.5' : 'gap-3';
+  const headerCenterGapClass = headerLayout.density === 'dense' ? 'gap-1.5' : headerLayout.density === 'compact' ? 'gap-2' : 'gap-2.5';
 
   const handleStartNewChatSession = useCallback(() => {
     const next = new URLSearchParams(searchParams);
@@ -773,7 +777,13 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
 
   const handleSelectPrimaryMode = useCallback(
     (mode: 'chat' | 'govern') => {
-      if (mode === 'chat' || threadType === 'setup') return;
+      if (mode === 'chat' || threadType === 'setup' || !governModeEnabled) return;
+
+      // Report tutor completion when user switches to govern mode
+      if (activeProfile?.id) {
+        reportGovernModeUsed(activeProfile.id);
+      }
+
       writeLastOpsChatPath(
         opsDomain,
         `${location.pathname}${location.search}${location.hash}`,
@@ -789,7 +799,7 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
         })
       );
     },
-    [activeProfile?.id, location.hash, location.pathname, location.search, monthKey, navigate, opsDomain, preferredGovernMode, routeTaskId, threadType]
+    [activeProfile?.id, governModeEnabled, location.hash, location.pathname, location.search, monthKey, navigate, opsDomain, preferredGovernMode, routeTaskId, threadType]
   );
 
   useEffect(() => {
@@ -896,6 +906,19 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
               hideSubtitle={headerLayout.hideIdentitySubtitle}
             />
           ),
+          centerControls:
+            governModeEnabled && threadType !== 'setup' ? (
+              <div className={cn('flex shrink-0 items-center', headerCenterGapClass)}>
+                <PrimaryModeSwitcher
+                  activeMode="chat"
+                  onSelectMode={handleSelectPrimaryMode}
+                  density={headerLayout.density}
+                  iconOnly={headerLayout.iconOnlyPrimaryModes}
+                  governIcon="shield"
+                  className="shrink-0"
+                />
+              </div>
+            ) : undefined,
           headerDensity: headerLayout.density,
           chromeVariant: 'ops',
           rightControls: (
@@ -907,25 +930,18 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
                 headerGroupGapClass
               )}
             >
-              {threadType !== 'setup' ? (
-                <MonthYearSelector density={headerLayout.density} labelMode={headerLayout.monthLabelMode} />
-              ) : null}
-              {threadType !== 'setup' && headerLayout.showSeparators ? <div className="h-6 w-px bg-border" /> : null}
-              <PrimaryModeSwitcher
-                activeMode="chat"
-                governDisabled={threadType === 'setup'}
-                onSelectMode={handleSelectPrimaryMode}
-                density={headerLayout.density}
-                iconOnly={headerLayout.iconOnlyPrimaryModes}
-                className="shrink-0"
-              />
               <DesktopNavbarActionStrip
                 density={headerLayout.density}
                 allowWrap={headerLayout.allowWrap}
+                showWorkerButton
+                showPills={false}
                 compactStatusPills={headerLayout.compactStatusPills}
                 iconOnlyFilters={headerLayout.iconOnlyFilters}
+                showFilters={false}
+                showRefresh={false}
                 workersOpen={showLivePopover}
                 onToggleWorkers={() => setShowLivePopover((current) => !current)}
+                workerButtonRef={workerButtonRef}
                 pills={
                   (['pending', 'approved', 'rejected'] as const).map((status) => ({
                     id: status,
@@ -1083,6 +1099,7 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
         isOpen={showLivePopover}
         onClose={() => setShowLivePopover(false)}
         opsDomain={activeOpsDomain}
+        triggerRef={workerButtonRef}
       />
 
       {opsDomain === 'engineering' && devWorkerOpen ? (

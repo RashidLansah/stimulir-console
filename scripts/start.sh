@@ -543,7 +543,7 @@ load_env() {
             export HYBRIE_SERVER_IMAGE_TAG="$resolved_tag"
             log_info "Resolved HYBRIE_SERVER_IMAGE_TAG=${HYBRIE_SERVER_IMAGE_TAG} from GHCR"
         else
-            export HYBRIE_SERVER_IMAGE_TAG="${HYBRIE_SERVER_IMAGE_TAG_FALLBACK:-0.1.14}"
+            export HYBRIE_SERVER_IMAGE_TAG="${HYBRIE_SERVER_IMAGE_TAG_FALLBACK:-0.1.15}"
             log_info "Defaulting HYBRIE_SERVER_IMAGE_TAG=${HYBRIE_SERVER_IMAGE_TAG}"
         fi
     fi
@@ -830,8 +830,15 @@ start_hybrie_docker() {
 
     cd "$PROJECT_ROOT"
     export HYBRIE_API_KEY HYBRIE_SERVER_IMAGE_TAG HYBRIE_D2L_BRIDGE_IMAGE_TAG
+    export OPENAI_API_KEY ANTHROPIC_API_KEY GEMINI_API_KEY RUNWARE_API_KEY
+    export HYBRIE_CLOUD_ALLOWED_PROVIDERS
+    export HYBRIE_CLOUD_DEFAULT_PROVIDER HYBRIE_CLOUD_DEFAULT_LLM_PROVIDER
+    export HYBRIE_CLOUD_DEFAULT_VLM_PROVIDER HYBRIE_CLOUD_DEFAULT_EMBEDDINGS_PROVIDER
+    export HYBRIE_CLOUD_DEFAULT_VOICE_PROVIDER
     export NEBIUS_API_KEY HYBRIE_CLOUD_API_KEY NEBIUS_BASE_URL HYBRIE_CLOUD_BASE_URL
     export NEBIUS_DEFAULT_MODEL HYBRIE_CLOUD_DEFAULT_MODEL HYBRIE_CLOUD_REQUEST_TIMEOUT_SECONDS
+    export HYBRIE_EXECUTION_DEFAULT_PROVIDER HYBRIE_EXECUTION_ALLOWED_PROVIDERS
+    export HYBRIE_INFERENCE_STRICT_PROVIDER_MODE
 
     # Set internal URL for other containers to reach dockerised HybrIE
     export HYBRIE_INTERNAL_URL="http://hybrie:8080"
@@ -1088,12 +1095,20 @@ start_backend() {
     kill_stale_processes
 
     if [ -z "${APP_ROLE:-}" ]; then
-        export APP_ROLE="${STIMULIR_BACKEND_APP_ROLE:-all}"
-        if [ "${APP_ROLE}" = "all" ]; then
-            log_info "Defaulting APP_ROLE=all for local startup so backend co-hosts API and worker loops"
+        local default_app_role="${STIMULIR_BACKEND_APP_ROLE:-}"
+        if [ -z "$default_app_role" ]; then
+            if printf '%s' "${DATABASE_URL:-}" | grep -q '\.pooler\.supabase\.com'; then
+                default_app_role="api"
+                log_info "Defaulting APP_ROLE=api for local startup because DATABASE_URL uses the Supabase pooler"
+                log_info "Set STIMULIR_BACKEND_APP_ROLE=all only when you explicitly want workers and scheduler loops locally"
+            else
+                default_app_role="all"
+                log_info "Defaulting APP_ROLE=all for local startup so backend co-hosts API and worker loops"
+            fi
         else
-            log_info "Defaulting APP_ROLE=${APP_ROLE} from STIMULIR_BACKEND_APP_ROLE"
+            log_info "Defaulting APP_ROLE=${default_app_role} from STIMULIR_BACKEND_APP_ROLE"
         fi
+        export APP_ROLE="$default_app_role"
     else
         log_info "Using APP_ROLE=${APP_ROLE} for backend startup"
     fi

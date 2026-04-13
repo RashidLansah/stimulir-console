@@ -79,6 +79,68 @@ def _normalize_integrations(connections: list[FinanceOAuthConnection]) -> tuple[
     return items, by_provider
 
 
+def _normalize_setup_checklist(value: Any) -> list[dict[str, Any]]:
+    if not isinstance(value, list):
+        return []
+
+    items: list[dict[str, Any]] = []
+    for entry in value:
+        if not isinstance(entry, dict):
+            continue
+        step_type = str(entry.get("type") or "").strip()
+        status = str(entry.get("status") or "").strip()
+        if not step_type:
+            continue
+        payload = entry.get("payload") if isinstance(entry.get("payload"), dict) else {}
+        items.append(
+            {
+                "type": step_type,
+                "status": status or "pending",
+                "payload": payload,
+                "resume_token": str(entry.get("resumeToken") or entry.get("resume_token") or "").strip() or None,
+                "requires_confirmation": bool(
+                    entry.get("requiresConfirmation") or entry.get("requires_confirmation")
+                ),
+            }
+        )
+    return items
+
+
+def _normalize_tutor_targets(value: Any) -> list[dict[str, Any]]:
+    if not isinstance(value, list):
+        return []
+
+    items: list[dict[str, Any]] = []
+    for entry in value:
+        if not isinstance(entry, dict):
+            continue
+        target_id = str(entry.get("id") or "").strip()
+        if not target_id:
+            continue
+        items.append(
+            {
+                "id": target_id,
+                "label": str(entry.get("label") or "").strip() or target_id,
+                "step": str(entry.get("step") or "").strip() or None,
+                "kind": str(entry.get("kind") or "").strip() or None,
+                "action_hint": str(entry.get("actionHint") or entry.get("action_hint") or "").strip() or None,
+            }
+        )
+    return items
+
+
+def _normalize_optional_bool(value: Any) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in {"true", "1", "yes", "on"}:
+            return True
+        if normalized in {"false", "0", "no", "off"}:
+            return False
+    return None
+
+
 async def build_voice_session_context(
     db: AsyncSession,
     *,
@@ -88,11 +150,20 @@ async def build_voice_session_context(
     task_id: UUID | str | None,
     context_id: UUID | str | None,
     thread_id: str | None,
+    session_metadata: dict[str, Any] | None,
+    tutor_targets: list[dict[str, Any]] | None,
 ) -> dict[str, Any]:
     normalized_ops_domain = normalize_voice_ops_domain(ops_domain)
     normalized_task_id = coerce_uuid(task_id)
     normalized_context_id = str(context_id or "").strip() or None
     normalized_thread_id = str(thread_id or "").strip() or None
+    normalized_session_metadata = session_metadata if isinstance(session_metadata, dict) else {}
+    setup_checklist = _normalize_setup_checklist(normalized_session_metadata.get("setupChecklist"))
+    normalized_tutor_targets = _normalize_tutor_targets(tutor_targets)
+    thread_type = str(normalized_session_metadata.get("threadType") or "").strip() or None
+    explicit_tutor_mode_enabled = _normalize_optional_bool(
+        normalized_session_metadata.get("tutorModeEnabled")
+    )
 
     profile = await db.scalar(
         select(BusinessProfile).where(BusinessProfile.id == business_profile_id)
@@ -215,6 +286,25 @@ async def build_voice_session_context(
         "context": {
             "id": normalized_context_id,
             "thread_id": normalized_thread_id,
+        },
+        "session_metadata": normalized_session_metadata,
+        "setup_flow": {
+            "status": str(normalized_session_metadata.get("setupStatus") or "").strip() or None,
+            "default_ops_domain": str(
+                normalized_session_metadata.get("defaultOpsDomain") or normalized_ops_domain
+            ).strip()
+            or normalized_ops_domain,
+            "goal": str(normalized_session_metadata.get("onboardingGoal") or "").strip() or None,
+            "checklist": setup_checklist,
+        },
+        "tutor_mode": {
+            "enabled": (
+                explicit_tutor_mode_enabled
+                if explicit_tutor_mode_enabled is not None
+                else thread_type == "setup_thread" or bool(setup_checklist) or bool(normalized_tutor_targets)
+            ),
+            "thread_type": thread_type,
+            "targets": normalized_tutor_targets,
         },
         "stimulir_prompt": {
             "assembly_domain": _voice_prompt_domain(normalized_ops_domain),

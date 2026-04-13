@@ -28,14 +28,14 @@ export function MetricCard({
   return (
     <div className={cn(
       "bg-card border border-border rounded-xl p-4 transition-all hover:shadow-md",
-      size === 'sm' && "p-3",
+      size === 'sm' && "p-2.5",
       size === 'lg' && "p-6",
       className
     )}>
       <div className="flex items-start justify-between mb-2">
         <span className={cn(
           "text-muted-foreground font-medium",
-          size === 'sm' && "text-xs",
+          size === 'sm' && "text-[11px]",
           size === 'md' && "text-sm",
           size === 'lg' && "text-base"
         )}>
@@ -44,7 +44,7 @@ export function MetricCard({
         {icon && (
           <div className={cn(
             "rounded-lg bg-secondary flex items-center justify-center",
-            size === 'sm' && "p-1.5",
+            size === 'sm' && "p-1.25",
             size === 'md' && "p-2",
             size === 'lg' && "p-2.5"
           )}>
@@ -52,21 +52,22 @@ export function MetricCard({
           </div>
         )}
       </div>
-      
+
       <div className={cn(
         "font-bold text-foreground",
-        size === 'sm' && "text-xl",
+        size === 'sm' && "text-lg",
         size === 'md' && "text-2xl",
         size === 'lg' && "text-3xl"
       )}>
         {value}
       </div>
-      
+
       {(change !== undefined || changeLabel) && (
         <div className="flex items-center gap-1 mt-2">
           {change !== undefined && (
             <span className={cn(
-              "flex items-center gap-0.5 text-xs font-medium",
+              "flex items-center gap-0.5 font-medium",
+              size === 'sm' ? 'text-[11px]' : 'text-xs',
               determinedTrend === 'up' && "text-green-600",
               determinedTrend === 'down' && "text-red-600",
               determinedTrend === 'neutral' && "text-muted-foreground"

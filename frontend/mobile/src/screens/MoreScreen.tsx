@@ -21,7 +21,7 @@ export function MoreScreen() {
   const { signOut } = useAuth();
   const { profiles, selectedProfileId, setSelectedProfileId } = useProfiles();
   const { opsDomain, setOpsDomain } = useOpsDomain();
-  const { monthScope, setMonthScope } = useMonthScope();
+  const { monthScope, monthScopeMode, setMonthScope, followCurrentMonth } = useMonthScope();
   const {
     availableWorkspaces,
     defaultWorkspace,
@@ -145,7 +145,9 @@ export function MoreScreen() {
             <Icon name="calendar" size={16} color={colors.mutedForeground} />
             <View style={styles.sectionHeadText}>
               <Text style={styles.sectionHeadTitle}>Month</Text>
-              <Text style={styles.sectionHeadSub}>{monthTitle}</Text>
+              <Text style={styles.sectionHeadSub}>
+                {monthScopeMode === 'auto' ? `Following current month • ${monthTitle}` : monthTitle}
+              </Text>
             </View>
             <Text style={styles.monthCode}>
               {monthScope.year}-{String(monthScope.month).padStart(2, '0')}
@@ -153,6 +155,19 @@ export function MoreScreen() {
           </View>
 
           <View style={styles.sectionBody}>
+            <TouchableOpacity
+              style={[styles.currentMonthButton, monthScopeMode === 'auto' && styles.currentMonthButtonActive]}
+              onPress={() => void followCurrentMonth()}
+            >
+              <Icon
+                name="refresh-cw"
+                size={14}
+                color={monthScopeMode === 'auto' ? colors.primary : colors.mutedForeground}
+              />
+              <Text style={[styles.currentMonthButtonText, monthScopeMode === 'auto' && styles.currentMonthButtonTextActive]}>
+                Current month
+              </Text>
+            </TouchableOpacity>
             <View style={styles.monthGrid}>
               {Array.from({ length: 4 }).map((_, rowIdx) => (
                 <View key={`month-row-${rowIdx}`} style={styles.monthRow}>
@@ -344,6 +359,31 @@ const styles = StyleSheet.create({
   addBusinessText: { ...typography.bodyStrong, color: colors.primaryForeground },
 
   monthCode: { ...typography.caption, color: colors.mutedForeground, fontWeight: '700' },
+  currentMonthButton: {
+    minHeight: 38,
+    borderRadius: radii.md,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.cardSoft,
+    paddingHorizontal: spacing.md,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: spacing.xs,
+  },
+  currentMonthButtonActive: {
+    borderColor: colors.primary,
+    backgroundColor: colors.accent,
+  },
+  currentMonthButtonText: {
+    ...typography.bodyStrong,
+    color: colors.mutedForeground,
+    fontSize: 13,
+    lineHeight: 18,
+  },
+  currentMonthButtonTextActive: {
+    color: colors.primary,
+  },
   monthGrid: {
     gap: spacing.sm,
   },

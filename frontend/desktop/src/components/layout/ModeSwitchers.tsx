@@ -1,4 +1,4 @@
-import { KanbanSquare, Layers, LayoutGrid, MessageSquareText, SlidersHorizontal } from 'lucide-react';
+import { KanbanSquare, Layers, LayoutGrid, MessageSquareText, ShieldCheck, SlidersHorizontal } from 'lucide-react';
 import type { DesktopHeaderDensity } from '@/lib/hooks/useDesktopHeaderLayout';
 import { cn } from '@/lib/utils';
 import type { GovernViewMode } from '@/lib/ops/routing';
@@ -34,6 +34,7 @@ export function PrimaryModeSwitcher({
   governDisabled = false,
   density = 'roomy',
   iconOnly = false,
+  governIcon = 'sliders',
   className,
 }: {
   activeMode: 'chat' | 'govern';
@@ -41,15 +42,18 @@ export function PrimaryModeSwitcher({
   governDisabled?: boolean;
   density?: DesktopHeaderDensity;
   iconOnly?: boolean;
+  governIcon?: 'sliders' | 'shield';
   className?: string;
 }) {
   const styles = SWITCHER_DENSITY_STYLES[density];
+  const GovernIcon = governIcon === 'shield' ? ShieldCheck : SlidersHorizontal;
 
   return (
     <div className={cn('flex shrink-0 items-center border border-border bg-card', styles.frame, className)}>
       <button
         type="button"
         onClick={() => onSelectMode('chat')}
+        data-tutor-target-id="desktop.header.chat_tab"
         className={cn(
           'inline-flex items-center whitespace-nowrap font-medium transition-colors',
           iconOnly && 'justify-center px-2',
@@ -68,6 +72,7 @@ export function PrimaryModeSwitcher({
         type="button"
         disabled={governDisabled}
         onClick={() => onSelectMode('govern')}
+        data-tutor-target-id="desktop.header.govern_tab"
         className={cn(
           'inline-flex items-center whitespace-nowrap font-medium transition-colors',
           iconOnly && 'justify-center px-2',
@@ -80,7 +85,7 @@ export function PrimaryModeSwitcher({
         aria-label={governDisabled ? 'Finish setup to unlock Govern mode' : 'Govern mode'}
         title={governDisabled ? 'Finish setup to unlock Govern mode' : 'Govern mode'}
       >
-        <SlidersHorizontal className={styles.icon} />
+        <GovernIcon className={styles.icon} />
         {!iconOnly ? <span>Govern</span> : null}
       </button>
     </div>

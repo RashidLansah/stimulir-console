@@ -20,6 +20,20 @@ export interface CreateVoiceSessionOptions {
   taskId?: string | null;
   contextId?: string | null;
   threadId?: string | null;
+  sessionMetadata?: Record<string, any> | null;
+  tutorTargets?: Array<Record<string, any>> | null;
+}
+
+export interface UpdateVoiceSessionContextOptions extends CreateVoiceSessionOptions {
+  sessionId: string;
+}
+
+export interface SynthesizeVoiceSessionSpeechOptions {
+  sessionId: string;
+  businessProfileId: string;
+  text: string;
+  voice?: string | null;
+  responseFormat?: 'mp3' | 'wav';
 }
 
 export interface StreamVoiceSessionEventsOptions {
@@ -208,6 +222,8 @@ export async function createVoiceSession({
   taskId,
   contextId,
   threadId,
+  sessionMetadata,
+  tutorTargets,
 }: CreateVoiceSessionOptions): Promise<VoiceSessionBootstrap> {
   const token = await getAccessToken();
   const resolvedBusinessProfileId = String(businessProfileId || '').trim();
@@ -233,6 +249,9 @@ export async function createVoiceSession({
       task_id: resolvedTaskId,
       context_id: resolvedContextId,
       thread_id: resolvedThreadId,
+      session_metadata:
+        sessionMetadata && typeof sessionMetadata === 'object' ? sessionMetadata : undefined,
+      tutor_targets: Array.isArray(tutorTargets) ? tutorTargets : undefined,
     }),
   });
 
@@ -258,6 +277,55 @@ export async function createVoiceSession({
     eventsUrl,
     initialState: resolveInitialState(payload),
   };
+}
+
+export async function updateVoiceSessionContext({
+  sessionId,
+  businessProfileId,
+  opsDomain,
+  taskId,
+  contextId,
+  threadId,
+  sessionMetadata,
+  tutorTargets,
+}: UpdateVoiceSessionContextOptions): Promise<Record<string, any>> {
+  const token = await getAccessToken();
+  const resolvedBusinessProfileId = String(businessProfileId || '').trim();
+  const resolvedSessionId = String(sessionId || '').trim();
+  if (!resolvedBusinessProfileId) {
+    throw new Error('Business profile is required to update Voice Mode context.');
+  }
+  if (!resolvedSessionId) {
+    throw new Error('Voice session id is required to update tutor context.');
+  }
+
+  const response = await fetch(buildApiUrl(`${VOICE_SESSIONS_BASE}/${encodeURIComponent(resolvedSessionId)}/context`), {
+    method: 'PATCH',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+      Authorization: `Bearer ${token}`,
+      'X-Business-Profile-Id': resolvedBusinessProfileId,
+    },
+    body: JSON.stringify({
+      business_profile_id: resolvedBusinessProfileId,
+      ops_domain: String(opsDomain || '').trim() || null,
+      task_id: String(taskId || '').trim() || null,
+      context_id: String(contextId || '').trim() || null,
+      thread_id: String(threadId || '').trim() || null,
+      session_metadata:
+        sessionMetadata && typeof sessionMetadata === 'object' ? sessionMetadata : undefined,
+      tutor_targets: Array.isArray(tutorTargets) ? tutorTargets : undefined,
+    }),
+  });
+
+  if (!response.ok) {
+    const text = await response.text();
+    throw new Error(normalizeErrorPayload(text) || `Voice context update failed (${response.status})`);
+  }
+
+  const payload = (await response.json()) as Record<string, any>;
+  return payload && typeof payload === 'object' ? payload : { success: true };
 }
 
 export async function streamVoiceSessionEvents({
@@ -407,4 +475,46 @@ export async function sendVoiceSessionConfirmation(params: {
     const raw = await response.text();
     throw new Error(normalizeErrorPayload(raw) || `Voice confirmation failed (${response.status})`);
   }
+}
+
+export async function synthesizeVoiceSessionSpeech({
+  sessionId,
+  businessProfileId,
+  text,
+  voice,
+  responseFormat = 'mp3',
+}: SynthesizeVoiceSessionSpeechOptions): Promise<Blob> {
+  const token = await getAccessToken();
+  const resolvedSessionId = String(sessionId || '').trim();
+  const resolvedBusinessProfileId = String(businessProfileId || '').trim();
+  const resolvedText = String(text || '').trim();
+  if (!resolvedSessionId || !resolvedBusinessProfileId || !resolvedText) {
+    throw new Error('Voice speech synthesis requires session, business profile, and text.');
+  }
+
+  const response = await fetch(
+    buildApiUrl(`${VOICE_SESSIONS_BASE}/${encodeURIComponent(resolvedSessionId)}/speech`),
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'audio/mpeg, audio/wav, application/octet-stream',
+        Authorization: `Bearer ${token}`,
+        'X-Business-Profile-Id': resolvedBusinessProfileId,
+      },
+      body: JSON.stringify({
+        business_profile_id: resolvedBusinessProfileId,
+        text: resolvedText,
+        voice: String(voice || '').trim() || undefined,
+        response_format: responseFormat,
+      }),
+    },
+  );
+
+  if (!response.ok) {
+    const raw = await response.text();
+    throw new Error(normalizeErrorPayload(raw) || `Voice speech synthesis failed (${response.status})`);
+  }
+
+  return response.blob();
 }

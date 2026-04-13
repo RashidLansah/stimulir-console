@@ -4,7 +4,7 @@ import { Task, TaskCard } from '@/components/tasks/TaskCard';
 import { TaskDetailPanel, type TaskEditCapabilities, type TaskEditableDraft } from '@/components/tasks/TaskDetailPanel';
 import { LeadSidePanel } from '@/components/growth/LeadSidePanel';
 import { TaskValidationChatBar } from '@/components/tasks/TaskValidationChatBar';
-import { type TaskFiltersState } from '@/components/tasks/TaskFilters';
+import { type TaskFilterStatusOption, type TaskFiltersState } from '@/components/tasks/TaskFilters';
 import { SessionReplayViewer, BrowserSession } from '@/components/replay/SessionReplayViewer';
 import { WorkerStatusPopover, type GrowthContextSelection } from '@/components/tasks/WorkerStatusPanel';
 import { UserProfile } from '@/components/auth/UserProfile';
@@ -40,12 +40,13 @@ import {
   Filter,
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { Link, useLocation, useNavigate } from 'react-router-dom';
+import { Link, Navigate, useLocation, useNavigate } from 'react-router-dom';
 import { applyMonthScopeToTasks } from '@/lib/tasks/month-filter';
 import { computeNextSelection } from '@/lib/tasks/selection';
 import { isSelectAllShortcut } from '@/lib/tasks/keyboard-shortcuts';
 import { buildContextPack, saveContextPack } from '@/lib/agent-chat/context-pack';
 import { leadsApi, signalsApi } from '@/lib/api/growth';
+import { isGovernModeEnabled } from '@/lib/govern-mode';
 import { resyncIntegrationViaCapability } from '@/lib/api/integrations';
 import {
   buildGrowthBoardCards,
@@ -300,27 +301,42 @@ const ENGINEERING_KANBAN_LANES: KanbanLaneConfig[] = [
 
 const FINANCE_QUICK_FILTERS: QuickFilterConfig[] = [
   { id: 'pending', label: 'pending' },
-  { id: 'approved', label: 'approved' },
-  { id: 'rejected', label: 'rejected' },
-  { id: 'needs_context', label: 'context', hideWhenZero: true },
+  { id: 'needs_context', label: 'context' },
 ];
 
 const GROWTH_QUICK_FILTERS: QuickFilterConfig[] = [
   { id: 'signals', label: 'signals' },
   { id: 'qualified', label: 'qualified' },
-  { id: 'contacted', label: 'contacted', hideWhenZero: true },
-  { id: 'engaged', label: 'engaged', hideWhenZero: true },
-  { id: 'demo', label: 'demo', hideWhenZero: true },
-  { id: 'converted', label: 'converted', hideWhenZero: true },
-  { id: 'lost', label: 'lost', hideWhenZero: true },
 ];
 
 const ENGINEERING_QUICK_FILTERS: QuickFilterConfig[] = [
   { id: 'pending', label: 'backlog' },
-  { id: 'leased', label: 'executing' },
   { id: 'needs_context', label: 'blocked' },
-  { id: 'approved', label: 'completed' },
-  { id: 'failed', label: 'failed' },
+];
+
+const FINANCE_FILTER_STATUS_OPTIONS: TaskFilterStatusOption[] = [
+  { value: 'pending', label: 'Pending', color: 'bg-yellow-100 text-yellow-800 border-yellow-200' },
+  { value: 'approved', label: 'Approved', color: 'bg-green-100 text-green-800 border-green-200' },
+  { value: 'needs_context', label: 'Context', color: 'bg-[hsl(var(--accent,28_30%_95%))] text-primary border-primary/30' },
+  { value: 'rejected', label: 'Rejected', color: 'bg-red-100 text-red-800 border-red-200' },
+];
+
+const ENGINEERING_FILTER_STATUS_OPTIONS: TaskFilterStatusOption[] = [
+  { value: 'pending', label: 'Backlog', color: 'bg-yellow-100 text-yellow-800 border-yellow-200' },
+  { value: 'leased', label: 'Executing', color: 'bg-indigo-100 text-indigo-800 border-indigo-200' },
+  { value: 'needs_context', label: 'Blocked', color: 'bg-[hsl(var(--accent,28_30%_95%))] text-primary border-primary/30' },
+  { value: 'approved', label: 'Completed', color: 'bg-green-100 text-green-800 border-green-200' },
+  { value: 'failed', label: 'Failed', color: 'bg-rose-100 text-rose-800 border-rose-200' },
+];
+
+const GROWTH_FILTER_STATUS_OPTIONS: TaskFilterStatusOption[] = [
+  { value: 'signals', label: 'Signals', color: 'bg-blue-100 text-blue-800 border-blue-200' },
+  { value: 'qualified', label: 'Qualified', color: 'bg-cyan-100 text-cyan-800 border-cyan-200' },
+  { value: 'contacted', label: 'Contacted', color: 'bg-indigo-100 text-indigo-800 border-indigo-200' },
+  { value: 'engaged', label: 'Engaged', color: 'bg-green-100 text-green-800 border-green-200' },
+  { value: 'demo', label: 'Demo', color: 'bg-yellow-100 text-yellow-800 border-yellow-200' },
+  { value: 'converted', label: 'Converted', color: 'bg-emerald-100 text-emerald-800 border-emerald-200' },
+  { value: 'lost', label: 'Lost', color: 'bg-red-100 text-red-800 border-red-200' },
 ];
 
 const mapTask = (task: any): Task => {
@@ -342,6 +358,7 @@ const mapTask = (task: any): Task => {
   sourceTaskId: task.source_task_id,
   tags,
   leaseExpiresAt: task.lease_expires_at,
+  leasedBy: task.leased_by,
   });
 };
 
@@ -659,6 +676,11 @@ const getBoardLane = (task: Task, opsDomain: OpsDomain): BoardLane | null => {
   return getKanbanStatus(task);
 };
 
+const isGrowthSwipeCandidate = (task: Task): boolean => {
+  const lane = getGrowthPipelineLane(task);
+  return lane !== 'converted' && lane !== 'lost';
+};
+
 const getFilterStatus = (task: Task, opsDomain: OpsDomain): string => {
   if (opsDomain === 'growth') {
     return getGrowthPipelineLane(task);
@@ -812,6 +834,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
   const sseRefreshTimerRef = useRef<number | null>(null);
   const kanbanScrollRef = useRef<HTMLDivElement | null>(null);
   const kanbanPanRef = useRef({ startX: 0, startScrollLeft: 0 });
+  const workerButtonRef = useRef<HTMLButtonElement | null>(null);
 
   const { session } = useAuth();
   const { activeProfile, loading: businessLoading } = useBusiness();
@@ -826,6 +849,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
   const scopeHydrated = useScopeStore((state) => state.hasHydrated);
   const monthKey = `${monthScope.year}-${String(monthScope.month).padStart(2, '0')}`;
   const headerLayout = useDesktopHeaderLayout('govern');
+  const governModeEnabled = isGovernModeEnabled(activeProfile);
   const basePath = getOpsBasePath(opsDomain);
   const requestedTaskId = useMemo(
     () => String(new URLSearchParams(location.search).get('taskId') || '').trim(),
@@ -862,13 +886,14 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
       : opsDomain === 'growth'
       ? GROWTH_QUICK_FILTERS
       : FINANCE_QUICK_FILTERS;
+  const filterStatusOptions =
+    opsDomain === 'engineering'
+      ? ENGINEERING_FILTER_STATUS_OPTIONS
+      : opsDomain === 'growth'
+        ? GROWTH_FILTER_STATUS_OPTIONS
+        : FINANCE_FILTER_STATUS_OPTIONS;
   const quickValidationFeature = getFeature('quick_validation');
-  const voiceModeFeature = getFeature('voice_mode');
   const quickValidationEnabled = Boolean(quickValidationFeature?.accessible);
-  const voiceModeEnabled = voiceModeFeature ? Boolean(voiceModeFeature.business_enabled || voiceModeFeature.accessible) : false;
-  const voiceModePending = Boolean(activeProfile?.id) && !voiceModeFeature && aiAccessLoading && !aiAccessData;
-  const voiceModeVisible = voiceModeEnabled || voiceModePending;
-  const voiceModePreview = Boolean(voiceModeFeature?.is_preview);
   const headerGroupGapClass = headerLayout.density === 'dense' ? 'gap-1' : headerLayout.density === 'compact' ? 'gap-1.5' : 'gap-3';
 
   useEffect(() => {
@@ -1033,6 +1058,19 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
             summary: activeTask.summary,
             status: activeTask.status,
             taskType: activeTask.type,
+            linearIdentifier: String(
+              (activeTask.extractedData || {}).linear?.identifier ||
+              (activeTask.extractedData || {}).identifier ||
+              ''
+            ).trim() || undefined,
+            leasedBy: activeTask.leasedBy || undefined,
+            leaseExpiresAt: activeTask.leaseExpiresAt || undefined,
+            source:
+              String(
+                (activeTask.extractedData || {}).source ||
+                (activeTask.extractedData || {}).source_kind ||
+                ((activeTask.extractedData || {}).linear ? 'linear' : '')
+              ).trim() || undefined,
           }
         : null,
     };
@@ -1574,8 +1612,10 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
     if (filters.status.length > 0) {
       filtered = filtered.filter(t => filters.status.includes(getFilterStatus(t, opsDomain)));
     } else if (viewMode === 'swipe') {
-      // Default: only show pending tasks when no filter is active (swipe mode)
-      filtered = filtered.filter(t => t.status === 'pending');
+      filtered =
+        opsDomain === 'growth'
+          ? filtered.filter((task) => isGrowthSwipeCandidate(task))
+          : filtered.filter((task) => task.status === 'pending' || task.status === 'needs_context');
     } else if (viewMode === 'list' && opsDomain === 'finance') {
       // Default Finance list to actionable statuses to avoid mixing completed history into active review queues.
       filtered = filtered.filter((task) => FINANCE_DEFAULT_LIST_STATUSES.has(getFilterStatus(task, opsDomain)));
@@ -2016,11 +2056,6 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
     const task = tasks.find(t => t.id === taskId);
     if (!task) return;
 
-    if (opsDomain === 'growth' && direction !== 'down') {
-      addToast('Use board drag-and-drop to move Growth pipeline stages', 'info', 2000);
-      return;
-    }
-
     // For "down" (Context):
     // - If the task is already blocked (needs_context), jump straight into Context Studio and pin the task.
     // - Otherwise, open the inline validation chat bar.
@@ -2031,6 +2066,35 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
       }
       setSelectedTask(task);
       setIsValidationChatOpen(true);
+      return;
+    }
+
+    if (opsDomain === 'growth' && (direction === 'right' || direction === 'left')) {
+      const { entityType, entityId } = getGrowthEntityMetadata(task);
+      if (!entityType || !entityId) {
+        addToast('This growth card cannot be swiped yet.', 'info', 2000);
+        return;
+      }
+
+      try {
+        if (entityType === 'signal') {
+          if (direction === 'right') {
+            await signalsApi.qualify(entityId);
+            addToast('Signal qualified and lead created', 'success', 2000);
+          } else {
+            await signalsApi.dismiss(entityId);
+            addToast('Signal dismissed', 'success', 2000);
+          }
+        } else {
+          const nextStage = direction === 'right' ? 'converted' : 'lost';
+          await leadsApi.updateStage(entityId, { stage: nextStage as any });
+          addToast(`Moved to ${nextStage}`, 'success', 2000);
+        }
+        await fetchTasks(true, `growth.swipe.${direction}`);
+      } catch (error) {
+        console.error('Failed to update growth swipe state:', error);
+        addToast('Failed to update growth task', 'error');
+      }
       return;
     }
 
@@ -2146,7 +2210,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
         t.id === taskId ? { ...t, status: originalStatus } : t
       ));
     }
-  }, [activeProfile?.id, addToast, filters, monthKey, navigate, openContextStudio, opsDomain, requestedTaskId, selectedTask?.id, tasks, viewMode]);
+  }, [addToast, fetchTasks, monthKey, navigate, openContextStudio, opsDomain, requestedTaskId, selectedTask?.id, tasks, viewMode]);
 
   const handleTaskSelect = (task: Task) => {
     setSelectedTask(task);
@@ -2702,17 +2766,15 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
     );
   }
 
-  // Swipe queue: pending + needs_context should behave the same in swipe mode.
-  const swipeTasks = tasks.filter(
-    (t) => t.status === 'pending' || t.status === 'needs_context'
-  );
-  const orderedPendingTasks = focusedTaskId
+  // In swipe mode, `tasks` already reflects the active deck after header filters are applied.
+  const swipeTasks = tasks;
+  const orderedSwipeTasks = focusedTaskId
     ? [
         ...swipeTasks.filter(task => task.id === focusedTaskId),
         ...swipeTasks.filter(task => task.id !== focusedTaskId),
       ]
     : swipeTasks;
-  const currentTask = orderedPendingTasks[0];
+  const currentTask = orderedSwipeTasks[0];
   const selectedTasksForBulk = allTasks.filter((task) => selectedTaskIds.has(task.id));
   const actionTasks =
     viewMode === 'swipe'
@@ -2813,12 +2875,20 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
     setIsValidationChatOpen(true);
   };
 
-  // Keep swipe mode for pending + needs_context workflows.
-  const swipeFilterCompatible =
-    filters.status.length === 0 ||
-    (filters.status.length === 1 &&
-      (filters.status[0] === 'pending' || filters.status[0] === 'needs_context'));
-  const shouldShowSwipe = viewMode === 'swipe' && swipeFilterCompatible;
+  const shouldShowSwipe = viewMode === 'swipe';
+  const [defaultMinConfidence, defaultMaxConfidence] = DEFAULT_TASK_FILTERS().confidenceRange;
+  const hasActiveSwipeFilters =
+    filters.status.length > 0 ||
+    filters.type.length > 0 ||
+    filters.confidenceRange[0] > defaultMinConfidence ||
+    filters.confidenceRange[1] < defaultMaxConfidence;
+  const swipeEmptyTitle = hasActiveSwipeFilters ? 'No matching cards' : 'All caught up!';
+  const swipeEmptyMessage =
+    hasActiveSwipeFilters
+      ? 'No cards match the current filters.'
+      : opsDomain === 'engineering' || opsDomain === 'growth'
+        ? 'No queued tasks to execute.'
+        : 'No pending/context tasks to verify.';
 
   if (!activeProfile && !loading) {
     return (
@@ -2860,6 +2930,18 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
     );
   }
 
+  if (activeProfile && !governModeEnabled) {
+    return (
+      <Navigate
+        to={getOpsChatPath(opsDomain, {
+          monthKey,
+          freshToken: String(Date.now()),
+        })}
+        replace
+      />
+    );
+  }
+
   return (
     <div className="finance-ops-theme h-screen flex flex-col bg-background overflow-hidden">
       {/* Header */}
@@ -2873,8 +2955,26 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
               : 'px-3 py-2 sm:px-4 sm:py-3 lg:px-6 lg:py-4'
         )}
       >
-        <div className={cn('flex items-center', headerGroupGapClass)}>
-          <DesktopNavbarIdentity monthKey={monthKey} density={headerLayout.density} hideSubtitle={headerLayout.hideIdentitySubtitle} />
+        <div className={cn('relative flex items-center', headerGroupGapClass)}>
+          <div className="min-w-0">
+            <DesktopNavbarIdentity monthKey={monthKey} density={headerLayout.density} hideSubtitle={headerLayout.hideIdentitySubtitle} />
+          </div>
+
+          <div className="pointer-events-none absolute inset-y-0 left-1/2 flex -translate-x-1/2 items-center justify-center">
+            <div className="pointer-events-auto relative flex items-center">
+              <div className={cn('absolute right-full mr-3 flex items-center', headerGroupGapClass)}>
+                <MonthYearSelector density={headerLayout.density} labelMode={headerLayout.monthLabelMode} />
+                {headerLayout.showSeparators ? <div className="h-6 w-px bg-border" /> : null}
+              </div>
+              <PrimaryModeSwitcher
+                activeMode="govern"
+                onSelectMode={handleSelectPrimaryMode}
+                density={headerLayout.density}
+                iconOnly={headerLayout.iconOnlyPrimaryModes}
+                className="shrink-0"
+              />
+            </div>
+          </div>
 
           <div className="ml-auto min-w-0 overflow-visible">
             <div
@@ -2885,17 +2985,6 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
                 headerGroupGapClass
               )}
             >
-              <MonthYearSelector density={headerLayout.density} labelMode={headerLayout.monthLabelMode} />
-
-              {headerLayout.showSeparators ? <div className="h-6 w-px bg-border" /> : null}
-
-              <PrimaryModeSwitcher
-                activeMode="govern"
-                onSelectMode={handleSelectPrimaryMode}
-                density={headerLayout.density}
-                iconOnly={headerLayout.iconOnlyPrimaryModes}
-                className="shrink-0"
-              />
               <GovernSubmodeSwitcher
                 activeMode={viewMode}
                 onSelectMode={handleSelectGovernSubmode}
@@ -2907,10 +2996,12 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
               <DesktopNavbarActionStrip
                 density={headerLayout.density}
                 allowWrap={headerLayout.allowWrap}
+                workerButtonPlacement="before-panel-toggle"
                 compactStatusPills={headerLayout.compactStatusPills}
                 iconOnlyFilters={headerLayout.iconOnlyFilters}
                 workersOpen={showLivePopover}
-                onToggleWorkers={() => setShowLivePopover(!showLivePopover)}
+                onToggleWorkers={() => setShowLivePopover((current) => !current)}
+                workerButtonRef={workerButtonRef}
                 pills={quickFilters
                   .filter((item) => !item.hideWhenZero || (boardLaneCounts[item.id] || 0) > 0)
                   .map((item) => ({
@@ -2923,6 +3014,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
                     idleClassName: quickFilterStyles[item.id]?.idle || quickFilterStyles.pending.idle,
                   }))}
                 filters={filters}
+                filterStatusOptions={filterStatusOptions}
                 onChangeFilters={setFilters}
                 filtersOpen={isFiltersOpen}
                 onToggleFilters={() => setIsFiltersOpen(!isFiltersOpen)}
@@ -2949,19 +3041,15 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
           isPanelOpen ? "mr-0" : "mr-0"
         )}>
           {shouldShowSwipe ? (
-            // Swipe View - only for pending tasks
+            // Swipe View
             <div className="flex-1 flex items-center justify-center relative px-4 py-6">
-              {orderedPendingTasks.length === 0 ? (
+              {orderedSwipeTasks.length === 0 ? (
                 <div className="flex flex-col items-center justify-center text-muted-foreground">
                   <div className="w-24 h-24 rounded-full bg-green-100 flex items-center justify-center mb-6">
                     <Check className="w-12 h-12 text-green-600" />
                   </div>
-                  <p className="text-2xl font-semibold text-foreground">All caught up!</p>
-                  <p className="text-sm mt-2">
-                    {opsDomain === 'engineering' || opsDomain === 'growth'
-                      ? 'No queued tasks to execute.'
-                      : 'No pending/context tasks to verify.'}
-                  </p>
+                  <p className="text-2xl font-semibold text-foreground">{swipeEmptyTitle}</p>
+                  <p className="text-sm mt-2">{swipeEmptyMessage}</p>
                   <button
                     onClick={() => void fetchTasks(true, 'ui.empty-refresh')}
                     disabled={isRefreshing}
@@ -2974,10 +3062,10 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
               ) : (
                 <>
                   {/* Stack effect - background cards */}
-                  {orderedPendingTasks.length > 2 && (
+                  {orderedSwipeTasks.length > 2 && (
                     <div className="absolute w-full max-w-md bg-card rounded-xl shadow-sm border border-border h-[420px] scale-90 translate-y-8 opacity-40" />
                   )}
-                  {orderedPendingTasks.length > 1 && (
+                  {orderedSwipeTasks.length > 1 && (
                     <div className="absolute w-full max-w-md bg-card rounded-xl shadow-md border border-border h-[420px] scale-95 translate-y-4 opacity-70" />
                   )}
 
@@ -3306,22 +3394,6 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
               onError={(message) => addToast(message, 'error')}
               onAttachBankStatement={opsDomain === 'finance' ? handleAttachBankStatement : undefined}
               bankStatementUploadBusy={bankStatementUploadBusy}
-              voiceModeVisible={voiceModeVisible}
-              voiceModeEnabled={voiceModeEnabled}
-              voiceModePending={voiceModePending}
-              voiceModePreview={voiceModePreview}
-              onVoiceModeRequested={() => {
-                const sourceTask = selectedTask || currentTask || actionTasks[0] || null;
-                if (!sourceTask) {
-                  addToast('Select a task first to start Voice Mode in Context Studio.', 'info');
-                  return;
-                }
-                const contextTasks = actionTasks.filter((task) => task.id === sourceTask.id);
-                openContextStudio(sourceTask.id, undefined, undefined, contextTasks, true);
-                if (opsDomain === 'growth') {
-                  setIsValidationChatOpen(false);
-                }
-              }}
             />
           )}
         </div>
@@ -3461,6 +3533,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
         isOpen={showLivePopover}
         onClose={() => setShowLivePopover(false)}
         opsDomain={opsDomain}
+        triggerRef={workerButtonRef}
         onGrowthItemSelect={handleGrowthWorkerSelect}
         engineeringSnapshot={engineeringSnapshot}
       />

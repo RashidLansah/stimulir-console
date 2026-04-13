@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { ArrowLeft, MessageSquareText, SlidersHorizontal } from 'lucide-react';
+import { ArrowLeft, Menu, MessageSquareText, SlidersHorizontal } from 'lucide-react';
 import type { OpsDomain } from '../MobileOpsShell';
 import { useMobileBasePath } from '../MobileNavContext';
 import { MobileSegmentedControl } from '../components/MobileSegmentedControl';
@@ -18,6 +18,7 @@ import { mapGrowthBoardCardToTask, mapLeadToGrowthBoardCard, mapSignalToGrowthBo
 import { getToolsIntendedForOpsDomain } from '@/lib/context-studio/intended-tools';
 import { useContextStudioStore } from '@/lib/stores/context-studio-store';
 import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
+import { isGovernModeEnabled } from '@/lib/govern-mode';
 
 type Mode = 'new' | 'session';
 type MobilePrimaryMode = 'chat' | 'govern';
@@ -75,6 +76,7 @@ export function MobileChatThread({ opsDomain, mode }: { opsDomain: OpsDomain; mo
   const monthKey = `${monthScope.year}-${String(monthScope.month).padStart(2, '0')}`;
   const { addToast } = useToast();
   const { isWorkerActionable } = useBusinessAiAccess();
+  const governModeEnabled = isGovernModeEnabled(activeProfile);
 
   const threadType = (searchParams.get('thread') || 'workspace') as 'task' | 'workspace';
   const taskId = searchParams.get('taskId') || '';
@@ -84,14 +86,14 @@ export function MobileChatThread({ opsDomain, mode }: { opsDomain: OpsDomain; mo
     [taskIdsParam]
   );
   const prompt = searchParams.get('prompt') || '';
-  const backLabel = threadType === 'workspace' ? 'Chats' : 'Back';
+  const isWorkspaceThread = threadType === 'workspace';
   const handleBack = useCallback(() => {
-    if (threadType === 'workspace') {
+    if (isWorkspaceThread) {
       navigate(`${basePath}/inbox`);
       return;
     }
     navigate(-1);
-  }, [basePath, navigate, threadType]);
+  }, [basePath, isWorkspaceThread, navigate]);
 
   const entity = useMemo(() => parseMobileEntityId(taskId), [taskId]);
 
@@ -255,18 +257,28 @@ export function MobileChatThread({ opsDomain, mode }: { opsDomain: OpsDomain; mo
   return (
     <div className="flex h-full flex-col overflow-hidden bg-background pb-[calc(var(--mobile-tabs-h,4rem)+env(safe-area-inset-bottom))]">
       <header className="flex-shrink-0 border-b border-border bg-card px-3 py-3">
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={handleBack}
-            className="inline-flex items-center gap-2 rounded-xl border border-border bg-card px-3 py-2 text-sm font-semibold hover:bg-secondary/60"
-          >
-            <ArrowLeft className="h-4 w-4" />
-            {backLabel}
-          </button>
-          <div className="min-w-0 flex-1 text-center">
-            <div className="truncate text-xs text-muted-foreground">{scopedTitle} · {monthKey}</div>
-          </div>
+        <div className="flex items-center justify-between gap-2">
+          {isWorkspaceThread ? (
+            <button
+              type="button"
+              onClick={handleBack}
+              className="inline-flex h-10 w-10 items-center justify-center rounded-2xl border border-border bg-card text-foreground hover:bg-secondary/60"
+              aria-label="Open chat and notification history"
+              title="Open chat and notification history"
+            >
+              <Menu className="h-5 w-5" />
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={handleBack}
+              className="inline-flex items-center gap-2 rounded-xl border border-border bg-card px-3 py-2 text-sm font-semibold hover:bg-secondary/60"
+            >
+              <ArrowLeft className="h-4 w-4" />
+              Back
+            </button>
+          )}
+          {governModeEnabled ? (
             <MobileSegmentedControl<MobilePrimaryMode>
               value="chat"
               onChange={(next) => {
@@ -274,11 +286,12 @@ export function MobileChatThread({ opsDomain, mode }: { opsDomain: OpsDomain; mo
                   navigate(`${basePath}/govern`);
                 }
               }}
-            items={[
-              { value: 'chat', label: 'Chat', icon: <MessageSquareText className="h-4 w-4" /> },
-              { value: 'govern', label: 'Govern', icon: <SlidersHorizontal className="h-4 w-4" /> },
-            ]}
-          />
+              items={[
+                { value: 'chat', label: 'Chat', icon: <MessageSquareText className="h-4 w-4" /> },
+                { value: 'govern', label: 'Govern', icon: <SlidersHorizontal className="h-4 w-4" /> },
+              ]}
+            />
+          ) : null}
         </div>
         {artifactCount > 0 ? (
           <div className="mt-2 flex justify-end">

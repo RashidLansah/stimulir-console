@@ -6,6 +6,7 @@ interface SuggestedPromptsProps {
   hasMessages: boolean;
   onSelectPrompt: (prompt: OpsEmptyStatePrompt) => void;
   className?: string;
+  resolveTutorTargetId?: (prompt: OpsEmptyStatePrompt) => string | undefined;
 }
 
 export function SuggestedPrompts({
@@ -13,6 +14,7 @@ export function SuggestedPrompts({
   hasMessages,
   onSelectPrompt,
   className,
+  resolveTutorTargetId,
 }: SuggestedPromptsProps) {
   if (hasMessages || prompts.length === 0) return null;
 
@@ -31,6 +33,7 @@ export function SuggestedPrompts({
               key={chip.key || chip.label}
               type="button"
               onClick={() => onSelectPrompt(chip)}
+              data-tutor-target-id={resolveTutorTargetId?.(chip)}
               className={cn(
                 'rounded-full border px-4 py-2.5 text-sm transition-colors',
                 chip.variant === 'accent'

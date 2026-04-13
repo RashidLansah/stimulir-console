@@ -17,6 +17,12 @@ from app.api.business_scope import resolve_authorized_business_scope
 from app.core.config import settings
 from app.core.database import get_db
 from app.models.engineering_ops import EngineeringIntegrationConfig, LinearIssue, LinearSyncState
+from app.services.google_workspace import (
+    GOOGLE_WORKSPACE_PROVIDER,
+    ensure_google_workspace_access_token,
+    google_workspace_status_payload,
+    revoke_google_token,
+)
 from app.services.integration_crypto import decrypt_secret, encrypt_secret, has_configured_key
 from app.services.linear_api import validate_linear_token
 from app.services.linear_ingestion_worker import sync_linear_for_business
@@ -25,8 +31,8 @@ from app.services.notion_mcp import NotionMCPClient
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
-Provider = Literal["github_mcp", "linear_mcp", "notion_mcp", "anthropic", "openai_codex"]
-ALLOWED_PROVIDERS: set[str] = {"github_mcp", "linear_mcp", "notion_mcp", "anthropic", "openai_codex"}
+Provider = Literal["github_mcp", "linear_mcp", "notion_mcp", "google_workspace"]
+ALLOWED_PROVIDERS: set[str] = {"github_mcp", "linear_mcp", "notion_mcp", GOOGLE_WORKSPACE_PROVIDER}
 
 
 class EngineeringIntegrationOut(BaseModel):
@@ -136,6 +142,9 @@ async def _revoke_provider_token(provider: str, token: str) -> None:
         return
     if provider == "notion_mcp":
         await _revoke_notion_oauth_token(token)
+        return
+    if provider == GOOGLE_WORKSPACE_PROVIDER:
+        await revoke_google_token(token)
         return
     raise ValueError(f"Unsupported provider for revoke: {provider}")
 
@@ -508,6 +517,18 @@ async def validate_engineering_integration(
             client = NotionMCPClient(integration_token=token)
             me = await client.get_me()
             details = {"ok": True, "user": {k: me.get(k) for k in ["id", "type", "name"] if isinstance(me, dict)}}
+            ok = True
+        elif provider == GOOGLE_WORKSPACE_PROVIDER:
+            access_token, row = await ensure_google_workspace_access_token(
+                db,
+                business_profile_id=resolved_business_profile_id,
+                owner_user_id=owner_user_id,
+            )
+            details = {
+                "ok": True,
+                "status": google_workspace_status_payload(row),
+                "access_token_present": bool(access_token),
+            }
             ok = True
         else:
             raise ValueError("Unsupported provider")

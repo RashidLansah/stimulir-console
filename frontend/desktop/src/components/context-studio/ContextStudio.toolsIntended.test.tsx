@@ -9,6 +9,11 @@ import { AppDialogProvider } from '@/components/ui/app-dialog';
 const sendMessageSpy = vi.hoisted(() => vi.fn());
 const setPlatformModelModeSpy = vi.hoisted(() => vi.fn());
 const capabilitiesExecuteSpy = vi.hoisted(() => vi.fn());
+const setPinnedTrayCollapsedSpy = vi.hoisted(() => vi.fn());
+const useContextStudioStoreMock = vi.hoisted(() => vi.fn());
+const apiGetSpy = vi.hoisted(() =>
+  vi.fn<(url?: string, config?: unknown) => Promise<{ data: any }>>(async () => ({ data: [] }))
+);
 const useBusinessMock = vi.hoisted(() => vi.fn(() => ({
   activeProfile: { id: '24c7a1f8-485e-4053-ad69-5adacc95e6d1', name: 'Acme Corporation' },
   emptyStatePrompts: [
@@ -52,23 +57,7 @@ vi.mock('@/lib/hooks/useAgentChat', () => ({
 }));
 
 vi.mock('@/lib/stores/context-studio-store', () => ({
-  useContextStudioStore: vi.fn(() => ({
-    mode: 'chat_only',
-    platformModelMode: 'llm_direct',
-    splitRatio: 0.55,
-    openArtifactId: '',
-    pinnedTrayCollapsed: false,
-    setSplitRatio: vi.fn(),
-    setMode: vi.fn(),
-    setPlatformModelMode: setPlatformModelModeSpy,
-    setPinnedTrayCollapsed: vi.fn(),
-    upsertArtifact: vi.fn(),
-    clearArtifactsForScope: vi.fn(),
-    openArtifact: vi.fn(),
-    closeArtifact: vi.fn(),
-    getArtifactsForScope: vi.fn(() => []),
-    getOpenArtifactForScope: vi.fn(() => null),
-  })),
+  useContextStudioStore: useContextStudioStoreMock,
 }));
 
 vi.mock('@/lib/auth/auth-context', () => ({
@@ -105,7 +94,7 @@ vi.mock('@/components/brand/StimulirLogo', () => ({
 
 vi.mock('@/lib/api/client', () => ({
   default: {
-    get: vi.fn(async () => ({ data: { success: true, data: [] } })),
+    get: apiGetSpy,
     post: vi.fn(async () => ({ data: { success: true } })),
   },
 }));
@@ -115,6 +104,27 @@ describe('ContextStudio tool pin visibility', () => {
     sendMessageSpy.mockReset();
     setPlatformModelModeSpy.mockReset();
     capabilitiesExecuteSpy.mockReset();
+    setPinnedTrayCollapsedSpy.mockReset();
+    useContextStudioStoreMock.mockReset();
+    useContextStudioStoreMock.mockReturnValue({
+      mode: 'chat_only',
+      platformModelMode: 'llm_direct',
+      splitRatio: 0.55,
+      openArtifactId: '',
+      pinnedTrayCollapsed: false,
+      setSplitRatio: vi.fn(),
+      setMode: vi.fn(),
+      setPlatformModelMode: setPlatformModelModeSpy,
+      setPinnedTrayCollapsed: setPinnedTrayCollapsedSpy,
+      upsertArtifact: vi.fn(),
+      clearArtifactsForScope: vi.fn(),
+      openArtifact: vi.fn(),
+      closeArtifact: vi.fn(),
+      getArtifactsForScope: vi.fn(() => []),
+      getOpenArtifactForScope: vi.fn(() => null),
+    });
+    apiGetSpy.mockReset();
+    apiGetSpy.mockResolvedValue({ data: [] });
     useBusinessMock.mockReset();
     useBusinessMock.mockReturnValue({
       activeProfile: { id: '24c7a1f8-485e-4053-ad69-5adacc95e6d1', name: 'Acme Corporation' },
@@ -141,6 +151,12 @@ describe('ContextStudio tool pin visibility', () => {
       setActiveProfile: vi.fn(),
       refreshProfiles: vi.fn(async () => undefined),
     });
+    window.localStorage.clear();
+    (globalThis as any).ResizeObserver = class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    };
   });
 
   const renderStudio = (node: ReactNode) => render(
@@ -225,6 +241,9 @@ describe('ContextStudio tool pin visibility', () => {
     expect(screen.getByText('Connect first integration')).toBeTruthy();
     expect(screen.getByText('Review task status')).toBeTruthy();
     expect(screen.getByText('Revenue dashboard')).toBeTruthy();
+    expect(screen.getByText('Connect first integration').closest('button')?.dataset.tutorTargetId).toBe(
+      'workspace.prompt.connect-first-integration'
+    );
   });
 
   it('fills the composer when a floating prompt chip is clicked without sending a message', () => {
@@ -338,5 +357,165 @@ describe('ContextStudio tool pin visibility', () => {
 
     expect(screen.queryByRole('group', { name: 'Platform Model Toggles' })).toBeNull();
     expect(setPlatformModelModeSpy).not.toHaveBeenCalled();
+  });
+
+  it('shows a Tasks entry in the desktop tools drawer and pins selected month tasks into chat context', async () => {
+    apiGetSpy.mockResolvedValueOnce({
+      data: [
+        {
+          id: 'task-ctx',
+          task_type: 'invoice_review',
+          summary: 'Review Supabase context request',
+          confidence_score: 0.74,
+          status: 'pending',
+          created_at: '2026-03-20T10:00:00Z',
+          extracted_data: {
+            amount: 18.56,
+            currency: 'GBP',
+            vendor: 'Supabase',
+          },
+          tags: ['needs_context'],
+        },
+        {
+          id: 'task-1',
+          task_type: 'invoice_review',
+          summary: 'Review Anthropic invoice',
+          confidence_score: 0.82,
+          status: 'pending',
+          created_at: '2026-03-12T10:00:00Z',
+          extracted_data: {
+            amount: 90,
+            currency: 'GBP',
+            vendor: 'Anthropic',
+          },
+          tags: [],
+        },
+      ],
+    } as any);
+
+    renderStudio(
+      <ContextStudio
+        workspace={{ scopeKey: 'scope-1', title: 'Workspace' }}
+        chat={{
+          transport: 'finance',
+          sessionTopicId: 'topic-1',
+          sessionMetadata: {
+            businessProfileId: '24c7a1f8-485e-4053-ad69-5adacc95e6d1',
+            monthKey: '2026-03',
+            threadType: 'month_workspace',
+          },
+        }}
+      />
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Open tools' }));
+    fireEvent.click(screen.getByText('Tasks').closest('button') as HTMLButtonElement);
+
+    await waitFor(() => {
+      expect(screen.getByText('Review Anthropic invoice')).toBeTruthy();
+      expect(screen.getByText('Review Supabase context request')).toBeTruthy();
+      expect(screen.getByText(/needs context/i)).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Review Anthropic invoice/i }));
+    fireEvent.click(screen.getByRole('button', { name: 'Pin selected' }));
+
+    await waitFor(() => {
+      expect(screen.getByText('Review Anthropic invoice')).toBeTruthy();
+      expect(screen.getByText(/Attached context \(1\)/)).toBeTruthy();
+    });
+  });
+
+  it('does not auto-expand attached context when pinning tasks while the tray is collapsed', async () => {
+    useContextStudioStoreMock.mockReturnValue({
+      mode: 'chat_only',
+      platformModelMode: 'llm_direct',
+      splitRatio: 0.55,
+      openArtifactId: '',
+      pinnedTrayCollapsed: true,
+      setSplitRatio: vi.fn(),
+      setMode: vi.fn(),
+      setPlatformModelMode: setPlatformModelModeSpy,
+      setPinnedTrayCollapsed: setPinnedTrayCollapsedSpy,
+      upsertArtifact: vi.fn(),
+      clearArtifactsForScope: vi.fn(),
+      openArtifact: vi.fn(),
+      closeArtifact: vi.fn(),
+      getArtifactsForScope: vi.fn(() => []),
+      getOpenArtifactForScope: vi.fn(() => null),
+    });
+
+    apiGetSpy.mockResolvedValueOnce({
+      data: [
+        {
+          id: 'task-1',
+          task_type: 'invoice_review',
+          summary: 'Review Anthropic invoice',
+          confidence_score: 0.82,
+          status: 'pending',
+          created_at: '2026-03-12T10:00:00Z',
+          extracted_data: {
+            amount: 90,
+            currency: 'GBP',
+            vendor: 'Anthropic',
+          },
+          tags: [],
+        },
+      ],
+    } as any);
+
+    renderStudio(
+      <ContextStudio
+        workspace={{ scopeKey: 'scope-1', title: 'Workspace' }}
+        chat={{
+          transport: 'finance',
+          sessionTopicId: 'topic-1',
+          sessionMetadata: {
+            businessProfileId: '24c7a1f8-485e-4053-ad69-5adacc95e6d1',
+            monthKey: '2026-03',
+            threadType: 'month_workspace',
+          },
+        }}
+      />
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Open tools' }));
+    fireEvent.click(screen.getByText('Tasks').closest('button') as HTMLButtonElement);
+
+    await waitFor(() => {
+      expect(screen.getByText('Review Anthropic invoice')).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Review Anthropic invoice/i }));
+    fireEvent.click(screen.getByRole('button', { name: 'Pin selected' }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/Attached context \(1\)/)).toBeTruthy();
+    });
+    expect(setPinnedTrayCollapsedSpy).not.toHaveBeenCalled();
+  });
+
+  it('renders Google Workspace inside the scrollable desktop tools drawer list', async () => {
+    renderStudio(
+      <ContextStudio
+        workspace={{ scopeKey: 'scope-1', title: 'Workspace' }}
+        chat={{
+          transport: 'finance',
+          sessionTopicId: 'topic-1',
+          sessionMetadata: {
+            businessProfileId: '24c7a1f8-485e-4053-ad69-5adacc95e6d1',
+            monthKey: '2026-03',
+            threadType: 'month_workspace',
+            toolsIntended: ['accounting', 'notion', 'google_workspace'],
+          },
+        }}
+      />
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Open tools' }));
+
+    const googleRow = await screen.findByText('Google Workspace');
+    expect(googleRow).toBeTruthy();
+    expect(googleRow.closest('.min-h-0.flex-1.overflow-y-auto')).toBeTruthy();
   });
 });

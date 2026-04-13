@@ -22,6 +22,11 @@ STIMULIR_SLACK_TEAM_ID = "T0AJWQPGDFH"
 CUSTOMER_SUCCESS_CHANNEL = "#customer-success"
 
 
+def _is_production_environment() -> bool:
+    env = str(getattr(settings, "ENVIRONMENT", "development") or "").strip().lower()
+    return env in {"prod", "production"}
+
+
 async def _get_bot_token() -> str | None:
     """Resolve the Stimulir Slack bot token from the DB."""
     try:
@@ -48,6 +53,13 @@ async def post_to_customer_success(*, text: str, blocks: list | None = None) -> 
     falls back to SLACK_INTERNAL_WEBHOOK_URL.
     Returns True on success, False on failure (never raises).
     """
+    if not _is_production_environment():
+        logger.info(
+            "Skipping internal customer-success Slack notification outside production (environment=%s)",
+            getattr(settings, "ENVIRONMENT", "development"),
+        )
+        return False
+
     # Try bot token (Slack API) first
     bot_token = await _get_bot_token()
     if bot_token:
