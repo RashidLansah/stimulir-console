@@ -3108,7 +3108,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
               const formatPhase = (value: string): string => {
                 if (!value) return '';
                 const normalized = value.trim().toLowerCase();
-                if (normalized === 'preparing_runtime') return 'Preparing Sandbox';
+                if (normalized === 'preparing_runtime') return 'Preparing Code Runtime';
                 if (normalized === 'analyzing') return 'Retrieving Data';
                 if (normalized === 'reasoning') return 'Reasoning';
                 if (normalized === 'tooling') return 'Using Tools';

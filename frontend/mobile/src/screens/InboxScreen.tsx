@@ -58,7 +58,7 @@ function formatRelative(dateString: string): string {
 export function InboxScreen() {
   const navigation = useNavigation<Nav>();
   const { opsDomain } = useOpsDomain();
-  const { profiles, selectedProfileId } = useProfiles();
+  const { selectedProfileId } = useProfiles();
   const { monthScope } = useMonthScope();
   const { width: screenWidth } = useWindowDimensions();
   const compactUi = screenWidth <= 390;
@@ -73,11 +73,6 @@ export function InboxScreen() {
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
 
   const monthKey = useMemo(() => monthScopeKey(monthScope), [monthScope]);
-  const activeProfileName = useMemo(
-    () => profiles.find((profile) => profile.id === selectedProfileId)?.name || 'All businesses',
-    [profiles, selectedProfileId]
-  );
-
   const loadChats = useCallback(async () => {
     if (fixturesEnabled) {
       setSessions(getFixtureChatSessions(opsDomain));
@@ -143,9 +138,6 @@ export function InboxScreen() {
       <View style={[styles.header, compactUi && styles.headerCompact, { paddingHorizontal: horizontalPad }]}>
         <View style={styles.headerLeft}>
           <Text style={styles.title}>Inbox</Text>
-          <Text style={styles.subtitle} numberOfLines={1} ellipsizeMode="tail">
-            {activeProfileName} · {monthKey}
-          </Text>
         </View>
         <TouchableOpacity
           style={[styles.newButton, compactUi && styles.newButtonCompact]}
@@ -324,7 +316,6 @@ const styles = StyleSheet.create({
   },
   headerLeft: { flex: 1 },
   title: { ...typography.h2, color: colors.foreground },
-  subtitle: { ...typography.caption, color: colors.mutedForeground, marginTop: spacing.xs },
   tabRow: {
     paddingBottom: spacing.sm,
     flexDirection: 'row',

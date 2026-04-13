@@ -150,7 +150,7 @@ def test_build_empty_state_prompts_disambiguates_finance_chase_examples():
     assert prompts_by_label["Missing receipts"] == "Which business expenses are still missing receipts or invoices, and who do I need to chase?"
 
 
-def test_build_empty_state_prompts_for_draft_profile_returns_structured_onboarding_actions():
+def test_build_empty_state_prompts_for_draft_profile_prefills_confirm_prompt_but_keeps_first_task_launcher():
     profile_id = uuid4()
 
     prompts = ops._build_empty_state_prompts(
@@ -171,7 +171,7 @@ def test_build_empty_state_prompts_for_draft_profile_returns_structured_onboardi
         "Choose first task",
     ]
     assert [prompt.action_type for prompt in prompts] == [
-        "open_business_profile_confirm",
+        "prefill_prompt",
         "prefill_prompt",
         "open_first_task_launcher",
     ]

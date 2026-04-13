@@ -266,39 +266,7 @@ describe('ContextStudio tool pin visibility', () => {
     expect(sendMessageSpy).not.toHaveBeenCalled();
   });
 
-  it('opens the onboarding business-profile mini-app instead of prefilling chat for structured onboarding prompts', async () => {
-    capabilitiesExecuteSpy.mockResolvedValue({
-      invocationId: 'inv-1',
-      result: {
-        success: true,
-        cards: [
-          {
-            cardId: 'business-profile:24c7a1f8-485e-4053-ad69-5adacc95e6d1',
-            type: 'business_profile_confirm',
-            status: 'active',
-            title: 'Confirm business profile',
-            description: 'We drafted this from signup details. Edit it here before you continue.',
-            payload: {
-              profileId: '24c7a1f8-485e-4053-ad69-5adacc95e6d1',
-              name: 'Pribodunke Hair',
-              draftValues: { name: 'Pribodunke Hair', industry: '' },
-            },
-            sections: [
-              {
-                id: 'profile-form',
-                title: 'Review details',
-                kind: 'form',
-                fields: [
-                  { id: 'name', type: 'text', label: 'Business name', value: 'Pribodunke Hair', required: true },
-                  { id: 'industry', type: 'text', label: 'Industry', value: '' },
-                ],
-              },
-            ],
-            actions: [{ id: 'save_profile', label: 'Save profile', kind: 'primary', eventType: 'submit' }],
-          },
-        ],
-      },
-    });
+  it('prefills the composer for confirm business profile prompt chips', async () => {
     useBusinessMock.mockReturnValue({
       activeProfile: { id: '24c7a1f8-485e-4053-ad69-5adacc95e6d1', name: 'Pribodunke Hair' },
       emptyStatePrompts: [
@@ -306,7 +274,6 @@ describe('ContextStudio tool pin visibility', () => {
           key: 'confirm-business-profile',
           label: 'Confirm business profile',
           prompt: 'Help me complete onboarding by confirming my business profile and choosing what I want to do first.',
-          action_type: 'open_business_profile_confirm',
         } as any,
       ],
       profiles: [{ id: '24c7a1f8-485e-4053-ad69-5adacc95e6d1', name: 'Pribodunke Hair' }],
@@ -332,14 +299,11 @@ describe('ContextStudio tool pin visibility', () => {
     fireEvent.click(screen.getByText('Confirm business profile'));
 
     await waitFor(() => {
-      expect(capabilitiesExecuteSpy).toHaveBeenCalledWith(
-        expect.objectContaining({ key: 'get_business_profile_confirmation_card' })
+      expect((screen.getByPlaceholderText('Message Stimulir...') as HTMLTextAreaElement).value).toBe(
+        'Help me complete onboarding by confirming my business profile and choosing what I want to do first.'
       );
     });
-    await waitFor(() => {
-      expect(screen.getByText('Review details')).toBeTruthy();
-    });
-    expect(screen.getByDisplayValue('Pribodunke Hair')).toBeTruthy();
+    expect(capabilitiesExecuteSpy).not.toHaveBeenCalled();
     expect(sendMessageSpy).not.toHaveBeenCalled();
   });
 

@@ -55,8 +55,8 @@ export function NativeAdaptiveComputeOverlay({ visible = true }: { visible?: boo
     [peers]
   );
   const summaryText = useMemo(() => {
-    if (onlineDesktopPeer) return 'Desktop peer connected. Adaptive compute active.';
-    if (error) return 'Unable to load adaptive compute status.';
+    if (onlineDesktopPeer) return 'Desktop peer connected.';
+    if (error) return 'Unable to load status.';
     if (isLoading || isFetching) return 'Checking peer availability...';
     return 'No desktop peer connected.';
   }, [error, isFetching, isLoading, onlineDesktopPeer]);
@@ -70,7 +70,6 @@ export function NativeAdaptiveComputeOverlay({ visible = true }: { visible?: boo
         <View style={[styles.anchor, { top: insets.top + 12 }]}>
           <TouchableOpacity style={styles.trigger} activeOpacity={0.92} onPress={() => setOpen(true)}>
             <View style={[styles.triggerDot, { backgroundColor: dotColor }]} />
-            <Text style={styles.triggerText}>Adaptive Compute</Text>
             {isLoading || isFetching ? (
               <ActivityIndicator size="small" color={colors.mutedForeground} />
             ) : (
@@ -86,7 +85,7 @@ export function NativeAdaptiveComputeOverlay({ visible = true }: { visible?: boo
             <Pressable style={styles.sheet} onPress={(event: GestureResponderEvent) => event.stopPropagation()}>
               <View style={styles.sheetHeader}>
                 <View style={styles.sheetHeaderText}>
-                  <Text style={styles.sheetTitle}>Adaptive Compute</Text>
+                  <Text style={styles.sheetTitle}>Status</Text>
                   <Text style={styles.sheetSubtitle}>{summaryText}</Text>
                 </View>
                 <TouchableOpacity style={styles.closeButton} onPress={() => setOpen(false)}>
@@ -116,14 +115,14 @@ export function NativeAdaptiveComputeOverlay({ visible = true }: { visible?: boo
               </View>
 
               <Text style={styles.helpText}>
-                Native iOS observes compute availability here. Start or reconnect the desktop app to enable adaptive compute for this account.
+                Native iOS observes compute availability here. Start or reconnect the desktop app for this account.
               </Text>
 
               <ScrollView contentContainerStyle={styles.peerList}>
                 {peers.length === 0 ? (
                   <View style={styles.emptyCard}>
                     <Text style={styles.emptyTitle}>No peers yet</Text>
-                    <Text style={styles.emptyBody}>Open the desktop console and enable Adaptive Compute to see live peer status here.</Text>
+                    <Text style={styles.emptyBody}>Open the desktop console to see live peer status here.</Text>
                   </View>
                 ) : (
                   peers.map((peer) => (
@@ -183,11 +182,6 @@ const styles = StyleSheet.create({
     width: 8,
     height: 8,
     borderRadius: 999,
-  },
-  triggerText: {
-    ...typography.caption,
-    color: colors.foreground,
-    fontWeight: '700',
   },
   backdrop: {
     flex: 1,

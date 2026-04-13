@@ -311,7 +311,6 @@ def _build_empty_state_prompts(
                 "key": "confirm-business-profile",
                 "label": "Confirm business profile",
                 "prompt": "Help me complete onboarding by confirming my business profile and choosing what I want to do first.",
-                "action_type": "open_business_profile_confirm",
             },
             ONBOARDING_EMPTY_STATE_PROMPTS.get(ops_domain, ONBOARDING_EMPTY_STATE_PROMPTS["finance"]),
             {

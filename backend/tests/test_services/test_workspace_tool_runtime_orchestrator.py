@@ -338,6 +338,57 @@ async def test_stream_chat_turn_uses_coding_runtime_for_workspace_mode(monkeypat
 
 
 @pytest.mark.asyncio
+async def test_stream_chat_turn_reports_code_runtime_for_engineering_remote_session_lane(monkeypatch):
+    orchestrator = WorkspaceToolRuntimeOrchestrator()
+
+    async def fake_iter_prompt_events(**kwargs) -> AsyncGenerator[dict, None]:
+        yield {"type": "item.delta", "data": {"delta": "Inspecting the task now."}}
+        yield {"type": "turn.ended", "data": {}}
+
+    async def fake_iter_events_with_idle_timeout(*, source, idle_timeout_seconds):
+        async for event in source:
+            yield event
+
+    monkeypatch.setattr(
+        "app.services.workspace_tool_runtime_orchestrator.code_runtime_service.iter_prompt_events",
+        fake_iter_prompt_events,
+    )
+    monkeypatch.setattr(
+        orchestrator,
+        "_iter_events_with_idle_timeout",
+        fake_iter_events_with_idle_timeout,
+    )
+    monkeypatch.setattr(
+        orchestrator,
+        "_ensure_sandbox_session",
+        AsyncMock(return_value=("sandbox-session-eng-1", False)),
+    )
+
+    payloads: list[dict] = []
+    async for line in orchestrator.stream_chat_turn(
+        domain="engineering",
+        context={
+            "business_profile_id": str(uuid4()),
+            "sandbox_enabled": True,
+            "sandbox_mode": "force",
+        },
+        messages=[{"role": "user", "content": "investigate this task"}],
+        system_prompt="engineering prompt",
+        db=AsyncMock(),
+        current_user={"id": str(uuid4())},
+    ):
+        payloads.append(_parse_sse_line(line))
+
+    assert any(
+        p.get("type") == "runtime_selected"
+        and p.get("runtime_lane") == "code-runtime"
+        and p.get("runtime_label") == "Code Runtime"
+        for p in payloads
+    )
+    assert "Inspecting the task now." in _collect_final_text(payloads)
+
+
+@pytest.mark.asyncio
 async def test_resolve_workspace_repo_context_uses_task_ticket_repo_url(monkeypatch):
     orchestrator = WorkspaceToolRuntimeOrchestrator()
     business_profile_id = uuid4()

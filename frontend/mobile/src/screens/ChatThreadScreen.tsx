@@ -313,7 +313,7 @@ function formatPhaseLabel(raw: string): string {
   const phase = String(raw || '').trim().toLowerCase();
   if (!phase) return 'Processing';
   if (phase === 'starting') return 'Starting';
-  if (phase === 'preparing_runtime') return 'Preparing Sandbox';
+  if (phase === 'preparing_runtime') return 'Preparing Code Runtime';
   if (phase === 'analyzing') return 'Retrieving Data';
   if (phase === 'reasoning') return 'Reasoning';
   if (phase === 'writing') return 'Writing Response';
@@ -481,12 +481,6 @@ function formatOpsDomainLabel(domain: 'finance' | 'engineering' | 'growth') {
   if (domain === 'engineering') return 'Engineering';
   if (domain === 'growth') return 'Growth';
   return 'Finance';
-}
-
-function formatChatScreenLabel(mode: 'new' | 'session', isTaskThread: boolean) {
-  if (isTaskThread) return 'Task chat';
-  if (mode === 'session') return 'Workspace chat';
-  return 'New chat';
 }
 
 function starterPromptsForDomain(domain: 'finance' | 'engineering' | 'growth'): string[] {
@@ -717,13 +711,6 @@ export function ChatThreadScreen() {
     return tools;
   }, [isWorkerAccessible, routeDomain]);
   const allowedToolSet = useMemo(() => new Set<ToolTag>(toolsIntended.map(canonicalizeToolTag)), [toolsIntended]);
-  const headerSubtitle = useMemo(() => {
-    if (isTaskThread) {
-      return `${activeProfileName} · ${routeDomainLabel}`;
-    }
-    return `${activeProfileName} · ${monthKey}`;
-  }, [activeProfileName, isTaskThread, monthKey, routeDomainLabel]);
-  const chatScreenLabel = useMemo(() => formatChatScreenLabel(mode, isTaskThread), [isTaskThread, mode]);
   const starterPrompts = useMemo(() => starterPromptsForDomain(routeDomain), [routeDomain]);
   const messageBlockStyle = useMemo(
     () => ({
@@ -1549,83 +1536,40 @@ export function ChatThreadScreen() {
       <View style={styles.root}>
         <View style={styles.headerShell}>
           {useHomeChrome ? (
-            <>
-              <View style={[styles.topBar, compactUi && styles.topBarCompact]}>
-                <TouchableOpacity
-                  style={[styles.headerChip, styles.headerChipCompany, compactUi && styles.headerChipCompact]}
-                  onPress={() => setBusinessOpen(true)}
-                >
-                  <Text style={[styles.headerChipText, compactUi && styles.headerChipTextCompact]} numberOfLines={1}>
-                    {activeProfile?.name || 'Select business'}
-                  </Text>
-                  <Icon name="chevron-down" size={topChevronSize} color={colors.mutedForeground} />
-                </TouchableOpacity>
+            <View style={[styles.topBar, compactUi && styles.topBarCompact]}>
+              <TouchableOpacity
+                style={[styles.headerChip, styles.headerChipCompany, compactUi && styles.headerChipCompact]}
+                onPress={() => setBusinessOpen(true)}
+              >
+                <Text style={[styles.headerChipText, compactUi && styles.headerChipTextCompact]} numberOfLines={1}>
+                  Workspace
+                </Text>
+                <Icon name="chevron-down" size={topChevronSize} color={colors.mutedForeground} />
+              </TouchableOpacity>
 
-                {governModeEnabled ? (
-                  <View style={styles.topBarModeSlot}>
-                    <MobileSegmentedControl<PrimaryMode>
-                      value="chat"
-                      onChange={handlePrimaryModeChange}
-                      compact={compactUi}
-                      style={styles.topBarModeControl}
-                      items={[
-                        {
-                          value: 'chat',
-                          label: 'Chat',
-                          icon: <Icon name="message-square-text" size={toolbarIconSize} color={colors.foreground} />,
-                        },
-                        {
-                          value: 'govern',
-                          label: 'Govern',
-                          icon: <Icon name="settings" size={toolbarIconSize} color={colors.mutedForeground} />,
-                        },
-                      ]}
-                    />
-                  </View>
-                ) : null}
-              </View>
-
-              <View style={[styles.screenIntroCard, compactUi && styles.screenIntroCardCompact]}>
-                <View style={styles.screenIntroMetaRow}>
-                  <View style={styles.screenIntroMetaChip}>
-                    <Text style={styles.screenIntroMetaChipText}>{chatScreenLabel}</Text>
-                  </View>
-                  <View style={styles.screenIntroMetaChip}>
-                    <Text style={styles.screenIntroMetaChipText}>{routeDomainLabel}</Text>
-                  </View>
-                  <View style={styles.screenIntroMetaChip}>
-                    <Text style={styles.screenIntroMetaChipText}>{monthTitle}</Text>
-                  </View>
+              {governModeEnabled ? (
+                <View style={styles.topBarModeSlot}>
+                  <MobileSegmentedControl<PrimaryMode>
+                    value="chat"
+                    onChange={handlePrimaryModeChange}
+                    compact={compactUi}
+                    style={styles.topBarModeControl}
+                    items={[
+                      {
+                        value: 'chat',
+                        label: 'Chat',
+                        icon: <Icon name="message-square-text" size={toolbarIconSize} color={colors.foreground} />,
+                      },
+                      {
+                        value: 'govern',
+                        label: 'Govern',
+                        icon: <Icon name="settings" size={toolbarIconSize} color={colors.mutedForeground} />,
+                      },
+                    ]}
+                  />
                 </View>
-                <Text style={styles.screenIntroTitle}>
-                  {isTaskThread ? 'Continue with live task context' : 'Message Stimulir natively'}
-                </Text>
-                <Text style={styles.screenIntroSub} numberOfLines={1}>
-                  {headerSubtitle}
-                </Text>
-                <Text style={styles.screenIntroBody}>
-                  {isTaskThread
-                    ? 'Stay in the native chat flow while you review the pinned task context, ask for next steps, or draft follow-up.'
-                    : `Start from prompts, ask for a plan, or move directly into ${routeDomainLabel.toLowerCase()} work for ${monthTitle}.`}
-                </Text>
-                {messages.length === 0 && !isTaskThread ? (
-                  <View style={styles.screenIntroPromptRow}>
-                    {starterPrompts.map((prompt: string) => (
-                      <TouchableOpacity
-                        key={prompt}
-                        style={styles.screenIntroPromptChip}
-                        onPress={() => {
-                          setInput(prompt);
-                          requestAnimationFrame(() => inputRef.current?.focus());
-                        }}
-                      >
-                        <Text style={styles.screenIntroPromptText}>{prompt}</Text>
-                      </TouchableOpacity>
-                    ))}
-                  </View>
-                ) : null}
-              </View>
-            </>
+              ) : null}
+            </View>
           ) : (
             <View style={styles.header}>
               <TouchableOpacity
@@ -1644,9 +1588,6 @@ export function ChatThreadScreen() {
               <View style={styles.headerCenter}>
                 <Text style={styles.headerTitle} numberOfLines={1} ellipsizeMode="tail">
                   {sessionTitle}
-                </Text>
-                <Text style={styles.headerSub} numberOfLines={1} ellipsizeMode="tail">
-                  {headerSubtitle}
                 </Text>
               </View>
               {governModeEnabled ? (
@@ -1696,7 +1637,7 @@ export function ChatThreadScreen() {
             contentContainerStyle={threadContentStyle}
             onContentSizeChange={() => scrollRef.current?.scrollToEnd({ animated: true })}
           >
-            {messages.length === 0 && !useHomeChrome ? (
+            {messages.length === 0 ? (
               <View style={styles.emptyStateCard}>
                 <View style={styles.emptyStateMetaRow}>
                   <View style={styles.emptyStateMetaChip}>
@@ -2423,76 +2364,6 @@ const styles = StyleSheet.create({
     borderBottomWidth: 1,
     borderBottomColor: colors.border,
     backgroundColor: colors.card,
-  },
-  screenIntroCard: {
-    marginHorizontal: spacing.md,
-    marginBottom: spacing.sm,
-    borderRadius: radii.lg,
-    borderWidth: 1,
-    borderColor: colors.borderSoft,
-    backgroundColor: colors.cardMuted,
-    paddingHorizontal: spacing.lg,
-    paddingVertical: spacing.lg,
-    gap: spacing.sm,
-  },
-  screenIntroCardCompact: {
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.md,
-    gap: spacing.xs,
-  },
-  screenIntroMetaRow: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: spacing.sm,
-  },
-  screenIntroMetaChip: {
-    borderRadius: radii.pill,
-    borderWidth: 1,
-    borderColor: colors.borderSoft,
-    backgroundColor: colors.card,
-    paddingHorizontal: spacing.sm,
-    paddingVertical: spacing.xs,
-  },
-  screenIntroMetaChipText: {
-    ...typography.caption,
-    color: colors.mutedForeground,
-    fontWeight: '700',
-  },
-  screenIntroTitle: {
-    ...typography.h3,
-    color: colors.foreground,
-    fontSize: 24,
-    lineHeight: 30,
-    fontWeight: '700',
-  },
-  screenIntroSub: {
-    ...typography.bodyStrong,
-    color: colors.foreground,
-  },
-  screenIntroBody: {
-    ...typography.body,
-    color: colors.mutedForeground,
-    fontSize: 15,
-    lineHeight: 22,
-  },
-  screenIntroPromptRow: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: spacing.sm,
-    paddingTop: spacing.xs,
-  },
-  screenIntroPromptChip: {
-    borderRadius: radii.md,
-    borderWidth: 1,
-    borderColor: colors.border,
-    backgroundColor: colors.card,
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.sm,
-  },
-  screenIntroPromptText: {
-    ...typography.bodyStrong,
-    color: colors.foreground,
-    fontWeight: '600',
   },
   header: {
     paddingHorizontal: spacing.md,

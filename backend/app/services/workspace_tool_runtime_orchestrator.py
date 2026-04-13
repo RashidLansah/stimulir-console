@@ -3102,7 +3102,7 @@ class WorkspaceToolRuntimeOrchestrator:
             return
 
         # Emit an immediate user-facing progress phase while preflight checks run.
-        yield self._runtime_selected_event(lane="sandbox", label="Sandbox")
+        yield self._runtime_selected_event(lane="code-runtime", label="Code Runtime")
         yield self._sse({"type": "phase", "phase": "analyzing"})
         _skill_matched_event = _build_skill_event("skill_matched")
         if _skill_matched_event:
@@ -3163,7 +3163,7 @@ class WorkspaceToolRuntimeOrchestrator:
             yield self._sse(
                 {
                     "type": "error",
-                    "error": "sandbox lane requires context.business_profile_id",
+                    "error": "code runtime lane requires context.business_profile_id",
                     "error_code": "sandbox_missing_business_profile",
                 }
             )
@@ -3498,7 +3498,7 @@ class WorkspaceToolRuntimeOrchestrator:
                                 {
                                     "type": "error",
                                     "error": (
-                                        "Sandbox runtime did not produce visible output in time. "
+                                        "Code Runtime did not produce visible output in time. "
                                         "Try again or switch runtime."
                                     ),
                                     "error_code": "sandbox_no_visible_output_timeout",
@@ -3579,7 +3579,7 @@ class WorkspaceToolRuntimeOrchestrator:
                             continue
 
                         if event_type == "error":
-                            message = str(data.get("message") or event.get("error") or "Sandbox prompt failed")
+                            message = str(data.get("message") or event.get("error") or "Code Runtime prompt failed")
                             if (
                                 active_source_kind == "sandbox"
                                 and decision.mode == "auto"
@@ -3655,7 +3655,7 @@ class WorkspaceToolRuntimeOrchestrator:
         if not content_emitted and not non_text_output_emitted and not awaiting_agent_input:
             error_code = "sandbox_no_content" if decision.mode == "force" else "llm_no_content"
             error_message = (
-                "Sandbox turn ended without assistant response content."
+                "Code Runtime turn ended without assistant response content."
                 if error_code == "sandbox_no_content"
                 else "LLM turn ended without assistant response content."
             )
