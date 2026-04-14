@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
-import type { ReactNode } from 'react';
-import { MemoryRouter } from 'react-router-dom';
+import { useState, type ReactNode } from 'react';
+import { MemoryRouter, useLocation } from 'react-router-dom';
 import { ContextStudio } from './ContextStudio';
 import { ToastProvider } from '@/components/ui/toaster';
 import { AppDialogProvider } from '@/components/ui/app-dialog';
@@ -14,6 +14,7 @@ const useContextStudioStoreMock = vi.hoisted(() => vi.fn());
 const apiGetSpy = vi.hoisted(() =>
   vi.fn<(url?: string, config?: unknown) => Promise<{ data: any }>>(async () => ({ data: [] }))
 );
+const useBusinessAiAccessMock = vi.hoisted(() => vi.fn());
 const useBusinessMock = vi.hoisted(() => vi.fn(() => ({
   activeProfile: { id: '24c7a1f8-485e-4053-ad69-5adacc95e6d1', name: 'Acme Corporation' },
   emptyStatePrompts: [
@@ -68,6 +69,7 @@ vi.mock('@/lib/auth/auth-context', () => ({
 
 vi.mock('@/lib/business-context', () => ({
   useBusiness: useBusinessMock,
+  publishOpsDomainContext: vi.fn(),
 }));
 
 vi.mock('@/lib/api/capabilities', async (importOriginal) => {
@@ -82,10 +84,7 @@ vi.mock('@/lib/api/capabilities', async (importOriginal) => {
 });
 
 vi.mock('@/lib/hooks/useBusinessAiAccess', () => ({
-  useBusinessAiAccess: vi.fn(() => ({
-    data: null,
-    getFeature: vi.fn(() => null),
-  })),
+  useBusinessAiAccess: useBusinessAiAccessMock,
 }));
 
 vi.mock('@/components/brand/StimulirLogo', () => ({
@@ -151,6 +150,15 @@ describe('ContextStudio tool pin visibility', () => {
       setActiveProfile: vi.fn(),
       refreshProfiles: vi.fn(async () => undefined),
     });
+    useBusinessAiAccessMock.mockReset();
+    useBusinessAiAccessMock.mockReturnValue({
+      data: null,
+      loading: false,
+      availableWorkspaceDomains: ['finance'],
+      defaultWorkspace: 'finance',
+      getWorkspace: vi.fn(() => null),
+      getFeature: vi.fn(() => null),
+    });
     window.localStorage.clear();
     (globalThis as any).ResizeObserver = class {
       observe() {}
@@ -159,8 +167,14 @@ describe('ContextStudio tool pin visibility', () => {
     };
   });
 
-  const renderStudio = (node: ReactNode) => render(
-    <MemoryRouter>
+  const LocationProbe = () => {
+    const location = useLocation();
+    return <div data-testid="location-probe">{location.pathname}{location.search}</div>;
+  };
+
+  const renderStudio = (node: ReactNode, initialEntries: string[] = ['/ops/finance/chat']) => render(
+    <MemoryRouter initialEntries={initialEntries}>
+      <LocationProbe />
       <ToastProvider>
         <AppDialogProvider>{node}</AppDialogProvider>
       </ToastProvider>
@@ -224,6 +238,28 @@ describe('ContextStudio tool pin visibility', () => {
     expect(screen.getByText('Notion')).toBeTruthy();
     expect(screen.getByText('Developer Worker')).toBeTruthy();
     expect(screen.queryByTitle('Attached tool')).toBeNull();
+  });
+
+  it('collapses attached context when a fresh route context thread loads with pinned items', () => {
+    renderStudio(
+      <ContextStudio
+        workspace={{ scopeKey: 'scope-1', title: 'Workspace' }}
+        chat={{
+          transport: 'growth',
+          sessionTopicId: 'growth-lead:1',
+          sessionMetadata: {
+            contextKey: 'growth:lead:1',
+          },
+        }}
+        pinnedContext={{
+          items: [
+            { id: 'growth-lead:1', title: 'Growth Lead', subtitle: 'Pinned from route', json: { kind: 'growth_lead' } },
+          ],
+        }}
+      />
+    );
+
+    expect(setPinnedTrayCollapsedSpy).toHaveBeenCalledWith(true);
   });
 
   it('renders suggested prompts in the empty floating composer state', () => {
@@ -390,6 +426,192 @@ describe('ContextStudio tool pin visibility', () => {
     });
   });
 
+  it('loads growth task picker items from growth lane entities instead of generic task rows', async () => {
+    apiGetSpy.mockImplementation(async (url?: string) => {
+      if (url === '/api/v1/growth/signals') {
+        return { data: [] };
+      }
+      if (url === '/api/v1/growth/leads') {
+        return {
+          data: [
+            {
+              id: 'lead-1',
+              name: 'Stimulir Technology Limited',
+              company_name: 'Business',
+              stage: 'qualified',
+              created_at: '2026-03-07T08:53:27.865523Z',
+              updated_at: '2026-03-08T08:53:27.865523Z',
+              icp_score: 0.81,
+              email: 'hello@stimulir.com',
+            },
+          ],
+        };
+      }
+      if (url === '/api/v1/tasks/') {
+        return {
+          data: [
+            {
+              id: 'task-demand-radar',
+              task_type: 'growth_signal',
+              summary: 'Demand Radar task',
+              confidence_score: 0.11,
+              status: 'pending',
+              created_at: '2026-03-09T10:00:00Z',
+              extracted_data: {
+                domain: 'growth_ops',
+                vendor: 'Demand Radar',
+              },
+              tags: ['growth_ops'],
+            },
+          ],
+        };
+      }
+      return { data: [] };
+    });
+
+    renderStudio(
+      <ContextStudio
+        workspace={{ scopeKey: 'scope-1', title: 'Workspace' }}
+        chat={{
+          transport: 'growth',
+          sessionTopicId: 'topic-growth-1',
+          sessionMetadata: {
+            businessProfileId: '24c7a1f8-485e-4053-ad69-5adacc95e6d1',
+            monthKey: '2026-03',
+            threadType: 'month_workspace',
+          },
+        }}
+      />
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Open tools' }));
+    fireEvent.click(screen.getByText('Tasks').closest('button') as HTMLButtonElement);
+
+    await waitFor(() => {
+      expect(screen.getByText('Stimulir Technology Limited · Business')).toBeTruthy();
+    });
+    expect(screen.queryByText('Demand Radar task')).toBeNull();
+  });
+
+  it('lets the task picker month selector change which month of tasks is shown', async () => {
+    apiGetSpy.mockResolvedValue({
+      data: [
+        {
+          id: 'task-mar',
+          task_type: 'invoice_review',
+          summary: 'Review March invoice',
+          confidence_score: 0.74,
+          status: 'pending',
+          created_at: '2026-03-20T10:00:00Z',
+          extracted_data: {},
+          tags: [],
+        },
+        {
+          id: 'task-feb',
+          task_type: 'invoice_review',
+          summary: 'Review February invoice',
+          confidence_score: 0.81,
+          status: 'pending',
+          created_at: '2026-02-10T10:00:00Z',
+          extracted_data: {},
+          tags: [],
+        },
+      ],
+    } as any);
+
+    const MonthSyncHarness = () => {
+      const [monthKey, setMonthKey] = useState('2026-03');
+      return (
+        <>
+          <div data-testid="global-month">{monthKey}</div>
+          <ContextStudio
+            workspace={{ scopeKey: 'scope-1', title: 'Workspace', subtitle: monthKey }}
+            chat={{
+              transport: 'finance',
+              sessionTopicId: 'topic-1',
+              sessionMetadata: {
+                businessProfileId: '24c7a1f8-485e-4053-ad69-5adacc95e6d1',
+                monthKey,
+                threadType: 'month_workspace',
+              },
+              onTaskPickerMonthChange: setMonthKey,
+            }}
+          />
+        </>
+      );
+    };
+
+    renderStudio(
+      <MonthSyncHarness />
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Open tools' }));
+    fireEvent.click(screen.getByText('Tasks').closest('button') as HTMLButtonElement);
+
+    await waitFor(() => {
+      expect(screen.getByText('Review March invoice')).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Previous month' }));
+
+    await waitFor(() => {
+      expect(screen.getByText('Review February invoice')).toBeTruthy();
+      expect(screen.getByTestId('global-month').textContent).toBe('2026-02');
+    });
+    expect(screen.queryByText('Review March invoice')).toBeNull();
+  });
+
+  it('collapses attached context after pinning tasks when the tray is open', async () => {
+    apiGetSpy.mockResolvedValueOnce({
+      data: [
+        {
+          id: 'task-1',
+          task_type: 'invoice_review',
+          summary: 'Review Anthropic invoice',
+          confidence_score: 0.82,
+          status: 'pending',
+          created_at: '2026-03-12T10:00:00Z',
+          extracted_data: {
+            amount: 90,
+            currency: 'GBP',
+            vendor: 'Anthropic',
+          },
+          tags: [],
+        },
+      ],
+    } as any);
+
+    renderStudio(
+      <ContextStudio
+        workspace={{ scopeKey: 'scope-1', title: 'Workspace' }}
+        chat={{
+          transport: 'finance',
+          sessionTopicId: 'topic-1',
+          sessionMetadata: {
+            businessProfileId: '24c7a1f8-485e-4053-ad69-5adacc95e6d1',
+            monthKey: '2026-03',
+            threadType: 'month_workspace',
+          },
+        }}
+      />
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Open tools' }));
+    fireEvent.click(screen.getByText('Tasks').closest('button') as HTMLButtonElement);
+
+    await waitFor(() => {
+      expect(screen.getByText('Review Anthropic invoice')).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Review Anthropic invoice/i }));
+    fireEvent.click(screen.getByRole('button', { name: 'Pin selected' }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/Attached context \(1\)/)).toBeTruthy();
+    });
+    expect(setPinnedTrayCollapsedSpy).toHaveBeenCalledWith(true);
+  });
+
   it('does not auto-expand attached context when pinning tasks while the tray is collapsed', async () => {
     useContextStudioStoreMock.mockReturnValue({
       mode: 'chat_only',
@@ -481,5 +703,44 @@ describe('ContextStudio tool pin visibility', () => {
     const googleRow = await screen.findByText('Google Workspace');
     expect(googleRow).toBeTruthy();
     expect(googleRow.closest('.min-h-0.flex-1.overflow-y-auto')).toBeTruthy();
+  });
+
+  it('shows enabled alternate workspaces in the tools drawer and navigates when one is selected', async () => {
+    useBusinessAiAccessMock.mockReturnValue({
+      data: null,
+      loading: false,
+      availableWorkspaceDomains: ['finance', 'engineering', 'growth'],
+      defaultWorkspace: 'finance',
+      getWorkspace: vi.fn((workspace: string) => ({ key: workspace, is_preview: workspace === 'growth' })),
+      getFeature: vi.fn(() => null),
+    });
+
+    renderStudio(
+      <ContextStudio
+        workspace={{ scopeKey: 'scope-1', title: 'Workspace' }}
+        chat={{
+          transport: 'finance',
+          sessionTopicId: 'topic-1',
+          sessionMetadata: {
+            businessProfileId: '24c7a1f8-485e-4053-ad69-5adacc95e6d1',
+            monthKey: '2026-03',
+            threadType: 'month_workspace',
+          },
+        }}
+      />,
+      ['/ops/finance/chat?month=2026-03']
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Open tools' }));
+
+    const domainRow = await screen.findByText('Domain');
+    expect(domainRow).toBeTruthy();
+
+    fireEvent.click(domainRow.closest('button') as HTMLButtonElement);
+    fireEvent.click(await screen.findByText('Growth'));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('location-probe').textContent).toContain('/ops/growth/chat?month=2026-03');
+    });
   });
 });

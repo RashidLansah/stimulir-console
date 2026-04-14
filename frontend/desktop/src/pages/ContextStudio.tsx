@@ -340,6 +340,23 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
     setSearchParams(next, { replace: true });
   }, [isSetupThread, monthKey, searchParams, setSearchParams]);
 
+  const handleTaskPickerMonthChange = useCallback((nextMonthKey: string) => {
+    if (threadType === 'setup') return;
+    const [year, month] = String(nextMonthKey || '')
+      .trim()
+      .split('-')
+      .map((value) => Number(value));
+    if (!year || !month || month < 1 || month > 12) return;
+
+    if (monthScope.year !== year || monthScope.month !== month) {
+      setMonthScope({ year, month });
+    }
+    if (searchParams.get('month') === nextMonthKey) return;
+    const next = new URLSearchParams(searchParams);
+    next.set('month', nextMonthKey);
+    setSearchParams(next, { replace: true });
+  }, [monthScope.month, monthScope.year, searchParams, setMonthScope, setSearchParams, threadType]);
+
   const [frozenContext, setFrozenContext] = useState<ContextPack | null>(() => {
     if (threadType === 'setup') return null;
     if (freshToken) return null;
@@ -1060,6 +1077,7 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
           initialPrompt: prompt || undefined,
           autoSendInitialPrompt: !!prompt,
           autoStartVoiceOnMount: autoStartVoice,
+          onTaskPickerMonthChange: handleTaskPickerMonthChange,
           availableTools: activeOpsDomain === 'growth' ? growthAvailableTools || [] : undefined,
           onInvokeTool:
             activeOpsDomain === 'growth'

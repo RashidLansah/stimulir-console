@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.finance_oauth import FinanceOAuthConnection
 from app.models.integration import ConnectionStatus
+from app.services.google_workspace import get_google_workspace_config, google_workspace_status_payload
 from app.services.finance_integrations.attio_client import AttioClientError, get_business_attio_client
 from app.services.finance_integrations.stripe_client import (
     BusinessStripeClient,
@@ -23,6 +24,29 @@ from app.services.finance_integrations.stripe_client import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _merge_business_lifecycle_state(summary: str, *, provider: str, state: str | None) -> str:
+    states: Dict[str, str] = {}
+    for segment in str(summary or "").split("|"):
+        left, sep, right = segment.strip().partition("=")
+        if not sep:
+            continue
+        provider_key = left.strip().lower()
+        state_value = right.strip().lower()
+        if provider_key and state_value:
+            states[provider_key] = state_value
+    if state:
+        states[provider] = state
+    elif provider in states:
+        del states[provider]
+    if not states:
+        return "none"
+    ordered_providers = ["stripe", "attio", "google_workspace"]
+    seen: set[str] = set()
+    ordered = [provider_key for provider_key in ordered_providers if provider_key in states and not (provider_key in seen or seen.add(provider_key))]
+    ordered.extend(sorted(provider_key for provider_key in states.keys() if provider_key not in seen))
+    return " | ".join(f"{provider_key}={states[provider_key]}" for provider_key in ordered)
 
 
 def _prompt_mentions_revenue(prompt: str) -> bool:
@@ -269,6 +293,7 @@ async def augment_business_provider_prompt_context(
     business_profile_id: UUID,
     context: Dict[str, Any] | None,
     user_prompt: str,
+    current_user: dict[str, Any] | None = None,
 ) -> Dict[str, Any]:
     ctx: Dict[str, Any] = dict(context or {})
     connections = await _load_connected_business_provider_connections(
@@ -277,12 +302,69 @@ async def augment_business_provider_prompt_context(
     )
     ctx["connected_business_providers"] = _format_connected_business_providers(connections)
     ctx["integration_lifecycle_summary"] = _build_business_integration_lifecycle_summary(connections)
-    if not connections:
+    google_workspace_status: Dict[str, Any] | None = None
+    owner_user_id = str((current_user or {}).get("id") or "").strip()
+    if owner_user_id:
+        try:
+            google_workspace_row = await get_google_workspace_config(
+                db,
+                business_profile_id=business_profile_id,
+                owner_user_id=UUID(owner_user_id),
+            )
+            google_workspace_status = google_workspace_status_payload(google_workspace_row)
+            if bool(google_workspace_status.get("connected")):
+                email = str(google_workspace_status.get("connected_email") or "").strip()
+                status_value = str(google_workspace_status.get("status") or "").strip() or "ready"
+                suffix = f" ({email})" if email else ""
+                existing = str(ctx.get("connected_business_providers") or "").strip()
+                google_line = f"- provider=google_workspace; slot=workspace; status={status_value}; label=Google Workspace{suffix}; mode=user; capabilities=gmail,calendar,sheets,docs"
+                if existing and existing != "none":
+                    ctx["connected_business_providers"] = f"{existing}\n{google_line}"
+                else:
+                    ctx["connected_business_providers"] = google_line
+        except Exception:
+            google_workspace_status = None
+
+    google_workspace_lifecycle = None
+    if isinstance(google_workspace_status, dict):
+        if bool(google_workspace_status.get("connected")):
+            google_workspace_lifecycle = "connected" if bool(google_workspace_status.get("ready")) else str(google_workspace_status.get("status") or "").strip().lower() or "needs_reconnect"
+        else:
+            raw_status = str(google_workspace_status.get("status") or "").strip().lower()
+            if raw_status and raw_status != "not_connected":
+                google_workspace_lifecycle = raw_status
+
+    ctx["integration_lifecycle_summary"] = _merge_business_lifecycle_state(
+        str(ctx.get("integration_lifecycle_summary") or ""),
+        provider="google_workspace",
+        state=google_workspace_lifecycle,
+    )
+    if not connections and not isinstance(google_workspace_status, dict):
         return ctx
 
     snapshots: List[Dict[str, Any]] = []
     statuses: List[str] = []
     providers = {str(connection.provider or "").strip(): connection for connection in connections}
+
+    authoritative_status: Dict[str, Any] = {
+        "stripe": {
+            "tool_status": "connected" if "stripe" in providers else "not_connected",
+            "lifecycle": "connected" if "stripe" in providers else "not_connected",
+        },
+        "attio": {
+            "tool_status": "connected" if "attio" in providers else "not_connected",
+            "lifecycle": "connected" if "attio" in providers else "not_connected",
+        },
+    }
+    if isinstance(google_workspace_status, dict):
+        authoritative_status["google_workspace"] = {
+            "tool_status": "connected" if bool(google_workspace_status.get("connected")) else "not_connected",
+            "lifecycle": google_workspace_lifecycle or "not_connected",
+            "connected_email": google_workspace_status.get("connected_email"),
+            "missing_scopes": google_workspace_status.get("missing_scopes") or [],
+            "status": google_workspace_status.get("status"),
+        }
+    ctx["authoritative_connection_status"] = json.dumps(authoritative_status, indent=2)
 
     if "stripe" in providers and _prompt_mentions_revenue(user_prompt):
         try:

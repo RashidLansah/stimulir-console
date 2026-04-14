@@ -77,6 +77,24 @@ const formatTimeAgo = (dateString: string) => {
   return `${diffDays}d ago`;
 };
 
+function getVisibleLeaseWorkerLabel(leasedBy: string | null | undefined): string | null {
+  const raw = String(leasedBy || "").trim();
+  if (!raw) return null;
+
+  const normalized = raw.toLowerCase();
+  if (normalized.startsWith("choreo")) return null;
+  if (normalized === "code-runtime") return "Developer Worker";
+  if (normalized.includes("bookkeeper")) return "Bookkeeper";
+
+  const cleaned = raw
+    .replace(/-worker$/i, "")
+    .replace(/[-_]+/g, " ")
+    .trim();
+
+  if (!cleaned) return null;
+  return cleaned.replace(/\b\w/g, (char) => char.toUpperCase());
+}
+
 export function TaskCard({ task, className, style, onDelete, showDeleteButton = true }: TaskCardProps) {
   const [showLiveSession, setShowLiveSession] = useState(false);
   const confidenceValue = typeof task.confidence === 'number' && Number.isFinite(task.confidence)
@@ -135,6 +153,7 @@ export function TaskCard({ task, className, style, onDelete, showDeleteButton = 
     const lower = String(tag).toLowerCase();
     return lower !== 'growth_ops' && !lower.startsWith('growth_stage:');
   });
+  const leaseWorkerLabel = getVisibleLeaseWorkerLabel(task.leasedBy);
 
   const handleDelete = (e: React.MouseEvent) => {
     e.stopPropagation();
@@ -172,7 +191,7 @@ export function TaskCard({ task, className, style, onDelete, showDeleteButton = 
               <span className="whitespace-nowrap">{formatTimeAgo(task.createdAt)}</span>
             </div>
           </div>
-          
+
           {/* Row 2: Executing status + Live/Timeline button (only when executing) */}
           {isExecuting && (
             <div className="flex items-center justify-between gap-2 mt-2">
@@ -182,10 +201,10 @@ export function TaskCard({ task, className, style, onDelete, showDeleteButton = 
                   <span>Executing</span>
                 </div>
                 {/* Worker component badge */}
-                {task.leasedBy && (
+                {leaseWorkerLabel && (
                   <div className="flex items-center gap-1 px-2 py-0.5 bg-indigo-100 text-indigo-700 rounded-full text-xs font-medium">
                     <Cpu className="w-3 h-3" />
-                    <span className="capitalize">{task.leasedBy.replace('-worker', '').replace('-', ' ')}</span>
+                    <span>{leaseWorkerLabel}</span>
                   </div>
                 )}
               </div>
@@ -211,7 +230,7 @@ export function TaskCard({ task, className, style, onDelete, showDeleteButton = 
               )}
             </div>
           )}
-          
+
           {/* Delete button (when not executing but delete is available) */}
           {showDeleteButton && onDelete && !isExecuting && (
             <div className="flex items-center justify-end mt-2">
@@ -387,8 +406,8 @@ export function TaskCard({ task, className, style, onDelete, showDeleteButton = 
               <TrendingDown className={cn("w-5 h-5", confidenceColors.text)} />
             )}
             <span className={cn("font-semibold", confidenceColors.text)}>
-              {confidenceValue === null 
-                ? "N/A" 
+              {confidenceValue === null
+                ? "N/A"
                 : `${parseFloat(confidenceValue.toFixed(2))}% Confidence`}
             </span>
           </div>
@@ -396,7 +415,7 @@ export function TaskCard({ task, className, style, onDelete, showDeleteButton = 
             ID: {task.id.slice(0, 8)}
           </div>
         </div>
-        
+
         {/* Confidence bar */}
         {confidenceValue !== null && (
           <div className="mt-3 h-2 bg-white/50 rounded-full overflow-hidden">

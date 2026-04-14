@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type Dispatch, type ReactNode, type SetStateAction } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  BriefcaseBusiness,
   Beaker,
   Camera,
   Check,
@@ -11,6 +12,7 @@ import {
   FileText,
   GripVertical,
   Image,
+  LayoutDashboard,
   Link2,
   Monitor,
   PanelRightClose,
@@ -21,6 +23,7 @@ import {
   Terminal,
   Timer,
   UserPlus,
+  Wrench,
   X,
 } from 'lucide-react';
 import { Group, Panel, Separator } from 'react-resizable-panels';
@@ -37,11 +40,12 @@ import {
   type ArtifactPublishAction,
   type ArtifactRenderSnapshot,
 } from '@/components/context-studio/ArtifactPane';
+import { MonthYearSelector } from '@/components/layout/MonthYearSelector';
 import { TaskCardMini } from '@/components/tasks/TaskCardMini';
 import type { Task } from '@/components/tasks/TaskCard';
 import { useAgentChat } from '@/lib/hooks/useAgentChat';
 import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
-import { useBusiness } from '@/lib/business-context';
+import { publishOpsDomainContext, useBusiness } from '@/lib/business-context';
 import { SuggestedPrompts } from '@/components/agent-chat/SuggestedPrompts';
 import { useContextStudioStore } from '@/lib/stores/context-studio-store';
 import {
@@ -90,12 +94,11 @@ import {
   type OAuthEventPayload,
 } from '@/lib/integrations/oauth-events';
 import {
-  createBankStatementJob,
-  ingestBankStatementJob,
-  pollUntilTerminal,
-  uploadBankStatement,
-} from '@/lib/api/bank-statements';
+  uploadChatAttachment,
+} from '@/lib/api/chat-attachments';
 import { GRID_ARTIFACT_MIME, parseGridArtifactContent } from '@/lib/types/grid-artifacts';
+import { leadsApi, signalsApi } from '@/lib/api/growth';
+import { buildGrowthBoardCards, mapGrowthBoardCardToTask } from '@/lib/growth/board-mapper';
 import { useDesktopVoiceMode } from '@/lib/voice/use-desktop-voice-mode';
 import {
   sendVoiceSessionConfirmation,
@@ -126,7 +129,7 @@ import {
 } from '@/lib/local-runtime/preferences';
 import { readOverlayState, writeOverlayState } from '@/lib/ui/popover-continuity';
 import { SETUP_TUTOR_TARGETS } from '@/lib/onboarding-tutor';
-import { useLocation } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import apiClient from '@/lib/api/client';
 import type { DesktopHeaderDensity } from '@/lib/hooks/useDesktopHeaderLayout';
 import { TutorModeOverlay } from '@/components/context-studio/TutorModeOverlay';
@@ -139,6 +142,7 @@ import {
   getLocalChatHistorySession,
 } from '@/lib/agent-chat/history';
 import { shouldAutoStartTutorVoiceSession } from '@/lib/voice/tutor-mode';
+import { applyMonthScopeToTasks } from '@/lib/tasks/month-filter';
 import {
   buildWorkspaceTutorTargets,
   isTutorEligibleThreadType,
@@ -149,6 +153,7 @@ import { useTutorDirective } from '@/lib/use-tutor-directive';
 import { useTutorPlanner } from '@/lib/tutor/use-tutor-planner';
 import { useTutorCompletion, reportChatMessageSent, reportFirstArtifactGenerated } from '@/lib/tutor/use-tutor-completion';
 import { readDesktopWorkspaceTasks } from '@/lib/ops/bootstrap-cache';
+import { getOpsChatPath, writeLastOpsPrimaryMode } from '@/lib/ops/routing';
 
 function makeArtifactId(scopeKey: string, parsed: ParsedArtifactPayload): string {
   const rawIdentifier = String(parsed.identifier || parsed.id || '').trim().toLowerCase();
@@ -614,6 +619,10 @@ function parseMonthKey(monthKey: string): { year: number; month: number } | null
   return { year, month };
 }
 
+function formatMonthKey(year: number, month: number): string {
+  return `${year}-${String(month).padStart(2, '0')}`;
+}
+
 function formatContextStudioMonth(monthKey: string): string {
   const parsed = parseMonthKey(monthKey);
   if (!parsed) return 'this month';
@@ -621,6 +630,52 @@ function formatContextStudioMonth(monthKey: string): string {
     month: 'short',
     year: 'numeric',
   });
+}
+
+type ContextStudioWorkspaceSwitchOption = {
+  key: 'finance' | 'engineering' | 'growth';
+  label: string;
+  preview?: boolean;
+};
+
+function formatContextStudioAttachmentSize(sizeBytes: number | null | undefined): string | null {
+  if (typeof sizeBytes !== 'number' || !Number.isFinite(sizeBytes) || sizeBytes <= 0) return null;
+  if (sizeBytes >= 1024 * 1024) return `${(sizeBytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (sizeBytes >= 1024) return `${Math.round(sizeBytes / 1024)} KB`;
+  return `${sizeBytes} B`;
+}
+
+function describeUploadedAttachment(result: {
+  kind?: string | null;
+  mime_type?: string | null;
+  preview_source?: string | null;
+  preview_text?: string | null;
+  summary?: string | null;
+  size_bytes?: number | null;
+}): string {
+  const kind = String(result.kind || '').trim().toLowerCase();
+  const mime = String(result.mime_type || '').trim().toLowerCase();
+  const kindLabel =
+    kind === 'image'
+      ? 'Image'
+      : mime === 'application/pdf'
+      ? 'PDF'
+      : mime.includes('word') || mime.includes('document')
+      ? 'Document'
+      : 'File';
+  const source = String(result.preview_source || '').trim().toLowerCase();
+  const extracted =
+    source === 'vision'
+      ? 'vision summary'
+      : source === 'pdf_text'
+      ? 'PDF text'
+      : source === 'docx_text'
+      ? 'doc text'
+      : source === 'plain_text'
+      ? 'text preview'
+      : '';
+  const sizeLabel = formatContextStudioAttachmentSize(result.size_bytes);
+  return [kindLabel, extracted, sizeLabel].filter(Boolean).join(' · ');
 }
 
 function taskMatchesMonthKey(task: Task, monthKey: string): boolean {
@@ -1122,12 +1177,16 @@ function ChatInputArea({
   activeTool,
   isMobilePlatform,
   voiceControl,
-  onAttachBankStatement,
-  bankStatementUploadBusy = false,
+  onAttachFile,
+  attachmentUploadBusy = false,
   taskPickerBusinessProfileId,
   taskPickerTransport,
   taskPickerMonthKey,
+  onTaskPickerMonthChange,
   taskPickerThreadType,
+  workspaceSwitchOptions,
+  currentWorkspaceKey,
+  onSwitchWorkspace,
   executionTarget,
   permissionProfile,
   localModeAllowed,
@@ -1159,12 +1218,16 @@ function ChatInputArea({
   activeTool?: ContextStudioTool | null;
   isMobilePlatform: boolean;
   voiceControl?: VoiceComposerControl;
-  onAttachBankStatement?: (file: File) => Promise<void>;
-  bankStatementUploadBusy?: boolean;
+  onAttachFile?: (file: File) => Promise<void>;
+  attachmentUploadBusy?: boolean;
   taskPickerBusinessProfileId?: string;
   taskPickerTransport: 'finance' | 'engineering' | 'growth';
   taskPickerMonthKey?: string;
+  onTaskPickerMonthChange?: (monthKey: string) => void;
   taskPickerThreadType?: string;
+  workspaceSwitchOptions?: ContextStudioWorkspaceSwitchOption[];
+  currentWorkspaceKey?: ContextStudioWorkspaceSwitchOption['key'];
+  onSwitchWorkspace?: (workspace: ContextStudioWorkspaceSwitchOption['key']) => void | Promise<void>;
   executionTarget: 'cloud' | 'local_project';
   permissionProfile: 'default' | 'full';
   localModeAllowed: boolean;
@@ -1176,19 +1239,34 @@ function ChatInputArea({
   scheduleFlag?: boolean;
   onScheduleFlagChange?: (flag: boolean) => void;
 }) {
+  const fallbackTaskPickerMonthKey = useMemo(() => {
+    const now = new Date();
+    return formatMonthKey(now.getFullYear(), now.getMonth() + 1);
+  }, []);
+  const [taskPickerMonthKeyState, setTaskPickerMonthKeyState] = useState(
+    String(taskPickerMonthKey || '').trim() || fallbackTaskPickerMonthKey
+  );
+  const workspaceChoices = workspaceSwitchOptions || [];
   const showPinnedTray = pinnedItems.length > 0;
-  const normalizedTaskPickerMonthKey = String(taskPickerMonthKey || '').trim();
+  const normalizedTaskPickerMonthKey = taskPickerMonthKeyState;
   const taskPickerMonthLabel = useMemo(
     () => formatContextStudioMonth(normalizedTaskPickerMonthKey),
     [normalizedTaskPickerMonthKey]
   );
+  const taskPickerMonthValue = useMemo(
+    () =>
+      parseMonthKey(normalizedTaskPickerMonthKey) ||
+      parseMonthKey(fallbackTaskPickerMonthKey) || { year: new Date().getFullYear(), month: new Date().getMonth() + 1 },
+    [fallbackTaskPickerMonthKey, normalizedTaskPickerMonthKey]
+  );
   const taskPickerAvailable = Boolean(
     taskPickerBusinessProfileId &&
-      normalizedTaskPickerMonthKey &&
       String(taskPickerThreadType || '').trim() !== 'setup_thread'
   );
   const canOpenTools = Boolean(
     taskPickerAvailable ||
+      onAttachFile ||
+      workspaceChoices.length > 0 ||
       developerWorkerEnabled ||
       (availableTools && availableTools.length > 0) ||
       (toolTags && toolTags.length > 0)
@@ -1199,7 +1277,7 @@ function ChatInputArea({
   const [composerRect, setComposerRect] = useState<DOMRect | null>(null);
 
   const [toolsDrawerOpen, setToolsDrawerOpen] = useState(false);
-  const [toolsDrawerPanel, setToolsDrawerPanel] = useState<'root' | 'tasks'>('root');
+  const [toolsDrawerPanel, setToolsDrawerPanel] = useState<'root' | 'tasks' | 'workspaces'>('root');
   const [toolsDrawerQuery, setToolsDrawerQuery] = useState('');
   const [taskPickerQuery, setTaskPickerQuery] = useState('');
   const [taskPickerLoading, setTaskPickerLoading] = useState(false);
@@ -1207,11 +1285,12 @@ function ChatInputArea({
   const [taskPickerTasks, setTaskPickerTasks] = useState<Task[]>([]);
   const [taskPickerDraftIds, setTaskPickerDraftIds] = useState<string[]>([]);
   const continuityHydratedRef = useRef<string | null>(null);
+  const taskPickerLoadKeyRef = useRef('');
   const toolsSearchRef = useRef<HTMLInputElement | null>(null);
   const taskPickerSearchRef = useRef<HTMLInputElement | null>(null);
-  const statementFileInputRef = useRef<HTMLInputElement | null>(null);
-  const statementImageInputRef = useRef<HTMLInputElement | null>(null);
-  const statementCameraInputRef = useRef<HTMLInputElement | null>(null);
+  const attachmentFileInputRef = useRef<HTMLInputElement | null>(null);
+  const attachmentImageInputRef = useRef<HTMLInputElement | null>(null);
+  const attachmentCameraInputRef = useRef<HTMLInputElement | null>(null);
   const appendCommand = useCallback(
     (command: string) => {
       setInput((prev) => {
@@ -1228,7 +1307,11 @@ function ChatInputArea({
     return match ? match[2] : '';
   }, [input]);
 
-  const canAttachStatement = Boolean(onAttachBankStatement) && !bankStatementUploadBusy;
+  useEffect(() => {
+    setTaskPickerMonthKeyState(String(taskPickerMonthKey || '').trim() || fallbackTaskPickerMonthKey);
+  }, [fallbackTaskPickerMonthKey, taskPickerMonthKey]);
+
+  const canAttachFiles = Boolean(onAttachFile) && !attachmentUploadBusy;
   const cameraCaptureEnabled = false;
   const executionHint =
     executionTarget === 'local_project'
@@ -1274,6 +1357,7 @@ function ChatInputArea({
     setToolsDrawerQuery('');
     setTaskPickerQuery('');
     setTaskPickerError(null);
+    taskPickerLoadKeyRef.current = '';
   }, []);
 
   const openToolsDrawer = useCallback(() => {
@@ -1282,6 +1366,7 @@ function ChatInputArea({
     setTaskPickerQuery('');
     setTaskPickerError(null);
     setToolsDrawerOpen(true);
+    taskPickerLoadKeyRef.current = '';
   }, []);
 
   const loadTaskPickerTasks = useCallback(
@@ -1309,6 +1394,44 @@ function ChatInputArea({
       }
 
       try {
+        if (taskPickerTransport === 'growth') {
+          const limit = 200;
+          const signalsRows: Array<Record<string, any>> = [];
+          const leadsRows: Array<Record<string, any>> = [];
+          for (let offset = 0; ; offset += limit) {
+            // eslint-disable-next-line no-await-in-loop
+            const page = await signalsApi.list({
+              stage: 'signal',
+              limit,
+              offset,
+              business_profile_id: taskPickerBusinessProfileId,
+            });
+            const rows = Array.isArray(page) ? page : [];
+            signalsRows.push(...rows);
+            if (rows.length < limit) break;
+          }
+          for (let offset = 0; ; offset += limit) {
+            // eslint-disable-next-line no-await-in-loop
+            const page = await leadsApi.list({
+              limit,
+              offset,
+              business_profile_id: taskPickerBusinessProfileId,
+            });
+            const rows = Array.isArray(page) ? page : [];
+            leadsRows.push(...rows);
+            if (rows.length < limit) break;
+          }
+
+          const pickerMonth = parseMonthKey(normalizedTaskPickerMonthKey);
+          const growthTasks = buildGrowthBoardCards(signalsRows as any, leadsRows as any).map(mapGrowthBoardCardToTask);
+          const scoped = sortContextStudioTasks(
+            pickerMonth ? applyMonthScopeToTasks(growthTasks, pickerMonth, 'growth') : growthTasks
+          );
+          setTaskPickerTasks(scoped);
+          setTaskPickerError(null);
+          return;
+        }
+
         const rows: Array<Record<string, any>> = [];
         const limit = 200;
         for (let skip = 0; ; skip += limit) {
@@ -1351,8 +1474,16 @@ function ChatInputArea({
     setTaskPickerQuery('');
     setTaskPickerError(null);
     setToolsDrawerPanel('tasks');
-    void loadTaskPickerTasks(false);
-  }, [loadTaskPickerTasks, runtimePinnedTaskIds, taskPickerAvailable]);
+    taskPickerLoadKeyRef.current = '';
+  }, [runtimePinnedTaskIds, taskPickerAvailable]);
+
+  const handleTaskPickerMonthChange = useCallback((next: { year: number; month: number }) => {
+    const nextMonthKey = formatMonthKey(next.year, next.month);
+    setTaskPickerMonthKeyState(nextMonthKey);
+    setTaskPickerDraftIds(runtimePinnedTaskIds);
+    setTaskPickerError(null);
+    onTaskPickerMonthChange?.(nextMonthKey);
+  }, [onTaskPickerMonthChange, runtimePinnedTaskIds]);
 
   const applyTaskPickerSelection = useCallback(() => {
     const selectedTasks = taskPickerDraftIds
@@ -1360,9 +1491,10 @@ function ChatInputArea({
       .filter((task): task is Task => Boolean(task));
 
     onReplaceRuntimeTaskPins?.(selectedTasks);
+    if (!pinnedTrayCollapsed) onTogglePinnedTray();
     setToolsDrawerPanel('root');
     setTaskPickerQuery('');
-  }, [onReplaceRuntimeTaskPins, taskPickerDraftIds, taskPickerTaskMap]);
+  }, [onReplaceRuntimeTaskPins, onTogglePinnedTray, pinnedTrayCollapsed, taskPickerDraftIds, taskPickerTaskMap]);
 
   useEffect(() => {
     if (!continuityKey || continuityHydratedRef.current === continuityKey) return;
@@ -1387,26 +1519,26 @@ function ChatInputArea({
     });
   }, [continuityKey, toolsDrawerOpen, toolsDrawerQuery]);
 
-  const openStatementPicker = useCallback((kind: 'camera' | 'photos' | 'files') => {
-    if (!onAttachBankStatement || bankStatementUploadBusy) return;
+  const openAttachmentPicker = useCallback((kind: 'camera' | 'photos' | 'files') => {
+    if (!onAttachFile || attachmentUploadBusy) return;
     if (kind === 'camera') {
       // Camera/screenshot capture disabled for now in Context Studio.
       return;
     }
     if (kind === 'photos') {
-      statementImageInputRef.current?.click();
+      attachmentImageInputRef.current?.click();
       return;
     }
-    statementFileInputRef.current?.click();
-  }, [bankStatementUploadBusy, onAttachBankStatement]);
+    attachmentFileInputRef.current?.click();
+  }, [attachmentUploadBusy, onAttachFile]);
 
-  const handleStatementInputChange = useCallback(async (event: ChangeEvent<HTMLInputElement>) => {
+  const handleAttachmentInputChange = useCallback(async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     event.target.value = '';
-    if (!file || !onAttachBankStatement) return;
-    await onAttachBankStatement(file);
+    if (!file || !onAttachFile) return;
+    await onAttachFile(file);
     closeToolsDrawer();
-  }, [closeToolsDrawer, onAttachBankStatement]);
+  }, [closeToolsDrawer, onAttachFile]);
 
   const insertSuggestion = useCallback((command: string) => {
     setInput((prev) => prev.replace(/(^|\\s)@\\S*$/, `$1${command} `));
@@ -1431,7 +1563,7 @@ function ChatInputArea({
         suggestions.push({
           key: 'developer_worker',
           command: '@developer',
-          label: 'Developer Worker',
+          label: 'Developer',
           description: developerWorkerAttached ? 'Already attached' : 'Attach terminal/files runtime',
           icon: (
             <span className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-[hsl(var(--chat-accent-soft,27_40%_94%))] text-[hsl(var(--chat-accent,27_55%_63%))]">
@@ -1535,6 +1667,29 @@ function ChatInputArea({
       .some((value) => value.toLowerCase().includes(needle));
   }, [taskPickerAvailable, taskPickerMonthLabel, toolsDrawerQuery]);
 
+  const currentWorkspaceLabel = useMemo(() => {
+    if (currentWorkspaceKey === 'engineering') return 'Engineering';
+    if (currentWorkspaceKey === 'growth') return 'Growth';
+    return 'Finance';
+  }, [currentWorkspaceKey]);
+
+  const showWorkspacePickerEntry = useMemo(() => {
+    if (workspaceChoices.length === 0) return false;
+    const needle = toolsDrawerQuery.trim().toLowerCase();
+    if (!needle) return true;
+    return [
+      'workspace',
+      'workspaces',
+      'workspace',
+      'domain',
+      'domains',
+      'switch workspace',
+      'switch domain',
+      currentWorkspaceLabel,
+      ...workspaceChoices.map((option) => option.label),
+    ].some((value) => value.toLowerCase().includes(needle));
+  }, [currentWorkspaceLabel, toolsDrawerQuery, workspaceChoices]);
+
   const toolsDrawerSuggestions = useMemo(() => {
     const needle = toolsDrawerQuery.trim().toLowerCase();
     const suggestions: Array<{
@@ -1556,7 +1711,7 @@ function ChatInputArea({
         suggestions.push({
           key: 'developer_worker',
           command: '@developer',
-          label: 'Developer Worker',
+          label: 'Developer',
           description: developerWorkerAttached ? 'Already attached' : 'Attach terminal/files runtime',
           icon: (
             <span className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-[hsl(var(--chat-accent-soft,27_40%_94%))] text-[hsl(var(--chat-accent,27_55%_63%))]">
@@ -1653,7 +1808,7 @@ function ChatInputArea({
     const t = setTimeout(() => {
       if (toolsDrawerPanel === 'tasks') {
         taskPickerSearchRef.current?.focus();
-      } else {
+      } else if (toolsDrawerPanel === 'root') {
         toolsSearchRef.current?.focus();
       }
     }, 60);
@@ -1713,10 +1868,36 @@ function ChatInputArea({
     };
   }, [overlayOpen]);
 
+  useEffect(() => {
+    if (!toolsDrawerOpen || toolsDrawerPanel !== 'tasks') return;
+    const loadKey = `${normalizedTaskPickerMonthKey}:${taskPickerBusinessProfileId || ''}:${taskPickerTransport}`;
+    if (taskPickerLoadKeyRef.current === loadKey) return;
+    taskPickerLoadKeyRef.current = loadKey;
+    void loadTaskPickerTasks(false);
+  }, [
+    loadTaskPickerTasks,
+    normalizedTaskPickerMonthKey,
+    taskPickerBusinessProfileId,
+    taskPickerTransport,
+    toolsDrawerOpen,
+    toolsDrawerPanel,
+  ]);
+
   const taskPickerBody = (
     <>
       <div className="border-b border-[hsl(var(--chat-border,30_15%_90%))] px-3 py-2.5">
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <MonthYearSelector
+            density="compact"
+            labelMode="full"
+            value={taskPickerMonthValue}
+            onChange={handleTaskPickerMonthChange}
+          />
+          <div className="text-[11px] font-medium text-[hsl(var(--chat-muted,30_10%_55%))]">
+            {taskPickerDraftIds.length} selected
+          </div>
+        </div>
+        <div className="mt-2 flex items-center gap-2">
           <input
             ref={taskPickerSearchRef}
             value={taskPickerQuery}
@@ -1731,9 +1912,6 @@ function ChatInputArea({
           >
             Refresh
           </button>
-        </div>
-        <div className="mt-2 text-[11px] font-medium text-[hsl(var(--chat-muted,30_10%_55%))]">
-          {taskPickerDraftIds.length} selected
         </div>
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto">
@@ -1809,6 +1987,66 @@ function ChatInputArea({
           className="inline-flex h-9 items-center rounded-xl bg-[hsl(var(--chat-accent,27_55%_63%))] px-3 text-xs font-semibold text-white hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
         >
           Pin selected
+        </button>
+      </div>
+    </>
+  );
+
+  const workspacePickerBody = (
+    <>
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        {workspaceChoices.length === 0 ? (
+          <div className="px-4 py-6 text-sm text-[hsl(var(--chat-muted,30_10%_55%))]">
+            No other workspaces are enabled for this business profile.
+          </div>
+        ) : (
+          workspaceChoices.map((option) => {
+            const icon =
+              option.key === 'engineering' ? (
+                <Wrench className="h-4 w-4" />
+              ) : option.key === 'growth' ? (
+                <LayoutDashboard className="h-4 w-4" />
+              ) : (
+                <BriefcaseBusiness className="h-4 w-4" />
+              );
+            return (
+              <button
+                key={option.key}
+                type="button"
+                onClick={() => {
+                  void onSwitchWorkspace?.(option.key);
+                  closeToolsDrawer();
+                }}
+                className="flex w-full items-center gap-3 border-b border-[hsl(var(--chat-border,30_15%_90%))] px-3 py-3 text-left transition-colors hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))]"
+              >
+                <div className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-[hsl(var(--chat-accent-soft,27_40%_94%))] text-[hsl(var(--chat-accent,27_55%_63%))]">
+                  {icon}
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="truncate text-sm font-semibold text-foreground">{option.label}</div>
+                    {option.preview ? (
+                      <div className="rounded-full border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-bg,30_25%_98%))] px-2 py-0.5 text-[10px] font-semibold text-[hsl(var(--chat-muted,30_10%_55%))]">
+                        Preview
+                      </div>
+                    ) : null}
+                  </div>
+                  <div className="mt-0.5 truncate text-xs text-[hsl(var(--chat-muted,30_10%_55%))]/75">
+                    Switch from {currentWorkspaceLabel} to {option.label}.
+                  </div>
+                </div>
+              </button>
+            );
+          })
+        )}
+      </div>
+      <div className="flex items-center justify-between gap-3 border-t border-[hsl(var(--chat-border,30_15%_90%))] px-3 py-2.5">
+        <button
+          type="button"
+          onClick={() => setToolsDrawerPanel('root')}
+          className="inline-flex h-9 items-center rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] px-3 text-xs font-semibold text-foreground hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))]"
+        >
+          Back
         </button>
       </div>
     </>
@@ -1964,11 +2202,28 @@ function ChatInputArea({
                                 Browse {taskPickerTransport} tasks from {taskPickerMonthLabel} and pin them into chat.
                               </div>
                             </>
+                          ) : toolsDrawerPanel === 'workspaces' ? (
+                            <>
+                              <div className="flex items-center gap-2 text-[12px] font-bold text-foreground">
+                                <button
+                                  type="button"
+                                  onClick={() => setToolsDrawerPanel('root')}
+                                  className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))]"
+                                  aria-label="Back to tools"
+                                >
+                                  <ChevronLeft className="h-4 w-4" />
+                                </button>
+                                <span>Domain</span>
+                              </div>
+                              <div className="mt-0.5 text-[11px] text-[hsl(var(--chat-muted,30_10%_55%))]/70">
+                                Switch from {currentWorkspaceLabel} to another enabled domain.
+                              </div>
+                            </>
                           ) : (
                             <>
 	                            <div className="text-[12px] font-bold text-foreground">Tools</div>
 	                            <div className="mt-0.5 text-[11px] text-[hsl(var(--chat-muted,30_10%_55%))]/70">
-                              Type to filter, click to insert. Attach bank statements with photos/files.
+                              Type to filter, click to insert. Attach photos, PDFs, and documents.
 	                            </div>
                             </>
                           )}
@@ -1984,6 +2239,8 @@ function ChatInputArea({
 	                    </div>
                         {toolsDrawerPanel === 'tasks' ? (
                           taskPickerBody
+                        ) : toolsDrawerPanel === 'workspaces' ? (
+                          workspacePickerBody
                         ) : (
                           <>
                             <div className="border-b border-[hsl(var(--chat-border,30_15%_90%))] px-3 py-2.5">
@@ -1991,7 +2248,7 @@ function ChatInputArea({
                                 ref={toolsSearchRef}
                                 value={toolsDrawerQuery}
                                 onChange={(e) => setToolsDrawerQuery(e.target.value)}
-	                                placeholder="Search tools or context (e.g. task, developer, google, notion, accounting)"
+	                                placeholder="Search tools or context (e.g. task, domain, developer, google, notion)"
                                 className="w-full rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-bg,30_25%_98%))] px-3 py-2 text-[14px] outline-none"
                               />
                             </div>
@@ -1999,8 +2256,8 @@ function ChatInputArea({
                               <div className="flex items-center gap-2">
                                 <button
                                   type="button"
-                                  onClick={() => openStatementPicker('camera')}
-                                  disabled={!canAttachStatement || !cameraCaptureEnabled}
+                                  onClick={() => openAttachmentPicker('camera')}
+                                  disabled={!canAttachFiles || !cameraCaptureEnabled}
                                   className="flex-1 rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-accent-soft,27_40%_94%))] px-3 py-2 text-[12px] font-semibold text-foreground disabled:cursor-not-allowed disabled:text-[hsl(var(--chat-muted,30_10%_55%))]/70"
                                   title="Camera/Screenshot currently unavailable"
                                 >
@@ -2011,10 +2268,10 @@ function ChatInputArea({
                                 </button>
                                 <button
                                   type="button"
-                                  onClick={() => openStatementPicker('photos')}
-                                  disabled={!canAttachStatement}
+                                  onClick={() => openAttachmentPicker('photos')}
+                                  disabled={!canAttachFiles}
                                   className="flex-1 rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-accent-soft,27_40%_94%))] px-3 py-2 text-[12px] font-semibold text-foreground disabled:cursor-not-allowed disabled:text-[hsl(var(--chat-muted,30_10%_55%))]/70"
-                                  title={onAttachBankStatement ? "Select statement photo" : "Bank statement intake available in Finance workspace"}
+                                  title={onAttachFile ? 'Select an image attachment' : 'Select a business profile before attaching files'}
                                 >
                                   <span className="inline-flex items-center justify-center gap-1.5">
                                     <Image className="h-3.5 w-3.5" />
@@ -2023,19 +2280,42 @@ function ChatInputArea({
                                 </button>
                                 <button
                                   type="button"
-                                  onClick={() => openStatementPicker('files')}
-                                  disabled={!canAttachStatement}
+                                  onClick={() => openAttachmentPicker('files')}
+                                  disabled={!canAttachFiles}
                                   className="flex-1 rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-accent-soft,27_40%_94%))] px-3 py-2 text-[12px] font-semibold text-foreground disabled:cursor-not-allowed disabled:text-[hsl(var(--chat-muted,30_10%_55%))]/70"
-                                  title={onAttachBankStatement ? "Select statement PDF" : "Bank statement intake available in Finance workspace"}
+                                  title={onAttachFile ? 'Select a PDF or document attachment' : 'Select a business profile before attaching files'}
                                 >
                                   <span className="inline-flex items-center justify-center gap-1.5">
                                     <FileText className="h-3.5 w-3.5" />
-                                    {bankStatementUploadBusy ? 'Processing...' : 'Files'}
+                                    {attachmentUploadBusy ? 'Processing...' : 'Files'}
                                   </span>
                                 </button>
                               </div>
                             </div>
 	                          <div className="min-h-0 flex-1 overflow-y-auto">
+                                {showWorkspacePickerEntry ? (
+                                  <button
+                                    type="button"
+                                    onMouseDown={(e) => e.preventDefault()}
+                                    onClick={() => setToolsDrawerPanel('workspaces')}
+                                    className="flex w-full items-center gap-3 px-3 py-3 text-left hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] transition-colors"
+                                  >
+                                    <div className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-[hsl(var(--chat-accent-soft,27_40%_94%))] text-[hsl(var(--chat-accent,27_55%_63%))]">
+                                      <BriefcaseBusiness className="h-4 w-4" />
+                                    </div>
+                                    <div className="min-w-0 flex-1">
+                                      <div className="flex items-center justify-between gap-2">
+                                        <div className="truncate text-sm font-semibold text-foreground">Domain</div>
+                                        <div className="text-[11px] text-[hsl(var(--chat-muted,30_10%_55%))]">
+                                          {workspaceChoices.length} available
+                                        </div>
+                                      </div>
+                                      <div className="mt-0.5 truncate text-xs text-[hsl(var(--chat-muted,30_10%_55%))]/75">
+                                        Switch from {currentWorkspaceLabel} to another enabled domain.
+                                      </div>
+                                    </div>
+                                  </button>
+                                ) : null}
                                 {showTaskPickerEntry ? (
                                   <button
                                     type="button"
@@ -2059,7 +2339,7 @@ function ChatInputArea({
                                     </div>
                                   </button>
                                 ) : null}
-	                            {toolsDrawerSuggestions.length === 0 && !showTaskPickerEntry ? (
+	                            {toolsDrawerSuggestions.length === 0 && !showTaskPickerEntry && !showWorkspacePickerEntry ? (
 	                              <div className="px-3 py-6 text-sm text-[hsl(var(--chat-muted,30_10%_55%))]">No matching tools.</div>
 	                            ) : (
 	                              toolsDrawerSuggestions.map((suggestion: { key: string; label: string; command: string; description?: string; icon?: ReactNode; onSelect: () => void }) => (
@@ -2294,26 +2574,26 @@ function ChatInputArea({
         </div>
 
         <input
-          ref={statementCameraInputRef}
+          ref={attachmentCameraInputRef}
           type="file"
           accept="image/*"
           capture="environment"
           className="hidden"
-          onChange={handleStatementInputChange}
+          onChange={handleAttachmentInputChange}
         />
         <input
-          ref={statementImageInputRef}
+          ref={attachmentImageInputRef}
           type="file"
           accept="image/*,.heic,.heif"
           className="hidden"
-          onChange={handleStatementInputChange}
+          onChange={handleAttachmentInputChange}
         />
         <input
-          ref={statementFileInputRef}
+          ref={attachmentFileInputRef}
           type="file"
-          accept=".pdf,application/pdf"
+          accept=".pdf,.doc,.docx,.txt,.md,text/plain,text/markdown,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
           className="hidden"
-          onChange={handleStatementInputChange}
+          onChange={handleAttachmentInputChange}
         />
 
         {/* Mobile: tools drawer triggered by + */}
@@ -2356,10 +2636,27 @@ function ChatInputArea({
                             Browse {taskPickerTransport} tasks from {taskPickerMonthLabel} and pin them into chat.
                           </div>
                         </>
+                      ) : toolsDrawerPanel === 'workspaces' ? (
+                        <>
+                          <div className="flex items-center gap-2 text-sm font-bold text-foreground">
+                            <button
+                              type="button"
+                              onClick={() => setToolsDrawerPanel('root')}
+                              className="inline-flex h-8 w-8 items-center justify-center rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))]"
+                              aria-label="Back to tools"
+                            >
+                              <ChevronLeft className="h-4 w-4" />
+                            </button>
+                            <span>Domain</span>
+                          </div>
+                          <div className="text-xs text-[hsl(var(--chat-muted,30_10%_55%))]/70">
+                            Switch from {currentWorkspaceLabel} to another enabled domain.
+                          </div>
+                        </>
                       ) : (
                         <>
                           <div className="text-sm font-bold text-foreground">Tools</div>
-                          <div className="text-xs text-[hsl(var(--chat-muted,30_10%_55%))]/70">Type to filter, tap to insert. Attach bank statements with photos/files.</div>
+                          <div className="text-xs text-[hsl(var(--chat-muted,30_10%_55%))]/70">Type to filter, tap to insert. Attach photos, PDFs, and documents.</div>
                         </>
                       )}
                     </div>
@@ -2372,26 +2669,28 @@ function ChatInputArea({
                       <X className="h-4 w-4" />
                     </button>
                   </div>
-                  {toolsDrawerPanel === 'tasks' ? null : (
+                  {toolsDrawerPanel === 'tasks' || toolsDrawerPanel === 'workspaces' ? null : (
                     <input
                       ref={toolsSearchRef}
                       value={toolsDrawerQuery}
                       onChange={(e) => setToolsDrawerQuery(e.target.value)}
-	                      placeholder="Search tools or context (e.g. task, developer, google, notion, accounting)"
+	                      placeholder="Search tools or context (e.g. task, domain, developer, google, notion)"
                       className="mt-3 w-full rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-bg,30_25%_98%))] px-3 py-2 text-[16px] outline-none"
                     />
                   )}
                   </div>
                 {toolsDrawerPanel === 'tasks' ? (
                   taskPickerBody
+                ) : toolsDrawerPanel === 'workspaces' ? (
+                  workspacePickerBody
                 ) : (
                   <>
                     <div className="px-4 pb-2 border-b border-[hsl(var(--chat-border,30_15%_90%))]">
                       <div className="flex items-center gap-2">
                         <button
                           type="button"
-                          onClick={() => openStatementPicker('camera')}
-                          disabled={!canAttachStatement || !cameraCaptureEnabled}
+                          onClick={() => openAttachmentPicker('camera')}
+                          disabled={!canAttachFiles || !cameraCaptureEnabled}
                           className="flex-1 rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-accent-soft,27_40%_94%))] px-3 py-2 text-[12px] font-semibold text-foreground disabled:cursor-not-allowed disabled:text-[hsl(var(--chat-muted,30_10%_55%))]/70"
                           title="Camera/Screenshot currently unavailable"
                         >
@@ -2399,26 +2698,48 @@ function ChatInputArea({
                         </button>
                         <button
                           type="button"
-                          onClick={() => openStatementPicker('photos')}
-                          disabled={!canAttachStatement}
+                          onClick={() => openAttachmentPicker('photos')}
+                          disabled={!canAttachFiles}
                           className="flex-1 rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-accent-soft,27_40%_94%))] px-3 py-2 text-[12px] font-semibold text-foreground disabled:cursor-not-allowed disabled:text-[hsl(var(--chat-muted,30_10%_55%))]/70"
-                          title={onAttachBankStatement ? "Select statement photo" : "Bank statement intake available in Finance workspace"}
+                          title={onAttachFile ? 'Select an image attachment' : 'Select a business profile before attaching files'}
                         >
                           Photos
                         </button>
                         <button
                           type="button"
-                          onClick={() => openStatementPicker('files')}
-                          disabled={!canAttachStatement}
+                          onClick={() => openAttachmentPicker('files')}
+                          disabled={!canAttachFiles}
                           className="flex-1 rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-accent-soft,27_40%_94%))] px-3 py-2 text-[12px] font-semibold text-foreground disabled:cursor-not-allowed disabled:text-[hsl(var(--chat-muted,30_10%_55%))]/70"
-                          title={onAttachBankStatement ? "Select statement PDF" : "Bank statement intake available in Finance workspace"}
+                          title={onAttachFile ? 'Select a PDF or document attachment' : 'Select a business profile before attaching files'}
                         >
-                          {bankStatementUploadBusy ? 'Processing...' : 'Files'}
+                          {attachmentUploadBusy ? 'Processing...' : 'Files'}
                         </button>
                       </div>
                     </div>
 
                     <div className="min-h-0 flex-1 overflow-y-auto">
+                      {showWorkspacePickerEntry ? (
+                        <button
+                          type="button"
+                          onClick={() => setToolsDrawerPanel('workspaces')}
+                          className="flex w-full items-center gap-3 px-4 py-3 text-left hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] transition-colors"
+                        >
+                          <div className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-[hsl(var(--chat-accent-soft,27_40%_94%))] text-[hsl(var(--chat-accent,27_55%_63%))]">
+                            <BriefcaseBusiness className="h-4 w-4" />
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="truncate text-sm font-semibold text-foreground">Domain</div>
+                              <div className="text-[11px] text-[hsl(var(--chat-muted,30_10%_55%))]">
+                                {workspaceChoices.length} available
+                              </div>
+                            </div>
+                            <div className="mt-0.5 truncate text-xs text-[hsl(var(--chat-muted,30_10%_55%))]/75">
+                              Switch from {currentWorkspaceLabel} to another enabled domain.
+                            </div>
+                          </div>
+                        </button>
+                      ) : null}
                       {showTaskPickerEntry ? (
                         <button
                           type="button"
@@ -2441,7 +2762,7 @@ function ChatInputArea({
                           </div>
                         </button>
                       ) : null}
-                      {toolsDrawerSuggestions.length === 0 && !showTaskPickerEntry ? (
+                      {toolsDrawerSuggestions.length === 0 && !showTaskPickerEntry && !showWorkspacePickerEntry ? (
                         <div className="px-4 py-6 text-sm text-[hsl(var(--chat-muted,30_10%_55%))]">No matching tools.</div>
                       ) : (
                         toolsDrawerSuggestions.map((suggestion: { key: string; label: string; command: string; description?: string; icon?: ReactNode; onSelect: () => void }) => (
@@ -2507,6 +2828,7 @@ export interface ContextStudioProps {
     initialPrompt?: string; // prefill input (optionally auto-send)
     autoSendInitialPrompt?: boolean;
     autoStartVoiceOnMount?: boolean;
+    onTaskPickerMonthChange?: (monthKey: string) => void;
     availableTools?: ContextStudioTool[];
     onInvokeTool?: (tool: ContextStudioTool, payload: { scopeKey: string; sessionId?: string; pinnedItems: ContextStudioPinnedItem[] }) => Promise<void>;
   };
@@ -2535,6 +2857,7 @@ export function ContextStudio({
   const { user, session: authSession } = useAuth();
   const { activeProfile, emptyStatePrompts = [] } = useBusiness();
   const location = useLocation();
+  const navigate = useNavigate();
   const { addToast } = useToast();
   const { prompt, alert, confirm, select: selectDialog } = useAppDialog();
   const [input, setInput] = useState(chat.initialPrompt || '');
@@ -2568,7 +2891,7 @@ export function ContextStudio({
     () => buildChatCapabilityScopeFromMetadata(chat.sessionMetadata || {}),
     [chat.sessionMetadata],
   );
-  const [bankStatementUploadBusy, setBankStatementUploadBusy] = useState(false);
+  const [attachmentUploadBusy, setAttachmentUploadBusy] = useState(false);
   const [chatInputRequests, setChatInputRequests] = useState<ChatAgentInputRequest[]>([]);
   const [chatInputLoading, setChatInputLoading] = useState(false);
   const seededOnceRef = useRef(false);
@@ -2662,6 +2985,8 @@ export function ContextStudio({
   const {
     data: aiAccessData,
     loading: aiAccessLoading,
+    availableWorkspaceDomains,
+    getWorkspace,
     getFeature,
   } = useBusinessAiAccess({
     businessProfileId: publishBusinessProfileId || null,
@@ -3433,6 +3758,16 @@ export function ContextStudio({
     }
     return deduped;
   }, [pinnedContext?.items, runtimePinnedItems]);
+  const pinnedContextCollapseKey = useMemo(() => {
+    const contextKey = String((chat.sessionMetadata as any)?.contextKey || '').trim();
+    if (!contextKey) return '';
+    const pinnedIds = (pinnedContext?.items || [])
+      .map((item) => String(item.id || '').trim())
+      .filter(Boolean);
+    if (!pinnedIds.length) return '';
+    return `${contextKey}::${pinnedIds.join('|')}`;
+  }, [chat.sessionMetadata, pinnedContext?.items]);
+  const lastPinnedContextCollapseKeyRef = useRef('');
 
   const mergedPinnedAttachments = useMemo(() => {
     const base = chat.pinnedAttachments || [];
@@ -3448,7 +3783,60 @@ export function ContextStudio({
     return deduped;
   }, [chat.pinnedAttachments, runtimePinnedAttachments]);
 
+  useEffect(() => {
+    if (!pinnedContextCollapseKey) return;
+    if (lastPinnedContextCollapseKeyRef.current === pinnedContextCollapseKey) return;
+    lastPinnedContextCollapseKeyRef.current = pinnedContextCollapseKey;
+    setPinnedTrayCollapsed(true);
+  }, [pinnedContextCollapseKey, setPinnedTrayCollapsed]);
+
   const businessProfileId = publishBusinessProfileId;
+  const buildFreshChatToken = useCallback(
+    (domain: ContextStudioWorkspaceSwitchOption['key'], monthKey: string | null) =>
+      [domain, businessProfileId || 'none', monthKey || 'none'].join(':'),
+    [businessProfileId]
+  );
+  const workspaceSwitchOptions = useMemo<ContextStudioWorkspaceSwitchOption[]>(() => {
+    const ordered: ContextStudioWorkspaceSwitchOption['key'][] = ['finance', 'engineering', 'growth'];
+    const allowed = new Set(
+      availableWorkspaceDomains.filter((domain): domain is ContextStudioWorkspaceSwitchOption['key'] =>
+        domain === 'finance' || domain === 'engineering' || domain === 'growth'
+      )
+    );
+    return ordered
+      .filter((domain) => allowed.has(domain) && domain !== chat.transport)
+      .map((domain) => {
+        const workspaceRow = getWorkspace(domain);
+        return {
+          key: domain,
+          label: domain === 'engineering' ? 'Engineering' : domain === 'growth' ? 'Growth' : 'Finance',
+          preview: Boolean(workspaceRow?.is_preview),
+        };
+      });
+  }, [availableWorkspaceDomains, chat.transport, getWorkspace]);
+  const handleSwitchWorkspace = useCallback(
+    (domain: ContextStudioWorkspaceSwitchOption['key']) => {
+      const monthKey =
+        String(chat.sessionMetadata?.monthKey || '').trim() ||
+        new URLSearchParams(location.search).get('month') ||
+        null;
+      const rootPrefix = location.pathname.startsWith('/mobile/') ? '/mobile' : '/ops';
+      const basePath = `${rootPrefix}/${domain}`;
+      publishOpsDomainContext(domain, { basePath });
+      writeLastOpsPrimaryMode(domain, 'chat', businessProfileId || null, monthKey || undefined);
+      const target =
+        rootPrefix === '/mobile'
+          ? monthKey
+            ? `${basePath}/inbox/new?month=${monthKey}`
+            : `${basePath}/inbox/new`
+          : getOpsChatPath(domain, {
+              monthKey: monthKey || undefined,
+              freshToken: buildFreshChatToken(domain, monthKey),
+            });
+      navigate(target);
+    },
+    [buildFreshChatToken, businessProfileId, chat.sessionMetadata?.monthKey, location.pathname, location.search, navigate]
+  );
   const voiceTaskId = useMemo(() => {
     const metadata = (chat.sessionMetadata as Record<string, any> | undefined) || {};
     const candidates = [metadata.taskId, metadata.contextId, scopeKey];
@@ -3663,6 +4051,32 @@ export function ContextStudio({
     setRuntimePinnedAttachments((prev) => [pin.attachment, ...prev.filter((att) => `${att.type}:${att.id}` !== `${pin.attachment.type}:${pin.attachment.id}`)]);
   }, [buildDeveloperWorkerPin, developerWorkerAttached]);
 
+  const buildUploadedAttachmentPin = useCallback((result: Awaited<ReturnType<typeof uploadChatAttachment>>) => {
+    const attachmentType = result.kind === 'image' ? 'image' : 'file';
+    const subtitle = describeUploadedAttachment(result) || result.summary || 'Attached file';
+    const pinnedItem: ContextStudioPinnedItem = {
+      id: result.id,
+      title: result.name,
+      subtitle,
+      json: result,
+    };
+    const attachment: ChatAttachment = {
+      id: result.id,
+      type: attachmentType,
+      name: result.name,
+      url: result.file_url || undefined,
+      content: JSON.stringify(result),
+      metadata: {
+        preview_source: result.preview_source,
+        summary: result.summary,
+        ops_domain: result.ops_domain,
+      },
+      size: result.size_bytes || undefined,
+      mimeType: result.mime_type || undefined,
+    };
+    return { pinnedItem, attachment };
+  }, []);
+
   const handleRemovePinnedItem = useCallback(
     (id: string) => {
       if (id === DEV_WORKER_PIN_ID) {
@@ -3683,6 +4097,14 @@ export function ContextStudio({
         setRuntimePinnedAttachments((prev) => prev.filter((att) => att.id !== id));
         return;
       }
+      if (
+        runtimePinnedItems.some((item) => item.id === id) ||
+        runtimePinnedAttachments.some((attachment) => attachment.id === id)
+      ) {
+        setRuntimePinnedItems((prev) => prev.filter((item) => item.id !== id));
+        setRuntimePinnedAttachments((prev) => prev.filter((attachment) => attachment.id !== id));
+        return;
+      }
       pinnedContext?.onRemoveItem?.(id);
     },
     [pinnedContext?.onRemoveItem, runtimePinnedAttachments, runtimePinnedItems]
@@ -3694,58 +4116,36 @@ export function ContextStudio({
     setRuntimePinnedAttachments([]);
   }, [pinnedContext?.onClear]);
 
-  const handleAttachBankStatement = useCallback(
+  const handleAttachChatFile = useCallback(
     async (file: File) => {
-      if (chat.transport !== 'finance') {
-        addToast('Bank statement ingestion is only available in Finance workspace.', 'info');
-        return;
-      }
       if (!businessProfileId) {
-        const msg = 'Select a business profile before uploading a bank statement.';
+        const msg = 'Select a business profile before attaching a file.';
         setLocalError(msg);
         addToast(msg, 'warning');
         return;
       }
 
-      setBankStatementUploadBusy(true);
+      setAttachmentUploadBusy(true);
       try {
         setLocalError(null);
         addToast(`Uploading ${file.name}...`, 'info', 1800);
-        const upload = await uploadBankStatement(file, businessProfileId);
-        const job = await createBankStatementJob({
-          business_profile_id: businessProfileId,
-          input_file_url: upload.input_file_url,
-        });
-        const finished = await pollUntilTerminal(job.job_id, {
-          timeoutMs: 300_000,
-          intervalMs: 2_000,
-        });
-        if (finished.status !== 'completed') {
-          throw new Error(finished.error || 'Bank statement extraction failed');
-        }
-        const ingest = await ingestBankStatementJob(job.job_id, businessProfileId);
-        if (ingest.tasks_created > 0) {
-          addToast(
-            `Created ${ingest.tasks_created} bank transaction task${ingest.tasks_created === 1 ? '' : 's'}.`,
-            'success',
-            3200
-          );
-        } else {
-          addToast(
-            `No new tasks created (${ingest.tasks_deduped} duplicates skipped).`,
-            'info',
-            3200
-          );
-        }
+        const uploaded = await uploadChatAttachment(file, businessProfileId, chat.transport);
+        const pin = buildUploadedAttachmentPin(uploaded);
+        setRuntimePinnedItems((prev) => [pin.pinnedItem, ...prev.filter((item) => item.id !== pin.pinnedItem.id)]);
+        setRuntimePinnedAttachments((prev) => [
+          pin.attachment,
+          ...prev.filter((attachment) => `${attachment.type}:${attachment.id}` !== `${pin.attachment.type}:${pin.attachment.id}`),
+        ]);
+        addToast(`Attached ${file.name}. Ask the agent what to do with it.`, 'success', 3200);
       } catch (err: any) {
-        const msg = err?.message || 'Bank statement ingestion failed';
+        const msg = err?.message || 'Attachment upload failed';
         setLocalError(msg);
         addToast(msg, 'error');
       } finally {
-        setBankStatementUploadBusy(false);
+        setAttachmentUploadBusy(false);
       }
     },
-    [addToast, businessProfileId, chat.transport]
+    [addToast, buildUploadedAttachmentPin, businessProfileId, chat.transport]
   );
 
   const handleChooseWorkspace = useCallback(async (): Promise<string | null> => {
@@ -5666,12 +6066,16 @@ export function ContextStudio({
                       activeTool={activeTool}
                       isMobilePlatform={isMobilePlatform}
                       voiceControl={voiceControl}
-                      onAttachBankStatement={chat.transport === 'finance' ? handleAttachBankStatement : undefined}
-                      bankStatementUploadBusy={bankStatementUploadBusy}
+                      onAttachFile={businessProfileId ? handleAttachChatFile : undefined}
+                      attachmentUploadBusy={attachmentUploadBusy}
                       taskPickerBusinessProfileId={businessProfileId}
                       taskPickerTransport={chat.transport}
                       taskPickerMonthKey={chat.sessionMetadata?.monthKey}
+                      onTaskPickerMonthChange={chat.onTaskPickerMonthChange}
                       taskPickerThreadType={chat.sessionMetadata?.threadType}
+                      workspaceSwitchOptions={workspaceSwitchOptions}
+                      currentWorkspaceKey={chat.transport}
+                      onSwitchWorkspace={handleSwitchWorkspace}
                       executionTarget={executionTarget}
                       permissionProfile={permissionProfile}
                       localModeAllowed={localModeAllowed}
@@ -5739,12 +6143,16 @@ export function ContextStudio({
                       activeTool={activeTool}
                       isMobilePlatform={isMobilePlatform}
                       voiceControl={voiceControl}
-                      onAttachBankStatement={chat.transport === 'finance' ? handleAttachBankStatement : undefined}
-                      bankStatementUploadBusy={bankStatementUploadBusy}
+                      onAttachFile={businessProfileId ? handleAttachChatFile : undefined}
+                      attachmentUploadBusy={attachmentUploadBusy}
                       taskPickerBusinessProfileId={businessProfileId}
                       taskPickerTransport={chat.transport}
                       taskPickerMonthKey={chat.sessionMetadata?.monthKey}
+                      onTaskPickerMonthChange={chat.onTaskPickerMonthChange}
                       taskPickerThreadType={chat.sessionMetadata?.threadType}
+                      workspaceSwitchOptions={workspaceSwitchOptions}
+                      currentWorkspaceKey={chat.transport}
+                      onSwitchWorkspace={handleSwitchWorkspace}
                       executionTarget={executionTarget}
                       permissionProfile={permissionProfile}
                       localModeAllowed={localModeAllowed}
@@ -5789,12 +6197,16 @@ export function ContextStudio({
                       activeTool={activeTool}
                       isMobilePlatform={isMobilePlatform}
                       voiceControl={voiceControl}
-                      onAttachBankStatement={chat.transport === 'finance' ? handleAttachBankStatement : undefined}
-                      bankStatementUploadBusy={bankStatementUploadBusy}
+                      onAttachFile={businessProfileId ? handleAttachChatFile : undefined}
+                      attachmentUploadBusy={attachmentUploadBusy}
                       taskPickerBusinessProfileId={businessProfileId}
                       taskPickerTransport={chat.transport}
                       taskPickerMonthKey={chat.sessionMetadata?.monthKey}
+                      onTaskPickerMonthChange={chat.onTaskPickerMonthChange}
                       taskPickerThreadType={chat.sessionMetadata?.threadType}
+                      workspaceSwitchOptions={workspaceSwitchOptions}
+                      currentWorkspaceKey={chat.transport}
+                      onSwitchWorkspace={handleSwitchWorkspace}
                       executionTarget={executionTarget}
                       permissionProfile={permissionProfile}
                       localModeAllowed={localModeAllowed}

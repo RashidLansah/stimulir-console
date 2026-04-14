@@ -79,15 +79,16 @@ def test_restore_skill_from_context_ignores_domain_mismatch(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_match_and_format_skill_skips_schedule_skill_for_calendar_invite_language():
+async def test_match_and_format_skill_prefers_calendar_invite_skill_for_one_off_invites():
     block, metadata = await match_and_format_skill(
         "Can you schedule a meeting with lansah@stimulir.com at 5pm",
         domain="finance_ops",
         runtime_context=None,
     )
 
-    assert block is None
-    assert metadata is None
+    assert metadata is not None
+    assert metadata["skill_id"] == "calendar_invite"
+    assert 'active_skill id="calendar_invite"' in (block or "")
 
 
 @pytest.mark.asyncio

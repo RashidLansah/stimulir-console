@@ -34,6 +34,20 @@ describe('parseAgentIntent', () => {
     });
   });
 
+  it('does not misclassify growth prompts that ask for next steps', () => {
+    expect(parseAgentIntent('What are the next steps for this lead?')).toEqual({
+      action: 'ask',
+      query: 'What are the next steps for this lead?',
+    });
+  });
+
+  it('does not misclassify natural follow-up requests as request-context commands', () => {
+    expect(parseAgentIntent('Follow up with this lead tomorrow morning')).toEqual({
+      action: 'ask',
+      query: 'Follow up with this lead tomorrow morning',
+    });
+  });
+
   it('falls back to ask', () => {
     expect(parseAgentIntent('what is this vendor')).toEqual({ action: 'ask', query: 'what is this vendor' });
   });

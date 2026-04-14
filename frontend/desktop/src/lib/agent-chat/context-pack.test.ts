@@ -35,6 +35,45 @@ describe('context-pack', () => {
     expect(pack.taskCount).toBe(1);
   });
 
+  it('preserves full task data and metadata for pinned chat context', () => {
+    const pack = buildContextPack({
+      mode: 'swipe',
+      monthKey: '2026-03',
+      taskId: 'growth-1',
+      domain: 'growth_ops',
+      tasks: [
+        {
+          id: 'growth-1',
+          type: 'growth_task',
+          summary: 'Reply to founder looking for attribution tooling',
+          confidence: 91,
+          status: 'pending',
+          createdAt: '2026-03-14T12:00:00Z',
+          sourceStatus: 'active',
+          executionMode: 'browser',
+          sourceTaskId: 'signal-42',
+          leaseExpiresAt: '2026-03-14T12:30:00Z',
+          leasedBy: 'growth-worker',
+          tags: ['growth_ops', 'high_priority'],
+          extractedData: {
+            growth_entity_type: 'lead',
+            growth_entity_id: 'lead-42',
+            company_name: 'Acme',
+            intent_score: 88,
+            recommended_action: 'respond',
+            pain_points: ['Attribution', 'ROI'],
+          },
+        },
+      ],
+    });
+
+    expect(pack.tasks[0].createdAt).toBe('2026-03-14T12:00:00Z');
+    expect(pack.tasks[0].sourceTaskId).toBe('signal-42');
+    expect(pack.tasks[0].leasedBy).toBe('growth-worker');
+    expect(pack.tasks[0].extractedData?.growth_entity_type).toBe('lead');
+    expect(pack.tasks[0].extractedData?.growth_entity_id).toBe('lead-42');
+  });
+
   it('persists and reads context pack', () => {
     const pack = buildContextPack({
       mode: 'list',

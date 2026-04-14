@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import os
 import re
 from datetime import datetime, timezone
+from email.message import EmailMessage
 from html import escape as html_escape
 from typing import Any, Optional
 from urllib.parse import urlencode
@@ -570,6 +572,63 @@ async def search_google_emails(
             }
         )
     return results
+
+
+async def send_google_email(
+    db: AsyncSession,
+    *,
+    business_profile_id: UUID,
+    owner_user_id: UUID,
+    to_email: str,
+    cc: Optional[list[str]] = None,
+    bcc: Optional[list[str]] = None,
+    subject: str,
+    text_body: str,
+    html_body: str | None = None,
+    attachments: Optional[list[dict[str, str]]] = None,
+) -> dict[str, Any]:
+    access_token, _row = await ensure_google_workspace_access_token(
+        db,
+        business_profile_id=business_profile_id,
+        owner_user_id=owner_user_id,
+    )
+
+    message = EmailMessage()
+    message["To"] = str(to_email or "").strip()
+    if cc:
+        message["Cc"] = ", ".join(str(item).strip() for item in cc if str(item).strip())
+    if bcc:
+        message["Bcc"] = ", ".join(str(item).strip() for item in bcc if str(item).strip())
+    message["Subject"] = str(subject or "").strip()
+    message.set_content(str(text_body or "").strip() or str(subject or "").strip())
+    if str(html_body or "").strip():
+        message.add_alternative(str(html_body).strip(), subtype="html")
+
+    for attachment in attachments or []:
+        filename = str((attachment or {}).get("filename") or "attachment").strip() or "attachment"
+        content_type = str((attachment or {}).get("content_type") or "application/octet-stream").strip()
+        content_base64 = str((attachment or {}).get("content_base64") or "").strip()
+        if not content_base64:
+            continue
+        try:
+            decoded = base64.b64decode(content_base64)
+        except Exception as exc:
+            raise GoogleWorkspaceError(f"Invalid attachment payload for {filename}: {exc}", status_code=422) from exc
+        maintype, subtype = (content_type.split("/", 1) + ["octet-stream"])[:2]
+        message.add_attachment(decoded, maintype=maintype, subtype=subtype, filename=filename)
+
+    raw_message = base64.urlsafe_b64encode(message.as_bytes()).decode("ascii")
+    response = await _google_api_request(
+        "POST",
+        "https://gmail.googleapis.com/gmail/v1/users/me/messages/send",
+        access_token=access_token,
+        json_body={"raw": raw_message},
+    )
+    return {
+        "id": response.get("id"),
+        "threadId": response.get("threadId"),
+        "labelIds": response.get("labelIds") or [],
+    }
 
 
 async def list_google_calendar_events(

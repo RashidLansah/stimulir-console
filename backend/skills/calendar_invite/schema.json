@@ -1,0 +1,23 @@
+{
+  "id": "calendar_invite",
+  "name": "Calendar Invite",
+  "domain": "",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "meeting invite",
+    "calendar invite",
+    "add a meeting invite",
+    "add meeting invite",
+    "create a calendar event",
+    "add this to calendar",
+    "put this on my calendar",
+    "book a meeting with",
+    "schedule a meeting with",
+    "invite them to a meeting",
+    "add a calendar event"
+  ],
+  "output_format": "tool_intents",
+  "requires_data": ["business_profile"],
+  "context_vars": {},
+  "inline": false
+}

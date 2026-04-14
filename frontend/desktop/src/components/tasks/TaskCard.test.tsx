@@ -84,4 +84,20 @@ describe('TaskCard responsiveness data fallbacks', () => {
     expect(view.getByText('ENG-123')).toBeTruthy();
     expect(view.getByText('Open Linear issue')).toBeTruthy();
   });
+
+  it('hides internal choreo worker ids from the executing badge row', () => {
+    const view = render(
+      <TaskCard
+        task={makeTask({
+          status: 'leased',
+          executionMode: 'browser',
+          leasedBy: 'choreo-all',
+        })}
+        showDeleteButton={false}
+      />
+    );
+
+    expect(view.getByText('Executing')).toBeTruthy();
+    expect(view.queryByText(/choreo all/i)).toBeNull();
+  });
 });

@@ -115,7 +115,14 @@ def render_capability_manifest(
         "For confirmation-required capabilities, propose the action and wait for confirmation before claiming it is done.",
         "If a capability supports inline cards, you may tell the user the app can continue with an inline card.",
         "Treat Google Calendar meeting invites/events as calendar actions, not recurring schedules. Use schedule capabilities only for repeated automated prompt replays.",
+        "For one-off meeting or calendar invite requests, prefer `create_google_calendar_event` via the normal tool-intent flow.",
+        "If a one-off calendar request depends on Google Workspace auth and the connection is pending, missing, or needs reconnect, prefer `connect_integration` for `google_workspace` or `get_google_workspace_status` instead of replying with prose-only refusal.",
     ]
+    if any(str(row.get("key") or "") == "send_via_email" for row in rows):
+        lines.append(
+            "When the user asks to send, reply to, or follow up by email, prefer `send_via_email` over drafting prose only. "
+            "This capability can open an inline confirmation/reconnect flow, so do not refuse pre-emptively just because auth may need reconnecting."
+        )
     for row in rows:
         flags: list[str] = [str(row.get("kind") or "query")]
         if bool(row.get("mutates")):

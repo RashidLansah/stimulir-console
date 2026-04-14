@@ -61,25 +61,37 @@ function getDefaultLabelMode(density: DesktopHeaderDensity): DesktopMonthLabelMo
 export function MonthYearSelector({
   density = 'roomy',
   labelMode,
+  value,
+  onChange,
 }: {
   density?: DesktopHeaderDensity;
   labelMode?: DesktopMonthLabelMode;
+  value?: { year: number; month: number };
+  onChange?: (next: { year: number; month: number }) => void;
 }) {
   const { monthScope, setMonthScope } = useScopeStore();
   const [isPickerOpen, setIsPickerOpen] = useState(false);
-  const [draftMonth, setDraftMonth] = useState(monthScope.month);
-  const [draftYear, setDraftYear] = useState(monthScope.year);
+  const resolvedValue = value ?? monthScope;
+  const applyScopeChange = onChange ?? setMonthScope;
+  const [draftMonth, setDraftMonth] = useState(resolvedValue.month);
+  const [draftYear, setDraftYear] = useState(resolvedValue.year);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const styles = MONTH_SELECTOR_DENSITY_STYLES[density];
   const resolvedLabelMode = labelMode ?? getDefaultLabelMode(density);
 
+  useEffect(() => {
+    if (isPickerOpen) return;
+    setDraftMonth(resolvedValue.month);
+    setDraftYear(resolvedValue.year);
+  }, [isPickerOpen, resolvedValue.month, resolvedValue.year]);
+
   const label = useMemo(() => {
-    const month = MONTHS[monthScope.month - 1];
-    if (resolvedLabelMode === 'full') return `${month} ${monthScope.year}`;
-    if (resolvedLabelMode === 'short') return `${month} ${String(monthScope.year).slice(-2)}`;
+    const month = MONTHS[resolvedValue.month - 1];
+    if (resolvedLabelMode === 'full') return `${month} ${resolvedValue.year}`;
+    if (resolvedLabelMode === 'short') return `${month} ${String(resolvedValue.year).slice(-2)}`;
     if (resolvedLabelMode === 'initial') return month[0];
     return '';
-  }, [monthScope.month, monthScope.year, resolvedLabelMode]);
+  }, [resolvedLabelMode, resolvedValue.month, resolvedValue.year]);
 
   const triggerWidth = useMemo(() => {
     if (resolvedLabelMode === 'icon') {
@@ -108,23 +120,24 @@ export function MonthYearSelector({
   }, []);
 
   const shift = (delta: number) => {
-    const date = new Date(monthScope.year, monthScope.month - 1 + delta, 1);
-    setMonthScope({
+    const date = new Date(resolvedValue.year, resolvedValue.month - 1 + delta, 1);
+    const next = {
       year: date.getFullYear(),
       month: date.getMonth() + 1,
-    });
-    setDraftMonth(date.getMonth() + 1);
-    setDraftYear(date.getFullYear());
+    };
+    applyScopeChange(next);
+    setDraftMonth(next.month);
+    setDraftYear(next.year);
   };
 
   const openPicker = () => {
-    setDraftMonth(monthScope.month);
-    setDraftYear(monthScope.year);
+    setDraftMonth(resolvedValue.month);
+    setDraftYear(resolvedValue.year);
     setIsPickerOpen(true);
   };
 
   const applyPicker = () => {
-    setMonthScope({ year: draftYear, month: draftMonth });
+    applyScopeChange({ year: draftYear, month: draftMonth });
     setIsPickerOpen(false);
   };
 

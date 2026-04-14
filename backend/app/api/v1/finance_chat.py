@@ -41,6 +41,10 @@ from app.services.tool_connection_state import (
     load_accounting_tool_connection_status,
     load_mail_tool_connection_status,
 )
+from app.services.google_workspace import (
+    get_google_workspace_config,
+    google_workspace_status_payload,
+)
 from app.services.trace_logger import ChatTraceLogger
 from app.services.prompt_assembly import assemble_prompt, render_xml_evidence_sections
 from app.services.prompt_evidence import append_evidence_to_prompt, build_provider_evidence_bundle
@@ -51,7 +55,6 @@ from app.services.prompt_calibration import (
 from app.services.chat_capability_manifest import build_capability_scope
 from app.services.direct_calendar_invites import (
     build_direct_capability_stream,
-    maybe_handle_direct_google_calendar_invite,
 )
 from app.services.response_quality_gate import (
     QualityFailureCode,
@@ -1221,6 +1224,60 @@ def _parse_integration_lifecycle_summary(summary: str) -> dict[str, str]:
     return states
 
 
+def _merge_integration_lifecycle_state(summary: str, *, provider: str, state: str | None) -> str:
+    states = _parse_integration_lifecycle_summary(summary)
+    if state:
+        states[provider] = state
+    elif provider in states:
+        del states[provider]
+    if not states:
+        return "none"
+    ordered_providers = [
+        "xero",
+        "quickbooks",
+        "free_agent",
+        "truelayer",
+        "stripe",
+        "attio",
+        "google_workspace",
+        "gmail",
+        "outlook",
+    ]
+    seen: set[str] = set()
+    ordered = [provider_key for provider_key in ordered_providers if provider_key in states and not (provider_key in seen or seen.add(provider_key))]
+    ordered.extend(sorted(provider_key for provider_key in states.keys() if provider_key not in seen))
+    return " | ".join(f"{provider_key}={states[provider_key]}" for provider_key in ordered)
+
+
+def _apply_google_workspace_prompt_state(
+    *,
+    active_integration_providers: set[str],
+    pending_oauth_providers: list[str],
+    attempted_integration_providers: list[str],
+    google_workspace_status: dict[str, Any] | None,
+) -> tuple[set[str], list[str], list[str], str | None]:
+    updated_active = set(active_integration_providers)
+    updated_pending = list(pending_oauth_providers)
+    updated_attempted = list(attempted_integration_providers)
+    if not isinstance(google_workspace_status, dict):
+        return updated_active, updated_pending, updated_attempted, None
+
+    connected = bool(google_workspace_status.get("connected"))
+    ready = bool(google_workspace_status.get("ready"))
+    status_value = str(google_workspace_status.get("status") or "").strip().lower()
+
+    if connected:
+        updated_active.add("google_workspace")
+        updated_pending = [provider for provider in updated_pending if provider != "google_workspace"]
+        updated_attempted = [provider for provider in updated_attempted if provider != "google_workspace"]
+        return updated_active, updated_pending, updated_attempted, ("connected" if ready else (status_value or "needs_reconnect"))
+
+    if status_value and status_value != "not_connected":
+        return updated_active, updated_pending, updated_attempted, status_value
+
+    return updated_active, updated_pending, updated_attempted, None
+
+
 def _serialize_live_finance_snapshot(intent: str, artifacts: List[Dict[str, Any]]) -> str:
     payload = {
         "intent": intent,
@@ -1248,6 +1305,7 @@ async def _augment_finance_prompt_context(
     mail_rows: List[Any] = []
     pending_oauth_providers: List[str] = []
     attempted_integration_providers: List[str] = []
+    google_workspace_status: dict[str, Any] | None = None
 
     # Include integration connections (IntegrationConnection table) for full awareness
     try:
@@ -1292,6 +1350,29 @@ async def _augment_finance_prompt_context(
     except Exception:
         pass
 
+    owner_user_id = str(current_user.get("id") or "").strip() if current_user else None
+    if owner_user_id:
+        try:
+            google_workspace_row = await get_google_workspace_config(
+                db,
+                business_profile_id=business_profile_id,
+                owner_user_id=UUID(owner_user_id),
+            )
+            google_workspace_status = google_workspace_status_payload(google_workspace_row)
+            google_workspace_connected = bool(google_workspace_status.get("connected"))
+            google_workspace_state = str(google_workspace_status.get("status") or "").strip() or "not_connected"
+            google_workspace_email = str(google_workspace_status.get("connected_email") or "").strip()
+            if google_workspace_connected:
+                suffix = f" ({google_workspace_email})" if google_workspace_email else ""
+                existing = ctx.get("connected_finance_providers") or ""
+                google_line = f"- google_workspace: connected ({google_workspace_state}){suffix}"
+                if existing and existing != "none":
+                    ctx["connected_finance_providers"] = (existing + "\n" + google_line).strip()
+                else:
+                    ctx["connected_finance_providers"] = google_line
+        except Exception:
+            google_workspace_status = None
+
     try:
         invocation_stmt = select(CapabilityInvocation.args, CapabilityInvocation.status).where(
             CapabilityInvocation.capability_key == "connect_integration",
@@ -1306,6 +1387,17 @@ async def _augment_finance_prompt_context(
             for c in integration_rows
             if str(getattr(c, "status", "") or "").strip().lower() != ConnectionStatus.DISCONNECTED.value
         }
+        (
+            active_integration_providers,
+            pending_oauth_providers,
+            attempted_integration_providers,
+            google_workspace_lifecycle,
+        ) = _apply_google_workspace_prompt_state(
+            active_integration_providers=active_integration_providers,
+            pending_oauth_providers=pending_oauth_providers,
+            attempted_integration_providers=attempted_integration_providers,
+            google_workspace_status=google_workspace_status,
+        )
         seen_attempted: set[str] = set()
         seen_pending: set[str] = set()
         for args_obj, status in invocation_result.all():
@@ -1344,7 +1436,11 @@ async def _augment_finance_prompt_context(
             else:
                 ctx["connected_finance_providers"] = "\n".join(attempted_lines)
     except Exception:
-        pass
+        google_workspace_lifecycle = (
+            ("connected" if bool((google_workspace_status or {}).get("ready")) else str((google_workspace_status or {}).get("status") or "").strip().lower())
+            if isinstance(google_workspace_status, dict) and bool((google_workspace_status or {}).get("connected"))
+            else None
+        )
 
     ctx["integration_lifecycle_summary"] = _build_integration_lifecycle_summary(
         oauth_connections=connections,
@@ -1366,6 +1462,11 @@ async def _augment_finance_prompt_context(
             ctx["integration_lifecycle_summary"] = f"{existing_summary} | {attempted_summary}"
         else:
             ctx["integration_lifecycle_summary"] = attempted_summary
+    ctx["integration_lifecycle_summary"] = _merge_integration_lifecycle_state(
+        str(ctx.get("integration_lifecycle_summary") or ""),
+        provider="google_workspace",
+        state=google_workspace_lifecycle,
+    )
 
     if pending_oauth_providers:
         ctx["pending_integration_providers"] = ", ".join(pending_oauth_providers)
@@ -1374,8 +1475,6 @@ async def _augment_finance_prompt_context(
 
     try:
         authoritative_status: dict[str, dict[str, Any]] = {}
-        owner_user_id = str(current_user.get("id") or "").strip() if current_user else None
-
         for provider in ("xero", "quickbooks", "free_agent"):
             tool_status = await load_accounting_tool_connection_status(
                 db,
@@ -1414,6 +1513,15 @@ async def _augment_finance_prompt_context(
             authoritative_status[provider] = {
                 "tool_status": "connected" if is_connected else "not_connected",
                 "lifecycle": "connected" if is_connected else "not_connected",
+            }
+
+        if isinstance(google_workspace_status, dict):
+            authoritative_status["google_workspace"] = {
+                "tool_status": "connected" if bool(google_workspace_status.get("connected")) else "not_connected",
+                "lifecycle": google_workspace_lifecycle or "not_connected",
+                "connected_email": google_workspace_status.get("connected_email"),
+                "missing_scopes": google_workspace_status.get("missing_scopes") or [],
+                "status": google_workspace_status.get("status"),
             }
 
         ctx["authoritative_connection_status"] = json.dumps(authoritative_status, indent=2)
@@ -4338,17 +4446,6 @@ async def finance_chat_stream(
                 result=result,
                 assistant_text=assistant_text,
             )
-    direct_calendar_stream = await maybe_handle_direct_google_calendar_invite(
-        db=db,
-        http_request=http_request,
-        current_user=current_user,
-        scope=scope,
-        context=ctx_for_prompt,
-        user_prompt=last_user_message,
-        ops_domain="finance_ops",
-    )
-    if direct_calendar_stream is not None:
-        return direct_calendar_stream
     persona_selection = select_persona(
         "finance_ops",
         user_prompt=last_user_message,

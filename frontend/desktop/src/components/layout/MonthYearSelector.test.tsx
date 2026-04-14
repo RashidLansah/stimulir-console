@@ -37,6 +37,26 @@ describe('MonthYearSelector', () => {
     expect(useScopeStore.getState().monthScope).toEqual({ year: 2025, month: 12 });
   });
 
+  it('supports controlled month state without mutating the global scope store', async () => {
+    const user = userEvent.setup();
+    let controlledValue = { year: 2026, month: 2 };
+    const changes: Array<{ year: number; month: number }> = [];
+    const view = render(
+      <MonthYearSelector
+        value={controlledValue}
+        onChange={(next) => {
+          changes.push(next);
+          controlledValue = next;
+        }}
+      />
+    );
+
+    await user.click(view.getByLabelText('Previous month'));
+
+    expect(changes).toEqual([{ year: 2026, month: 1 }]);
+    expect(useScopeStore.getState().monthScope).toEqual({ year: 2026, month: 2 });
+  });
+
   it('closes picker when clicking outside', async () => {
     const user = userEvent.setup();
     const view = render(

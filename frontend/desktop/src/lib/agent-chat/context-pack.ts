@@ -17,6 +17,13 @@ export interface ContextTaskAttachment {
   summary: string;
   status: Task['status'];
   type: Task['type'];
+  createdAt?: string;
+  extractedData?: Record<string, any>;
+  sourceStatus?: Task['sourceStatus'];
+  executionMode?: Task['executionMode'];
+  sourceTaskId?: string;
+  leaseExpiresAt?: string | null;
+  leasedBy?: string | null;
   vendor?: string | null;
   company_name?: string | null;
   company_domain?: string | null;
@@ -119,6 +126,13 @@ export function buildContextPack(params: {
     summary: task.summary,
     status: task.status,
     type: task.type,
+    createdAt: task.createdAt,
+    extractedData: task.extractedData ? { ...task.extractedData } : undefined,
+    sourceStatus: task.sourceStatus,
+    executionMode: task.executionMode,
+    sourceTaskId: task.sourceTaskId,
+    leaseExpiresAt: task.leaseExpiresAt,
+    leasedBy: task.leasedBy,
     amount: task.amount,
     currency: task.currency,
     confidence: task.confidence,

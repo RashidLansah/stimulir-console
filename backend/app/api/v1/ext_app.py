@@ -333,6 +333,7 @@ async def _build_ext_app_system_prompt(
             business_profile_id=chat.business_profile_id,
             context=context,
             user_prompt=user_prompt,
+            current_user=current_user,
         )
         system_prompt = await _build_engineering_assembled_prompt(
             db,
@@ -352,6 +353,7 @@ async def _build_ext_app_system_prompt(
         business_profile_id=chat.business_profile_id,
         context=context,
         user_prompt=user_prompt,
+        current_user=current_user,
     )
     system_prompt = await get_context_studio_system_prompt(
         db=db,

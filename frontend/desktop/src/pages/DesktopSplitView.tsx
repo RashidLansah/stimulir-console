@@ -2791,6 +2791,13 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
   const actionTaskCount = actionTasks.length;
   const canAct = actionTaskCount > 0;
   const canModerate = canAct;
+  const resolveActionContextTasks = (taskId?: string): Task[] => {
+    if (!taskId) return actionTasks;
+    const match = [currentTask, selectedTask, ...actionTasks, ...tasks, ...allTasks].find(
+      (candidate): candidate is Task => Boolean(candidate && candidate.id === taskId)
+    );
+    return match ? [match] : actionTasks.filter((task) => task.id === taskId);
+  };
 
   const handleApproveFromBar = async () => {
     if (!canAct) return;
@@ -3370,13 +3377,12 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
                 await handleSwipe(taskId, 'up');
               }}
               onContext={async (taskId) => {
+                const contextTasks = resolveActionContextTasks(taskId);
                 if (opsDomain === 'growth') {
-                  const contextTasks = actionTasks.filter((t) => t.id === taskId);
                   openContextStudio(taskId, undefined, undefined, contextTasks);
                   setIsValidationChatOpen(false);
                   return;
                 }
-                const contextTasks = actionTasks.filter((t) => t.id === taskId);
                 openContextStudio(taskId, undefined, undefined, contextTasks);
               }}
               onAsk={async (seed, query, taskId) => {
@@ -3384,12 +3390,13 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
                   addToast('Select a task first to start agent conversation', 'info');
                   return;
                 }
+                const contextTasks = resolveActionContextTasks(taskId);
                 if (opsDomain === 'growth') {
-                  openContextStudio(taskId, seed, query, actionTasks);
+                  openContextStudio(taskId, seed, query, contextTasks);
                   setIsValidationChatOpen(false);
                   return;
                 }
-                openContextStudio(taskId, seed, query, actionTasks);
+                openContextStudio(taskId, seed, query, contextTasks);
               }}
               onError={(message) => addToast(message, 'error')}
               onAttachBankStatement={opsDomain === 'finance' ? handleAttachBankStatement : undefined}

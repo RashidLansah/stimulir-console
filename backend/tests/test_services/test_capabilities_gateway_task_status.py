@@ -989,14 +989,23 @@ def test_pending_confirmation_card_for_calendar_event_has_editable_fields():
 async def test_handle_create_google_calendar_event_normalizes_attendee_draft_values(monkeypatch):
     captured: dict[str, object] = {}
 
+    async def _fake_get_google_workspace_config(*args, **kwargs):
+        return SimpleNamespace(
+            enabled=True,
+            token_encrypted="token",
+            config={"oauth": {"scope": "https://www.googleapis.com/auth/calendar.events"}},
+        )
+
     async def _fake_create_google_calendar_event(*args, **kwargs):
         captured.update(kwargs)
         return {"id": "evt_123", "htmlLink": "https://calendar.google.com/event?eid=evt_123"}
 
+    monkeypatch.setattr(cg, "get_google_workspace_config", _fake_get_google_workspace_config)
     monkeypatch.setattr(cg, "create_google_calendar_event", _fake_create_google_calendar_event)
 
     result = await cg._handle_create_google_calendar_event(
         db=AsyncMock(),
+        request=SimpleNamespace(headers={}),
         args={
             "title": "Weekly sync",
             "start": "2026-04-14T09:00:00+01:00",
@@ -1014,6 +1023,90 @@ async def test_handle_create_google_calendar_event_normalizes_attendee_draft_val
     assert captured["attendees"] == ["alex@example.com", "sam@example.com"]
     assert result["success"] is True
     assert result["data"]["event"]["id"] == "evt_123"
+
+
+@pytest.mark.asyncio
+async def test_handle_create_google_calendar_event_routes_to_google_connect_when_not_ready(monkeypatch):
+    business_profile_id = uuid4()
+    owner_user_id = uuid4()
+    invocation = SimpleNamespace(id=uuid4())
+    captured: dict[str, object] = {}
+
+    async def _fake_get_google_workspace_config(*args, **kwargs):
+        return SimpleNamespace(enabled=False, token_encrypted=None, config={})
+
+    async def _fake_connect(**kwargs):
+        captured["args"] = kwargs["args"]
+        captured["request"] = kwargs["request"]
+        captured["invocation"] = kwargs["invocation"]
+        return {"success": True, "cards": [{"type": "integration_connect"}], "data": {"provider": "google_workspace"}}
+
+    monkeypatch.setattr(cg, "get_google_workspace_config", _fake_get_google_workspace_config)
+    monkeypatch.setattr(cg, "_handle_connect_integration", _fake_connect)
+
+    result = await cg._handle_create_google_calendar_event(
+        db=AsyncMock(),
+        request=SimpleNamespace(headers={}),
+        args={
+            "title": "Weekly sync",
+            "start": "2026-04-14T09:00:00+01:00",
+            "end": "2026-04-14T09:30:00+01:00",
+        },
+        current_user={"id": str(owner_user_id)},
+        authorized_scope=SimpleNamespace(business_profile_id=business_profile_id),
+        invocation=invocation,
+    )
+
+    assert result["success"] is True
+    assert result["cards"][0]["type"] == "integration_connect"
+    assert captured["args"] == {"provider": "google_workspace"}
+    assert captured["invocation"] is invocation
+
+
+@pytest.mark.asyncio
+async def test_handle_create_google_calendar_event_routes_to_google_connect_on_reauth_error(monkeypatch):
+    business_profile_id = uuid4()
+    owner_user_id = uuid4()
+    invocation = SimpleNamespace(id=uuid4())
+    captured: dict[str, object] = {}
+
+    async def _fake_get_google_workspace_config(*args, **kwargs):
+        return SimpleNamespace(
+            enabled=True,
+            token_encrypted="token",
+            config={"oauth": {"scope": "https://www.googleapis.com/auth/calendar.events"}},
+        )
+
+    async def _fake_create_google_calendar_event(*args, **kwargs):
+        raise cg.GoogleWorkspaceError(
+            "Google Workspace authorization is invalid. Reconnect the integration and try again.",
+            status_code=409,
+        )
+
+    async def _fake_connect(**kwargs):
+        captured["args"] = kwargs["args"]
+        return {"success": True, "cards": [{"type": "integration_connect"}], "data": {"provider": "google_workspace"}}
+
+    monkeypatch.setattr(cg, "get_google_workspace_config", _fake_get_google_workspace_config)
+    monkeypatch.setattr(cg, "create_google_calendar_event", _fake_create_google_calendar_event)
+    monkeypatch.setattr(cg, "_handle_connect_integration", _fake_connect)
+
+    result = await cg._handle_create_google_calendar_event(
+        db=AsyncMock(),
+        request=SimpleNamespace(headers={}),
+        args={
+            "title": "Weekly sync",
+            "start": "2026-04-14T09:00:00+01:00",
+            "end": "2026-04-14T09:30:00+01:00",
+        },
+        current_user={"id": str(owner_user_id)},
+        authorized_scope=SimpleNamespace(business_profile_id=business_profile_id),
+        invocation=invocation,
+    )
+
+    assert result["success"] is True
+    assert result["cards"][0]["type"] == "integration_connect"
+    assert captured["args"] == {"provider": "google_workspace"}
 
 
 @pytest.mark.asyncio
@@ -1423,3 +1516,54 @@ async def test_handle_send_via_email_requests_reconnect_for_insufficient_gmail_s
     assert "Reconnect Gmail" in result["error"]
     assert result["cards"][0]["title"] == "Email not sent — reconnect Gmail"
     assert result["cards"][0]["payload"]["needsMailReconnect"] is True
+
+
+@pytest.mark.asyncio
+async def test_handle_send_via_email_falls_back_to_google_workspace_when_legacy_gmail_is_missing(monkeypatch):
+    invocation = SimpleNamespace(id=uuid4())
+    business_profile_id = uuid4()
+    user_id = uuid4()
+
+    monkeypatch.setattr(
+        "app.api.v1.tool_mail._mailcli_get",
+        AsyncMock(return_value={"status": "not_connected"}),
+    )
+    monkeypatch.setattr(
+        "app.api.v1.tool_mail._normalize_mail_status",
+        lambda raw: str(raw or "").strip().lower(),
+    )
+
+    fake_google_row = SimpleNamespace(
+        enabled=True,
+        token_encrypted="encrypted-token",
+        config={
+            "oauth": {
+                "scope": "https://www.googleapis.com/auth/gmail.send",
+                "connected_email": "tosin@example.com",
+                "connected_at": "2026-04-14T00:00:00+00:00",
+            }
+        },
+    )
+    monkeypatch.setattr(cg, "get_google_workspace_config", AsyncMock(return_value=fake_google_row))
+    send_google_email = AsyncMock(return_value={"id": "gmail-message-1", "threadId": "thread-1"})
+    monkeypatch.setattr(cg, "send_google_email", send_google_email)
+
+    result = await cg._handle_send_via_email(
+        db=AsyncMock(),
+        request=SimpleNamespace(headers={}),
+        current_user={"id": str(user_id)},
+        scope={},
+        args={
+            "to_email": "recipient@example.com",
+            "subject": "Follow up",
+            "body": "Quick nudge",
+            "sender_identity": "gmail",
+        },
+        authorized_scope=SimpleNamespace(business_profile_id=business_profile_id),
+        invocation=invocation,
+    )
+
+    assert result["success"] is True
+    assert result["data"]["provider"] == "google_workspace"
+    assert result["cards"][0]["subtitle"] == "Sent to recipient@example.com via Google Workspace"
+    send_google_email.assert_awaited_once()

@@ -40,7 +40,6 @@ from app.core.tenant_scope import pop_growth_scope, push_growth_scope
 from app.core.database import get_async_session, get_db
 from app.services.persona_router import PersonaSelection, select_persona
 from app.services.business_provider_context import augment_business_provider_prompt_context
-from app.services.direct_calendar_invites import maybe_handle_direct_google_calendar_invite
 from app.services.growth_prompt_context import augment_growth_prompt_context as _augment_growth_prompt_context
 from app.services.chat_capability_manifest import build_capability_scope
 from app.services.prompt_assembly import assemble_prompt, render_xml_evidence_sections
@@ -9418,6 +9417,7 @@ async def chat_completion(
         business_profile_id=scope.business_profile_id,
         context=billing_context,
         user_prompt=last_user_message,
+        current_user=current_user,
     )
     prompt = _build_prompt_from_messages(request.messages) or last_user_message
     logger.info(f"User message: {last_user_message[:100]}...")
@@ -9677,23 +9677,13 @@ async def chat_completion_stream(
         business_profile_id=scope.business_profile_id,
         context=billing_context,
         user_prompt=last_user_message,
+        current_user=current_user,
     )
     billing_context = await _augment_growth_prompt_context(
         db=db,
         business_profile_id=scope.business_profile_id,
         context=billing_context,
     )
-    direct_calendar_stream = await maybe_handle_direct_google_calendar_invite(
-        db=db,
-        http_request=http_request,
-        current_user=current_user,
-        scope=scope,
-        context=billing_context,
-        user_prompt=last_user_message,
-        ops_domain="growth_ops",
-    )
-    if direct_calendar_stream is not None:
-        return direct_calendar_stream
     logger.info(f"User message (stream): {last_user_message[:100]}...")
     persona_selection = select_persona(
         "growth",
@@ -10302,6 +10292,7 @@ async def action_aware_chat(
         business_profile_id=scope.business_profile_id,
         context=action_context,
         user_prompt=last_user_message,
+        current_user=current_user,
     )
     persona_selection = select_persona(
         "growth",
@@ -10481,6 +10472,7 @@ async def growth_chat_prompt_debug(
         business_profile_id=scope.business_profile_id,
         context=ctx,
         user_prompt=last_user_message,
+        current_user=current_user,
     )
     persona_selection = select_persona("growth", user_prompt=last_user_message, context=augmented)
     system_prompt = await get_context_studio_system_prompt(

@@ -7,10 +7,13 @@ export interface AgentIntent {
   query?: string;
 }
 
-const APPROVE_REGEX = /\b(approve|accept|yes|ok\s+to\s+book|book\s+it)\b/i;
-const REJECT_REGEX = /\b(reject|decline|deny|not\s+valid|invalid)\b/i;
-const SKIP_REGEX = /\b(skip|next|later|hold)\b/i;
-const CONTEXT_COMMAND_REGEX = /^(\/context|context|need(?:s)?\s+context(?:\s+from\s+client)?|need\s+info|missing\s+info|ask\s+client|follow[\s-]*up)\b/i;
+// Treat the validation chat bar as freeform chat first.
+// Only classify an entry as a command when the user clearly starts with an imperative action.
+const APPROVE_REGEX = /^(approve|accept)\b/i;
+const REJECT_REGEX = /^(reject|decline|deny)\b/i;
+const SKIP_REGEX = /^(skip|hold)\b/i;
+const CONTEXT_COMMAND_REGEX =
+  /^(\/context|context\b|need(?:s)?\s+context(?:\s+from\s+client)?\b|need\s+info\b|missing\s+info\b|ask\s+client\b)/i;
 
 export function parseAgentIntent(input: string): AgentIntent {
   const query = input.trim();

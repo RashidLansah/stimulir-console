@@ -26,7 +26,6 @@ from app.services.persona_router import PersonaSelection, select_persona
 from app.services.prompt_assembly import assemble_prompt, render_xml_evidence_sections
 from app.services.prompt_evidence import append_evidence_to_prompt, build_provider_evidence_bundle
 from app.services.business_provider_context import augment_business_provider_prompt_context
-from app.services.direct_calendar_invites import maybe_handle_direct_google_calendar_invite
 from app.services.prompt_calibration import (
     build_behavioral_prompt_variables,
     build_prompt_calibration_variables,
@@ -1365,6 +1364,7 @@ async def engineering_chat(
         business_profile_id=scope.business_profile_id,
         context=ctx,
         user_prompt=last_user_message,
+        current_user=current_user,
     )
     ctx = await _augment_engineering_prompt_context(
         db=db,
@@ -1693,6 +1693,7 @@ async def engineering_chat_stream(
         business_profile_id=scope.business_profile_id,
         context=ctx,
         user_prompt=user_messages[-1].content if user_messages else "",
+        current_user=current_user,
     )
     ctx = await _augment_engineering_prompt_context(
         db=db,
@@ -1702,17 +1703,6 @@ async def engineering_chat_stream(
         context=ctx,
     )
     last_user_message = user_messages[-1].content
-    direct_calendar_stream = await maybe_handle_direct_google_calendar_invite(
-        db=db,
-        http_request=http_request,
-        current_user=current_user,
-        scope=scope,
-        context=ctx,
-        user_prompt=last_user_message,
-        ops_domain="engineering_ops",
-    )
-    if direct_calendar_stream is not None:
-        return direct_calendar_stream
     persona_selection = select_persona(
         "engineering_ops",
         user_prompt=last_user_message,
@@ -2186,6 +2176,7 @@ async def engineering_chat_prompt_debug(
         business_profile_id=business_profile_id,
         context=ctx,
         user_prompt=last_user_message,
+        current_user=current_user,
     )
     augmented = await _augment_engineering_prompt_context(
         db=db,

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import logging
 import re
 import secrets
@@ -43,11 +44,13 @@ from app.services.google_workspace import (
     GoogleWorkspaceError,
     create_google_calendar_event,
     get_google_workspace_config,
+    google_missing_scopes,
     google_workspace_status_payload,
     list_google_calendar_events,
     publish_document_artifact_to_google_doc,
     publish_grid_artifact_to_google_sheet,
     search_google_emails,
+    send_google_email,
 )
 from app.services.integration_crypto import decrypt_secret, has_configured_key
 
@@ -1691,8 +1694,8 @@ CAPABILITY_REGISTRY: dict[str, CapabilityDefinition] = {
     "send_via_email": CapabilityDefinition(
         key="send_via_email",
         kind="action",
-        title="Send artifact via email",
-        description="Send the current artifact as an email with optional XLSX attachment. Supports To, CC, BCC, template selection, and sender identity.",
+        title="Send email",
+        description="Send or draft an email using the current workspace context, artifact content, or user-provided message. Supports follow-ups, replies, outreach emails, CC/BCC, inline edits, and optional XLSX attachment when a grid artifact is present.",
         domains=("finance_ops", "growth_ops", "engineering_ops"),
         mutates=True,
         requires_confirmation=True,
@@ -5187,9 +5190,11 @@ async def _handle_list_google_calendar_events(
 async def _handle_create_google_calendar_event(
     *,
     db: AsyncSession,
+    request: Request | None,
     args: dict[str, Any],
     current_user: dict[str, Any],
     authorized_scope: BusinessScope | None,
+    invocation: "CapabilityInvocation | None" = None,
     **_: Any,
 ) -> dict[str, Any]:
     tenant_scope = _require_authorized_scope(authorized_scope, "create_google_calendar_event")
@@ -5205,6 +5210,17 @@ async def _handle_create_google_calendar_event(
         end = str(args.get("end") or "").strip()
         if not title or not start or not end:
             raise CapabilityExecutionError("Title, start, and end are required to create a calendar event.", status_code=400)
+        connect_result = await _ensure_google_workspace_calendar_ready_or_connect(
+            db=db,
+            request=request,
+            current_user=current_user,
+            authorized_scope=authorized_scope,
+            invocation=invocation,
+            business_profile_id=tenant_scope.business_profile_id,
+            owner_user_id=owner_user_id,
+        )
+        if connect_result is not None:
+            return connect_result
         event = await create_google_calendar_event(
             db,
             business_profile_id=tenant_scope.business_profile_id,
@@ -5218,6 +5234,19 @@ async def _handle_create_google_calendar_event(
             attendees=_normalize_google_calendar_attendees(args.get("attendees")),
         )
     except GoogleWorkspaceError as exc:
+        if (
+            request is not None
+            and invocation is not None
+            and _google_workspace_calendar_requires_reauth(exc.message)
+        ):
+            return await _handle_connect_integration(
+                db=db,
+                args={"provider": "google_workspace"},
+                current_user=current_user,
+                request=request,
+                authorized_scope=authorized_scope,
+                invocation=invocation,
+            )
         raise CapabilityExecutionError(exc.message, status_code=exc.status_code) from exc
 
     return {
@@ -7947,6 +7976,65 @@ def _mail_send_requires_reauth(error_text: str) -> bool:
     )
 
 
+def _google_workspace_send_requires_reauth(error_text: str) -> bool:
+    normalized = str(error_text or "").strip().lower()
+    if not normalized:
+        return False
+    return (
+        "insufficient authentication scopes" in normalized
+        or "request had insufficient authentication scopes" in normalized
+        or "gmail.send" in normalized
+        or "gmail send" in normalized
+        or "google workspace authorization is invalid" in normalized
+    )
+
+
+def _google_workspace_calendar_requires_reauth(error_text: str) -> bool:
+    normalized = str(error_text or "").strip().lower()
+    if not normalized:
+        return False
+    return (
+        "insufficient authentication scopes" in normalized
+        or "request had insufficient authentication scopes" in normalized
+        or "google workspace authorization could not be refreshed" in normalized
+        or "google workspace authorization is invalid" in normalized
+        or "google workspace is not connected" in normalized
+        or "connect the integration first" in normalized
+        or ("calendar" in normalized and "scope" in normalized)
+        or ("calendar" in normalized and "permission" in normalized)
+    )
+
+
+async def _ensure_google_workspace_calendar_ready_or_connect(
+    *,
+    db: AsyncSession,
+    request: Request | None,
+    current_user: dict[str, Any],
+    authorized_scope: BusinessScope | None,
+    invocation: "CapabilityInvocation | None",
+    business_profile_id: UUID,
+    owner_user_id: UUID,
+) -> dict[str, Any] | None:
+    if request is None or invocation is None:
+        return None
+    row = await get_google_workspace_config(
+        db,
+        business_profile_id=business_profile_id,
+        owner_user_id=owner_user_id,
+    )
+    status = google_workspace_status_payload(row)
+    if bool(status.get("ready")):
+        return None
+    return await _handle_connect_integration(
+        db=db,
+        args={"provider": "google_workspace"},
+        current_user=current_user,
+        request=request,
+        authorized_scope=authorized_scope,
+        invocation=invocation,
+    )
+
+
 async def _handle_send_via_email(
     *,
     db: AsyncSession,
@@ -8025,6 +8113,10 @@ async def _handle_send_via_email(
 
     # Resolve sender / provider
     provider = "auto"
+    legacy_gmail_connected = False
+    google_workspace_row: EngineeringIntegrationConfig | None = None
+    google_workspace_status: dict[str, Any] | None = None
+    google_workspace_connected = False
     if sender_identity == "gmail":
         try:
             from app.api.v1.tool_mail import _mailcli_get, _normalize_mail_status
@@ -8032,16 +8124,33 @@ async def _handle_send_via_email(
                 "/internal/oauth/gmail/status",
                 params={"business_profile_id": bp_id, "user_id": user_id, "ownership_scope": "user"},
             )
-            if _normalize_mail_status(gmail_status.get("status")) == "connected":
+            legacy_gmail_connected = _normalize_mail_status(gmail_status.get("status")) == "connected"
+            if legacy_gmail_connected:
                 provider = "gmail"
             else:
                 provider = "auto"
         except Exception:
             provider = "auto"
+        try:
+            google_workspace_row = await get_google_workspace_config(
+                db,
+                business_profile_id=tenant_scope.business_profile_id,
+                owner_user_id=UUID(user_id),
+            )
+            if inspect.isawaitable(google_workspace_row):
+                google_workspace_row = await google_workspace_row
+            if google_workspace_row is not None and not isinstance(getattr(google_workspace_row, "config", None), dict):
+                google_workspace_row = None
+            google_workspace_status = google_workspace_status_payload(google_workspace_row)
+            google_workspace_connected = bool(google_workspace_status.get("connected")) if isinstance(google_workspace_status, dict) else False
+        except Exception:
+            google_workspace_row = None
+            google_workspace_status = {"connected": False}
+            google_workspace_connected = False
 
-    # Send via mailcli
-    try:
+    async def _send_via_mail_transport(selected_provider: str) -> None:
         from app.api.v1.tool_mail import _mailcli_post
+
         await _mailcli_post(
             "/internal/mail/send",
             json_body={
@@ -8054,20 +8163,107 @@ async def _handle_send_via_email(
                 "subject": subject,
                 "text": text_body,
                 "html": wrapped_html,
-                "provider": provider,
+                "provider": selected_provider,
                 "attachments": attachments if attachments else None,
             },
         )
+
+    async def _send_via_google_workspace() -> dict[str, Any]:
+        inv_id = str(invocation.id) if invocation else ""
+        try:
+            send_result = await send_google_email(
+                db,
+                business_profile_id=tenant_scope.business_profile_id,
+                owner_user_id=UUID(user_id),
+                to_email=to_list[0],
+                cc=cc_list,
+                bcc=bcc_list,
+                subject=subject,
+                text_body=text_body,
+                html_body=wrapped_html,
+                attachments=attachments,
+            )
+        except GoogleWorkspaceError as exc:
+            error_text = str(exc.message or exc).strip()
+            missing_send_scope = False
+            if google_workspace_row is not None:
+                missing_send_scope = "https://www.googleapis.com/auth/gmail.send" in google_missing_scopes(google_workspace_row)
+            needs_reconnect = missing_send_scope or _google_workspace_send_requires_reauth(error_text)
+            return {
+                "success": False,
+                "error": (
+                    "Connected Google Workspace needs reauthorization with Gmail send permission. Reconnect Google Workspace in Integrations and try again."
+                    if needs_reconnect
+                    else error_text or "Failed to send email via Google Workspace."
+                ),
+                "cards": [{
+                    "invocationId": inv_id,
+                    "cardId": f"email-error:{inv_id or 'google-workspace'}",
+                    "type": "sync_status",
+                    "status": "failed",
+                    "title": "Email not sent — reconnect Google Workspace" if needs_reconnect else "Email failed",
+                    "subtitle": (
+                        "Reconnect Google Workspace in Settings > Integrations to grant Gmail send access"
+                        if needs_reconnect
+                        else (error_text[:80] if error_text else "Google Workspace send failed")
+                    ),
+                    "payload": {
+                        "error": error_text,
+                        "needsGoogleWorkspaceReconnect": needs_reconnect,
+                    },
+                }],
+            }
+        return {
+            "success": True,
+            "data": {
+                "provider": "google_workspace",
+                "to": to_list[0],
+                "cc": cc_list,
+                "bcc": bcc_list,
+                "subject": subject,
+                "has_attachment": bool(attachments),
+                "message_id": send_result.get("id"),
+                "thread_id": send_result.get("threadId"),
+            },
+            "cards": [{
+                "invocationId": inv_id,
+                "cardId": f"email-sent:{inv_id or 'google-workspace'}",
+                "type": "sync_status",
+                "status": "complete",
+                "title": "Email sent",
+                "subtitle": f"Sent to {to_list[0]} via Google Workspace",
+                "payload": {
+                    "provider": "google_workspace",
+                    "to": to_list[0],
+                    "subject": subject,
+                    "message_id": send_result.get("id"),
+                    "thread_id": send_result.get("threadId"),
+                },
+            }],
+        }
+
+    # Send via mailcli
+    try:
+        if sender_identity == "gmail" and not legacy_gmail_connected and google_workspace_connected:
+            return await _send_via_google_workspace()
+
+        await _send_via_mail_transport(provider)
     except Exception as exc:
         logger.error("send_via_email mailcli call failed: %s", exc)
         error_str = str(exc)[:200]
         inv_id = str(invocation.id) if invocation else ""
         is_no_provider = "no connected mail provider" in error_str.lower() or "404" in error_str
         is_scope_error = _mail_send_requires_reauth(error_str)
+        if sender_identity == "gmail" and google_workspace_connected:
+            google_fallback = await _send_via_google_workspace()
+            if google_fallback.get("success"):
+                return google_fallback
+            if not is_scope_error and not is_no_provider:
+                return google_fallback
         return {
             "success": False,
             "error": (
-                "No connected email provider. Connect Gmail in Integrations to send emails."
+                "No connected email provider. Connect Gmail or Google Workspace in Integrations to send emails."
                 if is_no_provider
                 else "Connected Gmail needs reauthorization with send permission. Reconnect Gmail in Integrations and try again."
                 if is_scope_error
@@ -8086,7 +8282,7 @@ async def _handle_send_via_email(
                     else "Email failed"
                 ),
                 "subtitle": (
-                    "Connect Gmail in Settings > Integrations to enable email sending"
+                    "Connect Gmail or Google Workspace in Settings > Integrations to enable email sending"
                     if is_no_provider
                     else "Reconnect Gmail in Settings > Integrations to grant send permission"
                     if is_scope_error

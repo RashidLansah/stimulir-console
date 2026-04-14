@@ -26,7 +26,7 @@ function makeTask(overrides: Partial<Task> = {}): Task {
   };
 }
 
-function renderChatBar(inputTask?: Task | null) {
+function renderChatBar(inputTask?: Task | null, opsDomain: 'finance' | 'engineering' | 'growth' = 'finance') {
   const task = inputTask ?? makeTask();
   const onApprove = vi.fn();
   const onReject = vi.fn();
@@ -38,7 +38,7 @@ function renderChatBar(inputTask?: Task | null) {
   render(
     <ToastProvider>
       <TaskValidationChatBar
-        opsDomain="finance"
+        opsDomain={opsDomain}
         viewMode="swipe"
         currentTask={task}
         selectedTask={task}
@@ -60,6 +60,15 @@ function renderChatBar(inputTask?: Task | null) {
       />
     </ToastProvider>
   );
+
+  return {
+    onApprove,
+    onReject,
+    onSkip,
+    onContext,
+    onAsk,
+    onError,
+  };
 }
 
 describe('TaskValidationChatBar tools drawer', () => {
@@ -101,5 +110,33 @@ describe('TaskValidationChatBar tools drawer', () => {
     fireEvent.keyDown(input, { key: 'Enter' });
 
     expect(input.value).toBe('@notion ');
+  });
+
+  it('treats natural-language growth prompts as ask instead of skip', () => {
+    const { onAsk, onSkip } = renderChatBar(
+      makeTask({
+        type: 'growth_task',
+        extractedData: {
+          growth_entity_type: 'lead',
+          growth_entity_id: 'lead-1',
+        },
+      }),
+      'growth'
+    );
+
+    const input = screen.getByPlaceholderText(
+      'Ask about active task, or type approve/reject/skip/context...'
+    ) as HTMLTextAreaElement;
+
+    fireEvent.change(input, { target: { value: 'What are the next steps for this lead?' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+
+    expect(onSkip).not.toHaveBeenCalled();
+    expect(onAsk).toHaveBeenCalledTimes(1);
+    expect(onAsk).toHaveBeenCalledWith(
+      expect.stringContaining('Active swipe task:'),
+      'What are the next steps for this lead?',
+      'task-1'
+    );
   });
 });
