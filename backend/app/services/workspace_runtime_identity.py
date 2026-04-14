@@ -259,6 +259,8 @@ def resolve_workspace_root(context: Dict[str, Any] | None = None) -> Path:
 def build_workspace_runtime_identity_block(
     *,
     context: Dict[str, Any] | None = None,
+    task_descriptor: str = "engineering repo/code task",
+    extra_rules: Optional[Iterable[str]] = None,
 ) -> str:
     workspace_root = resolve_workspace_root(context)
     repo_root = workspace_root
@@ -279,20 +281,26 @@ def build_workspace_runtime_identity_block(
 
     scan_lines = _format_scan_lines(skill_paths)
 
-    return (
-        "<workspace_runtime_identity>\n"
-        "You are operating in workspace mode for an engineering repo/code task.\n"
-        "- Treat this as a repository, filesystem, debugging, or implementation request; do NOT answer as an engineering overview bot.\n"
-        f"- Workspace root: `{repo_root}`\n"
-        f"{scan_lines}"
-        "- Use the available coding/runtime tools exposed by the workspace runtime.\n"
-        "- Use connected MCP/apps/integrations when they are surfaced to the runtime; do not invent tools that are not exposed.\n"
-        f"{chat_history_line}"
-        "- If the runtime exposes delegation/session tools such as `sessions_spawn`, use them for bounded side investigations; otherwise continue in the current session.\n"
-        "- Ground answers in concrete files, code paths, commands, diffs, and verification steps.\n"
-        "- Do not pivot to GitHub/Linear ops summaries unless the user explicitly asks for them.\n"
-        "</workspace_runtime_identity>"
-    )
+    lines = [
+        "<workspace_runtime_identity>",
+        f"You are operating in workspace mode for a {task_descriptor}.",
+        f"- Workspace root: `{repo_root}`",
+        scan_lines.rstrip("\n"),
+        "- Use the available coding/runtime tools exposed by the workspace runtime.",
+        "- Prefer programmatic tool execution, file inspection, and command-driven verification when those tools can answer the request more reliably or keep intermediate state out of chat context.",
+        "- Work the task through to a concrete result when the runtime makes that possible; do not stop at generic advice if execution, analysis, or verification is feasible.",
+        "- Use connected MCP/apps/integrations when they are surfaced to the runtime; do not invent tools that are not exposed.",
+        chat_history_line.rstrip("\n"),
+        "- If the runtime exposes delegation/session tools such as `sessions_spawn`, use them for bounded side investigations; otherwise continue in the current session.",
+        "- Ground answers in concrete files, code paths, commands, diffs, and verification steps.",
+    ]
+    for rule in extra_rules or ():
+        text = str(rule or "").strip()
+        if not text:
+            continue
+        lines.append(text if text.startswith("-") else f"- {text}")
+    lines.append("</workspace_runtime_identity>")
+    return "\n".join(lines)
 
 
 def _format_scan_lines(skill_paths: Iterable[str]) -> str:

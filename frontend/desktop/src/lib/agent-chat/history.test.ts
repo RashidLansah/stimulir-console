@@ -4,6 +4,8 @@ import {
   getAllowedChatDomains,
   getHistoryTagClass,
   getHistoryTags,
+  getLatestScopedLocalChatHistorySession,
+  getLocalChatHistorySession,
   getLocalChatHistorySessions,
   getScopedLocalChatHistorySessions,
 } from './history';
@@ -209,6 +211,112 @@ describe('chat history helpers', () => {
 
     expect(sessions).toHaveLength(1);
     expect(sessions[0].id).toBe('matching');
+  });
+
+  it('returns the latest scoped session using business profile and platform model mode', () => {
+    localStorage.setItem(
+      'stimulir_chat_sessions',
+      JSON.stringify([
+        {
+          id: 'older-match',
+          mode: 'chat',
+          title: 'Older matching session',
+          createdAt: '2026-01-01',
+          updatedAt: '2026-02-03',
+          messageCount: 3,
+          metadata: {
+            domain: 'finance_ops',
+            topicId: 'workspace:finance_ops:profile-1:2026-03',
+            monthKey: '2026-03',
+            businessProfileId: 'profile-1',
+            scopeKey: 'workspace:finance_ops:profile-1:2026-03',
+            platformModelMode: 'llm_direct',
+          },
+        },
+        {
+          id: 'latest-match',
+          mode: 'chat',
+          title: 'Latest matching session',
+          createdAt: '2026-01-01',
+          updatedAt: '2026-02-05',
+          messageCount: 5,
+          metadata: {
+            domain: 'finance_ops',
+            topicId: 'workspace:finance_ops:profile-1:2026-03',
+            monthKey: '2026-03',
+            businessProfileId: 'profile-1',
+            scopeKey: 'workspace:finance_ops:profile-1:2026-03',
+            platformModelMode: 'llm_direct',
+          },
+        },
+        {
+          id: 'wrong-profile',
+          mode: 'chat',
+          title: 'Wrong profile',
+          createdAt: '2026-01-01',
+          updatedAt: '2026-02-06',
+          messageCount: 4,
+          metadata: {
+            domain: 'finance_ops',
+            topicId: 'workspace:finance_ops:profile-1:2026-03',
+            monthKey: '2026-03',
+            businessProfileId: 'profile-2',
+            scopeKey: 'workspace:finance_ops:profile-2:2026-03',
+            platformModelMode: 'llm_direct',
+          },
+        },
+        {
+          id: 'wrong-mode',
+          mode: 'chat',
+          title: 'Wrong model mode',
+          createdAt: '2026-01-01',
+          updatedAt: '2026-02-07',
+          messageCount: 2,
+          metadata: {
+            domain: 'finance_ops',
+            topicId: 'workspace:finance_ops:profile-1:2026-03',
+            monthKey: '2026-03',
+            businessProfileId: 'profile-1',
+            scopeKey: 'workspace:finance_ops:profile-1:2026-03',
+            platformModelMode: 'd2l_chain',
+          },
+        },
+      ])
+    );
+
+    const latest = getLatestScopedLocalChatHistorySession({
+      domain: 'finance_ops',
+      topicId: 'workspace:finance_ops:profile-1:2026-03',
+      monthKey: '2026-03',
+      businessProfileId: 'profile-1',
+      platformModelMode: 'llm_direct',
+      scopeKey: 'workspace:finance_ops:profile-1:2026-03',
+    });
+
+    expect(latest?.id).toBe('latest-match');
+  });
+
+  it('finds a specific local session by id', () => {
+    localStorage.setItem(
+      'stimulir_chat_sessions',
+      JSON.stringify([
+        {
+          id: 'session-1',
+          mode: 'chat',
+          title: 'Session 1',
+          createdAt: '2026-01-01',
+          updatedAt: '2026-02-04',
+          messageCount: 4,
+          metadata: {
+            domain: 'finance_ops',
+            businessProfileId: 'profile-1',
+          },
+        },
+      ])
+    );
+
+    expect(getLocalChatHistorySession('session-1')?.metadata?.businessProfileId).toBe('profile-1');
+    expect(getLocalChatHistorySession('missing')).toBeNull();
   });
 
   it('builds readable tags from metadata', () => {

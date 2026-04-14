@@ -40,6 +40,7 @@ from app.core.tenant_scope import pop_growth_scope, push_growth_scope
 from app.core.database import get_async_session, get_db
 from app.services.persona_router import PersonaSelection, select_persona
 from app.services.business_provider_context import augment_business_provider_prompt_context
+from app.services.direct_calendar_invites import maybe_handle_direct_google_calendar_invite
 from app.services.growth_prompt_context import augment_growth_prompt_context as _augment_growth_prompt_context
 from app.services.chat_capability_manifest import build_capability_scope
 from app.services.prompt_assembly import assemble_prompt, render_xml_evidence_sections
@@ -70,6 +71,7 @@ from app.services.response_quality_gate import (
     QualityGateError,
     enforce_quality,
 )
+from app.services.workspace_runtime_identity import build_workspace_runtime_identity_block
 from app.services.workspace_tool_runtime_orchestrator import workspace_tool_runtime_orchestrator
 from app.services.context_studio_run_store import persist_context_studio_stream
 from app.services.credit_meter import (
@@ -8896,6 +8898,7 @@ async def get_context_studio_system_prompt(
     """Build Growth system prompt from modular blocks with mode-specific addendum."""
 
     ctx = context or {}
+    workspace_mode = str(ctx.get("chat_mode") or ctx.get("chatMode") or "").strip().lower() == "workspace"
     require_artifact = _growth_artifact_required(ctx, user_prompt)
     preferred_artifact_type = _growth_preferred_artifact_type(ctx, user_prompt)
     visualization_required = bool(ctx.get("visualization_required")) or (
@@ -8911,7 +8914,6 @@ async def get_context_studio_system_prompt(
 
     variables = {
         "tool_tags": tool_tags_line,
-        "workspace_domain": "growth",
         "require_artifact": str(require_artifact),
         "preferred_artifact_type": preferred_artifact_type,
         "visualization_required": str(visualization_required),
@@ -8922,18 +8924,27 @@ async def get_context_studio_system_prompt(
         "persona_selection_reason": persona_selection.selection_reason,
         **behavioral_vars,
         "quality_requirements": (
-            "Convey your verdict, consequence, confidence basis, and next move naturally in prose. "
+            "Answer as a runtime-backed growth analyst: ground the response in executed searches, inspected data, transformations, and verification. "
+            "Reject template language and chat/artifact duplication. "
+            "Use readable markdown structure for substantive responses."
+            if workspace_mode
+            else "Convey your verdict, consequence, confidence basis, and next move naturally in prose. "
             "Reject template language and chat/artifact duplication. "
             "Use readable markdown structure for substantive responses."
         ),
         "artifact_policy": (
             "Artifact only when explicitly requested or required by growth operation context. "
+            "Default to normal technical chat for runtime-backed growth turns."
+            if workspace_mode
+            else "Artifact only when explicitly requested or required by growth operation context. "
             "Chat gives interpretation/recommendation; artifact is reusable deliverable."
         ),
         **calibration_vars,
+        "workspace_domain": "growth_workspace" if workspace_mode else "growth",
     }
     runtime_context = {
         "domain": "growth",
+        "chat_mode": "workspace" if workspace_mode else "ops",
         "operation_type": str(ctx.get("operation_type") or ctx.get("operationType") or ""),
         "surface_mode": behavioral_vars["surface_mode"],
         "workflow_state": behavioral_vars["workflow_state"],
@@ -9045,12 +9056,37 @@ async def get_context_studio_system_prompt(
             snapshot_status_value=live_business_provider_snapshot_status or None,
         )
     )
+    trailing_parts = [_build_growth_orchestrator_contract(user_prompt=user_prompt, context=ctx)]
+    if workspace_mode:
+        trailing_parts.extend(
+            [
+                build_workspace_runtime_identity_block(
+                    context=ctx,
+                    task_descriptor="growth runtime-backed analysis or research task",
+                    extra_rules=(
+                        "Treat this as an execution-backed growth task; use the runtime to search, transform, model, compare, or validate instead of stopping at narrative recommendations.",
+                        "When the operator attached Developer Worker, assume the runtime is the preferred lane for this turn unless a concrete blocker prevents it.",
+                    ),
+                ),
+                "\n".join(
+                    [
+                        "<growth_workspace_runtime_contract>",
+                        "A Developer Worker or workspace runtime lane is active for this growth turn.",
+                        "- Use the code runtime to inspect datasets, run searches, transform lead/signal evidence, script comparisons, or validate forecasts when that is the shortest reliable path.",
+                        "- Prefer programmatic tool execution inside the runtime when intermediate search results, tables, or calculations would otherwise bloat the chat context.",
+                        "- Complete the task end-to-end when feasible: gather evidence, run the analysis or transformation, verify the result, and then report the distilled outcome.",
+                        "- Do not stay in direct-lane narration when the runtime can produce the requested analysis, model, shortlist, or export-ready output.",
+                        "</growth_workspace_runtime_contract>",
+                    ]
+                ),
+            ]
+        )
     if not addendum:
         return append_evidence_to_prompt(
             base,
             evidence_sections,
             augmentation=augmentation,
-            trailing=_build_growth_orchestrator_contract(user_prompt=user_prompt, context=ctx),
+            trailing="\n\n".join(trailing_parts),
         )
     return append_evidence_to_prompt(
         base,
@@ -9059,7 +9095,7 @@ async def get_context_studio_system_prompt(
         trailing="\n\n".join(
             part
             for part in [
-                _build_growth_orchestrator_contract(user_prompt=user_prompt, context=ctx),
+                *trailing_parts,
                 addendum,
             ]
             if str(part or "").strip()
@@ -9647,6 +9683,17 @@ async def chat_completion_stream(
         business_profile_id=scope.business_profile_id,
         context=billing_context,
     )
+    direct_calendar_stream = await maybe_handle_direct_google_calendar_invite(
+        db=db,
+        http_request=http_request,
+        current_user=current_user,
+        scope=scope,
+        context=billing_context,
+        user_prompt=last_user_message,
+        ops_domain="growth_ops",
+    )
+    if direct_calendar_stream is not None:
+        return direct_calendar_stream
     logger.info(f"User message (stream): {last_user_message[:100]}...")
     persona_selection = select_persona(
         "growth",
@@ -9720,11 +9767,16 @@ async def chat_completion_stream(
     # ── Skill matching and injection ──────────────────────────────────
     _active_skill_meta: Optional[dict] = None
     try:
-        from app.services.skill_loader import match_and_format_skill
+        from app.services.skill_loader import match_and_format_skill, restore_skill_from_context
         _skill_block, _active_skill_meta = await match_and_format_skill(
             user_message=last_user_message,
             domain="growth_ops",
         )
+        if not _skill_block:
+            _skill_block, _active_skill_meta = restore_skill_from_context(
+                request.context,
+                domain="growth_ops",
+            )
         if _skill_block:
             chat_system_prompt = f"{chat_system_prompt}\n\n{_skill_block}"
             if _active_skill_meta and str(_active_skill_meta.get("output_format") or "").strip() == "tool_intents":

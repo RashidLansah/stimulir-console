@@ -76,4 +76,30 @@ describe('transcript-parts', () => {
       },
     ]);
   });
+
+  it('restores inline artifact markup from persisted metadata when raw content is missing it', () => {
+    const hydrated = hydrateMessageTranscript(
+      makeMessage({
+        content: 'I generated the export for you.',
+        metadata: {
+          artifacts: [
+            {
+              identifier: 'month-close-report',
+              title: 'Acme Corporation - March 2026 Month-End Close Report',
+              type: 'text/markdown',
+              content: '# Month-End Close Status -- March 2026',
+            },
+          ],
+        },
+      }),
+    );
+
+    expect(hydrated.content).toContain('<antArtifact');
+    expect(hydrated.content).toContain('Acme Corporation - March 2026 Month-End Close Report');
+    expect(hydrated.contentParts).toContainEqual({
+      type: 'text',
+      text: 'I generated the export for you.',
+      streaming: false,
+    });
+  });
 });

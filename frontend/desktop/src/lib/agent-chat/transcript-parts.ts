@@ -11,6 +11,48 @@ function sanitizeContentText(value: string | undefined): string {
   return stripArtifactMarkupFromText(String(value || ''));
 }
 
+function escapeArtifactAttribute(value: string): string {
+  return String(value || '')
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function serializeArtifactBlock(artifact: Record<string, unknown>): string | null {
+  const identifier = String(artifact.identifier || artifact.id || '').trim() || 'generated-artifact';
+  const title = String(artifact.title || '').trim() || 'Generated artifact';
+  const type = String(artifact.type || '').trim() || 'text/markdown';
+  const content = String(artifact.content || '');
+  if (!content.trim() && !title.trim()) return null;
+  return `<antArtifact identifier="${escapeArtifactAttribute(identifier)}" type="${escapeArtifactAttribute(type)}" title="${escapeArtifactAttribute(title)}">\n${content}\n</antArtifact>`;
+}
+
+function restoreArtifactMarkupFromMetadata(message: ChatMessage): string {
+  const rawContent = String(message.content || '');
+  if (/<antArtifact\b/i.test(rawContent)) {
+    return rawContent;
+  }
+
+  const metadata = message.metadata;
+  const rawArtifacts = Array.isArray(metadata?.artifacts) ? metadata.artifacts : [];
+  if (rawArtifacts.length === 0) {
+    return rawContent;
+  }
+
+  const blocks = rawArtifacts
+    .filter((artifact): artifact is Record<string, unknown> => Boolean(artifact && typeof artifact === 'object'))
+    .map((artifact) => serializeArtifactBlock(artifact))
+    .filter((block): block is string => Boolean(block && block.trim()));
+
+  if (blocks.length === 0) {
+    return rawContent;
+  }
+
+  const trimmedContent = rawContent.trim();
+  return trimmedContent ? `${trimmedContent}\n\n${blocks.join('\n\n')}` : blocks.join('\n\n');
+}
+
 function cloneContentPart(part: ContentPart): ContentPart | null {
   switch (part.type) {
     case 'text': {
@@ -137,9 +179,10 @@ export function normalizeMessageContentParts(message: ChatMessage): ContentPart[
 }
 
 export function hydrateMessageTranscript(message: ChatMessage): ChatMessage {
-  const sanitizedContent = String(message.content || '') === 'undefined' || String(message.content || '') === 'null'
+  const restoredContent = restoreArtifactMarkupFromMetadata(message);
+  const sanitizedContent = String(restoredContent || '') === 'undefined' || String(restoredContent || '') === 'null'
     ? ''
-    : String(message.content || '');
+    : String(restoredContent || '');
   const sanitizedMessage: ChatMessage = {
     ...message,
     content: sanitizedContent,

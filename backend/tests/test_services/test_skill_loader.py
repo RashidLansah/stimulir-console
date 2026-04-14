@@ -1,4 +1,7 @@
-from app.services.skill_loader import SkillDefinition, get_skill_context_block
+from app.services import skill_loader
+import pytest
+
+from app.services.skill_loader import SkillDefinition, get_skill_context_block, match_and_format_skill, restore_skill_from_context
 
 
 def test_get_skill_context_block_degrades_inline_widget_for_slack():
@@ -23,3 +26,78 @@ def test_get_skill_context_block_degrades_inline_widget_for_slack():
     assert "Do NOT output HTML" in block
     assert "<div" not in block
     assert "sendPrompt(" not in block
+
+
+def test_restore_skill_from_context_rehydrates_known_skill(monkeypatch):
+    skill = SkillDefinition(
+        schema={
+            "id": "finance_close_tracker",
+            "name": "Finance Close Tracker",
+            "domain": "finance_ops",
+            "version": "1.4.0",
+            "output_format": "inline_widget",
+            "inline": True,
+        },
+        skill_md="# Finance Close Tracker\n\nUse the close widget.",
+    )
+    monkeypatch.setattr(skill_loader, "get_skill_definition", lambda skill_id: skill if skill_id == "finance_close_tracker" else None)
+
+    block, metadata = restore_skill_from_context(
+        {"_active_skill": {"skill_id": "finance_close_tracker"}},
+        domain="finance_ops",
+    )
+
+    assert 'active_skill id="finance_close_tracker"' in (block or "")
+    assert metadata == {
+      "skill_id": "finance_close_tracker",
+      "skill_name": "Finance Close Tracker",
+      "skill_version": "1.4.0",
+      "output_format": "inline_widget",
+      "inline": True,
+      "widget_type": "",
+    }
+
+
+def test_restore_skill_from_context_ignores_domain_mismatch(monkeypatch):
+    skill = SkillDefinition(
+        schema={
+            "id": "finance_close_tracker",
+            "name": "Finance Close Tracker",
+            "domain": "finance_ops",
+        },
+        skill_md="# Finance Close Tracker",
+    )
+    monkeypatch.setattr(skill_loader, "get_skill_definition", lambda skill_id: skill if skill_id == "finance_close_tracker" else None)
+
+    block, metadata = restore_skill_from_context(
+        {"_active_skill": {"skill_id": "finance_close_tracker"}},
+        domain="engineering_ops",
+    )
+
+    assert block is None
+    assert metadata is None
+
+
+@pytest.mark.asyncio
+async def test_match_and_format_skill_skips_schedule_skill_for_calendar_invite_language():
+    block, metadata = await match_and_format_skill(
+        "Can you schedule a meeting with lansah@stimulir.com at 5pm",
+        domain="finance_ops",
+        runtime_context=None,
+    )
+
+    assert block is None
+    assert metadata is None
+
+
+@pytest.mark.asyncio
+async def test_match_and_format_skill_still_matches_schedule_for_recurring_requests():
+    block, metadata = await match_and_format_skill(
+        "Schedule this chase every month on the 1st",
+        domain="finance_ops",
+        runtime_context=None,
+    )
+
+    assert metadata is not None
+    assert metadata["skill_id"] == "schedule"
+    assert 'active_skill id="schedule"' in (block or "")

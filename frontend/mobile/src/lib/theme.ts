@@ -19,6 +19,7 @@ export const colors = {
   primary: '#c79e7a',
   primaryForeground: '#ffffff',
   accent: '#f6f2ee',
+  adapterAccent: '#ffb700',
 
   // Task action tones
   success: '#008236',

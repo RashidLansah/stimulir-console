@@ -90,6 +90,19 @@ _cache_loaded = False
 # Updated periodically by the skill_evolution_worker
 _skill_utility_scores: dict[str, float] = {}
 
+_CALENDAR_INVITE_EMAIL_RE = re.compile(r"\b[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}\b", re.IGNORECASE)
+_CALENDAR_INVITE_TIME_RE = re.compile(r"\b(?:at\s+)?\d{1,2}(?::\d{2})?\s?(?:am|pm)\b", re.IGNORECASE)
+_CALENDAR_INVITE_HINT_RE = re.compile(
+    r"\b(meeting|calendar|invite|event|book time|calendar invite)\b",
+    re.IGNORECASE,
+)
+_RECURRING_SCHEDULE_HINT_RE = re.compile(
+    r"(\[schedule\]|\b(recurring|repeat|every\s+(day|week|month|quarter|year|monday|tuesday|wednesday|thursday|friday|saturday|sunday|weekday|weekdays)|"
+    r"daily|weekly|monthly|quarterly|yearly|automate|automatically|cron|run automatically|run this again|"
+    r"schedule this|set up recurring|keep running)\b)",
+    re.IGNORECASE,
+)
+
 
 async def refresh_utility_scores() -> dict[str, float]:
     """Refresh skill utility scores from the database. Called by the evolution worker."""
@@ -140,6 +153,30 @@ def _load_all_skills() -> dict[str, SkillDefinition]:
 
     _cache_loaded = True
     return _skill_cache
+
+
+def _looks_like_calendar_invite_request(user_message: str) -> bool:
+    text = str(user_message or "").strip()
+    if not text:
+        return False
+
+    normalized = text.lower()
+    if "[schedule]" in normalized:
+        return False
+    if _RECURRING_SCHEDULE_HINT_RE.search(text):
+        return False
+    if not _CALENDAR_INVITE_HINT_RE.search(text):
+        return False
+
+    has_attendee = bool(_CALENDAR_INVITE_EMAIL_RE.search(text) or re.search(r"\bwith\s+\S+", text, re.IGNORECASE))
+    has_time = bool(_CALENDAR_INVITE_TIME_RE.search(text) or re.search(r"\b(today|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b", text, re.IGNORECASE))
+    return has_attendee or has_time
+
+
+def _skill_blocked_for_message(skill: SkillDefinition, user_message: str) -> bool:
+    if skill.id == "schedule" and _looks_like_calendar_invite_request(user_message):
+        return True
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -262,6 +299,8 @@ def _tfidf_match(
     for skill in skills.values():
         if skill.domain and domain and skill.domain != domain:
             continue
+        if _skill_blocked_for_message(skill, user_message):
+            continue
         vector = _tfidf_skill_vectors.get(skill.id)
         if not vector:
             continue
@@ -358,6 +397,8 @@ async def _semantic_match(
     for skill in skills.values():
         if skill.domain and domain and skill.domain != domain:
             continue
+        if _skill_blocked_for_message(skill, user_message):
+            continue
         skill_embedding = await _get_skill_embedding(skill)
         if not skill_embedding:
             continue
@@ -396,6 +437,8 @@ async def match_skill(
     best_score = 0.0
 
     for skill in skills.values():
+        if _skill_blocked_for_message(skill, user_message):
+            continue
         score = skill.matches_intent(user_message, domain)
         if score >= threshold:
             # Tiebreaker: utility_score from feedback loop (if available)
@@ -520,6 +563,54 @@ async def match_and_format_skill(
     """
     skill = await match_skill(user_message, domain, threshold)
     if not skill:
+        return None, None
+
+    context_block = get_skill_context_block(
+        skill,
+        runtime_context=runtime_context,
+        response_surface=response_surface,
+    )
+    metadata = {
+        "skill_id": skill.id,
+        "skill_name": skill.name,
+        "skill_version": skill.version,
+        "output_format": skill.output_format,
+        "inline": skill.inline,
+        "widget_type": skill.widget_type,
+    }
+    return context_block, metadata
+
+
+def restore_skill_from_context(
+    context: dict[str, Any] | None,
+    *,
+    domain: str = "",
+    runtime_context: dict[str, Any] | None = None,
+    response_surface: str | None = None,
+) -> tuple[Optional[str], Optional[dict[str, Any]]]:
+    """Rehydrate a previously-active skill from request context.
+
+    This is used for continuation turns where the current user prompt may be a
+    short follow-up like "continue" and skill matching would be too weak to
+    re-select the correct skill. The caller is still responsible for deciding
+    when it is appropriate to trust the carried-forward skill.
+    """
+    ctx = context if isinstance(context, dict) else {}
+    raw_meta = ctx.get("_active_skill") if isinstance(ctx.get("_active_skill"), dict) else {}
+    skill_id = str(
+        raw_meta.get("skill_id")
+        or raw_meta.get("id")
+        or ctx.get("skill_id")
+        or ctx.get("active_skill_id")
+        or ""
+    ).strip()
+    if not skill_id:
+        return None, None
+
+    skill = get_skill_definition(skill_id)
+    if not skill:
+        return None, None
+    if skill.domain and domain and skill.domain != domain:
         return None, None
 
     context_block = get_skill_context_block(

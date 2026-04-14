@@ -114,6 +114,7 @@ def render_capability_manifest(
         "Use only the scoped capabilities listed below. Do not invent unsupported actions or tools.",
         "For confirmation-required capabilities, propose the action and wait for confirmation before claiming it is done.",
         "If a capability supports inline cards, you may tell the user the app can continue with an inline card.",
+        "Treat Google Calendar meeting invites/events as calendar actions, not recurring schedules. Use schedule capabilities only for repeated automated prompt replays.",
     ]
     for row in rows:
         flags: list[str] = [str(row.get("kind") or "query")]

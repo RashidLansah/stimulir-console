@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 from datetime import datetime, timezone
+from html import escape as html_escape
 from typing import Any, Optional
 from urllib.parse import urlencode
 from uuid import UUID
@@ -13,6 +15,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
+from app.core.secrets_loader import preload_secrets_into_env
 from app.models.engineering_ops import EngineeringIntegrationConfig
 from app.services.grid_to_xlsx import _extract_columns, _extract_record_rows, _extract_sheet_rows
 from app.services.integration_crypto import decrypt_secret, encrypt_secret
@@ -20,6 +23,7 @@ from app.services.integration_crypto import decrypt_secret, encrypt_secret
 logger = logging.getLogger(__name__)
 
 GOOGLE_WORKSPACE_PROVIDER = "google_workspace"
+_google_oauth_secrets_retry_attempted = False
 
 GOOGLE_WORKSPACE_REQUIRED_SCOPES: tuple[str, ...] = (
     "https://www.googleapis.com/auth/gmail.readonly",
@@ -31,6 +35,33 @@ GOOGLE_WORKSPACE_REQUIRED_SCOPES: tuple[str, ...] = (
     "https://www.googleapis.com/auth/documents",
     "https://www.googleapis.com/auth/documents.readonly",
 )
+GOOGLE_WORKSPACE_DOC_EXPORT_SCOPES: tuple[str, ...] = (
+    "https://www.googleapis.com/auth/drive.file",
+)
+GOOGLE_SCOPE_IMPLICATIONS: dict[str, tuple[str, ...]] = {
+    "https://www.googleapis.com/auth/gmail.readonly": (
+        "https://mail.google.com/",
+    ),
+    "https://www.googleapis.com/auth/gmail.send": (
+        "https://mail.google.com/",
+    ),
+    "https://www.googleapis.com/auth/calendar.events": (
+        "https://www.googleapis.com/auth/calendar",
+    ),
+    "https://www.googleapis.com/auth/calendar.events.readonly": (
+        "https://www.googleapis.com/auth/calendar",
+        "https://www.googleapis.com/auth/calendar.events",
+    ),
+    "https://www.googleapis.com/auth/spreadsheets.readonly": (
+        "https://www.googleapis.com/auth/spreadsheets",
+    ),
+    "https://www.googleapis.com/auth/documents.readonly": (
+        "https://www.googleapis.com/auth/documents",
+    ),
+    "https://www.googleapis.com/auth/drive.file": (
+        "https://www.googleapis.com/auth/drive",
+    ),
+}
 
 
 class GoogleWorkspaceError(Exception):
@@ -41,19 +72,68 @@ class GoogleWorkspaceError(Exception):
 
 
 def google_oauth_client_id() -> str:
-    return str(settings.GOOGLE_OAUTH_CLIENT_ID or settings.GMAIL_CLIENT_ID or "").strip()
+    return _config_value("GOOGLE_OAUTH_CLIENT_ID", "GMAIL_CLIENT_ID")
 
 
 def google_oauth_client_secret() -> str:
-    return str(settings.GOOGLE_OAUTH_CLIENT_SECRET or settings.GMAIL_CLIENT_SECRET or "").strip()
+    return _config_value("GOOGLE_OAUTH_CLIENT_SECRET", "GMAIL_CLIENT_SECRET")
 
 
-def google_oauth_scopes() -> list[str]:
+def _config_value(*names: str) -> str:
+    value = _read_config_value(*names)
+    if value:
+        return value
+
+    _retry_google_oauth_secret_preload()
+    return _read_env_value(*names)
+
+
+def _read_config_value(*names: str) -> str:
+    for name in names:
+        value = getattr(settings, name, None)
+        if value:
+            return str(value).strip()
+    return ""
+
+
+def _read_env_value(*names: str) -> str:
+    for name in names:
+        env_value = os.getenv(name, "")
+        if env_value:
+            return str(env_value).strip()
+    return ""
+
+
+def _retry_google_oauth_secret_preload() -> None:
+    global _google_oauth_secrets_retry_attempted
+    if _google_oauth_secrets_retry_attempted:
+        return
+    use_aws_secrets_manager = bool(getattr(settings, "USE_AWS_SECRETS_MANAGER", False))
+    if not use_aws_secrets_manager:
+        use_aws_secrets_manager = os.getenv("USE_AWS_SECRETS_MANAGER", "").strip().lower() in {"1", "true", "yes", "on"}
+    if not use_aws_secrets_manager:
+        return
+    _google_oauth_secrets_retry_attempted = True
+    try:
+        preload_secrets_into_env()
+    except Exception:  # pragma: no cover - defensive retry path
+        logger.exception("Google Workspace secret preload retry failed")
+
+
+def google_capability_scopes() -> list[str]:
     raw = str(settings.GOOGLE_OAUTH_SCOPES or "").strip()
     if not raw:
         return list(GOOGLE_WORKSPACE_REQUIRED_SCOPES)
     parts = [part.strip() for part in re.split(r"[\s,]+", raw) if part.strip()]
     return parts or list(GOOGLE_WORKSPACE_REQUIRED_SCOPES)
+
+
+def google_oauth_scopes() -> list[str]:
+    parts = list(google_capability_scopes())
+    for scope in GOOGLE_WORKSPACE_DOC_EXPORT_SCOPES:
+        if scope not in parts:
+            parts.append(scope)
+    return parts
 
 
 def google_redirect_uri() -> str:
@@ -190,8 +270,8 @@ async def get_or_create_google_workspace_config(
 def granted_google_scopes(row: EngineeringIntegrationConfig | None) -> list[str]:
     if row is None:
         return []
-    config = row.config if isinstance(row.config, dict) else {}
-    oauth = config.get("oauth") if isinstance(config.get("oauth"), dict) else {}
+    config = dict(row.config) if isinstance(row.config, dict) else {}
+    oauth = dict(config.get("oauth")) if isinstance(config.get("oauth"), dict) else {}
     raw_scope = oauth.get("scope")
     if isinstance(raw_scope, list):
         return [str(item).strip() for item in raw_scope if str(item).strip()]
@@ -200,31 +280,61 @@ def granted_google_scopes(row: EngineeringIntegrationConfig | None) -> list[str]
     return []
 
 
+def google_scope_metadata_available(row: EngineeringIntegrationConfig | None) -> bool:
+    if row is None:
+        return False
+    config = row.config if isinstance(getattr(row, "config", None), dict) else {}
+    oauth = config.get("oauth") if isinstance(config.get("oauth"), dict) else {}
+    if granted_google_scopes(row):
+        return True
+    for key in ("connected_email", "connected_at", "history_id", "token_type"):
+        if str(oauth.get(key) or "").strip():
+            return True
+    return False
+
+
 def google_connected_email(row: EngineeringIntegrationConfig | None) -> str | None:
     if row is None:
         return None
-    config = row.config if isinstance(row.config, dict) else {}
-    oauth = config.get("oauth") if isinstance(config.get("oauth"), dict) else {}
+    config = dict(row.config) if isinstance(row.config, dict) else {}
+    oauth = dict(config.get("oauth")) if isinstance(config.get("oauth"), dict) else {}
     value = str(oauth.get("connected_email") or "").strip()
     return value or None
 
 
 def google_missing_scopes(row: EngineeringIntegrationConfig | None) -> list[str]:
     granted = set(granted_google_scopes(row))
-    return [scope for scope in google_oauth_scopes() if scope not in granted]
+    return [scope for scope in google_capability_scopes() if not _google_scope_satisfied(granted, scope)]
+
+
+def google_missing_doc_export_scopes(row: EngineeringIntegrationConfig | None) -> list[str]:
+    granted = set(granted_google_scopes(row))
+    return [scope for scope in GOOGLE_WORKSPACE_DOC_EXPORT_SCOPES if not _google_scope_satisfied(granted, scope)]
 
 
 def google_workspace_status_payload(row: EngineeringIntegrationConfig | None) -> dict[str, Any]:
     config = row.config if isinstance(getattr(row, "config", None), dict) else {}
     oauth = config.get("oauth") if isinstance(config.get("oauth"), dict) else {}
     connected = bool(row and row.enabled and row.token_encrypted)
+    scope_metadata_available = google_scope_metadata_available(row)
+    missing_scopes = google_missing_scopes(row) if scope_metadata_available else []
+    docs_export_missing_scopes = google_missing_doc_export_scopes(row) if scope_metadata_available else []
+    ready = connected and scope_metadata_available and not missing_scopes
+    docs_export_ready = ready and not docs_export_missing_scopes
+    status = "ready" if ready else ("needs_reconnect" if connected and (missing_scopes or not scope_metadata_available) else "not_connected")
     return {
         "connected": connected,
+        "ready": ready,
+        "docs_export_ready": docs_export_ready,
+        "status": status,
         "enabled": bool(getattr(row, "enabled", False)) if row else False,
         "has_refresh_token": bool(getattr(row, "token_encrypted", None)),
+        "connection_scope": "user",
         "connected_email": google_connected_email(row),
+        "scope_metadata_available": scope_metadata_available,
         "scopes": granted_google_scopes(row),
-        "missing_scopes": google_missing_scopes(row),
+        "missing_scopes": missing_scopes,
+        "docs_export_missing_scopes": docs_export_missing_scopes,
         "connected_at": oauth.get("connected_at"),
         "provider": GOOGLE_WORKSPACE_PROVIDER,
     }
@@ -255,8 +365,8 @@ async def store_google_workspace_oauth(
     row.enabled = True
     row.auth_type = "oauth"
     row.token_encrypted = encrypt_secret(refresh_token).value
-    config = row.config if isinstance(row.config, dict) else {}
-    oauth = config.get("oauth") if isinstance(config.get("oauth"), dict) else {}
+    config = dict(row.config) if isinstance(row.config, dict) else {}
+    oauth = dict(config.get("oauth")) if isinstance(config.get("oauth"), dict) else {}
     oauth.update(
         {
             "provider": GOOGLE_WORKSPACE_PROVIDER,
@@ -299,6 +409,12 @@ async def ensure_google_workspace_access_token(
             "Google Workspace authorization could not be refreshed. Reconnect the integration and try again.",
             status_code=409,
         )
+    row = await backfill_google_workspace_oauth_metadata(
+        db,
+        row=row,
+        access_token=access_token,
+        token_payload=token_payload,
+    )
     return access_token, row
 
 
@@ -311,6 +427,84 @@ async def fetch_gmail_profile_from_access_token(access_token: str) -> dict[str, 
         access_token=access_token,
     )
     return response
+
+
+async def fetch_google_access_token_scopes(access_token: str) -> list[str]:
+    if not access_token:
+        return []
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            response = await client.get(
+                "https://www.googleapis.com/oauth2/v3/tokeninfo",
+                params={"access_token": access_token},
+                headers={"Accept": "application/json"},
+            )
+    except Exception:
+        logger.exception("Failed to fetch Google tokeninfo for scope backfill")
+        return []
+    if response.status_code >= 400:
+        logger.warning("Google tokeninfo scope backfill failed status=%s body=%s", response.status_code, response.text[:300])
+        return []
+    payload = response.json() if response.content else {}
+    raw_scope = str(payload.get("scope") or "").strip() if isinstance(payload, dict) else ""
+    return [scope.strip() for scope in re.split(r"[\s,]+", raw_scope) if scope.strip()]
+
+
+async def backfill_google_workspace_oauth_metadata(
+    db: AsyncSession,
+    *,
+    row: EngineeringIntegrationConfig,
+    access_token: str,
+    token_payload: dict[str, Any] | None = None,
+) -> EngineeringIntegrationConfig:
+    config = dict(row.config) if isinstance(row.config, dict) else {}
+    oauth = dict(config.get("oauth")) if isinstance(config.get("oauth"), dict) else {}
+    has_scopes = bool(granted_google_scopes(row))
+    has_email = bool(str(oauth.get("connected_email") or "").strip())
+    needs_metadata = not has_scopes or not has_email
+    if not needs_metadata:
+        return row
+
+    changed = False
+    scopes = [scope.strip() for scope in re.split(r"[\s,]+", str((token_payload or {}).get("scope") or "").strip()) if scope.strip()]
+    if not scopes and not has_scopes:
+        scopes = await fetch_google_access_token_scopes(access_token)
+    if scopes:
+        normalized_scope = " ".join(scopes)
+        if str(oauth.get("scope") or "").strip() != normalized_scope:
+            oauth["scope"] = normalized_scope
+            changed = True
+
+    if not has_email:
+        try:
+            profile = await fetch_gmail_profile_from_access_token(access_token)
+        except GoogleWorkspaceError:
+            profile = {}
+        email_address = str(profile.get("emailAddress") or "").strip() if isinstance(profile, dict) else ""
+        history_id = str(profile.get("historyId") or "").strip() if isinstance(profile, dict) else ""
+        if email_address and str(oauth.get("connected_email") or "").strip() != email_address:
+            oauth["connected_email"] = email_address
+            changed = True
+        if history_id and str(oauth.get("history_id") or "").strip() != history_id:
+            oauth["history_id"] = history_id
+            changed = True
+
+    if not str(oauth.get("connected_at") or "").strip():
+        oauth["connected_at"] = datetime.now(timezone.utc).isoformat()
+        changed = True
+    if not str(oauth.get("token_type") or "").strip():
+        token_type = str((token_payload or {}).get("token_type") or "").strip() or "Bearer"
+        oauth["token_type"] = token_type
+        changed = True
+
+    if not changed:
+        return row
+
+    config["oauth"] = oauth
+    row.config = config
+    row.updated_at = datetime.utcnow()
+    await db.flush()
+    return row
 
 
 async def search_google_emails(
@@ -564,42 +758,30 @@ async def publish_document_artifact_to_google_doc(
         business_profile_id=business_profile_id,
         owner_user_id=owner_user_id,
     )
-    document = await _google_api_request(
-        "POST",
-        "https://docs.googleapis.com/v1/documents",
-        access_token=access_token,
-        json_body={"title": str(artifact_title or "Stimulir export").strip() or "Stimulir export"},
-    )
-    document_id = str(document.get("documentId") or "").strip()
-    if not document_id:
-        raise GoogleWorkspaceError("Google Docs did not return a document id.", status_code=502)
-
-    text = _artifact_text_for_google_doc(
+    html_source = _artifact_html_for_google_doc_import(
+        artifact_title=artifact_title,
         artifact_type=artifact_type,
         artifact_content=artifact_content,
         artifact_rendered_text=artifact_rendered_text,
         artifact_rendered_html=artifact_rendered_html,
     )
-    if text:
-        await _google_api_request(
-            "POST",
-            f"https://docs.googleapis.com/v1/documents/{document_id}:batchUpdate",
-            access_token=access_token,
-            json_body={
-                "requests": [
-                    {
-                        "insertText": {
-                            "location": {"index": 1},
-                            "text": text,
-                        }
-                    }
-                ]
-            },
-        )
+    document = await _google_drive_multipart_upload(
+        access_token=access_token,
+        metadata={
+            "name": str(artifact_title or "Stimulir export").strip() or "Stimulir export",
+            "mimeType": "application/vnd.google-apps.document",
+        },
+        filename="artifact.html",
+        content_type="text/html",
+        file_bytes=html_source.encode("utf-8"),
+    )
+    document_id = str(document.get("id") or "").strip()
+    if not document_id:
+        raise GoogleWorkspaceError("Google Docs did not return a document id.", status_code=502)
 
     return {
         "document_id": document_id,
-        "url": f"https://docs.google.com/document/d/{document_id}/edit",
+        "url": str(document.get("webViewLink") or f"https://docs.google.com/document/d/{document_id}/edit"),
     }
 
 
@@ -656,6 +838,87 @@ def _raise_for_google_error(
         if body:
             message = body[:500]
     raise GoogleWorkspaceError(message, status_code=response.status_code or default_status)
+
+
+def _google_scope_satisfied(granted: set[str], required: str) -> bool:
+    if required in granted:
+        return True
+    for implied_scope in GOOGLE_SCOPE_IMPLICATIONS.get(required, ()):
+        if implied_scope in granted:
+            return True
+    return False
+
+
+async def _google_drive_multipart_upload(
+    *,
+    access_token: str,
+    metadata: dict[str, Any],
+    filename: str,
+    content_type: str,
+    file_bytes: bytes,
+) -> dict[str, Any]:
+    headers = {
+        "Authorization": f"Bearer {access_token}",
+        "Accept": "application/json",
+    }
+    files = {
+        "metadata": ("metadata.json", json.dumps(metadata), "application/json; charset=UTF-8"),
+        "file": (filename, file_bytes, content_type),
+    }
+    async with httpx.AsyncClient(timeout=60.0) as client:
+        response = await client.post(
+            "https://www.googleapis.com/upload/drive/v3/files",
+            headers=headers,
+            params={"uploadType": "multipart", "fields": "id,webViewLink,mimeType"},
+            files=files,
+        )
+    _raise_for_google_error(response, default_message="Google Docs import failed.")
+    if not response.content:
+        return {}
+    return response.json()
+
+
+def _build_word_document_html(title: str, body_html: str) -> str:
+    safe_title = html_escape(str(title or "Artifact"))
+    return f"""<!DOCTYPE html>
+<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word">
+<head>
+  <meta charset="utf-8" />
+  <title>{safe_title}</title>
+  <style>
+    body {{ font-family: Georgia, 'Times New Roman', serif; color: #111827; margin: 28px; line-height: 1.45; }}
+    h1,h2,h3,h4,h5,h6 {{ margin: 0 0 10px; }}
+    p {{ margin: 0 0 10px; }}
+    table {{ border-collapse: collapse; width: 100%; margin: 12px 0; }}
+    th, td {{ border: 1px solid #d1d5db; padding: 6px 8px; text-align: left; vertical-align: top; }}
+    code, pre {{ font-family: 'IBM Plex Mono', 'SFMono-Regular', Menlo, monospace; }}
+    pre {{ white-space: pre-wrap; border: 1px solid #e5e7eb; padding: 10px; border-radius: 8px; }}
+  </style>
+</head>
+<body>
+  {body_html}
+</body>
+</html>"""
+
+
+def _artifact_html_for_google_doc_import(
+    *,
+    artifact_title: str,
+    artifact_type: str,
+    artifact_content: str,
+    artifact_rendered_text: str | None = None,
+    artifact_rendered_html: str | None = None,
+) -> str:
+    body_html = str(artifact_rendered_html or "").strip()
+    if not body_html:
+        text = _artifact_text_for_google_doc(
+            artifact_type=artifact_type,
+            artifact_content=artifact_content,
+            artifact_rendered_text=artifact_rendered_text,
+            artifact_rendered_html=artifact_rendered_html,
+        )
+        body_html = f"<pre>{html_escape(text)}</pre>" if text else "<p></p>"
+    return _build_word_document_html(artifact_title, body_html)
 
 
 def _escape_sheet_title(value: str) -> str:

@@ -1,7 +1,7 @@
 """Endpoint tests for finance action proposals and execution."""
 
 import json
-from datetime import datetime
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
@@ -583,6 +583,144 @@ def test_finance_chat_stream_injects_matched_skill_into_stream_context(finance_a
     assert stream_kwargs["context"]["_active_skill"]["skill_id"] == "finance_close_tracker"
     assert stream_kwargs["context"]["_active_skill"]["skill_name"] == "Finance Close Tracker"
     assert "<active_skill id=\"finance_close_tracker\"" in stream_kwargs["system_prompt"]
+
+
+def test_finance_chat_stream_short_circuits_calendar_invite_into_confirmation_card(finance_action_client):
+    client, fake_db = finance_action_client
+    business_profile_id = uuid4()
+    invocation = SimpleNamespace(id=uuid4())
+    execute_capability_mock = AsyncMock(
+        return_value=(
+            invocation,
+            {
+                "success": False,
+                "cards": [
+                    {
+                        "cardId": "calendar-pending",
+                        "type": "pending_confirmation",
+                        "status": "pending",
+                    }
+                ],
+            },
+        )
+    )
+
+    with (
+        patch.object(
+            finance_chat,
+            "resolve_authorized_business_scope",
+            new=AsyncMock(
+                return_value=BusinessScope(
+                    business_profile_id=business_profile_id,
+                    profile=BusinessProfile(id=business_profile_id, name="Acme Corporation"),
+                )
+            ),
+        ),
+        patch.object(
+            finance_chat,
+            "_augment_finance_prompt_context",
+            new=AsyncMock(return_value={"business_profile_id": str(business_profile_id)}),
+        ),
+        patch(
+            "app.services.direct_calendar_invites.calendar_intent_now",
+            return_value=datetime(2026, 4, 14, 9, 0, tzinfo=timezone.utc),
+        ),
+        patch("app.services.google_workspace.get_google_workspace_config", new=AsyncMock(return_value=object())),
+        patch("app.services.google_workspace.google_workspace_status_payload", return_value={"ready": True, "status": "ready"}),
+        patch("app.services.capabilities_gateway.execute_capability", new=execute_capability_mock),
+    ):
+        response = client.post(
+            "/api/v1/finance-chat/chat/stream",
+            json={
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "Can you schedule a meeting with lansah@stimulir.com at 5pm",
+                    }
+                ],
+                "mode": "chat",
+                "context": {
+                    "business_profile_id": str(business_profile_id),
+                },
+            },
+        )
+
+    assert response.status_code == 200
+    kwargs = execute_capability_mock.await_args.kwargs
+    assert kwargs["key"] == "create_google_calendar_event"
+    assert kwargs["scope"]["opsDomain"] == "finance_ops"
+    assert kwargs["args"]["attendees"] == ["lansah@stimulir.com"]
+    assert kwargs["args"]["title"] == "Meeting with lansah@stimulir.com"
+    assert kwargs["args"]["start"] == "2026-04-14T17:00:00+00:00"
+    assert kwargs["args"]["end"] == "2026-04-14T17:30:00+00:00"
+    assert "create_google_calendar_event" in response.text
+    assert "drafted the calendar invite below" in response.text
+    fake_db.commit.assert_awaited()
+
+
+def test_finance_chat_stream_short_circuits_meeting_invite_into_google_workspace_reconnect(finance_action_client):
+    client, fake_db = finance_action_client
+    business_profile_id = uuid4()
+    invocation = SimpleNamespace(id=uuid4())
+    execute_capability_mock = AsyncMock(
+        return_value=(
+            invocation,
+            {
+                "success": True,
+                "cards": [
+                    {
+                        "cardId": "google-connect",
+                        "type": "integration_connect",
+                        "status": "pending",
+                    }
+                ],
+            },
+        )
+    )
+
+    with (
+        patch.object(
+            finance_chat,
+            "resolve_authorized_business_scope",
+            new=AsyncMock(
+                return_value=BusinessScope(
+                    business_profile_id=business_profile_id,
+                    profile=BusinessProfile(id=business_profile_id, name="Acme Corporation"),
+                )
+            ),
+        ),
+        patch.object(
+            finance_chat,
+            "_augment_finance_prompt_context",
+            new=AsyncMock(return_value={"business_profile_id": str(business_profile_id)}),
+        ),
+        patch("app.services.google_workspace.get_google_workspace_config", new=AsyncMock(return_value=object())),
+        patch("app.services.google_workspace.google_workspace_status_payload", return_value={"ready": False, "status": "needs_reconnect"}),
+        patch("app.services.capabilities_gateway.execute_capability", new=execute_capability_mock),
+    ):
+        response = client.post(
+            "/api/v1/finance-chat/chat/stream",
+            json={
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "Can you add a meeting invite for lansah@stimulir.com at 5pm",
+                    }
+                ],
+                "mode": "chat",
+                "context": {
+                    "business_profile_id": str(business_profile_id),
+                },
+            },
+        )
+
+    assert response.status_code == 200
+    kwargs = execute_capability_mock.await_args.kwargs
+    assert kwargs["key"] == "connect_integration"
+    assert kwargs["scope"]["opsDomain"] == "finance_ops"
+    assert kwargs["args"] == {"provider": "google_workspace"}
+    assert "Google Workspace needs Calendar access before I can add the invite." in response.text
+    fake_db.commit.assert_awaited()
 
 
 def test_finance_chat_infers_typed_revenue_artifact_from_prompt(finance_action_client):

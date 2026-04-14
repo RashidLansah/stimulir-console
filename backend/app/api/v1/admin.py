@@ -267,8 +267,8 @@ AI_FEATURE_DEFAULTS: Dict[str, Dict[str, Any]] = {
     "artifact_publish_enabled": {"label": "Artifact Publish", "enabled": True, "is_preview": False, "superadmin_only": False, "business_admin_toggleable": True},
     "artifact_publish_notion": {"label": "Artifact Publish Notion", "enabled": True, "is_preview": True, "superadmin_only": False, "business_admin_toggleable": True},
     "artifact_publish_email": {"label": "Artifact Publish Email", "enabled": True, "is_preview": True, "superadmin_only": False, "business_admin_toggleable": True},
-    "artifact_publish_google_docs": {"label": "Artifact Publish Google Docs", "enabled": True, "is_preview": True, "superadmin_only": False, "business_admin_toggleable": True},
-    "artifact_publish_google_sheets": {"label": "Artifact Publish Google Sheets", "enabled": True, "is_preview": True, "superadmin_only": False, "business_admin_toggleable": True},
+    "artifact_publish_google_docs": {"label": "Artifact Publish Google Docs", "enabled": True, "is_preview": False, "superadmin_only": False, "business_admin_toggleable": True},
+    "artifact_publish_google_sheets": {"label": "Artifact Publish Google Sheets", "enabled": True, "is_preview": False, "superadmin_only": False, "business_admin_toggleable": True},
     "agent_chat": {"label": "Agent Chat", "workspace": "engineering", "enabled": True, "is_preview": False, "superadmin_only": False},
     "auto_chase_slack": {
         "label": "Auto Chase via Slack",

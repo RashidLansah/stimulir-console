@@ -325,6 +325,7 @@ export type StreamEventType =
   | 'message_delta'
   | 'message_complete'
   | 'runtime_selected'
+  | 'runtime_checkpoint'
   | 'skill_matched'
   | 'skill_activated'
   | 'tool_start'

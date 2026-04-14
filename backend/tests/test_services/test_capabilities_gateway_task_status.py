@@ -951,6 +951,71 @@ async def test_confirm_capability_merges_confirmation_card_draft_values(monkeypa
     assert result["data"]["to"] == "edited@example.com"
 
 
+def test_pending_confirmation_card_for_calendar_event_has_editable_fields():
+    invocation_id = uuid4()
+
+    card = cg._pending_confirmation_card(
+        invocation_id=invocation_id,
+        title="Create event: Weekly sync",
+        message="Review this event before it is added to the calendar.",
+        capability_key="create_google_calendar_event",
+        args={
+            "title": "Weekly sync",
+            "start": "2026-04-14T09:00:00+01:00",
+            "end": "2026-04-14T09:30:00+01:00",
+            "timezone": "Europe/London",
+            "location": "Meet",
+            "description": "Agenda here",
+            "attendees": ["alex@example.com", "sam@example.com"],
+        },
+    )
+
+    assert card["type"] == "pending_confirmation"
+    assert card["subtitle"] == "Weekly sync"
+    sections = card["sections"]
+    assert sections[0]["id"] == "calendar-event-main"
+    assert sections[0]["kind"] == "form"
+    main_fields = {field["id"]: field for field in sections[0]["fields"]}
+    assert main_fields["title"]["value"] == "Weekly sync"
+    assert main_fields["start"]["required"] is True
+    assert main_fields["end"]["required"] is True
+    assert main_fields["timezone"]["value"] == "Europe/London"
+    notes_fields = {field["id"]: field for field in sections[1]["fields"]}
+    assert notes_fields["attendees"]["value"] == "alex@example.com\nsam@example.com"
+    assert notes_fields["description"]["value"] == "Agenda here"
+
+
+@pytest.mark.asyncio
+async def test_handle_create_google_calendar_event_normalizes_attendee_draft_values(monkeypatch):
+    captured: dict[str, object] = {}
+
+    async def _fake_create_google_calendar_event(*args, **kwargs):
+        captured.update(kwargs)
+        return {"id": "evt_123", "htmlLink": "https://calendar.google.com/event?eid=evt_123"}
+
+    monkeypatch.setattr(cg, "create_google_calendar_event", _fake_create_google_calendar_event)
+
+    result = await cg._handle_create_google_calendar_event(
+        db=AsyncMock(),
+        args={
+            "title": "Weekly sync",
+            "start": "2026-04-14T09:00:00+01:00",
+            "end": "2026-04-14T09:30:00+01:00",
+            "timezone": "Europe/London",
+            "description": "Agenda here",
+            "location": "Meet",
+            "attendees": "alex@example.com, sam@example.com\nalex@example.com",
+        },
+        current_user={"id": str(uuid4())},
+        authorized_scope=SimpleNamespace(business_profile_id=uuid4()),
+    )
+
+    assert captured["title"] == "Weekly sync"
+    assert captured["attendees"] == ["alex@example.com", "sam@example.com"]
+    assert result["success"] is True
+    assert result["data"]["event"]["id"] == "evt_123"
+
+
 @pytest.mark.asyncio
 async def test_handle_ui_event_retry_reconciles_engineering_connect_card(monkeypatch):
     invocation_id = uuid4()

@@ -60,7 +60,7 @@ export function NativeAdaptiveComputeOverlay({ visible = true }: { visible?: boo
     if (isLoading || isFetching) return 'Checking peer availability...';
     return 'No desktop peer connected.';
   }, [error, isFetching, isLoading, onlineDesktopPeer]);
-  const dotColor = onlineDesktopPeer ? colors.success : colors.warning;
+  const dotColor = onlineDesktopPeer ? colors.success : colors.adapterAccent;
 
   if (!visible) return null;
 
@@ -163,20 +163,20 @@ const styles = StyleSheet.create({
     zIndex: 80,
   },
   trigger: {
-    minHeight: 34,
+    minHeight: 30,
     borderRadius: radii.pill,
     borderWidth: 1,
     borderColor: colors.border,
     backgroundColor: 'rgba(255,255,255,0.94)',
-    paddingHorizontal: spacing.md,
+    paddingHorizontal: 10,
     flexDirection: 'row',
     alignItems: 'center',
-    gap: spacing.sm,
+    gap: 6,
     shadowColor: '#000',
-    shadowOpacity: 0.08,
-    shadowRadius: 12,
-    shadowOffset: { width: 0, height: 4 },
-    elevation: 4,
+    shadowOpacity: 0.06,
+    shadowRadius: 10,
+    shadowOffset: { width: 0, height: 3 },
+    elevation: 3,
   },
   triggerDot: {
     width: 8,

@@ -3,11 +3,17 @@ import type { OpsDomainTag } from './notion-tools';
 
 export interface GoogleWorkspaceStatusResponse {
   connected: boolean;
+  ready: boolean;
+  docs_export_ready?: boolean;
+  status: string;
   enabled: boolean;
   has_refresh_token: boolean;
+  connection_scope: string;
   connected_email?: string | null;
+  scope_metadata_available: boolean;
   scopes: string[];
   missing_scopes: string[];
+  docs_export_missing_scopes?: string[];
   connected_at?: string | null;
   provider: string;
 }

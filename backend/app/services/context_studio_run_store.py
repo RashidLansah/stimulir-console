@@ -14,8 +14,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import get_async_session
 from app.models.agent_trace import (
     AgentChat,
+    AgentDebugLog,
     AgentMessage,
     AgentToolCall,
+    DebugSeverity,
     MessageRole,
     ToolCallStatus,
 )
@@ -84,6 +86,14 @@ def _truncate_text(value: str, limit: int) -> str:
     return f"{text[: max(1, limit - 3)].rstrip()}..."
 
 
+def derive_context_studio_context_type(*, domain: str, context: Optional[Dict[str, Any]]) -> str:
+    normalized_domain = str(domain or "").strip().lower() or "finance"
+    chat_mode = str((context or {}).get("chat_mode") or (context or {}).get("chatMode") or "").strip().lower()
+    if chat_mode == "workspace":
+        return f"{normalized_domain}_workspace_chat"
+    return f"{normalized_domain}_chat_stream"
+
+
 @dataclass
 class _ToolCallState:
     tool_call_id: str
@@ -133,6 +143,10 @@ class ContextStudioTranscriptAccumulator:
         self.parts: List[Dict[str, Any]] = []
         self.runtime_lane: Optional[str] = None
         self.runtime_label: Optional[str] = None
+        self.runtime_session_id: Optional[str] = None
+        self.runtime_checkpoint_status: Optional[str] = None
+        self.runtime_checkpoint_detail: Optional[str] = None
+        self.runtime_checkpoint_meta: Dict[str, Any] = {}
         self.skill_name: Optional[str] = None
         self.skill_id: Optional[str] = None
         self.phase: Optional[str] = None
@@ -141,8 +155,13 @@ class ContextStudioTranscriptAccumulator:
         self.tool_calls: List[_ToolCallState] = []
         self._tool_calls_by_id: Dict[str, _ToolCallState] = {}
         self.artifacts: List[Dict[str, Any]] = []
+        self.awaiting_agent_input: bool = False
+        self.awaiting_request_id: Optional[str] = None
+        self.awaiting_request_message: Optional[str] = None
+        self.pending_confirmation: Optional[Dict[str, Any]] = None
         self.final_error: Optional[str] = None
         self.final_error_code: Optional[str] = None
+        self.turn_finished: bool = False
 
     def apply_payload(self, payload: Dict[str, Any]) -> None:
         event_type = str(payload.get("type") or "").strip()
@@ -152,6 +171,13 @@ class ContextStudioTranscriptAccumulator:
         if event_type == "runtime_selected":
             self.runtime_lane = str(payload.get("runtime_lane") or payload.get("data", {}).get("runtime_lane") or "").strip() or None
             self.runtime_label = str(payload.get("runtime_label") or payload.get("data", {}).get("runtime_label") or "").strip() or None
+            if self.runtime_checkpoint_status is None:
+                self.runtime_checkpoint_status = "lane_selected"
+            return
+
+        if event_type == "runtime_checkpoint":
+            checkpoint = _coerce_json_dict(payload.get("checkpoint") or payload.get("data", {}).get("checkpoint"))
+            self._apply_runtime_checkpoint(checkpoint)
             return
 
         if event_type in {"skill_matched", "skill_activated"}:
@@ -226,6 +252,15 @@ class ContextStudioTranscriptAccumulator:
                 cards = _coerce_json_list(tool_call.result.get("_extAppCards"))
                 if cards:
                     tool_call.apply_cards(invocation_id=invocation_id, cards=cards)
+                    pending_confirmation = self._extract_pending_confirmation(
+                        cards=cards,
+                        capability=tool_call.name,
+                        invocation_id=invocation_id,
+                        tool_call_id=tool_call.tool_call_id,
+                    )
+                    if pending_confirmation is not None:
+                        self.pending_confirmation = pending_confirmation
+                        self.runtime_checkpoint_status = "pending_confirmation"
                 elif tool_call.cards or tool_call.invocation_id:
                     tool_call.apply_cards(invocation_id=invocation_id or tool_call.invocation_id, cards=tool_call.cards)
             elif tool_call.cards or tool_call.invocation_id:
@@ -255,6 +290,15 @@ class ContextStudioTranscriptAccumulator:
             if tool_call is not None:
                 tool_call.apply_cards(invocation_id=invocation_id, cards=cards)
                 self._upsert_tool_call_part(tool_call)
+            pending_confirmation = self._extract_pending_confirmation(
+                cards=cards,
+                capability=capability or (tool_call.name if tool_call is not None else None),
+                invocation_id=invocation_id,
+                tool_call_id=tool_call.tool_call_id if tool_call is not None else None,
+            )
+            if pending_confirmation is not None:
+                self.pending_confirmation = pending_confirmation
+                self.runtime_checkpoint_status = "pending_confirmation"
             return
 
         if event_type == "file_change":
@@ -282,6 +326,26 @@ class ContextStudioTranscriptAccumulator:
                 )
             return
 
+        if event_type == "agent_input_request":
+            data = _coerce_json_dict(payload.get("data"))
+            request_id = str(payload.get("request_id") or data.get("request_id") or "").strip()
+            message = str(payload.get("message") or payload.get("content") or data.get("message") or data.get("content") or "").strip()
+            self.awaiting_agent_input = True
+            self.awaiting_request_id = request_id or self.awaiting_request_id
+            self.awaiting_request_message = message or self.awaiting_request_message
+            self.runtime_checkpoint_status = "awaiting_input"
+            self.runtime_checkpoint_detail = message or self.runtime_checkpoint_detail
+            return
+
+        if event_type == "agent_input_resolved":
+            self.awaiting_agent_input = False
+            self.awaiting_request_id = None
+            self.awaiting_request_message = None
+            if self.runtime_checkpoint_status == "awaiting_input":
+                self.runtime_checkpoint_status = "running"
+                self.runtime_checkpoint_detail = None
+            return
+
         if event_type == "widget_block":
             html = str(payload.get("content") or payload.get("html") or payload.get("data", {}).get("content") or "")
             if html:
@@ -297,10 +361,15 @@ class ContextStudioTranscriptAccumulator:
         if event_type == "error":
             self.final_error = str(payload.get("error") or payload.get("data", {}).get("error") or "Stream failed")
             self.final_error_code = str(payload.get("error_code") or payload.get("data", {}).get("error_code") or "").strip() or None
+            self.runtime_checkpoint_status = "failed"
+            self.runtime_checkpoint_detail = self.final_error
             return
 
         if event_type == "done":
+            self.turn_finished = True
             self.finalize_streaming_parts()
+            if not self.awaiting_agent_input and self.pending_confirmation is None and self.final_error is None:
+                self.runtime_checkpoint_status = "completed"
 
     def finalize_streaming_parts(self) -> None:
         for index, part in enumerate(self.parts):
@@ -323,6 +392,7 @@ class ContextStudioTranscriptAccumulator:
             "contentParts": normalized_parts,
             "runtimeLane": self.runtime_lane,
             "runtimeLabel": self.runtime_label,
+            "runtimeCheckpoint": self.build_runtime_checkpoint(),
             "skillName": self.skill_name,
             "skillId": self.skill_id,
             "phase": self.phase,
@@ -332,6 +402,52 @@ class ContextStudioTranscriptAccumulator:
             "error": self.final_error,
             "errorCode": self.final_error_code,
         }
+
+    def build_runtime_checkpoint(self) -> Dict[str, Any]:
+        running_tool_call_ids = [tool.tool_call_id for tool in self.tool_calls if tool.status == "running"]
+        completed_tool_call_count = sum(1 for tool in self.tool_calls if tool.status == "completed")
+        failed_tool_call_count = sum(1 for tool in self.tool_calls if tool.status == "error")
+
+        status = self.runtime_checkpoint_status
+        if self.final_error:
+            status = "failed"
+        elif self.awaiting_agent_input:
+            status = "awaiting_input"
+        elif self.pending_confirmation is not None:
+            status = "pending_confirmation"
+        elif running_tool_call_ids:
+            status = status or "running_tools"
+        elif self.turn_finished:
+            status = status or "completed"
+        elif self.phase:
+            status = status or self.phase
+        else:
+            status = status or ("running" if (self.runtime_lane or self.parts or self.tool_calls) else "pending")
+
+        checkpoint: Dict[str, Any] = {
+            "status": status,
+            "runtimeLane": self.runtime_lane,
+            "runtimeLabel": self.runtime_label,
+            "phase": self.phase,
+            "runtimeSessionId": self.runtime_session_id,
+            "detail": self.runtime_checkpoint_detail,
+            "awaitingAgentInput": self.awaiting_agent_input,
+            "requestId": self.awaiting_request_id,
+            "requestMessage": self.awaiting_request_message,
+            "pendingConfirmation": self.pending_confirmation,
+            "toolCallCount": len(self.tool_calls),
+            "runningToolCallIds": running_tool_call_ids,
+            "completedToolCallCount": completed_tool_call_count,
+            "failedToolCallCount": failed_tool_call_count,
+            "artifactCount": len(self.artifacts),
+            "error": self.final_error,
+            "errorCode": self.final_error_code,
+            "finished": self.turn_finished,
+        }
+        for key, value in self.runtime_checkpoint_meta.items():
+            if value is not None:
+                checkpoint[key] = value
+        return {key: value for key, value in checkpoint.items() if value not in (None, [], {})}
 
     def build_visible_content(self) -> str:
         text_parts = [
@@ -448,6 +564,62 @@ class ContextStudioTranscriptAccumulator:
             return {}
         return {key: value for key, value in clean.items() if value is not None}
 
+    def _apply_runtime_checkpoint(self, checkpoint: Dict[str, Any]) -> None:
+        if not checkpoint:
+            return
+        session_id = str(
+            checkpoint.get("session_id")
+            or checkpoint.get("sessionId")
+            or checkpoint.get("runtime_session_id")
+            or checkpoint.get("runtimeSessionId")
+            or ""
+        ).strip()
+        if session_id:
+            self.runtime_session_id = session_id
+
+        status = str(checkpoint.get("status") or "").strip()
+        if status:
+            self.runtime_checkpoint_status = status
+
+        detail = str(checkpoint.get("detail") or "").strip()
+        if detail:
+            self.runtime_checkpoint_detail = detail
+
+        for key in ("chat_mode", "chatMode", "ops_domain", "opsDomain", "cwd", "repo_root", "repoRoot", "permission_mode", "permissionMode"):
+            value = checkpoint.get(key)
+            if value is not None and value != "":
+                normalized_key = {
+                    "chatMode": "chatMode",
+                    "opsDomain": "opsDomain",
+                    "repoRoot": "repoRoot",
+                    "permissionMode": "permissionMode",
+                }.get(key, key)
+                self.runtime_checkpoint_meta[normalized_key] = value
+
+    @staticmethod
+    def _extract_pending_confirmation(
+        *,
+        cards: Iterable[Dict[str, Any]],
+        capability: Optional[str],
+        invocation_id: Optional[str],
+        tool_call_id: Optional[str],
+    ) -> Optional[Dict[str, Any]]:
+        for raw_card in cards:
+            card = raw_card if isinstance(raw_card, dict) else {}
+            card_type = str(card.get("type") or card.get("component") or "").strip().lower()
+            requires_confirmation = bool(card.get("requiresConfirmation") or card.get("requires_confirmation"))
+            if card_type != "pending_confirmation" and not requires_confirmation:
+                continue
+            return {
+                "invocationId": invocation_id,
+                "capability": str(capability or "").strip() or None,
+                "toolCallId": str(tool_call_id or "").strip() or None,
+                "cardId": str(card.get("id") or "").strip() or None,
+                "title": str(card.get("title") or card.get("actionLabel") or "Confirmation required").strip(),
+                "summary": str(card.get("summary") or card.get("message") or "").strip() or None,
+            }
+        return None
+
 
 class ContextStudioRunRecorder:
     def __init__(
@@ -477,10 +649,21 @@ class ContextStudioRunRecorder:
         )
         self._dirty_events = 0
         self._last_flush_at = time.monotonic()
+        self._last_checkpoint_signature: Optional[str] = None
+        self._routing_logged = False
 
     async def start(self) -> None:
         await self._load_or_create_chat()
         await self._append_turn_messages()
+        await self._append_debug_log(
+            event_type=AgentDebugLog.EVENT_STREAM_START,
+            message="Context Studio stream started",
+            data={
+                "domain": self.domain,
+                "sessionKey": self.session_key,
+                "contextType": self.chat.context_type if self.chat is not None else None,
+            },
+        )
         await self.flush()
 
     async def record_sse_line(self, line: str) -> None:
@@ -488,6 +671,7 @@ class ContextStudioRunRecorder:
         if not payload:
             return
         self.accumulator.apply_payload(payload)
+        await self._record_debug_event_for_payload(payload)
         self._dirty_events += 1
         if self._should_flush(str(payload.get("type") or "").strip()):
             await self.flush()
@@ -510,6 +694,8 @@ class ContextStudioRunRecorder:
             self.chat.error_message = None
             self.chat.completed_at = None
             self.chat.duration_ms = None
+            self.chat.context_type = self._derive_context_type()
+            self.chat.model_name = "code-runtime" if str(self.context.get("chat_mode") or self.context.get("chatMode") or "").strip().lower() == "workspace" else self.chat.model_name
             return
 
         business_profile_id = _clean_optional_uuid(
@@ -569,6 +755,9 @@ class ContextStudioRunRecorder:
             return
 
         payload = self.accumulator.to_message_payload()
+        runtime_checkpoint = payload.get("runtimeCheckpoint")
+        if isinstance(runtime_checkpoint, dict):
+            runtime_checkpoint["updatedAt"] = datetime.utcnow().isoformat()
         self.assistant_message.content = self.accumulator.build_visible_content()
         self.assistant_message.json_response = payload
 
@@ -593,6 +782,7 @@ class ContextStudioRunRecorder:
             self.chat.status = "running"
             self.chat.error_message = None
 
+        await self._append_checkpoint_debug_log(payload=payload, final=final)
         await self.db.commit()
         self._dirty_events = 0
         self._last_flush_at = time.monotonic()
@@ -664,19 +854,19 @@ class ContextStudioRunRecorder:
         return "Context Studio"
 
     def _derive_context_type(self) -> str:
-        chat_mode = str(self.context.get("chat_mode") or self.context.get("chatMode") or "").strip().lower()
-        if chat_mode == "workspace":
-            return "engineering_workspace_chat"
-        return f"{self.domain}_chat_stream"
+        return derive_context_studio_context_type(domain=self.domain, context=self.context)
 
     def _should_flush(self, event_type: str) -> bool:
         if event_type in {
             "runtime_selected",
+            "runtime_checkpoint",
             "skill_matched",
             "skill_activated",
             "tool_call_result",
             "tool_call_error",
             "ext_app_cards",
+            "agent_input_request",
+            "agent_input_resolved",
             "artifact_complete",
             "error",
             "done",
@@ -685,6 +875,94 @@ class ContextStudioRunRecorder:
         if self._dirty_events >= 12:
             return True
         return (time.monotonic() - self._last_flush_at) >= 1.0
+
+    async def _record_debug_event_for_payload(self, payload: Dict[str, Any]) -> None:
+        event_type = str(payload.get("type") or "").strip()
+        data = _coerce_json_dict(payload.get("data"))
+        if event_type == "runtime_selected" and not self._routing_logged:
+            runtime_lane = str(payload.get("runtime_lane") or data.get("runtime_lane") or "").strip() or None
+            runtime_label = str(payload.get("runtime_label") or data.get("runtime_label") or "").strip() or None
+            await self._append_debug_log(
+                event_type=AgentDebugLog.EVENT_ROUTING,
+                message=f"Runtime lane selected: {runtime_label or runtime_lane or 'unknown'}",
+                data={
+                    "runtimeLane": runtime_lane,
+                    "runtimeLabel": runtime_label,
+                    "domain": self.domain,
+                },
+            )
+            self._routing_logged = True
+            return
+        if event_type == "agent_input_request":
+            await self._append_debug_log(
+                event_type=AgentDebugLog.EVENT_INFO,
+                message="Agent input requested",
+                data={
+                    "requestId": str(payload.get("request_id") or data.get("request_id") or "").strip() or None,
+                    "message": str(payload.get("message") or payload.get("content") or data.get("message") or data.get("content") or "").strip() or None,
+                },
+            )
+            return
+        if event_type == "agent_input_resolved":
+            await self._append_debug_log(
+                event_type=AgentDebugLog.EVENT_INFO,
+                message="Agent input resolved",
+                data={
+                    "requestId": str(payload.get("request_id") or data.get("request_id") or "").strip() or None,
+                },
+            )
+
+    async def _append_checkpoint_debug_log(self, *, payload: Dict[str, Any], final: bool) -> None:
+        runtime_checkpoint = payload.get("runtimeCheckpoint")
+        if not isinstance(runtime_checkpoint, dict) or not runtime_checkpoint:
+            return
+        signature_checkpoint = {key: value for key, value in runtime_checkpoint.items() if key != "updatedAt"}
+        signature = json.dumps(
+            {
+                "final": final,
+                "checkpoint": signature_checkpoint,
+                "chatStatus": self.chat.status if self.chat is not None else None,
+            },
+            sort_keys=True,
+            default=str,
+        )
+        if not final and signature == self._last_checkpoint_signature:
+            return
+
+        status = str(runtime_checkpoint.get("status") or "running").strip() or "running"
+        await self._append_debug_log(
+            event_type=AgentDebugLog.EVENT_STREAM_END if final else "CONTEXT_STUDIO_CHECKPOINT",
+            message="Context Studio stream finalized" if final else f"Context Studio checkpoint: {status}",
+            data={
+                "domain": self.domain,
+                "sessionKey": self.session_key,
+                "contextType": self.chat.context_type if self.chat is not None else None,
+                "runtimeCheckpoint": runtime_checkpoint,
+            },
+            severity=DebugSeverity.ERROR if runtime_checkpoint.get("error") else DebugSeverity.INFO,
+        )
+        self._last_checkpoint_signature = signature
+
+    async def _append_debug_log(
+        self,
+        *,
+        event_type: str,
+        message: str,
+        data: Optional[Dict[str, Any]] = None,
+        severity: DebugSeverity = DebugSeverity.INFO,
+    ) -> None:
+        if self.chat is None:
+            return
+        self.db.add(
+            AgentDebugLog(
+                chat_id=self.chat.id,
+                message_id=self.assistant_message.id if self.assistant_message is not None else None,
+                event_type=event_type,
+                severity=severity,
+                message=message,
+                data=data or {},
+            )
+        )
 
 
 async def persist_context_studio_stream(

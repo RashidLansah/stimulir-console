@@ -286,3 +286,65 @@ describe('ExtAppCardHost email recipient collapse behavior', () => {
     expect(screen.queryByRole('button', { name: 'Hide CC / BCC' })).toBeNull();
   });
 });
+
+describe('ExtAppCardHost Google Calendar pending confirmation card', () => {
+  function renderCalendarCard(cards: RuntimeExtAppCard[]) {
+    return render(
+      <MemoryRouter>
+        <ToastProvider>
+          <ExtAppCardHost cards={cards} />
+        </ToastProvider>
+      </MemoryRouter>
+    );
+  }
+
+  it('renders editable calendar event fields for pending confirmation', () => {
+    const cards: RuntimeExtAppCard[] = [
+      {
+        invocationId: 'inv-calendar-1',
+        scope: {
+          businessProfileId: 'bp-1',
+          opsDomain: 'engineering_ops',
+          mode: 'chat',
+        },
+        cardId: 'confirm:inv-calendar-1',
+        type: 'pending_confirmation',
+        status: 'active',
+        title: 'Create event: Weekly sync',
+        subtitle: 'Weekly sync',
+        payload: {},
+        sections: [
+          {
+            id: 'calendar-event-main',
+            title: 'Event details',
+            kind: 'form',
+            fields: [
+              { id: 'title', type: 'text', label: 'Title', value: 'Weekly sync', required: true },
+              { id: 'start', type: 'text', label: 'Start', value: '2026-04-14T09:00:00+01:00', required: true },
+              { id: 'end', type: 'text', label: 'End', value: '2026-04-14T09:30:00+01:00', required: true },
+              { id: 'timezone', type: 'text', label: 'Timezone', value: 'Europe/London' },
+            ],
+          },
+          {
+            id: 'calendar-event-notes',
+            title: 'Notes and attendees',
+            kind: 'form',
+            fields: [
+              { id: 'attendees', type: 'textarea', label: 'Attendees', value: 'alex@example.com\nsam@example.com' },
+              { id: 'description', type: 'textarea', label: 'Description', value: 'Agenda here' },
+            ],
+          },
+        ],
+        actions: [],
+      },
+    ];
+
+    renderCalendarCard(cards);
+
+    expect(screen.getByDisplayValue('Weekly sync')).toBeTruthy();
+    expect(screen.getByDisplayValue('2026-04-14T09:00:00+01:00')).toBeTruthy();
+    expect(screen.getByDisplayValue('Europe/London')).toBeTruthy();
+    expect((screen.getByRole('textbox', { name: 'Attendees' }) as HTMLTextAreaElement).value).toBe('alex@example.com\nsam@example.com');
+    expect((screen.getByRole('textbox', { name: 'Description' }) as HTMLTextAreaElement).value).toBe('Agenda here');
+  });
+});

@@ -76,7 +76,13 @@ vi.mock('../api/capabilities', async () => {
   };
 });
 
-import { extractExtAppCardsFromSessionRecords, parseStoredArray, restorePersistentExtAppCards, useAgentChat } from './useAgentChat';
+import {
+  extractExtAppCardsFromSessionRecords,
+  mergeLocalRichParts,
+  parseStoredArray,
+  restorePersistentExtAppCards,
+  useAgentChat,
+} from './useAgentChat';
 
 describe('useAgentChat pinned attachments', () => {
   beforeEach(() => {
@@ -186,6 +192,58 @@ describe('useAgentChat pinned attachments', () => {
     expect(capturedRequests[0].context.sandbox_execution_target).toBe('local_project');
     expect(capturedRequests[0].context.sandbox_permission_profile).toBe('full');
     expect(capturedRequests[0].context.sandbox_workspace_path).toBe('/Users/test/workspace/repo');
+  });
+
+  it('forces workspace code-runtime context from a cloud developer worker pin in finance', async () => {
+    const { result } = renderHook(() =>
+      useAgentChat({
+        mode: 'chat',
+        transport: 'finance',
+        autoConnect: false,
+      })
+    );
+
+    await act(async () => {
+      await result.current.createSession('chat', {
+        topicId: 'fin-topic-1',
+        metadata: {
+          domain: 'finance_ops',
+          sandboxEnabled: false,
+          sandboxMode: 'off',
+        },
+      });
+    });
+
+    await act(async () => {
+      await result.current.sendMessage(
+        'analyse this close report in the runtime and finish the task',
+        [
+          {
+            id: 'tool:developer-worker',
+            type: 'developer_worker',
+            name: 'Developer Worker',
+            content: JSON.stringify({
+              tool: 'developer_worker',
+              executionTarget: 'cloud',
+              permissionProfile: 'default',
+              workspacePath: '/workspace/acme-finance',
+              clientPlatform: 'desktop',
+            }),
+          },
+        ],
+        { attachmentsMode: 'pinned' }
+      );
+    });
+
+    expect(capturedRequests.length).toBe(1);
+    expect(capturedRequests[0].context.domain).toBe('finance_ops');
+    expect(capturedRequests[0].context.chat_mode).toBe('workspace');
+    expect(capturedRequests[0].context.permission_mode).toBe('default');
+    expect(capturedRequests[0].context.sandbox_enabled).toBe(true);
+    expect(capturedRequests[0].context.sandbox_mode).toBe('auto');
+    expect(capturedRequests[0].context.sandbox_execution_target).toBe('cloud');
+    expect(capturedRequests[0].context.sandbox_permission_profile).toBe('default');
+    expect(capturedRequests[0].context.sandbox_workspace_path).toBe('/workspace/acme-finance');
   });
 
   it('does not wipe in-flight messages when loadSession is called with the active session id', async () => {
@@ -511,6 +569,71 @@ describe('useAgentChat pinned attachments', () => {
     expect(assistant?.runtimeLabel).toBe('Code Runtime');
   });
 
+  it('carries forward runtime checkpoint and active skill on continuation prompts', async () => {
+    streamEvents = [
+      { type: 'runtime_selected', runtime_lane: 'code-runtime', runtime_label: 'Code Runtime' },
+      {
+        type: 'runtime_checkpoint',
+        checkpoint: {
+          status: 'awaiting_input',
+          runtimeLane: 'code-runtime',
+          runtimeLabel: 'Code Runtime',
+          runtimeSessionId: 'engineering:workspace:repo:tosi-n--smart-form:schema:wsrepo-v2',
+          repo_root: '/workspace/bp123/smart-form',
+          requestId: 'req-123',
+        },
+      },
+      {
+        type: 'skill_matched',
+        skill_id: 'repo_orienter',
+        skill_name: 'Repo Orienter',
+        skill_version: '1.2.0',
+      },
+      { type: 'content', content: 'I need one more piece of input before continuing.' },
+    ];
+
+    const developerWorkerAttachment = {
+      id: 'developer-worker',
+      type: 'developer_worker' as const,
+      name: 'Developer Worker',
+      content: JSON.stringify({
+        tool: 'developer_worker',
+        executionTarget: 'cloud',
+        permissionProfile: 'default',
+        workspacePath: '/workspace',
+        clientPlatform: 'desktop',
+      }),
+    };
+
+    const { result } = renderHook(() =>
+      useAgentChat({
+        mode: 'chat',
+        transport: 'engineering',
+        autoConnect: false,
+      })
+    );
+
+    await act(async () => {
+      await result.current.sendMessage('Inspect the repo', [developerWorkerAttachment]);
+    });
+
+    await act(async () => {
+      await result.current.sendMessage('continue');
+    });
+
+    expect(capturedRequests).toHaveLength(2);
+    expect(capturedRequests[1].context.chat_mode).toBe('workspace');
+    expect(capturedRequests[1].context.resume_runtime_session_id).toBe(
+      'engineering:workspace:repo:tosi-n--smart-form:schema:wsrepo-v2',
+    );
+    expect(capturedRequests[1].context.resume_runtime_checkpoint.requestId).toBe('req-123');
+    expect(capturedRequests[1].context._active_skill).toMatchObject({
+      skill_id: 'repo_orienter',
+      skill_name: 'Repo Orienter',
+      skill_version: '1.2.0',
+    });
+  });
+
   it('keeps streamed prose visible when contentParts already contain reasoning metadata', async () => {
     streamEvents = [
       { type: 'runtime_selected', runtime_lane: 'code-runtime', runtime_label: 'Code Runtime' },
@@ -761,6 +884,65 @@ describe('useAgentChat pinned attachments', () => {
 
     expect(result.current.session?.title).toBe('Persisted session');
     expect(result.current.messages.at(-1)?.runtimeLane).toBe('code-runtime');
+  });
+
+  it('preserves locally cached inline artifacts when backend rehydrate returns a poorer transcript', () => {
+    const sessionId = 'local-artifact-restore-1';
+    const localArtifactBlock = `<antArtifact identifier="month-close-report" type="text/markdown" title="Acme Corporation - March 2026 Month-End Close Report">\n# Month-End Close Status -- March 2026\n</antArtifact>`;
+
+    const merged = mergeLocalRichParts(
+      [
+        {
+          id: 'user-1',
+          sessionId,
+          role: 'user',
+          content: 'Generate the month-end close report',
+          status: 'complete',
+          createdAt: '2026-04-03T09:00:00.000Z',
+        },
+        {
+          id: 'assistant-1',
+          sessionId,
+          role: 'assistant',
+          content: 'I generated the export for you.',
+          status: 'complete',
+          createdAt: '2026-04-03T09:00:01.000Z',
+        },
+      ] as any,
+      [
+        {
+          id: 'user-1',
+          sessionId,
+          role: 'user',
+          content: 'Generate the month-end close report',
+          status: 'complete',
+          createdAt: '2026-04-03T09:00:00.000Z',
+        },
+        {
+          id: 'assistant-1',
+          sessionId,
+          role: 'assistant',
+          content: `I generated the export for you.\n\n${localArtifactBlock}`,
+          status: 'complete',
+          metadata: {
+            artifacts: [
+              {
+                identifier: 'month-close-report',
+                title: 'Acme Corporation - March 2026 Month-End Close Report',
+                type: 'text/markdown',
+                content: '# Month-End Close Status -- March 2026',
+              },
+            ],
+          },
+          createdAt: '2026-04-03T09:00:01.000Z',
+        },
+      ] as any,
+    );
+
+    const assistant = merged.find((message) => message.id === 'assistant-1');
+    expect(assistant?.content).toContain('<antArtifact');
+    expect(assistant?.content).toContain('Acme Corporation - March 2026 Month-End Close Report');
+    expect(Array.isArray((assistant?.metadata as any)?.artifacts)).toBe(true);
   });
 
   it('attaches separate ext-app card events to matching content-parts tool calls', async () => {

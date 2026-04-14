@@ -151,7 +151,7 @@ export const PROVIDER_REGISTRY: Record<string, ProviderMeta> = {
     name: 'Google Workspace',
     shortName: 'Google',
     category: 'mail',
-    logo: '/assets/integrations/gmail.svg',
+    logo: '/assets/integrations/google.svg',
     brandBg: 'bg-[#4285F4]',
     brandText: 'text-[#4285F4]',
     brandBgSoft: 'bg-[#4285F4]/10',

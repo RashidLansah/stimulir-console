@@ -8,6 +8,8 @@ export interface ChatHistoryMeta {
   summary?: string;
   topicId?: string;
   businessProfileId?: string;
+  scopeKey?: string;
+  platformModelMode?: string;
 }
 
 export interface LocalChatHistorySession {
@@ -71,6 +73,12 @@ export function getLocalChatHistorySessions(options?: { allowedDomains?: string[
   }
 }
 
+export function getLocalChatHistorySession(sessionId: string): LocalChatHistorySession | null {
+  const targetSessionId = String(sessionId || '').trim();
+  if (!targetSessionId) return null;
+  return getLocalChatHistorySessions().find((session) => session.id === targetSessionId) || null;
+}
+
 export function getScopedLocalChatHistorySessions(options: {
   domain: string;
   topicId?: string;
@@ -102,6 +110,37 @@ export function getScopedLocalChatHistorySessions(options: {
   }
 
   return scoped;
+}
+
+export function getLatestScopedLocalChatHistorySession(options: {
+  domain: string;
+  topicId?: string;
+  monthKey?: string;
+  businessProfileId?: string | null;
+  platformModelMode?: string | null;
+  scopeKey?: string;
+}): LocalChatHistorySession | null {
+  const targetPlatformModelMode = String(options.platformModelMode || '').trim();
+  const targetScopeKey = String(options.scopeKey || '').trim();
+
+  const sessions = getScopedLocalChatHistorySessions({
+    domain: options.domain,
+    topicId: options.topicId,
+    monthKey: options.monthKey,
+    businessProfileId: options.businessProfileId,
+  }).filter((session) => {
+    const metadata = session.metadata || {};
+    const sessionPlatformModelMode = String(metadata.platformModelMode || 'llm_direct').trim();
+    if (targetPlatformModelMode && sessionPlatformModelMode !== targetPlatformModelMode) {
+      return false;
+    }
+    if (targetScopeKey && metadata.scopeKey && metadata.scopeKey !== targetScopeKey) {
+      return false;
+    }
+    return true;
+  });
+
+  return sessions[0] || null;
 }
 
 export function getHistoryTags(session: LocalChatHistorySession): string[] {

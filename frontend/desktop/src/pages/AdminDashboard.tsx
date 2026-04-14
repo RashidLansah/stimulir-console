@@ -496,8 +496,8 @@ const PLATFORM_AI_SCOPE_DEFAULTS: Record<
     { key: 'artifact_publish_enabled', label: 'Artifact Publish', enabled: true, is_preview: false, superadmin_only: false, business_admin_toggleable: true },
     { key: 'artifact_publish_notion', label: 'Artifact Publish Notion', enabled: true, is_preview: true, superadmin_only: false, business_admin_toggleable: true },
     { key: 'artifact_publish_email', label: 'Artifact Publish Email', enabled: true, is_preview: true, superadmin_only: false, business_admin_toggleable: true },
-    { key: 'artifact_publish_google_docs', label: 'Artifact Publish Google Docs', enabled: true, is_preview: true, superadmin_only: false, business_admin_toggleable: true },
-    { key: 'artifact_publish_google_sheets', label: 'Artifact Publish Google Sheets', enabled: true, is_preview: true, superadmin_only: false, business_admin_toggleable: true },
+    { key: 'artifact_publish_google_docs', label: 'Artifact Publish Google Docs', enabled: true, is_preview: false, superadmin_only: false, business_admin_toggleable: true },
+    { key: 'artifact_publish_google_sheets', label: 'Artifact Publish Google Sheets', enabled: true, is_preview: false, superadmin_only: false, business_admin_toggleable: true },
     { key: 'agent_chat', label: 'Agent Chat', workspace: 'engineering', enabled: true, is_preview: false, superadmin_only: false },
     // auto_chase_slack and receipt_ingestion_slack are defined in backend
     // AI_FEATURE_DEFAULTS and returned by the API — no frontend hardcode needed.

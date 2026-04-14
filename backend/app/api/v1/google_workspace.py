@@ -12,8 +12,10 @@ from app.api.business_scope import resolve_authorized_business_scope
 from app.core.database import get_db
 from app.services.google_workspace import (
     GoogleWorkspaceError,
+    ensure_google_workspace_access_token,
     get_google_workspace_config,
     google_workspace_status_payload,
+    google_scope_metadata_available,
     publish_document_artifact_to_google_doc,
     publish_grid_artifact_to_google_sheet,
 )
@@ -25,11 +27,17 @@ Domain = Literal["finance_ops", "growth_ops", "engineering_ops"]
 
 class GoogleWorkspaceStatusOut(BaseModel):
     connected: bool
+    ready: bool
+    docs_export_ready: bool = False
+    status: str
     enabled: bool
     has_refresh_token: bool
+    connection_scope: str
     connected_email: Optional[str] = None
+    scope_metadata_available: bool = False
     scopes: list[str] = Field(default_factory=list)
     missing_scopes: list[str] = Field(default_factory=list)
+    docs_export_missing_scopes: list[str] = Field(default_factory=list)
     connected_at: Optional[str] = None
     provider: str
 
@@ -111,6 +119,16 @@ async def google_workspace_status(
         business_profile_id=resolved_business_profile_id,
         owner_user_id=_current_user_uuid(current_user),
     )
+    if row and row.enabled and row.token_encrypted and not google_scope_metadata_available(row):
+        try:
+            _, row = await ensure_google_workspace_access_token(
+                db,
+                business_profile_id=resolved_business_profile_id,
+                owner_user_id=_current_user_uuid(current_user),
+            )
+            await db.commit()
+        except Exception:
+            await db.rollback()
     return GoogleWorkspaceStatusOut(**google_workspace_status_payload(row))
 
 

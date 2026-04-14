@@ -172,6 +172,9 @@ locals {
         LINEAR_OAUTH_SCOPES        = "${try(module.secrets_manager.secret_arns["backend/engineering"], "")}:LINEAR_OAUTH_SCOPES::"
         NOTION_OAUTH_CLIENT_ID     = "${try(module.secrets_manager.secret_arns["backend/engineering"], "")}:NOTION_OAUTH_CLIENT_ID::"
         NOTION_OAUTH_CLIENT_SECRET = "${try(module.secrets_manager.secret_arns["backend/engineering"], "")}:NOTION_OAUTH_CLIENT_SECRET::"
+        GOOGLE_OAUTH_CLIENT_ID     = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:GOOGLE_OAUTH_CLIENT_ID::"
+        GOOGLE_OAUTH_CLIENT_SECRET = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:GOOGLE_OAUTH_CLIENT_SECRET::"
+        GOOGLE_OAUTH_SCOPES        = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:GOOGLE_OAUTH_SCOPES::"
         # Slack (customer OAuth from chat-adapters + internal notifications)
         SLACK_CLIENT_ID            = "${try(module.secrets_manager.secret_arns["execution-engine/chat-adapters"], "")}:SLACK_CLIENT_ID::"
         SLACK_CLIENT_SECRET        = "${try(module.secrets_manager.secret_arns["execution-engine/chat-adapters"], "")}:SLACK_CLIENT_SECRET::"
@@ -989,7 +992,7 @@ module "secrets_manager" {
       GMAIL_SCOPE                  = "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send"
       GOOGLE_OAUTH_CLIENT_ID       = "REPLACE_ME"
       GOOGLE_OAUTH_CLIENT_SECRET   = "REPLACE_ME"
-      GOOGLE_OAUTH_SCOPES          = "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send https://www.googleapis.com/auth/calendar.events https://www.googleapis.com/auth/calendar.events.readonly https://www.googleapis.com/auth/spreadsheets https://www.googleapis.com/auth/spreadsheets.readonly https://www.googleapis.com/auth/documents https://www.googleapis.com/auth/documents.readonly"
+      GOOGLE_OAUTH_SCOPES          = "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send https://www.googleapis.com/auth/calendar.events https://www.googleapis.com/auth/calendar.events.readonly https://www.googleapis.com/auth/spreadsheets https://www.googleapis.com/auth/spreadsheets.readonly https://www.googleapis.com/auth/documents https://www.googleapis.com/auth/documents.readonly https://www.googleapis.com/auth/drive.file"
       GMAIL_AUTHORIZATION_URL      = "https://accounts.google.com/o/oauth2/v2/auth"
       GMAIL_TOKEN_URL              = "https://oauth2.googleapis.com/token"
       GMAIL_BASE_URL               = "https://gmail.googleapis.com"

@@ -383,7 +383,7 @@ const PROVIDER_LOGO_URI: Record<string, string> = {
   stripe: 'https://console.stimulir.com/assets/integrations/stripe.svg',
   gmail: 'https://console.stimulir.com/assets/integrations/gmail.svg',
   outlook: 'https://console.stimulir.com/assets/integrations/outlook.svg',
-  google_workspace: 'https://console.stimulir.com/assets/integrations/gmail.svg',
+  google_workspace: 'https://console.stimulir.com/assets/integrations/google.svg',
 };
 
 const PROFILE_PROVIDER_LABELS: Record<string, string> = {
@@ -5130,8 +5130,8 @@ function BusinessProfileEditorModal({
                   <View style={styles.inlineSection}>
                     <Text style={styles.inlineSectionTitle}>Workspace Integrations</Text>
                     <Text style={styles.tabPlaceholderBody}>
-                      Per-business integrations for Google Workspace, GitHub, Linear, and Notion in enabled workspaces.
-                      Visible to Overlord users only.
+                      Connect your own workspace accounts for Google Workspace, GitHub, Linear, and Notion in enabled workspaces.
+                      Overlord users manage visibility here, but each OAuth grant belongs to the signed-in user.
                     </Text>
 
                     {loadingMcpIntegrations ? (

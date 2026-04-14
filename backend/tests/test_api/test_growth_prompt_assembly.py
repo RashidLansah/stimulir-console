@@ -96,6 +96,36 @@ async def test_growth_context_prompt_uses_govern_surface_mode_and_lifecycle_xml(
 
 
 @pytest.mark.asyncio
+async def test_growth_context_prompt_switches_contract_for_workspace_mode(monkeypatch):
+    assemble_mock = AsyncMock(return_value="<assembled_growth_prompt>")
+    monkeypatch.setattr("app.api.v1.growth.assemble_prompt", assemble_mock)
+
+    prompt = await growth.get_context_studio_system_prompt(
+        db=AsyncMock(),
+        mode="chat",
+        persona_selection=PersonaSelection(
+            mode="pipeline_strategist",
+            focus="focus",
+            goal="goal",
+            selection_reason="reason",
+        ),
+        user_prompt="Use the runtime to analyze the attached growth data and finish the shortlist.",
+        context={
+            "chat_mode": "workspace",
+            "tools_intended": ["developer_worker", "google_workspace"],
+        },
+    )
+
+    assert "<growth_workspace_runtime_contract>" in prompt
+    assert "Developer Worker or workspace runtime lane is active" in prompt
+    assert "Prefer programmatic tool execution" in prompt
+    kwargs = assemble_mock.await_args.kwargs
+    assert kwargs["variables"]["quality_requirements"].startswith("Answer as a runtime-backed growth analyst")
+    assert kwargs["variables"]["workspace_domain"] == "growth_workspace"
+    assert kwargs["runtime_context"]["chat_mode"] == "workspace"
+
+
+@pytest.mark.asyncio
 async def test_growth_context_prompt_appends_mode_addendum_for_browser(monkeypatch):
     assemble_mock = AsyncMock(return_value="<assembled_growth_prompt>")
     monkeypatch.setattr("app.api.v1.growth.assemble_prompt", assemble_mock)

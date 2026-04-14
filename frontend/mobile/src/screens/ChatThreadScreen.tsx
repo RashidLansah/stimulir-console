@@ -499,9 +499,13 @@ function starterPromptsForDomain(domain: 'finance' | 'engineering' | 'growth'): 
     ];
   }
   return [
-    'Review what needs approval this month.',
-    'Summarize tasks that still need context.',
-    'What looks risky in finance right now?',
+    'Review task status',
+    'Revenue dashboard',
+    'Outstanding items',
+    'Unpaid invoices',
+    'Missing receipts',
+    'Cash position',
+    'Bank reconciliation',
   ];
 }
 
@@ -679,7 +683,7 @@ export function ChatThreadScreen() {
     const title = String(route.params?.title || '').trim();
     if (title) return title;
     if (isTaskThread) return 'Task chat';
-    return mode === 'new' ? 'New chat' : 'Workspace chat';
+    return mode === 'new' ? 'Chat' : 'Workspace chat';
   }, [isTaskThread, mode, route.params?.title]);
   const monthKey = useMemo(() => monthScopeKey(monthScope), [monthScope]);
   const monthTitle = useMemo(() => formatMonthScopeTitle(monthScope), [monthScope]);
@@ -712,6 +716,7 @@ export function ChatThreadScreen() {
   }, [isWorkerAccessible, routeDomain]);
   const allowedToolSet = useMemo(() => new Set<ToolTag>(toolsIntended.map(canonicalizeToolTag)), [toolsIntended]);
   const starterPrompts = useMemo(() => starterPromptsForDomain(routeDomain), [routeDomain]);
+  const showInlineNewChatComposer = mode === 'new' && messages.length === 0 && !isTaskThread;
   const messageBlockStyle = useMemo(
     () => ({
       minHeight: compactUi ? 88 : 101.5,
@@ -774,10 +779,10 @@ export function ChatThreadScreen() {
   const threadContentStyle = useMemo(
     () => ({
       paddingHorizontal: horizontalPad,
-      paddingTop: spacing.xs,
-      paddingBottom: effectivePinnedAttachments.length > 0 ? 294 : 214,
+      paddingTop: showInlineNewChatComposer ? spacing.lg : spacing.xs,
+      paddingBottom: showInlineNewChatComposer ? mobileMetrics.bottomTabsHeight + spacing.xxl : effectivePinnedAttachments.length > 0 ? 294 : 214,
     }),
-    [effectivePinnedAttachments.length, horizontalPad]
+    [effectivePinnedAttachments.length, horizontalPad, showInlineNewChatComposer]
   );
   const pinnedTaskIds = useMemo(
     () => effectivePinnedAttachments.map((attachment) => String(attachment.id)),
@@ -1535,7 +1540,17 @@ export function ChatThreadScreen() {
     <SafeAreaView style={styles.safe}>
       <View style={styles.root}>
         <View style={styles.headerShell}>
-          {useHomeChrome ? (
+          {showInlineNewChatComposer ? (
+            <View style={styles.inlineHeaderRow}>
+              <TouchableOpacity
+                style={styles.headerIconButton}
+                onPress={handleBackPress}
+                accessibilityLabel={showHistoryShortcut ? 'Back to inbox' : 'Back'}
+              >
+                <Icon name="menu" size={16} color={colors.foreground} />
+              </TouchableOpacity>
+            </View>
+          ) : useHomeChrome ? (
             <View style={[styles.topBar, compactUi && styles.topBarCompact]}>
               <TouchableOpacity
                 style={[styles.headerChip, styles.headerChipCompany, compactUi && styles.headerChipCompact]}
@@ -1637,7 +1652,53 @@ export function ChatThreadScreen() {
             contentContainerStyle={threadContentStyle}
             onContentSizeChange={() => scrollRef.current?.scrollToEnd({ animated: true })}
           >
-            {messages.length === 0 ? (
+            {showInlineNewChatComposer ? (
+              <View style={styles.inlineNewChatWrap}>
+                <View style={[styles.composerCard, styles.inlineComposerCard]}>
+                  <TouchableOpacity style={[styles.plusButton, styles.inlineComposerButton]} onPress={() => setToolsOpen(true)}>
+                    <Icon name="plus" size={15} color={colors.mutedForeground} />
+                  </TouchableOpacity>
+
+                  <TextInput
+                    ref={inputRef}
+                    value={input}
+                    onChangeText={setInput}
+                    style={[styles.input, styles.inlineComposerInput]}
+                    placeholder="Message Stimulir..."
+                    placeholderTextColor="rgba(117,117,117,0.55)"
+                    autoCorrect={false}
+                    autoCapitalize="sentences"
+                  />
+
+                  <View style={styles.inlineComposerUtility}>
+                    <Icon name="clock" size={14} color={colors.mutedForeground} />
+                  </View>
+
+                  <TouchableOpacity
+                    style={[styles.sendButton, styles.inlineSendButton, sending && styles.sendButtonDisabled]}
+                    onPress={send}
+                    disabled={sending}
+                  >
+                    <Icon name="send" size={15} color={colors.primary} />
+                  </TouchableOpacity>
+                </View>
+
+                <View style={styles.inlinePromptCluster}>
+                  {starterPrompts.map((prompt: string) => (
+                    <TouchableOpacity
+                      key={prompt}
+                      style={styles.inlinePromptChip}
+                      onPress={() => {
+                        setInput(prompt);
+                        requestAnimationFrame(() => inputRef.current?.focus());
+                      }}
+                    >
+                      <Text style={styles.inlinePromptText}>{prompt}</Text>
+                    </TouchableOpacity>
+                  ))}
+                </View>
+              </View>
+            ) : messages.length === 0 ? (
               <View style={styles.emptyStateCard}>
                 <View style={styles.emptyStateMetaRow}>
                   <View style={styles.emptyStateMetaChip}>
@@ -1872,46 +1933,48 @@ export function ChatThreadScreen() {
           behavior={Platform.OS === 'ios' ? 'padding' : undefined}
           keyboardVerticalOffset={0}
         >
-          <View style={styles.composerWrap}>
-            {effectivePinnedAttachments.length > 0 ? (
-              <View style={styles.pinnedContextBlock}>
-                <View style={styles.pinnedContextHeader}>
-                  <Text style={styles.pinnedContextTitle}>Pinned task context</Text>
-                  <Text style={styles.pinnedContextMeta}>{effectivePinnedAttachments.length} selected</Text>
+          {showInlineNewChatComposer ? null : (
+            <View style={styles.composerWrap}>
+              {effectivePinnedAttachments.length > 0 ? (
+                <View style={styles.pinnedContextBlock}>
+                  <View style={styles.pinnedContextHeader}>
+                    <Text style={styles.pinnedContextTitle}>Pinned task context</Text>
+                    <Text style={styles.pinnedContextMeta}>{effectivePinnedAttachments.length} selected</Text>
+                  </View>
+                  <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.pinnedContextRow}>
+                    {effectivePinnedAttachments.map((attachment) => (
+                      <PinnedTaskContextCard
+                        key={attachment.id}
+                        attachment={attachment}
+                        routeDomain={routeDomain}
+                        onRemove={() => removePinnedTask(String(attachment.id))}
+                      />
+                    ))}
+                  </ScrollView>
                 </View>
-                <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.pinnedContextRow}>
-                  {effectivePinnedAttachments.map((attachment) => (
-                    <PinnedTaskContextCard
-                      key={attachment.id}
-                      attachment={attachment}
-                      routeDomain={routeDomain}
-                      onRemove={() => removePinnedTask(String(attachment.id))}
-                    />
-                  ))}
-                </ScrollView>
+              ) : null}
+              <View style={styles.composerCard}>
+                <TouchableOpacity style={styles.plusButton} onPress={() => setToolsOpen(true)}>
+                  <Icon name="plus" size={16} color={colors.foreground} />
+                </TouchableOpacity>
+
+                <TextInput
+                  ref={inputRef}
+                  value={input}
+                  onChangeText={setInput}
+                  style={styles.input}
+                  multiline
+                  placeholder="Message Stimulir..."
+                  placeholderTextColor="rgba(2,8,23,0.5)"
+                />
+
+                <TouchableOpacity style={[styles.sendButton, sending && styles.sendButtonDisabled]} onPress={send} disabled={sending}>
+                  <Icon name="send" size={16} color={colors.foreground} />
+                </TouchableOpacity>
               </View>
-            ) : null}
-            <View style={styles.composerCard}>
-              <TouchableOpacity style={styles.plusButton} onPress={() => setToolsOpen(true)}>
-                <Icon name="plus" size={16} color={colors.foreground} />
-              </TouchableOpacity>
-
-              <TextInput
-                ref={inputRef}
-                value={input}
-                onChangeText={setInput}
-                style={styles.input}
-                multiline
-                placeholder="Message Stimulir..."
-                placeholderTextColor="rgba(2,8,23,0.5)"
-              />
-
-              <TouchableOpacity style={[styles.sendButton, sending && styles.sendButtonDisabled]} onPress={send} disabled={sending}>
-                <Icon name="send" size={16} color={colors.foreground} />
-              </TouchableOpacity>
+              <Text style={styles.disclaimer}>Stimulir may make mistakes. Verify important information.</Text>
             </View>
-            <Text style={styles.disclaimer}>Stimulir may make mistakes. Verify important information.</Text>
-          </View>
+          )}
 
           <MobileBottomTabs active={bottomTabsActive} onNavigate={navigateTab} showHome={governModeEnabled} />
         </KeyboardAvoidingView>
@@ -2365,6 +2428,22 @@ const styles = StyleSheet.create({
     borderBottomColor: colors.border,
     backgroundColor: colors.card,
   },
+  inlineHeaderRow: {
+    paddingHorizontal: spacing.md,
+    paddingTop: spacing.sm,
+    paddingBottom: spacing.sm,
+    alignItems: 'flex-start',
+  },
+  headerIconButton: {
+    width: 36,
+    height: 36,
+    borderRadius: radii.md,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   header: {
     paddingHorizontal: spacing.md,
     paddingTop: spacing.sm,
@@ -2388,7 +2467,6 @@ const styles = StyleSheet.create({
   backText: { ...typography.bodyStrong, color: colors.foreground },
   headerCenter: { flex: 1, minWidth: 0, alignItems: 'center', paddingHorizontal: spacing.xs },
   headerTitle: { ...typography.bodyStrong, color: colors.foreground, fontWeight: '700', maxWidth: '100%' },
-  headerSub: { ...typography.caption, color: colors.mutedForeground, marginTop: 1, maxWidth: '100%' },
   headerModeInline: {
     flexShrink: 0,
   },
@@ -2410,6 +2488,71 @@ const styles = StyleSheet.create({
   },
   headerArtifactsText: { ...typography.bodyStrong, color: colors.foreground, fontWeight: '500' },
   center: { flex: 1, alignItems: 'center', justifyContent: 'center' },
+  inlineNewChatWrap: {
+    paddingTop: spacing.md,
+    alignItems: 'stretch',
+    gap: spacing.xl,
+  },
+  inlineComposerCard: {
+    minHeight: 50,
+    alignItems: 'center',
+    paddingHorizontal: spacing.md,
+    paddingTop: spacing.sm,
+    paddingBottom: spacing.sm,
+    gap: spacing.sm,
+  },
+  inlineComposerButton: {
+    width: 34,
+    height: 34,
+    borderRadius: radii.md,
+  },
+  inlineComposerInput: {
+    maxHeight: 44,
+    fontSize: 14,
+    lineHeight: 20,
+    paddingTop: 0,
+    paddingBottom: 0,
+    alignSelf: 'center',
+  },
+  inlineComposerUtility: {
+    width: 24,
+    height: 24,
+    alignItems: 'center',
+    justifyContent: 'center',
+    opacity: 0.72,
+  },
+  inlineSendButton: {
+    width: 34,
+    height: 34,
+    borderRadius: radii.md,
+    backgroundColor: colors.accent,
+    borderWidth: 1,
+    borderColor: colors.borderSoft,
+  },
+  inlinePromptCluster: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    justifyContent: 'center',
+    alignSelf: 'center',
+    gap: spacing.sm,
+    maxWidth: 292,
+  },
+  inlinePromptChip: {
+    minHeight: 34,
+    borderRadius: radii.pill,
+    borderWidth: 1,
+    borderColor: colors.borderSoft,
+    backgroundColor: colors.card,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  inlinePromptText: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    fontWeight: '500',
+  },
   emptyStateCard: {
     marginTop: spacing.sm,
     marginBottom: spacing.md,

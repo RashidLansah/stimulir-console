@@ -27,9 +27,187 @@ def test_google_workspace_status_payload_surfaces_missing_scopes(monkeypatch):
     payload = google_workspace.google_workspace_status_payload(row)
 
     assert payload["connected"] is True
+    assert payload["ready"] is False
+    assert payload["status"] == "needs_reconnect"
+    assert payload["connection_scope"] == "user"
     assert payload["connected_email"] == "hello@example.com"
     assert payload["scopes"] == ["https://example.com/gmail.readonly"]
     assert payload["missing_scopes"] == ["https://example.com/calendar.events"]
+    assert payload["docs_export_ready"] is False
+    assert payload["docs_export_missing_scopes"] == ["https://www.googleapis.com/auth/drive.file"]
+
+
+def test_google_workspace_status_payload_treats_missing_metadata_as_unknown_not_missing_every_scope():
+    row = SimpleNamespace(
+        enabled=True,
+        token_encrypted="encrypted-refresh-token",
+        config={},
+    )
+
+    payload = google_workspace.google_workspace_status_payload(row)
+
+    assert payload["connected"] is True
+    assert payload["ready"] is False
+    assert payload["status"] == "needs_reconnect"
+    assert payload["scope_metadata_available"] is False
+    assert payload["scopes"] == []
+    assert payload["missing_scopes"] == []
+
+
+def test_google_workspace_oauth_legacy_env_fallback_does_not_require_settings_attrs(monkeypatch):
+    monkeypatch.setattr(
+        google_workspace,
+        "settings",
+        SimpleNamespace(
+            GOOGLE_OAUTH_CLIENT_ID="",
+            GOOGLE_OAUTH_CLIENT_SECRET="",
+            USE_AWS_SECRETS_MANAGER=False,
+        ),
+    )
+    monkeypatch.delenv("GOOGLE_OAUTH_CLIENT_ID", raising=False)
+    monkeypatch.delenv("GOOGLE_OAUTH_CLIENT_SECRET", raising=False)
+    monkeypatch.setenv("USE_AWS_SECRETS_MANAGER", "false")
+    monkeypatch.setenv("GMAIL_CLIENT_ID", "legacy-google-client-id")
+    monkeypatch.setenv("GMAIL_CLIENT_SECRET", "legacy-google-client-secret")
+
+    assert google_workspace.google_oauth_client_id() == "legacy-google-client-id"
+    assert google_workspace.google_oauth_client_secret() == "legacy-google-client-secret"
+    assert google_workspace.google_oauth_ready() is True
+
+
+def test_google_oauth_scopes_appends_drive_file_for_structured_docs(monkeypatch):
+    monkeypatch.setattr(
+        google_workspace.settings,
+        "GOOGLE_OAUTH_SCOPES",
+        "https://example.com/gmail.readonly https://example.com/calendar.events",
+        raising=False,
+    )
+
+    assert google_workspace.google_capability_scopes() == [
+        "https://example.com/gmail.readonly",
+        "https://example.com/calendar.events",
+    ]
+    assert google_workspace.google_oauth_scopes() == [
+        "https://example.com/gmail.readonly",
+        "https://example.com/calendar.events",
+        "https://www.googleapis.com/auth/drive.file",
+    ]
+
+
+def test_google_workspace_status_payload_treats_broader_drive_scope_as_docs_export_ready():
+    row = SimpleNamespace(
+        enabled=True,
+        token_encrypted="encrypted-refresh-token",
+        config={
+            "oauth": {
+                "scope": "https://www.googleapis.com/auth/documents https://www.googleapis.com/auth/drive",
+                "connected_email": "hello@example.com",
+            }
+        },
+    )
+
+    payload = google_workspace.google_workspace_status_payload(row)
+
+    assert payload["docs_export_missing_scopes"] == []
+
+
+def test_google_workspace_oauth_retries_secrets_preload_when_google_config_is_missing(monkeypatch):
+    monkeypatch.setattr(
+        google_workspace,
+        "settings",
+        SimpleNamespace(
+            GOOGLE_OAUTH_CLIENT_ID="",
+            GOOGLE_OAUTH_CLIENT_SECRET="",
+            USE_AWS_SECRETS_MANAGER=True,
+        ),
+    )
+    monkeypatch.delenv("GOOGLE_OAUTH_CLIENT_ID", raising=False)
+    monkeypatch.delenv("GOOGLE_OAUTH_CLIENT_SECRET", raising=False)
+    monkeypatch.setattr(google_workspace, "_google_oauth_secrets_retry_attempted", False)
+
+    calls = {"count": 0}
+
+    def fake_preload() -> None:
+        calls["count"] += 1
+        monkeypatch.setenv("GOOGLE_OAUTH_CLIENT_ID", "reloaded-google-client-id")
+        monkeypatch.setenv("GOOGLE_OAUTH_CLIENT_SECRET", "reloaded-google-client-secret")
+
+    monkeypatch.setattr(google_workspace, "preload_secrets_into_env", fake_preload)
+
+    assert google_workspace.google_oauth_client_id() == "reloaded-google-client-id"
+    assert google_workspace.google_oauth_client_secret() == "reloaded-google-client-secret"
+    assert google_workspace.google_oauth_ready() is True
+    assert calls["count"] == 1
+
+
+async def test_backfill_google_workspace_oauth_metadata_populates_empty_scope_and_email(monkeypatch):
+    row = SimpleNamespace(config={}, updated_at=None)
+
+    class DummyDB:
+        def __init__(self) -> None:
+            self.flushed = False
+
+        async def flush(self) -> None:
+            self.flushed = True
+
+    db = DummyDB()
+
+    async def fake_fetch_scopes(_access_token: str) -> list[str]:
+        return [
+            "https://www.googleapis.com/auth/gmail.readonly",
+            "https://www.googleapis.com/auth/calendar.events",
+        ]
+
+    async def fake_fetch_profile(_access_token: str) -> dict[str, str]:
+        return {"emailAddress": "hello@example.com", "historyId": "12345"}
+
+    monkeypatch.setattr(google_workspace, "fetch_google_access_token_scopes", fake_fetch_scopes)
+    monkeypatch.setattr(google_workspace, "fetch_gmail_profile_from_access_token", fake_fetch_profile)
+
+    updated = await google_workspace.backfill_google_workspace_oauth_metadata(
+        db,
+        row=row,
+        access_token="live-access-token",
+        token_payload={},
+    )
+
+    oauth = updated.config["oauth"]
+    assert oauth["connected_email"] == "hello@example.com"
+    assert oauth["history_id"] == "12345"
+    assert oauth["scope"] == (
+        "https://www.googleapis.com/auth/gmail.readonly "
+        "https://www.googleapis.com/auth/calendar.events"
+    )
+    assert oauth["token_type"] == "Bearer"
+    assert db.flushed is True
+
+
+async def test_backfill_google_workspace_oauth_metadata_replaces_config_object(monkeypatch):
+    original_config = {}
+    row = SimpleNamespace(config=original_config, updated_at=None)
+
+    class DummyDB:
+        async def flush(self) -> None:
+            return None
+
+    async def fake_fetch_scopes(_access_token: str) -> list[str]:
+        return ["https://www.googleapis.com/auth/gmail.readonly"]
+
+    async def fake_fetch_profile(_access_token: str) -> dict[str, str]:
+        return {"emailAddress": "hello@example.com"}
+
+    monkeypatch.setattr(google_workspace, "fetch_google_access_token_scopes", fake_fetch_scopes)
+    monkeypatch.setattr(google_workspace, "fetch_gmail_profile_from_access_token", fake_fetch_profile)
+
+    updated = await google_workspace.backfill_google_workspace_oauth_metadata(
+        DummyDB(),
+        row=row,
+        access_token="live-access-token",
+        token_payload={},
+    )
+
+    assert updated.config is not original_config
+    assert updated.config["oauth"]["connected_email"] == "hello@example.com"
 
 
 def test_grid_artifact_to_sheet_payloads_converts_record_grids():
@@ -80,3 +258,18 @@ def test_artifact_text_for_google_doc_prefers_rendered_text_then_html_strip():
 
     assert rendered == "Rendered summary"
     assert html_fallback == "Hello\nworld"
+
+
+def test_artifact_html_for_google_doc_import_wraps_rendered_html_with_document_styles():
+    html_source = google_workspace._artifact_html_for_google_doc_import(
+        artifact_title="March 2026 Month-End Close Report",
+        artifact_type="text/markdown",
+        artifact_content="# ignored",
+        artifact_rendered_html="<h1>Month-End Close Status — March 2026</h1><table><tr><th>Status</th></tr><tr><td>Approved</td></tr></table>",
+        artifact_rendered_text="Ignored text",
+    )
+
+    assert "<!DOCTYPE html>" in html_source
+    assert "<title>March 2026 Month-End Close Report</title>" in html_source
+    assert "<table><tr><th>Status</th></tr><tr><td>Approved</td></tr></table>" in html_source
+    assert "border-collapse: collapse;" in html_source

@@ -26,6 +26,7 @@ from app.services.persona_router import PersonaSelection, select_persona
 from app.services.prompt_assembly import assemble_prompt, render_xml_evidence_sections
 from app.services.prompt_evidence import append_evidence_to_prompt, build_provider_evidence_bundle
 from app.services.business_provider_context import augment_business_provider_prompt_context
+from app.services.direct_calendar_invites import maybe_handle_direct_google_calendar_invite
 from app.services.prompt_calibration import (
     build_behavioral_prompt_variables,
     build_prompt_calibration_variables,
@@ -1701,6 +1702,17 @@ async def engineering_chat_stream(
         context=ctx,
     )
     last_user_message = user_messages[-1].content
+    direct_calendar_stream = await maybe_handle_direct_google_calendar_invite(
+        db=db,
+        http_request=http_request,
+        current_user=current_user,
+        scope=scope,
+        context=ctx,
+        user_prompt=last_user_message,
+        ops_domain="engineering_ops",
+    )
+    if direct_calendar_stream is not None:
+        return direct_calendar_stream
     persona_selection = select_persona(
         "engineering_ops",
         user_prompt=last_user_message,
@@ -1737,12 +1749,18 @@ async def engineering_chat_stream(
     try:
         from app.services.skill_loader import (
             match_and_format_skill,
+            restore_skill_from_context,
         )
 
         _skill_block: Optional[str] = None
         if not workspace_mode:
             _skill_block, _active_skill_meta = await match_and_format_skill(
                 user_message=last_user_message,
+                domain="engineering_ops",
+            )
+        if not _skill_block:
+            _skill_block, _active_skill_meta = restore_skill_from_context(
+                request.context,
                 domain="engineering_ops",
             )
         if _skill_block:
@@ -1797,7 +1815,14 @@ async def engineering_chat_stream(
     if workspace_mode:
         assembled_system = (
             f"{assembled_system}\n\n"
-            f"{build_workspace_runtime_identity_block(context=_stream_context)}"
+            + build_workspace_runtime_identity_block(
+                context=_stream_context,
+                task_descriptor="engineering repo/code task",
+                extra_rules=(
+                    "Treat this as a repository, filesystem, debugging, or implementation request; do NOT answer as an engineering overview bot.",
+                    "Do not pivot to GitHub/Linear ops summaries unless the user explicitly asks for them.",
+                ),
+            )
         )
         _stream_context["chat_mode"] = "workspace"
         if coding_intent:
@@ -2018,12 +2043,17 @@ async def _engineering_chat_stream_impl(
 
     # ── Skill matching and injection ──────────────────────────────────
     try:
-        from app.services.skill_loader import match_and_format_skill
+        from app.services.skill_loader import match_and_format_skill, restore_skill_from_context
         _skill_block = None
         _active_skill_meta = None
         if not workspace_mode:
             _skill_block, _active_skill_meta = await match_and_format_skill(
                 user_message=last_user_message,
+                domain="engineering_ops",
+            )
+        if not _skill_block:
+            _skill_block, _active_skill_meta = restore_skill_from_context(
+                request.context,
                 domain="engineering_ops",
             )
         if _skill_block:
@@ -2059,7 +2089,14 @@ async def _engineering_chat_stream_impl(
     if workspace_mode:
         assembled_system = (
             f"{assembled_system}\n\n"
-            f"{build_workspace_runtime_identity_block(context=ctx)}"
+            + build_workspace_runtime_identity_block(
+                context=ctx,
+                task_descriptor="engineering repo/code task",
+                extra_rules=(
+                    "Treat this as a repository, filesystem, debugging, or implementation request; do NOT answer as an engineering overview bot.",
+                    "Do not pivot to GitHub/Linear ops summaries unless the user explicitly asks for them.",
+                ),
+            )
         )
 
     prompt = assembled_system + "\n\n" + _build_prompt_from_messages(request.messages)

@@ -8,6 +8,7 @@ from uuid import uuid4
 
 import pytest
 
+from app.services.coding_runtime_client import CodingRuntimeClientError
 from app.services.autumn import AutumnError
 from app.services.workspace_tool_runtime_orchestrator import WorkspaceToolRuntimeOrchestrator
 
@@ -35,6 +36,18 @@ def _collect_final_text(payloads: list[dict]) -> str:
             if isinstance(part, dict) and str(part.get("type") or "") == "text"
         )
     return streamed + completed
+
+
+def _checkpoint_payload(payload: dict) -> dict:
+    direct = payload.get("checkpoint")
+    if isinstance(direct, dict):
+        return direct
+    nested = (payload.get("data") or {}).get("checkpoint")
+    return nested if isinstance(nested, dict) else {}
+
+
+def _runtime_not_found() -> CodingRuntimeClientError:
+    return CodingRuntimeClientError("session not found", status_code=404)
 
 
 def test_extract_github_repo_from_markdown_link_text():
@@ -237,9 +250,14 @@ async def test_stream_chat_turn_uses_coding_runtime_for_workspace_mode(monkeypat
         integration_owner_user_id=uuid4(),
     )
     call_order: list[tuple] = []
+    get_session_calls = 0
 
     async def fake_get_session(_session_id: str):
+        nonlocal get_session_calls
+        get_session_calls += 1
         call_order.append(("get_session", _session_id))
+        if get_session_calls == 1:
+            raise _runtime_not_found()
         return {"eventCount": 7}
 
     async def fake_send_message(_session_id: str, _request):
@@ -307,6 +325,15 @@ async def test_stream_chat_turn_uses_coding_runtime_for_workspace_mode(monkeypat
         and p.get("runtime_label") == "Code Runtime"
         for p in payloads
     )
+    create_session_mock = orchestrator.coding_runtime.create_session
+    assert create_session_mock.await_count == 1
+    session_request = create_session_mock.await_args.args[0]
+    assert any(
+        p.get("type") == "runtime_checkpoint"
+        and _checkpoint_payload(p).get("status") == "session_ready"
+        and _checkpoint_payload(p).get("session_id") == session_request.session_id
+        for p in payloads
+    )
     assert any(p.get("type") == "reasoning_delta" and p.get("reasoning") == "Inspecting repo root" for p in payloads)
     assert any(
         p.get("type") == "status_update"
@@ -320,9 +347,6 @@ async def test_stream_chat_turn_uses_coding_runtime_for_workspace_mode(monkeypat
         and p.get("tool_name") == "grep_search"
         for p in payloads
     )
-    create_session_mock = orchestrator.coding_runtime.create_session
-    assert create_session_mock.await_count == 1
-    session_request = create_session_mock.await_args.args[0]
     assert session_request.session_id.endswith(":repo:tosi-n--smart-form:schema:wsrepo-v2")
     assert session_request.cwd == "/workspace/bp123/smart-form"
     send_message_call = next(call for call in call_order if call[0] == "send_message")
@@ -335,6 +359,138 @@ async def test_stream_chat_turn_uses_coding_runtime_for_workspace_mode(monkeypat
     assert "Git repository root and current working directory" in sent_request.system_prompt
     assert "backend, frontend, and docs" in _collect_final_text(payloads)
     assert payloads[-1].get("type") == "done"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("domain", ["finance", "growth"])
+async def test_stream_chat_turn_uses_coding_runtime_for_non_engineering_workspace_mode(monkeypatch, domain: str):
+    orchestrator = WorkspaceToolRuntimeOrchestrator()
+    call_order: list[tuple] = []
+    get_session_calls = 0
+
+    async def fake_get_session(_session_id: str):
+        nonlocal get_session_calls
+        get_session_calls += 1
+        call_order.append(("get_session", _session_id))
+        if get_session_calls == 1:
+            raise _runtime_not_found()
+        return {"eventCount": 3}
+
+    async def fake_send_message(_session_id: str, _request):
+        call_order.append(("send_message", _session_id, _request))
+        return {"accepted": True}
+
+    async def fake_stream_events(_session_id: str, *, offset: int = 0):
+        call_order.append(("stream_events", _session_id, offset))
+        yield {"type": "status_update", "data": {"label": "Using Tool", "detail": "Running notebook analysis"}}
+        yield {"type": "item.delta", "data": {"delta": "Runtime completed the analysis."}}
+        yield {"type": "turn.ended", "data": {}}
+
+    monkeypatch.setattr(orchestrator.coding_runtime, "is_configured", lambda: True)
+    monkeypatch.setattr(orchestrator.coding_runtime, "create_session", AsyncMock(return_value={"sessionId": f"{domain}:workspace"}))
+    monkeypatch.setattr(orchestrator.coding_runtime, "get_session", fake_get_session)
+    monkeypatch.setattr(orchestrator.coding_runtime, "send_message", fake_send_message)
+    monkeypatch.setattr(orchestrator.coding_runtime, "stream_events", fake_stream_events)
+
+    payloads: list[dict] = []
+    async for line in orchestrator.stream_chat_turn(
+        domain=domain,
+        context={
+            "business_profile_id": str(uuid4()),
+            "chat_mode": "workspace",
+            "sandbox_workspace_path": "/workspace/bp123",
+            "sandbox_permission_profile": "default",
+        },
+        messages=[{"role": "user", "content": "Use the runtime to finish the attached analysis."}],
+        system_prompt="workspace prompt",
+        db=AsyncMock(),
+        current_user={"id": str(uuid4())},
+    ):
+        payloads.append(_parse_sse_line(line))
+
+    assert any(
+        p.get("type") == "runtime_selected"
+        and p.get("runtime_lane") == "code-runtime"
+        and p.get("runtime_label") == "Code Runtime"
+        for p in payloads
+    )
+    create_session_mock = orchestrator.coding_runtime.create_session
+    request = create_session_mock.await_args.args[0]
+    assert any(
+        p.get("type") == "runtime_checkpoint"
+        and _checkpoint_payload(p).get("status") == "session_ready"
+        and _checkpoint_payload(p).get("session_id") == request.session_id
+        for p in payloads
+    )
+    assert request.cwd == "/workspace/bp123"
+    assert request.ops_domain == domain
+    assert request.permission_mode == "default"
+    send_message_call = next(call for call in call_order if call[0] == "send_message")
+    assert call_order.index(("get_session", request.session_id)) < call_order.index(send_message_call)
+    assert ("stream_events", request.session_id, 3) in call_order
+    assert "Runtime completed the analysis." in _collect_final_text(payloads)
+    assert payloads[-1].get("type") == "done"
+
+
+@pytest.mark.asyncio
+async def test_stream_chat_turn_reuses_existing_runtime_session_without_recreating(monkeypatch):
+    orchestrator = WorkspaceToolRuntimeOrchestrator()
+    runtime_session_id = "engineering:workspace:repo:tosi-n--smart-form:schema:wsrepo-v2"
+
+    async def fake_stream_events(_session_id: str, *, offset: int = 0):
+        assert _session_id == runtime_session_id
+        assert offset == 9
+        yield {"type": "item.delta", "data": {"delta": "Continuing the existing runtime session."}}
+        yield {"type": "turn.ended", "data": {}}
+
+    create_session = AsyncMock(return_value={"sessionId": runtime_session_id})
+    get_session = AsyncMock(return_value={"eventCount": 9})
+    send_message = AsyncMock(return_value={"accepted": True})
+    resolve_repo_context = AsyncMock(side_effect=AssertionError("repo resolution should not run on resumed session"))
+
+    monkeypatch.setattr(orchestrator.coding_runtime, "is_configured", lambda: True)
+    monkeypatch.setattr(orchestrator.coding_runtime, "create_session", create_session)
+    monkeypatch.setattr(orchestrator.coding_runtime, "get_session", get_session)
+    monkeypatch.setattr(orchestrator.coding_runtime, "send_message", send_message)
+    monkeypatch.setattr(orchestrator.coding_runtime, "stream_events", fake_stream_events)
+    monkeypatch.setattr(orchestrator, "_resolve_workspace_repo_context", resolve_repo_context)
+
+    payloads: list[dict] = []
+    async for line in orchestrator.stream_chat_turn(
+        domain="engineering",
+        context={
+            "business_profile_id": str(uuid4()),
+            "chat_mode": "workspace",
+            "chat_session_id": "engineering:workspace",
+            "sandbox_workspace_path": "/workspace/bp123",
+            "resume_runtime_session_id": runtime_session_id,
+            "resume_runtime_checkpoint": {
+                "runtimeSessionId": runtime_session_id,
+                "repo_root": "/workspace/bp123/smart-form",
+                "runtimeLane": "code-runtime",
+                "status": "awaiting_input",
+            },
+        },
+        messages=[{"role": "user", "content": "continue"}],
+        system_prompt="workspace prompt",
+        db=AsyncMock(),
+        current_user={"id": str(uuid4())},
+    ):
+        payloads.append(_parse_sse_line(line))
+
+    create_session.assert_not_called()
+    resolve_repo_context.assert_not_called()
+    get_session.assert_awaited_once_with(runtime_session_id)
+    send_message.assert_awaited_once()
+    checkpoint = next(
+        _checkpoint_payload(payload)
+        for payload in payloads
+        if payload.get("type") == "runtime_checkpoint"
+    )
+    assert checkpoint["session_id"] == runtime_session_id
+    assert checkpoint["repo_root"] == "/workspace/bp123/smart-form"
+    assert checkpoint["session_reused"] is True
+    assert "Continuing the existing runtime session." in _collect_final_text(payloads)
 
 
 @pytest.mark.asyncio
@@ -636,7 +792,7 @@ async def test_workspace_coding_runtime_bootstraps_repo_before_first_message(mon
         yield {"type": "turn.ended", "data": {}}
 
     create_session = AsyncMock(return_value={"sessionId": "engineering:workspace"})
-    get_session = AsyncMock(return_value={"eventCount": 4})
+    get_session = AsyncMock(side_effect=[_runtime_not_found(), {"eventCount": 4}])
     send_message = AsyncMock(return_value={"accepted": True})
     ensure_workspace_exists = AsyncMock(return_value=None)
     clone_repo_for_session = AsyncMock(return_value=None)
@@ -678,6 +834,12 @@ async def test_workspace_coding_runtime_bootstraps_repo_before_first_message(mon
     request = create_session.await_args.args[0]
     assert request.cwd == "/workspace/bp123/smart-form"
     assert request.session_id == "engineering:workspace:repo:tosi-n--smart-form:schema:wsrepo-v2"
+    assert any(
+        p.get("type") == "runtime_checkpoint"
+        and _checkpoint_payload(p).get("session_id") == request.session_id
+        and _checkpoint_payload(p).get("repo_root") == "/workspace/bp123/smart-form"
+        for p in payloads
+    )
     ensure_workspace_exists.assert_awaited_once_with(
         "engineering:workspace:repo:tosi-n--smart-form:schema:wsrepo-v2",
         workspace_path="/workspace/bp123",
@@ -690,7 +852,8 @@ async def test_workspace_coding_runtime_bootstraps_repo_before_first_message(mon
         clone_path="/workspace/bp123/smart-form",
         access_token="ghs_test_token",
     )
-    get_session.assert_awaited_once_with("engineering:workspace:repo:tosi-n--smart-form:schema:wsrepo-v2")
+    assert get_session.await_args_list[0].args == ("engineering:workspace:repo:tosi-n--smart-form:schema:wsrepo-v2",)
+    assert get_session.await_args_list[1].args == ("engineering:workspace:repo:tosi-n--smart-form:schema:wsrepo-v2",)
     send_message.assert_awaited_once()
     assert stream_event_calls == [("engineering:workspace:repo:tosi-n--smart-form:schema:wsrepo-v2", 4)]
     assert any(p.get("type") == "content" and p.get("content") == "Repo ready" for p in payloads)

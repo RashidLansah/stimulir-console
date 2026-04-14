@@ -32,6 +32,8 @@ def test_workspace_identity_block_includes_real_skill_path():
     assert "workspace mode" in block
     assert "backend/skills" in block
     assert "sessions_spawn" in block
+    assert "Prefer programmatic tool execution" in block
+    assert "Work the task through to a concrete result" in block
 
 
 def test_workspace_mode_resolution_and_coding_intent_inference():

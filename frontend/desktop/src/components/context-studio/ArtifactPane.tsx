@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import DOMPurify from 'dompurify';
 import ReactMarkdown from 'react-markdown';
 import type { Components } from 'react-markdown';
@@ -212,11 +212,13 @@ export function ArtifactContent({
   showSource = false,
   onRepairArtifact,
   onSaveArtifact,
+  exportContentRef,
 }: {
   artifact: ArtifactRecord;
   showSource?: boolean;
   onRepairArtifact?: (artifact: ArtifactRecord) => void | Promise<void>;
   onSaveArtifact?: (artifact: ArtifactRecord, content: string) => void | Promise<void>;
+  exportContentRef?: RefObject<HTMLDivElement | null>;
 }) {
   const saveTimerRef = useRef<number | null>(null);
   const [draftContent, setDraftContent] = useState(artifact.content || '');
@@ -440,7 +442,7 @@ export function ArtifactContent({
           )}
         </div>
       ) : (
-        <>
+        <div ref={exportContentRef} data-artifact-export-body className="min-w-0">
           {previewArtifact.type === 'text/markdown' && (
             <div className="prose prose-sm max-w-none min-w-0 break-words chat-prose">
               <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
@@ -535,7 +537,7 @@ export function ArtifactContent({
               {previewArtifact.content}
             </pre>
           )}
-        </>
+        </div>
       )}
     </div>
   );
@@ -809,73 +811,196 @@ function buildWordDocumentHtml(title: string, bodyHtml: string): string {
 </html>`;
 }
 
-async function buildRenderedPdfBlob(title: string, bodyHtml: string): Promise<Blob> {
+function buildPdfDocumentHtml(title: string, bodyHtml: string): string {
+  const safeTitle = escapeHtml(title || 'Artifact');
+  return `<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>${safeTitle}</title>
+  <style>
+    html { background: #ffffff !important; color: #111827 !important; color-scheme: light !important; }
+    *, *::before, *::after { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 28px;
+      background: #ffffff !important;
+      color: #111827 !important;
+      font-family: Arial, 'Helvetica Neue', Helvetica, sans-serif;
+      font-size: 11pt;
+      line-height: 1.45;
+      -webkit-print-color-adjust: exact;
+      print-color-adjust: exact;
+    }
+    h1, h2, h3, h4, h5, h6 {
+      margin: 0 0 10px;
+      color: #111827 !important;
+      line-height: 1.2;
+      page-break-after: avoid;
+    }
+    h1 { font-size: 20pt; }
+    h2 { font-size: 15pt; margin-top: 18px; }
+    h3 { font-size: 12.5pt; margin-top: 16px; }
+    p, li, div, span, strong, em, b, i, small {
+      color: #111827 !important;
+      background: transparent !important;
+    }
+    p, ul, ol, blockquote, pre, table { margin: 0 0 12px; }
+    ul, ol { padding-left: 20px; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      table-layout: fixed;
+      background: #ffffff !important;
+    }
+    tr { background: #ffffff !important; }
+    th, td {
+      border: 1px solid #d1d5db !important;
+      padding: 6px 8px;
+      text-align: left;
+      vertical-align: top;
+      background: #ffffff !important;
+      color: #111827 !important;
+      font-size: 10.5pt;
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+    th {
+      background: #f9f5f0 !important;
+      font-weight: 700;
+    }
+    code, pre {
+      font-family: 'IBM Plex Mono', 'SFMono-Regular', Menlo, monospace;
+      color: #111827 !important;
+    }
+    code {
+      background: #f3f0eb !important;
+      padding: 1px 4px;
+      border-radius: 4px;
+    }
+    pre {
+      white-space: pre-wrap;
+      border: 1px solid #e5e7eb;
+      padding: 10px;
+      border-radius: 8px;
+      background: #f8fafc !important;
+      font-size: 9.5pt;
+    }
+    hr {
+      border: 0;
+      border-top: 1px solid #d1d5db;
+      margin: 16px 0;
+    }
+    a { color: #1d4ed8 !important; text-decoration: underline; }
+    img, svg { max-width: 100%; height: auto; }
+  </style>
+</head>
+<body data-pdf-render-root="true">
+  ${bodyHtml}
+</body>
+</html>`;
+}
+
+async function buildRenderedPdfBlob(documentHtml: string): Promise<Blob> {
   const html2pdfModule = await import('html2pdf.js');
   const html2pdfFactory = (html2pdfModule.default || html2pdfModule) as any;
   if (typeof html2pdfFactory !== 'function') {
     throw new Error('html2pdf.js is unavailable');
   }
-  const htmlSource = `<!doctype html>
-<html>
-<head>
-  <meta charset="utf-8" />
-  <style>
-    body {
-      margin: 0;
-      padding: 24px;
-      color: #111827;
-      background: #ffffff;
-      font-family: Georgia, 'Times New Roman', serif;
-      font-size: 14px;
-      line-height: 1.55;
-    }
-    h1 { margin: 0 0 16px; font-size: 26px; line-height: 1.2; }
-    h2, h3, h4, h5, h6 { margin: 14px 0 8px; }
-    p { margin: 0 0 10px; }
-    table { border-collapse: collapse; width: 100%; margin: 12px 0; }
-    th, td { border: 1px solid #d1d5db; padding: 6px 8px; text-align: left; vertical-align: top; }
-    code, pre {
-      font-family: 'IBM Plex Mono', 'SFMono-Regular', Menlo, monospace;
-      font-size: 12px;
-    }
-    pre {
-      white-space: pre-wrap;
-      border: 1px solid #e5e7eb;
-      border-radius: 8px;
-      padding: 10px;
-      margin: 10px 0;
-    }
-  </style>
-</head>
-<body>
-  <h1>${escapeHtml(title || 'Artifact')}</h1>
-  <div>${bodyHtml}</div>
-</body>
-</html>`;
+  const parsed = new DOMParser().parseFromString(documentHtml, 'text/html');
+  const mount = document.createElement('div');
+  mount.setAttribute('aria-hidden', 'true');
+  mount.style.cssText = [
+    'position:fixed',
+    'left:-20000px',
+    'top:0',
+    'width:794px',
+    'pointer-events:none',
+    'opacity:0',
+    'z-index:-1',
+    'background:#ffffff',
+  ].join(';');
 
-  const worker = html2pdfFactory()
-    .set({
-      margin: [18, 18, 18, 18],
-      pagebreak: { mode: ['css', 'legacy'] },
-      html2canvas: {
-        scale: 2,
-        useCORS: true,
-        backgroundColor: '#ffffff',
-        logging: false,
-      },
-      jsPDF: {
-        unit: 'pt',
-        format: 'a4',
-        orientation: 'portrait',
-      },
-    })
-    .from(htmlSource, 'string')
-    .toPdf();
-  const result = await worker.outputPdf('blob');
-  if (result instanceof Blob) {
-    return result;
+  let renderRoot: HTMLElement | null = null;
+  const isJsdom = /jsdom/i.test(String(window.navigator.userAgent || ''));
+
+  if (isJsdom) {
+    const surface = document.createElement('div');
+    surface.setAttribute('data-pdf-render-root', 'true');
+    surface.style.cssText = [
+      'width:794px',
+      'min-height:1123px',
+      'box-sizing:border-box',
+      'background:#ffffff',
+      'color:#111827',
+      'color-scheme:light',
+      'overflow:hidden',
+    ].join(';');
+    parsed.head.querySelectorAll('style').forEach((styleNode) => {
+      surface.appendChild(styleNode.cloneNode(true));
+    });
+    while (parsed.body.firstChild) {
+      surface.appendChild(parsed.body.firstChild);
+    }
+    mount.appendChild(surface);
+    renderRoot = surface;
+  } else {
+    const frame = document.createElement('iframe');
+    frame.setAttribute('data-pdf-render-frame', 'true');
+    frame.style.cssText = [
+      'width:794px',
+      'height:1123px',
+      'border:0',
+      'background:#ffffff',
+      'color-scheme:light',
+    ].join(';');
+    mount.appendChild(frame);
+    document.body.appendChild(mount);
+
+    const frameDoc = frame.contentDocument;
+    if (!frameDoc) {
+      mount.remove();
+      throw new Error('Unable to create isolated PDF document');
+    }
+    frameDoc.documentElement.innerHTML = parsed.documentElement.innerHTML;
+    renderRoot = frameDoc.querySelector('[data-pdf-render-root="true"]') as HTMLElement | null;
   }
-  return new Blob([result], { type: 'application/pdf' });
+  if (!mount.isConnected) {
+    document.body.appendChild(mount);
+  }
+
+  try {
+    if (!renderRoot) {
+      throw new Error('Unable to prepare PDF render root');
+    }
+    await new Promise((resolve) => window.requestAnimationFrame(() => resolve(null)));
+    const worker = html2pdfFactory()
+      .set({
+        margin: [18, 18, 18, 18],
+        pagebreak: { mode: ['css', 'legacy'] },
+        html2canvas: {
+          scale: 2,
+          useCORS: true,
+          backgroundColor: '#ffffff',
+          logging: false,
+          windowWidth: 794,
+        },
+        jsPDF: {
+          unit: 'pt',
+          format: 'a4',
+          orientation: 'portrait',
+        },
+      })
+      .from(renderRoot)
+      .toPdf();
+    const result = await worker.outputPdf('blob');
+    if (result instanceof Blob) {
+      return result;
+    }
+    return new Blob([result], { type: 'application/pdf' });
+  } finally {
+    mount.remove();
+  }
 }
 
 function normalizeForPdf(value: string): string {
@@ -1148,7 +1273,7 @@ export function ArtifactPane({
   const copyMenuRef = useRef<HTMLDivElement | null>(null);
   const downloadMenuRef = useRef<HTMLDivElement | null>(null);
   const publishMenuRef = useRef<HTMLDivElement | null>(null);
-  const artifactRenderRef = useRef<HTMLDivElement | null>(null);
+  const artifactExportRef = useRef<HTMLDivElement | null>(null);
   const [publishMenuOpen, setPublishMenuOpen] = useState<boolean>(false);
   const copyResetTimer = useRef<number | null>(null);
   const downloadResetTimer = useRef<number | null>(null);
@@ -1305,8 +1430,9 @@ export function ArtifactPane({
    * self-contained for DOCX, PDF, Notion, and email export.
    */
   const captureDomSnapshot = (): ArtifactRenderSnapshot | null => {
-    const container = artifactRenderRef.current;
+    const container = artifactExportRef.current;
     if (!container) return null;
+    if (container.querySelector('iframe')) return null;
     const rawHtml = container.innerHTML?.trim();
     if (!rawHtml) return null;
 
@@ -1419,11 +1545,12 @@ export function ArtifactPane({
 
   const handleDownloadPdf = async () => {
     try {
-      const renderSnapshot = await getExportSnapshot();
+      const renderSnapshot = await buildArtifactRenderSnapshot(displayedArtifact);
       const filename = `${slugifyArtifactTitle(displayedArtifact.title)}-v${displayedArtifact.version}.pdf`;
+      const docHtml = buildPdfDocumentHtml(displayedArtifact.title, renderSnapshot.html);
       let pdfBlob: Blob;
       try {
-        pdfBlob = await buildRenderedPdfBlob(displayedArtifact.title, renderSnapshot.html);
+        pdfBlob = await buildRenderedPdfBlob(docHtml);
       } catch {
         pdfBlob = buildSimplePdfBlob(renderSnapshot.text);
       }
@@ -1701,14 +1828,13 @@ export function ArtifactPane({
       <div
         className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden bg-[hsl(var(--chat-bg,30_25%_98%))]"
       >
-        <div ref={artifactRenderRef}>
-          <ArtifactContent
-            artifact={displayedArtifact}
-            showSource={showSource}
-            onRepairArtifact={onRepairArtifact}
-            onSaveArtifact={onSaveArtifact}
-          />
-        </div>
+        <ArtifactContent
+          artifact={displayedArtifact}
+          showSource={showSource}
+          onRepairArtifact={onRepairArtifact}
+          onSaveArtifact={onSaveArtifact}
+          exportContentRef={artifactExportRef}
+        />
       </div>
     </div>
   );

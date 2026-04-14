@@ -163,7 +163,7 @@ function describeAnalysisPhase(phase: string): string {
  * version as the base and carry over any missing rich parts from the local
  * copy.  Messages only in the backend set are returned as-is.
  */
-function mergeLocalRichParts(
+export function mergeLocalRichParts(
   backendMessages: ChatMessage[],
   localMessages: ChatMessage[],
 ): ChatMessage[] {
@@ -177,6 +177,28 @@ function mergeLocalRichParts(
   return backendMessages.map((backendMsg) => {
     const localMsg = localById.get(backendMsg.id);
     if (!localMsg) return backendMsg;
+
+    const backendContent = String(backendMsg.content || '');
+    const localContent = String(localMsg.content || '');
+    const backendHasArtifacts = /<antArtifact\b/i.test(backendContent);
+    const localHasArtifacts = /<antArtifact\b/i.test(localContent);
+    const mergedContent = !backendHasArtifacts && localHasArtifacts ? localContent : backendContent;
+
+    const backendMetadata = (backendMsg.metadata && typeof backendMsg.metadata === 'object')
+      ? backendMsg.metadata as Record<string, any>
+      : null;
+    const localMetadata = (localMsg.metadata && typeof localMsg.metadata === 'object')
+      ? localMsg.metadata as Record<string, any>
+      : null;
+    const backendArtifacts = Array.isArray(backendMetadata?.artifacts) ? backendMetadata.artifacts : null;
+    const localArtifacts = Array.isArray(localMetadata?.artifacts) ? localMetadata.artifacts : null;
+    const mergedMetadata =
+      !backendArtifacts?.length && localArtifacts?.length
+        ? {
+            ...(backendMetadata || {}),
+            artifacts: localArtifacts,
+          }
+        : backendMsg.metadata;
 
     // --- Carry over widget contentParts missing from the backend ---
     const backendParts = backendMsg.contentParts || [];
@@ -237,11 +259,17 @@ function mergeLocalRichParts(
       });
     }
 
-    const needsMerge = mergedParts !== backendParts || mergedToolCalls !== backendToolCalls;
+    const needsMerge =
+      mergedParts !== backendParts ||
+      mergedToolCalls !== backendToolCalls ||
+      mergedContent !== backendContent ||
+      mergedMetadata !== backendMsg.metadata;
     if (!needsMerge) return backendMsg;
 
     return {
       ...backendMsg,
+      content: mergedContent,
+      metadata: mergedMetadata,
       contentParts: mergedParts,
       toolCalls: mergedToolCalls,
     };
@@ -268,6 +296,111 @@ function normalizeStatusPartFields(event: Record<string, any>, eventData: Record
     statusFamily: statusFamily || undefined,
     workerType: workerType || undefined,
     taskId: taskId || undefined,
+  };
+}
+
+function asRecord(value: unknown): Record<string, any> | null {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, any>)
+    : null;
+}
+
+function getMessageMetadata(message: ChatMessage | null | undefined): Record<string, any> {
+  return asRecord(message?.metadata) || {};
+}
+
+function getMessageRuntimeCheckpoint(message: ChatMessage | null | undefined): Record<string, any> | null {
+  return asRecord(getMessageMetadata(message).runtimeCheckpoint);
+}
+
+function mergeMessageMetadata(
+  message: ChatMessage,
+  patch: Record<string, unknown>,
+): Record<string, any> {
+  const next = { ...getMessageMetadata(message) };
+  for (const [key, value] of Object.entries(patch)) {
+    if (value === undefined) continue;
+    next[key] = value;
+  }
+  return next;
+}
+
+function isLikelyContinuationPrompt(content: string): boolean {
+  const normalized = String(content || '').trim().toLowerCase();
+  if (!normalized) return false;
+  if (normalized.length > 80) return false;
+  return /^(continue|carry on|go on|keep going|proceed|resume|finish (it|this)|complete (it|this)|try again|keep working|what next)\b/.test(normalized);
+}
+
+function pickPendingConfirmationCard(cards: unknown): Record<string, any> | null {
+  if (!Array.isArray(cards)) return null;
+  for (const rawCard of cards) {
+    const card = asRecord(rawCard);
+    if (!card) continue;
+    if (String(card.type || '').trim() !== 'pending_confirmation' && !card.requiresConfirmation) {
+      continue;
+    }
+    return {
+      cardId: String(card.cardId || card.id || '').trim() || undefined,
+      title: String(card.title || '').trim() || undefined,
+      capabilityKey:
+        String(card.capabilityKey || card.capability_key || '').trim() || undefined,
+      invocationId:
+        String(card.invocationId || card.invocation_id || '').trim() || undefined,
+    };
+  }
+  return null;
+}
+
+function extractContinuationState(
+  messages: ChatMessage[],
+  nextUserContent: string,
+): {
+  runtimeCheckpoint: Record<string, any> | null;
+  activeSkill: Record<string, any> | null;
+  resumeWorkspaceMode: boolean;
+} {
+  const continuationPrompt = isLikelyContinuationPrompt(nextUserContent);
+  let runtimeCheckpoint: Record<string, any> | null = null;
+  let activeSkill: Record<string, any> | null = null;
+
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    if (message.role !== 'assistant') continue;
+    const metadata = getMessageMetadata(message);
+    const checkpoint = getMessageRuntimeCheckpoint(message);
+    const skillId = String(metadata.skillId || '').trim();
+    const skillName = String(metadata.skillName || message.skillName || '').trim();
+    const skillVersion = String(metadata.skillVersion || '').trim();
+
+    if (!runtimeCheckpoint && checkpoint) {
+      runtimeCheckpoint = checkpoint;
+    }
+
+    if (!activeSkill && skillId) {
+      activeSkill = {
+        skill_id: skillId,
+        skill_name: skillName || skillId,
+        ...(skillVersion ? { skill_version: skillVersion } : {}),
+      };
+    }
+
+    if (runtimeCheckpoint && activeSkill) break;
+  }
+
+  const checkpointStatus = String(runtimeCheckpoint?.status || '').trim().toLowerCase();
+  const unfinishedCheckpoint = Boolean(
+    runtimeCheckpoint && checkpointStatus && checkpointStatus !== 'completed' && checkpointStatus !== 'failed',
+  );
+  const runtimeLane = String(
+    runtimeCheckpoint?.runtimeLane || runtimeCheckpoint?.runtime_lane || '',
+  ).trim();
+  const resumeWorkspaceMode = unfinishedCheckpoint && runtimeLane === 'code-runtime';
+
+  return {
+    runtimeCheckpoint: unfinishedCheckpoint || continuationPrompt ? runtimeCheckpoint : null,
+    activeSkill: unfinishedCheckpoint || continuationPrompt ? activeSkill : null,
+    resumeWorkspaceMode,
   };
 }
 
@@ -887,6 +1020,14 @@ function extractDeveloperWorkerRuntimePrefs(
   return null;
 }
 
+function mapDeveloperWorkerPermissionMode(
+  permissionProfile?: 'default' | 'full'
+): 'default' | 'bypass' | undefined {
+  if (permissionProfile === 'full') return 'bypass';
+  if (permissionProfile === 'default') return 'default';
+  return undefined;
+}
+
 function buildArtifactBlock(eventArtifact: {
   id?: string;
   identifier?: string;
@@ -1207,6 +1348,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
   // Refs
   const streamRef = useRef<ReturnType<typeof createChatStream> | null>(null);
   const sessionRef = useRef<ChatSession | null>(null);
+  const messagesRef = useRef<ChatMessage[]>([]);
   const lastMessageRef = useRef<{
     content: string;
     attachments?: ChatAttachment[];
@@ -1219,6 +1361,10 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
   const abortControllerRef = useRef<AbortController | null>(null);
   const pinnedAttachmentsHashRef = useRef<string | null>(null);
   const systemPreambleHashRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    messagesRef.current = messages;
+  }, [messages]);
 
   // Handle stream events
   const handleStreamEvent = useCallback((event: StreamEvent) => {
@@ -2615,6 +2761,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
       const resolvedVisualizationRequired = isFinanceChatTurn ? undefined : artifactPreferences.visualizationRequired;
       const resolvedOutputStyle = isFinanceChatTurn ? undefined : artifactPreferences.outputStyle;
       const sessionMetadata = (currentSession?.context?.metadata || session?.context?.metadata || {}) as Record<string, any>;
+      const continuationState = extractContinuationState(messagesRef.current, content);
       const sessionPlatformModelMode = String(
         initialPlatformModelMode || sessionMetadata.platformModelMode || 'llm_direct'
       ).trim() as PlatformModelMode;
@@ -2639,9 +2786,19 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
       const sandboxWorkspacePath = String(
         sessionMetadata.sandboxWorkspacePath ?? sessionMetadata.sandbox_workspace_path ?? ''
       ).trim();
-      const developerWorkerRuntimePrefs =
-        transport === 'engineering' ? extractDeveloperWorkerRuntimePrefs(attachments) : null;
-      const sandboxRuntimeAllowedForTurn = transport === 'engineering';
+      const developerWorkerRuntimePrefs = extractDeveloperWorkerRuntimePrefs(attachments);
+      const developerWorkerWorkspaceModeRequested =
+        !!developerWorkerRuntimePrefs &&
+        (developerWorkerRuntimePrefs.sandboxExecutionTarget === undefined ||
+          developerWorkerRuntimePrefs.sandboxExecutionTarget === 'cloud');
+      const workspaceModeRequested =
+        developerWorkerWorkspaceModeRequested || continuationState.resumeWorkspaceMode;
+      const sandboxRuntimeAllowedForTurn =
+        transport === 'engineering' || workspaceModeRequested;
+      const permissionMode =
+        mapDeveloperWorkerPermissionMode(developerWorkerRuntimePrefs?.sandboxPermissionProfile) ||
+        String(sessionMetadata.permissionMode ?? sessionMetadata.permission_mode ?? '').trim() ||
+        undefined;
       const financeContext = {
         domain: sessionMetadata.domain || 'finance_ops',
         operation_type: sessionMetadata.operationType || 'month_end_close',
@@ -2655,6 +2812,18 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
         platform_model_mode: sessionPlatformModelMode,
         chat_session_id: currentSession?.id || session?.id,
         tools_intended: sessionMetadata.toolsIntended,
+        ...(workspaceModeRequested ? { chat_mode: 'workspace' as const } : {}),
+        ...(permissionMode ? { permission_mode: permissionMode } : {}),
+        ...(continuationState.runtimeCheckpoint
+          ? {
+              resume_runtime_checkpoint: continuationState.runtimeCheckpoint,
+              resume_runtime_session_id:
+                String(continuationState.runtimeCheckpoint.runtimeSessionId || '').trim() || undefined,
+              resume_runtime_request_id:
+                String(continuationState.runtimeCheckpoint.requestId || '').trim() || undefined,
+            }
+          : {}),
+        ...(continuationState.activeSkill ? { _active_skill: continuationState.activeSkill } : {}),
         ...(resolvedArtifactType ? { artifact_type: resolvedArtifactType } : {}),
         ...(typeof resolvedVisualizationRequired === 'boolean'
           ? { visualization_required: resolvedVisualizationRequired }
@@ -3179,10 +3348,20 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
 
               if (eventType === 'skill_matched' || eventType === 'skill_activated') {
                 const skillName = String(event.skill_name || event.skill_id || '').trim();
+                const skillId = String(event.skill_id || '').trim();
+                const skillVersion = String(event.skill_version || '').trim();
                 if (skillName) {
                   setMessages(prev => prev.map(msg =>
                     msg.id === assistantMsgId
-                      ? { ...msg, skillName }
+                      ? {
+                          ...msg,
+                          skillName,
+                          metadata: mergeMessageMetadata(msg, {
+                            skillName,
+                            ...(skillId ? { skillId } : {}),
+                            ...(skillVersion ? { skillVersion } : {}),
+                          }),
+                        }
                       : msg
                   ));
                   if (!currentPhase || isSkillPreflightPhase(currentPhase)) {
@@ -3202,6 +3381,36 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                           ...msg,
                           runtimeLabel: runtimeLabel || msg.runtimeLabel,
                           runtimeLane: runtimeLane || msg.runtimeLane,
+                          metadata: mergeMessageMetadata(msg, {
+                            ...(runtimeLabel ? { runtimeLabel } : {}),
+                            ...(runtimeLane ? { runtimeLane } : {}),
+                          }),
+                        }
+                      : msg
+                  ));
+                }
+              }
+
+              if (eventType === 'runtime_checkpoint') {
+                const checkpoint = asRecord(event.checkpoint || eventData.checkpoint);
+                if (checkpoint) {
+                  const runtimeLabel = String(
+                    checkpoint.runtimeLabel || checkpoint.runtime_label || '',
+                  ).trim();
+                  const runtimeLane = String(
+                    checkpoint.runtimeLane || checkpoint.runtime_lane || '',
+                  ).trim();
+                  setMessages(prev => prev.map(msg =>
+                    msg.id === assistantMsgId
+                      ? {
+                          ...msg,
+                          runtimeLabel: runtimeLabel || msg.runtimeLabel,
+                          runtimeLane: runtimeLane || msg.runtimeLane,
+                          metadata: mergeMessageMetadata(msg, {
+                            runtimeCheckpoint: checkpoint,
+                            ...(runtimeLabel ? { runtimeLabel } : {}),
+                            ...(runtimeLane ? { runtimeLane } : {}),
+                          }),
                         }
                       : msg
                   ));
@@ -3418,6 +3627,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                   const embeddedInvocationId = String(
                     toolResultPayload?._invocationId || toolResultPayload?.invocationId || toolCallId || ''
                   ).trim();
+                  const pendingConfirmation = pickPendingConfirmationCard(embeddedCards);
                   const sessionMeta = (sessionRef.current?.context?.metadata || session?.context?.metadata || {}) as Record<string, any>;
                   const resolvedBpId = String(
                     sessionMeta.businessProfileId
@@ -3445,6 +3655,29 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                       _invocationId: embeddedInvocationId,
                     },
                   });
+                  if (pendingConfirmation) {
+                    setMessages(prev => prev.map(msg => {
+                      if (msg.id !== assistantMsgId) return msg;
+                      const existingCheckpoint = getMessageRuntimeCheckpoint(msg) || {};
+                      return {
+                        ...msg,
+                        metadata: mergeMessageMetadata(msg, {
+                          runtimeCheckpoint: {
+                            ...existingCheckpoint,
+                            status: 'pending_confirmation',
+                            pendingConfirmation: {
+                              ...pendingConfirmation,
+                              invocationId:
+                                pendingConfirmation.invocationId || embeddedInvocationId || undefined,
+                            },
+                            awaitingAgentInput: false,
+                            requestId: existingCheckpoint.requestId,
+                            requestMessage: existingCheckpoint.requestMessage,
+                          },
+                        }),
+                      };
+                    }));
+                  }
                 }
               } else if (eventType === 'tool_call_error') {
                 const toolError = String(event.error || eventData.error || 'Tool call failed');
@@ -3513,6 +3746,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                   scope: minimalScope,
                 }));
                 if (incomingCards.length > 0) {
+                  const pendingConfirmation = pickPendingConfirmationCard(event.cards);
                   setExtAppCards((prev) => mergeRuntimeExtAppCards(prev, incomingCards));
                   // Embed ext-app cards into both toolCalls and contentParts in a
                   // single setMessages call so the original tool result data is
@@ -3566,7 +3800,26 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                       };
                     });
 
-                    return { ...msg, toolCalls: tools, contentParts: nextParts };
+                    const nextMessage: ChatMessage = { ...msg, toolCalls: tools, contentParts: nextParts };
+                    if (!pendingConfirmation) return nextMessage;
+                    const existingCheckpoint = getMessageRuntimeCheckpoint(msg) || {};
+                    return {
+                      ...nextMessage,
+                      metadata: mergeMessageMetadata(msg, {
+                        runtimeCheckpoint: {
+                          ...existingCheckpoint,
+                          status: 'pending_confirmation',
+                          pendingConfirmation: {
+                            ...pendingConfirmation,
+                            invocationId:
+                              pendingConfirmation.invocationId || extInvocationId || undefined,
+                          },
+                          awaitingAgentInput: false,
+                          requestId: existingCheckpoint.requestId,
+                          requestMessage: existingCheckpoint.requestMessage,
+                        },
+                      }),
+                    };
                   }));
                 }
               }
@@ -3667,6 +3920,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                 awaitingAgentInput = true;
                 releaseTransientSkillActivity();
                 const note = String(event.message || event.content || 'Agent requested additional input.');
+                const requestId = String(event.request_id || eventData.request_id || '').trim();
                 const nowIso = new Date().toISOString();
                 setMessages(prev => prev.map(msg =>
                   msg.id === assistantMsgId
@@ -3675,6 +3929,15 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                         activity: 'Waiting For Input',
                         activityStartedAt: nowIso,
                         content: msg.content ? `${msg.content}\n\n${note}` : note,
+                        metadata: mergeMessageMetadata(msg, {
+                          runtimeCheckpoint: {
+                            ...(getMessageRuntimeCheckpoint(msg) || {}),
+                            status: 'awaiting_input',
+                            awaitingAgentInput: true,
+                            requestId: requestId || undefined,
+                            requestMessage: note,
+                          },
+                        }),
                       }
                     : msg
                 ));
@@ -3682,6 +3945,23 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                 awaitingAgentInput = false;
                 releaseTransientSkillActivity();
                 setStreamingActivity('Resuming');
+                setMessages(prev => prev.map(msg => {
+                  if (msg.id !== assistantMsgId) return msg;
+                  const existingCheckpoint = getMessageRuntimeCheckpoint(msg);
+                  if (!existingCheckpoint) return msg;
+                  return {
+                    ...msg,
+                    metadata: mergeMessageMetadata(msg, {
+                      runtimeCheckpoint: {
+                        ...existingCheckpoint,
+                        status: 'running',
+                        awaitingAgentInput: false,
+                        requestId: undefined,
+                        requestMessage: undefined,
+                      },
+                    }),
+                  };
+                }));
               }
 
               const eventToolCall: ToolCall | undefined =

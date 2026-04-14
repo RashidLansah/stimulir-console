@@ -76,8 +76,19 @@ import { useAppDialog } from '@/components/ui/app-dialog';
 import { formatNotionTargetScope, notionToolsApi, type NotionTarget, type OpsDomainTag } from '@/lib/api/notion-tools';
 import { googleWorkspaceApi } from '@/lib/api/google-workspace';
 import { connectIntegrationViaCapability } from '@/lib/api/integrations';
+import {
+  describeGoogleWorkspaceConnection,
+  extractApiErrorDetail,
+} from '@/lib/integrations/google-workspace-ui';
 import { toolMailApi } from '@/lib/api/tool-mail';
 import { storeReturnTo } from '@/lib/navigation/continuity';
+import {
+  OAUTH_EVENT_KEY,
+  isFreshOAuthEvent,
+  readLatestOAuthEvent,
+  readOAuthEvent,
+  type OAuthEventPayload,
+} from '@/lib/integrations/oauth-events';
 import {
   createBankStatementJob,
   ingestBankStatementJob,
@@ -123,6 +134,10 @@ import {
   readTutorModePreference,
   TUTOR_MODE_PREFERENCE_EVENT,
 } from '@/lib/voice/tutor-mode-preference';
+import {
+  getLatestScopedLocalChatHistorySession,
+  getLocalChatHistorySession,
+} from '@/lib/agent-chat/history';
 import { shouldAutoStartTutorVoiceSession } from '@/lib/voice/tutor-mode';
 import {
   buildWorkspaceTutorTargets,
@@ -371,12 +386,89 @@ export interface ContextStudioPinnedItem {
 
 export type ContextStudioTool = 'growth_radar' | 'growth_experiment' | 'growth_apply_lead';
 type ContextStudioPinnedTool = 'github' | 'linear' | 'notion' | 'accounting' | 'google_workspace';
+type GoogleWorkspacePublishActionId = 'google_docs' | 'google_sheets';
+
+type PendingGoogleWorkspacePublish = {
+  businessProfileId: string;
+  actionId: GoogleWorkspacePublishActionId;
+  artifact: ArtifactRecord;
+  renderSnapshot?: ArtifactRenderSnapshot;
+};
+
+const PENDING_GOOGLE_WORKSPACE_PUBLISH_KEY = 'stimulir:pending_google_workspace_publish:v1';
 
 type SoftToolTag =
   | ContextStudioPinnedTool
   | 'radar'
   | 'leads'
   | 'experiment_lab';
+
+function readPendingGoogleWorkspacePublish(): PendingGoogleWorkspacePublish | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.sessionStorage.getItem(PENDING_GOOGLE_WORKSPACE_PUBLISH_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as PendingGoogleWorkspacePublish | null;
+    if (!parsed || typeof parsed !== 'object') return null;
+    if (!parsed.businessProfileId || !parsed.actionId || !parsed.artifact) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function writePendingGoogleWorkspacePublish(intent: PendingGoogleWorkspacePublish | null): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (!intent) {
+      window.sessionStorage.removeItem(PENDING_GOOGLE_WORKSPACE_PUBLISH_KEY);
+      return;
+    }
+    window.sessionStorage.setItem(PENDING_GOOGLE_WORKSPACE_PUBLISH_KEY, JSON.stringify(intent));
+  } catch {
+    // ignore
+  }
+}
+
+function extractBusinessProfileIdFromMetadata(metadata: unknown): string {
+  if (!metadata || typeof metadata !== 'object') return '';
+  const record = metadata as Record<string, unknown>;
+  const candidate = record.businessProfileId ?? record.business_profile_id ?? '';
+  return typeof candidate === 'string' ? candidate.trim() : '';
+}
+
+function readBusinessProfileIdFromStoredChatSession(sessionId: string | null | undefined): string {
+  const normalizedSessionId = String(sessionId || '').trim();
+  if (!normalizedSessionId) return '';
+  return String(getLocalChatHistorySession(normalizedSessionId)?.metadata?.businessProfileId || '').trim();
+}
+
+function resolveContextStudioBusinessProfileId(options: {
+  metadata?: unknown;
+  activeProfileId?: string | null;
+  sessionId?: string | null;
+}): string {
+  return (
+    extractBusinessProfileIdFromMetadata(options.metadata) ||
+    String(options.activeProfileId || '').trim() ||
+    readBusinessProfileIdFromStoredChatSession(options.sessionId) ||
+    ''
+  );
+}
+
+function openPendingPublishedGoogleWindow(kind: 'doc' | 'sheet'): Window | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const popup = window.open('', '_blank');
+    if (!popup) return null;
+    const label = kind === 'sheet' ? 'Google Sheet' : 'Google Doc';
+    popup.document.title = `Opening ${label}…`;
+    popup.document.body.innerHTML = `<p style="font-family: sans-serif; padding: 24px;">Opening published ${label}…</p>`;
+    return popup;
+  } catch {
+    return null;
+  }
+}
 
 type VoiceComposerControl = {
   visible: boolean;
@@ -2494,9 +2586,14 @@ export function ContextStudio({
   const [executionTarget, setExecutionTarget] = useState<'cloud' | 'local_project'>(() => readDeveloperWorkerPrefs().executionTarget);
   const [permissionProfile, setPermissionProfile] = useState<'default' | 'full'>(() => readDeveloperWorkerPrefs().permissionProfile);
   const chatInputContinuityKey = useMemo(() => {
-    const businessProfileId = String(chat.sessionMetadata?.businessProfileId || activeProfile?.id || 'no-profile').trim();
+    const businessProfileId =
+      resolveContextStudioBusinessProfileId({
+        metadata: chat.sessionMetadata,
+        activeProfileId: activeProfile?.id,
+        sessionId: chat.sessionId,
+      }) || 'no-profile';
     return `stimulir_overlay:context-studio-tools:${chat.transport}:${businessProfileId}:${workspace.scopeKey}:${location.pathname}`;
-  }, [activeProfile?.id, chat.sessionMetadata, chat.transport, location.pathname, workspace.scopeKey]);
+  }, [activeProfile?.id, chat.sessionId, chat.sessionMetadata, chat.transport, location.pathname, workspace.scopeKey]);
   const [workspacePath, setWorkspacePath] = useState(() => readDeveloperWorkerPrefs().workspacePath);
   const [runtimePinnedItems, setRuntimePinnedItems] = useState<ContextStudioPinnedItem[]>(() => {
     return getStoredRuntimePins(workspace.scopeKey).items;
@@ -2552,7 +2649,15 @@ export function ContextStudio({
   }, [artifacts, openArtifactId, openArtifactRecordRaw]);
   const userInitials = useMemo(() => initialsFromUser(user), [user]);
   const developerWorkerAttached = runtimePinnedItems.some((item) => item.id === DEV_WORKER_PIN_ID);
-  const publishBusinessProfileId = String(chat.sessionMetadata?.businessProfileId || activeProfile?.id || '').trim();
+  const publishBusinessProfileId = useMemo(
+    () =>
+      resolveContextStudioBusinessProfileId({
+        metadata: chat.sessionMetadata,
+        activeProfileId: activeProfile?.id,
+        sessionId: chat.sessionId,
+      }),
+    [activeProfile?.id, chat.sessionId, chat.sessionMetadata]
+  );
   useTutorCompletion(publishBusinessProfileId || null);
   const {
     data: aiAccessData,
@@ -2686,6 +2791,237 @@ export function ContextStudio({
     if (publishDomain === 'engineering_ops') return 'engineering';
     return 'finance';
   }, [publishDomain]);
+  const pendingGoogleWorkspacePublishRef = useRef<PendingGoogleWorkspacePublish | null>(
+    readPendingGoogleWorkspacePublish()
+  );
+  const googleWorkspaceResumeInFlightRef = useRef(false);
+  const setPendingGoogleWorkspacePublish = useCallback((intent: PendingGoogleWorkspacePublish | null) => {
+    pendingGoogleWorkspacePublishRef.current = intent;
+    writePendingGoogleWorkspacePublish(intent);
+  }, []);
+  const openPublishedGoogleUrl = useCallback((url?: string | null, popup?: Window | null) => {
+    const targetUrl = String(url || '').trim();
+    if (!targetUrl || typeof window === 'undefined') return;
+    if (popup && !popup.closed) {
+      try {
+        popup.location.replace(targetUrl);
+        popup.focus();
+        return;
+      } catch {
+        try {
+          popup.close();
+        } catch {
+          // ignore
+        }
+      }
+    }
+    const opened = window.open(targetUrl, '_blank', 'noopener,noreferrer');
+    if (!opened) {
+      window.location.assign(targetUrl);
+    }
+  }, []);
+  const startGoogleWorkspaceOAuth = useCallback(async (reason: string): Promise<boolean> => {
+    if (!publishBusinessProfileId) return false;
+    const approved = await confirm({
+      title: 'Connect Google Workspace',
+      message: reason,
+      confirmText: 'Continue',
+      cancelText: 'Cancel',
+    });
+    if (!approved) {
+      setPendingGoogleWorkspacePublish(null);
+      return false;
+    }
+
+    const currentPath =
+      typeof window === 'undefined'
+        ? `${location.pathname}${location.search}${location.hash}`
+        : `${window.location.pathname}${window.location.search}${window.location.hash}`;
+    storeReturnTo(currentPath);
+
+    const response = await connectIntegrationViaCapability({
+      provider: 'google_workspace',
+      businessProfileId: publishBusinessProfileId,
+      opsDomain: voiceOpsDomain,
+    });
+    const authUrl = String(response.authUrl || '').trim();
+    if (!authUrl) {
+      setPendingGoogleWorkspacePublish(null);
+      throw new Error('No Google Workspace OAuth URL was returned.');
+    }
+
+    if (typeof window === 'undefined') return false;
+    const popup = window.open(authUrl, '_blank', 'popup=yes,width=720,height=840');
+    if (!popup) {
+      window.location.assign(authUrl);
+      return false;
+    }
+    addToast('Continue Google Workspace OAuth in the new window. We will finish the export automatically after reconnect.', 'info');
+    return false;
+  }, [
+    addToast,
+    confirm,
+    location.hash,
+    location.pathname,
+    location.search,
+    publishBusinessProfileId,
+    setPendingGoogleWorkspacePublish,
+    voiceOpsDomain,
+  ]);
+  const attemptGoogleWorkspaceArtifactPublish = useCallback(async (
+    intent: PendingGoogleWorkspacePublish,
+    options?: { allowOAuthStart?: boolean; fromOAuthResume?: boolean },
+  ): Promise<boolean> => {
+    const publishPopup =
+      options?.fromOAuthResume
+        ? null
+        : openPendingPublishedGoogleWindow(intent.actionId === 'google_sheets' ? 'sheet' : 'doc');
+    try {
+      const businessProfileId = String(intent.businessProfileId || '').trim();
+      if (!businessProfileId) {
+        if (publishPopup && !publishPopup.closed) {
+          try {
+            publishPopup.close();
+        } catch {
+          // ignore
+        }
+      }
+        await alert({
+          title: 'Missing business profile',
+          message: 'Select a business profile before publishing artifacts.',
+          confirmText: 'OK',
+        });
+        setPendingGoogleWorkspacePublish(null);
+        return false;
+      }
+
+      if (intent.actionId === 'google_sheets' && intent.artifact.type !== GRID_ARTIFACT_MIME) {
+        if (publishPopup && !publishPopup.closed) {
+          try {
+            publishPopup.close();
+          } catch {
+            // ignore
+          }
+        }
+        await alert({
+          title: 'Spreadsheet required',
+          message: 'Google Sheets export only works for spreadsheet artifacts.',
+          confirmText: 'OK',
+        });
+        setPendingGoogleWorkspacePublish(null);
+        return false;
+      }
+
+      const status = await googleWorkspaceApi.status(businessProfileId);
+      const connection = describeGoogleWorkspaceConnection(status);
+      const docsExportNeedsReconnect = intent.actionId === 'google_docs' && status.docs_export_ready === false;
+      const docsExportReason = docsExportNeedsReconnect
+        ? (
+            String(status.connected_email || '').trim()
+              ? `Connected as ${String(status.connected_email || '').trim()}, but Google Docs export needs Google Drive import access. Reconnect once to continue exporting structured Google Docs.`
+              : 'Google Docs export needs Google Drive import access. Reconnect once to continue exporting structured Google Docs.'
+          )
+        : connection.detail;
+      if (!status.ready || docsExportNeedsReconnect) {
+        if (!options?.allowOAuthStart) {
+          if (publishPopup && !publishPopup.closed) {
+            try {
+              publishPopup.close();
+            } catch {
+              // ignore
+            }
+          }
+          await alert({
+            title: 'Google Workspace still needs access',
+            message: docsExportReason,
+            confirmText: 'OK',
+          });
+          setPendingGoogleWorkspacePublish(null);
+          return false;
+        }
+
+        setPendingGoogleWorkspacePublish(intent);
+        if (publishPopup && !publishPopup.closed) {
+          try {
+            publishPopup.close();
+          } catch {
+            // ignore
+          }
+        }
+        return startGoogleWorkspaceOAuth(docsExportReason);
+      }
+
+      setPendingGoogleWorkspacePublish(null);
+
+      if (options?.fromOAuthResume) {
+        addToast('Google Workspace reconnected. Finishing export…', 'info');
+      }
+
+      if (intent.actionId === 'google_docs') {
+        const res = await googleWorkspaceApi.publishDoc({
+          business_profile_id: businessProfileId,
+          domain: publishDomain,
+          artifact_title: intent.artifact.title,
+          artifact_type: intent.artifact.type,
+          artifact_content: intent.artifact.content,
+          artifact_rendered_html: intent.renderSnapshot?.html,
+          artifact_rendered_text: intent.renderSnapshot?.text,
+        });
+        if (!res?.success) {
+          if (publishPopup && !publishPopup.closed) {
+            try {
+              publishPopup.close();
+            } catch {
+              // ignore
+            }
+          }
+          throw new Error(extractApiErrorDetail(res, 'Unable to export artifact to Google Docs'));
+        }
+        openPublishedGoogleUrl(res.url, publishPopup);
+        addToast('Artifact exported to Google Docs', 'success');
+        return true;
+      }
+
+      const res = await googleWorkspaceApi.publishSheet({
+        business_profile_id: businessProfileId,
+        domain: publishDomain,
+        artifact_title: intent.artifact.title,
+        artifact_type: intent.artifact.type,
+        artifact_content: intent.artifact.content,
+        artifact_rendered_html: intent.renderSnapshot?.html,
+        artifact_rendered_text: intent.renderSnapshot?.text,
+      });
+      if (!res?.success) {
+        if (publishPopup && !publishPopup.closed) {
+          try {
+            publishPopup.close();
+          } catch {
+            // ignore
+          }
+        }
+        throw new Error(extractApiErrorDetail(res, 'Unable to export artifact to Google Sheets'));
+      }
+      openPublishedGoogleUrl(res.url, publishPopup);
+      addToast('Artifact exported to Google Sheets', 'success');
+      return true;
+    } catch (error) {
+      if (publishPopup && !publishPopup.closed) {
+        try {
+          publishPopup.close();
+        } catch {
+          // ignore
+        }
+      }
+      throw error;
+    }
+  }, [
+    addToast,
+    alert,
+    openPublishedGoogleUrl,
+    publishDomain,
+    setPendingGoogleWorkspacePublish,
+    startGoogleWorkspaceOAuth,
+  ]);
   const artifactPublishActions = useMemo<ArtifactPublishAction[]>(() => {
     const actions: ArtifactPublishAction[] = [];
     const notion = getAiFeatureControlState('artifact_publish_notion');
@@ -2749,6 +3085,93 @@ export function ContextStudio({
     }
     return actions;
   }, [getAiFeatureControlState, onPinArtifactToContext]);
+  useEffect(() => {
+    const processOAuthEvent = async (payload: OAuthEventPayload | null) => {
+      if (!payload || !isFreshOAuthEvent(payload)) return;
+      if (String(payload.provider || '').trim() !== 'google_workspace') return;
+
+      const pending = pendingGoogleWorkspacePublishRef.current || readPendingGoogleWorkspacePublish();
+      if (!pending) return;
+      if (String(payload.business_profile_id || '').trim() !== String(pending.businessProfileId || '').trim()) return;
+
+      if (payload.type === 'MCP_OAUTH_ERROR' || payload.type === 'OAUTH_ERROR') {
+        setPendingGoogleWorkspacePublish(null);
+        addToast(String(payload.error || 'Google Workspace OAuth failed'), 'error');
+        return;
+      }
+
+      if (payload.type !== 'MCP_OAUTH_SUCCESS' && payload.type !== 'OAUTH_SUCCESS') return;
+      if (googleWorkspaceResumeInFlightRef.current) return;
+
+      googleWorkspaceResumeInFlightRef.current = true;
+      try {
+        await attemptGoogleWorkspaceArtifactPublish(pending, {
+          allowOAuthStart: false,
+          fromOAuthResume: true,
+        });
+      } catch (error) {
+        const detail = extractApiErrorDetail(error, 'Unable to finish Google Workspace export');
+        await alert({
+          title: 'Publish failed',
+          message: detail,
+          confirmText: 'OK',
+        });
+        addToast(detail, 'error');
+      } finally {
+        googleWorkspaceResumeInFlightRef.current = false;
+      }
+    };
+
+    void processOAuthEvent(readLatestOAuthEvent());
+
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== OAUTH_EVENT_KEY) return;
+      void processOAuthEvent(readOAuthEvent(event.newValue));
+    };
+
+    const onMessage = (event: MessageEvent) => {
+      if (event.origin !== window.location.origin) return;
+      const data = event.data || {};
+      const type = String(data.type || '').trim();
+      if (
+        type !== 'OAUTH_SUCCESS' &&
+        type !== 'OAUTH_ERROR' &&
+        type !== 'MCP_OAUTH_SUCCESS' &&
+        type !== 'MCP_OAUTH_ERROR' &&
+        type !== 'ENGINEERING_OAUTH_SUCCESS' &&
+        type !== 'ENGINEERING_OAUTH_ERROR'
+      ) {
+        return;
+      }
+
+      const normalizedType: OAuthEventPayload['type'] =
+        type === 'ENGINEERING_OAUTH_SUCCESS'
+          ? 'MCP_OAUTH_SUCCESS'
+          : type === 'ENGINEERING_OAUTH_ERROR'
+            ? 'MCP_OAUTH_ERROR'
+            : (type as OAuthEventPayload['type']);
+
+      void processOAuthEvent({
+        type: normalizedType,
+        event_id: String(data.event_id || `ctx-google-${Date.now()}-${Math.random()}`),
+        emitted_at: new Date().toISOString(),
+        source: data.source,
+        provider: data.provider,
+        connection_id: data.connectionId || data.connection_id,
+        business_profile_id: data.businessProfileId || data.business_profile_id,
+        return_to: data.returnTo || data.return_to,
+        pending_id: data.pendingId || data.pending_id,
+        error: data.error,
+      });
+    };
+
+    window.addEventListener('storage', onStorage);
+    window.addEventListener('message', onMessage);
+    return () => {
+      window.removeEventListener('storage', onStorage);
+      window.removeEventListener('message', onMessage);
+    };
+  }, [addToast, alert, attemptGoogleWorkspaceArtifactPublish, setPendingGoogleWorkspacePublish]);
 
   const handleArtifactPublishAction = useCallback(
     async (
@@ -2757,16 +3180,6 @@ export function ContextStudio({
       renderSnapshot?: ArtifactRenderSnapshot
     ): Promise<boolean> => {
       try {
-        const extractFailureDetail = (input: any): string => {
-          return String(
-            input?.response?.data?.detail ||
-            input?.response?.data?.error ||
-            input?.error ||
-            input?.message ||
-            ''
-          ).trim();
-        };
-
         if (actionId === 'context') {
           if (!onPinArtifactToContext) return false;
           onPinArtifactToContext(artifact);
@@ -2782,66 +3195,6 @@ export function ContextStudio({
           });
           return false;
         }
-
-        const startGoogleWorkspaceOAuth = async (reason?: string): Promise<boolean> => {
-          const approved = await confirm({
-            title: 'Connect Google Workspace',
-            message:
-              reason ||
-              'This action needs Google Workspace access to Gmail, Calendar, Sheets, and Docs. Continue to Google OAuth?',
-            confirmText: 'Continue',
-            cancelText: 'Cancel',
-          });
-          if (!approved) return false;
-
-          const currentPath =
-            typeof window === 'undefined'
-              ? `${location.pathname}${location.search}${location.hash}`
-              : `${window.location.pathname}${window.location.search}${window.location.hash}`;
-          storeReturnTo(currentPath);
-
-          const response = await connectIntegrationViaCapability({
-            provider: 'google_workspace',
-            businessProfileId: publishBusinessProfileId,
-            opsDomain: voiceOpsDomain,
-          });
-          const authUrl = String(response.authUrl || '').trim();
-          if (!authUrl) {
-            throw new Error('No Google Workspace OAuth URL was returned.');
-          }
-
-          if (typeof window === 'undefined') return false;
-          const popup = window.open(authUrl, '_blank', 'popup=yes,width=720,height=840');
-          if (!popup) {
-            window.location.assign(authUrl);
-            return false;
-          }
-          addToast('Continue Google Workspace OAuth in the new window.', 'info');
-          return false;
-        };
-
-        const ensureGoogleWorkspaceReady = async (): Promise<boolean> => {
-          const status = await googleWorkspaceApi.status(publishBusinessProfileId);
-          if (status.connected && (status.missing_scopes || []).length === 0) {
-            return true;
-          }
-
-          const missingScopes = Array.isArray(status.missing_scopes) ? status.missing_scopes : [];
-          if (missingScopes.length > 0) {
-            return startGoogleWorkspaceOAuth(
-              'Google Workspace is connected but missing one or more required scopes. Reconnect to grant Gmail, Calendar, Sheets, and Docs access.'
-            );
-          }
-          return startGoogleWorkspaceOAuth(
-            'Connect Google Workspace to let chat read Gmail, schedule Calendar events, and export artifacts to Docs and Sheets.'
-          );
-        };
-
-        const openPublishedGoogleUrl = (url?: string | null) => {
-          const targetUrl = String(url || '').trim();
-          if (!targetUrl || typeof window === 'undefined') return;
-          window.open(targetUrl, '_blank', 'noopener,noreferrer');
-        };
 
         if (actionId === 'notion') {
           const isDestinationIssue = (message: string): boolean =>
@@ -2944,7 +3297,7 @@ export function ContextStudio({
           try {
             res = await notionToolsApi.publishArtifact(publishPayload);
           } catch (err: any) {
-            const failure = extractFailureDetail(err);
+            const failure = extractApiErrorDetail(err, 'Unable to publish artifact to Notion');
             if (isDestinationIssue(failure)) {
               const selected = await pickAndSetNotionDestination(
                 'The current Notion destination is missing or inaccessible. Select a new destination and retry.'
@@ -2957,7 +3310,7 @@ export function ContextStudio({
           }
 
           if (!res?.success) {
-            const failure = extractFailureDetail(res);
+            const failure = extractApiErrorDetail(res, 'Unable to publish artifact to Notion');
             if (isDestinationIssue(failure)) {
               const selected = await pickAndSetNotionDestination(
                 'The current Notion destination is missing or inaccessible. Select a new destination and retry.'
@@ -2967,7 +3320,7 @@ export function ContextStudio({
             }
           }
           if (!res?.success) {
-            throw new Error(extractFailureDetail(res) || 'Unable to publish artifact to Notion');
+            throw new Error(extractApiErrorDetail(res, 'Unable to publish artifact to Notion'));
           }
           addToast(res.message || 'Artifact published to Notion', 'success');
           return true;
@@ -3019,59 +3372,26 @@ export function ContextStudio({
         }
 
         if (actionId === 'google_docs') {
-          const ready = await ensureGoogleWorkspaceReady();
-          if (!ready) return false;
-
-          const res = await googleWorkspaceApi.publishDoc({
-            business_profile_id: publishBusinessProfileId,
-            domain: publishDomain,
-            artifact_title: artifact.title,
-            artifact_type: artifact.type,
-            artifact_content: artifact.content,
-            artifact_rendered_html: renderSnapshot?.html,
-            artifact_rendered_text: renderSnapshot?.text,
-          });
-          if (!res?.success) {
-            throw new Error(extractFailureDetail(res) || 'Unable to export artifact to Google Docs');
-          }
-          openPublishedGoogleUrl(res.url);
-          addToast('Artifact exported to Google Docs', 'success');
-          return true;
+          return attemptGoogleWorkspaceArtifactPublish({
+            businessProfileId: publishBusinessProfileId,
+            actionId: 'google_docs',
+            artifact,
+            renderSnapshot,
+          }, { allowOAuthStart: true });
         }
 
         if (actionId === 'google_sheets') {
-          if (artifact.type !== GRID_ARTIFACT_MIME) {
-            await alert({
-              title: 'Spreadsheet required',
-              message: 'Google Sheets export only works for spreadsheet artifacts.',
-              confirmText: 'OK',
-            });
-            return false;
-          }
-
-          const ready = await ensureGoogleWorkspaceReady();
-          if (!ready) return false;
-
-          const res = await googleWorkspaceApi.publishSheet({
-            business_profile_id: publishBusinessProfileId,
-            domain: publishDomain,
-            artifact_title: artifact.title,
-            artifact_type: artifact.type,
-            artifact_content: artifact.content,
-            artifact_rendered_html: renderSnapshot?.html,
-            artifact_rendered_text: renderSnapshot?.text,
-          });
-          if (!res?.success) {
-            throw new Error(extractFailureDetail(res) || 'Unable to export artifact to Google Sheets');
-          }
-          openPublishedGoogleUrl(res.url);
-          addToast('Artifact exported to Google Sheets', 'success');
-          return true;
+          return attemptGoogleWorkspaceArtifactPublish({
+            businessProfileId: publishBusinessProfileId,
+            actionId: 'google_sheets',
+            artifact,
+            renderSnapshot,
+          }, { allowOAuthStart: true });
         }
 
         return false;
       } catch (err: any) {
-        const detail = String(err?.response?.data?.detail || err?.message || 'Publish failed').trim();
+        const detail = extractApiErrorDetail(err, 'Publish failed');
         await alert({
           title: 'Publish failed',
           message: detail,
@@ -3084,16 +3404,12 @@ export function ContextStudio({
     [
       addToast,
       alert,
-      confirm,
-      location.hash,
-      location.pathname,
-      location.search,
       onPinArtifactToContext,
       prompt,
       selectDialog,
+      attemptGoogleWorkspaceArtifactPublish,
       publishBusinessProfileId,
       publishDomain,
-      voiceOpsDomain,
     ]
   );
   const toolTags = useMemo(() => {
@@ -3132,14 +3448,7 @@ export function ContextStudio({
     return deduped;
   }, [chat.pinnedAttachments, runtimePinnedAttachments]);
 
-  const businessProfileId = useMemo(() => {
-    const raw =
-      (chat.sessionMetadata as Record<string, any> | undefined)?.businessProfileId ||
-      activeProfile?.id ||
-      '';
-    if (typeof raw !== 'string') return '';
-    return raw.trim();
-  }, [activeProfile?.id, chat.sessionMetadata]);
+  const businessProfileId = publishBusinessProfileId;
   const voiceTaskId = useMemo(() => {
     const metadata = (chat.sessionMetadata as Record<string, any> | undefined) || {};
     const candidates = [metadata.taskId, metadata.contextId, scopeKey];
@@ -3876,22 +4185,28 @@ export function ContextStudio({
     if (chat.autoResume === false) return '';
     // If an initial prompt is explicitly supplied, treat it as "start a new run", not "resume".
     if (chat.initialPrompt) return '';
-    try {
-      const raw = localStorage.getItem('stimulir_chat_sessions');
-      const sessions = raw ? (JSON.parse(raw) as any[]) : [];
-      const matches = sessions
-        .filter((s) => s?.id && typeof s.id === 'string')
-        .filter((s) => s?.metadata?.domain === chat.sessionMetadata?.domain)
-        .filter((s) => s?.metadata?.topicId === chat.sessionTopicId)
-        .filter((s) => String(s?.metadata?.platformModelMode || 'llm_direct') === platformModelMode)
-        .filter((s) => (chat.sessionMetadata?.monthKey ? s?.metadata?.monthKey === chat.sessionMetadata.monthKey : true))
-        .filter((s) => (chat.sessionMetadata?.scopeKey ? s?.metadata?.scopeKey === chat.sessionMetadata.scopeKey : true))
-        .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
-      return matches[0]?.id || '';
-    } catch {
-      return '';
-    }
-  }, [chat.autoResume, chat.initialPrompt, chat.sessionId, chat.sessionMetadata, chat.sessionTopicId, platformModelMode]);
+    const domain = String(chat.sessionMetadata?.domain || '').trim();
+    if (!domain) return '';
+
+    return (
+      getLatestScopedLocalChatHistorySession({
+        domain,
+        topicId: chat.sessionTopicId,
+        monthKey: chat.sessionMetadata?.monthKey,
+        businessProfileId: publishBusinessProfileId,
+        platformModelMode,
+        scopeKey: chat.sessionMetadata?.scopeKey,
+      })?.id || ''
+    );
+  }, [
+    chat.autoResume,
+    chat.initialPrompt,
+    chat.sessionId,
+    chat.sessionMetadata,
+    chat.sessionTopicId,
+    platformModelMode,
+    publishBusinessProfileId,
+  ]);
 
   useEffect(() => {
     void refreshChatInputRequests(activeChatSessionId);
@@ -3900,7 +4215,7 @@ export function ContextStudio({
   const activeArtifactSessionId = session?.id || chat.sessionId || autoResumeSessionId || '';
 
   useEffect(() => {
-    const scopeToken = `${scopeKey}::${activeArtifactSessionId || 'no-session'}`;
+    const scopeToken = `${publishBusinessProfileId || 'no-profile'}::${scopeKey}::${activeArtifactSessionId || 'no-session'}`;
     if (artifactSessionScopeRef.current === scopeToken) return;
 
     artifactSessionScopeRef.current = scopeToken;
@@ -3912,7 +4227,7 @@ export function ContextStudio({
     if (openArtifactId) {
       closeArtifact();
     }
-  }, [activeArtifactSessionId, clearArtifactsForScope, closeArtifact, openArtifactId, scopeKey]);
+  }, [activeArtifactSessionId, clearArtifactsForScope, closeArtifact, openArtifactId, publishBusinessProfileId, scopeKey]);
 
   useEffect(() => {
     if (chat.sessionId) return;

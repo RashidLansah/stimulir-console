@@ -69,6 +69,12 @@ import {
   Provider,
 } from '@/lib/types/integration';
 import { getToolsIntendedForOpsDomain, type IntendedToolTag, type OpsDomain } from '@/lib/context-studio/intended-tools';
+import { googleWorkspaceApi } from '@/lib/api/google-workspace';
+import {
+  describeGoogleWorkspaceConnection,
+  extractApiErrorDetail,
+  googleWorkspaceMissingCapabilityLabels,
+} from '@/lib/integrations/google-workspace-ui';
 import { storeReturnTo } from '@/lib/navigation/continuity';
 import { useScopeStore } from '@/lib/stores/scope-store';
 import { useIsMobile } from '@/lib/hooks/useIsMobile';
@@ -133,6 +139,12 @@ interface McpConfig {
   provider: string;
   enabled: boolean;
   has_token: boolean;
+  connected?: boolean;
+  ready?: boolean;
+  connection_scope?: string | null;
+  connected_email?: string | null;
+  scope_metadata_available?: boolean;
+  missing_scopes?: string[];
   auth_type: string;
   config: Record<string, any>;
   last_validated_at?: string | null;
@@ -985,6 +997,12 @@ export function BusinessProfileEditor({
     try {
       const res = await apiClient.get(`/api/v1/engineering-integrations/${profileId}`);
       const rows = (res.data || []) as McpConfig[];
+      let googleStatus: Awaited<ReturnType<typeof googleWorkspaceApi.status>> | null = null;
+      try {
+        googleStatus = await googleWorkspaceApi.status(profileId);
+      } catch (error) {
+        console.warn('Failed to fetch Google Workspace status:', error);
+      }
       const defaultConfig = (provider: string): McpConfig => ({
         provider,
         enabled: false,
@@ -992,11 +1010,25 @@ export function BusinessProfileEditor({
         auth_type: 'token',
         config: {},
       });
+      const withGoogleStatus = (row: McpConfig): McpConfig => {
+        if (row.provider !== 'google_workspace' || !googleStatus) return row;
+        return {
+          ...row,
+          connected: googleStatus.connected,
+          ready: googleStatus.ready,
+          connection_scope: googleStatus.connection_scope,
+          connected_email: googleStatus.connected_email,
+          scope_metadata_available: googleStatus.scope_metadata_available,
+          missing_scopes: googleStatus.missing_scopes,
+        };
+      };
       const next: Record<McpProvider, McpConfig> = {
         github_mcp: rows.find((r) => r.provider === 'github_mcp') || defaultConfig('github_mcp'),
         linear_mcp: rows.find((r) => r.provider === 'linear_mcp') || defaultConfig('linear_mcp'),
         notion_mcp: rows.find((r) => r.provider === 'notion_mcp') || defaultConfig('notion_mcp'),
-        google_workspace: rows.find((r) => r.provider === 'google_workspace') || defaultConfig('google_workspace'),
+        google_workspace: withGoogleStatus(
+          rows.find((r) => r.provider === 'google_workspace') || defaultConfig('google_workspace')
+        ),
       };
       setMcpIntegrations(next);
       return next;
@@ -1358,6 +1390,9 @@ export function BusinessProfileEditor({
       const isConnectedRow = (row: McpConfig | undefined | null) => {
         if (!row) return false;
         if (!row.has_token) return false;
+        if (row.provider === 'google_workspace' && Array.isArray(row.missing_scopes) && row.missing_scopes.length > 0) {
+          return false;
+        }
         return !row.last_error;
       };
 
@@ -1396,7 +1431,7 @@ export function BusinessProfileEditor({
 
       addToast('Continue OAuth in the popup. We will refresh integration status automatically.', 'info');
     } catch (error: any) {
-      const detail = error.response?.data?.detail || 'Failed to start OAuth';
+      const detail = extractApiErrorDetail(error, 'Failed to start OAuth');
       addToast(String(detail), 'error');
       setConnectingMcpProvider(null);
     }
@@ -3065,6 +3100,9 @@ export function BusinessProfileEditor({
 
   const mcpStatusLabel = (row: McpConfig | undefined | null) => {
     if (!row) return 'Not connected';
+    if (row.provider === 'google_workspace') {
+      return describeGoogleWorkspaceConnection(row).label;
+    }
     if (!row.has_token) return 'Not connected';
     if (row.last_error) return 'Error';
     return 'Connected';
@@ -3199,7 +3237,7 @@ export function BusinessProfileEditor({
         {
           key: 'google_workspace' as const,
           label: 'Google Workspace',
-          blurb: 'Gmail, Calendar, Sheets and Docs for chat, scheduling, and artifact export',
+          blurb: 'Your Gmail, Calendar, Sheets, and Docs account for chat, scheduling, and artifact export',
         },
       ] as const,
     []
@@ -5332,7 +5370,7 @@ export function BusinessProfileEditor({
                       <div>
                         <h3 className="text-sm font-semibold text-foreground">Workspace Integrations</h3>
                         <p className="text-xs text-muted-foreground">
-                          Per-business integrations for Google Workspace, GitHub, Linear, and Notion in enabled workspaces. Visible to Overlord users only.
+                          Connect your own workspace accounts for Google Workspace, GitHub, Linear, and Notion in enabled workspaces. Overlord users manage visibility here, but each OAuth grant belongs to the signed-in user.
                         </p>
                       </div>
                     </div>
@@ -5347,9 +5385,22 @@ export function BusinessProfileEditor({
                         );
 
                         const statusLabel = mcpStatusLabel(row);
-                        const connected = statusLabel === 'Connected';
+                        const googleConnection = item.key === 'google_workspace' ? describeGoogleWorkspaceConnection(row) : null;
+                        const googleMissingCapabilities =
+                          item.key === 'google_workspace' ? googleWorkspaceMissingCapabilityLabels(row?.missing_scopes) : [];
+                        const hasToken = Boolean(row?.has_token);
+                        const connected = item.key === 'google_workspace'
+                          ? Boolean(googleConnection?.connected)
+                          : statusLabel === 'Connected';
+                        const needsReconnect = item.key === 'google_workspace' && Boolean(googleConnection?.needsReconnect);
                         const isConnectingMcp = connectingMcpProvider === item.key;
-                        const statusDotTone = connected ? 'bg-emerald-500' : statusLabel === 'Error' ? 'bg-red-500' : 'bg-red-500';
+                        const statusDotTone = connected
+                          ? 'bg-emerald-500'
+                          : needsReconnect
+                            ? 'bg-amber-500'
+                            : statusLabel === 'Error'
+                              ? 'bg-red-500'
+                              : 'bg-red-500';
 
                         return (
                           <div
@@ -5411,14 +5462,31 @@ export function BusinessProfileEditor({
                                       {row.last_error}
                                     </span>
                                   ) : null}
+                                  {item.key === 'google_workspace' && googleConnection?.detail && !row?.last_error ? (
+                                    <span
+                                      className={cn(
+                                        'inline-flex items-center gap-1 text-[11px]',
+                                        needsReconnect ? 'text-amber-700' : 'text-muted-foreground',
+                                      )}
+                                    >
+                                      <AlertCircle className="h-3 w-3" />
+                                      {googleConnection.detail}
+                                    </span>
+                                  ) : null}
+                                  {item.key === 'google_workspace' && needsReconnect && googleMissingCapabilities.length > 0 ? (
+                                    <span className="inline-flex items-center gap-1 text-[11px] text-amber-700">
+                                      <AlertCircle className="h-3 w-3" />
+                                      Reconnect to add {googleMissingCapabilities.join(', ')}.
+                                    </span>
+                                  ) : null}
                                 </div>
                               </div>
                             </div>
 
                             <div className="mt-3 grid grid-cols-1 gap-2 sm:flex sm:justify-end">
-                              {connected ? (
+                              {hasToken ? (
                                 <>
-                                  {item.key === 'linear_mcp' && (
+                                  {item.key === 'linear_mcp' && connected ? (
                                     <button
                                       type="button"
                                       onClick={syncLinearIssues}
@@ -5432,15 +5500,26 @@ export function BusinessProfileEditor({
                                       </span>
                                       {syncingLinear ? 'Syncing…' : 'Sync Issues'}
                                     </button>
-                                  )}
+                                  ) : null}
+                                  {needsReconnect ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => connectMcpOAuth(item.key)}
+                                      disabled={loadingMcpIntegrations || Boolean(connectingMcpProvider) || !profile || isCreating}
+                                      className="w-full sm:w-auto px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-50"
+                                    >
+                                      {isConnectingMcp ? 'Reconnecting...' : 'Reconnect'}
+                                    </button>
+                                  ) : (
                                     <button
                                       type="button"
                                       onClick={() => validateMcp(item.key)}
                                       disabled={loadingMcpIntegrations || Boolean(connectingMcpProvider) || !row?.has_token}
-                                    className="w-full sm:w-auto px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-50"
-                                  >
-                                    Verify
-                                  </button>
+                                      className="w-full sm:w-auto px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-50"
+                                    >
+                                      Verify
+                                    </button>
+                                  )}
                                     <button
                                       type="button"
                                       onClick={() => disconnectMcp(item.key)}

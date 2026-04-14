@@ -616,7 +616,7 @@ describe('ArtifactPane', () => {
       }
     });
 
-    it('renders PDF from HTML string converter path', async () => {
+    it('renders PDF from an isolated light print document', async () => {
       const createObjectURL = vi.fn().mockReturnValue('blob:artifact-pdf');
       const revokeObjectURL = vi.fn();
       const originalCreateObjectURL = URL.createObjectURL;
@@ -634,10 +634,50 @@ describe('ArtifactPane', () => {
           expect(html2pdfFromSpy).toHaveBeenCalled();
         });
         const fromArgs = html2pdfFromSpy.mock.calls[0] || [];
-        expect(typeof fromArgs[0]).toBe('string');
-        expect(fromArgs[1]).toBe('string');
+        const renderSurface = fromArgs[0] as HTMLElement;
+        expect(renderSurface).toBeInstanceOf(HTMLElement);
+        expect(renderSurface.getAttribute('data-pdf-render-root')).toBe('true');
+        expect(renderSurface.innerHTML).toContain('<table');
+        expect(renderSurface.textContent).toContain('PDF title');
         expect(html2pdfOutputSpy).toHaveBeenCalledWith('blob');
         expect(createObjectURL).toHaveBeenCalled();
+      } finally {
+        (URL as any).createObjectURL = originalCreateObjectURL;
+        (URL as any).revokeObjectURL = originalRevokeObjectURL;
+      }
+    });
+
+    it('excludes editable artifact chrome from PDF export snapshots', async () => {
+      const createObjectURL = vi.fn().mockReturnValue('blob:artifact-pdf');
+      const revokeObjectURL = vi.fn();
+      const originalCreateObjectURL = URL.createObjectURL;
+      const originalRevokeObjectURL = URL.revokeObjectURL;
+      (URL as any).createObjectURL = createObjectURL;
+      (URL as any).revokeObjectURL = revokeObjectURL;
+
+      try {
+        html2pdfFromSpy.mockClear();
+        render(
+          <ArtifactPane
+            artifact={makeArtifact({ title: 'March 2026 Month-End Close Report', content: '# Month-End Close Status -- March 2026\n\nBody copy.' })}
+            {...defaultProps}
+            onSaveArtifact={vi.fn().mockResolvedValue(undefined)}
+          />
+        );
+        fireEvent.click(screen.getByRole('button', { name: 'Download artifact' }));
+        fireEvent.click(screen.getByText('Download as .pdf'));
+        await waitFor(() => {
+          expect(html2pdfFromSpy).toHaveBeenCalled();
+        });
+        const renderSurface = html2pdfFromSpy.mock.calls[0]?.[0] as HTMLElement;
+        const exportedHtml = renderSurface?.innerHTML || '';
+        const exportedText = renderSurface?.textContent || '';
+        expect(exportedHtml).toContain('Month-End Close Status');
+        expect(exportedHtml).not.toContain('Editable artifact');
+        expect(exportedText).not.toContain('Editable artifact');
+        expect(exportedText).not.toContain('Preview mode. Switch to edit source in place.');
+        expect(exportedText).not.toContain('Ready to edit.');
+        expect(exportedText).not.toContain('Edit source');
       } finally {
         (URL as any).createObjectURL = originalCreateObjectURL;
         (URL as any).revokeObjectURL = originalRevokeObjectURL;
@@ -691,6 +731,7 @@ describe('ArtifactPane', () => {
         <ArtifactPane
           artifact={makeArtifact({ content: '# Snapshot Title\n\nExport body text.' })}
           {...defaultProps}
+          onSaveArtifact={vi.fn().mockResolvedValue(undefined)}
           publishActions={[{ id: 'email', label: 'Send via Email' }]}
           onPublishAction={onPublishAction}
         />
@@ -706,6 +747,11 @@ describe('ArtifactPane', () => {
       const [, , renderSnapshot] = onPublishAction.mock.calls[0];
       expect(renderSnapshot?.html).toContain('Snapshot Title');
       expect(renderSnapshot?.text).toContain('Export body text.');
+      expect(renderSnapshot?.html).not.toContain('Editable artifact');
+      expect(renderSnapshot?.text).not.toContain('Editable artifact');
+      expect(renderSnapshot?.text).not.toContain('Preview mode. Switch to edit source in place.');
+      expect(renderSnapshot?.text).not.toContain('Ready to edit.');
+      expect(renderSnapshot?.text).not.toContain('Edit source');
     });
 
     it('shows preview publish action as disabled', () => {

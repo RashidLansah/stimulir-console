@@ -1679,41 +1679,71 @@ class WorkspaceToolRuntimeOrchestrator:
 
         session_id = self._resolve_chat_session_id(context, domain=domain)
         workspace_path = self._resolve_workspace_path(context)
+        resume_checkpoint = (context or {}).get("resume_runtime_checkpoint")
+        resume_checkpoint = resume_checkpoint if isinstance(resume_checkpoint, dict) else {}
+        resume_runtime_session_id = str(
+            (context or {}).get("resume_runtime_session_id")
+            or (context or {}).get("resumeRuntimeSessionId")
+            or resume_checkpoint.get("runtimeSessionId")
+            or ""
+        ).strip()
+        resumed_repo_root = str(
+            resume_checkpoint.get("repo_root")
+            or resume_checkpoint.get("repoRoot")
+            or resume_checkpoint.get("cwd")
+            or ""
+        ).strip()
+        if resume_runtime_session_id:
+            allowed_prefix = f"{session_id}:"
+            if resume_runtime_session_id == session_id or resume_runtime_session_id.startswith(allowed_prefix):
+                session_id = resume_runtime_session_id
         repo_context: WorkspaceRepoContext | None = None
         if str(domain or "").strip().lower() == "engineering":
-            try:
-                repo_context = await self._resolve_workspace_repo_context(
-                    db=db,
-                    business_profile_id=business_profile_id,
-                    current_user=current_user,
-                    context=context,
-                    prompt=prompt,
-                    workspace_path=workspace_path,
-                )
-            except Exception as exc:
-                yield {
-                    "type": "error",
-                    "data": {"message": f"Workspace repo bootstrap failed: {exc}"},
-                }
-                return
-            if repo_context is None:
-                yield {
-                    "type": "error",
-                    "data": {
-                        "message": (
-                            "Engineering cloud runtime requires a GitHub repository URL in the active task or ticket context. "
-                            "The workspace session started in an empty directory because no repo was resolved from the current task."
-                        )
-                    },
-                }
-                return
-            repo_session_suffix = f"{repo_context.owner}--{repo_context.name}".replace("/", "--")
-            session_id = (
-                f"{session_id}:repo:{repo_session_suffix}:schema:{_ENGINEERING_WORKSPACE_SESSION_SCHEMA_VERSION}"
+            needs_repo_resolution = not (
+                resume_runtime_session_id
+                and resumed_repo_root
+                and session_id == resume_runtime_session_id
             )
+            if needs_repo_resolution:
+                try:
+                    repo_context = await self._resolve_workspace_repo_context(
+                        db=db,
+                        business_profile_id=business_profile_id,
+                        current_user=current_user,
+                        context=context,
+                        prompt=prompt,
+                        workspace_path=workspace_path,
+                    )
+                except Exception as exc:
+                    yield {
+                        "type": "error",
+                        "data": {"message": f"Workspace repo bootstrap failed: {exc}"},
+                    }
+                    return
+                if repo_context is None:
+                    yield {
+                        "type": "error",
+                        "data": {
+                            "message": (
+                                "Engineering cloud runtime requires a GitHub repository URL in the active task or ticket context. "
+                                "The workspace session started in an empty directory because no repo was resolved from the current task."
+                            )
+                        },
+                    }
+                    return
+                repo_session_suffix = f"{repo_context.owner}--{repo_context.name}".replace("/", "--")
+                session_id = (
+                    f"{session_id}:repo:{repo_session_suffix}:schema:{_ENGINEERING_WORKSPACE_SESSION_SCHEMA_VERSION}"
+                )
+        permission_profile = str(
+            (context or {}).get("sandbox_permission_profile")
+            or (context or {}).get("sandboxPermissionProfile")
+            or ""
+        ).strip().lower()
         permission_mode = str(
             (context or {}).get("permission_mode")
             or (context or {}).get("permissionMode")
+            or ("bypass" if permission_profile == "full" else "default" if permission_profile == "default" else "")
             or getattr(settings, "CODE_RUNTIME_DEFAULT_PERMISSION_MODE", "")
             or "prompt"
         ).strip() or "prompt"
@@ -1722,7 +1752,7 @@ class WorkspaceToolRuntimeOrchestrator:
             session_id=session_id,
             chat_mode=chat_mode,
             ops_domain=str(domain or "").strip().lower() or "engineering",
-            cwd=repo_context.clone_path if repo_context is not None else workspace_path,
+            cwd=repo_context.clone_path if repo_context is not None else (resumed_repo_root or workspace_path),
             user_id=raw_user_id,
             business_profile_id=str(business_profile_id),
             permission_mode=permission_mode,
@@ -1731,13 +1761,13 @@ class WorkspaceToolRuntimeOrchestrator:
                 "surfaceMode": str((context or {}).get("surface_mode") or "chat"),
                 "threadType": str((context or {}).get("thread_type") or (context or {}).get("threadType") or ""),
                 "tenantWorkspaceRoot": workspace_path,
-                "repoRoot": repo_context.clone_path if repo_context is not None else workspace_path,
+                "repoRoot": repo_context.clone_path if repo_context is not None else (resumed_repo_root or workspace_path),
             },
         )
         effective_system_prompt = self._apply_workspace_repo_root_contract(
             system_prompt,
             workspace_path=workspace_path,
-            repo_clone_path=repo_context.clone_path if repo_context is not None else None,
+            repo_clone_path=repo_context.clone_path if repo_context is not None else (resumed_repo_root or None),
         )
         message_request = CodingRuntimeMessageRequest(
             message=prompt,
@@ -1747,13 +1777,21 @@ class WorkspaceToolRuntimeOrchestrator:
                 "codingIntent": coding_intent,
                 "opsDomain": str(domain or "").strip().lower() or "engineering",
                 "tenantWorkspaceRoot": workspace_path,
-                "repoRoot": repo_context.clone_path if repo_context is not None else workspace_path,
+                "repoRoot": repo_context.clone_path if repo_context is not None else (resumed_repo_root or workspace_path),
             },
         )
 
         try:
-            await self.coding_runtime.create_session(session_request)
-            if str(domain or "").strip().lower() == "engineering":
+            session_reused = False
+            try:
+                session_metadata = await self.coding_runtime.get_session(session_id)
+                session_reused = True
+            except CodingRuntimeClientError as exc:
+                if exc.status_code != 404:
+                    raise
+                await self.coding_runtime.create_session(session_request)
+                session_metadata = await self.coding_runtime.get_session(session_id)
+            if str(domain or "").strip().lower() == "engineering" and not session_reused:
                 from app.services.mcp_bootstrap import bootstrap_engineering_ops_mcp_files
 
                 await code_runtime_service.ensure_workspace_exists(session_id, workspace_path=workspace_path)
@@ -1774,7 +1812,21 @@ class WorkspaceToolRuntimeOrchestrator:
                         clone_path=repo_context.clone_path,
                         access_token=repo_context.access_token,
                     )
-            session_metadata = await self.coding_runtime.get_session(session_id)
+            yield {
+                "type": "runtime_checkpoint",
+                "data": {
+                    "checkpoint": {
+                        "status": "session_ready",
+                        "session_id": session_id,
+                        "chat_mode": chat_mode,
+                        "ops_domain": str(domain or "").strip().lower() or "engineering",
+                        "cwd": repo_context.clone_path if repo_context is not None else (resumed_repo_root or workspace_path),
+                        "repo_root": repo_context.clone_path if repo_context is not None else (resumed_repo_root or workspace_path),
+                        "permission_mode": permission_mode,
+                        "session_reused": session_reused,
+                    }
+                },
+            }
             event_offset = int(session_metadata.get("eventCount") or 0)
             await self.coding_runtime.send_message(session_id, message_request)
             async for event in self.coding_runtime.stream_events(session_id, offset=event_offset):
@@ -2783,6 +2835,11 @@ class WorkspaceToolRuntimeOrchestrator:
                                 yield self._sse(payload)
                                 continue
 
+                            if event_type == "runtime_checkpoint":
+                                checkpoint = data.get("checkpoint") if isinstance(data.get("checkpoint"), dict) else event.get("checkpoint")
+                                yield self._sse({"type": "runtime_checkpoint", "checkpoint": checkpoint or {}})
+                                continue
+
                             if event_type in {"tool_call_start", "tool_call_result", "tool_call_error"}:
                                 non_text_output_emitted = True
                                 payload = {"type": event_type}
@@ -3482,6 +3539,11 @@ class WorkspaceToolRuntimeOrchestrator:
                             payload = {"type": event_type}
                             payload.update(data)
                             yield self._sse(payload)
+                            continue
+
+                        if event_type == "runtime_checkpoint":
+                            checkpoint = data.get("checkpoint") if isinstance(data.get("checkpoint"), dict) else event.get("checkpoint")
+                            yield self._sse({"type": "runtime_checkpoint", "checkpoint": checkpoint or {}})
                             continue
 
                         if no_visible_output_timed_out:

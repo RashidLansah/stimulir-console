@@ -49,6 +49,10 @@ from app.services.prompt_calibration import (
     build_prompt_calibration_variables,
 )
 from app.services.chat_capability_manifest import build_capability_scope
+from app.services.direct_calendar_invites import (
+    build_direct_capability_stream,
+    maybe_handle_direct_google_calendar_invite,
+)
 from app.services.response_quality_gate import (
     QualityFailureCode,
     QualityGateError,
@@ -68,6 +72,7 @@ from app.services.context_studio_artifacts import (
     strip_meta_lines,
     truncate_visible_at_first_angle_bracket,
 )
+from app.services.workspace_runtime_identity import build_workspace_runtime_identity_block
 from app.services.llm_runtime import (
     CanonicalEventType,
     CanonicalStreamEvent,
@@ -171,7 +176,6 @@ GENERIC_COMPANY_REFERENCES = {
     "the vendor",
     "the supplier",
 }
-
 
 def _looks_like_attio_followup_request(message: str) -> bool:
     text = str(message or "").strip()
@@ -1215,46 +1219,6 @@ def _parse_integration_lifecycle_summary(summary: str) -> dict[str, str]:
         if provider and state:
             states[provider] = state
     return states
-
-
-def _finance_direct_capability_stream(
-    *,
-    invocation_id: str,
-    capability_key: str,
-    args: dict[str, Any],
-    result: dict[str, Any],
-    assistant_text: str,
-) -> StreamingResponse:
-    async def event_stream():
-        yield f"data: {json.dumps({'type': 'phase', 'phase': 'reasoning'})}\n\n"
-        yield f"data: {json.dumps({'type': 'tool_call_start', 'tool_call_id': f'{capability_key}:{invocation_id}', 'tool_name': capability_key, 'arguments': args})}\n\n"
-        cards = result.get("cards") if isinstance(result, dict) else None
-        if isinstance(cards, list) and cards:
-            yield f"data: {json.dumps({'type': 'ext_app_cards', 'capability': capability_key, 'invocationId': invocation_id, 'cards': cards})}\n\n"
-        tool_result_payload = dict(result) if isinstance(result, dict) else {"success": True}
-        if isinstance(cards, list) and cards:
-            tool_result_payload = {
-                **tool_result_payload,
-                "_extAppCards": cards,
-                "_invocationId": invocation_id,
-            }
-        yield f"data: {json.dumps({'type': 'tool_call_result', 'tool_call_id': f'{capability_key}:{invocation_id}', 'tool_name': capability_key, 'result': tool_result_payload, 'success': bool(tool_result_payload.get('success', True))})}\n\n"
-        ui_actions = result.get("uiActions") if isinstance(result, dict) else None
-        if isinstance(ui_actions, list) and ui_actions:
-            for action in ui_actions:
-                if isinstance(action, dict) and action.get("type") == "toast" and action.get("message"):
-                    yield f"data: {json.dumps({'type': 'message_delta', 'delta': ''})}\n\n"
-                    break
-        if assistant_text:
-            yield f"data: {json.dumps({'type': 'message_delta', 'delta': assistant_text})}\n\n"
-        yield f"data: {json.dumps({'type': 'message_complete'})}\n\n"
-        yield f"data: {json.dumps({'type': 'done'})}\n\n"
-
-    return StreamingResponse(event_stream(), media_type="text/event-stream", headers={
-        "Cache-Control": "no-cache",
-        "Connection": "keep-alive",
-        "X-Accel-Buffering": "no",
-    })
 
 
 def _serialize_live_finance_snapshot(intent: str, artifacts: List[Dict[str, Any]]) -> str:
@@ -2495,6 +2459,25 @@ def _build_finance_orchestrator_contract(*, user_prompt: str, context: Optional[
     )
 
 
+def _finance_workspace_mode(context: Optional[Dict[str, Any]]) -> bool:
+    raw = str((context or {}).get("chat_mode") or (context or {}).get("chatMode") or "").strip().lower()
+    return raw == "workspace"
+
+
+def _build_finance_workspace_runtime_contract() -> str:
+    return "\n".join(
+        [
+            "<finance_workspace_runtime_contract>",
+            "A Developer Worker or workspace runtime lane is active for this finance turn.",
+            "- Use the code runtime to inspect attached data, run calculations, transform files, script comparisons, or validate outputs when that is the shortest reliable path.",
+            "- Prefer programmatic tool execution inside the runtime when intermediate tables, CSVs, logs, or calculations would otherwise bloat the chat context.",
+            "- Complete the task end-to-end when feasible: gather inputs, run the analysis or transformation, verify the result, and then report the distilled outcome.",
+            "- Do not stay in direct-lane narration when the runtime can produce the requested report, calculation, export-ready structure, or validation evidence.",
+            "</finance_workspace_runtime_contract>",
+        ]
+    )
+
+
 def _slugify(value: str) -> str:
     slug = re.sub(r"[^a-zA-Z0-9]+", "-", (value or "artifact").strip().lower()).strip("-")
     return slug or "artifact"
@@ -3054,6 +3037,7 @@ async def _build_finance_assembled_prompt(
 ) -> str:
     """Build finance system prompt using modular assembly + artifact augmentation."""
     ctx = context or {}
+    workspace_mode = _finance_workspace_mode(ctx)
 
     # Extract tool tags for variable substitution
     tool_tags: List[str] = []
@@ -3069,7 +3053,6 @@ async def _build_finance_assembled_prompt(
 
     variables = {
         "tool_tags": ", ".join(tool_tags) if tool_tags else "none",
-        "workspace_domain": "finance_ops",
         "require_artifact": str(require_artifact),
         "preferred_artifact_type": preferred_artifact_type,
         "visualization_required": str(visualization_required),
@@ -3079,15 +3062,22 @@ async def _build_finance_assembled_prompt(
         "persona_selection_reason": persona_selection.selection_reason,
         **behavioral_vars,
         "quality_requirements": (
-            "Chat must convey your verdict, the business consequence, your confidence basis, and the next move — "
+            "Answer as a runtime-backed finance analyst: ground the response in executed analysis, inspected data, calculations, and verification. "
+            "Reject generic template phrasing and chat/artifact duplication."
+            if workspace_mode
+            else "Chat must convey your verdict, the business consequence, your confidence basis, and the next move — "
             "woven naturally into prose, not as labelled fields. "
             "Reject generic template phrasing and chat/artifact duplication."
         ),
         "artifact_policy": (
             "Artifact only when explicitly requested or required by current finance operation context. "
+            "Default to normal technical chat for runtime-backed finance turns."
+            if workspace_mode
+            else "Artifact only when explicitly requested or required by current finance operation context. "
             "Artifact is the primary deliverable when required; chat commentary is mandatory and should not duplicate the artifact."
         ),
         **calibration_vars,
+        "workspace_domain": "finance_workspace" if workspace_mode else "finance_ops",
     }
 
     # Temporal anchor is now injected at the platform level by prompt_assembly.
@@ -3096,6 +3086,7 @@ async def _build_finance_assembled_prompt(
 
     runtime_context = {
         "domain": str(ctx.get("domain") or "finance_ops"),
+        "chat_mode": "workspace" if workspace_mode else "ops",
         "operation_type": str(ctx.get("operation_type") or ""),
         "surface_mode": behavioral_vars["surface_mode"],
         "workflow_state": behavioral_vars["workflow_state"],
@@ -3178,14 +3169,31 @@ async def _build_finance_assembled_prompt(
             snapshot_status_value=live_finance_snapshot_status or None,
         )
     )
+    trailing_parts = [
+        _build_finance_orchestrator_contract(
+            user_prompt=user_prompt,
+            context=ctx,
+        ),
+    ]
+    if workspace_mode:
+        trailing_parts.extend(
+            [
+                build_workspace_runtime_identity_block(
+                    context=ctx,
+                    task_descriptor="finance runtime-backed analysis or transformation task",
+                    extra_rules=(
+                        "Treat this as an execution-backed finance task; use the runtime to calculate, transform, validate, or script instead of staying in prose-only interpretation.",
+                        "When the operator attached Developer Worker, assume the runtime is the preferred lane for this turn unless a concrete blocker prevents it.",
+                    ),
+                ),
+                _build_finance_workspace_runtime_contract(),
+            ]
+        )
     return append_evidence_to_prompt(
         assembled,
         evidence_sections,
         augmentation=augmentation,
-        trailing=_build_finance_orchestrator_contract(
-            user_prompt=user_prompt,
-            context=ctx,
-        ),
+        trailing="\n\n".join(trailing_parts),
     )
 
 
@@ -4323,13 +4331,24 @@ async def finance_chat_stream(
                 confirmed=False,
             )
             await db.commit()
-            return _finance_direct_capability_stream(
+            return build_direct_capability_stream(
                 invocation_id=str(invocation.id),
                 capability_key=capability_key,
                 args={"provider": provider},
                 result=result,
                 assistant_text=assistant_text,
             )
+    direct_calendar_stream = await maybe_handle_direct_google_calendar_invite(
+        db=db,
+        http_request=http_request,
+        current_user=current_user,
+        scope=scope,
+        context=ctx_for_prompt,
+        user_prompt=last_user_message,
+        ops_domain="finance_ops",
+    )
+    if direct_calendar_stream is not None:
+        return direct_calendar_stream
     persona_selection = select_persona(
         "finance_ops",
         user_prompt=last_user_message,
@@ -4378,7 +4397,7 @@ async def finance_chat_stream(
     _active_skill_meta: Optional[Dict[str, Any]] = None
     _skill_block: Optional[str] = None
     try:
-        from app.services.skill_loader import match_and_format_skill
+        from app.services.skill_loader import match_and_format_skill, restore_skill_from_context
         # Build runtime context for skill variable interpolation
         _skill_runtime_ctx: Dict[str, Any] = {}
         try:
@@ -4415,6 +4434,12 @@ async def finance_chat_stream(
         if not _skill_block:
             _skill_block, _active_skill_meta = await match_and_format_skill(
                 user_message=last_user_message,
+                domain="finance_ops",
+                runtime_context=_skill_runtime_ctx if _skill_runtime_ctx else None,
+            )
+        if not _skill_block:
+            _skill_block, _active_skill_meta = restore_skill_from_context(
+                request.context,
                 domain="finance_ops",
                 runtime_context=_skill_runtime_ctx if _skill_runtime_ctx else None,
             )

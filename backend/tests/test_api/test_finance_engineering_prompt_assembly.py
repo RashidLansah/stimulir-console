@@ -144,6 +144,38 @@ async def test_finance_prompt_assembly_includes_orchestrator_contract(monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_finance_prompt_assembly_switches_contract_for_workspace_mode(monkeypatch):
+    assemble_mock = AsyncMock(return_value="<stimulir_prompt>\nfinance\n</stimulir_prompt>")
+    monkeypatch.setattr("app.api.v1.finance_chat.assemble_prompt", assemble_mock)
+
+    prompt = await _build_finance_assembled_prompt(
+        db=AsyncMock(),
+        context={
+            "chat_mode": "workspace",
+            "tools_intended": ["developer_worker", "google_workspace"],
+        },
+        require_artifact=False,
+        preferred_artifact_type="text/markdown",
+        visualization_required=False,
+        persona_selection=PersonaSelection(
+            mode="close_controller",
+            focus="focus",
+            goal="goal",
+            selection_reason="reason",
+        ),
+        user_prompt="Analyze the attached close data in the runtime and finish the report.",
+    )
+
+    assert "<finance_workspace_runtime_contract>" in prompt
+    assert "Developer Worker or workspace runtime lane is active" in prompt
+    assert "Prefer programmatic tool execution" in prompt
+    kwargs = assemble_mock.await_args.kwargs
+    assert kwargs["variables"]["quality_requirements"].startswith("Answer as a runtime-backed finance analyst")
+    assert kwargs["variables"]["workspace_domain"] == "finance_workspace"
+    assert kwargs["runtime_context"]["chat_mode"] == "workspace"
+
+
+@pytest.mark.asyncio
 async def test_finance_prompt_assembly_uses_govern_surface_mode_for_capability_scope(monkeypatch):
     assemble_mock = AsyncMock(return_value="<stimulir_prompt>\nfinance\n</stimulir_prompt>")
     monkeypatch.setattr("app.api.v1.finance_chat.assemble_prompt", assemble_mock)

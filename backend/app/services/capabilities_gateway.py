@@ -648,7 +648,7 @@ CAPABILITY_REGISTRY: dict[str, CapabilityDefinition] = {
         mutates=True,
         requires_confirmation=True,
         audit_level="high",
-        ext_app_supported=False,
+        ext_app_supported=True,
         input_schema=_object_schema(
             {
                 "title": {"type": "string"},
@@ -2299,6 +2299,21 @@ def _navigate(path: str) -> dict[str, Any]:
     return {"type": "navigate", "path": path}
 
 
+def _normalize_google_calendar_attendees(raw_attendees: Any) -> list[str]:
+    if isinstance(raw_attendees, str):
+        values = [item.strip() for item in re.split(r"[\n,;]+", raw_attendees) if item.strip()]
+    elif isinstance(raw_attendees, Iterable) and not isinstance(raw_attendees, (bytes, bytearray, dict, str)):
+        values = [str(item).strip() for item in raw_attendees if str(item).strip()]
+    else:
+        values = []
+    # Preserve order while removing duplicates.
+    return list(dict.fromkeys(values))
+
+
+def _google_calendar_attendees_text(raw_attendees: Any) -> str:
+    return "\n".join(_normalize_google_calendar_attendees(raw_attendees))
+
+
 def _pending_confirmation_card(
     *,
     invocation_id: UUID,
@@ -2468,6 +2483,89 @@ def _pending_confirmation_card(
 
         card["sections"] = sections
         card["subtitle"] = f"To: {to_email}" if to_email else "Compose email"
+
+    if capability_key == "create_google_calendar_event" and args:
+        event_title = str(args.get("title") or "").strip()
+        start = str(args.get("start") or "").strip()
+        end = str(args.get("end") or "").strip()
+        timezone_name = str(args.get("timezone") or "").strip()
+        location = str(args.get("location") or "").strip()
+        description = str(args.get("description") or "").strip()
+        attendees = _google_calendar_attendees_text(args.get("attendees"))
+
+        sections = [
+            {
+                "id": "calendar-event-main",
+                "title": "Event details",
+                "kind": "form",
+                "fields": [
+                    {
+                        "id": "title",
+                        "type": "text",
+                        "label": "Title",
+                        "value": event_title,
+                        "required": True,
+                        "placeholder": "Weekly team sync",
+                    },
+                    {
+                        "id": "start",
+                        "type": "text",
+                        "label": "Start",
+                        "value": start,
+                        "required": True,
+                        "description": "ISO datetime, for example 2026-04-14T09:00:00+01:00",
+                    },
+                    {
+                        "id": "end",
+                        "type": "text",
+                        "label": "End",
+                        "value": end,
+                        "required": True,
+                        "description": "ISO datetime, for example 2026-04-14T09:30:00+01:00",
+                    },
+                    {
+                        "id": "timezone",
+                        "type": "text",
+                        "label": "Timezone",
+                        "value": timezone_name,
+                        "placeholder": "Europe/London",
+                        "description": "Optional IANA timezone. Leave blank if start/end already include offsets.",
+                    },
+                    {
+                        "id": "location",
+                        "type": "text",
+                        "label": "Location",
+                        "value": location,
+                        "placeholder": "Meet link or room name",
+                    },
+                ],
+            },
+            {
+                "id": "calendar-event-notes",
+                "title": "Notes and attendees",
+                "kind": "form",
+                "fields": [
+                    {
+                        "id": "attendees",
+                        "type": "textarea",
+                        "label": "Attendees",
+                        "value": attendees,
+                        "placeholder": "name@company.com",
+                        "description": "One email per line, or separate multiple attendees with commas.",
+                    },
+                    {
+                        "id": "description",
+                        "type": "textarea",
+                        "label": "Description",
+                        "value": description,
+                        "placeholder": "Agenda, notes, or preparation details...",
+                    },
+                ],
+            },
+        ]
+
+        card["sections"] = sections
+        card["subtitle"] = event_title or "Review this event before it is created"
 
     return card
 
@@ -5102,17 +5200,22 @@ async def _handle_create_google_calendar_event(
         raise CapabilityExecutionError("Invalid authenticated user id", status_code=401) from exc
 
     try:
+        title = str(args.get("title") or "").strip()
+        start = str(args.get("start") or "").strip()
+        end = str(args.get("end") or "").strip()
+        if not title or not start or not end:
+            raise CapabilityExecutionError("Title, start, and end are required to create a calendar event.", status_code=400)
         event = await create_google_calendar_event(
             db,
             business_profile_id=tenant_scope.business_profile_id,
             owner_user_id=owner_user_id,
-            title=str(args.get("title") or "").strip(),
-            start=str(args.get("start") or "").strip(),
-            end=str(args.get("end") or "").strip(),
+            title=title,
+            start=start,
+            end=end,
             timezone_name=str(args.get("timezone") or "").strip() or None,
             description=str(args.get("description") or "").strip() or None,
             location=str(args.get("location") or "").strip() or None,
-            attendees=[str(item).strip() for item in (args.get("attendees") or []) if str(item).strip()],
+            attendees=_normalize_google_calendar_attendees(args.get("attendees")),
         )
     except GoogleWorkspaceError as exc:
         raise CapabilityExecutionError(exc.message, status_code=exc.status_code) from exc
