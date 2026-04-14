@@ -124,8 +124,12 @@ Structure:
 
 ## Response structure
 
-1. Confirm what you'll send: "I'll email the {title} to {recipient}."
-2. Output the tool_intent JSON block
+1. Show a clean, human-readable draft preview first.
+   - Present only the actual email content you want the user to review.
+   - Never expose raw JSON fields such as `template_id`, `sender_identity`, `artifact_content`, or any other tool args in the visible preview.
+2. After the preview, output the `tool_intents` JSON block.
+   - Put nothing except the JSON block after it.
+   - Do not append commentary, metadata, or trailing fragments after the closing `]}`.
 3. The confirmation card will appear with all fields editable for the user to review.
 
 ## Behavioral notes
@@ -133,6 +137,7 @@ Structure:
 - Always include the artifact content in `artifact_content` — the handler needs it for XLSX conversion
 - If the user doesn't specify a recipient, ASK — don't guess email addresses
 - **CC/BCC**: Only include `cc` or `bcc` in the args if the user explicitly asks. Omit them entirely otherwise — the card has a collapsible "Add CC/BCC" section the user can expand manually.
+- Keep the visible preview clean. The user should see the email body, not the raw tool-intent payload.
 - **Grid artifacts** (`grid+json`): Set `attach_xlsx: true` — sends the data as an XLSX spreadsheet attachment
 - **Markdown artifacts**: The markdown is formatted into the email body as HTML — no file attachment. Do NOT set `attach_xlsx`.
 - **If the user asks to attach as .docx or .pdf**: Note that in the body — the handler will format accordingly. But default behavior for markdown is inline in the email body.

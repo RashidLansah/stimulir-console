@@ -6457,17 +6457,28 @@ async def get_growth_worker_activity(
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(superadmin_only),
 ):
-    """Normalized activity payload for Live indicators across ops domains."""
+    """Normalized activity payload for Live indicators across ops domains.
+
+    Cached for ~10s per business profile because the frontend polls this
+    endpoint every 15s × N open tabs and the underlying queue stats only
+    change at task transitions.
+    """
+    from app.core.cache import cache_get_json, cache_set_json
     from app.services.growth_worker_executor import get_worker_status, get_task_queue_stats
 
     business_profile_id = _scoped_business_profile_id(current_user)
+    cache_key = f"growth_worker_activity:{business_profile_id or 'global'}"
+    cached = await cache_get_json(cache_key)
+    if cached is not None:
+        return cached
+
     worker_status = get_worker_status()
     queue_stats = await get_task_queue_stats(business_profile_id)
     tasks_pending = int(queue_stats.get("total_pending") or 0)
     tasks_running = int(queue_stats.get("total_running") or 0)
     has_activity = bool(tasks_pending > 0 or tasks_running > 0)
 
-    return {
+    payload = {
         "success": True,
         "has_activity": has_activity,
         "tasks_pending": tasks_pending,
@@ -6479,6 +6490,9 @@ async def get_growth_worker_activity(
         "worker": worker_status,
         "queue": queue_stats,
     }
+    # 10s TTL — fresh enough for a Live indicator, kills repeat polling.
+    await cache_set_json(cache_key, payload, ttl=10)
+    return payload
 
 
 @router.get("/ops/status", response_model=GrowthOpsStatusResponse)
@@ -8672,6 +8686,8 @@ def _growth_artifact_required(context: Optional[Dict[str, Any]], user_prompt: st
         return False
     if re.search(r"\bartifact\b", text, flags=re.IGNORECASE):
         return True
+    if re.search(r"\b(excel|spreadsheet|grid|worksheet|tabular)\b", text, flags=re.IGNORECASE):
+        return True
 
     if bool(ctx.get("visualization_required")):
         return True
@@ -8701,6 +8717,8 @@ def _growth_preferred_artifact_type(context: Optional[Dict[str, Any]], user_prom
 
     # Strict policy: expected artifact type is derived from request/context only.
     text = user_prompt
+    if re.search(r"\b(excel|spreadsheet|grid|worksheet|tabular)\b", text, flags=re.IGNORECASE):
+        return GRID_ARTIFACT_TYPE
     if bool(ctx.get("visualization_required")):
         return "text/html"
     if str(ctx.get("output_style") or "").strip().lower() == "dashboard":
@@ -8718,6 +8736,21 @@ def _growth_preferred_artifact_type(context: Optional[Dict[str, Any]], user_prom
     ):
         return "text/html"
     return "text/markdown"
+
+
+def _growth_should_suppress_skill_for_preferred_artifact(
+    active_skill_meta: Optional[dict],
+    preferred_artifact_type: str,
+    *,
+    forced_skill_id: Optional[str] = None,
+) -> bool:
+    if forced_skill_id:
+        return False
+    if preferred_artifact_type != GRID_ARTIFACT_TYPE:
+        return False
+    if not active_skill_meta:
+        return False
+    return str(active_skill_meta.get("output_format") or "").strip() == "inline_widget"
 
 
 def _growth_context_with_artifact_flags(
@@ -9757,16 +9790,49 @@ async def chat_completion_stream(
     # ── Skill matching and injection ──────────────────────────────────
     _active_skill_meta: Optional[dict] = None
     try:
-        from app.services.skill_loader import match_and_format_skill, restore_skill_from_context
-        _skill_block, _active_skill_meta = await match_and_format_skill(
-            user_message=last_user_message,
-            domain="growth_ops",
+        from app.services.skill_loader import (
+            detect_forced_skill_id_from_messages,
+            match_and_format_skill,
+            restore_skill_from_context,
         )
+        _skill_block: Optional[str] = None
+        _forced_skill_id: Optional[str] = detect_forced_skill_id_from_messages(request.messages or [])
+        if _forced_skill_id:
+            from app.services.skill_loader import _load_all_skills, get_skill_context_block
+
+            _forced_skill = _load_all_skills().get(_forced_skill_id)
+            if _forced_skill:
+                _skill_block = get_skill_context_block(_forced_skill)
+                _active_skill_meta = {
+                    "skill_id": _forced_skill.id,
+                    "skill_name": _forced_skill.name,
+                    "output_format": _forced_skill.output_format,
+                    "inline": _forced_skill.inline,
+                    "widget_type": _forced_skill.widget_type,
+                }
+                logger.info("[skill] Force-activated via pinned intent: %s", _forced_skill_id)
+
+        if not _skill_block:
+            _skill_block, _active_skill_meta = await match_and_format_skill(
+                user_message=last_user_message,
+                domain="growth_ops",
+            )
         if not _skill_block:
             _skill_block, _active_skill_meta = restore_skill_from_context(
                 request.context,
                 domain="growth_ops",
             )
+        if _growth_should_suppress_skill_for_preferred_artifact(
+            _active_skill_meta,
+            initial_preferred_type,
+            forced_skill_id=_forced_skill_id,
+        ):
+            logger.info(
+                "[skill] Suppressing inline-widget skill %s because request requires grid artifact output",
+                _active_skill_meta.get("skill_id"),
+            )
+            _skill_block = None
+            _active_skill_meta = None
         if _skill_block:
             chat_system_prompt = f"{chat_system_prompt}\n\n{_skill_block}"
             if _active_skill_meta and str(_active_skill_meta.get("output_format") or "").strip() == "tool_intents":
@@ -9787,6 +9853,15 @@ async def chat_completion_stream(
                     "If you include prose, keep it brief and surround the widget exactly as the skill requires.\n"
                     "</matched_skill_inline_widget_instruction>"
                 )
+            if _forced_skill_id:
+                chat_system_prompt += (
+                    "\n\n<forced_tool_intent_instruction>\n"
+                    "IMPORTANT: The pinned context contains an explicit intent marker. "
+                    "You MUST output a tool_intents JSON block in your response to fulfil this intent. "
+                    "Do NOT just describe what you would do — actually emit the JSON block. "
+                    "Keep any visible preview clean and human-readable, then output the tool_intents block with no raw JSON leakage after it.\n"
+                    "</forced_tool_intent_instruction>"
+                )
             logger.info("[skill] Matched: %s for message: %s", _active_skill_meta.get("skill_id") if _active_skill_meta else "?", last_user_message[:60])
             try:
                 from app.services.skill_feedback import record_skill_execution
@@ -9796,7 +9871,7 @@ async def chat_completion_stream(
                     business_profile_id=scope.business_profile_id,
                     skill_id=_active_skill_meta.get("skill_id", ""),
                     skill_version=_active_skill_meta.get("skill_version"),
-                    match_tier=None,
+                    match_tier="forced" if _forced_skill_id else None,
                     match_score=None,
                     user_message=last_user_message,
                     ops_domain="growth_ops",

@@ -585,6 +585,105 @@ def test_finance_chat_stream_injects_matched_skill_into_stream_context(finance_a
     assert "<active_skill id=\"finance_close_tracker\"" in stream_kwargs["system_prompt"]
 
 
+def test_finance_chat_stream_suppresses_inline_widget_skill_for_spreadsheet_requests(
+    finance_action_client,
+):
+    client, _fake_db = finance_action_client
+    business_profile_id = uuid4()
+    assemble_prompt_mock = AsyncMock(return_value="BASE PROMPT")
+
+    async def _dummy_stream(**_kwargs):
+        yield 'data: {"type":"done"}\n\n'
+
+    with (
+        patch.object(
+            finance_chat,
+            "resolve_authorized_business_scope",
+            new=AsyncMock(
+                return_value=BusinessScope(
+                    business_profile_id=business_profile_id,
+                    profile=BusinessProfile(id=business_profile_id, name="Acme Corporation"),
+                )
+            ),
+        ),
+        patch.object(
+            finance_chat,
+            "_augment_finance_prompt_context",
+            new=AsyncMock(
+                return_value={
+                    "business_profile_id": str(business_profile_id),
+                    "month_key": "2026-03",
+                    "task_data": '[{"taskId":"task-1","status":"pending","vendor":"Apple","amount":"49.99"}]',
+                }
+            ),
+        ),
+        patch.object(finance_chat, "_build_finance_assembled_prompt", new=assemble_prompt_mock),
+        patch("app.services.chat_capability_manifest.render_slack_team_members_context", new=AsyncMock(return_value=None)),
+        patch.object(
+            finance_chat,
+            "select_persona",
+            return_value=PersonaSelection(
+                mode="finance_operator",
+                focus="cash and close discipline",
+                goal="Summarize financial status with operator-level clarity",
+                selection_reason="grid skill suppression regression test",
+            ),
+        ),
+        patch.object(finance_chat, "_is_llm_ready", return_value=True),
+        patch.object(
+            finance_chat.workspace_tool_runtime_orchestrator,
+            "resolve_lane",
+            return_value=SimpleNamespace(use_sandbox=True, mode="force", sandbox_enabled=True),
+        ),
+        patch(
+            "app.services.skill_loader.match_and_format_skill",
+            new=AsyncMock(
+                return_value=(
+                    '<active_skill id="finance_close_tracker" name="Finance Close Tracker" format="inline_widget">skill</active_skill>',
+                    {
+                        "skill_id": "finance_close_tracker",
+                        "skill_name": "Finance Close Tracker",
+                        "output_format": "inline_widget",
+                        "inline": True,
+                        "widget_type": "application/vnd.stimulir.widget+html",
+                    },
+                )
+            ),
+        ),
+        patch.object(
+            finance_chat.workspace_tool_runtime_orchestrator,
+            "stream_chat_turn",
+            side_effect=lambda **kwargs: _dummy_stream(**kwargs),
+        ) as stream_turn_mock,
+    ):
+        response = client.post(
+            "/api/v1/finance-chat/chat/stream",
+            json={
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "Analyse the april close data and put it in a spreadsheet",
+                    }
+                ],
+                "mode": "chat",
+                "context": {
+                    "business_profile_id": str(business_profile_id),
+                    "month_key": "2026-03",
+                },
+            },
+        )
+
+    assert response.status_code == 200
+    assert (
+        assemble_prompt_mock.await_args.kwargs["preferred_artifact_type"]
+        == finance_chat.GRID_ARTIFACT_TYPE
+    )
+    stream_kwargs = stream_turn_mock.call_args.kwargs
+    assert "_active_skill" not in stream_kwargs["context"]
+    assert "<active_skill id=\"finance_close_tracker\"" not in stream_kwargs["system_prompt"]
+    assert "artifact output required" in stream_kwargs["system_prompt"]
+
+
 def test_finance_chat_infers_typed_revenue_artifact_from_prompt(finance_action_client):
     client, _fake_db = finance_action_client
     business_profile_id = uuid4()

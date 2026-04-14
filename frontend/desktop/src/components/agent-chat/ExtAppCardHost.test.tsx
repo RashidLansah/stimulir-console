@@ -285,6 +285,50 @@ describe('ExtAppCardHost email recipient collapse behavior', () => {
     expect(screen.queryByDisplayValue('ops@example.com')).toBeNull();
     expect(screen.queryByRole('button', { name: 'Hide CC / BCC' })).toBeNull();
   });
+
+  it('renders the email body editor with a larger resizable textarea', () => {
+    const cards: RuntimeExtAppCard[] = [
+      {
+        invocationId: 'inv-email-3',
+        scope: {
+          businessProfileId: 'bp-1',
+          opsDomain: 'growth_ops',
+          mode: 'chat',
+        },
+        cardId: 'email:body',
+        type: 'pending_confirmation',
+        status: 'active',
+        title: 'Send email',
+        payload: {},
+        sections: [
+          {
+            id: 'email-compose',
+            title: 'Compose',
+            kind: 'form',
+            fields: [
+              { id: 'subject', type: 'text', label: 'Subject', value: 'Follow-up', required: true },
+              {
+                id: 'body',
+                type: 'textarea',
+                label: 'Body',
+                value: 'Hi Arthur,\n\nFollowing up on the onboarding timeline.\n\nKind regards,\nTosin',
+                rows: 12,
+                resize: 'vertical',
+              },
+            ],
+          },
+        ],
+        actions: [],
+      },
+    ];
+
+    renderEmailCard(cards);
+
+    const textarea = screen.getByRole('textbox', { name: 'Body' }) as HTMLTextAreaElement;
+    expect(textarea.rows).toBe(12);
+    expect(textarea.className).toContain('min-h-[220px]');
+    expect(textarea.className).toContain('resize-y');
+  });
 });
 
 describe('ExtAppCardHost Google Calendar pending confirmation card', () => {

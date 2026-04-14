@@ -490,7 +490,9 @@ export function normalizeMarkdownForDisplay(content: string): string {
     // Strip orphan tool_intents JSON code fences that leak into visible text
     .replace(/```(?:json)?\s*\n?\s*\{\s*"tool_intents"\s*:[\s\S]*?\}\s*\n?\s*```/gi, '')
     // Also strip bare tool_intents JSON (without code fences)
-    .replace(/\{\s*"tool_intents"\s*:\s*\[[\s\S]*?\]\s*\}/g, '');
+    .replace(/\{\s*"tool_intents"\s*:\s*\[[\s\S]*?\]\s*\}/g, '')
+    // Strip orphaned tails from partially hidden tool_intents blocks
+    .replace(/["',\s]*"(?:template_id|sender_identity|attach_xlsx|artifact_title|artifact_type|artifact_content|to_email|cc|bcc|subject|body)"\s*:\s*[\s\S]*?\}\s*\]\s*\}\s*$/gi, '');
   if (!normalized.trim()) return '';
   const financeHeading =
     '(?:Situation|Stance|Business Stake|Confidence(?: Reason)?|Next (?:Action|Move)|Decision|Bottom Line)';

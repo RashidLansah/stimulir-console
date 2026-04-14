@@ -102,6 +102,10 @@ _RECURRING_SCHEDULE_HINT_RE = re.compile(
     r"schedule this|set up recurring|keep running)\b)",
     re.IGNORECASE,
 )
+_PINNED_INTENT_RE = re.compile(r'"intent"\s*:\s*"(?P<intent>[a-z0-9_:-]+)"', re.IGNORECASE)
+_FORCED_INTENT_SKILL_MAP: dict[str, str] = {
+    "send_email": "send_via_email",
+}
 
 
 async def refresh_utility_scores() -> dict[str, float]:
@@ -118,6 +122,30 @@ async def refresh_utility_scores() -> dict[str, float]:
     except Exception as exc:
         logger.debug("[skill-utility] Refresh failed: %s", exc)
     return _skill_utility_scores
+
+
+def detect_forced_skill_id_from_messages(
+    messages: list[Any] | None,
+    intent_to_skill: dict[str, str] | None = None,
+) -> str | None:
+    mapping = intent_to_skill or _FORCED_INTENT_SKILL_MAP
+    if not messages or not mapping:
+        return None
+
+    for raw_message in messages:
+        if isinstance(raw_message, dict):
+            raw_content = raw_message.get("content", "")
+        else:
+            raw_content = getattr(raw_message, "content", "")
+        content = str(raw_content or "")
+        if '"intent"' not in content:
+            continue
+        for match in _PINNED_INTENT_RE.finditer(content):
+            intent = str(match.group("intent") or "").strip().lower()
+            forced_skill_id = mapping.get(intent)
+            if forced_skill_id:
+                return forced_skill_id
+    return None
 
 
 def _load_all_skills() -> dict[str, SkillDefinition]:

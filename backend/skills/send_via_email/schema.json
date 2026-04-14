@@ -16,7 +16,10 @@
     "send_email", "intent send_email",
     "sending the", "send the dashboard to",
     "send the report to", "send the spreadsheet to",
-    "send it to", "send this to"
+    "send it to", "send this to",
+    "follow up by email", "follow up with", "send that email",
+    "reply by email", "reply to this email",
+    "ready to send", "go with that ready to send"
   ],
   "output_format": "tool_intents",
   "requires_data": ["current_artifact", "business_profile"],

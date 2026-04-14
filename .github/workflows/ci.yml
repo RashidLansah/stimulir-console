@@ -8,6 +8,9 @@ on:
 jobs:
   backend-test:
     runs-on: ubuntu-latest
+    # Hard cap so a hung test can't burn 6h of CI minutes. Local full run is
+    # ~30s; 15min is enormous headroom and still bounds the worst case.
+    timeout-minutes: 15
 
     steps:
       - uses: actions/checkout@v4
@@ -26,8 +29,12 @@ jobs:
         run: |
           source venv/bin/activate
           pip install --upgrade pip
-          pip install pytest pytest-asyncio httpx aiosqlite coverage ruff
-          pip install -r requirements.txt
+          # Runtime + dev/test deps come from the committed manifests so CI
+          # and local installs stay in lock step. pytest-timeout (declared
+          # in requirements-dev.txt) enforces the per-test 60s limit from
+          # pytest.ini so a runaway asyncio loop can't stall the job.
+          pip install -r requirements.txt -r requirements-dev.txt
+          pip install coverage
 
       - name: Run backend tests with coverage
         working-directory: backend
@@ -40,7 +47,10 @@ jobs:
           CONTEXT_ENCRYPTION_KEY: "dGVzdC1lbmNyeXB0aW9uLWtleS0zMi1ieXRlcw=="
         run: |
           source venv/bin/activate
-          coverage run --source=app -m pytest tests/ --tb=short -ra --durations=20
+          # ``faulthandler`` dumps thread stacks on SIGTERM/SIGABRT so if
+          # the GitHub Actions step timeout fires we still get a useful
+          # snapshot of where every thread was stuck.
+          coverage run --source=app -m pytest tests/ --tb=short -ra --durations=20 -p no:cacheprovider
           coverage report --include='app/core/config.py,app/core/auth.py,app/core/database.py,app/models/task.py,app/models/user.py,app/services/crypto.py,app/services/intent_router.py' --fail-under=88 --show-missing
 
       - name: Run Python linting

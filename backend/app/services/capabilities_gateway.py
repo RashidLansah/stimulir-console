@@ -2450,7 +2450,15 @@ def _pending_confirmation_card(
             "kind": "form",
             "fields": [
                 {"id": "subject", "type": "text", "label": "Subject", "value": subject, "required": True},
-                {"id": "body", "type": "textarea", "label": "Body", "value": body, "placeholder": "Email message..."},
+                {
+                    "id": "body",
+                    "type": "textarea",
+                    "label": "Body",
+                    "value": body,
+                    "placeholder": "Email message...",
+                    "rows": 12,
+                    "resize": "vertical",
+                },
                 {
                     "id": "sender_identity",
                     "type": "select",
@@ -7964,6 +7972,16 @@ def _parse_email_list(raw: str) -> list[str]:
     return [p.strip() for p in parts if p.strip() and _email_re.match(p.strip())]
 
 
+def _email_recipient_summary(recipients: list[str]) -> str:
+    if not recipients:
+        return "recipient"
+    if len(recipients) == 1:
+        return recipients[0]
+    if len(recipients) == 2:
+        return f"{recipients[0]} and {recipients[1]}"
+    return f"{recipients[0]} and {len(recipients) - 1} others"
+
+
 def _mail_send_requires_reauth(error_text: str) -> bool:
     normalized = str(error_text or "").strip().lower()
     if not normalized:
@@ -8157,7 +8175,7 @@ async def _handle_send_via_email(
                 "business_profile_id": bp_id,
                 "user_id": user_id,
                 "ownership_scope": "user",
-                "to_email": to_list[0],
+                "to_email": ", ".join(to_list),
                 "cc": cc_list if cc_list else None,
                 "bcc": bcc_list if bcc_list else None,
                 "subject": subject,
@@ -8175,7 +8193,7 @@ async def _handle_send_via_email(
                 db,
                 business_profile_id=tenant_scope.business_profile_id,
                 owner_user_id=UUID(user_id),
-                to_email=to_list[0],
+                to_emails=to_list,
                 cc=cc_list,
                 bcc=bcc_list,
                 subject=subject,
@@ -8217,7 +8235,8 @@ async def _handle_send_via_email(
             "success": True,
             "data": {
                 "provider": "google_workspace",
-                "to": to_list[0],
+                "to": ", ".join(to_list),
+                "to_recipients": to_list,
                 "cc": cc_list,
                 "bcc": bcc_list,
                 "subject": subject,
@@ -8231,10 +8250,11 @@ async def _handle_send_via_email(
                 "type": "sync_status",
                 "status": "complete",
                 "title": "Email sent",
-                "subtitle": f"Sent to {to_list[0]} via Google Workspace",
+                "subtitle": f"Sent to {_email_recipient_summary(to_list)} via Google Workspace",
                 "payload": {
                     "provider": "google_workspace",
-                    "to": to_list[0],
+                    "to": ", ".join(to_list),
+                    "to_recipients": to_list,
                     "subject": subject,
                     "message_id": send_result.get("id"),
                     "thread_id": send_result.get("threadId"),
@@ -8301,7 +8321,8 @@ async def _handle_send_via_email(
         "success": True,
         "data": {
             "provider": provider,
-            "to": to_list[0],
+            "to": ", ".join(to_list),
+            "to_recipients": to_list,
             "cc": cc_list,
             "bcc": bcc_list,
             "subject": subject,
@@ -8312,11 +8333,12 @@ async def _handle_send_via_email(
             "cardId": f"email-sent:{inv_id}",
             "type": "sync_status",
             "status": "complete",
-            "title": f"Email sent to {to_list[0]}",
+            "title": f"Email sent to {_email_recipient_summary(to_list)}",
             "subtitle": subject[:80],
             "payload": {
                 "provider": provider,
-                "to": to_list[0],
+                "to": ", ".join(to_list),
+                "to_recipients": to_list,
                 "cc": cc_list,
                 "attachment": attachments[0]["filename"] if attachments else None,
             },

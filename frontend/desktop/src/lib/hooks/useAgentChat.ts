@@ -740,6 +740,9 @@ function sanitizeSessionTitle(title: string): string {
 
 const HIDDEN_TOOL_INTENTS_MARKER = '<!--tool_intents_hidden-->';
 const HIDDEN_THINK_MARKER = '<!--think_hidden-->';
+const ORPHAN_TOOL_INTENT_TAIL_PATTERNS = [
+  /["',\s]*"(?:template_id|sender_identity|attach_xlsx|artifact_title|artifact_type|artifact_content|to_email|cc|bcc|subject|body)"\s*:\s*[\s\S]*?\}\s*\]\s*\}\s*$/gi,
+];
 
 function stripHiddenPlanningMarkup(content: string, trimEdges = true): string {
   if (!content) return '';
@@ -754,6 +757,9 @@ function stripHiddenPlanningMarkup(content: string, trimEdges = true): string {
     /(?:^|\n)\s*\{\s*"tool_intents"\s*:\s*\[[\s\S]*?\]\s*\}\s*(?=\n|$)/gi,
   ];
   for (const pattern of blockPatterns) {
+    cleaned = cleaned.replace(pattern, '');
+  }
+  for (const pattern of ORPHAN_TOOL_INTENT_TAIL_PATTERNS) {
     cleaned = cleaned.replace(pattern, '');
   }
 
@@ -878,7 +884,7 @@ function appendStreamChunk(accumulated: string, incoming: string): string {
   if (accumulated.includes(HIDDEN_TOOL_INTENTS_MARKER)) {
     const markerIndex = accumulated.indexOf(HIDDEN_TOOL_INTENTS_MARKER);
     const visiblePrefix = accumulated.slice(0, markerIndex);
-    const closingMatch = next.match(/^[\s\S]*?\]\s*\}\s*```?\s*([\s\S]*)$/i);
+    const closingMatch = next.match(/^[\s\S]*?\]\s*\}\s*(?:```)?\s*([\s\S]*)$/i);
     if (closingMatch) {
       return stripHiddenPlanningMarkup(visiblePrefix + (closingMatch[1] || ''), false);
     }

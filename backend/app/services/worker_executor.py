@@ -20,7 +20,6 @@ from datetime import datetime, timedelta
 from typing import Optional, Dict, Any
 from uuid import UUID
 import uuid
-import httpx
 
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
@@ -33,7 +32,6 @@ from app.models.browser_context import BrowserContextRequest, BrowserContextRequ
 from app.models.notification import NotificationType, NotificationPriority
 from app.models.context import ContextRequest, ContextType, ContextRequestStatus
 from app.services.research_prompts import (
-    get_research_prompts,
     get_research_prompts_async,
     aggregate_research_results,
     get_all_required_domains,
@@ -50,7 +48,7 @@ WORKER_HEARTBEAT: Optional[datetime] = None
 WORKER_LAST_ERROR: Optional[str] = None
 
 # Configuration
-POLL_INTERVAL_SECONDS = 5  # Poll frequently; tasks are long-running so this is low overhead
+POLL_INTERVAL_SECONDS = 10  # Tasks are long-running (minutes); 10s poll keeps DB egress low.
 CONTEXT_WAIT_TIMEOUT_SECONDS = 300  # 5 minutes
 LEASE_DURATION_SECONDS = 600  # 10 minutes - browser tasks can take a while
 # Max tasks to run concurrently in legacy mode (ignored when CHOREO_ENABLED=True)
@@ -190,10 +188,10 @@ class WorkerExecutor:
                 # Only reset tasks that were actively leased by a worker.
                 # Queued-for-agent tasks use: status='leased' AND lease_id IS NULL
                 # and must not be reset back to pending.
-                .where(Task.lease_id != None)
+                .where(Task.lease_id.is_not(None))
                 .where(
                     or_(
-                        Task.lease_expires_at == None,
+                        Task.lease_expires_at.is_(None),
                         Task.lease_expires_at < now,
                         Task.leased_at < cutoff,
                     )
@@ -436,11 +434,11 @@ class WorkerExecutor:
                     # Only reset active leases. Queued-for-agent tasks use:
                     #   status='leased' AND lease_id IS NULL
                     # and must not be touched by cleanup.
-                    Task.lease_id != None,
+                    Task.lease_id.is_not(None),
                     or_(
-                        Task.lease_expires_at == None,
+                        Task.lease_expires_at.is_(None),
                         Task.lease_expires_at < now,
-                        Task.leased_by == None,
+                        Task.leased_by.is_(None),
                     ),
                 )
             )
@@ -983,7 +981,7 @@ class WorkerExecutor:
                         local_storage = []
         else:
             # Legacy: treat as unencrypted JSON
-            logger.warning(f"No encrypted private key found for context request - using legacy format")
+            logger.warning("No encrypted private key found for context request - using legacy format")
             if encrypted_context.get('cookies'):
                 try:
                     cookies = json.loads(encrypted_context['cookies']) if isinstance(encrypted_context['cookies'], str) else encrypted_context.get('cookies', [])

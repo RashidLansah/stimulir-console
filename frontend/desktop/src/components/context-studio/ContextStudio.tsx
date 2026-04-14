@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type Dispatch, type ReactNode, type SetStateAction } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type Dispatch, type ReactNode, type SetStateAction } from 'react';
 import { createPortal } from 'react-dom';
 import {
   BriefcaseBusiness,
@@ -1274,6 +1274,7 @@ function ChatInputArea({
   const [mentionSelectedIndex, setMentionSelectedIndex] = useState(0);
   const [mentionDismissed, setMentionDismissed] = useState(false);
   const composerRef = useRef<HTMLDivElement | null>(null);
+  const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const [composerRect, setComposerRect] = useState<DOMRect | null>(null);
 
   const [toolsDrawerOpen, setToolsDrawerOpen] = useState(false);
@@ -1313,6 +1314,17 @@ function ChatInputArea({
 
   const canAttachFiles = Boolean(onAttachFile) && !attachmentUploadBusy;
   const cameraCaptureEnabled = false;
+
+  useLayoutEffect(() => {
+    const textarea = composerTextareaRef.current;
+    if (!textarea) return;
+    const minHeight = 40;
+    const maxHeight = 160;
+    textarea.style.height = '0px';
+    const nextHeight = Math.max(minHeight, Math.min(textarea.scrollHeight, maxHeight));
+    textarea.style.height = `${nextHeight}px`;
+    textarea.style.overflowY = textarea.scrollHeight > maxHeight ? 'auto' : 'hidden';
+  }, [input]);
   const executionHint =
     executionTarget === 'local_project'
       ? localModeAllowed
@@ -2493,6 +2505,7 @@ function ChatInputArea({
 	              </button>
 	            ) : null}
             <textarea
+	              ref={composerTextareaRef}
 	              value={input}
 	              onChange={(e) => {
 	                setInput(e.target.value);
@@ -2529,8 +2542,8 @@ function ChatInputArea({
               }}
               rows={1}
               placeholder={scheduleFlag ? "e.g. Chase the team for missing invoices every month on the 1st..." : "Message Stimulir..."}
-              className="max-h-40 min-h-[40px] flex-1 resize-none bg-transparent py-1 text-[15px] leading-relaxed text-foreground outline-none placeholder:text-[hsl(var(--chat-muted,30_10%_55%))]/50"
-              style={{ fontFamily: 'var(--font-sans)' }}
+              className="max-h-40 min-h-[40px] flex-1 resize-none overflow-y-auto bg-transparent py-1 text-[15px] leading-relaxed text-foreground outline-none placeholder:text-[hsl(var(--chat-muted,30_10%_55%))]/50"
+              style={{ fontFamily: 'var(--font-sans)', height: '40px' }}
             />
             <HoverTooltip
               content={scheduleFlag ? "Remove schedule" : "Schedule"}

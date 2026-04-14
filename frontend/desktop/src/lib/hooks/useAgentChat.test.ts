@@ -1069,6 +1069,40 @@ describe('useAgentChat pinned attachments', () => {
     expect(assistant?.content).not.toContain('list_pull_requests');
   });
 
+  it('hides orphaned send_via_email tool-intent tails from the visible draft preview', async () => {
+    streamEvents = [
+      {
+        type: 'content',
+        content:
+          'Hi Arthur,\n\nJust following up on our onboarding thread.\n\nKind regards,\nTosin\n\n{"tool_intents":[{"tool":"send_via_email","args":{"to_email":"arthur@sortedtech.io","subject":"Follow-up","body":"Hi Arthur',
+      },
+      {
+        type: 'content',
+        content:
+          '", "template_id": "client_deliverable", "sender_identity": "gmail"}}]}',
+      },
+    ];
+
+    const { result } = renderHook(() =>
+      useAgentChat({
+        mode: 'chat',
+        autoConnect: false,
+      })
+    );
+
+    await act(async () => {
+      await result.current.sendMessage('Send the follow-up email');
+    });
+
+    const assistant = result.current.messages.find((m) => m.role === 'assistant');
+    expect(assistant).toBeTruthy();
+    expect(assistant?.content).toContain('Hi Arthur,');
+    expect(assistant?.content).toContain('Kind regards,\nTosin');
+    expect(assistant?.content).not.toContain('template_id');
+    expect(assistant?.content).not.toContain('sender_identity');
+    expect(assistant?.content).not.toContain('client_deliverable');
+  });
+
   it('does not hardcode finance artifact contract in the browser for chart asks', async () => {
     streamEvents = [{ type: 'content', content: 'Working on the finance artifact.' }];
 

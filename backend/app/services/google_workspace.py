@@ -579,7 +579,7 @@ async def send_google_email(
     *,
     business_profile_id: UUID,
     owner_user_id: UUID,
-    to_email: str,
+    to_emails: list[str],
     cc: Optional[list[str]] = None,
     bcc: Optional[list[str]] = None,
     subject: str,
@@ -594,7 +594,10 @@ async def send_google_email(
     )
 
     message = EmailMessage()
-    message["To"] = str(to_email or "").strip()
+    to_header = ", ".join(str(item).strip() for item in to_emails if str(item).strip())
+    if not to_header:
+        raise GoogleWorkspaceError("At least one recipient email is required.", status_code=422)
+    message["To"] = to_header
     if cc:
         message["Cc"] = ", ".join(str(item).strip() for item in cc if str(item).strip())
     if bcc:

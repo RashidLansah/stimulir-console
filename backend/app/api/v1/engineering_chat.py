@@ -617,7 +617,7 @@ def _build_engineering_orchestrator_contract(
     )
 
 
-def _explicit_artifact_required(context: Optional[Dict[str, Any]]) -> bool:
+def _explicit_artifact_required(context: Optional[Dict[str, Any]], user_prompt: str = "") -> bool:
     ctx = context or {}
     explicit_type = str(ctx.get("artifact_type") or ctx.get("artifactType") or "").strip()
     if explicit_type == GRID_ARTIFACT_TYPE:
@@ -625,20 +625,41 @@ def _explicit_artifact_required(context: Optional[Dict[str, Any]]) -> bool:
     for key in ("artifact_required", "artifactRequired", "require_artifact", "requireArtifact"):
         if key in ctx:
             return bool(ctx.get(key))
+    if re.search(r"\b(excel|spreadsheet|grid|worksheet|tabular)\b", user_prompt or "", flags=re.IGNORECASE):
+        return True
     return False
 
 
-def _preferred_artifact_type(context: Optional[Dict[str, Any]], model_content: str = "") -> str:
+def _preferred_artifact_type(
+    context: Optional[Dict[str, Any]], user_prompt: str = "", model_content: str = ""
+) -> str:
     ctx = context or {}
     explicit = str(ctx.get("artifact_type") or ctx.get("artifactType") or "").strip()
     if explicit in {"text/html", "text/markdown", GRID_ARTIFACT_TYPE}:
         return explicit
 
+    if re.search(r"\b(excel|spreadsheet|grid|worksheet|tabular)\b", user_prompt or "", flags=re.IGNORECASE):
+        return GRID_ARTIFACT_TYPE
     if bool(ctx.get("visualization_required")):
         return "text/html"
     if str(ctx.get("output_style") or "").strip().lower() == "dashboard":
         return "text/html"
     return "text/markdown"
+
+
+def _should_suppress_skill_for_preferred_artifact(
+    active_skill_meta: Optional[Dict[str, Any]],
+    preferred_artifact_type: str,
+    *,
+    forced_skill_id: Optional[str] = None,
+) -> bool:
+    if forced_skill_id:
+        return False
+    if preferred_artifact_type != GRID_ARTIFACT_TYPE:
+        return False
+    if not active_skill_meta:
+        return False
+    return str(active_skill_meta.get("output_format") or "").strip() == "inline_widget"
 
 
 def _context_with_artifact_flags(
@@ -1028,8 +1049,8 @@ async def _build_engineering_assembled_prompt(
     """Build engineering system prompt using modular assembly."""
     ctx = context or {}
     workspace_mode = str(chat_mode or "").strip().lower() == "workspace"
-    require_artifact = _explicit_artifact_required(ctx)
-    preferred_artifact_type = _preferred_artifact_type(ctx)
+    require_artifact = _explicit_artifact_required(ctx, user_prompt)
+    preferred_artifact_type = _preferred_artifact_type(ctx, user_prompt)
     visualization_required = bool(ctx.get("visualization_required")) or (
         str(ctx.get("output_style") or "").strip().lower() == "dashboard"
     )
@@ -1543,8 +1564,8 @@ async def engineering_chat(
             await record_adaptive_execution_executed(db, selection=adaptive_selection)
         model_name = str(llm_response.get("model") or model_name or "unknown")
         content = str(llm_response.get("content") or "")
-    require_artifact = _explicit_artifact_required(ctx)
-    preferred_type = _preferred_artifact_type(ctx)
+    require_artifact = _explicit_artifact_required(ctx, last_user_message)
+    preferred_type = _preferred_artifact_type(ctx, last_user_message)
     artifact_allowed = require_artifact
     artifact: Optional[Dict[str, Any]] = None
     trace_id: Optional[str] = None
@@ -1719,6 +1740,7 @@ async def engineering_chat_stream(
         ctx["sandbox_workspace_path"] = "/workspace"
     if coding_intent:
         ctx["coding_intent"] = coding_intent
+    preferred_artifact_type = _preferred_artifact_type(ctx, last_user_message)
     profile = scope.profile
     assembled_system = await _build_engineering_assembled_prompt(
         db,
@@ -1738,21 +1760,50 @@ async def engineering_chat_stream(
     _active_skill_meta: Optional[Dict[str, Any]] = None
     try:
         from app.services.skill_loader import (
+            detect_forced_skill_id_from_messages,
             match_and_format_skill,
             restore_skill_from_context,
         )
 
         _skill_block: Optional[str] = None
+        _forced_skill_id: Optional[str] = detect_forced_skill_id_from_messages(request.messages or [])
+        if _forced_skill_id:
+            from app.services.skill_loader import _load_all_skills, get_skill_context_block
+
+            _forced_skill = _load_all_skills().get(_forced_skill_id)
+            if _forced_skill:
+                _skill_block = get_skill_context_block(_forced_skill)
+                _active_skill_meta = {
+                    "skill_id": _forced_skill.id,
+                    "skill_name": _forced_skill.name,
+                    "output_format": _forced_skill.output_format,
+                    "inline": _forced_skill.inline,
+                    "widget_type": _forced_skill.widget_type,
+                }
+                logger.info("[skill] Force-activated via pinned intent: %s", _forced_skill_id)
+
         if not workspace_mode:
-            _skill_block, _active_skill_meta = await match_and_format_skill(
-                user_message=last_user_message,
-                domain="engineering_ops",
-            )
+            if not _skill_block:
+                _skill_block, _active_skill_meta = await match_and_format_skill(
+                    user_message=last_user_message,
+                    domain="engineering_ops",
+                )
         if not _skill_block:
             _skill_block, _active_skill_meta = restore_skill_from_context(
                 request.context,
                 domain="engineering_ops",
             )
+        if _should_suppress_skill_for_preferred_artifact(
+            _active_skill_meta,
+            preferred_artifact_type,
+            forced_skill_id=_forced_skill_id,
+        ):
+            logger.info(
+                "[skill] Suppressing inline-widget skill %s because request requires grid artifact output",
+                _active_skill_meta.get("skill_id"),
+            )
+            _skill_block = None
+            _active_skill_meta = None
         if _skill_block:
             assembled_system = f"{assembled_system}\n\n{_skill_block}"
             if _active_skill_meta and str(_active_skill_meta.get("output_format") or "").strip() == "tool_intents":
@@ -1773,6 +1824,15 @@ async def engineering_chat_stream(
                     "If you include prose, keep it brief and surround the widget exactly as the skill requires.\n"
                     "</matched_skill_inline_widget_instruction>"
                 )
+            if _forced_skill_id:
+                assembled_system += (
+                    "\n\n<forced_tool_intent_instruction>\n"
+                    "IMPORTANT: The pinned context contains an explicit intent marker. "
+                    "You MUST output a tool_intents JSON block in your response to fulfil this intent. "
+                    "Do NOT just describe what you would do — actually emit the JSON block. "
+                    "Keep any visible preview clean and human-readable, then output the tool_intents block with no raw JSON leakage after it.\n"
+                    "</forced_tool_intent_instruction>"
+                )
             logger.info(
                 "[skill] Matched: %s for message: %s",
                 _active_skill_meta.get("skill_id") if _active_skill_meta else "?",
@@ -1786,7 +1846,7 @@ async def engineering_chat_stream(
                     business_profile_id=scope.business_profile_id,
                     skill_id=_active_skill_meta.get("skill_id", ""),
                     skill_version=_active_skill_meta.get("skill_version"),
-                    match_tier=None,
+                    match_tier="forced" if _forced_skill_id else None,
                     match_score=None,
                     user_message=last_user_message,
                     ops_domain="engineering_ops",
@@ -2046,6 +2106,17 @@ async def _engineering_chat_stream_impl(
                 request.context,
                 domain="engineering_ops",
             )
+        preferred_artifact_type = _preferred_artifact_type(request.context, last_user_message)
+        if _should_suppress_skill_for_preferred_artifact(
+            _active_skill_meta,
+            preferred_artifact_type,
+        ):
+            logger.info(
+                "[skill] Suppressing inline-widget skill %s because request requires grid artifact output",
+                _active_skill_meta.get("skill_id"),
+            )
+            _skill_block = None
+            _active_skill_meta = None
         if _skill_block:
             assembled_system = f"{assembled_system}\n\n{_skill_block}"
             if _active_skill_meta and str(_active_skill_meta.get("output_format") or "").strip() == "tool_intents":

@@ -6,7 +6,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
-from sqlalchemy import desc, or_, select
+from sqlalchemy import desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -166,6 +166,44 @@ def _sort_messages(messages: List[AgentMessage]) -> List[AgentMessage]:
             int(getattr(m, "sequence_number", 0) or 0),
             getattr(m, "created_at", datetime.min),
         ),
+    )
+
+
+def _to_summary_lite(
+    chat: AgentChat,
+    *,
+    session_key: Optional[str] = None,
+    message_count: int = 0,
+    last_message_at: Optional[datetime] = None,
+) -> ChatSessionSummaryOut:
+    """Build a summary without loading the chat's messages.
+
+    Used by the list endpoint to keep response payloads small. The message
+    count and last-update timestamp come from an aggregated subquery, and
+    the title falls back to ``chat.title`` (auto-generated on save) if no
+    explicit one is set. The inline last-message preview is dropped — open
+    the chat to see content.
+    """
+    title = str(chat.title or "").strip() or "AI Chat"
+    operation = getattr(chat, "business_operation", None)
+    updated_at = (
+        last_message_at
+        or chat.completed_at
+        or chat.created_at
+        or datetime.utcnow()
+    )
+    return ChatSessionSummaryOut(
+        id=str(session_key or chat.id),
+        title=title,
+        summary="",
+        domain=_infer_domain(chat),
+        context_type=chat.context_type,
+        business_profile_id=str(chat.business_profile_id) if chat.business_profile_id else None,
+        business_operation_id=str(chat.business_operation_id) if chat.business_operation_id else None,
+        month_key=str(getattr(operation, "month_key", "") or "") or None,
+        created_at=chat.created_at or datetime.utcnow(),
+        updated_at=updated_at,
+        message_count=int(message_count or 0),
     )
 
 
@@ -408,10 +446,26 @@ async def list_chat_sessions(
             )
         )
 
+    # Egress optimisation: avoid eager-loading messages for the list endpoint.
+    # Each chat may have hundreds of messages with large content fields. For
+    # the inbox/history list we only need the chat's own metadata + a message
+    # count + the timestamp of the most recent message. We pull the count and
+    # last_msg_at via a single aggregated subquery joined on chat_id.
+    msg_agg = (
+        select(
+            AgentMessage.chat_id.label("chat_id"),
+            func.count(AgentMessage.id).label("msg_count"),
+            func.max(AgentMessage.created_at).label("last_msg_at"),
+        )
+        .group_by(AgentMessage.chat_id)
+        .subquery()
+    )
+
     stmt = (
-        select(AgentChat)
+        select(AgentChat, msg_agg.c.msg_count, msg_agg.c.last_msg_at)
         .outerjoin(BusinessOperation, AgentChat.business_operation_id == BusinessOperation.id)
-        .options(selectinload(AgentChat.messages), selectinload(AgentChat.business_operation))
+        .outerjoin(msg_agg, AgentChat.id == msg_agg.c.chat_id)
+        .options(selectinload(AgentChat.business_operation))
         .order_by(desc(AgentChat.created_at))
         .offset(offset)
         .limit(limit)
@@ -419,16 +473,22 @@ async def list_chat_sessions(
     if filters:
         stmt = stmt.where(*filters)
 
-    rows = (await db.execute(stmt)).scalars().unique().all()
+    rows = (await db.execute(stmt)).all()
     summaries: List[ChatSessionSummaryOut] = []
-    for chat in rows:
+    for chat, msg_count, last_msg_at in rows:
         internal_key = str(chat.communication_session_key or "").strip()
         external_key = (
             externalize_chat_session_key(user_id=raw_user_id, internal_key=internal_key)
             if internal_key
             else str(chat.id)
         )
-        summaries.append(_to_summary(chat, session_key=external_key))
+        summary = _to_summary_lite(
+            chat,
+            session_key=external_key,
+            message_count=int(msg_count or 0),
+            last_message_at=last_msg_at,
+        )
+        summaries.append(summary)
     return summaries
 
 

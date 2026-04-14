@@ -685,7 +685,8 @@ export function WorkerStatusPopover({
       `${API_URL}/api/v1/worker/status/stream?business_profile_id=${activeProfile.id}&token=${session.access_token}`
     );
     let fallbackInterval: ReturnType<typeof setInterval> | null = null;
-    let diagnosticsInterval: ReturnType<typeof setInterval> | null = setInterval(fetchStatus, 10000);
+    // Diagnostics poll: 30s while SSE is healthy (counts drift correction only).
+    let diagnosticsInterval: ReturnType<typeof setInterval> | null = setInterval(fetchStatus, 30000);
 
     eventSource.onmessage = (event) => {
       try {
@@ -734,7 +735,8 @@ export function WorkerStatusPopover({
         diagnosticsInterval = null;
       }
       if (!fallbackInterval) {
-        fallbackInterval = setInterval(fetchStatus, 5000);
+        // SSE fallback poll: 15s is plenty for queue/executing status.
+        fallbackInterval = setInterval(fetchStatus, 15000);
       }
     };
 
@@ -769,14 +771,16 @@ export function WorkerStatusPopover({
     if (activeTab === 'ingestion') {
       setIngestionLoading(true);
       fetchIngestionStatus();
-      const interval = setInterval(fetchIngestionStatus, 5000);
+      // Ingestion runs in long cycles; 15s is plenty.
+      const interval = setInterval(fetchIngestionStatus, 15000);
       return () => clearInterval(interval);
     }
 
     if (activeTab === 'bookkeeper') {
       setBookkeeperLoading(true);
       fetchBookkeeperStatus();
-      const interval = setInterval(fetchBookkeeperStatus, 5000);
+      // Bookkeeper tasks are minute-scale; 15s is plenty.
+      const interval = setInterval(fetchBookkeeperStatus, 15000);
       return () => clearInterval(interval);
     }
 
@@ -914,8 +918,8 @@ export function WorkerStatusPopover({
     ? 'relative z-10 flex h-full w-full flex-col overflow-hidden bg-card'
     : 'flex flex-col overflow-hidden rounded-xl border border-border bg-card shadow-2xl';
   const growthPanelClassName = isScreen
-    ? 'relative z-10 h-full w-full overflow-hidden bg-white dark:bg-card'
-    : 'overflow-hidden rounded-xl border border-border bg-card shadow-2xl';
+    ? 'relative z-10 flex h-full w-full min-h-0 flex-col overflow-hidden bg-white dark:bg-card'
+    : 'flex min-h-0 flex-col overflow-hidden rounded-xl border border-border bg-card shadow-2xl';
   const unifiedPanelStyle = isScreen
     ? undefined
     : ({
@@ -1165,7 +1169,7 @@ export function WorkerStatusPopover({
           className={growthPanelClassName}
           style={growthPanelStyle}
         >
-          <div className="flex items-center justify-between border-b border-border bg-card px-4 py-3">
+          <div className="flex shrink-0 items-center justify-between border-b border-border bg-card px-4 py-3">
             <div className="flex items-center gap-2">
               <div className={cn('h-2 w-2 rounded-full', growthActivity?.has_activity ? 'bg-emerald-500 animate-pulse' : 'bg-indigo-500')} />
               <span className="text-sm font-semibold text-foreground">Growth Worker</span>
@@ -1200,8 +1204,8 @@ export function WorkerStatusPopover({
               ) : null}
             </div>
           </div>
-          <div className="flex h-[calc(100%-49px)] min-h-0 flex-col p-3">
-            <div className="mb-3 flex justify-center">
+          <div className="flex min-h-0 flex-1 flex-col p-3">
+            <div className="mb-3 flex shrink-0 justify-center">
               <div className="max-w-full overflow-x-auto [-webkit-overflow-scrolling:touch] [touch-action:pan-x]">
                 <div className="inline-flex min-w-max items-center rounded-xl border border-border bg-white p-1 dark:bg-card">
                 {growthTabs.map(({ id: tabId, label, workerKey }) => {
@@ -1243,7 +1247,10 @@ export function WorkerStatusPopover({
                 </div>
               ) : null}
               {growthWorkerEnabled && growthWorkerTab === 'overview' ? (
-                <div className="h-full overflow-auto bg-white p-3 [touch-action:pan-y] [overscroll-behavior:contain] [-webkit-overflow-scrolling:touch] dark:bg-card">
+                <div
+                  data-testid="growth-worker-scroll-area"
+                  className="h-full min-h-0 overflow-y-auto overflow-x-hidden bg-white p-3 [touch-action:pan-y] [overscroll-behavior:contain] [-webkit-overflow-scrolling:touch] dark:bg-card"
+                >
                   <GrowthOverview compact />
                   <details className="mt-3 rounded-lg border border-border bg-white dark:bg-card">
                     <summary className="cursor-pointer list-none px-3 py-2 text-xs font-semibold text-foreground">
@@ -1262,25 +1269,37 @@ export function WorkerStatusPopover({
               ) : null}
 
               {growthWorkerEnabled && growthWorkerTab === 'radar' ? (
-                <div className="h-full overflow-auto bg-white p-3 [touch-action:pan-y] [overscroll-behavior:contain] [-webkit-overflow-scrolling:touch] dark:bg-card">
+                <div
+                  data-testid="growth-worker-scroll-area"
+                  className="h-full min-h-0 overflow-y-auto overflow-x-hidden bg-white p-3 [touch-action:pan-y] [overscroll-behavior:contain] [-webkit-overflow-scrolling:touch] dark:bg-card"
+                >
                   <DemandRadar compact />
                 </div>
               ) : null}
 
               {growthWorkerEnabled && growthWorkerTab === 'simulation' ? (
-                <div className="h-full overflow-auto bg-white p-3 [touch-action:pan-y] [overscroll-behavior:contain] [-webkit-overflow-scrolling:touch] dark:bg-card">
+                <div
+                  data-testid="growth-worker-scroll-area"
+                  className="h-full min-h-0 overflow-y-auto overflow-x-hidden bg-white p-3 [touch-action:pan-y] [overscroll-behavior:contain] [-webkit-overflow-scrolling:touch] dark:bg-card"
+                >
                   <ExperimentLab compact />
                 </div>
               ) : null}
 
               {growthWorkerEnabled && growthWorkerTab === 'leads' ? (
-                <div className="h-full overflow-auto bg-white p-3 [touch-action:pan-y] [overscroll-behavior:contain] [-webkit-overflow-scrolling:touch] dark:bg-card">
+                <div
+                  data-testid="growth-worker-scroll-area"
+                  className="h-full min-h-0 overflow-y-auto overflow-x-hidden bg-white p-3 [touch-action:pan-y] [overscroll-behavior:contain] [-webkit-overflow-scrolling:touch] dark:bg-card"
+                >
                   <LeadDiscovery compact />
                 </div>
               ) : null}
 
               {growthWorkerEnabled && growthWorkerTab === 'playbook' ? (
-                <div className="h-full overflow-auto bg-white p-3 [touch-action:pan-y] [overscroll-behavior:contain] [-webkit-overflow-scrolling:touch] dark:bg-card">
+                <div
+                  data-testid="growth-worker-scroll-area"
+                  className="h-full min-h-0 overflow-y-auto overflow-x-hidden bg-white p-3 [touch-action:pan-y] [overscroll-behavior:contain] [-webkit-overflow-scrolling:touch] dark:bg-card"
+                >
                   <PlaybookBuilder compact />
                 </div>
               ) : null}
@@ -2441,7 +2460,8 @@ export function FullscreenLiveModal({ isOpen, onClose }: FullscreenLiveModalProp
     }
 
     fetchStatus();
-    const interval = setInterval(fetchStatus, 5000);
+    // Fullscreen live modal: 15s is enough for live session status.
+    const interval = setInterval(fetchStatus, 15000);
 
     return () => clearInterval(interval);
   }, [isOpen, session?.access_token, activeProfile?.id]);

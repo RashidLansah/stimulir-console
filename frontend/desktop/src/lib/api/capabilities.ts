@@ -63,6 +63,8 @@ export interface ExtAppFieldDefinition {
   value?: string | number | null;
   required?: boolean;
   disabled?: boolean;
+  rows?: number;
+  resize?: 'vertical' | 'none';
   collapsible?: boolean;
   collapsedByDefault?: boolean;
   options?: ExtAppFieldOption[];

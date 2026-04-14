@@ -1115,11 +1115,44 @@ start_backend() {
 
     export DATABASE_URL SUPABASE_URL SUPABASE_KEY SUPABASE_SERVICE_KEY NANGO_SECRET_KEY HYBRIE_API_KEY
 
-    if is_true "${STIMULIR_BUILD_BACKEND:-false}"; then
-        log_info "Building backend container (STIMULIR_BUILD_BACKEND=true)..."
+    # Auto-detect when the backend image is stale relative to requirements.txt
+    # (the most common cause of "ModuleNotFoundError" at startup is a new pip
+    # dependency added after the cached image was built).
+    local _backend_should_rebuild=false
+    local _backend_req_file="backend/requirements.txt"
+    if [ -f "$_backend_req_file" ]; then
+        local _req_mtime
+        _req_mtime=$(stat -f %m "$_backend_req_file" 2>/dev/null \
+                     || stat -c %Y "$_backend_req_file" 2>/dev/null \
+                     || echo 0)
+        local _img_id
+        _img_id=$(docker-compose images backend -q 2>/dev/null | head -1)
+        if [ -z "$_img_id" ]; then
+            _backend_should_rebuild=true
+            log_info "Backend image not built yet — will build now"
+        else
+            local _img_created
+            _img_created=$(docker image inspect "$_img_id" --format '{{.Created}}' 2>/dev/null \
+                           | sed 's/\..*$//' \
+                           | sed 's/Z$//')
+            local _img_mtime=0
+            if [ -n "$_img_created" ]; then
+                _img_mtime=$(date -j -u -f "%Y-%m-%dT%H:%M:%S" "$_img_created" "+%s" 2>/dev/null \
+                             || date -u -d "$_img_created" "+%s" 2>/dev/null \
+                             || echo 0)
+            fi
+            if [ "${_req_mtime:-0}" -gt "${_img_mtime:-0}" ] && [ "${_img_mtime:-0}" -gt 0 ]; then
+                _backend_should_rebuild=true
+                log_info "backend/requirements.txt changed since last image build — rebuilding"
+            fi
+        fi
+    fi
+
+    if is_true "${STIMULIR_BUILD_BACKEND:-false}" || [ "$_backend_should_rebuild" = true ]; then
+        log_info "Building backend container..."
         docker-compose build backend
     else
-        log_info "Skipping backend build (set STIMULIR_BUILD_BACKEND=true to rebuild)"
+        log_info "Skipping backend build (set STIMULIR_BUILD_BACKEND=true to force rebuild)"
     fi
 
     docker-compose up -d backend

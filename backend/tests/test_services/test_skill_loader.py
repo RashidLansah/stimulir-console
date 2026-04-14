@@ -1,7 +1,13 @@
 from app.services import skill_loader
 import pytest
 
-from app.services.skill_loader import SkillDefinition, get_skill_context_block, match_and_format_skill, restore_skill_from_context
+from app.services.skill_loader import (
+    SkillDefinition,
+    detect_forced_skill_id_from_messages,
+    get_skill_context_block,
+    match_and_format_skill,
+    restore_skill_from_context,
+)
 
 
 def test_get_skill_context_block_degrades_inline_widget_for_slack():
@@ -78,6 +84,19 @@ def test_restore_skill_from_context_ignores_domain_mismatch(monkeypatch):
     assert metadata is None
 
 
+def test_detect_forced_skill_id_from_messages_prefers_send_email_pinned_intent():
+    forced_skill_id = detect_forced_skill_id_from_messages(
+        [
+            {
+                "role": "system",
+                "content": '{"attachments":[{"type":"artifact","metadata":{"intent":"send_email"}}]}',
+            }
+        ]
+    )
+
+    assert forced_skill_id == "send_via_email"
+
+
 @pytest.mark.asyncio
 async def test_match_and_format_skill_prefers_calendar_invite_skill_for_one_off_invites():
     block, metadata = await match_and_format_skill(
@@ -102,3 +121,16 @@ async def test_match_and_format_skill_still_matches_schedule_for_recurring_reque
     assert metadata is not None
     assert metadata["skill_id"] == "schedule"
     assert 'active_skill id="schedule"' in (block or "")
+
+
+@pytest.mark.asyncio
+async def test_match_and_format_skill_prefers_send_via_email_for_follow_up_email_requests():
+    block, metadata = await match_and_format_skill(
+        "Can you follow up by email with Arthur and send that email when it's ready?",
+        domain="growth_ops",
+        runtime_context=None,
+    )
+
+    assert metadata is not None
+    assert metadata["skill_id"] == "send_via_email"
+    assert 'active_skill id="send_via_email"' in (block or "")

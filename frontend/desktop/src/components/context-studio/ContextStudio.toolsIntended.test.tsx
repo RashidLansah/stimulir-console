@@ -302,6 +302,52 @@ describe('ContextStudio tool pin visibility', () => {
     expect(sendMessageSpy).not.toHaveBeenCalled();
   });
 
+  it('autosizes the composer textarea for multiline input and scrolls at the height cap', async () => {
+    renderStudio(
+      <ContextStudio
+        workspace={{ scopeKey: 'scope-1', title: 'Workspace' }}
+        chat={{
+          transport: 'finance',
+          sessionTopicId: 'topic-1',
+          sessionMetadata: {},
+        }}
+      />
+    );
+
+    const textarea = screen.getByPlaceholderText('Message Stimulir...') as HTMLTextAreaElement;
+    Object.defineProperty(textarea, 'scrollHeight', {
+      configurable: true,
+      get() {
+        const value = textarea.value || '';
+        if (!value.trim()) return 28;
+        const lineCount = value.split('\n').length;
+        return Math.max(28, lineCount * 36);
+      },
+    });
+
+    fireEvent.change(textarea, {
+      target: {
+        value: 'Line 1\nLine 2\nLine 3\nLine 4\nLine 5',
+      },
+    });
+
+    await waitFor(() => {
+      expect(Number.parseInt(textarea.style.height || '0', 10)).toBeGreaterThan(40);
+    });
+    expect(textarea.style.overflowY).toBe('auto');
+
+    fireEvent.change(textarea, {
+      target: {
+        value: 'Short follow-up',
+      },
+    });
+
+    await waitFor(() => {
+      expect(Number.parseInt(textarea.style.height || '0', 10)).toBeLessThan(160);
+    });
+    expect(textarea.style.overflowY).toBe('hidden');
+  });
+
   it('prefills the composer for confirm business profile prompt chips', async () => {
     useBusinessMock.mockReturnValue({
       activeProfile: { id: '24c7a1f8-485e-4053-ad69-5adacc95e6d1', name: 'Pribodunke Hair' },

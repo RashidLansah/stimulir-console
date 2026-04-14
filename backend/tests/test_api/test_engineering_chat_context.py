@@ -1,4 +1,9 @@
-from app.api.v1.engineering_chat import _context_with_task_ids_from_pins
+from app.api.v1.engineering_chat import (
+    GRID_ARTIFACT_TYPE,
+    _context_with_task_ids_from_pins,
+    _explicit_artifact_required,
+    _preferred_artifact_type,
+)
 
 
 def test_context_with_task_ids_from_pins_merges_existing_and_pinned_ids():
@@ -19,3 +24,11 @@ def test_context_with_task_ids_from_pins_merges_existing_and_pinned_ids():
         "22222222-2222-2222-2222-222222222222",
     ]
     assert merged["pinned_tasks"] == pinned_tasks
+
+
+def test_engineering_artifact_required_for_spreadsheet_requests():
+    assert _explicit_artifact_required({}, "put this in a spreadsheet") is True
+
+
+def test_engineering_preferred_artifact_type_uses_grid_for_spreadsheet_requests():
+    assert _preferred_artifact_type({}, "put this in a spreadsheet") == GRID_ARTIFACT_TYPE

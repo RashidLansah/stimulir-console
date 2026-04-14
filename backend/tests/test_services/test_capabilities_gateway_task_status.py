@@ -985,6 +985,30 @@ def test_pending_confirmation_card_for_calendar_event_has_editable_fields():
     assert notes_fields["description"]["value"] == "Agenda here"
 
 
+def test_pending_confirmation_card_for_send_via_email_expands_body_editor():
+    invocation_id = uuid4()
+
+    card = cg._pending_confirmation_card(
+        invocation_id=invocation_id,
+        title="Send email",
+        message="Review this email before it is sent.",
+        capability_key="send_via_email",
+        args={
+            "to_email": "arthur@sortedtech.io",
+            "subject": "Stimulir onboarding follow-up",
+            "body": "Hi Arthur,\n\nJust following up.\n\nKind regards,\nTosin",
+            "sender_identity": "gmail",
+            "artifact_title": "Onboarding note",
+            "artifact_type": "text/markdown",
+        },
+    )
+
+    compose_section = next(section for section in card["sections"] if section["id"] == "email-compose")
+    compose_fields = {field["id"]: field for field in compose_section["fields"]}
+    assert compose_fields["body"]["rows"] == 12
+    assert compose_fields["body"]["resize"] == "vertical"
+
+
 @pytest.mark.asyncio
 async def test_handle_create_google_calendar_event_normalizes_attendee_draft_values(monkeypatch):
     captured: dict[str, object] = {}
@@ -1567,3 +1591,105 @@ async def test_handle_send_via_email_falls_back_to_google_workspace_when_legacy_
     assert result["data"]["provider"] == "google_workspace"
     assert result["cards"][0]["subtitle"] == "Sent to recipient@example.com via Google Workspace"
     send_google_email.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_handle_send_via_email_passes_all_to_recipients_to_mail_transport(monkeypatch):
+    invocation = SimpleNamespace(id=uuid4())
+    business_profile_id = uuid4()
+    user_id = uuid4()
+    mail_post = AsyncMock(return_value={"status": "sent", "provider": "gmail"})
+
+    monkeypatch.setattr(
+        "app.api.v1.tool_mail._mailcli_get",
+        AsyncMock(return_value={"status": "connected"}),
+    )
+    monkeypatch.setattr(
+        "app.api.v1.tool_mail._normalize_mail_status",
+        lambda raw: str(raw or "").strip().lower(),
+    )
+    monkeypatch.setattr("app.api.v1.tool_mail._mailcli_post", mail_post)
+    monkeypatch.setattr(cg, "get_google_workspace_config", AsyncMock(return_value=None))
+
+    result = await cg._handle_send_via_email(
+        db=AsyncMock(),
+        request=SimpleNamespace(headers={}),
+        current_user={"id": str(user_id)},
+        scope={},
+        args={
+            "to_email": "first@example.com, second@example.com;third@example.com",
+            "subject": "Intro",
+            "body": "Hello there",
+            "sender_identity": "gmail",
+        },
+        authorized_scope=SimpleNamespace(business_profile_id=business_profile_id),
+        invocation=invocation,
+    )
+
+    assert result["success"] is True
+    assert result["data"]["to_recipients"] == [
+        "first@example.com",
+        "second@example.com",
+        "third@example.com",
+    ]
+    assert result["cards"][0]["title"] == "Email sent to first@example.com and 2 others"
+    mail_post.assert_awaited_once()
+    assert mail_post.await_args.kwargs["json_body"]["to_email"] == (
+        "first@example.com, second@example.com, third@example.com"
+    )
+
+
+@pytest.mark.asyncio
+async def test_handle_send_via_email_passes_all_to_recipients_to_google_workspace(monkeypatch):
+    invocation = SimpleNamespace(id=uuid4())
+    business_profile_id = uuid4()
+    user_id = uuid4()
+
+    monkeypatch.setattr(
+        "app.api.v1.tool_mail._mailcli_get",
+        AsyncMock(return_value={"status": "not_connected"}),
+    )
+    monkeypatch.setattr(
+        "app.api.v1.tool_mail._normalize_mail_status",
+        lambda raw: str(raw or "").strip().lower(),
+    )
+
+    fake_google_row = SimpleNamespace(
+        enabled=True,
+        token_encrypted="encrypted-token",
+        config={
+            "oauth": {
+                "scope": "https://www.googleapis.com/auth/gmail.send",
+                "connected_email": "tosin@example.com",
+                "connected_at": "2026-04-14T00:00:00+00:00",
+            }
+        },
+    )
+    monkeypatch.setattr(cg, "get_google_workspace_config", AsyncMock(return_value=fake_google_row))
+    send_google_email = AsyncMock(return_value={"id": "gmail-message-1", "threadId": "thread-1"})
+    monkeypatch.setattr(cg, "send_google_email", send_google_email)
+
+    result = await cg._handle_send_via_email(
+        db=AsyncMock(),
+        request=SimpleNamespace(headers={}),
+        current_user={"id": str(user_id)},
+        scope={},
+        args={
+            "to_email": "first@example.com, second@example.com",
+            "subject": "Follow up",
+            "body": "Quick nudge",
+            "sender_identity": "gmail",
+        },
+        authorized_scope=SimpleNamespace(business_profile_id=business_profile_id),
+        invocation=invocation,
+    )
+
+    assert result["success"] is True
+    assert result["data"]["provider"] == "google_workspace"
+    assert result["data"]["to_recipients"] == ["first@example.com", "second@example.com"]
+    assert result["cards"][0]["subtitle"] == "Sent to first@example.com and second@example.com via Google Workspace"
+    send_google_email.assert_awaited_once()
+    assert send_google_email.await_args.kwargs["to_emails"] == [
+        "first@example.com",
+        "second@example.com",
+    ]

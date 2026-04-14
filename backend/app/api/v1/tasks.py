@@ -13,7 +13,7 @@ from app.api.business_scope import (
 )
 # WebSocket deprecated - replaced by lease-based worker loop (polling)
 # from app.api.websocket import broadcast_task_created, broadcast_task_updated, broadcast_task_deleted
-from sqlalchemy import cast, String, or_
+from sqlalchemy import cast, String, or_, literal
 from app.models.task import Task, TaskStatus, TaskType
 from app.models.integration import IntegrationConnection
 from app.models.user import ProfileMember
@@ -32,6 +32,38 @@ from app.services.autumn_customer_provisioning import ensure_customer_default_pl
 from app.services.confidence_scale import normalize_confidence_to_percent
 from app.api.v1.business_profiles import _resolve_current_user_id
 from app.services.posthog_client import get_posthog_client, identify_context, new_context
+
+# Heavy keys inside Task.extracted_data that we strip from list/stream queries
+# to keep Supabase pooler egress low. Detail endpoints still return the full
+# extracted_data (they're 1 row per call). See docs/egress.md.
+_HEAVY_EXTRACTED_KEYS = (
+    "executor_plan",
+    "durable_session_metadata",
+    "execution_timeline",
+    "raw_data",
+    "browser_session",
+)
+
+
+def _trimmed_extracted_data_column():
+    """Return a SQL expression that strips heavy keys from Task.extracted_data.
+
+    Uses PostgreSQL's ``jsonb - text`` operator, which removes a key from a
+    JSONB object. Chaining multiple ``-`` operators strips each key in turn.
+
+    Falls back to the raw column on non-PostgreSQL dialects (e.g. SQLite in
+    tests), where the ``-`` operator isn't defined and egress is not a
+    concern anyway.
+    """
+    from app.core.database import engine as _engine
+
+    is_postgres = _engine.dialect.name == "postgresql"
+    if not is_postgres:
+        return Task.extracted_data.label("extracted_data")
+    expr = Task.extracted_data
+    for key in _HEAVY_EXTRACTED_KEYS:
+        expr = expr.op("-")(literal(key))
+    return expr.label("extracted_data")
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -499,9 +531,19 @@ async def stream_task_events(
                 break
 
             now = datetime.utcnow()
+            # Egress optimisation: SSE consumers (DesktopSplitView, MobileTasks)
+            # treat ``task_event`` as a refetch signal and ignore the payload.
+            # We therefore only fetch the columns required to identify the
+            # change and skip the heavy ``extracted_data`` JSONB.
             async with get_async_session() as poll_db:
                 changed_result = await poll_db.execute(
-                    select(Task).where(
+                    select(
+                        Task.id,
+                        Task.task_type,
+                        Task.status,
+                        Task.deleted_at,
+                    )
+                    .where(
                         Task.business_profile_id == resolved_business_profile_id,
                         or_(
                             Task.created_at >= cursor,
@@ -516,14 +558,18 @@ async def stream_task_events(
                     .order_by(Task.created_at.desc())
                     .limit(100)
                 )
-                changed_tasks = changed_result.scalars().all()
+                changed_rows = changed_result.all()
             emitted = 0
 
-            for task in changed_tasks:
-                event_type = "task_deleted" if task.deleted_at and task.deleted_at >= cursor else "task_updated"
-                payload = task_to_dict(task)
-                payload["event_type"] = event_type
-                payload["cursor"] = now.isoformat()
+            for row in changed_rows:
+                event_type = "task_deleted" if row.deleted_at and row.deleted_at >= cursor else "task_updated"
+                payload = {
+                    "id": str(row.id),
+                    "task_type": row.task_type,
+                    "status": row.status,
+                    "event_type": event_type,
+                    "cursor": now.isoformat(),
+                }
                 yield _encode_sse("task_event", payload)
                 emitted += 1
 

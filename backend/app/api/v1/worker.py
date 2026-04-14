@@ -902,8 +902,13 @@ async def get_worker_status(
     - Queued tasks: low-confidence bank_transaction tasks waiting for research
     - Executing tasks: currently leased and being processed
     - Recent research: tasks that had research done recently
+
+    Cached for 10s per business profile. The frontend polls this every 15s+
+    and the underlying COUNT/SELECT queries are expensive; a short TTL gives
+    near-realtime feel while collapsing repeat polls into a single DB hit.
     """
     from sqlalchemy import func
+    from app.core.cache import cache_get_json, cache_set_json
     scope = await resolve_authorized_business_scope(
         db=db,
         current_user=current_user,
@@ -915,6 +920,11 @@ async def get_worker_status(
     if scope is None:
         raise HTTPException(status_code=500, detail="Missing business scope")
     resolved_business_profile_id = scope.business_profile_id
+
+    cache_key = f"worker_status:{resolved_business_profile_id}"
+    cached = await cache_get_json(cache_key)
+    if cached is not None:
+        return WorkerStatusResponse.model_validate(cached)
 
     active_ingestion_ids = _active_ingestion_task_ids_subquery(resolved_business_profile_id)
 
@@ -1184,7 +1194,7 @@ async def get_worker_status(
     failed_tasks_list = failed_result_list.scalars().all()
     failed_tasks_details = [extract_research_details(t) for t in failed_tasks_list]
 
-    return WorkerStatusResponse(
+    response = WorkerStatusResponse(
         tasks_queued=tasks_queued,
         tasks_executing=tasks_executing,
         tasks_researched=tasks_researched,
@@ -1204,6 +1214,9 @@ async def get_worker_status(
         live_view_enabled=live_view_enabled,
         novnc_url=novnc_url,
     )
+    # 10s TTL — short enough to feel live, collapses repeat polls.
+    await cache_set_json(cache_key, response.model_dump(mode="json"), ttl=10)
+    return response
 
 
 class ResetTaskRequest(BaseModel):

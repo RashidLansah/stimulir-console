@@ -2917,6 +2917,27 @@ def _preferred_artifact_type(
     return "text/markdown"
 
 
+def _should_suppress_skill_for_preferred_artifact(
+    active_skill_meta: Optional[Dict[str, Any]],
+    preferred_artifact_type: str,
+    *,
+    forced_skill_id: Optional[str] = None,
+) -> bool:
+    """Suppress heuristic widget skills when the request explicitly needs a grid artifact.
+
+    A pinned/forced skill intent remains authoritative, but auto-matched inline widgets
+    should not override spreadsheet/grid export requests.
+    """
+
+    if forced_skill_id:
+        return False
+    if preferred_artifact_type != GRID_ARTIFACT_TYPE:
+        return False
+    if not active_skill_meta:
+        return False
+    return str(active_skill_meta.get("output_format") or "").strip() == "inline_widget"
+
+
 def _extract_unclosed_artifact_from_text(content: str) -> Optional[Dict[str, Any]]:
     """Best-effort extractor for streaming outputs that omit </antArtifact>.
 
@@ -4494,7 +4515,11 @@ async def finance_chat_stream(
     _active_skill_meta: Optional[Dict[str, Any]] = None
     _skill_block: Optional[str] = None
     try:
-        from app.services.skill_loader import match_and_format_skill, restore_skill_from_context
+        from app.services.skill_loader import (
+            detect_forced_skill_id_from_messages,
+            match_and_format_skill,
+            restore_skill_from_context,
+        )
         # Build runtime context for skill variable interpolation
         _skill_runtime_ctx: Dict[str, Any] = {}
         try:
@@ -4511,15 +4536,7 @@ async def finance_chat_stream(
         # Check if pinned context has an intent marker that forces a specific skill.
         # Pinned attachments are serialized into system messages as JSON text,
         # so we scan the conversation messages for intent markers.
-        _forced_skill_id: Optional[str] = None
-        try:
-            for _msg in (request.messages or []):
-                _msg_content = _msg.content if hasattr(_msg, 'content') else str(_msg.get("content", "") if isinstance(_msg, dict) else "")
-                if '"intent"' in _msg_content and '"send_email"' in _msg_content:
-                    _forced_skill_id = "send_via_email"
-                    break
-        except Exception:
-            pass
+        _forced_skill_id: Optional[str] = detect_forced_skill_id_from_messages(request.messages or [])
 
         if _forced_skill_id:
             from app.services.skill_loader import _load_all_skills, get_skill_context_block
@@ -4540,6 +4557,17 @@ async def finance_chat_stream(
                 domain="finance_ops",
                 runtime_context=_skill_runtime_ctx if _skill_runtime_ctx else None,
             )
+        if _should_suppress_skill_for_preferred_artifact(
+            _active_skill_meta,
+            preferred_artifact_type,
+            forced_skill_id=_forced_skill_id,
+        ):
+            logger.info(
+                "[skill] Suppressing inline-widget skill %s because request requires grid artifact output",
+                _active_skill_meta.get("skill_id"),
+            )
+            _skill_block = None
+            _active_skill_meta = None
         if _skill_block:
             chat_system_prompt = f"{chat_system_prompt}\n\n{_skill_block}"
             if _active_skill_meta and str(_active_skill_meta.get("output_format") or "").strip() == "tool_intents":
@@ -4567,7 +4595,7 @@ async def finance_chat_stream(
                     "IMPORTANT: The pinned context contains an explicit intent marker. "
                     "You MUST output a tool_intents JSON block in your response to fulfil this intent. "
                     "Do NOT just describe what you would do — actually emit the JSON block. "
-                    "Write a brief confirmation sentence, then output the tool_intents block.\n"
+                    "Keep any visible preview clean and human-readable, then output the tool_intents block with no raw JSON leakage after it.\n"
                     "</forced_tool_intent_instruction>"
                 )
             logger.info("[skill] Matched: %s for message: %s", _active_skill_meta.get("skill_id"), last_user_message[:60])

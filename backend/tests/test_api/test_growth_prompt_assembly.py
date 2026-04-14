@@ -198,10 +198,26 @@ def test_growth_preferred_artifact_type_uses_html_for_visualise_requests():
     assert preferred == "text/html"
 
 
+def test_growth_preferred_artifact_type_uses_grid_for_spreadsheet_requests():
+    preferred = growth._growth_preferred_artifact_type(
+        context={},
+        user_prompt="put this in a spreadsheet",
+    )
+    assert preferred == growth.GRID_ARTIFACT_TYPE
+
+
 def test_growth_artifact_required_for_visualise_requests():
     required = growth._growth_artifact_required(
         context={},
         user_prompt="visualise it",
+    )
+    assert required is True
+
+
+def test_growth_artifact_required_for_spreadsheet_requests():
+    required = growth._growth_artifact_required(
+        context={},
+        user_prompt="put this in a spreadsheet",
     )
     assert required is True
 

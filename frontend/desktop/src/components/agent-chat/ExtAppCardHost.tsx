@@ -278,16 +278,21 @@ function renderFieldControl(
   onChange: (value: string) => void,
   onBlur: () => void,
 ) {
+  const baseClassName = cn(
+    'w-full rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground outline-none transition-colors focus:border-primary',
+    field.type === 'textarea' && field.resize === 'vertical' ? 'min-h-[220px] resize-y overflow-y-auto' : '',
+    field.type === 'textarea' && field.resize !== 'vertical' ? 'resize-none' : '',
+  );
   const common = {
     value,
     onChange: (event: ChangeEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>) => onChange(event.target.value),
     onBlur,
     disabled: field.disabled,
     placeholder: field.placeholder,
-    className: 'w-full rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground outline-none transition-colors focus:border-primary',
+    className: baseClassName,
   };
   if (field.type === 'hidden') return null;
-  if (field.type === 'textarea') return <textarea rows={3} {...common} />;
+  if (field.type === 'textarea') return <textarea rows={Math.max(3, Number(field.rows || 3))} {...common} />;
   if (field.type === 'select' || field.type === 'radio') {
     return (
       <select {...common}>

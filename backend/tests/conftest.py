@@ -1,9 +1,18 @@
 """Pytest configuration and shared fixtures."""
+import faulthandler
 import os
+import signal
 import pytest
-from unittest.mock import AsyncMock, MagicMock, patch, PropertyMock
+from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
-from datetime import datetime
+
+# Enable faulthandler so any test that hangs past pytest-timeout's threshold
+# (or any signal-driven kill from the GitHub Actions step timeout) emits a
+# Python stack trace for every running thread to stderr. Without this we
+# only see "test was killed" with no clue where it was stuck.
+faulthandler.enable()
+if hasattr(signal, "SIGUSR1"):  # POSIX only; harmless on Windows
+    faulthandler.register(signal.SIGUSR1, all_threads=True)
 
 os.environ["DATABASE_URL"] = "sqlite+aiosqlite:///:memory:"
 os.environ["SUPABASE_URL"] = "https://test.supabase.co"
@@ -20,6 +29,28 @@ def event_loop():
     loop = asyncio.new_event_loop()
     yield loop
     loop.close()
+
+
+@pytest.fixture(autouse=True)
+def _reset_cache_between_tests():
+    """Clear the in-process cache fallback between tests.
+
+    The status endpoints (worker/status, growth/worker/activity) cache their
+    responses for 10s. Without this fixture, a value cached by one test would
+    leak into the next and assertions on freshly mocked queue stats would
+    return stale data.
+    """
+    try:
+        from app.core.cache import _LOCAL_CACHE  # noqa: PLC2701
+        _LOCAL_CACHE.clear()
+    except Exception:
+        pass
+    yield
+    try:
+        from app.core.cache import _LOCAL_CACHE  # noqa: PLC2701
+        _LOCAL_CACHE.clear()
+    except Exception:
+        pass
 
 
 @pytest.fixture

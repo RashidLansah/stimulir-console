@@ -121,7 +121,8 @@ def render_capability_manifest(
     if any(str(row.get("key") or "") == "send_via_email" for row in rows):
         lines.append(
             "When the user asks to send, reply to, or follow up by email, prefer `send_via_email` over drafting prose only. "
-            "This capability can open an inline confirmation/reconnect flow, so do not refuse pre-emptively just because auth may need reconnecting."
+            "This capability can open an inline confirmation/reconnect flow, so do not refuse pre-emptively just because auth may need reconnecting. "
+            "If you show a draft preview before the inline card, keep it clean and human-readable — never leak raw tool-intent JSON fields."
         )
     for row in rows:
         flags: list[str] = [str(row.get("kind") or "query")]
