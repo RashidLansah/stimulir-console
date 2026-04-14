@@ -491,8 +491,12 @@ export function normalizeMarkdownForDisplay(content: string): string {
     .replace(/```(?:json)?\s*\n?\s*\{\s*"tool_intents"\s*:[\s\S]*?\}\s*\n?\s*```/gi, '')
     // Also strip bare tool_intents JSON (without code fences)
     .replace(/\{\s*"tool_intents"\s*:\s*\[[\s\S]*?\]\s*\}/g, '')
+    // Strip malformed send_via_email intent blocks that still resolve into ext-app cards
+    .replace(/```(?:json)?\s*\{[\s\S]*?"(?:tool(?:_name)?|tol|name)"\s*:\s*"send_via_email"[\s\S]*?\}\s*```/gi, '')
+    .replace(/(?:^|\n)\s*(?:json)?\s*\{[\s\S]*?"(?:tool(?:_name)?|tol|name)"\s*:\s*"send_via_email"[\s\S]*?\}\s*(?=\n|$)/gi, '')
     // Strip orphaned tails from partially hidden tool_intents blocks
-    .replace(/["',\s]*"(?:template_id|sender_identity|attach_xlsx|artifact_title|artifact_type|artifact_content|to_email|cc|bcc|subject|body)"\s*:\s*[\s\S]*?\}\s*\]\s*\}\s*$/gi, '');
+    .replace(/["',\s]*"(?:template_id|sender_identity|attach_xlsx|artifact_title|artifact_type|artifact_content|to_email|cc|bcc|subject|body)"\s*:\s*[\s\S]*?\}\s*\]\s*\}\s*$/gi, '')
+    .replace(/\b(?:formal_report|internal_update|client_deliverable|brief_summary)\b\s+\b(?:gmail|stimulir)\b\s+\b(?:true|false)\b[\s\S]*?(?:text\/html|text\/markdown|application\/vnd\.stimulir\.[^\s]+)\s*$/gi, '');
   if (!normalized.trim()) return '';
   const financeHeading =
     '(?:Situation|Stance|Business Stake|Confidence(?: Reason)?|Next (?:Action|Move)|Decision|Bottom Line)';

@@ -134,3 +134,5 @@ async def test_match_and_format_skill_prefers_send_via_email_for_follow_up_email
     assert metadata is not None
     assert metadata["skill_id"] == "send_via_email"
     assert 'active_skill id="send_via_email"' in (block or "")
+    assert "For normal send/reply/follow-up emails, DO NOT include `artifact_content`." in (block or "")
+    assert "Always include the artifact content" not in (block or "")

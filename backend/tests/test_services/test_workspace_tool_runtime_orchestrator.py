@@ -97,6 +97,221 @@ def test_emit_artifact_events_avoids_false_artifact_start_for_widgets():
     assert payloads[0]["artifact"]["content"] == "<div>widget</div>"
 
 
+def test_finalize_stream_content_keeps_send_via_email_html_as_preview_not_artifact():
+    orchestrator = WorkspaceToolRuntimeOrchestrator()
+
+    final_content, artifacts = orchestrator._finalize_stream_content(
+        "<p>Hi Alina,</p><p>Following up on our walkthrough.</p><p>Best,<br>Tosin</p>",
+        active_skill_id="send_via_email",
+    )
+
+    assert artifacts == []
+    assert "Hi Alina," in final_content
+    assert "Following up on our walkthrough." in final_content
+    assert "Generated artifact" not in final_content
+
+
+def test_recover_skill_tool_intents_uses_prior_email_headers_for_send_via_email():
+    intents = WorkspaceToolRuntimeOrchestrator._recover_skill_tool_intents(
+        active_skill_id="send_via_email",
+        content=(
+            "Hi Alina, Hi Angie,\n\n"
+            "Great meeting you both last week.\n\n"
+            "Best,\nTosin"
+        ),
+        messages=[
+            {
+                "role": "assistant",
+                "content": (
+                    "To: alina.tabacariu@runware.ai\n"
+                    "CC: angie.lawuyi@runware.ai\n"
+                    "Subject: Follow up from our discovery call — automating invoice chasing & matching\n\n"
+                    "Hi Alina, Hi Angie,\n\n"
+                    "Great meeting you both last week.\n\n"
+                    "Best,\nTosin"
+                ),
+            }
+        ],
+    )
+
+    assert intents == [
+        {
+            "tool": "send_via_email",
+            "args": {
+                "to_email": "alina.tabacariu@runware.ai",
+                "cc": "angie.lawuyi@runware.ai",
+                "subject": "Follow up from our discovery call — automating invoice chasing & matching",
+                "body": "Hi Alina, Hi Angie,\n\nGreat meeting you both last week.\n\nBest,\nTosin",
+            },
+        }
+    ]
+
+
+def test_recover_skill_tool_intents_opens_fresh_compose_for_new_recipient_request():
+    intents = WorkspaceToolRuntimeOrchestrator._recover_skill_tool_intents(
+        active_skill_id="send_via_email",
+        content="Got it — sending tosi-n@stimulir.com.",
+        messages=[
+            {"role": "user", "content": "I wanna send email to Tosin at tosi-n@stimulir.com"},
+            {
+                "role": "assistant",
+                "content": (
+                    "To: alina.tabacariu@runware.ai\n"
+                    "CC: angie.lawuyi@runware.ai\n"
+                    "Subject: Runware Outreach — First Email\n\n"
+                    "Hi Alina, Hi Angie,\n\n"
+                    "Great meeting you both last week.\n\n"
+                    "Best,\nTosin"
+                ),
+            },
+        ],
+    )
+
+    assert intents == [
+        {
+            "tool": "send_via_email",
+            "args": {
+                "to_email": "tosi-n@stimulir.com",
+            },
+        }
+    ]
+
+
+def test_recover_skill_tool_intents_reuses_prior_draft_for_follow_through_send():
+    intents = WorkspaceToolRuntimeOrchestrator._recover_skill_tool_intents(
+        active_skill_id="send_via_email",
+        content="Sending now.",
+        messages=[
+            {"role": "user", "content": "let us send it"},
+            {
+                "role": "assistant",
+                "content": (
+                    "To: alina.tabacariu@runware.ai\n"
+                    "CC: angie.lawuyi@runware.ai\n"
+                    "Subject: Runware Outreach — First Email\n\n"
+                    "Hi Alina, Hi Angie,\n\n"
+                    "Great meeting you both last week.\n\n"
+                    "Best,\nTosin"
+                ),
+            },
+        ],
+    )
+
+    assert intents == [
+        {
+            "tool": "send_via_email",
+            "args": {
+                "to_email": "alina.tabacariu@runware.ai",
+                "cc": "angie.lawuyi@runware.ai",
+                "subject": "Runware Outreach — First Email",
+                "body": "Hi Alina, Hi Angie,\n\nGreat meeting you both last week.\n\nBest,\nTosin",
+            },
+        }
+    ]
+
+
+def test_strip_send_email_preview_noise_removes_malformed_send_via_email_json():
+    cleaned = WorkspaceToolRuntimeOrchestrator._strip_send_email_preview_noise(
+        'json{"tol_intents":[{"tol":"send_via_email","args":{"to_email":"tosi-n@stimulir.com","subject":"Re: Stimulir Onboarding","body":"<p>Hi Tosin,</p>","template_id":"brief_summary","sender_identity":"gmail"}}]}'
+    )
+
+    assert cleaned == ""
+
+
+@pytest.mark.asyncio
+async def test_stream_chat_turn_recovers_send_via_email_ext_app_from_preview(monkeypatch):
+    orchestrator = WorkspaceToolRuntimeOrchestrator()
+
+    async def fake_iter_direct_llm_events(*, prompt: str, system_prompt: str | None):
+        yield {
+            "type": "item.delta",
+            "data": {
+                "delta": (
+                    "Hi Alina, Hi Angie,\n\n"
+                    "Great meeting you both last week.\n\n"
+                    "Best,\nTosin"
+                ),
+            },
+        }
+        yield {"type": "turn.ended", "data": {}}
+
+    async def fake_execute_capability(**kwargs):
+        return (
+            SimpleNamespace(id=uuid4()),
+            {
+                "success": False,
+                "cards": [
+                    {
+                        "cardId": "email-compose",
+                        "type": "pending_confirmation",
+                        "title": "Review email",
+                        "payload": {"message": "Compose email"},
+                    }
+                ],
+            },
+        )
+
+    monkeypatch.setattr(orchestrator, "_iter_direct_llm_events", fake_iter_direct_llm_events)
+    monkeypatch.setattr(
+        "app.services.capabilities_gateway.execute_capability",
+        fake_execute_capability,
+    )
+    monkeypatch.setattr(
+        "app.services.capabilities_gateway.get_capability_definition",
+        lambda key: SimpleNamespace(key=key),
+    )
+    monkeypatch.setattr(
+        "app.services.chat_capability_manifest.build_capability_scope",
+        lambda **kwargs: {},
+    )
+    monkeypatch.setattr(
+        "app.api.business_scope.authorize_business_profile_access_or_superadmin",
+        AsyncMock(return_value=SimpleNamespace(id=uuid4())),
+    )
+
+    db = AsyncMock()
+    payloads: list[dict] = []
+    async for line in orchestrator.stream_chat_turn(
+        domain="growth",
+        context={
+            "business_profile_id": str(uuid4()),
+            "_active_skill": {"skill_id": "send_via_email", "skill_name": "Send via Email"},
+        },
+        messages=[
+            {
+                "role": "assistant",
+                "content": (
+                    "To: alina.tabacariu@runware.ai\n"
+                    "CC: angie.lawuyi@runware.ai\n"
+                    "Subject: Runware Outreach — First Email\n\n"
+                    "Hi Alina, Hi Angie,\n\n"
+                    "Great meeting you both last week.\n\n"
+                    "Best,\nTosin"
+                ),
+            },
+            {"role": "user", "content": "send the email"},
+        ],
+        system_prompt="growth prompt",
+        db=db,
+        current_user={"id": str(uuid4())},
+    ):
+        payloads.append(_parse_sse_line(line))
+
+    assert any(
+        payload.get("type") == "tool_call_result"
+        and payload.get("tool_name") == "send_via_email"
+        for payload in payloads
+    )
+    assert any(
+        payload.get("type") == "ext_app_cards"
+        and payload.get("capability") == "send_via_email"
+        for payload in payloads
+    )
+    final_text = _collect_final_text(payloads)
+    assert "Hi Alina, Hi Angie," in final_text
+    assert "Generated artifact" not in final_text
+
+
 class _ScalarOneResult:
     def __init__(self, value):
         self._value = value

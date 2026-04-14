@@ -885,6 +885,21 @@ async def test_handle_ui_event_persists_ext_app_draft_state():
     assert card["serverState"]["lastActionId"] == "field:provider"
 
 
+def test_confirmation_copy_uses_compose_email_when_subject_is_missing():
+    definition = cg.CAPABILITY_REGISTRY["send_via_email"]
+
+    title, subtitle = cg._confirmation_copy(
+        definition,
+        {
+            "to_email": "tosi-n@stimulir.com",
+            "subject": "",
+        },
+    )
+
+    assert title == "Compose email"
+    assert subtitle == "Review the email details below before sending to tosi-n@stimulir.com."
+
+
 @pytest.mark.asyncio
 async def test_confirm_capability_merges_confirmation_card_draft_values(monkeypatch):
     invocation_id = uuid4()

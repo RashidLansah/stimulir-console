@@ -19,6 +19,24 @@ def _disable_unrelated_scheduler_tasks(monkeypatch) -> None:
     monkeypatch.setattr("app.services.runtime_launcher.settings.SIGNUP_ONBOARDING_SCHEDULER_ENABLED", False, raising=False)
     monkeypatch.setattr("app.services.runtime_launcher.settings.LINEAR_INGESTION_ENABLED", False, raising=False)
     monkeypatch.setattr("app.services.runtime_launcher.settings.OPS_OUTBOX_DISPATCHER_ENABLED", False, raising=False)
+    # skill_feedback_dispatcher defaults to True and its real run_loop hits the DB
+    # (SELECT FROM skill_executions WHERE reflection_status = 'pending') which hangs
+    # on SQLite-in-memory + the thread-based pytest-timeout. Force-disable it here.
+    monkeypatch.setattr("app.services.runtime_launcher.settings.SKILL_FEEDBACK_DISPATCHER_ENABLED", False, raising=False)
+    # schedule_ticker has NO feature flag in runtime_launcher — it always starts when
+    # run_scheduler is True. Its real impl queries scheduled_chats and then sleeps in
+    # a way that does not cooperate with CancelledError during teardown, which caused
+    # the test to time out. Replace the module with a cancellable no-op before the
+    # local import inside start_runtime_tasks resolves it.
+    async def _noop_schedule_ticker() -> None:
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            raise
+
+    fake_schedule_module = types.ModuleType("app.services.schedule_choreo_worker")
+    fake_schedule_module.start_schedule_ticker = _noop_schedule_ticker
+    monkeypatch.setitem(sys.modules, "app.services.schedule_choreo_worker", fake_schedule_module)
 
 
 def _inject_scheduler_module(monkeypatch, module_name: str, run_loop) -> None:

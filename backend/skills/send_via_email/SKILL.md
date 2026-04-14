@@ -4,6 +4,7 @@
 - User wants to email an artifact (report, dashboard, spreadsheet, statement)
 - User clicks "Send via Email" from the Publish menu — the message will contain a pinned artifact with intent "send_email"
 - User says "email this to...", "share this by email", "send this report to..."
+- User wants to send, reply to, or follow up on an email draft that is already visible in the conversation
 - Any message referencing emailing the current artifact
 
 ## Trigger phrases
@@ -15,7 +16,11 @@
 - "Forward this by email"
 
 ## What you need
-- A pinned artifact in the context (the artifact to send)
+- A recipient email address, or enough lead/email context to recover one
+- Either:
+  - a drafted email in the conversation, or
+  - a pinned artifact in the context, or
+  - a direct user request to compose and send the email now
 - Recipient email address (extract from the user's message, or ask)
 - Optional: CC/BCC recipients, tone/template preference
 
@@ -23,16 +28,17 @@
 
 This skill uses **tool_intents** to trigger the send_via_email capability.
 
-**CRITICAL**: You MUST fill in ALL fields with real values from the conversation context.
+**CRITICAL**: You MUST fill in the sendable email fields with real values from the conversation context.
 - Extract the recipient email from the user's message (do NOT use placeholders)
-- Compose the full email body HTML using the template guidelines below
-- Include the real artifact title, type, and content from the pinned context
+- Compose the full email body using the template guidelines below
+- For most follow-up / reply / outreach emails, use plain text or simple HTML for `body`
+- Only include artifact fields when they are actually needed for an attachment or explicit artifact share
 - The confirmation card displays these values — empty fields look broken
 
 ### send_via_email
 
 ```json
-{"tool_intents": [{"tool": "send_via_email", "args": {"to_email": "hello@stimulir.com", "subject": "Revenue Dashboard — March 2026", "body": "<p>Dear Team,</p><p>Please find attached the Revenue Dashboard — March 2026 for your review.</p><p>This month shows GBP 29,542 billed with GBP 10,410 collected (35.2% collection rate) and GBP 1,821 in open invoices.</p><p>Should you have any questions or require further detail, please don't hesitate to reach out.</p><p>Best regards,<br>Stimulir</p>", "template_id": "formal_report", "sender_identity": "gmail", "attach_xlsx": true, "artifact_title": "Revenue Dashboard — March 2026", "artifact_type": "application/vnd.stimulir.grid+json", "artifact_content": "<full artifact JSON from pinned context>"}}]}
+{"tool_intents": [{"tool": "send_via_email", "args": {"to_email": "hello@stimulir.com", "subject": "Revenue Dashboard — March 2026", "body": "Dear Team,\n\nPlease find attached the Revenue Dashboard — March 2026 for your review.\n\nThis month shows GBP 29,542 billed with GBP 10,410 collected (35.2% collection rate) and GBP 1,821 in open invoices.\n\nShould you have any questions or require further detail, please don't hesitate to reach out.\n\nBest regards,\nStimulir", "template_id": "formal_report", "sender_identity": "gmail"}}]}
 ```
 
 Arguments:
@@ -40,13 +46,13 @@ Arguments:
 - `cc` (string, optional): Comma-separated CC emails. Only include if the user explicitly asks for CC. Omit entirely otherwise.
 - `bcc` (string, optional): Comma-separated BCC emails. Only include if explicitly asked. Omit entirely otherwise.
 - `subject` (string, required): Email subject — default to the artifact title
-- `body` (string, required): **You MUST compose the full email body as HTML.** Use the template guidelines below. This is the actual email the user will send — write it completely, not as a placeholder.
+- `body` (string, required): Compose the full email body. Plain text is fine. Simple HTML is also fine. This is the actual email the user will send — write it completely, not as a placeholder.
 - `template_id` (string, required): Which template tone you used — "formal_report", "internal_update", "client_deliverable", or "brief_summary"
 - `sender_identity` (string, optional): "gmail" or "stimulir". Default: "gmail"
-- `attach_xlsx` (boolean, optional): Set `true` for grid artifacts (sends XLSX attachment)
-- `artifact_title` (string, required): Title of the artifact from pinned context
-- `artifact_type` (string, required): MIME type from pinned context
-- `artifact_content` (string, required): Full raw artifact content from pinned context (the handler needs this for XLSX conversion)
+- `attach_xlsx` (boolean, optional): Set `true` only when the user is explicitly emailing a grid artifact as an XLSX attachment
+- `artifact_title` (string, optional): Title of the artifact when you are explicitly emailing the current artifact
+- `artifact_type` (string, optional): MIME type of the artifact when you are explicitly emailing the current artifact
+- `artifact_content` (string, optional): Only include when `attach_xlsx: true` for a grid artifact. Never inline large markdown/html artifact bodies here.
 
 ## Email templates
 
@@ -116,9 +122,9 @@ Structure:
 3. **Set the subject**: Default to the artifact title. If the user specifies a subject, use that.
 
 4. **Decide attachment**:
-   - Grid artifacts (`application/vnd.stimulir.grid+json`) → set `attach_xlsx: true`
-   - Markdown artifacts → the body IS the content (render markdown as HTML in the body field)
-   - HTML artifacts → include the HTML in the body field
+   - Grid artifacts (`application/vnd.stimulir.grid+json`) that must be sent as a sheet → set `attach_xlsx: true` and include artifact metadata
+   - Markdown/HTML artifacts → put the useful content into `body`; do NOT echo the full artifact payload into JSON
+   - Follow-up / reply / outreach drafts → no attachment fields needed
 
 5. **Sender**: Default to "gmail" if the user has Gmail connected. If unsure, use "gmail".
 
@@ -133,13 +139,15 @@ Structure:
 3. The confirmation card will appear with all fields editable for the user to review.
 
 ## Behavioral notes
-- **FILL ALL FIELDS**: Extract the actual recipient email from the user's message. Compose the full body HTML. Never leave fields empty or use placeholders.
-- Always include the artifact content in `artifact_content` — the handler needs it for XLSX conversion
+- **FILL THE SENDABLE FIELDS**: Extract the actual recipient email from the user's message. Compose the full body. Never leave send fields empty or use placeholders.
+- For normal send/reply/follow-up emails, DO NOT include `artifact_content`.
+- Only include `artifact_content` when you are explicitly sending a grid artifact as XLSX.
 - If the user doesn't specify a recipient, ASK — don't guess email addresses
 - **CC/BCC**: Only include `cc` or `bcc` in the args if the user explicitly asks. Omit them entirely otherwise — the card has a collapsible "Add CC/BCC" section the user can expand manually.
 - Keep the visible preview clean. The user should see the email body, not the raw tool-intent payload.
 - **Grid artifacts** (`grid+json`): Set `attach_xlsx: true` — sends the data as an XLSX spreadsheet attachment
 - **Markdown artifacts**: The markdown is formatted into the email body as HTML — no file attachment. Do NOT set `attach_xlsx`.
 - **If the user asks to attach as .docx or .pdf**: Note that in the body — the handler will format accordingly. But default behavior for markdown is inline in the email body.
+- Do NOT emit `<antArtifact>` wrappers or artifact-only HTML for this skill. The ext-app confirmation flow is the deliverable.
 - The confirmation card lets the user edit everything before sending, so prioritise speed over perfection
 - If the user provides multiple recipients separated by commas, put them all in `to_email`

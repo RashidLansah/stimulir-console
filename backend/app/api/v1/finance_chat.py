@@ -4579,6 +4579,16 @@ async def finance_chat_stream(
                     "Do not claim the tool was used unless you actually output the tool_intents block.\n"
                     "</matched_skill_tool_intent_instruction>"
                 )
+                if str(_active_skill_meta.get("skill_id") or "").strip() == "send_via_email":
+                    chat_system_prompt += (
+                        "\n\n<send_via_email_tool_intent_instruction>\n"
+                        "IMPORTANT: For `send_via_email`, the inline confirmation flow is the required outcome.\n"
+                        "- Do NOT emit <antArtifact> blocks or artifact-only HTML for this skill.\n"
+                        "- Show a clean draft preview in prose or markdown only if useful, then emit the tool_intents JSON block.\n"
+                        "- Use minimal send args for normal follow-up emails: `to_email`, optional `cc`/`bcc`, `subject`, `body`, optional `template_id`, optional `sender_identity`.\n"
+                        "- Do NOT serialize large raw artifact payloads into the tool_intents block unless a grid XLSX attachment explicitly requires it.\n"
+                        "</send_via_email_tool_intent_instruction>"
+                    )
             if _active_skill_meta and str(_active_skill_meta.get("output_format") or "").strip() == "inline_widget":
                 chat_system_prompt += (
                     "\n\n<matched_skill_inline_widget_instruction>\n"

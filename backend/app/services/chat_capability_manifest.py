@@ -122,7 +122,9 @@ def render_capability_manifest(
         lines.append(
             "When the user asks to send, reply to, or follow up by email, prefer `send_via_email` over drafting prose only. "
             "This capability can open an inline confirmation/reconnect flow, so do not refuse pre-emptively just because auth may need reconnecting. "
-            "If you show a draft preview before the inline card, keep it clean and human-readable — never leak raw tool-intent JSON fields."
+            "If you show a draft preview before the inline card, keep it clean and human-readable — never leak raw tool-intent JSON fields. "
+            "For normal email follow-ups, emit only the minimal send args (`to_email`, `cc`/`bcc` if needed, `subject`, `body`, optional `template_id`, optional `sender_identity`). "
+            "Do NOT serialize full artifact payloads into the tool_intents block unless a grid attachment explicitly requires it."
         )
     for row in rows:
         flags: list[str] = [str(row.get("kind") or "query")]

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import html
 import inspect
 import json
 import logging
@@ -114,6 +115,30 @@ _GITHUB_REPO_URL_RE = re.compile(
     re.IGNORECASE,
 )
 _LINEAR_IDENTIFIER_RE = re.compile(r"\b[A-Z][A-Z0-9]+-\d+\b")
+_EMAIL_HEADER_LINE_RE = re.compile(r"^(to|cc|bcc|subject)\s*:\s*(.+)$", re.IGNORECASE)
+_EMAIL_ADDRESS_RE = re.compile(r"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}", re.IGNORECASE)
+_EMAIL_TEMPLATE_TAIL_LINE_RE = re.compile(
+    r"^[\"',\s]*(formal_report|internal_update|client_deliverable|brief_summary)\s+"
+    r"(gmail|stimulir)\s+(true|false)\b.*\btext/(html|plain)\b[\"',\s]*$",
+    re.IGNORECASE,
+)
+_SEND_EMAIL_JSON_LEAK_PATTERNS = [
+    re.compile(r"```(?:json)?\s*\{[\s\S]*?send_via_email[\s\S]*?\}\s*```", re.IGNORECASE),
+    re.compile(r"(?:^|\n)\s*(?:json)?\s*\{[\s\S]*?send_via_email[\s\S]*?\}\s*(?=\n|$)", re.IGNORECASE),
+]
+_SEND_EMAIL_FOLLOW_THROUGH_RE = re.compile(
+    r"^(?:yes[,!\s]*)?"
+    r"(?:"
+    r"send(?:\s+(?:it|this|that|the\s+email|the\s+draft|now))?"
+    r"|let(?:\s+us|'s)\s+send(?:\s+(?:it|this|that|the\s+email|the\s+draft))?"
+    r"|go\s+ahead(?:\s+and)?(?:\s+send(?:\s+(?:it|this|that|the\s+email|the\s+draft))?)?"
+    r"|looks?\s+good(?:\s*[,! ]*\s*send(?:\s+(?:it|this|that))?)?"
+    r"|use\s+that"
+    r"|ready\s+to\s+send"
+    r"|ship\s+it"
+    r")\b",
+    re.IGNORECASE,
+)
 _ENGINEERING_WORKSPACE_SESSION_SCHEMA_VERSION = "wsrepo-v2"
 _WORKSPACE_QUERY_STOPWORDS = {
     "the",
@@ -1525,7 +1550,221 @@ class WorkspaceToolRuntimeOrchestrator:
         visible = think_pattern.sub('', content).strip()
         return visible, '\n'.join(reasoning_parts)
 
-    def _finalize_stream_content(self, content: str) -> tuple[str, List[Dict[str, Any]]]:
+    @staticmethod
+    def _render_html_preview_text(content: str) -> str:
+        import re
+
+        text = str(content or "")
+        if not text.strip():
+            return ""
+
+        normalized = text
+        normalized = re.sub(r"(?i)<br\s*/?>", "\n", normalized)
+        normalized = re.sub(r"(?i)</p\s*>", "\n\n", normalized)
+        normalized = re.sub(r"(?i)</div\s*>", "\n", normalized)
+        normalized = re.sub(r"(?i)</li\s*>", "\n", normalized)
+        normalized = re.sub(r"(?i)<li\b[^>]*>", "- ", normalized)
+        normalized = re.sub(r"<[^>]+>", "", normalized)
+        normalized = html.unescape(normalized)
+        normalized = re.sub(r"\n{3,}", "\n\n", normalized)
+        return normalized.strip()
+
+    @staticmethod
+    def _strip_send_email_preview_noise(content: str) -> str:
+        text = strip_artifact_markup_for_stream(str(content or "")).strip()
+        if not text:
+            return ""
+        for pattern in _SEND_EMAIL_JSON_LEAK_PATTERNS:
+            text = pattern.sub("", text)
+        text = text.strip()
+        if not text:
+            return ""
+        if "<" in text and ">" in text:
+            text = WorkspaceToolRuntimeOrchestrator._render_html_preview_text(text)
+        lines = [
+            line
+            for line in text.splitlines()
+            if not _EMAIL_TEMPLATE_TAIL_LINE_RE.match(line.strip())
+        ]
+        cleaned = "\n".join(lines).strip()
+        cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+        return cleaned.strip()
+
+    @classmethod
+    def _parse_send_email_preview(cls, content: str) -> dict[str, str]:
+        cleaned = cls._strip_send_email_preview_noise(content)
+        if not cleaned:
+            return {"to_email": "", "cc": "", "bcc": "", "subject": "", "body": ""}
+
+        headers: dict[str, str] = {}
+        body_lines: list[str] = []
+        saw_header = False
+        body_started = False
+
+        for raw_line in cleaned.splitlines():
+            line = raw_line.rstrip()
+            stripped = line.strip()
+            header_match = _EMAIL_HEADER_LINE_RE.match(stripped)
+            if not body_started and header_match:
+                saw_header = True
+                headers[header_match.group(1).lower()] = header_match.group(2).strip()
+                continue
+            if saw_header and not body_started and not stripped:
+                body_started = True
+                continue
+            if saw_header and not body_started:
+                body_started = True
+            if body_started or not saw_header:
+                body_lines.append(line)
+
+        body = "\n".join(body_lines).strip()
+        if not saw_header:
+            body = cleaned
+
+        return {
+            "to_email": str(headers.get("to") or "").strip(),
+            "cc": str(headers.get("cc") or "").strip(),
+            "bcc": str(headers.get("bcc") or "").strip(),
+            "subject": str(headers.get("subject") or "").strip(),
+            "body": body,
+        }
+
+    @staticmethod
+    def _extract_email_addresses(text: str) -> list[str]:
+        seen: set[str] = set()
+        emails: list[str] = []
+        for match in _EMAIL_ADDRESS_RE.findall(str(text or "")):
+            normalized = str(match or "").strip().strip(".,;:")
+            if not normalized:
+                continue
+            key = normalized.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            emails.append(normalized)
+        return emails
+
+    @staticmethod
+    def _latest_user_message(messages: list[dict[str, Any]] | None = None) -> str:
+        for message in reversed(messages or []):
+            if not isinstance(message, dict):
+                continue
+            if str(message.get("role") or "").strip().lower() != "user":
+                continue
+            content = message.get("content")
+            if isinstance(content, str) and content.strip():
+                return content.strip()
+        return ""
+
+    @staticmethod
+    def _looks_like_send_email_follow_through(prompt: str) -> bool:
+        normalized = re.sub(r"\s+", " ", str(prompt or "").strip())
+        if not normalized or len(normalized) > 120:
+            return False
+        return bool(_SEND_EMAIL_FOLLOW_THROUGH_RE.match(normalized))
+
+    @staticmethod
+    def _looks_like_email_draft_body(body: str) -> bool:
+        text = str(body or "").strip()
+        if not text:
+            return False
+        if len(text) < 40:
+            return False
+        lowered = text.lower()
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        if not lines:
+            return False
+        first = lines[0].lower()
+        last = lines[-1].lower()
+        if re.match(r"^(hi|hello|dear)\b", first):
+            return True
+        if re.match(r"^(best|kind regards|regards|thanks|thank you)\b", last):
+            return True
+        if "\n\n" in text and ("best" in lowered or "regards" in lowered or "thanks" in lowered):
+            return True
+        return False
+
+    @classmethod
+    def _recover_skill_tool_intents(
+        cls,
+        *,
+        active_skill_id: str | None,
+        content: str,
+        messages: list[dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        if str(active_skill_id or "").strip() != "send_via_email":
+            return []
+
+        current = cls._parse_send_email_preview(content)
+        latest_user_prompt = cls._latest_user_message(messages)
+        follow_through = cls._looks_like_send_email_follow_through(latest_user_prompt)
+        prompt_recipients = cls._extract_email_addresses("\n".join(filter(None, [latest_user_prompt, content])))
+        current_has_headers = bool(
+            str(current.get("to_email") or "").strip()
+            or str(current.get("cc") or "").strip()
+            or str(current.get("bcc") or "").strip()
+            or str(current.get("subject") or "").strip()
+        )
+        current_has_draft_body = cls._looks_like_email_draft_body(current.get("body") or "")
+        resolved = dict(current)
+        if not current_has_draft_body and not current_has_headers:
+            resolved["body"] = ""
+        if not resolved.get("to_email") and prompt_recipients:
+            resolved["to_email"] = ", ".join(prompt_recipients)
+
+        for message in reversed(messages or []):
+            if not isinstance(message, dict):
+                continue
+            if str(message.get("role") or "").strip().lower() != "assistant":
+                continue
+            raw_content = message.get("content")
+            if not isinstance(raw_content, str) or not raw_content.strip():
+                continue
+            parsed = cls._parse_send_email_preview(raw_content)
+            if not resolved.get("to_email") and parsed.get("to_email"):
+                resolved["to_email"] = parsed["to_email"]
+            if follow_through or current_has_draft_body or current_has_headers:
+                if not resolved.get("cc") and parsed.get("cc"):
+                    resolved["cc"] = parsed["cc"]
+                if not resolved.get("bcc") and parsed.get("bcc"):
+                    resolved["bcc"] = parsed["bcc"]
+                if not resolved.get("subject") and parsed.get("subject"):
+                    resolved["subject"] = parsed["subject"]
+            if follow_through and not resolved.get("body") and parsed.get("body"):
+                resolved["body"] = parsed["body"]
+            if resolved.get("to_email") and (
+                follow_through
+                or current_has_draft_body
+                or (resolved.get("subject") and resolved.get("body"))
+            ):
+                break
+
+        to_email_values = cls._extract_email_addresses(str(resolved.get("to_email") or ""))
+        cc_values = cls._extract_email_addresses(str(resolved.get("cc") or ""))
+        bcc_values = cls._extract_email_addresses(str(resolved.get("bcc") or ""))
+        to_email = ", ".join(to_email_values)
+        body = str(resolved.get("body") or "").strip()
+        if not to_email:
+            return []
+
+        subject = str(resolved.get("subject") or "").strip()
+        args: dict[str, Any] = {"to_email": to_email}
+        if cc_values:
+            args["cc"] = ", ".join(cc_values)
+        if bcc_values:
+            args["bcc"] = ", ".join(bcc_values)
+        if subject:
+            args["subject"] = subject
+        if body:
+            args["body"] = body
+        return [{"tool": "send_via_email", "args": args}]
+
+    def _finalize_stream_content(
+        self,
+        content: str,
+        *,
+        active_skill_id: str | None = None,
+    ) -> tuple[str, List[Dict[str, Any]]]:
         raw_content = str(content or "")
         if not raw_content.strip():
             return "", []
@@ -1543,6 +1782,8 @@ class WorkspaceToolRuntimeOrchestrator:
             has_inline_widgets = "sendPrompt(" in raw_content
             if has_inline_widgets:
                 visible_text = raw_content.strip()
+            elif str(active_skill_id or "").strip() == "send_via_email":
+                visible_text = self._render_html_preview_text(raw_content)
             else:
                 wrapped_html = wrap_bare_html_as_artifact(
                     raw_content,
@@ -2022,6 +2263,13 @@ class WorkspaceToolRuntimeOrchestrator:
             # No tools available -- signal caller to fall through to regular streaming.
             return
 
+        _active_skill = (context or {}).get("_active_skill")
+        _active_skill_id = (
+            str((_active_skill or {}).get("skill_id") or "").strip()
+            if isinstance(_active_skill, dict)
+            else ""
+        )
+
         # Build the capability manifest as an XML instruction block injected into
         # the system prompt. This works with ANY model (no function-calling required).
         # The model outputs tool_intents as JSON in its text response.
@@ -2179,6 +2427,14 @@ class WorkspaceToolRuntimeOrchestrator:
                 from app.services.capabilities_gateway import normalize_capability_key
 
                 raw_intents, intent_span = self._extract_stream_tool_intent_block(text_content)
+                recovered_intents: list[dict[str, Any]] = []
+                if not raw_intents:
+                    recovered_intents = self._recover_skill_tool_intents(
+                        active_skill_id=_active_skill_id,
+                        content=text_content,
+                        messages=messages,
+                    )
+                    raw_intents = recovered_intents
                 for idx, intent in enumerate(raw_intents):
                     raw_tool_name = str(intent["tool"]).strip()
                     tool_calls.append({
@@ -2191,6 +2447,8 @@ class WorkspaceToolRuntimeOrchestrator:
                     start_index, end_index = intent_span
                     text_content = text_content[:start_index] + text_content[end_index:]
                     text_content = text_content.strip()
+                elif tool_calls and recovered_intents and str(_active_skill_id or "").strip() == "send_via_email":
+                    text_content = self._strip_send_email_preview_noise(text_content)
 
             # Emit any text content the model produced
             if text_content:
@@ -2212,7 +2470,10 @@ class WorkspaceToolRuntimeOrchestrator:
                     except Exception:
                         pass
                 if text_content:
-                    final_content, recovered_artifacts = self._finalize_stream_content(text_content)
+                    final_content, recovered_artifacts = self._finalize_stream_content(
+                        text_content,
+                        active_skill_id=_active_skill_id,
+                    )
                     if recovered_artifacts:
                         yield self._sse({"type": "phase", "phase": "validating_artifact"})
                         for artifact in recovered_artifacts:
@@ -2948,7 +3209,10 @@ class WorkspaceToolRuntimeOrchestrator:
                             status=ACTIVATION_STATUS_EXECUTED,
                         )
                     yield self._adaptive_lifecycle_event(phase="executed", selection=adaptive_selection)
-                final_content, recovered_artifacts = self._finalize_stream_content(streamed_text_accumulated)
+                final_content, recovered_artifacts = self._finalize_stream_content(
+                    streamed_text_accumulated,
+                    active_skill_id=_active_skill_id,
+                )
                 if recovered_artifacts:
                     if not artifact_phase_emitted:
                         artifact_phase_emitted = True
@@ -2983,7 +3247,20 @@ class WorkspaceToolRuntimeOrchestrator:
             if content_emitted and streamed_text_accumulated:
                 try:
                     _intents, _intent_span = self._extract_stream_tool_intent_block(streamed_text_accumulated)
+                    _recovered_intents: list[dict[str, Any]] = []
+                    if not _intents:
+                        _recovered_intents = self._recover_skill_tool_intents(
+                            active_skill_id=_active_skill_id,
+                            content=streamed_text_accumulated,
+                            messages=messages,
+                        )
+                        _intents = _recovered_intents
                     if _intents:
+                            if _recovered_intents and not _intent_span and str(_active_skill_id or "").strip() == "send_via_email":
+                                _clean_preview = self._strip_send_email_preview_noise(streamed_text_accumulated)
+                                if _clean_preview != streamed_text_accumulated:
+                                    streamed_text_accumulated = _clean_preview
+                                    yield self._sse({"type": "item.completed", "content": _clean_preview})
                             if not _skill_activation_emitted:
                                 _skill_activated_event = _build_skill_event("skill_activated")
                                 if _skill_activated_event:
@@ -3732,7 +4009,10 @@ class WorkspaceToolRuntimeOrchestrator:
             return
 
         if content_emitted:
-            final_content, recovered_artifacts = self._finalize_stream_content(streamed_text_accumulated)
+            final_content, recovered_artifacts = self._finalize_stream_content(
+                streamed_text_accumulated,
+                active_skill_id=_active_skill_id,
+            )
             if recovered_artifacts and not artifact_event_seen:
                 if not artifact_phase_emitted:
                     artifact_phase_emitted = True
@@ -3770,7 +4050,20 @@ class WorkspaceToolRuntimeOrchestrator:
             if streamed_text_accumulated:
                 try:
                     _intents, _intent_span = self._extract_stream_tool_intent_block(streamed_text_accumulated)
+                    _recovered_intents: list[dict[str, Any]] = []
+                    if not _intents:
+                        _recovered_intents = self._recover_skill_tool_intents(
+                            active_skill_id=_active_skill_id,
+                            content=streamed_text_accumulated,
+                            messages=messages,
+                        )
+                        _intents = _recovered_intents
                     if _intents:
+                            if _recovered_intents and not _intent_span and str(_active_skill_id or "").strip() == "send_via_email":
+                                _clean_preview = self._strip_send_email_preview_noise(streamed_text_accumulated)
+                                if _clean_preview != streamed_text_accumulated:
+                                    streamed_text_accumulated = _clean_preview
+                                    yield self._sse({"type": "item.completed", "content": _clean_preview})
                             if not _skill_activation_emitted:
                                 _skill_activated_event = _build_skill_event("skill_activated")
                                 if _skill_activated_event:

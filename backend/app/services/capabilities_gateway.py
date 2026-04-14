@@ -1922,11 +1922,13 @@ def _confirmation_copy(definition: CapabilityDefinition, args: dict[str, Any]) -
         return (f"{action_verb} task", f"{action_verb} requires confirmation.")
     if definition.key == "send_via_email":
         to = str(args.get("to_email") or "").strip() or "recipient"
-        title = str(args.get("artifact_title") or args.get("subject") or "artifact").strip()[:60]
-        return (
-            f"Send '{title}' via email",
-            f"Review the email details below before sending to {to}.",
-        )
+        title = str(args.get("artifact_title") or args.get("subject") or "").strip()[:60]
+        if title:
+            return (
+                f"Send '{title}' via email",
+                f"Review the email details below before sending to {to}.",
+            )
+        return ("Compose email", f"Review the email details below before sending to {to}.")
     if definition.key == "create_schedule":
         desc = str(args.get("description") or args.get("prompt") or "").strip()[:80]
         cron = str(args.get("cron_expression") or "").strip()

@@ -742,6 +742,11 @@ const HIDDEN_TOOL_INTENTS_MARKER = '<!--tool_intents_hidden-->';
 const HIDDEN_THINK_MARKER = '<!--think_hidden-->';
 const ORPHAN_TOOL_INTENT_TAIL_PATTERNS = [
   /["',\s]*"(?:template_id|sender_identity|attach_xlsx|artifact_title|artifact_type|artifact_content|to_email|cc|bcc|subject|body)"\s*:\s*[\s\S]*?\}\s*\]\s*\}\s*$/gi,
+  /\b(?:formal_report|internal_update|client_deliverable|brief_summary)\b\s+\b(?:gmail|stimulir)\b\s+\b(?:true|false)\b[\s\S]*?(?:text\/html|text\/markdown|application\/vnd\.stimulir\.[^\s]+)\s*$/gi,
+];
+const MALFORMED_SEND_EMAIL_INTENT_BLOCK_PATTERNS = [
+  /```(?:json)?\s*\{[\s\S]*?"(?:tool(?:_name)?|tol|name)"\s*:\s*"send_via_email"[\s\S]*?\}\s*```/gi,
+  /(?:^|\n)\s*(?:json)?\s*\{[\s\S]*?"(?:tool(?:_name)?|tol|name)"\s*:\s*"send_via_email"[\s\S]*?\}\s*(?=\n|$)/gi,
 ];
 
 function stripHiddenPlanningMarkup(content: string, trimEdges = true): string {
@@ -755,6 +760,7 @@ function stripHiddenPlanningMarkup(content: string, trimEdges = true): string {
     /<think\b[^>]*>[\s\S]*?<\/think>/gi,
     /```(?:json)?\s*\{\s*"tool_intents"\s*:\s*\[[\s\S]*?\]\s*\}\s*```/gi,
     /(?:^|\n)\s*\{\s*"tool_intents"\s*:\s*\[[\s\S]*?\]\s*\}\s*(?=\n|$)/gi,
+    ...MALFORMED_SEND_EMAIL_INTENT_BLOCK_PATTERNS,
   ];
   for (const pattern of blockPatterns) {
     cleaned = cleaned.replace(pattern, '');

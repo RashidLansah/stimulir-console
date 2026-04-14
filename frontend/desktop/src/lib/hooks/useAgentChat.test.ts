@@ -1103,6 +1103,92 @@ describe('useAgentChat pinned attachments', () => {
     expect(assistant?.content).not.toContain('client_deliverable');
   });
 
+  it('hides malformed send_via_email tail values that leak without JSON keys', async () => {
+    streamEvents = [
+      {
+        type: 'content',
+        content:
+          'Hi Alina, Hi Angie,\n\nGreat meeting you both last week.\n\nBest,\nTosin\n\nclient_deliverable gmail false Runware Outreach — First Email text/html',
+      },
+    ];
+
+    const { result } = renderHook(() =>
+      useAgentChat({
+        mode: 'chat',
+        autoConnect: false,
+      })
+    );
+
+    await act(async () => {
+      await result.current.sendMessage('send the email');
+    });
+
+    const assistant = result.current.messages.find((m) => m.role === 'assistant');
+    expect(assistant).toBeTruthy();
+    expect(assistant?.content).toContain('Hi Alina, Hi Angie,');
+    expect(assistant?.content).toContain('Best,\nTosin');
+    expect(assistant?.content).not.toContain('client_deliverable gmail false');
+    expect(assistant?.content).not.toContain('Runware Outreach');
+    expect(assistant?.content).not.toContain('text/html');
+  });
+
+  it('hides malformed send_via_email intent JSON blocks while preserving the widget flow', async () => {
+    streamEvents = [
+      {
+        type: 'content',
+        content:
+          'json{"tol_intents":[{"tol":"send_via_email","args":{"to_email":"tosi-n@stimulir.com","subject":"Re: Stimulir Onboarding","body":"<p>Hi Tosin,</p><p>Thanks for the update.</p>","template_id":"brief_summary","sender_identity":"gmail"}}]}',
+      },
+      {
+        type: 'tool_call_result',
+        tool_name: 'send_via_email',
+        tool_call_id: 'post_stream_send_via_email',
+        result: {
+          success: false,
+          _invocationId: 'inv-email-1',
+          _extAppCards: [
+            {
+              cardId: 'email-compose',
+              type: 'pending_confirmation',
+              title: 'Review email',
+              payload: { message: 'Compose email' },
+            },
+          ],
+        },
+      },
+      {
+        type: 'ext_app_cards',
+        capability: 'send_via_email',
+        invocationId: 'inv-email-1',
+        cards: [
+          {
+            cardId: 'email-compose',
+            type: 'pending_confirmation',
+            title: 'Review email',
+            payload: { message: 'Compose email' },
+          },
+        ],
+      },
+    ];
+
+    const { result } = renderHook(() =>
+      useAgentChat({
+        mode: 'chat',
+        autoConnect: false,
+      })
+    );
+
+    await act(async () => {
+      await result.current.sendMessage('let us send it');
+    });
+
+    const assistant = result.current.messages.find((m) => m.role === 'assistant');
+    expect(assistant).toBeTruthy();
+    expect(assistant?.content ?? '').not.toContain('tol_intents');
+    expect(assistant?.content ?? '').not.toContain('send_via_email');
+    expect(assistant?.content ?? '').not.toContain('template_id');
+  });
+
   it('does not hardcode finance artifact contract in the browser for chart asks', async () => {
     streamEvents = [{ type: 'content', content: 'Working on the finance artifact.' }];
 

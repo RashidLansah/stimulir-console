@@ -2,7 +2,7 @@
   "id": "send_via_email",
   "name": "Send via Email",
   "domain": "",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "trigger_patterns": [
     "email this", "send this via email", "send via email",
     "email the report", "email the artifact", "email this to",
@@ -22,7 +22,7 @@
     "ready to send", "go with that ready to send"
   ],
   "output_format": "tool_intents",
-  "requires_data": ["current_artifact", "business_profile"],
+  "requires_data": ["business_profile"],
   "context_vars": {},
   "inline": false
 }
