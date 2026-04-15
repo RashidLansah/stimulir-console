@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
-import { Bell, Check, X, MessageSquare, AlertCircle, CheckCircle, RefreshCw, Zap, Link2, Loader2 } from 'lucide-react';
+import { Bell, Check, X, MessageSquare, AlertCircle, CheckCircle, RefreshCw, Zap, Link2, Loader2, Cpu } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { cn } from '@/lib/utils';
@@ -14,6 +14,7 @@ import {
   markNotificationReadViaCapability,
   openNotificationViaCapability,
 } from '@/lib/api/notifications';
+import { formatPeerAdmissionNotificationMessage, getPeerAdmissionNotificationPayload } from '@/lib/notifications/peer-admission';
 import { AgentInputForm } from '../context/AgentInputForm';
 import { useAppDialog } from '@/components/ui/app-dialog';
 import { readOverlayState, writeOverlayState } from '@/lib/ui/popover-continuity';
@@ -63,6 +64,7 @@ const NOTIFICATION_ICONS: Record<string, React.ReactNode> = {
   research_failed: <AlertCircle className="w-4 h-4 text-red-600" />,
   integration_connected: <Link2 className="w-4 h-4 text-green-600" />,
   integration_disconnected: <Link2 className="w-4 h-4 text-red-600" />,
+  peer_admission_requested: <Cpu className="w-4 h-4 text-amber-700" />,
 };
 
 const NOTIFICATION_COLORS: Record<string, string> = {
@@ -77,6 +79,7 @@ const NOTIFICATION_COLORS: Record<string, string> = {
   research_failed: 'bg-red-50 border-red-200',
   integration_connected: 'bg-green-50 border-green-200',
   integration_disconnected: 'bg-red-50 border-red-200',
+  peer_admission_requested: 'bg-amber-50 border-amber-200',
 };
 
 const PRIORITY_COLORS: Record<string, string> = {
@@ -395,6 +398,19 @@ export function NotificationBell({ onOpenTask }: NotificationBellProps) {
         });
       } finally {
         setLoadingContextRequest(false);
+      }
+      return;
+    }
+
+    if (notification.type === 'peer_admission_requested') {
+      setIsOpen(false);
+      const payload = getPeerAdmissionNotificationPayload(notification.data);
+      await alert({
+        title: notification.title || 'Peer admission requested',
+        message: formatPeerAdmissionNotificationMessage(payload),
+      });
+      if (deepLinkPath && deepLinkPath !== '/') {
+        navigate(deepLinkPath);
       }
       return;
     }

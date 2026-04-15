@@ -25,6 +25,211 @@ _CURRENCY_RE = re.compile(r'^[£$€¥]?\s*([\d,]+\.?\d*)\s*$')
 _PERCENT_RE = re.compile(r'^([\d.]+)\s*%$')
 
 
+def _sanitize_json_like(raw: str) -> str:
+    return (
+        str(raw or "")
+        .replace("\uFEFF", "")
+        .replace("\u201C", '"')
+        .replace("\u201D", '"')
+        .replace("\u2018", "'")
+        .replace("\u2019", "'")
+    )
+
+
+def _parse_json_object(raw: str) -> dict[str, Any] | None:
+    try:
+        parsed = json.loads(raw)
+    except Exception:
+        return None
+    if isinstance(parsed, str):
+        try:
+            parsed = json.loads(parsed)
+        except Exception:
+            return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _extract_balanced_json_object(raw: str) -> str | None:
+    start = raw.find("{")
+    if start == -1:
+        return None
+
+    depth = 0
+    in_string = False
+    escaped = False
+
+    for index in range(start, len(raw)):
+        char = raw[index]
+        if in_string:
+            if escaped:
+                escaped = False
+                continue
+            if char == "\\":
+                escaped = True
+                continue
+            if char == '"':
+                in_string = False
+            continue
+
+        if char == '"':
+            in_string = True
+            continue
+        if char == "{":
+            depth += 1
+            continue
+        if char == "}":
+            depth -= 1
+            if depth == 0:
+                return raw[start : index + 1]
+
+    return None
+
+
+def _extract_balanced_value_for_key(raw: str, key: str) -> str | None:
+    match = re.search(rf'"{re.escape(key)}"\s*:', raw, flags=re.IGNORECASE)
+    if not match:
+        return None
+
+    index = match.end()
+    while index < len(raw) and raw[index].isspace():
+        index += 1
+    if index >= len(raw):
+        return None
+
+    opener = raw[index]
+    closer = "}" if opener == "{" else "]" if opener == "[" else None
+    if closer is None:
+        return None
+
+    depth = 0
+    in_string = False
+    escaped = False
+    for cursor in range(index, len(raw)):
+        char = raw[cursor]
+        if in_string:
+            if escaped:
+                escaped = False
+                continue
+            if char == "\\":
+                escaped = True
+                continue
+            if char == '"':
+                in_string = False
+            continue
+
+        if char == '"':
+            in_string = True
+            continue
+        if char == opener:
+            depth += 1
+            continue
+        if char == closer:
+            depth -= 1
+            if depth == 0:
+                return raw[index : cursor + 1]
+
+    return None
+
+
+def _extract_string_value(raw: str, key: str) -> str | None:
+    match = re.search(rf'"{re.escape(key)}"\s*:\s*"((?:\\.|[^"\\])*)"', raw, flags=re.IGNORECASE)
+    if not match:
+        return None
+    try:
+        return json.loads(f'"{match.group(1)}"')
+    except Exception:
+        return match.group(1)
+
+
+def _parse_json_array(raw: str | None) -> list[Any] | None:
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(re.sub(r",\s*([}\]])", r"\1", _sanitize_json_like(raw)))
+    except Exception:
+        return None
+    return parsed if isinstance(parsed, list) else None
+
+
+def _parse_loose_grid_artifact_payload(raw: str) -> dict[str, Any] | None:
+    normalized = re.sub(r",\s*([}\]])", r"\1", _sanitize_json_like(raw))
+    if not re.search(r'"type"\s*:\s*"application\/vnd\.stimulir\.grid\+json"', normalized, flags=re.IGNORECASE):
+        return None
+
+    model_raw = _extract_balanced_value_for_key(normalized, "model")
+    model_source = model_raw or normalized
+    kind = (_extract_string_value(model_source, "kind") or "").strip().lower()
+    if kind not in {"record", "sheet"}:
+        return None
+
+    model: dict[str, Any] = {"kind": kind}
+    title = _extract_string_value(model_source, "title")
+    name = _extract_string_value(model_source, "name")
+    if title:
+        model["title"] = title
+    if name:
+        model["name"] = name
+
+    if kind == "record":
+        rows = _parse_json_array(_extract_balanced_value_for_key(model_source, "rows"))
+        if not rows:
+            return None
+        columns = _parse_json_array(_extract_balanced_value_for_key(model_source, "columns"))
+        if columns:
+            model["columns"] = columns
+        model["rows"] = rows
+    else:
+        keys = ("sheets", "tabs", "detail_sections", "columns", "rows", "values")
+        found_any = False
+        for key in keys:
+            parsed = _parse_json_array(_extract_balanced_value_for_key(model_source, key))
+            if parsed is not None:
+                model[key] = parsed
+                found_any = True
+        if not found_any:
+            return None
+
+    capabilities = None
+    capabilities_raw = _extract_balanced_value_for_key(normalized, "capabilities")
+    if capabilities_raw:
+        try:
+            parsed_capabilities = json.loads(re.sub(r",\s*([}\]])", r"\1", _sanitize_json_like(capabilities_raw)))
+            if isinstance(parsed_capabilities, dict):
+                capabilities = parsed_capabilities
+        except Exception:
+            capabilities = None
+
+    return {
+        "type": "application/vnd.stimulir.grid+json",
+        "schema_version": _extract_string_value(normalized, "schema_version") or "1.0.0",
+        "grid_id": _extract_string_value(normalized, "grid_id") or _extract_string_value(normalized, "id") or "grid-artifact",
+        "title": _extract_string_value(normalized, "title") or _extract_string_value(normalized, "name"),
+        "capabilities": capabilities or {"editable": True},
+        "model": model,
+    }
+
+
+def parse_grid_artifact_payload(artifact_content: str) -> dict[str, Any] | None:
+    trimmed = re.sub(r"[\u0000-\u0008\u000B\u000C\u000E-\u001F]", "", str(artifact_content or "")).strip()
+    if not trimmed:
+        return None
+
+    direct = _parse_json_object(trimmed)
+    if direct:
+        return direct
+
+    without_fences = re.sub(r"^```(?:json)?\s*", "", trimmed, flags=re.IGNORECASE)
+    without_fences = re.sub(r"\s*```$", "", without_fences, flags=re.IGNORECASE)
+    without_artifact_tags = re.sub(r"</?antArtifact\b[^>]*>", "", without_fences, flags=re.IGNORECASE).strip()
+    candidate = _extract_balanced_json_object(without_artifact_tags)
+    if candidate:
+        parsed_candidate = _parse_json_object(re.sub(r",\s*([}\]])", r"\1", _sanitize_json_like(candidate)))
+        if parsed_candidate:
+            return parsed_candidate
+
+    return _parse_loose_grid_artifact_payload(trimmed)
+
+
 def _coerce_cell_value(value: Any, data_type: str) -> Any:
     """Best-effort coercion of string cell values to typed Python values."""
     if value is None or value == "":
@@ -195,7 +400,9 @@ def grid_artifact_to_xlsx(
 
     Returns (filename, xlsx_bytes).
     """
-    data = json.loads(artifact_content)
+    data = parse_grid_artifact_payload(artifact_content)
+    if not isinstance(data, dict):
+        raise ValueError("Grid artifact JSON is invalid.")
     model = data.get("model") or data
     kind = str(model.get("kind") or "record").strip()
 
@@ -247,7 +454,9 @@ def grid_artifact_to_csv(
     """
     import csv
 
-    data = json.loads(artifact_content)
+    data = parse_grid_artifact_payload(artifact_content)
+    if not isinstance(data, dict):
+        raise ValueError("Grid artifact JSON is invalid.")
     model = data.get("model") or data
     columns = _extract_columns(model)
 

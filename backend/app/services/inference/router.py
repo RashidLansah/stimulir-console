@@ -20,6 +20,7 @@ from typing import Any, AsyncGenerator, AsyncIterator, Dict, List, Optional
 import httpx
 
 from app.core.config import settings
+from app.services.hybrie_endpoints import resolve_hybrie_base_urls
 
 _NO_STREAMABLE_CONTENT_ERROR = "No streamable content received from provider"
 _TRANSIENT_UPSTREAM_ERROR = "HybrIE is temporarily unavailable. Please retry."
@@ -408,6 +409,19 @@ def _normalize_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 
 class _OpenAICompatMixin:
+    @staticmethod
+    def _should_try_next_base_url(
+        *,
+        status_code: int | None = None,
+        raw_error: str | None = None,
+        exc: Exception | None = None,
+    ) -> bool:
+        if exc is not None:
+            return isinstance(exc, httpx.TransportError)
+        if status_code in {404, 502, 503, 504}:
+            return True
+        return _is_retryable_upstream_error(raw_error)
+
     def _sanitize_provider_error_text(self, text: str, *, provider_name: str) -> str:
         """Remove upstream provider labels from error payloads.
 
@@ -452,7 +466,7 @@ class _OpenAICompatMixin:
 
     async def _post_chat_completion(
         self,
-        base_url: str,
+        base_urls: List[str],
         api_key: str,
         model: str,
         messages: List[Dict[str, Any]],
@@ -487,31 +501,44 @@ class _OpenAICompatMixin:
             payload["response_format"] = {"type": "json_object"}
 
         timeout = float(timeout_seconds)
-        for attempt in range(_MAX_UPSTREAM_RETRIES + 1):
-            try:
-                async with httpx.AsyncClient(timeout=timeout) as client:
-                    response = await client.post(
-                        f"{base_url}/chat/completions",
-                        json=payload,
-                        headers=headers,
-                    )
-                    if response.status_code != 200:
-                        raw_error = response.text
-                        if attempt < _MAX_UPSTREAM_RETRIES and _is_retryable_upstream_error(raw_error):
-                            continue
-                        err_text = self._to_user_safe_error_text(raw_error, provider_name="hybrie")
-                        return False, None, err_text
-                    return True, response.json(), None
-            except Exception as exc:  # noqa: BLE001
-                err_text = self._to_user_safe_error_text(str(exc), provider_name="hybrie")
-                if attempt < _MAX_UPSTREAM_RETRIES and _is_retryable_upstream_error(str(exc)):
-                    continue
-                return False, None, err_text
-        return False, None, _TRANSIENT_UPSTREAM_ERROR
+        last_error: Optional[str] = None
+
+        for base_url in base_urls:
+            for attempt in range(_MAX_UPSTREAM_RETRIES + 1):
+                try:
+                    async with httpx.AsyncClient(timeout=timeout) as client:
+                        response = await client.post(
+                            f"{base_url}/chat/completions",
+                            json=payload,
+                            headers=headers,
+                        )
+                        if response.status_code != 200:
+                            raw_error = response.text
+                            if attempt < _MAX_UPSTREAM_RETRIES and _is_retryable_upstream_error(raw_error):
+                                continue
+                            err_text = self._to_user_safe_error_text(raw_error, provider_name="hybrie")
+                            last_error = err_text
+                            if self._should_try_next_base_url(
+                                status_code=response.status_code,
+                                raw_error=raw_error,
+                            ):
+                                break
+                            return False, None, err_text
+                        return True, response.json(), None
+                except Exception as exc:  # noqa: BLE001
+                    err_text = self._to_user_safe_error_text(str(exc), provider_name="hybrie")
+                    last_error = err_text
+                    if attempt < _MAX_UPSTREAM_RETRIES and _is_retryable_upstream_error(str(exc)):
+                        continue
+                    if self._should_try_next_base_url(exc=exc):
+                        break
+                    return False, None, err_text
+
+        return False, None, last_error or _TRANSIENT_UPSTREAM_ERROR
 
     async def _stream_chat_completion(
         self,
-        base_url: str,
+        base_urls: List[str],
         api_key: str,
         model: str,
         messages: List[Dict[str, Any]],
@@ -539,38 +566,52 @@ class _OpenAICompatMixin:
         if tools:
             payload["tools"] = tools
 
-        for attempt in range(_MAX_UPSTREAM_RETRIES + 1):
-            saw_content = False
-            try:
-                async with httpx.AsyncClient(timeout=float(timeout_seconds)) as client:
-                    async with client.stream(
-                        "POST",
-                        f"{base_url}/chat/completions",
-                        json=payload,
-                        headers=headers,
-                    ) as response:
-                        if response.status_code != 200:
-                            error_bytes = await response.aread()
-                            try:
-                                raw = error_bytes.decode("utf-8", errors="replace")
-                            except Exception:
-                                raw = str(error_bytes)
-                            if attempt < _MAX_UPSTREAM_RETRIES and _is_retryable_upstream_error(raw):
-                                continue
-                            yield {"type": "error", "error": self._to_user_safe_error_text(raw, provider_name="hybrie")}
-                            return
+        last_error: Optional[str] = None
 
-                        async for chunk in _iter_openai_compat_sse_chunks(response.aiter_lines()):
-                            if chunk.get("type") == "content":
-                                saw_content = True
-                            yield chunk
-                            if chunk.get("type") == "done":
+        for base_url in base_urls:
+            for attempt in range(_MAX_UPSTREAM_RETRIES + 1):
+                saw_content = False
+                try:
+                    async with httpx.AsyncClient(timeout=float(timeout_seconds)) as client:
+                        async with client.stream(
+                            "POST",
+                            f"{base_url}/chat/completions",
+                            json=payload,
+                            headers=headers,
+                        ) as response:
+                            if response.status_code != 200:
+                                error_bytes = await response.aread()
+                                try:
+                                    raw = error_bytes.decode("utf-8", errors="replace")
+                                except Exception:
+                                    raw = str(error_bytes)
+                                if attempt < _MAX_UPSTREAM_RETRIES and _is_retryable_upstream_error(raw):
+                                    continue
+                                last_error = self._to_user_safe_error_text(raw, provider_name="hybrie")
+                                if self._should_try_next_base_url(
+                                    status_code=response.status_code,
+                                    raw_error=raw,
+                                ):
+                                    break
+                                yield {"type": "error", "error": last_error}
                                 return
-            except Exception as exc:  # noqa: BLE001
-                if not saw_content and attempt < _MAX_UPSTREAM_RETRIES and _is_retryable_upstream_error(str(exc)):
-                    continue
-                yield {"type": "error", "error": self._to_user_safe_error_text(str(exc), provider_name="hybrie")}
-                return
+
+                            async for chunk in _iter_openai_compat_sse_chunks(response.aiter_lines()):
+                                if chunk.get("type") == "content":
+                                    saw_content = True
+                                yield chunk
+                                if chunk.get("type") == "done":
+                                    return
+                except Exception as exc:  # noqa: BLE001
+                    if not saw_content and attempt < _MAX_UPSTREAM_RETRIES and _is_retryable_upstream_error(str(exc)):
+                        continue
+                    last_error = self._to_user_safe_error_text(str(exc), provider_name="hybrie")
+                    if self._should_try_next_base_url(exc=exc):
+                        break
+                    yield {"type": "error", "error": last_error}
+                    return
+
+        yield {"type": "error", "error": last_error or _TRANSIENT_UPSTREAM_ERROR}
 
 
 class HybrIEProvider(_OpenAICompatMixin, IInferenceProvider):
@@ -583,7 +624,7 @@ class HybrIEProvider(_OpenAICompatMixin, IInferenceProvider):
         default_model: Optional[str] = None,
         timeout_seconds: int = settings.INFERENCE_ROUTER_REQUEST_TIMEOUT_SECONDS,
     ) -> None:
-        self.base_url = (base_url or settings.HYBRIE_API_URL).rstrip("/")
+        self.base_urls = resolve_hybrie_base_urls(base_url or settings.HYBRIE_API_URL)
         self.api_key = api_key or settings.HYBRIE_API_KEY
         self.default_model = default_model or self._resolve_default_model()
         self.timeout_seconds = timeout_seconds
@@ -624,7 +665,7 @@ class HybrIEProvider(_OpenAICompatMixin, IInferenceProvider):
         return metadata
 
     def has_credentials(self) -> bool:
-        return bool(self.base_url and self.api_key)
+        return bool(self.base_urls and self.api_key)
 
     def supports(self, request: InferenceRequest) -> bool:
         if not self.has_credentials():
@@ -642,7 +683,7 @@ class HybrIEProvider(_OpenAICompatMixin, IInferenceProvider):
         metadata = self._effective_request_metadata(request, resolved_model=model)
         start = time.time()
         ok, payload, error = await self._post_chat_completion(
-            base_url=f"{self.base_url}/v1",
+            base_urls=[f"{base_url}/v1" for base_url in self.base_urls],
             api_key=self.api_key,
             model=model,
             messages=_normalize_messages(request.messages),
@@ -708,7 +749,7 @@ class HybrIEProvider(_OpenAICompatMixin, IInferenceProvider):
         model = _canonical_model(request.model_hint) or self.default_model
         metadata = self._effective_request_metadata(request, resolved_model=model)
         async for chunk in self._stream_chat_completion(
-            base_url=f"{self.base_url}/v1",
+            base_urls=[f"{base_url}/v1" for base_url in self.base_urls],
             api_key=self.api_key,
             model=model,
             messages=_normalize_messages(request.messages),
@@ -721,26 +762,30 @@ class HybrIEProvider(_OpenAICompatMixin, IInferenceProvider):
             yield chunk
 
     async def list_models(self) -> List[Dict[str, Any]]:
-        try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                response = await client.get(f"{self.base_url}/v1/models")
-                if response.status_code != 200:
-                    return []
-                data = response.json()
-                models = data.get("data") if isinstance(data, dict) else None
-                if isinstance(models, list):
-                    return models
-                return []
-        except Exception:  # noqa: BLE001
-            return []
+        for base_url in self.base_urls:
+            try:
+                async with httpx.AsyncClient(timeout=10.0) as client:
+                    response = await client.get(f"{base_url}/v1/models")
+                    if response.status_code != 200:
+                        continue
+                    data = response.json()
+                    models = data.get("data") if isinstance(data, dict) else None
+                    if isinstance(models, list):
+                        return models
+            except Exception:  # noqa: BLE001
+                continue
+        return []
 
     async def health(self) -> bool:
-        try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
-                response = await client.get(f"{self.base_url}/v1/health")
-                return response.status_code == 200
-        except Exception:  # noqa: BLE001
-            return False
+        for base_url in self.base_urls:
+            try:
+                async with httpx.AsyncClient(timeout=5.0) as client:
+                    response = await client.get(f"{base_url}/v1/health")
+                    if response.status_code == 200:
+                        return True
+            except Exception:  # noqa: BLE001
+                continue
+        return False
 
 
 class InferenceRouter:

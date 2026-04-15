@@ -1,3 +1,4 @@
+import httpx
 import pytest
 
 
@@ -150,13 +151,64 @@ async def test_post_chat_completion_retries_transient_unexpected_eof(monkeypatch
 
     provider = HybrIEProvider(base_url="http://hybrie.test", api_key="test")
     ok, payload, error = await provider._post_chat_completion(
-        base_url="http://hybrie.test/v1",
+        base_urls=["http://hybrie.test/v1"],
         api_key="test",
         model="MiniMaxAI/MiniMax-M2.5",
         messages=[{"role": "user", "content": "Reply with ok"}],
     )
 
     assert attempts["count"] == 2
+    assert ok is True
+    assert payload is not None
+    assert error is None
+
+
+@pytest.mark.asyncio
+async def test_post_chat_completion_falls_back_to_second_base_url_on_connect_error(monkeypatch):
+    from app.services.inference.router import HybrIEProvider
+
+    attempted_urls: list[str] = []
+
+    class FakeResponse:
+        status_code = 200
+
+        def json(self):
+            return {
+                "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+                "model": "MiniMaxAI/MiniMax-M2.5",
+                "usage": {"total_tokens": 3},
+            }
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, url, *args, **kwargs):
+            attempted_urls.append(url)
+            if url.startswith("http://primary.test"):
+                raise httpx.ConnectError("connection refused")
+            return FakeResponse()
+
+    monkeypatch.setattr("app.services.inference.router.httpx.AsyncClient", FakeAsyncClient)
+
+    provider = HybrIEProvider(base_url="http://primary.test", api_key="test")
+    ok, payload, error = await provider._post_chat_completion(
+        base_urls=["http://primary.test/v1", "http://fallback.test/v1"],
+        api_key="test",
+        model="MiniMaxAI/MiniMax-M2.5",
+        messages=[{"role": "user", "content": "Reply with ok"}],
+    )
+
+    assert attempted_urls == [
+        "http://primary.test/v1/chat/completions",
+        "http://fallback.test/v1/chat/completions",
+    ]
     assert ok is True
     assert payload is not None
     assert error is None

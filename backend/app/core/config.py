@@ -22,16 +22,22 @@ class Settings(BaseSettings):
     DATABASE_URL: str
     # Conservative pool settings for Supabase pooler compatibility.
     # IMPORTANT: Uvicorn --reload spawns multiple worker processes.
-    # With multiple workers, EACH has its own pool. Keep these VERY small.
-    # Formula: max_connections = pool_size + abs(max_overflow) * workers
-    # For Supabase free tier: max 20 connections total
-    # Using ultra-conservative settings to prevent "Max client connections reached"
-    DB_POOL_SIZE: int = 3
-    DB_MAX_OVERFLOW: int = 5
+    # Connection pool for the Supabase **direct** host (port 5432) via the
+    # dedicated IPv4 add-on. Each SQLAlchemy "connection" is a real Postgres
+    # backend now, so stay well under the project's `max_connections` ceiling:
+    #   max_connections >= (pool_size + max_overflow) * workers * replicas
+    # On Supabase Pro the default is 200, so 10+10 per backend worker leaves
+    # comfortable headroom for scheduler + workers + migrations + humans.
+    DB_POOL_SIZE: int = 10
+    DB_MAX_OVERFLOW: int = 10
     DB_POOL_TIMEOUT: int = 10
     DB_POOL_RECYCLE_SECONDS: int = 300  # Recycle every 5 minutes
-    DB_POOL_PRE_PING: bool = True  # Verify connections before use
-    DB_MAX_POOL_CONN_LIFETIME: int = 60  # Max lifetime in seconds (aggressive for Supabase)
+    # pool_pre_ping issues a `SELECT 1` on every acquire. That's an extra
+    # round-trip per query — wasted work when pool_recycle + asyncpg's own
+    # dead-conn detection already rotate stale connections. Flip to true via
+    # env (DB_POOL_PRE_PING=true) if you hit "connection was closed" mid-tx.
+    DB_POOL_PRE_PING: bool = False
+    DB_MAX_POOL_CONN_LIFETIME: int = 60  # Max lifetime in seconds
 
     # Redis
     REDIS_URL: str = "redis://localhost:6379"

@@ -1,5 +1,6 @@
 import { useMemo } from 'react'
-import { ReactFlow, Background, Controls, type Edge, type Node } from '@xyflow/react'
+import { Maximize2, Minus, Plus } from 'lucide-react'
+import { ReactFlow, Background, ControlButton, Controls, type Edge, type Node, useReactFlow } from '@xyflow/react'
 import '@xyflow/react/dist/style.css'
 import { PeerNode } from './PeerNode'
 import type { HybriePeer, ConnectionStatus } from './types'
@@ -75,6 +76,41 @@ function layoutPeers(peers: HybriePeer[], cloudNode: HybriePeer): { nodes: Node[
   return { nodes, edges }
 }
 
+function PeerTopologyControls() {
+  const reactFlow = useReactFlow()
+
+  return (
+    <Controls
+      showZoom={false}
+      showFitView={false}
+      showInteractive={false}
+      className="!rounded-lg !border-border !bg-card !shadow-sm"
+    >
+      <ControlButton
+        onClick={() => reactFlow.zoomIn({ duration: 150 })}
+        title="Zoom in"
+        aria-label="Zoom in"
+      >
+        <Plus className="h-4 w-4" />
+      </ControlButton>
+      <ControlButton
+        onClick={() => reactFlow.zoomOut({ duration: 150 })}
+        title="Zoom out"
+        aria-label="Zoom out"
+      >
+        <Minus className="h-4 w-4" />
+      </ControlButton>
+      <ControlButton
+        onClick={() => reactFlow.fitView({ duration: 150, padding: 0.3 })}
+        title="Fit view"
+        aria-label="Fit view"
+      >
+        <Maximize2 className="h-4 w-4" />
+      </ControlButton>
+    </Controls>
+  )
+}
+
 interface PeerTopologyProps {
   peers: HybriePeer[]
   className?: string
@@ -107,7 +143,7 @@ export function PeerTopology({ peers, className }: PeerTopologyProps) {
         zoomOnScroll={false}
       >
         <Background gap={20} size={1} className="opacity-30" />
-        <Controls showInteractive={false} className="!rounded-lg !border-border !bg-card !shadow-sm" />
+        <PeerTopologyControls />
       </ReactFlow>
     </div>
   )

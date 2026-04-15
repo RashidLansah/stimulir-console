@@ -10,53 +10,53 @@ This document records the measures taken and what's still pending.
 
 ## Measure 1 — Switch `DATABASE_URL` from pooler to direct connection
 
-**Status:** ⚠ INFRA ACTION REQUIRED (not done in code — needs Secrets Manager update)
+**Status:** ✅ DONE (2026-04-15)
 
-**Effort:** 5 minutes
 **Expected savings:** moves 100 % of pooler egress off the metered bucket. Direct
 connection egress is included in the Pro plan and not metered separately.
 
-**Steps:**
+**What changed:**
 
-1. In the Supabase dashboard → **Settings → Database → Connection string**, copy
-   the **Direct connection** URI. It looks like:
-   ```
-   postgresql://postgres:[PASSWORD]@db.<project-ref>.supabase.co:5432/postgres
-   ```
-   (port `5432`, NOT `6543`)
-2. In **AWS Secrets Manager**, edit the `backend/supabase` secret.
-   - Replace the `DATABASE_URL` field with the direct URI.
-   - Replace `TOOL_DATABASE_URL` (used by mailcli/accountingcli sidecars) with the
-     same direct URI.
-3. **Redeploy** the backend ECS service so it picks up the new secret value.
-4. Monitor the Supabase usage page for 24 h; "Shared Pooler" egress should drop
-   to near-zero.
+1. Enabled Supabase **Dedicated IPv4 Add-On** on both dev (`zyyghatmavsrouddltkp`)
+   and prod (`obccniiozoncjzsvtbnj`) projects so the direct host
+   `db.<project_ref>.supabase.co:5432` is reachable over IPv4 from any network.
+2. Updated the `backend/supabase` secrets in AWS Secrets Manager for both envs:
+   - dev: `stimulir-dev/backend/supabase-GMGjCR` (VersionId
+     `5244fa40-bac6-43c8-9316-99178ca0610a`)
+   - prod: `stimulir-prod/backend/supabase-BEiy9z` (VersionId
+     `255572b3-e28f-4645-9d1f-e7f1a54d1ac9`)
+
+   `DATABASE_URL` now uses `db.<ref>.supabase.co:5432` with username `postgres`
+   (not the `postgres.<ref>` form the pooler required).
+3. Backend + `execution-engine` containers recreated to pick up the new URL
+   (`TOOL_DATABASE_URL` and `MAILCLI_DATABASE_URL` inherit from `DATABASE_URL`
+   via docker-compose defaults).
 
 **Why this works:**
 
-Supabase meters egress by transport. The shared pooler (PgBouncer at port 6543)
-is metered as "Shared Pooler Egress". Direct connections to Postgres at
-port 5432 fall under the "Database" bucket which is included in the Pro plan
-allowance.
+Supabase meters egress by transport. The shared pooler (PgBouncer on port 6543
+or 5432) is metered as "Shared Pooler Egress". Direct connections on port 5432
+fall under the "Database" bucket which is included in the Pro plan allowance.
 
 **Connection pool implications:**
 
-The backend already handles non-pooler URLs correctly. See
-`backend/app/core/database.py:66`:
+`backend/app/core/database.py` now uses `AsyncAdaptedQueuePool` unconditionally
+for Postgres (the old `NullPool`-for-pooler branch was removed — it assumed
+every-query handshake was safe to pay because the pooler multiplexed at its
+end; that's no longer true on direct). Pool sizing defaults:
 
-```python
-if use_null_pool or "pooler.supabase" in database_url:
-    engine_kwargs["poolclass"] = NullPool
-else:
-    engine_kwargs["poolclass"] = AsyncAdaptedQueuePool
-    engine_kwargs["pool_size"] = pool_size  # 3
-    engine_kwargs["max_overflow"] = max_overflow  # 5
-```
+- `DB_POOL_SIZE=10`
+- `DB_MAX_OVERFLOW=10`
+- `DB_POOL_PRE_PING=false` (no `SELECT 1` RTT per acquire)
 
-When the URL no longer contains `pooler.supabase`, SQLAlchemy uses
-`AsyncAdaptedQueuePool` with `pool_size=3, max_overflow=5` per process. With
-2-3 ECS tasks × 8 connections each = 16-24 connections, well under Supabase
-Pro's ~60 direct-connection limit.
+With 2-3 backend replicas and scheduler/worker processes, total live
+connections stay well under Supabase Pro's default `max_connections=200`.
+
+**Validation:**
+
+After the swap, `/health` cold-warm-warm latencies were **103ms / 12.5ms /
+11.7ms** vs. the pooler's sustained 75-100ms per query — direct gives us a
+real warm-pool boost on top of eliminating egress billing.
 
 ---
 

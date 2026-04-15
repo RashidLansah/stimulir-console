@@ -8,6 +8,12 @@ export interface PeerCapabilities {
   hasConditioning: boolean
   totalMemoryGb: number
   availableMemoryGb: number
+  gpuCount?: number
+  gpuTotalVramGb?: number
+  gpuAvailableVramGb?: number
+  gpuReservedVramGb?: number | null
+  unifiedMemory?: boolean
+  cpuLogicalCores?: number
   accessChannel?: 'web' | 'mobile' | null
 }
 

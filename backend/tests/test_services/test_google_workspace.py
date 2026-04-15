@@ -242,6 +242,27 @@ def test_grid_artifact_to_sheet_payloads_converts_record_grids():
     ]
 
 
+def test_grid_artifact_to_sheet_payloads_accepts_wrapped_loose_grid_json():
+    artifact_content = """
+<antArtifact identifier="grid-1" type="application/vnd.stimulir.grid+json" title="April Analysis">
+{"type":"application/vnd.stimulir.grid+json","schema_version":"1.0","grid_id":"april-analysis","model":{"kind":"record","columns":[{"id":"metric","label":"Metric","type":"string"},{"id":"value","label":"Value","type":"number"},],"rows":[{"row_id":"row-1","metric":"Total pending","value":158.55},{"row_id":"row-2","metric":"Top vendor share","value":57}]}}
+</antArtifact>
+""".strip()
+
+    payloads = google_workspace._grid_artifact_to_sheet_payloads(artifact_content, "April Analysis")
+
+    assert payloads == [
+        {
+            "title": "April Analysis",
+            "values": [
+                ["Metric", "Value"],
+                ["Total pending", 158.55],
+                ["Top vendor share", 57],
+            ],
+        }
+    ]
+
+
 def test_artifact_text_for_google_doc_prefers_rendered_text_then_html_strip():
     rendered = google_workspace._artifact_text_for_google_doc(
         artifact_type="text/markdown",

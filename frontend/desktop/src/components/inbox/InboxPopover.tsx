@@ -11,6 +11,7 @@ import {
   AlertCircle,
   CheckCircle,
   Zap,
+  Cpu,
   Link2,
   Link2Off,
   Loader2,
@@ -30,6 +31,7 @@ import {
 } from '@/lib/api/notifications';
 import { useBusiness } from '@/lib/business-context';
 import { useToast } from '@/components/ui/toaster';
+import { useAppDialog } from '@/components/ui/app-dialog';
 import { AgentInputForm } from '@/components/context/AgentInputForm';
 import {
   deleteLocalChatHistorySession,
@@ -41,6 +43,7 @@ import {
   type LocalChatHistorySession,
 } from '@/lib/agent-chat/history';
 import { readLastOpsChatPath } from '@/lib/ops/routing';
+import { formatPeerAdmissionNotificationMessage, getPeerAdmissionNotificationPayload } from '@/lib/notifications/peer-admission';
 import { readOverlayState, writeOverlayState } from '@/lib/ui/popover-continuity';
 import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
 import type { DesktopHeaderDensity } from '@/lib/hooks/useDesktopHeaderLayout';
@@ -103,6 +106,7 @@ const NOTIFICATION_ICONS: Record<string, React.ReactNode> = {
   research_failed: <AlertCircle className="h-4 w-4 text-red-600" />,
   integration_connected: <Link2 className="h-4 w-4 text-green-700" />,
   integration_disconnected: <Link2Off className="h-4 w-4 text-red-600" />,
+  peer_admission_requested: <Cpu className="h-4 w-4 text-amber-700" />,
 };
 
 const PRIORITY_COLORS: Record<string, string> = {
@@ -169,6 +173,7 @@ export function InboxPopover({
   const navigate = useNavigate();
   const location = useLocation();
   const { addToast } = useToast();
+  const { alert } = useAppDialog();
   const { activeProfile } = useBusiness();
   const { availableWorkspaceDomains } = useBusinessAiAccess();
   const allowedDomains = useMemo(
@@ -551,6 +556,19 @@ export function InboxPopover({
         addToast('Failed to load context request. Please try again.', 'error');
       } finally {
         setLoadingContextRequest(false);
+      }
+      return;
+    }
+
+    if (notification.type === 'peer_admission_requested') {
+      setIsOpen(false);
+      const payload = getPeerAdmissionNotificationPayload(notification.data);
+      await alert({
+        title: notification.title || 'Peer admission requested',
+        message: formatPeerAdmissionNotificationMessage(payload),
+      });
+      if (deepLinkPath && deepLinkPath !== '/') {
+        navigate(deepLinkPath);
       }
       return;
     }

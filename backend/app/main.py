@@ -10,6 +10,7 @@ from starlette.responses import JSONResponse
 import httpx
 from app.core.config import settings
 from app.core import tenant_scope  # noqa: F401 - registers tenant scope SQLAlchemy hooks
+import app.models  # noqa: F401 - register SQLAlchemy models before ORM use
 from app.api.v1.api import api_router
 from app.api import deps
 from app.services.runtime_launcher import (
@@ -284,4 +285,4 @@ async def read_users_me(current_user: dict = Depends(deps.get_current_user)):
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    uvicorn.run(app, host="0.0.0.0", port=8000)  # nosec B104 - intentional local/dev bind

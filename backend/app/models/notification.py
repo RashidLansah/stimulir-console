@@ -42,6 +42,9 @@ class NotificationType(str, enum.Enum):
     USER_SIGNUP_APPROVED = "user_signup_approved"
     USER_SIGNUP_REJECTED = "user_signup_rejected"
 
+    # Adaptive compute / peer admission notifications
+    PEER_ADMISSION_REQUESTED = "peer_admission_requested"
+
     # System notifications
     INTEGRATION_CONNECTED = "integration_connected"
     INTEGRATION_DISCONNECTED = "integration_disconnected"

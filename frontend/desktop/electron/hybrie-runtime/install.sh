@@ -15,19 +15,40 @@ mkdir -p "$RUNTIME_ROOT/bin" "$RUNTIME_ROOT/config" "$RUNTIME_ROOT/logs" "$RUNTI
 PLATFORM="$(uname -s)"
 ARCH="$(uname -m)"
 
-HYBRIE_VERSION="${HYBRIE_VERSION:-0.1.15}"
+HYBRIE_VERSION="${HYBRIE_VERSION:-0.1.21}"
+MANIFEST_PATH="$RUNTIME_ROOT/manifest.json"
+INSTALLED_VERSION=""
 
+if [ -f "$MANIFEST_PATH" ]; then
+  INSTALLED_VERSION="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$MANIFEST_PATH" | head -n 1)"
+fi
+
+NEEDS_DOWNLOAD=0
 if [ ! -x "$RUNTIME_ROOT/bin/hybrie-server" ]; then
+  NEEDS_DOWNLOAD=1
+elif [ "${INSTALLED_VERSION:-}" != "$HYBRIE_VERSION" ]; then
+  NEEDS_DOWNLOAD=1
+fi
+
+if [ "$NEEDS_DOWNLOAD" -eq 1 ]; then
   case "$PLATFORM-$ARCH" in
     Darwin-arm64)  TARBALL="hybrie-v${HYBRIE_VERSION}-aarch64-apple-darwin.tar.gz" ;;
-    Darwin-x86_64) TARBALL="hybrie-v${HYBRIE_VERSION}-x86_64-apple-darwin.tar.gz" ;;
+    Darwin-x86_64)
+      echo "HybrIE release artifacts are not published for Intel macOS. Build HybrIE from source or run Stimulir on Apple Silicon." >&2
+      exit 1
+      ;;
     Linux-x86_64)  TARBALL="hybrie-v${HYBRIE_VERSION}-x86_64-unknown-linux-gnu.tar.gz" ;;
     Linux-aarch64) TARBALL="hybrie-v${HYBRIE_VERSION}-aarch64-unknown-linux-gnu.tar.gz" ;;
     *)             echo "Unsupported platform: $PLATFORM-$ARCH" >&2; exit 1 ;;
   esac
 
   BINARY_URL="https://github.com/tosi-n/hybrie/releases/download/v${HYBRIE_VERSION}/${TARBALL}"
-  echo "Downloading hybrie-server v${HYBRIE_VERSION}..."
+  if [ -n "${INSTALLED_VERSION:-}" ] && [ "$INSTALLED_VERSION" != "$HYBRIE_VERSION" ]; then
+    echo "Updating hybrie-server from v${INSTALLED_VERSION} to v${HYBRIE_VERSION}..."
+  else
+    echo "Downloading hybrie-server v${HYBRIE_VERSION}..."
+  fi
+  rm -f "$RUNTIME_ROOT/bin/hybrie-server"
   curl -fsSL "$BINARY_URL" -o "$RUNTIME_ROOT/bin/hybrie-release.tar.gz"
   tar -xzf "$RUNTIME_ROOT/bin/hybrie-release.tar.gz" -C "$RUNTIME_ROOT/bin/"
   rm -f "$RUNTIME_ROOT/bin/hybrie-release.tar.gz"

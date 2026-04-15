@@ -56,7 +56,7 @@ services:
       - HYBRIE_CLOUD_DEFAULT_MODEL=${HYBRIE_CLOUD_DEFAULT_MODEL:-}
       - HYBRIE_INFERENCE_API_ENABLED=true
       - HYBRIE_INFERENCE_API_BIND=0.0.0.0:8080
-      - HYBRIE_REQUIRE_BUCKET_MOUNT=true
+      - HYBRIE_REQUIRE_BUCKET_MOUNT=${HYBRIE_REQUIRE_BUCKET_MOUNT:-false}
       - HYBRIE_CLOUD_REQUEST_TIMEOUT_SECONDS=${HYBRIE_CLOUD_REQUEST_TIMEOUT_SECONDS:-600}
       - INFERENCE_DEFAULT_PROVIDER=${HYBRIE_EXECUTION_DEFAULT_PROVIDER:-cloud}
       - INFERENCE_ALLOWED_PROVIDERS=${HYBRIE_EXECUTION_ALLOWED_PROVIDERS:-cloud}
@@ -313,9 +313,17 @@ services:
       - "8000:8000"
     environment:
       - DATABASE_URL=${DATABASE_URL:-}
-      - DB_POOL_SIZE=${DB_POOL_SIZE:-4}
-      - DB_MAX_OVERFLOW=${DB_MAX_OVERFLOW:-1}
-      - DB_POOL_TIMEOUT=${DB_POOL_TIMEOUT:-30}
+      # DATABASE_URL points at the Supabase direct host (db.<ref>.supabase.co:5432)
+      # via the IPv4 add-on. Each pooled "connection" is a real PG backend, so
+      # sum (pool_size + max_overflow) * replicas must stay under Postgres
+      # max_connections (200 on Pro). 10+10 per replica leaves headroom for the
+      # scheduler, growth worker, alembic migrations, and ad-hoc connections.
+      - DB_POOL_SIZE=${DB_POOL_SIZE:-10}
+      - DB_MAX_OVERFLOW=${DB_MAX_OVERFLOW:-10}
+      - DB_POOL_TIMEOUT=${DB_POOL_TIMEOUT:-10}
+      # pool_pre_ping adds a SELECT 1 RTT per acquire. Off by default; rely on
+      # pool_recycle + asyncpg's own dead-conn detection.
+      - DB_POOL_PRE_PING=${DB_POOL_PRE_PING:-false}
       - SUPABASE_URL=${SUPABASE_URL:-}
       - SUPABASE_ANON_KEY=${SUPABASE_ANON_KEY:-}
       - SUPABASE_SERVICE_ROLE_KEY=${SUPABASE_SERVICE_ROLE_KEY:-}

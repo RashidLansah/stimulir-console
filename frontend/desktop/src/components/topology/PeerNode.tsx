@@ -32,7 +32,8 @@ function CapabilityBadge({ label, active }: { label: string; active: boolean }) 
 
 function MemoryBar({ used, total }: { used: number; total: number }) {
   if (total <= 0) return null
-  const pct = Math.min(100, Math.round(((total - used) / total) * 100))
+  const free = Math.max(total - used, 0)
+  const pct = Math.min(100, Math.round((free / total) * 100))
   return (
     <div className="flex items-center gap-1.5">
       <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-muted">
@@ -41,7 +42,7 @@ function MemoryBar({ used, total }: { used: number; total: number }) {
           style={{ width: `${pct}%` }}
         />
       </div>
-      <span className="text-[10px] text-muted-foreground">{used.toFixed(0)}G</span>
+      <span className="text-[10px] text-muted-foreground">{free.toFixed(0)}G free</span>
     </div>
   )
 }
@@ -73,6 +74,19 @@ export function PeerNode({ data }: { data: HybriePeer }) {
       {data.role === 'desktop' && caps.totalMemoryGb > 0 && (
         <div className="mt-2">
           <MemoryBar used={caps.totalMemoryGb - caps.availableMemoryGb} total={caps.totalMemoryGb} />
+        </div>
+      )}
+
+      {data.role === 'desktop' && (
+        <div className="mt-1.5 flex flex-wrap gap-x-2 gap-y-0.5 text-[10px] text-muted-foreground">
+          {caps.cpuLogicalCores ? <span>{caps.cpuLogicalCores} CPU</span> : null}
+          {caps.gpuCount ? (
+            <span>
+              {caps.gpuCount} GPU{caps.gpuCount !== 1 ? 's' : ''}
+            </span>
+          ) : null}
+          {caps.gpuTotalVramGb ? <span>{caps.gpuTotalVramGb.toFixed(0)}G VRAM</span> : null}
+          {caps.unifiedMemory ? <span>Unified</span> : null}
         </div>
       )}
 

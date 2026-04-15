@@ -19,7 +19,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.core.secrets_loader import preload_secrets_into_env
 from app.models.engineering_ops import EngineeringIntegrationConfig
-from app.services.grid_to_xlsx import _extract_columns, _extract_record_rows, _extract_sheet_rows
+from app.services.grid_to_xlsx import (
+    _extract_columns,
+    _extract_record_rows,
+    _extract_sheet_rows,
+    parse_grid_artifact_payload,
+)
 from app.services.integration_crypto import decrypt_secret, encrypt_secret
 
 logger = logging.getLogger(__name__)
@@ -988,10 +993,9 @@ def _escape_sheet_title(value: str) -> str:
 
 
 def _grid_artifact_to_sheet_payloads(artifact_content: str, artifact_title: str) -> list[dict[str, Any]]:
-    try:
-        raw = json.loads(artifact_content)
-    except Exception as exc:
-        raise GoogleWorkspaceError("Grid artifact JSON is invalid.", status_code=422) from exc
+    raw = parse_grid_artifact_payload(artifact_content)
+    if not isinstance(raw, dict):
+        raise GoogleWorkspaceError("Grid artifact JSON is invalid.", status_code=422)
 
     model = raw.get("model") if isinstance(raw, dict) and isinstance(raw.get("model"), dict) else raw
     if not isinstance(model, dict):

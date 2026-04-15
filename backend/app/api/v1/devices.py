@@ -1,27 +1,107 @@
-"""Device registration and management for HybrIE p2p mesh."""
+"""Device registration and notification-backed peer admission flows."""
 from __future__ import annotations
 
 import logging
-import os
-from datetime import datetime
-from typing import Any, Optional
-from fastapi import APIRouter, Depends, HTTPException
+from datetime import datetime, timezone
+from typing import Any
+from uuid import UUID, uuid4
+
+import httpx
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-import httpx
-
-from app.api.deps import get_current_user
-from app.core.database import get_async_session
-from app.models.device import Device
-from app.models.user import User
+from app.api import deps
+from app.api.business_scope import (
+    authorize_business_profile_access_or_superadmin,
+    resolve_authorized_business_scope,
+)
+from app.api.v1.notifications import create_notification, notify_profile_members
+from app.core.database import get_db
+from app.models.device import Device, DeviceRole
+from app.models.notification import NotificationPriority, NotificationType
+from app.models.peer_admission import (
+    PeerAdmission,
+    PeerAdmissionComputeProfile,
+    PeerAdmissionStatus,
+)
+from app.services.hybrie_endpoints import resolve_hybrie_base_urls
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
-HYBRIE_INTERNAL_URL = os.getenv("HYBRIE_INTERNAL_URL", "http://localhost:8001")
+
+COMPUTE_PROFILE_LABELS: dict[str, str] = {
+    PeerAdmissionComputeProfile.OVERFLOW_INFERENCE: "overflow inference",
+    PeerAdmissionComputeProfile.ADAPTER_GENERATION: "adapter generation",
+    PeerAdmissionComputeProfile.HYBRID_COMPUTE: "hybrid compute",
+}
+
+
+def _current_user_id(current_user: dict[str, Any] | Any) -> UUID:
+    raw_id = getattr(current_user, "id", None)
+    if raw_id is None and isinstance(current_user, dict):
+        raw_id = current_user.get("id")
+    try:
+        return UUID(str(raw_id))
+    except Exception as exc:  # pragma: no cover - defensive guard
+        raise HTTPException(status_code=401, detail="Invalid authenticated user") from exc
+
+
+def _current_user_email(current_user: dict[str, Any] | Any) -> str | None:
+    raw_email = getattr(current_user, "email", None)
+    if raw_email is None and isinstance(current_user, dict):
+        raw_email = current_user.get("email")
+    value = str(raw_email or "").strip()
+    return value or None
+
+
+def _current_user_name(current_user: dict[str, Any] | Any) -> str | None:
+    raw_name = getattr(current_user, "full_name", None)
+    if raw_name is None and isinstance(current_user, dict):
+        raw_name = current_user.get("full_name")
+    value = str(raw_name or "").strip()
+    return value or None
+
+
+def _coerce_utc(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def _is_online(last_seen: datetime | None) -> bool:
+    normalized_last_seen = _coerce_utc(last_seen)
+    if normalized_last_seen is None:
+        return False
+    age_seconds = (datetime.now(timezone.utc) - normalized_last_seen).total_seconds()
+    return age_seconds < 120
+
+
+def _role_value(role: str | Any | None) -> str:
+    if hasattr(role, "value"):
+        return str(role.value)
+    return str(role or DeviceRole.DESKTOP.value)
+
+
+def _device_response(device: Device) -> "DeviceResponse":
+    return DeviceResponse(
+        id=str(device.id),
+        peer_id=device.peer_id,
+        hostname=device.hostname,
+        role=_role_value(device.role),
+        active=bool(device.active),
+        has_gpu=bool(device.has_gpu),
+        has_d2l_bridge=bool(device.has_d2l_bridge),
+        has_embedded_llm=bool(device.has_embedded_llm),
+        total_memory_gb=device.total_memory_gb,
+        last_seen_at=device.last_seen_at.isoformat() if device.last_seen_at else None,
+        registered_at=device.registered_at.isoformat() if device.registered_at else "",
+    )
 
 
 async def _forward_peer_to_hybrie(
@@ -31,48 +111,214 @@ async def _forward_peer_to_hybrie(
     has_d2l_bridge: bool,
     has_gpu: bool,
 ) -> None:
-    """Forward a peer registration to cloud HybrIE so it can dispatch work."""
     if not endpoint_id:
         return
+    last_error: Exception | None = None
+    payload = {
+        "endpoint_id": endpoint_id,
+        "hostname": hostname or "",
+        "role": role or DeviceRole.DESKTOP.value,
+        "has_d2l_bridge": has_d2l_bridge,
+        "has_gpu": has_gpu,
+    }
+    for base_url in resolve_hybrie_base_urls():
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                response = await client.post(f"{base_url}/v1/peers/register", json=payload)
+                response.raise_for_status()
+                return
+        except Exception as exc:  # pragma: no cover - best-effort side effect
+            last_error = exc
+    if last_error is not None:
+        logger.warning("Failed to forward peer registration to HybrIE: %s", last_error)
+
+
+async def _deactivate_superseded_desktop_peers(
+    *,
+    db: AsyncSession,
+    user_id: UUID,
+    current_peer_id: str,
+    hostname: str | None,
+    role: str,
+) -> None:
+    normalized_hostname = str(hostname or "").strip()
+    if role != DeviceRole.DESKTOP.value or not normalized_hostname:
+        return
+
+    stale_result = await db.execute(
+        select(Device).where(
+            Device.user_id == user_id,
+            Device.active.is_(True),
+            Device.role == DeviceRole.DESKTOP.value,
+            Device.hostname == normalized_hostname,
+            Device.peer_id != current_peer_id,
+        )
+    )
+    for stale_device in stale_result.scalars().all():
+        stale_device.active = False
+
+
+def _normalize_deep_link_path(path: str | None) -> str:
+    value = str(path or "").strip()
+    if not value:
+        return "/"
+    if not value.startswith("/"):
+        value = f"/{value}"
+    return value
+
+
+def _compute_profile_label(value: str) -> str:
+    return COMPUTE_PROFILE_LABELS.get(value, value.replace("_", " ").strip())
+
+
+def _normalize_peer_id(peer_id: str | None) -> str:
+    value = str(peer_id or "").strip()
+    if not value:
+        raise HTTPException(status_code=422, detail="peer_id is required")
+    return value
+
+
+def _device_capabilities(device: Device) -> dict[str, Any]:
+    value = device.capabilities_json
+    if isinstance(value, dict):
+        return value
+    return {}
+
+
+def _memory_gb_from_bytes(value: Any) -> float | None:
     try:
-        async with httpx.AsyncClient(timeout=5.0) as client:
-            await client.post(
-                f"{HYBRIE_INTERNAL_URL}/v1/peers/register",
-                json={
-                    "endpoint_id": endpoint_id,
-                    "hostname": hostname or "",
-                    "role": role or "desktop",
-                    "has_d2l_bridge": has_d2l_bridge,
-                    "has_gpu": has_gpu,
-                },
-            )
-    except Exception as exc:
-        logger.warning("Failed to forward peer registration to HybrIE: %s", exc)
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return None
+    if numeric <= 0:
+        return None
+    return round(numeric / (1024 ** 3), 1)
+
+
+def _build_peer_capabilities(device: Device) -> dict[str, Any]:
+    raw = _device_capabilities(device)
+    memory = raw.get("memory") if isinstance(raw.get("memory"), dict) else {}
+    gpu = raw.get("gpu") if isinstance(raw.get("gpu"), dict) else {}
+
+    total_memory_gb = (
+        _memory_gb_from_bytes(memory.get("totalBytes"))
+        or (float(device.total_memory_gb) if device.total_memory_gb is not None else None)
+        or 0.0
+    )
+    available_memory_gb = _memory_gb_from_bytes(memory.get("freeBytes")) or 0.0
+    gpu_total_vram_gb = _memory_gb_from_bytes(gpu.get("totalVramBytes")) or 0.0
+    gpu_available_vram_gb = _memory_gb_from_bytes(gpu.get("availableVramBytes")) or 0.0
+    gpu_reserved_vram_gb = _memory_gb_from_bytes(gpu.get("reservedVramBytes"))
+
+    return {
+        "hasGpu": bool(device.has_gpu),
+        "hasD2lBridge": bool(device.has_d2l_bridge),
+        "hasEmbeddedLlm": bool(device.has_embedded_llm),
+        "hasConditioning": False,
+        "totalMemoryGb": total_memory_gb,
+        "availableMemoryGb": available_memory_gb,
+        "gpuCount": int(gpu.get("count") or 0),
+        "gpuTotalVramGb": gpu_total_vram_gb,
+        "gpuAvailableVramGb": gpu_available_vram_gb,
+        "gpuReservedVramGb": gpu_reserved_vram_gb,
+        "unifiedMemory": bool(gpu.get("unifiedMemory")),
+        "cpuLogicalCores": int(((raw.get("cpu") or {}) if isinstance(raw.get("cpu"), dict) else {}).get("logicalCores") or 0),
+    }
+
+
+def _build_peer_payload(device: Device) -> dict[str, Any]:
+    last_seen = device.last_seen_at or device.registered_at
+    return {
+        "peerId": str(device.peer_id),
+        "hostname": device.hostname or "Unknown",
+        "role": _role_value(device.role),
+        "status": "online" if _is_online(last_seen) else "offline",
+        "capabilities": _build_peer_capabilities(device),
+        "adapterCount": 0,
+        "latencyMs": None,
+        "lastSeen": last_seen.isoformat() if last_seen else None,
+    }
+
+
+def _infer_compute_profile_for_device(device: Device) -> str:
+    if bool(device.has_gpu) and bool(device.has_d2l_bridge):
+        return PeerAdmissionComputeProfile.HYBRID_COMPUTE.value
+    if bool(device.has_d2l_bridge):
+        return PeerAdmissionComputeProfile.ADAPTER_GENERATION.value
+    return PeerAdmissionComputeProfile.OVERFLOW_INFERENCE.value
+
+
+async def _sync_workspace_admission_for_device(
+    *,
+    db: AsyncSession,
+    device: Device,
+    business_profile_id: UUID | None,
+    requested_by_user_id: UUID,
+) -> PeerAdmission | None:
+    if business_profile_id is None:
+        return None
+
+    result = await db.execute(
+        select(PeerAdmission).where(
+            PeerAdmission.business_profile_id == business_profile_id,
+            PeerAdmission.peer_id == device.peer_id,
+        )
+    )
+    admission = result.scalar_one_or_none()
+    now = datetime.utcnow()
+    if admission is None:
+        admission = PeerAdmission(
+            device_id=device.id,
+            business_profile_id=business_profile_id,
+            requested_by_user_id=requested_by_user_id,
+            approved_by_user_id=requested_by_user_id,
+            peer_id=device.peer_id,
+            peer_label=device.hostname or device.peer_id,
+            peer_role=_role_value(device.role),
+            compute_profile=_infer_compute_profile_for_device(device),
+            status=PeerAdmissionStatus.ADMITTED.value,
+            requested_at=now,
+            reviewed_at=now,
+        )
+        db.add(admission)
+        await db.flush()
+        return admission
+
+    admission.device_id = device.id
+    admission.peer_label = device.hostname or admission.peer_label or device.peer_id
+    admission.peer_role = _role_value(device.role)
+    admission.peer_id = device.peer_id
+    admission.compute_profile = admission.compute_profile or _infer_compute_profile_for_device(device)
+    admission.status = PeerAdmissionStatus.ADMITTED.value
+    admission.approved_by_user_id = requested_by_user_id
+    admission.reviewed_at = now
+    return admission
 
 
 class DeviceRegisterRequest(BaseModel):
     peer_id: str = Field(..., min_length=1, max_length=128)
-    hostname: Optional[str] = None
-    role: str = Field(default="desktop")
-    endpoint_id: Optional[str] = None
+    hostname: str | None = None
+    role: str = Field(default=DeviceRole.DESKTOP.value)
+    endpoint_id: str | None = None
+    business_profile_id: UUID | None = None
     has_gpu: bool = False
     has_d2l_bridge: bool = False
     has_embedded_llm: bool = False
-    total_memory_gb: Optional[float] = None
-    capabilities: Optional[dict[str, Any]] = None
+    total_memory_gb: float | None = None
+    capabilities: dict[str, Any] | None = None
 
 
 class DeviceResponse(BaseModel):
     id: str
     peer_id: str
-    hostname: Optional[str]
+    hostname: str | None
     role: str
     active: bool
     has_gpu: bool
     has_d2l_bridge: bool
     has_embedded_llm: bool
-    total_memory_gb: Optional[float]
-    last_seen_at: Optional[str]
+    total_memory_gb: float | None
+    last_seen_at: str | None
     registered_at: str
 
     class Config:
@@ -80,43 +326,59 @@ class DeviceResponse(BaseModel):
 
 
 class DeviceHeartbeatRequest(BaseModel):
-    has_gpu: Optional[bool] = None
-    has_d2l_bridge: Optional[bool] = None
-    has_embedded_llm: Optional[bool] = None
-    total_memory_gb: Optional[float] = None
+    has_gpu: bool | None = None
+    has_d2l_bridge: bool | None = None
+    has_embedded_llm: bool | None = None
+    total_memory_gb: float | None = None
 
 
-def _device_response(device: Device) -> DeviceResponse:
-    return DeviceResponse(
-        id=str(device.id),
-        peer_id=device.peer_id,
-        hostname=device.hostname,
-        role=device.role,
-        active=device.active,
-        has_gpu=device.has_gpu,
-        has_d2l_bridge=device.has_d2l_bridge,
-        has_embedded_llm=device.has_embedded_llm,
-        total_memory_gb=device.total_memory_gb,
-        last_seen_at=device.last_seen_at.isoformat() if device.last_seen_at else None,
-        registered_at=device.registered_at.isoformat() if device.registered_at else "",
+class PeerAdmissionRequest(BaseModel):
+    business_profile_id: UUID | None = None
+    peer_id: str = Field(..., min_length=1, max_length=128)
+    peer_label: str = Field(..., min_length=1, max_length=120)
+    peer_role: str = Field(default=DeviceRole.DESKTOP.value)
+    compute_profile: PeerAdmissionComputeProfile = Field(
+        default=PeerAdmissionComputeProfile.OVERFLOW_INFERENCE
     )
+    note: str | None = Field(default=None, max_length=500)
+    deep_link_path: str | None = None
+
+
+class PeerAdmissionResponse(BaseModel):
+    status: str
+    admission_id: str | None = None
+    notifications_created: int
+    peer_id: str
+    peer_label: str
+    compute_profile: str
+    deep_link_path: str
 
 
 @router.post("/register", response_model=DeviceResponse)
 async def register_device(
     body: DeviceRegisterRequest,
-    user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_async_session),
+    current_user: dict = Depends(deps.get_current_user),
+    db: AsyncSession = Depends(get_db),
 ):
-    result = await db.execute(
-        select(Device).where(Device.peer_id == body.peer_id)
-    )
-    existing = result.scalar_one_or_none()
+    user_id = _current_user_id(current_user)
+    role_value = _role_value(body.role)
+    if body.business_profile_id:
+        await authorize_business_profile_access_or_superadmin(
+            db=db,
+            business_profile_id=body.business_profile_id,
+            current_user=current_user,
+        )
+
+    existing_result = await db.execute(select(Device).where(Device.peer_id == body.peer_id))
+    existing = existing_result.scalar_one_or_none()
 
     if existing:
+        if str(existing.user_id) != str(user_id):
+            raise HTTPException(status_code=403, detail="Device belongs to another user")
         existing.hostname = body.hostname or existing.hostname
-        existing.role = body.role
+        existing.role = role_value
         existing.endpoint_id = body.endpoint_id or existing.endpoint_id
+        existing.business_profile_id = body.business_profile_id or existing.business_profile_id
         existing.has_gpu = body.has_gpu
         existing.has_d2l_bridge = body.has_d2l_bridge
         existing.has_embedded_llm = body.has_embedded_llm
@@ -124,25 +386,39 @@ async def register_device(
         existing.capabilities_json = body.capabilities
         existing.last_seen_at = datetime.utcnow()
         existing.active = True
+
+        await _deactivate_superseded_desktop_peers(
+            db=db,
+            user_id=user_id,
+            current_peer_id=existing.peer_id,
+            hostname=existing.hostname,
+            role=role_value,
+        )
+
+        await _sync_workspace_admission_for_device(
+            db=db,
+            device=existing,
+            business_profile_id=existing.business_profile_id,
+            requested_by_user_id=user_id,
+        )
         await db.commit()
         await db.refresh(existing)
 
-        # Forward to cloud HybrIE for peer discovery
         await _forward_peer_to_hybrie(
             endpoint_id=existing.endpoint_id or "",
             hostname=existing.hostname or "",
-            role=existing.role,
-            has_d2l_bridge=existing.has_d2l_bridge,
-            has_gpu=existing.has_gpu,
+            role=role_value,
+            has_d2l_bridge=bool(existing.has_d2l_bridge),
+            has_gpu=bool(existing.has_gpu),
         )
-
         return _device_response(existing)
 
     device = Device(
-        user_id=user.id,
+        user_id=user_id,
+        business_profile_id=body.business_profile_id,
         peer_id=body.peer_id,
         hostname=body.hostname,
-        role=body.role,
+        role=role_value,
         endpoint_id=body.endpoint_id,
         has_gpu=body.has_gpu,
         has_d2l_bridge=body.has_d2l_bridge,
@@ -153,41 +429,59 @@ async def register_device(
         active=True,
     )
     db.add(device)
+    await db.flush()
+
+    await _deactivate_superseded_desktop_peers(
+        db=db,
+        user_id=user_id,
+        current_peer_id=device.peer_id,
+        hostname=device.hostname,
+        role=role_value,
+    )
+
+    await _sync_workspace_admission_for_device(
+        db=db,
+        device=device,
+        business_profile_id=device.business_profile_id,
+        requested_by_user_id=user_id,
+    )
     await db.commit()
     await db.refresh(device)
 
-    # Forward to cloud HybrIE for peer discovery
     await _forward_peer_to_hybrie(
         endpoint_id=device.endpoint_id or "",
         hostname=device.hostname or "",
-        role=device.role,
-        has_d2l_bridge=device.has_d2l_bridge,
-        has_gpu=device.has_gpu,
+        role=role_value,
+        has_d2l_bridge=bool(device.has_d2l_bridge),
+        has_gpu=bool(device.has_gpu),
     )
-
     return _device_response(device)
 
 
 @router.get("", response_model=list[DeviceResponse])
 async def list_devices(
-    user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_async_session),
+    current_user: dict = Depends(deps.get_current_user),
+    db: AsyncSession = Depends(get_db),
 ):
+    user_id = _current_user_id(current_user)
     result = await db.execute(
-        select(Device).where(Device.user_id == user.id, Device.active.is_(True))
+        select(Device)
+        .where(Device.user_id == user_id, Device.active.is_(True))
+        .order_by(Device.registered_at.desc())
     )
-    return [_device_response(d) for d in result.scalars().all()]
+    return [_device_response(device) for device in result.scalars().all()]
 
 
 @router.post("/{peer_id}/heartbeat", response_model=DeviceResponse)
 async def device_heartbeat(
     peer_id: str,
     body: DeviceHeartbeatRequest,
-    user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_async_session),
+    current_user: dict = Depends(deps.get_current_user),
+    db: AsyncSession = Depends(get_db),
 ):
+    user_id = _current_user_id(current_user)
     result = await db.execute(
-        select(Device).where(Device.peer_id == peer_id, Device.user_id == user.id)
+        select(Device).where(Device.peer_id == peer_id, Device.user_id == user_id)
     )
     device = result.scalar_one_or_none()
     if not device:
@@ -202,78 +496,223 @@ async def device_heartbeat(
         device.has_embedded_llm = body.has_embedded_llm
     if body.total_memory_gb is not None:
         device.total_memory_gb = body.total_memory_gb
+
     await db.commit()
     await db.refresh(device)
 
-    # Forward heartbeat to cloud HybrIE to keep last_seen fresh
     await _forward_peer_to_hybrie(
         endpoint_id=device.endpoint_id or "",
         hostname=device.hostname or "",
-        role=device.role or "desktop",
-        has_d2l_bridge=device.has_d2l_bridge,
-        has_gpu=device.has_gpu,
+        role=_role_value(device.role),
+        has_d2l_bridge=bool(device.has_d2l_bridge),
+        has_gpu=bool(device.has_gpu),
     )
-
     return _device_response(device)
 
 
 @router.delete("/{peer_id}")
 async def deactivate_device(
     peer_id: str,
-    user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_async_session),
+    current_user: dict = Depends(deps.get_current_user),
+    db: AsyncSession = Depends(get_db),
 ):
+    user_id = _current_user_id(current_user)
     result = await db.execute(
-        select(Device).where(Device.peer_id == peer_id, Device.user_id == user.id)
+        select(Device).where(Device.peer_id == peer_id, Device.user_id == user_id)
     )
     device = result.scalar_one_or_none()
     if not device:
         raise HTTPException(status_code=404, detail="Device not found")
 
     device.active = False
+    admission_result = await db.execute(
+        select(PeerAdmission).where(
+            PeerAdmission.peer_id == peer_id,
+            PeerAdmission.status == PeerAdmissionStatus.ADMITTED.value,
+        )
+    )
+    for admission in admission_result.scalars().all():
+        admission.status = PeerAdmissionStatus.REVOKED.value
+        admission.reviewed_at = datetime.utcnow()
     await db.commit()
     return {"status": "deactivated", "peer_id": peer_id}
 
 
 @router.get("/hybrie/peers")
 async def list_hybrie_peers(
-    user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_async_session),
+    request: Request,
+    x_business_profile_id: str | None = Header(default=None, alias="X-Business-Profile-Id"),
+    current_user: dict = Depends(deps.get_current_user),
+    db: AsyncSession = Depends(get_db),
 ):
-    """Return peer topology for the current user's devices."""
-    stmt = (
-        select(Device)
-        .where(
-            Device.user_id == user["id"],
-            Device.active.is_(True),
-        )
-        .order_by(Device.registered_at.desc())
+    scope = await resolve_authorized_business_scope(
+        db=db,
+        current_user=current_user,
+        request=request,
+        x_business_profile_id=x_business_profile_id,
+        required=False,
+        context="device peer topology",
     )
-    result = await db.execute(stmt)
-    devices = result.scalars().all()
+    if scope is not None:
+        result = await db.execute(
+            select(Device)
+            .join(PeerAdmission, PeerAdmission.device_id == Device.id)
+            .where(
+                PeerAdmission.business_profile_id == scope.business_profile_id,
+                PeerAdmission.status == PeerAdmissionStatus.ADMITTED.value,
+                Device.active.is_(True),
+            )
+            .order_by(Device.registered_at.desc())
+        )
+        devices = result.scalars().all()
+    else:
+        user_id = _current_user_id(current_user)
+        result = await db.execute(
+            select(Device)
+            .where(Device.user_id == user_id, Device.active.is_(True))
+            .order_by(Device.registered_at.desc())
+        )
+        devices = result.scalars().all()
 
-    peers = []
-    for d in devices:
-        last_seen = d.last_seen_at or d.registered_at
-        age_seconds = (datetime.utcnow() - last_seen).total_seconds() if last_seen else 999
-        online = age_seconds < 120
-
-        peers.append({
-            "peerId": str(d.peer_id),
-            "hostname": d.hostname or "Unknown",
-            "role": d.role or "desktop",
-            "status": "online" if online else "offline",
-            "capabilities": {
-                "hasGpu": d.has_gpu,
-                "hasD2lBridge": d.has_d2l_bridge,
-                "hasEmbeddedLlm": d.has_embedded_llm,
-                "hasConditioning": False,
-                "totalMemoryGb": d.total_memory_gb or 0,
-                "availableMemoryGb": 0,
-            },
-            "adapterCount": 0,
-            "latencyMs": None,
-            "lastSeen": last_seen.isoformat() if last_seen else None,
-        })
+    peers = [_build_peer_payload(device) for device in devices]
 
     return {"peers": peers, "p2p_enabled": len(peers) > 0}
+
+
+@router.post("/admission-requests", response_model=PeerAdmissionResponse)
+async def request_peer_admission(
+    body: PeerAdmissionRequest,
+    current_user: dict = Depends(deps.get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    user_id = _current_user_id(current_user)
+    normalized_peer_id = _normalize_peer_id(body.peer_id)
+    normalized_label = body.peer_label.strip()
+    normalized_role = _role_value(body.peer_role)
+    deep_link_path = _normalize_deep_link_path(body.deep_link_path)
+    compute_profile = str(
+        body.compute_profile.value
+        if isinstance(body.compute_profile, PeerAdmissionComputeProfile)
+        else body.compute_profile or PeerAdmissionComputeProfile.OVERFLOW_INFERENCE.value
+    ).strip()
+    compute_profile_label = _compute_profile_label(compute_profile)
+    note = str(body.note or "").strip() or None
+
+    profile_name: str | None = None
+    profile_id: UUID | None = None
+    if body.business_profile_id:
+        profile = await authorize_business_profile_access_or_superadmin(
+            db=db,
+            business_profile_id=body.business_profile_id,
+            current_user=current_user,
+        )
+        profile_id = body.business_profile_id
+        profile_name = str(profile.name or "").strip() or None
+
+    device_result = await db.execute(select(Device).where(Device.peer_id == normalized_peer_id))
+    device = device_result.scalar_one_or_none()
+    admission: PeerAdmission | None = None
+    if profile_id is not None:
+        admission_result = await db.execute(
+            select(PeerAdmission).where(
+                PeerAdmission.business_profile_id == profile_id,
+                PeerAdmission.peer_id == normalized_peer_id,
+            )
+        )
+        admission = admission_result.scalar_one_or_none()
+        if admission is None:
+            admission = PeerAdmission(
+                id=uuid4(),
+                device_id=device.id if device else None,
+                business_profile_id=profile_id,
+                requested_by_user_id=user_id,
+                approved_by_user_id=None,
+                peer_id=normalized_peer_id,
+                peer_label=normalized_label,
+                peer_role=normalized_role,
+                compute_profile=compute_profile,
+                status=PeerAdmissionStatus.REQUESTED.value,
+                note=note,
+                deep_link_path=deep_link_path,
+                requested_at=datetime.utcnow(),
+            )
+            db.add(admission)
+        else:
+            admission.device_id = device.id if device else admission.device_id
+            admission.requested_by_user_id = user_id
+            admission.peer_label = normalized_label
+            admission.peer_role = normalized_role
+            admission.compute_profile = compute_profile
+            admission.note = note
+            admission.deep_link_path = deep_link_path
+            admission.requested_at = datetime.utcnow()
+            if admission.status != PeerAdmissionStatus.ADMITTED.value:
+                admission.status = PeerAdmissionStatus.REQUESTED.value
+                admission.approved_by_user_id = None
+                admission.reviewed_at = None
+        await db.commit()
+        await db.refresh(admission)
+
+    requester_label = (
+        _current_user_name(current_user)
+        or _current_user_email(current_user)
+        or "A teammate"
+    )
+    workspace_label = profile_name or "this workspace"
+    role_label = normalized_role.replace("_", " ").strip()
+    message = (
+        f"{requester_label} requested a {role_label} peer for {compute_profile_label} in {workspace_label}."
+    )
+    if note:
+        message = f"{message} Note: {note}"
+
+    notification_data = {
+        "target_type": "peer_admission_request",
+        "deep_link_path": deep_link_path,
+        "peer_admission_request": {
+            "requested_by_user_id": str(user_id),
+            "requested_by_label": requester_label,
+            "admission_id": str(admission.id) if admission else None,
+            "business_profile_id": str(body.business_profile_id) if body.business_profile_id else None,
+            "business_profile_name": profile_name,
+            "peer_id": normalized_peer_id,
+            "peer_label": normalized_label,
+            "peer_role": normalized_role,
+            "compute_profile": compute_profile,
+            "compute_profile_label": compute_profile_label,
+            "note": note,
+            "requested_at": datetime.utcnow().isoformat(),
+        },
+    }
+
+    if body.business_profile_id:
+        notifications = await notify_profile_members(
+            db=db,
+            business_profile_id=body.business_profile_id,
+            notification_type=NotificationType.PEER_ADMISSION_REQUESTED.value,
+            title="Peer admission requested",
+            message=message,
+            priority=NotificationPriority.HIGH.value,
+            data=notification_data,
+        )
+    else:
+        notification = await create_notification(
+            db=db,
+            user_id=user_id,
+            notification_type=NotificationType.PEER_ADMISSION_REQUESTED.value,
+            title="Peer admission requested",
+            message=message,
+            priority=NotificationPriority.HIGH.value,
+            data=notification_data,
+        )
+        notifications = [notification]
+
+    return PeerAdmissionResponse(
+        status="requested",
+        admission_id=str(admission.id) if admission else None,
+        notifications_created=len(notifications),
+        peer_id=normalized_peer_id,
+        peer_label=normalized_label,
+        compute_profile=compute_profile,
+        deep_link_path=deep_link_path,
+    )

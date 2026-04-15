@@ -38,6 +38,9 @@ def _create_policy_if_missing(
     check: SQL boolean expression evaluated for INSERT/UPDATE; pass ``None``
            to omit the ``WITH CHECK`` clause (e.g. for SELECT/DELETE policies).
     """
+    using_clause = ""
+    if command.upper() != "INSERT":
+        using_clause = f" USING ({using})"
     with_check_clause = f" WITH CHECK ({check})" if check is not None else ""
     op.execute(
         f"""
@@ -50,7 +53,7 @@ def _create_policy_if_missing(
                   AND tablename = '{table_name}'
                   AND policyname = '{policy_name}'
             ) THEN
-                EXECUTE 'CREATE POLICY {policy_name} ON {table_name} FOR {command} TO {role_name} USING ({using}){with_check_clause}';
+                EXECUTE 'CREATE POLICY {policy_name} ON {table_name} FOR {command} TO {role_name}{using_clause}{with_check_clause}';
             END IF;
         END
         $$;

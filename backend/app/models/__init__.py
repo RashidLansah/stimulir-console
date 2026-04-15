@@ -50,8 +50,14 @@ from app.models.finance_oauth import (
 )
 from app.models.communication import CommunicationChannelState, CommunicationOAuthState, CommunicationRouteLink
 from app.models.business_contact import BusinessContact, BusinessContactIdentity
+from app.models.device import Device, DeviceRole
 from app.models.tool_connections import AccountingToolConnection, MailToolConnection
 from app.models.notification import Notification, NotificationPriority, NotificationType
+from app.models.peer_admission import (
+    PeerAdmission,
+    PeerAdmissionComputeProfile,
+    PeerAdmissionStatus,
+)
 from app.models.notification_delivery import (
     NotificationChannel,
     NotificationDeliveryAttempt,

@@ -4,7 +4,7 @@ const { randomUUID } = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { spawn } = require('child_process');
+const { execFile, spawn } = require('child_process');
 
 const STIMULIR_HOME_DIR_NAME = '.stimulir';
 const STIMULIR_HOME_SUBDIRS = ['config', 'runtime', 'voice', 'skills', 'plugins', 'logs', 'memory', 'bin', 'hybrie'];
@@ -14,10 +14,13 @@ const VOICE_RUNTIME_STATE_VERSION = 1;
 const VOICE_TRANSCRIBE_TIMEOUT_MS = 90_000;
 const VOICE_TRANSCRIBE_MODEL = process.env.STIMULIR_VOICE_MODEL || 'tiny.en';
 const HYBRIE_RUNTIME_STATE_FILE = 'state.json';
-const HYBRIE_RUNTIME_STATE_VERSION = 1;
+const HYBRIE_RUNTIME_STATE_VERSION = 2;
 const HYBRIE_SERVER_PORT = 9090;
 const HYBRIE_INFERENCE_API_BIND = '127.0.0.1:8001';
 const HYBRIE_HEALTH_TIMEOUT_MS = 15_000;
+const HYBRIE_NODE_ID_TIMEOUT_MS = 15_000;
+const HYBRIE_NODE_ID_POLL_MS = 500;
+const HYBRIE_CAPACITY_CACHE_MS = 30_000;
 const LOCAL_RUNTIME_PREFS_FILE = 'local-runtime.json';
 const LOCAL_PERMISSIONS_FILE = 'permissions.json';
 const LOCAL_DEV_EVENT_CHANNEL = 'desktop:local-dev-worker-event';
@@ -63,6 +66,8 @@ let stimulirHomeReadyPromise = null;
 let voiceRuntimeMigrationPromise = null;
 let voiceAgentProcess = null;
 let hybrieServerProcess = null;
+let hybrieCapacityProfileCache = { value: null, expiresAt: 0 };
+let hybrieCapacityProfilePromise = null;
 const localDevSessions = new Map();
 const localDevActions = new Map();
 const managedAuthWindows = new Map();
@@ -1532,6 +1537,7 @@ async function readHybrieRuntimeState() {
     lastError: null,
     endpointId: null,
     hostname: null,
+    desiredEnabled: null,
   };
 
   try {
@@ -1548,6 +1554,7 @@ async function readHybrieRuntimeState() {
       lastError: typeof parsed.lastError === 'string' ? parsed.lastError : null,
       endpointId: typeof parsed.endpointId === 'string' ? parsed.endpointId : null,
       hostname: typeof parsed.hostname === 'string' ? parsed.hostname : null,
+      desiredEnabled: typeof parsed.desiredEnabled === 'boolean' ? parsed.desiredEnabled : null,
     };
   } catch (_error) {
     return defaults;
@@ -1564,6 +1571,7 @@ async function writeHybrieRuntimeState(nextState) {
     lastError: nextState.lastError || null,
     endpointId: nextState.endpointId || null,
     hostname: nextState.hostname || null,
+    desiredEnabled: typeof nextState.desiredEnabled === 'boolean' ? nextState.desiredEnabled : null,
   };
   await fs.promises.mkdir(getHybrieRuntimeRoot(), { recursive: true });
   await fs.promises.mkdir(path.dirname(getHybrieRuntimeStatePath()), { recursive: true });
@@ -1581,14 +1589,283 @@ function readHybrieManifestVersion() {
   }
 }
 
-function buildHybrieRuntimeStatus(state) {
+function readDesiredHybrieVersion() {
+  const installerPath = resolveHybrieInstallerPath();
+  if (!installerPath) {
+    return null;
+  }
+
+  try {
+    const raw = fs.readFileSync(installerPath, 'utf8');
+    const match = raw.match(/HYBRIE_VERSION="\$\{HYBRIE_VERSION:-([^"}]+)\}"/);
+    return match?.[1]?.trim() || null;
+  } catch (_error) {
+    return null;
+  }
+}
+
+function runExecFile(command, args = [], options = {}) {
+  return new Promise((resolve, reject) => {
+    execFile(
+      command,
+      args,
+      {
+        timeout: options.timeout || 5_000,
+        maxBuffer: options.maxBuffer || 4 * 1024 * 1024,
+        windowsHide: true,
+      },
+      (error, stdout, stderr) => {
+        if (error) {
+          error.stdout = stdout;
+          error.stderr = stderr;
+          reject(error);
+          return;
+        }
+        resolve({
+          stdout: String(stdout || ''),
+          stderr: String(stderr || ''),
+        });
+      }
+    );
+  });
+}
+
+function parseJsonOrNull(raw) {
+  try {
+    return JSON.parse(String(raw || ''));
+  } catch (_error) {
+    return null;
+  }
+}
+
+function safeInteger(value) {
+  const numeric = Number(value);
+  if (!Number.isFinite(numeric) || numeric <= 0) {
+    return 0;
+  }
+  return Math.round(numeric);
+}
+
+function maybeInteger(value) {
+  const numeric = Number(value);
+  if (!Number.isFinite(numeric) || numeric < 0) {
+    return null;
+  }
+  return Math.round(numeric);
+}
+
+function parseMacGpuEntries(raw) {
+  const parsed = parseJsonOrNull(raw) || {};
+  const entries = Array.isArray(parsed.SPDisplaysDataType) ? parsed.SPDisplaysDataType : [];
+  return entries
+    .map((entry, index) => {
+      if (!entry || typeof entry !== 'object') return null;
+      const modelName = String(
+        entry.sppci_model || entry._name || entry.spdisplays_device || `GPU ${index + 1}`
+      ).trim();
+      if (!modelName) return null;
+      const vendor = String(entry.spdisplays_vendor || '').trim() || null;
+      const coreCount = maybeInteger(entry.sppci_cores);
+      return {
+        index,
+        name: modelName,
+        vendor,
+        coreCount,
+      };
+    })
+    .filter(Boolean);
+}
+
+function parseIogpuWiredLimitMb(raw) {
+  const match = String(raw || '').match(/iogpu\.wired_limit_mb:\s*(\d+)/i);
+  return match ? safeInteger(match[1]) : 0;
+}
+
+function parseNvidiaSmiRows(raw, hasReservedColumn) {
+  return String(raw || '')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line, index) => {
+      const parts = line.split(',').map((value) => value.trim());
+      if (parts.length < 3) return null;
+      const totalMiB = safeInteger(parts[1]);
+      const freeMiB = safeInteger(parts[2]);
+      const reservedMiB = hasReservedColumn ? maybeInteger(parts[3]) : null;
+      return {
+        index,
+        name: parts[0] || `GPU ${index + 1}`,
+        vendor: 'NVIDIA',
+        coreCount: null,
+        totalVramBytes: totalMiB * 1024 * 1024,
+        availableVramBytes: freeMiB * 1024 * 1024,
+        reservedVramBytes: reservedMiB != null ? reservedMiB * 1024 * 1024 : null,
+        unifiedMemory: false,
+      };
+    })
+    .filter(Boolean);
+}
+
+async function collectDesktopCapacityProfile() {
+  const hostname = os.hostname();
+  const totalMemoryBytes = safeInteger(os.totalmem());
+  const freeMemoryBytes = safeInteger(os.freemem());
+  const cpuInfo = Array.isArray(os.cpus()) ? os.cpus() : [];
+  const logicalCores = cpuInfo.length;
+  const cpuModel = logicalCores > 0 ? String(cpuInfo[0]?.model || '').trim() || null : null;
+
+  let gpuDevices = [];
+  let gpuReservedVramBytes = null;
+  let gpuTotalVramBytes = 0;
+  let gpuAvailableVramBytes = 0;
+  let unifiedMemory = false;
+  let memoryReserveBytes = null;
+
+  if (process.platform === 'darwin') {
+    const [displaysResult, wiredLimitResult] = await Promise.all([
+      runExecFile('/usr/sbin/system_profiler', ['SPDisplaysDataType', '-json'], { timeout: 15_000 }).catch(() => ({ stdout: '' })),
+      runExecFile('/usr/sbin/sysctl', ['iogpu.wired_limit_mb'], { timeout: 3_000 }).catch(() => ({ stdout: '' })),
+    ]);
+
+    const displayEntries = parseMacGpuEntries(displaysResult.stdout);
+    const wiredLimitMb = parseIogpuWiredLimitMb(wiredLimitResult.stdout);
+    memoryReserveBytes = wiredLimitMb > 0
+      ? null
+      : Math.round(totalMemoryBytes * 0.25);
+    gpuTotalVramBytes = wiredLimitMb > 0
+      ? wiredLimitMb * 1024 * 1024
+      : Math.max(0, totalMemoryBytes - (memoryReserveBytes || 0));
+    gpuAvailableVramBytes = Math.min(freeMemoryBytes, gpuTotalVramBytes);
+    gpuReservedVramBytes = memoryReserveBytes;
+    unifiedMemory = true;
+
+    const baseDevices = displayEntries.length > 0
+      ? displayEntries
+      : [{ index: 0, name: 'Apple GPU', vendor: 'Apple', coreCount: null }];
+
+    gpuDevices = baseDevices.map((device, index) => ({
+      index,
+      name: device.name,
+      vendor: device.vendor,
+      coreCount: device.coreCount,
+      totalVramBytes: gpuTotalVramBytes,
+      availableVramBytes: gpuAvailableVramBytes,
+      reservedVramBytes: gpuReservedVramBytes,
+      unifiedMemory: true,
+    }));
+  } else {
+    let nvidiaResult = null;
+    let hasReservedColumn = true;
+    try {
+      nvidiaResult = await runExecFile(
+        'nvidia-smi',
+        ['--query-gpu=name,memory.total,memory.free,memory.reserved', '--format=csv,noheader,nounits'],
+        { timeout: 5_000 }
+      );
+    } catch (_error) {
+      try {
+        nvidiaResult = await runExecFile(
+          'nvidia-smi',
+          ['--query-gpu=name,memory.total,memory.free', '--format=csv,noheader,nounits'],
+          { timeout: 5_000 }
+        );
+        hasReservedColumn = false;
+      } catch (_fallbackError) {
+        nvidiaResult = null;
+      }
+    }
+
+    gpuDevices = nvidiaResult
+      ? parseNvidiaSmiRows(nvidiaResult.stdout, hasReservedColumn)
+      : [];
+    gpuTotalVramBytes = gpuDevices.reduce((sum, device) => sum + safeInteger(device.totalVramBytes), 0);
+    gpuAvailableVramBytes = gpuDevices.reduce((sum, device) => sum + safeInteger(device.availableVramBytes), 0);
+    const reservedValues = gpuDevices
+      .map((device) => maybeInteger(device.reservedVramBytes))
+      .filter((value) => value != null);
+    gpuReservedVramBytes = reservedValues.length > 0
+      ? reservedValues.reduce((sum, value) => sum + value, 0)
+      : null;
+  }
+
+  return {
+    collectedAt: new Date().toISOString(),
+    host: {
+      hostname,
+      platform: process.platform,
+      arch: process.arch,
+    },
+    cpu: {
+      model: cpuModel,
+      logicalCores,
+      loadAvg1m: Number(os.loadavg()[0] || 0),
+      loadAvg5m: Number(os.loadavg()[1] || 0),
+      loadAvg15m: Number(os.loadavg()[2] || 0),
+    },
+    memory: {
+      totalBytes: totalMemoryBytes,
+      freeBytes: freeMemoryBytes,
+      usedBytes: Math.max(0, totalMemoryBytes - freeMemoryBytes),
+      reserveBytes: memoryReserveBytes,
+    },
+    gpu: {
+      count: gpuDevices.length,
+      totalVramBytes: gpuTotalVramBytes,
+      availableVramBytes: gpuAvailableVramBytes,
+      reservedVramBytes: gpuReservedVramBytes,
+      unifiedMemory,
+      devices: gpuDevices,
+    },
+  };
+}
+
+async function getCachedDesktopCapacityProfile(options = {}) {
+  const forceRefresh = options.forceRefresh === true;
+  const now = Date.now();
+  if (!forceRefresh && hybrieCapacityProfileCache.value && hybrieCapacityProfileCache.expiresAt > now) {
+    return hybrieCapacityProfileCache.value;
+  }
+  if (!forceRefresh && hybrieCapacityProfilePromise) {
+    return hybrieCapacityProfilePromise;
+  }
+
+  hybrieCapacityProfilePromise = collectDesktopCapacityProfile()
+    .then((profile) => {
+      hybrieCapacityProfileCache = {
+        value: profile,
+        expiresAt: Date.now() + HYBRIE_CAPACITY_CACHE_MS,
+      };
+      return profile;
+    })
+    .catch((error) => {
+      console.warn('[hybrie] Failed to collect desktop capacity profile:', error?.message || error);
+      return hybrieCapacityProfileCache.value || null;
+    })
+    .finally(() => {
+      hybrieCapacityProfilePromise = null;
+    });
+
+  return hybrieCapacityProfilePromise;
+}
+
+function buildHybrieRuntimeStatus(state, overrides = {}) {
   const installerPath = resolveHybrieInstallerPath();
   const supported = process.platform === 'darwin' || process.platform === 'linux';
   const approved = Boolean(state.approvedAt);
   const binaryExists = fs.existsSync(getHybrieBinaryPath());
   const configExists = fs.existsSync(getHybrieConfigPath());
-  const installed = Boolean(state.installedAt) && binaryExists && configExists;
-  const running = Boolean(hybrieServerProcess && !hybrieServerProcess.killed);
+  const version = readHybrieManifestVersion();
+  const requiredVersion = readDesiredHybrieVersion();
+  const needsUpdate = Boolean(requiredVersion) && version !== requiredVersion;
+  const installed = Boolean(state.installedAt) && binaryExists && configExists && !needsUpdate;
+  const running = typeof overrides.running === 'boolean'
+    ? overrides.running
+    : Boolean(hybrieServerProcess && !hybrieServerProcess.killed);
+  const desiredEnabled = typeof overrides.desiredEnabled === 'boolean'
+    ? overrides.desiredEnabled
+    : typeof state.desiredEnabled === 'boolean'
+      ? state.desiredEnabled
+      : running;
 
   let installState = 'approval_required';
   if (!supported) {
@@ -1608,14 +1885,84 @@ function buildHybrieRuntimeStatus(state) {
     installState,
     installPath: installerPath,
     runtimePath: getHybrieRuntimeRoot(),
-    irohConnected: false,
-    endpointId: state.endpointId || null,
-    version: readHybrieManifestVersion(),
+    desiredEnabled,
+    irohConnected: Boolean(overrides.irohConnected),
+    endpointId: overrides.endpointId || state.endpointId || null,
+    hostname: overrides.hostname || state.hostname || os.hostname(),
+    version,
+    requiredVersion,
+    needsUpdate,
     approvedAt: state.approvedAt || null,
     installedAt: state.installedAt || null,
     lastError: state.lastError || null,
     error: null,
+    capacityProfile: overrides.capacityProfile || null,
   };
+}
+
+async function isHybrieHealthy(timeoutMs = 1_500) {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(getHybrieHealthUrl(), {
+      method: 'GET',
+      headers: { accept: 'application/json' },
+      signal: controller.signal,
+    });
+    return response.ok;
+  } catch (_error) {
+    return false;
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+async function getHybrieRuntimeStatus() {
+  let state = await readHybrieRuntimeState();
+  const capacityProfile = await getCachedDesktopCapacityProfile().catch(() => null);
+  const baseStatus = buildHybrieRuntimeStatus(state, {
+    hostname: capacityProfile?.host?.hostname || state.hostname || os.hostname(),
+    capacityProfile,
+  });
+
+  if (!baseStatus.supported || !baseStatus.installed) {
+    return baseStatus;
+  }
+
+  const healthy = await isHybrieHealthy();
+  let endpointId = state.endpointId || null;
+  let irohConnected = false;
+
+  if (healthy) {
+    try {
+      const payload = await fetchHybrieNodeIdPayload(1_500);
+      const liveEndpointId = typeof payload?.node_id === 'string' ? payload.node_id.trim() : '';
+      if (liveEndpointId) {
+        endpointId = liveEndpointId;
+        irohConnected = true;
+        const nextHostname = capacityProfile?.host?.hostname || state.hostname || os.hostname();
+        if (state.endpointId !== liveEndpointId || state.hostname !== nextHostname) {
+          state = await writeHybrieRuntimeState({
+            ...state,
+            endpointId: liveEndpointId,
+            hostname: nextHostname,
+            lastError: null,
+          });
+        }
+      }
+    } catch (_error) {
+      // Keep the persisted endpoint when the local sidecar is healthy but
+      // the node-id endpoint is still warming up.
+    }
+  }
+
+  return buildHybrieRuntimeStatus(state, {
+    running: healthy || baseStatus.running,
+    endpointId,
+    irohConnected,
+    hostname: capacityProfile?.host?.hostname || state.hostname || os.hostname(),
+    capacityProfile,
+  });
 }
 
 async function runHybrieInstaller(installerPath) {
@@ -1651,6 +1998,61 @@ async function runHybrieInstaller(installerPath) {
 
 function getHybrieHealthUrl() {
   return `http://${HYBRIE_INFERENCE_API_BIND}/v1/health`;
+}
+
+async function fetchHybrieNodeIdPayload(timeoutMs = 2_000) {
+  const http = require('http');
+
+  return await new Promise((resolve, reject) => {
+    const request = http.get(`http://${HYBRIE_INFERENCE_API_BIND}/v1/node-id`, (res) => {
+      let data = '';
+      res.on('data', (chunk) => {
+        data += chunk;
+      });
+      res.on('end', () => {
+        try {
+          resolve(JSON.parse(data));
+        } catch (error) {
+          reject(error);
+        }
+      });
+    });
+    request.setTimeout(timeoutMs, () => {
+      request.destroy(new Error(`Timed out fetching HybrIE node id after ${timeoutMs}ms`));
+    });
+    request.on('error', reject);
+  });
+}
+
+async function waitForHybrieEndpointId(timeoutMs = HYBRIE_NODE_ID_TIMEOUT_MS) {
+  const start = Date.now();
+  let lastPayload = null;
+  let lastError = null;
+
+  while (Date.now() - start < timeoutMs) {
+    try {
+      const payload = await fetchHybrieNodeIdPayload();
+      lastPayload = payload;
+      const endpointId = typeof payload?.node_id === 'string' ? payload.node_id.trim() : '';
+      if (endpointId) {
+        return { endpointId, payload };
+      }
+    } catch (error) {
+      lastError = error;
+    }
+
+    await sleep(HYBRIE_NODE_ID_POLL_MS);
+  }
+
+  if (lastError instanceof Error) {
+    console.warn(`[hybrie] Timed out waiting for endpoint ID: ${lastError.message}`);
+  } else if (lastPayload) {
+    console.warn('[hybrie] Timed out waiting for endpoint ID:', JSON.stringify(lastPayload));
+  } else {
+    console.warn('[hybrie] Timed out waiting for endpoint ID with no payload');
+  }
+
+  return { endpointId: null, payload: lastPayload };
 }
 
 async function waitForHybrieHealthy(timeoutMs = HYBRIE_HEALTH_TIMEOUT_MS) {
@@ -1705,6 +2107,7 @@ async function startHybrieServer() {
     env: {
       ...process.env,
       HYBRIE_LOG: process.env.HYBRIE_LOG || 'info',
+      HYBRIE_REQUIRE_BUCKET_MOUNT: '0',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -1754,25 +2157,17 @@ function stopHybrieServer() {
 
 async function registerHybrieDevice() {
   try {
-    // Get endpoint ID from local hybrie-server
-    const http = require('http');
-    const nodeIdResp = await new Promise((resolve, reject) => {
-      http.get(`http://${HYBRIE_INFERENCE_API_BIND}/v1/node-id`, (res) => {
-        let data = '';
-        res.on('data', chunk => data += chunk);
-        res.on('end', () => {
-          try { resolve(JSON.parse(data)); } catch (e) { reject(e); }
-        });
-      }).on('error', reject);
-    });
+    const { endpointId, payload } = await waitForHybrieEndpointId();
 
-    if (!nodeIdResp || !nodeIdResp.node_id) {
-      console.log('[hybrie] No endpoint ID available, skipping registration');
+    if (!endpointId) {
+      const state = await readHybrieRuntimeState();
+      state.endpointId = null;
+      await writeHybrieRuntimeState(state);
+      console.log('[hybrie] No endpoint ID available, skipping registration', payload || null);
       return null;
     }
 
     const os = require('os');
-    const endpointId = nodeIdResp.node_id;
 
     console.log(`[hybrie] Got endpoint ID: ${endpointId}`);
 
@@ -1798,6 +2193,9 @@ async function ensureHybrieRuntimeDependenciesReady() {
     return status;
   }
   if (status.installed) {
+    if (state.desiredEnabled === false) {
+      return await getHybrieRuntimeStatus();
+    }
     await startHybrieServer();
     state = await readHybrieRuntimeState();
     return buildHybrieRuntimeStatus(state);
@@ -1812,6 +2210,7 @@ async function ensureHybrieRuntimeDependenciesReady() {
   }
 
   try {
+    stopHybrieServer();
     await runHybrieInstaller(status.installPath);
     state = await writeHybrieRuntimeState({
       ...state,
@@ -2778,8 +3177,7 @@ ipcMain.handle('desktop:prepare-voice-dependencies', async () => {
 
 ipcMain.handle('desktop:hybrie-status', async () => {
   try {
-    const state = await readHybrieRuntimeState();
-    return buildHybrieRuntimeStatus(state);
+    return await getHybrieRuntimeStatus();
   } catch (error) {
     return {
       supported: false,
@@ -2790,9 +3188,13 @@ ipcMain.handle('desktop:hybrie-status', async () => {
       installState: 'unsupported',
       installPath: null,
       runtimePath: '',
+      desiredEnabled: false,
       irohConnected: false,
       endpointId: null,
+      hostname: null,
       version: null,
+      requiredVersion: readDesiredHybrieVersion(),
+      needsUpdate: false,
       approvedAt: null,
       installedAt: null,
       lastError: null,
@@ -2821,9 +3223,13 @@ ipcMain.handle('desktop:hybrie-approve-install', async () => {
       installState: 'approval_required',
       installPath: null,
       runtimePath: '',
+      desiredEnabled: false,
       irohConnected: false,
       endpointId: null,
+      hostname: null,
       version: null,
+      requiredVersion: readDesiredHybrieVersion(),
+      needsUpdate: false,
       approvedAt: null,
       installedAt: null,
       lastError: null,
@@ -2845,9 +3251,13 @@ ipcMain.handle('desktop:hybrie-prepare', async () => {
       installState: 'install_failed',
       installPath: null,
       runtimePath: '',
+      desiredEnabled: false,
       irohConnected: false,
       endpointId: null,
+      hostname: null,
       version: null,
+      requiredVersion: readDesiredHybrieVersion(),
+      needsUpdate: false,
       approvedAt: null,
       installedAt: null,
       lastError: null,
@@ -2858,14 +3268,23 @@ ipcMain.handle('desktop:hybrie-prepare', async () => {
 
 ipcMain.handle('desktop:hybrie-start', async () => {
   try {
-    const state = await readHybrieRuntimeState();
-    const status = buildHybrieRuntimeStatus(state);
+    let state = await readHybrieRuntimeState();
+    state = await writeHybrieRuntimeState({
+      ...state,
+      desiredEnabled: true,
+      lastError: null,
+    });
+    let status = await getHybrieRuntimeStatus();
+    if (!status.installed && status.approved) {
+      status = await ensureHybrieRuntimeDependenciesReady();
+    }
     if (!status.installed) {
       return { ...status, error: 'HybrIE runtime is not installed yet.' };
     }
-    await startHybrieServer();
-    const updatedState = await readHybrieRuntimeState();
-    return buildHybrieRuntimeStatus(updatedState);
+    if (!status.running) {
+      await startHybrieServer();
+    }
+    return await getHybrieRuntimeStatus();
   } catch (error) {
     const state = await readHybrieRuntimeState().catch(() => ({}));
     return {
@@ -2879,7 +3298,17 @@ ipcMain.handle('desktop:hybrie-stop', async () => {
   try {
     stopHybrieServer();
     const state = await readHybrieRuntimeState();
-    return buildHybrieRuntimeStatus(state);
+    const nextState = await writeHybrieRuntimeState({
+      ...state,
+      desiredEnabled: false,
+      endpointId: null,
+      lastError: null,
+    });
+    return buildHybrieRuntimeStatus(nextState, {
+      running: false,
+      endpointId: null,
+      irohConnected: false,
+    });
   } catch (error) {
     return {
       supported: true,
@@ -2890,8 +3319,10 @@ ipcMain.handle('desktop:hybrie-stop', async () => {
       installState: 'ready',
       installPath: null,
       runtimePath: '',
+      desiredEnabled: false,
       irohConnected: false,
       endpointId: null,
+      hostname: null,
       version: null,
       approvedAt: null,
       installedAt: null,

@@ -16,22 +16,68 @@ export type HybrieInstallState =
   | 'install_failed'
   | 'unsupported'
 
+export interface DesktopCapacityGpuDevice {
+  index: number
+  name: string
+  vendor: string | null
+  coreCount: number | null
+  totalVramBytes: number
+  availableVramBytes: number
+  reservedVramBytes: number | null
+  unifiedMemory: boolean
+}
+
+export interface DesktopCapacityProfile {
+  collectedAt: string
+  host: {
+    hostname: string
+    platform: string
+    arch: string
+  }
+  cpu: {
+    model: string | null
+    logicalCores: number
+    loadAvg1m: number
+    loadAvg5m: number
+    loadAvg15m: number
+  }
+  memory: {
+    totalBytes: number
+    freeBytes: number
+    usedBytes: number
+    reserveBytes: number | null
+  }
+  gpu: {
+    count: number
+    totalVramBytes: number
+    availableVramBytes: number
+    reservedVramBytes: number | null
+    unifiedMemory: boolean
+    devices: DesktopCapacityGpuDevice[]
+  }
+}
+
 export interface HybrieRuntimeStatus {
   supported: boolean
   approved: boolean
   installed: boolean
   running: boolean
+  desiredEnabled: boolean
   installerAvailable: boolean
   installState: HybrieInstallState
   installPath: string | null
   runtimePath: string
   irohConnected: boolean
   endpointId: string | null
+  hostname: string | null
   version: string | null
+  requiredVersion: string | null
+  needsUpdate: boolean
   approvedAt: string | null
   installedAt: string | null
   lastError: string | null
   error: string | null
+  capacityProfile: DesktopCapacityProfile | null
 }
 
 export interface HybrieRuntimeHealth {
@@ -62,17 +108,22 @@ function unsupportedStatus(): HybrieRuntimeStatus {
     approved: false,
     installed: false,
     running: false,
+    desiredEnabled: false,
     installerAvailable: false,
     installState: 'unsupported',
     installPath: null,
     runtimePath: '',
     irohConnected: false,
     endpointId: null,
+    hostname: null,
     version: null,
+    requiredVersion: null,
+    needsUpdate: false,
     approvedAt: null,
     installedAt: null,
     lastError: null,
     error: null,
+    capacityProfile: null,
   }
 }
 

@@ -59,17 +59,34 @@ if is_sqlite:
     from sqlalchemy.pool import StaticPool
     engine_kwargs["poolclass"] = StaticPool
 else:
-    # Supabase uses PgBouncer in transaction mode — use NullPool to avoid
-    # connection-state conflicts. AsyncAdaptedQueuePool can trigger
-    # "QueuePool cannot be used with asyncio engine" on some SQLAlchemy versions.
+    # Connection pooling for Postgres / Supabase.
+    #
+    # We talk to the Supabase **direct** host (`db.<ref>.supabase.co:5432`)
+    # via the IPv4 add-on, not through the shared PgBouncer pooler. So the
+    # normal AsyncAdaptedQueuePool is the right default — each pooled
+    # connection is a real PG backend that stays warm across queries,
+    # collapsing TCP+TLS+asyncpg handshake overhead to (near) zero on the
+    # hot path.
+    #
+    # statement_cache_size=0 and idle_in_transaction_session_timeout (below)
+    # are kept for belt-and-braces safety if someone points DATABASE_URL
+    # back at the transaction-mode pooler for a specific env.
+    #
+    # Escape hatch: DB_USE_NULL_POOL=true forces NullPool (opens a fresh
+    # connection per query). Use this only for one-off migrations or when
+    # debugging connection-state leaks.
     use_null_pool = bool(getattr(settings, "DB_USE_NULL_POOL", False))
-    if use_null_pool or "pooler.supabase" in database_url:
+    if use_null_pool:
         engine_kwargs["poolclass"] = NullPool
     else:
-        engine_kwargs["poolclass"] = AsyncAdaptedQueuePool if settings.ENVIRONMENT != "development" else None
+        engine_kwargs["poolclass"] = AsyncAdaptedQueuePool
         engine_kwargs["pool_size"] = pool_size
         engine_kwargs["max_overflow"] = max_overflow
         engine_kwargs["pool_timeout"] = settings.DB_POOL_TIMEOUT
+        # pool_pre_ping issues a SELECT 1 on every acquire — a full RTT of
+        # pure overhead per query. Disabled by default; pool_recycle and
+        # asyncpg's own dead-connection detection handle stale conns. Flip
+        # DB_POOL_PRE_PING=true only if you hit mid-tx "connection closed".
         engine_kwargs["pool_pre_ping"] = settings.DB_POOL_PRE_PING
         engine_kwargs["pool_recycle"] = settings.DB_POOL_RECYCLE_SECONDS
         engine_kwargs["pool_use_lifo"] = True
