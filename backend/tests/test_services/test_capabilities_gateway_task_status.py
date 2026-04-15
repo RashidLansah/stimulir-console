@@ -437,6 +437,7 @@ def test_result_has_pending_cards_treats_awaiting_external_as_pending():
 def test_normalize_capability_key_handles_growth_aliases():
     assert cg.normalize_capability_key("list signals") == "list_growth_signals"
     assert cg.normalize_capability_key("search-signals") == "search_growth_signals"
+    assert cg.normalize_capability_key("create lead") == "create_growth_lead"
     assert cg.normalize_capability_key("qualify_signal") == "qualify_growth_signal"
     assert cg.normalize_capability_key("dispatch growth radar") == "run_growth_radar"
     assert cg.normalize_capability_key("search growth radar") == "run_growth_radar_search"
@@ -529,6 +530,48 @@ async def test_handle_update_growth_lead_scopes_current_user(monkeypatch):
     update_mock.assert_awaited_once()
     kwargs = update_mock.await_args.kwargs
     assert kwargs["lead_id"] == lead.id
+    assert kwargs["db"] is db
+    assert kwargs["current_user"]["business_profile_id"] == str(lead.business_profile_id)
+    assert kwargs["current_user"]["email"] == current_user["email"]
+
+
+@pytest.mark.asyncio
+async def test_handle_create_growth_lead_scopes_current_user(monkeypatch):
+    lead = _make_growth_lead()
+    db = AsyncMock()
+    current_user = {"id": str(uuid4()), "email": "ops@example.com"}
+    authorized_scope = SimpleNamespace(business_profile_id=lead.business_profile_id)
+
+    create_mock = AsyncMock(
+        return_value=_ModelDumpResponse(
+            {
+                "id": str(lead.id),
+                "name": lead.name,
+                "company_name": lead.company_name,
+                "stage": lead.stage,
+            }
+        )
+    )
+    monkeypatch.setattr(cg.growth_api, "create_lead", create_mock)
+    monkeypatch.setattr(cg, "_get_growth_lead_in_scope", AsyncMock(return_value=lead))
+
+    result = await cg._handle_create_growth_lead(
+        db=db,
+        args={
+            "lead": {
+                "name": lead.name,
+                "company_name": lead.company_name,
+                "title": lead.job_title,
+            }
+        },
+        current_user=current_user,
+        authorized_scope=authorized_scope,
+    )
+
+    assert result["success"] is True
+    assert result["cards"][0]["type"] == "growth_lead_summary"
+    create_mock.assert_awaited_once()
+    kwargs = create_mock.await_args.kwargs
     assert kwargs["db"] is db
     assert kwargs["current_user"]["business_profile_id"] == str(lead.business_profile_id)
     assert kwargs["current_user"]["email"] == current_user["email"]

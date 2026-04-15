@@ -1073,6 +1073,43 @@ CAPABILITY_REGISTRY: dict[str, CapabilityDefinition] = {
         input_schema=_object_schema({"signalId": {"type": "string"}}, required=("signalId",)),
         output_schema=_object_schema({"result": {"type": "object"}}),
     ),
+    "create_growth_lead": CapabilityDefinition(
+        key="create_growth_lead",
+        kind="action",
+        title="Create growth lead",
+        description="Create a scoped growth lead from provided contact or company details.",
+        domains=("growth_ops",),
+        mutates=True,
+        requires_confirmation=False,
+        audit_level="standard",
+        ext_app_supported=False,
+        input_schema=_object_schema(
+            {
+                "lead": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "email": {"type": "string"},
+                        "company_name": {"type": "string"},
+                        "company_url": {"type": "string"},
+                        "company_domain": {"type": "string"},
+                        "title": {"type": "string"},
+                        "job_title": {"type": "string"},
+                        "linkedin_url": {"type": "string"},
+                        "twitter_handle": {"type": "string"},
+                        "notes": {"type": "string"},
+                        "stage": {"type": "string"},
+                        "tags": {"type": "array", "items": {"type": "string"}},
+                        "assigned_to": {"type": "array", "items": {"type": "string"}},
+                        "icp_id": {"type": "string"},
+                    },
+                    "additionalProperties": False,
+                }
+            },
+            required=("lead",),
+        ),
+        output_schema=_object_schema({"lead": {"type": "object"}}, required=("lead",)),
+    ),
     "update_growth_lead": CapabilityDefinition(
         key="update_growth_lead",
         kind="action",
@@ -1733,6 +1770,7 @@ CAPABILITY_KEY_ALIASES: dict[str, str] = {
     "get_signal": "get_growth_signal",
     "list_leads": "list_growth_leads",
     "get_lead": "get_growth_lead",
+    "create_lead": "create_growth_lead",
     "qualify_signal": "qualify_growth_signal",
     "dismiss_signal": "dismiss_growth_signal",
     "queue_growth_radar": "run_growth_radar",
@@ -4241,6 +4279,58 @@ async def _handle_delete_growth_signal(
         "success": True,
         "data": {"result": payload},
         "uiActions": [_refresh("tasks", "growth"), _toast("success", "Signal deleted.")],
+    }
+
+
+async def _handle_create_growth_lead(
+    *,
+    db: AsyncSession,
+    args: dict[str, Any],
+    current_user: dict[str, Any],
+    authorized_scope: BusinessScope | None,
+    **_: Any,
+) -> dict[str, Any]:
+    payload = args.get("lead") if isinstance(args.get("lead"), dict) else {}
+    if not any(
+        str(payload.get(field) or "").strip()
+        for field in (
+            "name",
+            "email",
+            "company_name",
+            "company_url",
+            "company_domain",
+            "linkedin_url",
+        )
+    ):
+        raise CapabilityExecutionError(
+            "lead must include at least one identifying field (name, email, company_name, company_url, company_domain, or linkedin_url)",
+            status_code=422,
+        )
+
+    scoped_user = _scoped_current_user(current_user, authorized_scope)
+    response = await growth_api.create_lead(
+        lead=growth_api.LeadCreate(**payload),
+        db=db,
+        current_user=scoped_user,
+    )
+    lead_payload = response.model_dump() if hasattr(response, "model_dump") else (
+        response if isinstance(response, dict) else {}
+    )
+    lead_id = lead_payload.get("id")
+    cards: list[dict[str, Any]] = []
+    if lead_id:
+        refreshed_lead = await _get_growth_lead_in_scope(
+            db=db,
+            lead_id=lead_id,
+            authorized_scope=authorized_scope,
+        )
+        cards.append(_growth_lead_summary_card(refreshed_lead, description="Lead created."))
+
+    return {
+        "success": True,
+        "data": {"lead": lead_payload},
+        "cards": cards,
+        "uiActions": [_refresh("tasks", "growth"), _toast("success", "Lead created.")],
     }
 
 
@@ -8397,6 +8487,7 @@ CAPABILITY_HANDLERS: dict[str, CapabilityHandler] = {
     "get_subscription_nudge": _handle_get_subscription_nudge,
     "update_growth_signal": _handle_update_growth_signal,
     "delete_growth_signal": _handle_delete_growth_signal,
+    "create_growth_lead": _handle_create_growth_lead,
     "update_growth_lead": _handle_update_growth_lead,
     "update_growth_lead_stage": _handle_update_growth_lead_stage,
     "unqualify_growth_lead": _handle_unqualify_growth_lead,

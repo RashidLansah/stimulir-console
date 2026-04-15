@@ -360,3 +360,50 @@ async def test_growth_run_radar_search_delegates_to_runtime_capability(monkeypat
     assert response["success"] is True
     assert response["cards"][0]["type"] == "growth_signal_result"
     execute_mock.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_growth_create_lead_delegates_to_runtime_capability(monkeypatch):
+    monkeypatch.setattr(
+        coding_runtime_internal,
+        "_require_internal_runtime_key",
+        lambda _request: None,
+    )
+    execute_mock = AsyncMock(
+        return_value={
+            "invocation_id": str(uuid4()),
+            "success": True,
+            "data": {
+                "lead": {
+                    "id": str(uuid4()),
+                    "name": "Ilai Szpiezak",
+                    "company_name": "Pretty Prompt",
+                }
+            },
+        }
+    )
+    monkeypatch.setattr(
+        coding_runtime_internal,
+        "_execute_runtime_growth_capability",
+        execute_mock,
+    )
+
+    response = await coding_runtime_internal.growth_create_lead(
+        payload=coding_runtime_internal.GrowthLeadCreateRuntimeRequest(
+            user_id=str(uuid4()),
+            business_profile_id=str(uuid4()),
+            lead={
+                "name": "Ilai Szpiezak",
+                "company_name": "Pretty Prompt",
+                "title": "Co-founder & CEO",
+            },
+        ),
+        request=SimpleNamespace(headers={}),
+        db=AsyncMock(),
+    )
+
+    assert response["success"] is True
+    execute_mock.assert_awaited_once()
+    kwargs = execute_mock.await_args.kwargs
+    assert kwargs["capability_key"] == "create_growth_lead"
+    assert kwargs["args"]["lead"]["name"] == "Ilai Szpiezak"

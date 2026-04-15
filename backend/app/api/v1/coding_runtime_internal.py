@@ -75,6 +75,10 @@ class GrowthLeadsRuntimeRequest(GrowthRuntimeRequest):
     limit: int | None = None
 
 
+class GrowthLeadCreateRuntimeRequest(GrowthRuntimeRequest):
+    lead: dict[str, Any]
+
+
 class GrowthRadarSearchRuntimeRequest(GrowthRuntimeRequest):
     platform: str
     keywords: list[str]
@@ -433,6 +437,22 @@ async def growth_list_leads(
             "enrichmentStatus": payload.enrichment_status,
             "limit": payload.limit,
         },
+    )
+
+
+@router.post("/growth/leads/create")
+async def growth_create_lead(
+    payload: GrowthLeadCreateRuntimeRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    _require_internal_runtime_key(request)
+    return await _execute_runtime_growth_capability(
+        db=db,
+        request=request,
+        payload=payload,
+        capability_key="create_growth_lead",
+        args={"lead": payload.lead},
     )
 
 
