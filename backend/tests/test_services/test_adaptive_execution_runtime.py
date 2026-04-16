@@ -12,8 +12,10 @@ from app.services import adaptive_execution_runtime as runtime
 from app.services.adapter_control_plane import (
     AdapterSelectionResult,
     LOCAL_RUNTIME_MODE,
+    PEER_RUNTIME_MODE,
     SCOPE_BUSINESS_PATTERN,
 )
+from app.services.workspace_peer_scheduler import WorkspacePeerExecutionPlan
 
 
 @pytest.mark.asyncio
@@ -57,3 +59,93 @@ async def test_d2l_only_fails_closed_when_no_active_adapter_policy(monkeypatch):
     assert request.scope_type == SCOPE_BUSINESS_PATTERN
     assert request.scope_key == str(business_profile_id)
     assert request.runtime_mode == LOCAL_RUNTIME_MODE
+
+
+@pytest.mark.asyncio
+async def test_adaptive_selection_prefers_admitted_workspace_peer(monkeypatch):
+    business_profile_id = uuid4()
+    db = AsyncMock()
+
+    monkeypatch.setattr(runtime.settings, "ADAPTIVE_EXECUTION_ENABLED", True, raising=False)
+    monkeypatch.setattr(runtime.settings, "ADAPTIVE_EXECUTION_AUTO_SELECT_BUSINESS_PATTERNS", True, raising=False)
+    monkeypatch.setattr(runtime.settings, "ADAPTIVE_EXECUTION_BASE_MODEL_ID", "Qwen/Qwen3-4B-Instruct-2507", raising=False)
+    monkeypatch.setattr(runtime.settings, "ADAPTIVE_EXECUTION_RUNTIME_MODE", LOCAL_RUNTIME_MODE, raising=False)
+
+    selected = AdapterSelectionResult(
+        selected=True,
+        failure_code=None,
+        failure_detail=None,
+        business_profile_id=business_profile_id,
+        scope_type=SCOPE_BUSINESS_PATTERN,
+        scope_key=str(business_profile_id),
+        base_model_id="Qwen/Qwen3-4B-Instruct-2507",
+        policy_id=uuid4(),
+        manifest_id=uuid4(),
+        adapter_id="adapter-test-3",
+        artifact_uri="hf://mount/adapters/test/3/adapter_model.safetensors",
+        artifact_hash="sha256:deadbeef",
+        runtime_mode=LOCAL_RUNTIME_MODE,
+        runtime_context={},
+    )
+    monkeypatch.setattr(runtime, "select_adapter", AsyncMock(return_value=selected))
+    monkeypatch.setattr(
+        runtime,
+        "select_workspace_peer_execution_plan",
+        AsyncMock(
+            return_value=WorkspacePeerExecutionPlan(
+                peer_id="peer-remote-1",
+                device_id=uuid4(),
+                hostname="Remote GPU",
+                compute_profile="hybrid_compute",
+                workload="adaptive",
+                execution_mode="cloud",
+                runtime_mode=PEER_RUNTIME_MODE,
+                allow_adapter_mount_access=True,
+                allow_reciprocal_compute=False,
+                available_memory_gb=64.0,
+                available_gpu_memory_gb=48.0,
+                cpu_logical_cores=16,
+                score=999.0,
+            )
+        ),
+    )
+
+    result = await runtime.maybe_select_adaptive_execution(
+        db,
+        business_profile_id=business_profile_id,
+        ops_domain="finance_ops",
+        context={"platform_model_mode": runtime.PLATFORM_MODEL_MODE_D2L_ONLY},
+    )
+
+    assert result is not None
+    assert result.runtime_mode == PEER_RUNTIME_MODE
+    assert result.runtime_context["peer_execution"]["peer_id"] == "peer-remote-1"
+
+
+def test_merge_adaptive_execution_context_uses_cloud_mode_for_peer_runtime():
+    business_profile_id = uuid4()
+    selection = AdapterSelectionResult(
+        selected=True,
+        failure_code=None,
+        failure_detail=None,
+        business_profile_id=business_profile_id,
+        scope_type=SCOPE_BUSINESS_PATTERN,
+        scope_key=str(business_profile_id),
+        base_model_id="Qwen/Qwen3-4B-Instruct-2507",
+        policy_id=uuid4(),
+        manifest_id=uuid4(),
+        adapter_id="adapter-test-3",
+        artifact_uri="hf://mount/adapters/test/3/adapter_model.safetensors",
+        artifact_hash="sha256:deadbeef",
+        runtime_mode=PEER_RUNTIME_MODE,
+        runtime_context={"peer_execution": {"peer_id": "peer-remote-1"}},
+    )
+
+    merged = runtime.merge_adaptive_execution_context(
+        {"platform_model_mode": runtime.PLATFORM_MODEL_MODE_D2L_ONLY},
+        selection,
+    )
+
+    assert merged["execution_mode"] == "cloud"
+    assert merged["preferred_peer_id"] == "peer-remote-1"
+    assert merged["_adaptive_execution"]["preferred_peer_id"] == "peer-remote-1"

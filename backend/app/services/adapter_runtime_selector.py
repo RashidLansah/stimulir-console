@@ -22,6 +22,7 @@ from app.services.adapter_control_plane import (
     ACTIVATION_STATUS_LOADED,
     ACTIVATION_STATUS_SELECTED,
     LOCAL_RUNTIME_MODE,
+    PEER_RUNTIME_MODE,
     NO_FALLBACK_FAILURE_CODES,
     AdapterSelectionRequest,
     AdapterSelectionResult,
@@ -45,7 +46,7 @@ async def select_adapter(
 ) -> AdapterSelectionResult:
     """Resolve a single adapter selection result or return a no-fallback failure."""
 
-    if request.runtime_mode != LOCAL_RUNTIME_MODE:
+    if request.runtime_mode not in {LOCAL_RUNTIME_MODE, PEER_RUNTIME_MODE}:
         return _failure(
             request,
             "runtime_unavailable",
@@ -165,7 +166,7 @@ async def select_adapter(
         adapter_id=manifest.adapter_id,
         artifact_uri=manifest.artifact_uri,
         artifact_hash=manifest.artifact_hash,
-        runtime_mode=LOCAL_RUNTIME_MODE,
+        runtime_mode=request.runtime_mode,
         runtime_context=_runtime_context(
             request,
             policy,
@@ -248,7 +249,7 @@ def _failure(
         base_model_id=request.base_model_id,
         policy_id=policy_id,
         manifest_id=manifest_id,
-        runtime_mode=LOCAL_RUNTIME_MODE,
+        runtime_mode=request.runtime_mode,
         runtime_context=_runtime_context(request, policy, manifest, None),
         policy=_policy_payload(policy),
         manifest=_manifest_payload(manifest),

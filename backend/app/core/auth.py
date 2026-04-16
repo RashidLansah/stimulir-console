@@ -1,6 +1,9 @@
 import base64
+import hashlib
 import json
 import logging
+import time
+from collections import OrderedDict
 from supabase import create_client, Client
 from app.core.config import settings
 from typing import Any, Optional
@@ -8,6 +11,74 @@ import os
 from types import SimpleNamespace
 
 logger = logging.getLogger(__name__)
+
+# --- Verified-token cache -----------------------------------------------
+# Every authenticated request used to call Supabase's /auth/v1/user over
+# HTTP (~200-300ms per call) just to re-derive the same user dict. On the
+# homepage that's 10+ auth round-trips per refresh, plus continuous
+# polling from /worker/status, /devices/hybrie/peers, etc. — easily
+# several seconds of pure auth RTT on top of every page.
+#
+# We cache successful verifications keyed by SHA-256 of the JWT. TTL is
+# capped at 60s AND by the JWT's own `exp` claim (minus 5s jitter) so a
+# cached entry cannot outlive the token itself. Revoked tokens get picked
+# up within at most 60s — identical to what Supabase's own session cache
+# does client-side, but avoids the cross-region HTTP hop.
+# ------------------------------------------------------------------------
+_TOKEN_CACHE_MAX_TTL_SECONDS = 60
+_TOKEN_CACHE_MAX_ENTRIES = 4096
+
+
+class _TokenCache:
+    """Small LRU + TTL cache for verified JWT → user dict.
+
+    Thread-safety: CPython dict / OrderedDict ops are atomic for single
+    key reads/writes under the GIL, and FastAPI request handlers don't
+    share state across the single event-loop thread, so no explicit lock
+    is needed for the usage here.
+    """
+
+    def __init__(self) -> None:
+        self._entries: "OrderedDict[str, tuple[float, dict]]" = OrderedDict()
+
+    @staticmethod
+    def _key(token: str) -> str:
+        return hashlib.sha256(token.encode("utf-8", errors="ignore")).hexdigest()
+
+    def get(self, token: str) -> Optional[dict]:
+        k = self._key(token)
+        entry = self._entries.get(k)
+        if entry is None:
+            return None
+        expires_at, value = entry
+        if expires_at <= time.monotonic():
+            self._entries.pop(k, None)
+            return None
+        self._entries.move_to_end(k)
+        return value
+
+    def set(self, token: str, value: dict, ttl_seconds: float) -> None:
+        ttl_seconds = min(max(ttl_seconds, 0.0), _TOKEN_CACHE_MAX_TTL_SECONDS)
+        if ttl_seconds <= 0:
+            return
+        k = self._key(token)
+        self._entries[k] = (time.monotonic() + ttl_seconds, value)
+        self._entries.move_to_end(k)
+        while len(self._entries) > _TOKEN_CACHE_MAX_ENTRIES:
+            self._entries.popitem(last=False)
+
+    def invalidate(self, token: str) -> None:
+        self._entries.pop(self._key(token), None)
+
+    def clear(self) -> None:
+        self._entries.clear()
+
+
+# Module-level singleton. FastAPI constructs a new `AuthService` per request
+# (deps.py uses `auth_service: AuthService = Depends()`), so an instance-scoped
+# cache would be reset on every request and never hit. Keeping the cache at
+# module scope means all per-request AuthService instances share it.
+_TOKEN_CACHE = _TokenCache()
 
 # Snapshot settings values at import time so tests can intentionally override
 # `config_module.settings.*` and have those overrides take precedence over env.
@@ -42,6 +113,8 @@ class AuthService:
     def __init__(self):
         self._init_error: Optional[str] = None
         self.supabase: Optional[Client] = None
+        # Share the module-level cache (see _TOKEN_CACHE above).
+        self._token_cache = _TOKEN_CACHE
 
         # Misconfig here previously caused request-time 500s for every authed endpoint.
         # Fail closed (treat as "not authenticated") but do not crash the request.
@@ -108,9 +181,20 @@ class AuthService:
         return self._init_error
 
     async def verify_token(self, token: str) -> Optional[dict]:
-        """Verify Supabase JWT token"""
+        """Verify Supabase JWT token.
+
+        Hot path: hits `_token_cache` and returns in microseconds. Cold
+        path: calls Supabase's admin `get_user` over HTTP, caches the
+        result capped by the JWT's own `exp` (with 5s safety margin) or
+        60s, whichever is sooner.
+        """
         if not self.supabase:
             return None
+
+        cached = self._token_cache.get(token)
+        if cached is not None:
+            return cached
+
         try:
             user = self.supabase.auth.get_user(token)
             if not user or not user.user:
@@ -133,7 +217,7 @@ class AuthService:
                         "status": f.status,
                     })
 
-            return {
+            result = {
                 "id": user.user.id,
                 "email": user.user.email,
                 "metadata": user.user.user_metadata,
@@ -144,8 +228,21 @@ class AuthService:
                 "amr": jwt_payload.get("amr", []),
                 "factors": factors_raw,
             }
+
+            # Cap TTL by the JWT's exp claim so we never serve a cached
+            # entry for an expired token. 5s safety margin absorbs clock
+            # skew between backend and Supabase.
+            exp = jwt_payload.get("exp")
+            if isinstance(exp, (int, float)):
+                ttl = max(0.0, float(exp) - time.time() - 5.0)
+            else:
+                ttl = _TOKEN_CACHE_MAX_TTL_SECONDS
+            self._token_cache.set(token, result, ttl)
+            return result
         except Exception:
-            # Log error in production
+            # Invalidate on failure so a subsequent refresh doesn't keep
+            # hitting a stale cache entry if the token is getting rotated.
+            self._token_cache.invalidate(token)
             return None
 
     async def get_current_user(self, token: str):

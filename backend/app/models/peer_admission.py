@@ -4,7 +4,7 @@ import enum
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Column, DateTime, ForeignKey, Index, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Index, String, Text, UniqueConstraint
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import relationship
 
@@ -48,6 +48,10 @@ class PeerAdmission(Base):
     )
     note = Column(Text, nullable=True)
     deep_link_path = Column(String(512), nullable=True)
+    allow_inference_execution = Column(Boolean, nullable=False, default=True)
+    allow_adapter_generation = Column(Boolean, nullable=False, default=False)
+    allow_adapter_mount_access = Column(Boolean, nullable=False, default=False)
+    allow_reciprocal_compute = Column(Boolean, nullable=False, default=False)
 
     requested_at = Column(DateTime, nullable=False, default=datetime.utcnow)
     reviewed_at = Column(DateTime, nullable=True)

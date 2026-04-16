@@ -57,6 +57,16 @@ export interface DesktopCapacityProfile {
   }
 }
 
+export interface HybrieRuntimeReadiness {
+  mountRoot: string | null
+  mountReady: boolean
+  mountScriptAvailable: boolean
+  bridgeUrl: string | null
+  bridgeReady: boolean
+  bridgeScriptAvailable: boolean
+  d2lReady: boolean
+}
+
 export interface HybrieRuntimeStatus {
   supported: boolean
   approved: boolean
@@ -73,6 +83,7 @@ export interface HybrieRuntimeStatus {
   version: string | null
   requiredVersion: string | null
   needsUpdate: boolean
+  readiness: HybrieRuntimeReadiness
   approvedAt: string | null
   installedAt: string | null
   lastError: string | null
@@ -102,6 +113,18 @@ export const HYBRIE_IPC = {
   GET_PEERS: 'desktop:hybrie-peers',
 } as const
 
+function defaultReadiness(): HybrieRuntimeReadiness {
+  return {
+    mountRoot: null,
+    mountReady: false,
+    mountScriptAvailable: false,
+    bridgeUrl: null,
+    bridgeReady: false,
+    bridgeScriptAvailable: false,
+    d2lReady: false,
+  }
+}
+
 function unsupportedStatus(): HybrieRuntimeStatus {
   return {
     supported: false,
@@ -119,6 +142,7 @@ function unsupportedStatus(): HybrieRuntimeStatus {
     version: null,
     requiredVersion: null,
     needsUpdate: false,
+    readiness: defaultReadiness(),
     approvedAt: null,
     installedAt: null,
     lastError: null,
@@ -127,34 +151,54 @@ function unsupportedStatus(): HybrieRuntimeStatus {
   }
 }
 
+function normalizeHybrieStatus(raw: unknown): HybrieRuntimeStatus {
+  const base = unsupportedStatus()
+  if (!raw || typeof raw !== 'object') {
+    return base
+  }
+
+  const candidate = raw as Partial<HybrieRuntimeStatus> & {
+    readiness?: Partial<HybrieRuntimeReadiness>
+  }
+
+  return {
+    ...base,
+    ...candidate,
+    readiness: {
+      ...defaultReadiness(),
+      ...(candidate.readiness || {}),
+    },
+  }
+}
+
 export async function getHybrieStatus(): Promise<HybrieRuntimeStatus> {
   const getter = (window as any).electron?.getHybrieStatus
   if (!getter) return unsupportedStatus()
-  return getter()
+  return normalizeHybrieStatus(await getter())
 }
 
 export async function approveHybrieInstall(): Promise<HybrieRuntimeStatus> {
   const fn = (window as any).electron?.approveHybrieInstall
   if (!fn) return unsupportedStatus()
-  return fn()
+  return normalizeHybrieStatus(await fn())
 }
 
 export async function prepareHybrieDependencies(): Promise<HybrieRuntimeStatus> {
   const fn = (window as any).electron?.prepareHybrieDependencies
   if (!fn) return unsupportedStatus()
-  return fn()
+  return normalizeHybrieStatus(await fn())
 }
 
 export async function startHybrie(): Promise<HybrieRuntimeStatus> {
   const fn = (window as any).electron?.startHybrie
   if (!fn) return unsupportedStatus()
-  return fn()
+  return normalizeHybrieStatus(await fn())
 }
 
 export async function stopHybrie(): Promise<HybrieRuntimeStatus> {
   const fn = (window as any).electron?.stopHybrie
   if (!fn) return unsupportedStatus()
-  return fn()
+  return normalizeHybrieStatus(await fn())
 }
 
 export async function getHybrieHealth(): Promise<HybrieRuntimeHealth> {

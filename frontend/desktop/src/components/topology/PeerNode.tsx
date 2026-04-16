@@ -1,5 +1,6 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Handle, Position } from '@xyflow/react'
-import { Cloud, Monitor, Smartphone } from 'lucide-react'
+import { Check, Cloud, Copy, Monitor, Smartphone } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import type { HybriePeer, ConnectionStatus, PeerRole } from './types'
 
@@ -48,8 +49,47 @@ function MemoryBar({ used, total }: { used: number; total: number }) {
 }
 
 export function PeerNode({ data }: { data: HybriePeer }) {
+  const [copyState, setCopyState] = useState<'idle' | 'done' | 'error'>('idle')
+  const copyResetTimerRef = useRef<number | null>(null)
   const Icon = roleIcon[data.role]
   const caps = data.capabilities
+
+  useEffect(() => {
+    return () => {
+      if (copyResetTimerRef.current != null) {
+        window.clearTimeout(copyResetTimerRef.current)
+      }
+    }
+  }, [])
+
+  const scheduleCopyReset = useCallback(() => {
+    if (copyResetTimerRef.current != null) {
+      window.clearTimeout(copyResetTimerRef.current)
+    }
+    copyResetTimerRef.current = window.setTimeout(() => {
+      setCopyState('idle')
+      copyResetTimerRef.current = null
+    }, 1500)
+  }, [])
+
+  const copyPeerId = useCallback(async () => {
+    try {
+      if (typeof window !== 'undefined' && window.electron?.writeClipboardText) {
+        await window.electron.writeClipboardText(data.peerId)
+      } else if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(data.peerId)
+      } else {
+        throw new Error('Clipboard API unavailable')
+      }
+      setCopyState('done')
+    } catch (_error) {
+      setCopyState('error')
+    } finally {
+      scheduleCopyReset()
+    }
+  }, [data.peerId, scheduleCopyReset])
+
+  const copyButtonLabel = copyState === 'done' ? 'Copied' : copyState === 'error' ? 'Copy failed' : 'Copy ID'
 
   return (
     <div className="w-[200px] rounded-xl border border-border bg-card p-3 shadow-sm">
@@ -90,7 +130,27 @@ export function PeerNode({ data }: { data: HybriePeer }) {
         </div>
       )}
 
-      <div className="mt-1.5 flex items-center justify-between text-[10px] text-muted-foreground">
+      <div className="mt-1.5 flex items-center justify-between gap-2 text-[10px] text-muted-foreground">
+        {data.role === 'desktop' ? (
+          <button
+            type="button"
+            onClick={() => {
+              void copyPeerId()
+            }}
+            className={cn(
+              'nodrag nopan inline-flex items-center gap-1 rounded-full border border-border bg-background px-2 py-1 text-[10px] font-medium transition-colors hover:bg-muted hover:text-foreground',
+              copyState === 'done' && 'border-emerald-500/40 text-emerald-600',
+              copyState === 'error' && 'border-destructive/40 text-destructive',
+            )}
+            title={data.peerId}
+            aria-label={`Copy peer ID for ${data.hostname}`}
+          >
+            {copyState === 'done' ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+            <span>{copyButtonLabel}</span>
+          </button>
+        ) : (
+          <span />
+        )}
         {data.adapterCount > 0 && <span>{data.adapterCount} adapter{data.adapterCount !== 1 ? 's' : ''}</span>}
         {data.latencyMs != null && <span className="ml-auto">{data.latencyMs}ms</span>}
       </div>

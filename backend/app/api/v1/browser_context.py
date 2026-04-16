@@ -7,6 +7,8 @@ These endpoints are used by:
 
 This is different from /context endpoints which are for manual context provision.
 """
+import hashlib
+import time
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
@@ -41,6 +43,78 @@ router = APIRouter()
 
 # Configuration
 CONTEXT_REQUEST_TTL_SECONDS = 300  # 5 minutes
+
+
+# --- /push dedupe cache -------------------------------------------------
+# The Stimulir Browser extension fires `browser-context/push` on every
+# cookie-change event in the user's browser. Under normal browsing that's
+# sub-second bursts of 10+ identical payloads (same 371 cookies each) in a
+# few seconds, each one doing a SELECT + JSONB UPDATE + COMMIT against
+# stored_browser_contexts. This saturates the DB pool and blocks unrelated
+# requests (e.g. a chat stream POST queuing 6-8s behind the spam).
+#
+# Fix: hash the incoming payload; if it matches the last hash we wrote for
+# this (profile, provider) pair in the last 60s, return 200 immediately
+# without hitting the DB. Managed-auth pushes carry different cookie sets
+# per run so their hash will never collide with the extension's broad
+# jar — they bypass the cache naturally.
+#
+# The cache is process-local. In a multi-replica deployment each replica
+# will independently dedupe its own share of extension pings, which is
+# still a ~Nx reduction in DB writes where N = replica count.
+# ------------------------------------------------------------------------
+_PUSH_DEDUPE_TTL_SECONDS = 60.0
+_PUSH_DEDUPE_MAX_ENTRIES = 1024
+
+# key = (business_profile_id, provider_or_none) -> (hash, monotonic_ts)
+_push_dedupe_cache: "dict[tuple[uuid.UUID, str | None], tuple[str, float]]" = {}
+
+
+def _compute_push_hash(
+    cookies: List[dict],
+    user_agent: Optional[str],
+    merged_domains: List[str],
+) -> str:
+    """Stable SHA-256 of the semantically-meaningful parts of a push.
+
+    Fields that matter for the stored row: sorted cookie tuples (domain,
+    path, name, value), user_agent, and the sorted domain allowlist. We
+    intentionally ignore transient fields (expires, sameSite) that flap
+    without changing what the agent needs to replay.
+    """
+    hasher = hashlib.sha256()
+    sorted_cookies = sorted(
+        (c for c in cookies if isinstance(c, dict)),
+        key=lambda c: (
+            str(c.get("domain", "")),
+            str(c.get("path", "/")),
+            str(c.get("name", "")),
+        ),
+    )
+    for c in sorted_cookies:
+        hasher.update(str(c.get("domain", "")).encode("utf-8", "replace"))
+        hasher.update(b"\x1e")  # record separator
+        hasher.update(str(c.get("path", "/")).encode("utf-8", "replace"))
+        hasher.update(b"\x1e")
+        hasher.update(str(c.get("name", "")).encode("utf-8", "replace"))
+        hasher.update(b"\x1e")
+        hasher.update(str(c.get("value", "")).encode("utf-8", "replace"))
+        hasher.update(b"\x1f")  # unit separator
+    hasher.update(b"\x1d")  # group separator
+    hasher.update(str(user_agent or "").encode("utf-8", "replace"))
+    hasher.update(b"\x1d")
+    for d in sorted(merged_domains):
+        hasher.update(str(d).encode("utf-8", "replace"))
+        hasher.update(b"\x1e")
+    return hasher.hexdigest()
+
+
+def _push_dedupe_evict_stale(now_ts: float) -> None:
+    """Opportunistic eviction — called only when the cache grows past cap."""
+    cutoff = now_ts - _PUSH_DEDUPE_TTL_SECONDS
+    stale_keys = [k for k, (_h, ts) in _push_dedupe_cache.items() if ts < cutoff]
+    for k in stale_keys:
+        _push_dedupe_cache.pop(k, None)
 
 
 class CreateBrowserContextRequest(BaseModel):
@@ -1897,6 +1971,28 @@ async def push_cookies_direct(
     requested_domains = _iter_domains(push_data.domains)
     merged_domains = list({*requested_domains, *seed_domains})
 
+    # Fast-path dedupe: if the extension just sent us the identical cookie
+    # jar for this (profile, provider) pair within the last minute, skip
+    # the DB round-trip and return. See module-level comment for rationale.
+    payload_hash = _compute_push_hash(normalized_cookies, push_data.user_agent, merged_domains)
+    dedupe_key = (resolved_business_profile_id, provider)
+    now_ts = time.monotonic()
+    cached = _push_dedupe_cache.get(dedupe_key)
+    if cached is not None:
+        cached_hash, cached_ts = cached
+        if cached_hash == payload_hash and (now_ts - cached_ts) < _PUSH_DEDUPE_TTL_SECONDS:
+            logger.debug(
+                "Direct push deduped (same payload, profile=%s provider=%s)",
+                resolved_business_profile_id,
+                provider or "none",
+            )
+            return DirectPushResponse(
+                success=True,
+                cookie_count=len(push_data.cookies),
+                domains=merged_domains,
+                message=f"Deduped {len(push_data.cookies)} cookies for {len(merged_domains)} domains",
+            )
+
     # Upsert stored context for this business profile
     result = await db.execute(
         select(StoredBrowserContext).where(
@@ -1941,6 +2037,12 @@ async def push_cookies_direct(
         db.add(stored_context)
 
     await db.commit()
+
+    # Record what we just persisted so future identical pings can be
+    # deduped before they round-trip to the DB.
+    _push_dedupe_cache[dedupe_key] = (payload_hash, now_ts)
+    if len(_push_dedupe_cache) > _PUSH_DEDUPE_MAX_ENTRIES:
+        _push_dedupe_evict_stale(now_ts)
 
     logger.info(
         "Direct push: %s cookies for %s (provider=%s profile %s)",

@@ -13,7 +13,7 @@ from app.services.adaptive_execution_runtime import (
     PLATFORM_MODEL_MODE_LLM_DIRECT,
     resolve_platform_model_mode,
 )
-from app.services.adapter_control_plane import AdapterSelectionResult
+from app.services.adapter_control_plane import AdapterSelectionResult, PEER_RUNTIME_MODE
 from app.services.growth_llm import get_growth_llm
 
 
@@ -92,11 +92,16 @@ def _adaptive_metadata(
     metadata = dict((context or {}).get("_adaptive_execution") or {})
     if not metadata:
         metadata = selection.as_metadata()
+    runtime_context = selection.runtime_context or {}
+    peer_execution = runtime_context.get("peer_execution") if isinstance(runtime_context, dict) else None
+    preferred_peer_id = peer_execution.get("peer_id") if isinstance(peer_execution, dict) else None
     platform_model_mode = resolve_platform_model_mode(context, selection) or PLATFORM_MODEL_MODE_LLM_DIRECT
     metadata["adaptive_execution_mode"] = platform_model_mode
     metadata["platform_model_mode"] = platform_model_mode
-    metadata["execution_mode"] = "local"
+    metadata["execution_mode"] = "cloud" if selection.runtime_mode == PEER_RUNTIME_MODE else "local"
     metadata["runtime_mode"] = selection.runtime_mode
+    if preferred_peer_id:
+        metadata["preferred_peer_id"] = preferred_peer_id
     metadata["no_fallback"] = True
     metadata["strict_no_fallback"] = True
     metadata["fail_closed"] = True

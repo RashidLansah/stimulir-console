@@ -27,7 +27,7 @@ function resolveState(
 ): ComputeState {
   if (installing) return 'installing'
   if (!enabled) return 'cloud'
-  if (status?.running && status.endpointId) return 'connected'
+  if (status?.running && status.endpointId && status.readiness?.d2lReady) return 'connected'
   return 'disconnected'
 }
 
@@ -48,6 +48,26 @@ const stateLabel: Record<ComputeState, string> = {
 function bytesToGiB(value: number | null | undefined): number | null {
   if (!Number.isFinite(Number(value)) || Number(value) <= 0) return null
   return Math.round((Number(value) / (1024 ** 3)) * 10) / 10
+}
+
+function describeDesktopRuntime(state: ComputeState, status: HybrieRuntimeStatus | null): string | null {
+  if (state === 'cloud') {
+    return 'Toggle on to enable local GPU, mount, bridge, and adaptive compute.'
+  }
+  if (state === 'installing') {
+    return 'Preparing runtime, mount, and bridge.'
+  }
+  if (!status) return null
+  if (state === 'connected') {
+    return 'GPU active · Mount ready · Bridge ready · Peer connected'
+  }
+
+  const blockers: string[] = []
+  if (!status.running) blockers.push('Runtime offline')
+  if (!status.readiness?.mountReady) blockers.push('Mount not ready')
+  if (!status.readiness?.bridgeReady) blockers.push('Bridge not ready')
+  if (status.running && !status.endpointId) blockers.push('Peer pending')
+  return blockers.join(' · ') || 'Adaptive compute not ready'
 }
 
 /**
@@ -75,6 +95,7 @@ export function ComputeStatusDot({
   const hasDesktopPeer = peers.some((p) => p.role === 'desktop' && p.status === 'online')
 
   const state = resolveState(enabled, installing, status)
+  const desktopRuntimeSummary = describeDesktopRuntime(state, status)
   const isMobileTopCenter = placement === 'mobile-top-center'
 
   const syncRuntimePeer = useCallback(async (
@@ -107,10 +128,17 @@ export function ComputeStatusDot({
         role: 'desktop',
         business_profile_id: activeProfile?.id || undefined,
         has_gpu: hasGpu,
-        has_d2l_bridge: runtimeStatus.installed,
+        has_d2l_bridge: Boolean(runtimeStatus.readiness?.d2lReady),
         has_embedded_llm: false,
         total_memory_gb: totalMemoryGb,
-        capabilities: capacityProfile || undefined,
+        capabilities: capacityProfile
+          ? {
+              ...capacityProfile,
+              adaptive_compute: runtimeStatus.readiness ?? null,
+            }
+          : {
+              adaptive_compute: runtimeStatus.readiness ?? null,
+            },
       })
       lastRegistrationRef.current = { endpointId, at: now }
     } catch (error) {
@@ -317,7 +345,7 @@ export function ComputeStatusDot({
         if (!s.installed) return
       }
       console.log('[adaptive-compute] Starting hybrie...')
-      const s = readyStatus.running ? readyStatus : await startHybrie()
+      const s = await startHybrie()
       console.log('[adaptive-compute] Start result:', JSON.stringify(s, null, 2))
       setStatus(s)
       setEnabled(Boolean(s.desiredEnabled))
@@ -358,13 +386,9 @@ export function ComputeStatusDot({
                       <p className="mt-1 text-xs text-muted-foreground">
                         {hasDesktopPeer ? 'Desktop peer connected. Adaptive compute active.' : 'No desktop peer connected.'}
                       </p>
-                    ) : state === 'connected' ? (
+                    ) : desktopRuntimeSummary ? (
                       <p className="mt-1 text-xs text-muted-foreground">
-                        GPU active, adapters ready, and peer connected.
-                      </p>
-                    ) : state === 'cloud' ? (
-                      <p className="mt-1 text-xs text-muted-foreground">
-                        Toggle on to enable local GPU and adaptive compute.
+                        {desktopRuntimeSummary}
                       </p>
                     ) : null}
                   </div>
@@ -424,13 +448,9 @@ export function ComputeStatusDot({
                   <p className="mt-1 text-[10px] text-muted-foreground">
                     {hasDesktopPeer ? 'Desktop peer connected' : 'No desktop peer'}
                   </p>
-                ) : state === 'connected' ? (
+                ) : desktopRuntimeSummary ? (
                   <p className="mt-1 text-[10px] text-muted-foreground">
-                    GPU active &middot; Adapters ready &middot; Peer connected
-                  </p>
-                ) : state === 'cloud' ? (
-                  <p className="mt-1 text-[10px] text-muted-foreground">
-                    Toggle on to enable local GPU and adaptive compute
+                    {desktopRuntimeSummary}
                   </p>
                 ) : null}
               </div>

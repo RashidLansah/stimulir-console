@@ -22,10 +22,12 @@ from app.services.adapter_control_plane import (
     AdapterSelectionRequest,
     AdapterSelectionResult,
     LOCAL_RUNTIME_MODE,
+    PEER_RUNTIME_MODE,
     SCOPE_BUSINESS_PATTERN,
     SCOPE_SKILL_ADAPTATION,
 )
 from app.services.adapter_runtime_selector import record_runtime_activation, select_adapter
+from app.services.workspace_peer_scheduler import select_workspace_peer_execution_plan
 
 PLATFORM_MODEL_MODE_LLM_DIRECT = "llm_direct"
 PLATFORM_MODEL_MODE_D2L_ONLY = "d2l_only"
@@ -211,6 +213,24 @@ async def maybe_select_adaptive_execution(
         skill_execution_id=skill_execution_id,
     )
     if selection.is_selected:
+        peer_plan = await select_workspace_peer_execution_plan(
+            db,
+            business_profile_id=business_profile_id,
+            platform_model_mode=resolve_platform_model_mode(ctx, selection),
+            preferred_peer_id=_text(
+                ctx.get("preferred_peer_id")
+                or ctx.get("adaptive_preferred_peer_id")
+                or ctx.get("peer_id")
+            ),
+        )
+        if peer_plan is not None:
+            runtime_context = dict(selection.runtime_context or {})
+            runtime_context["peer_execution"] = peer_plan.as_metadata()
+            selection = replace(
+                selection,
+                runtime_mode=PEER_RUNTIME_MODE,
+                runtime_context=runtime_context,
+            )
         return selection
 
     # Missing policy means "not configured yet". Any other failure is a real
@@ -227,13 +247,15 @@ def merge_adaptive_execution_context(
 ) -> dict[str, Any]:
     ctx = dict(context or {})
     platform_model_mode = resolve_platform_model_mode(ctx, selection)
+    execution_mode = _selection_execution_mode(selection)
+    preferred_peer_id = _selection_preferred_peer_id(selection)
     metadata = selection.as_metadata()
     metadata.update(
         {
             "adaptive_execution": True,
             "adaptive_execution_mode": platform_model_mode,
             "platform_model_mode": platform_model_mode,
-            "execution_mode": "local",
+            "execution_mode": execution_mode,
             "runtime_mode": selection.runtime_mode or LOCAL_RUNTIME_MODE,
             "strict_no_fallback": True,
             "fail_closed": True,
@@ -243,6 +265,7 @@ def merge_adaptive_execution_context(
             "activation_policy_id": str(selection.policy_id) if selection.policy_id else None,
             "adapter_version": (selection.manifest or {}).get("adapter_version"),
             "selection_mode": (selection.policy or {}).get("selection_mode"),
+            "preferred_peer_id": preferred_peer_id,
         }
     )
     ctx["adaptive_execution"] = True
@@ -255,18 +278,34 @@ def merge_adaptive_execution_context(
     ctx["adaptive_execution_mode"] = platform_model_mode
     ctx["platform_model_mode"] = platform_model_mode
     ctx["runtime_mode"] = selection.runtime_mode or LOCAL_RUNTIME_MODE
-    ctx["execution_mode"] = "local"
+    ctx["execution_mode"] = execution_mode
     ctx["base_model_id"] = selection.base_model_id
     ctx["adapter_id"] = selection.adapter_id
     ctx["adapter_manifest_id"] = str(selection.manifest_id) if selection.manifest_id else None
     ctx["activation_policy_id"] = str(selection.policy_id) if selection.policy_id else None
     ctx["scope_type"] = selection.scope_type
     ctx["scope_key"] = selection.scope_key
+    if preferred_peer_id:
+        ctx["preferred_peer_id"] = preferred_peer_id
     ctx["_adaptive_execution"] = metadata
     ctx["adaptive_execution_metadata"] = metadata
     ctx["sandbox_enabled"] = False
     ctx["sandbox_mode"] = "off"
     return ctx
+
+
+def _selection_execution_mode(selection: AdapterSelectionResult) -> str:
+    if (selection.runtime_mode or "").strip() == PEER_RUNTIME_MODE:
+        return "cloud"
+    return "local"
+
+
+def _selection_preferred_peer_id(selection: AdapterSelectionResult) -> str | None:
+    runtime_context = selection.runtime_context or {}
+    peer_execution = runtime_context.get("peer_execution")
+    if not isinstance(peer_execution, dict):
+        return None
+    return _text(peer_execution.get("peer_id"))
 
 
 def selection_from_context(context: dict[str, Any] | None) -> AdapterSelectionResult | None:

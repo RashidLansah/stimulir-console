@@ -117,6 +117,13 @@ def reset_crypto_cache():
     if "app.services.crypto" in sys.modules:
         crypto_module = sys.modules["app.services.crypto"]
         crypto_module._SERVER_KEY = None
+    # Also clear the module-level verified-token cache so one test's
+    # mocked auth result can't leak into the next test's assertions.
+    if "app.core.auth" in sys.modules:
+        try:
+            sys.modules["app.core.auth"]._TOKEN_CACHE.clear()
+        except Exception:
+            pass
     yield
 
 

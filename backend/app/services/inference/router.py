@@ -45,6 +45,7 @@ _ADAPTIVE_EXECUTION_HEADER_MAP: Dict[str, str] = {
     "adaptive_execution_mode": "X-Hybrie-Platform-Model-Mode",
     "platform_model_mode": "X-Hybrie-Platform-Model-Mode",
     "execution_mode": "X-Hybrie-Execution-Mode",
+    "preferred_peer_id": "X-Hybrie-Preferred-Peer-Id",
     "selection_mode": "X-Hybrie-Selection-Mode",
     "activation_policy_id": "X-Hybrie-Activation-Policy-Id",
 }

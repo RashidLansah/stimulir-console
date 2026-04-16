@@ -178,6 +178,30 @@ def _normalize_peer_id(peer_id: str | None) -> str:
     return value
 
 
+def _peer_admission_policy_defaults(compute_profile: str) -> dict[str, bool]:
+    normalized = str(compute_profile or "").strip() or PeerAdmissionComputeProfile.OVERFLOW_INFERENCE.value
+    if normalized == PeerAdmissionComputeProfile.ADAPTER_GENERATION.value:
+        return {
+            "allow_inference_execution": False,
+            "allow_adapter_generation": True,
+            "allow_adapter_mount_access": True,
+            "allow_reciprocal_compute": False,
+        }
+    if normalized == PeerAdmissionComputeProfile.HYBRID_COMPUTE.value:
+        return {
+            "allow_inference_execution": True,
+            "allow_adapter_generation": True,
+            "allow_adapter_mount_access": True,
+            "allow_reciprocal_compute": False,
+        }
+    return {
+        "allow_inference_execution": True,
+        "allow_adapter_generation": False,
+        "allow_adapter_mount_access": False,
+        "allow_reciprocal_compute": False,
+    }
+
+
 def _device_capabilities(device: Device) -> dict[str, Any]:
     value = device.capabilities_json
     if isinstance(value, dict):
@@ -267,6 +291,7 @@ async def _sync_workspace_admission_for_device(
     admission = result.scalar_one_or_none()
     now = datetime.utcnow()
     if admission is None:
+        policy = _peer_admission_policy_defaults(_infer_compute_profile_for_device(device))
         admission = PeerAdmission(
             device_id=device.id,
             business_profile_id=business_profile_id,
@@ -279,6 +304,7 @@ async def _sync_workspace_admission_for_device(
             status=PeerAdmissionStatus.ADMITTED.value,
             requested_at=now,
             reviewed_at=now,
+            **policy,
         )
         db.add(admission)
         await db.flush()
@@ -289,6 +315,12 @@ async def _sync_workspace_admission_for_device(
     admission.peer_role = _role_value(device.role)
     admission.peer_id = device.peer_id
     admission.compute_profile = admission.compute_profile or _infer_compute_profile_for_device(device)
+    if admission.allow_inference_execution is None:  # pragma: no cover - defensive for pre-backfill rows
+        policy = _peer_admission_policy_defaults(admission.compute_profile)
+        admission.allow_inference_execution = policy["allow_inference_execution"]
+        admission.allow_adapter_generation = policy["allow_adapter_generation"]
+        admission.allow_adapter_mount_access = policy["allow_adapter_mount_access"]
+        admission.allow_reciprocal_compute = policy["allow_reciprocal_compute"]
     admission.status = PeerAdmissionStatus.ADMITTED.value
     admission.approved_by_user_id = requested_by_user_id
     admission.reviewed_at = now
@@ -342,6 +374,10 @@ class PeerAdmissionRequest(BaseModel):
     )
     note: str | None = Field(default=None, max_length=500)
     deep_link_path: str | None = None
+    allow_inference_execution: bool | None = None
+    allow_adapter_generation: bool | None = None
+    allow_adapter_mount_access: bool | None = None
+    allow_reciprocal_compute: bool | None = None
 
 
 class PeerAdmissionResponse(BaseModel):
@@ -352,6 +388,10 @@ class PeerAdmissionResponse(BaseModel):
     peer_label: str
     compute_profile: str
     deep_link_path: str
+    allow_inference_execution: bool
+    allow_adapter_generation: bool
+    allow_adapter_mount_access: bool
+    allow_reciprocal_compute: bool
 
 
 @router.post("/register", response_model=DeviceResponse)
@@ -597,6 +637,27 @@ async def request_peer_admission(
     ).strip()
     compute_profile_label = _compute_profile_label(compute_profile)
     note = str(body.note or "").strip() or None
+    policy_defaults = _peer_admission_policy_defaults(compute_profile)
+    allow_inference_execution = (
+        body.allow_inference_execution
+        if body.allow_inference_execution is not None
+        else policy_defaults["allow_inference_execution"]
+    )
+    allow_adapter_generation = (
+        body.allow_adapter_generation
+        if body.allow_adapter_generation is not None
+        else policy_defaults["allow_adapter_generation"]
+    )
+    allow_adapter_mount_access = (
+        body.allow_adapter_mount_access
+        if body.allow_adapter_mount_access is not None
+        else policy_defaults["allow_adapter_mount_access"]
+    )
+    allow_reciprocal_compute = (
+        body.allow_reciprocal_compute
+        if body.allow_reciprocal_compute is not None
+        else policy_defaults["allow_reciprocal_compute"]
+    )
 
     profile_name: str | None = None
     profile_id: UUID | None = None
@@ -635,6 +696,10 @@ async def request_peer_admission(
                 note=note,
                 deep_link_path=deep_link_path,
                 requested_at=datetime.utcnow(),
+                allow_inference_execution=allow_inference_execution,
+                allow_adapter_generation=allow_adapter_generation,
+                allow_adapter_mount_access=allow_adapter_mount_access,
+                allow_reciprocal_compute=allow_reciprocal_compute,
             )
             db.add(admission)
         else:
@@ -646,6 +711,10 @@ async def request_peer_admission(
             admission.note = note
             admission.deep_link_path = deep_link_path
             admission.requested_at = datetime.utcnow()
+            admission.allow_inference_execution = allow_inference_execution
+            admission.allow_adapter_generation = allow_adapter_generation
+            admission.allow_adapter_mount_access = allow_adapter_mount_access
+            admission.allow_reciprocal_compute = allow_reciprocal_compute
             if admission.status != PeerAdmissionStatus.ADMITTED.value:
                 admission.status = PeerAdmissionStatus.REQUESTED.value
                 admission.approved_by_user_id = None
@@ -681,6 +750,10 @@ async def request_peer_admission(
             "compute_profile": compute_profile,
             "compute_profile_label": compute_profile_label,
             "note": note,
+            "allow_inference_execution": allow_inference_execution,
+            "allow_adapter_generation": allow_adapter_generation,
+            "allow_adapter_mount_access": allow_adapter_mount_access,
+            "allow_reciprocal_compute": allow_reciprocal_compute,
             "requested_at": datetime.utcnow().isoformat(),
         },
     }
@@ -715,4 +788,8 @@ async def request_peer_admission(
         peer_label=normalized_label,
         compute_profile=compute_profile,
         deep_link_path=deep_link_path,
+        allow_inference_execution=allow_inference_execution,
+        allow_adapter_generation=allow_adapter_generation,
+        allow_adapter_mount_access=allow_adapter_mount_access,
+        allow_reciprocal_compute=allow_reciprocal_compute,
     )

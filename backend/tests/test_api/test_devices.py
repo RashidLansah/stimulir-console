@@ -271,6 +271,10 @@ def test_request_peer_admission_creates_notification_for_current_user():
     assert payload["compute_profile"] == "adapter_generation"
     assert payload["deep_link_path"] == "/ops/finance"
     assert payload["admission_id"]
+    assert payload["allow_inference_execution"] is False
+    assert payload["allow_adapter_generation"] is True
+    assert payload["allow_adapter_mount_access"] is True
+    assert payload["allow_reciprocal_compute"] is False
     notify_profile_members_mock.assert_awaited_once()
     kwargs = notify_profile_members_mock.await_args.kwargs
     assert kwargs["notification_type"] == NotificationType.PEER_ADMISSION_REQUESTED.value
@@ -281,3 +285,7 @@ def test_request_peer_admission_creates_notification_for_current_user():
     assert kwargs["data"]["peer_admission_request"]["peer_id"] == "peer-admission-1"
     assert kwargs["data"]["peer_admission_request"]["peer_label"] == "MacBook Pro"
     assert kwargs["data"]["peer_admission_request"]["compute_profile"] == "adapter_generation"
+    assert kwargs["data"]["peer_admission_request"]["allow_inference_execution"] is False
+    assert kwargs["data"]["peer_admission_request"]["allow_adapter_generation"] is True
+    assert kwargs["data"]["peer_admission_request"]["allow_adapter_mount_access"] is True
+    assert kwargs["data"]["peer_admission_request"]["allow_reciprocal_compute"] is False

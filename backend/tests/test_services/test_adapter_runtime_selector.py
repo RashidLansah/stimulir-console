@@ -12,7 +12,7 @@ import pytest
 os.environ.setdefault("DATABASE_URL", "sqlite+aiosqlite:///:memory:")
 
 from app.services import adapter_runtime_selector as selector
-from app.services.adapter_control_plane import AdapterSelectionRequest, LOCAL_RUNTIME_MODE
+from app.services.adapter_control_plane import AdapterSelectionRequest, LOCAL_RUNTIME_MODE, PEER_RUNTIME_MODE
 from app.services.adapter_registry_service import SemanticRuntimePolicyCandidate
 
 
@@ -174,3 +174,33 @@ async def test_select_adapter_fails_closed_when_semantic_candidate_is_missing(mo
     assert result.is_selected is False
     assert result.failure_code == "missing_active_policy"
     assert "semantic runtime activation policy" in (result.failure_detail or "")
+
+
+@pytest.mark.asyncio
+async def test_select_adapter_preserves_peer_runtime_mode(monkeypatch):
+    business_profile_id = uuid4()
+    manifest = _manifest(business_profile_id=business_profile_id, scope_key="invoice-approval")
+    policy = _policy(
+        business_profile_id=business_profile_id,
+        manifest_id=manifest.id,
+        scope_key="invoice-approval",
+    )
+    db = SimpleNamespace(add=Mock(), flush=AsyncMock())
+
+    monkeypatch.setattr(selector, "list_runtime_activation_policies", AsyncMock(return_value=[policy]))
+    monkeypatch.setattr(selector, "get_manifest_by_id", AsyncMock(return_value=manifest))
+    monkeypatch.setattr(selector, "record_manifest_usage", AsyncMock())
+
+    request = AdapterSelectionRequest(
+        business_profile_id=business_profile_id,
+        base_model_id="Qwen/Qwen3-4B-Instruct-2507",
+        scope_type="business_pattern_pack",
+        scope_key=str(business_profile_id),
+        request_scope={"selection_query": "Use the invoice approval process for this business."},
+        runtime_mode=PEER_RUNTIME_MODE,
+    )
+
+    result = await selector.select_adapter(db, request)
+
+    assert result.is_selected is True
+    assert result.runtime_mode == PEER_RUNTIME_MODE
