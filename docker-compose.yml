@@ -27,14 +27,13 @@ services:
       timeout: 10s
       retries: 3
 
-  # HybrIE - Containerised inference layer (cloud-proxy / Linux GPU only).
-  # On macOS, run HybrIE natively with Metal instead (HYBRIE_NATIVE=true).
-  # This service is in the "hybrie-docker" profile so it does NOT start by default.
+  # HybrIE - Always-on Docker cloud proxy for local dev.
+  # Keep this separate from the host-native desktop Adaptive Compute runtime,
+  # which binds to 127.0.0.1:8001 when enabled in Electron.
   hybrie:
-    image: ghcr.io/tosi-n/hybrie-server:${HYBRIE_SERVER_IMAGE_TAG:-0.1.15}
+    image: ghcr.io/tosi-n/hybrie-server:${HYBRIE_SERVER_IMAGE_TAG:-0.1.22}
     platform: linux/amd64
-    profiles:
-      - hybrie-docker
+    restart: unless-stopped
     environment:
       - RUST_LOG=info
       - HYBRIE_API_KEY=${HYBRIE_API_KEY:-hybrie}
@@ -64,8 +63,8 @@ services:
     volumes:
       - ${HYBRIE_MOUNT_ROOT_HOST:-/Users/tosi-n/hybrie-mounts}:/hybrie-mounts
     ports:
-      - "8001:8080"
-      - "9090:9090"
+      - "${HYBRIE_DOCKER_HOST_PORT:-8011}:8080"
+      - "${HYBRIE_DOCKER_GRPC_HOST_PORT:-9091}:9090"
     networks:
       - stimulir-network
     depends_on:
@@ -81,6 +80,7 @@ services:
   d2l-bridge:
     image: ghcr.io/tosi-n/hybrie-d2l-bridge:${HYBRIE_D2L_BRIDGE_IMAGE_TAG:-0.1.15}
     platform: linux/amd64
+    restart: unless-stopped
     environment:
       - HYBRIE_HF_BUCKET=${HYBRIE_HF_BUCKET:-tosi-n/hybrie-mount}
       - HYBRIE_MOUNT_ROOT=/hybrie-mounts
@@ -110,7 +110,7 @@ services:
     platform: linux/amd64
     environment:
       - HYBRIE_API_KEY=${HYBRIE_API_KEY:-hybrie}
-      - AGENT_MODEL_BASE_URL=${HYBRIE_INTERNAL_URL:-http://host.docker.internal:8001}/v1
+      - AGENT_MODEL_BASE_URL=${HYBRIE_INTERNAL_URL:-http://hybrie:8080}/v1
       - DISPLAY=:99
       - SERVICE_NAME=execution-engine
       - HEADLESS=${EXECUTION_ENGINE_HEADLESS:-true}
@@ -249,6 +249,8 @@ services:
       # - ../agent-ping/target/x86_64-unknown-linux-gnu/release/main:/usr/local/bin/agent-ping:ro
     networks:
       - stimulir-network
+    depends_on:
+      - hybrie
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8888/health"]
       interval: 30s
@@ -292,7 +294,7 @@ services:
       - CODE_RUNTIME_EXECUTION_BACKEND=${CODE_RUNTIME_EXECUTION_BACKEND:-agentos}
       - CODING_RUNTIME_MODEL=${CODING_RUNTIME_MODEL:-moonshotai/Kimi-K2.5}
       - OPENAI_API_KEY=${HYBRIE_API_KEY:-hybrie}
-      - OPENAI_BASE_URL=${HYBRIE_INTERNAL_URL:-http://host.docker.internal:8001}/v1
+      - OPENAI_BASE_URL=${HYBRIE_INTERNAL_URL:-http://hybrie:8080}/v1
       - STIMULIR_BACKEND_INTERNAL_BASE_URL=http://backend:8000
       - STIMULIR_BACKEND_INTERNAL_API_KEY=${CODE_RUNTIME_API_KEY:-code-runtime-dev-token}
     volumes:
@@ -301,6 +303,8 @@ services:
       - "2468:2468"
     networks:
       - stimulir-network
+    depends_on:
+      - hybrie
     profiles:
       - code-runtime
 
@@ -333,8 +337,8 @@ services:
       - AUTUMN_BASE_URL=${AUTUMN_BASE_URL:-https://api.useautumn.com/v1}
       - HYBRIE_API_KEY=${HYBRIE_API_KEY:-hybrie}
       - EXA_API_KEY=${EXA_API_KEY:-}
-      - HYBRIE_API_URL=${HYBRIE_INTERNAL_URL:-http://host.docker.internal:8001}
-      - HYBRIE_ENDPOINT=${HYBRIE_INTERNAL_URL:-http://host.docker.internal:8001}
+      - HYBRIE_API_URL=${HYBRIE_INTERNAL_URL:-http://hybrie:8080}
+      - HYBRIE_ENDPOINT=${HYBRIE_INTERNAL_URL:-http://hybrie:8080}
       - CONSOLE_PUBLIC_ORIGIN=${CONSOLE_PUBLIC_ORIGIN:-}
       - BACKEND_PUBLIC_ORIGIN=${BACKEND_PUBLIC_ORIGIN:-http://localhost:8000}
       - INTEGRATION_ENCRYPTION_KEY=${INTEGRATION_ENCRYPTION_KEY:-}
@@ -427,6 +431,7 @@ services:
       - ${HOME}/.aws:/aws-config:ro
     depends_on:
       - choreo
+      - hybrie
       - execution-engine
       - agent-auth-service
     networks:

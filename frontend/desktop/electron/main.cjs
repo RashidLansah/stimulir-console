@@ -2533,7 +2533,8 @@ async function waitForProcessExit(pid, timeoutMs = 5_000) {
   return !isProcessAlive(pid);
 }
 
-async function stopHybriePortListeners() {
+async function stopHybriePortListeners(options = {}) {
+  const ignoreForeignListeners = Boolean(options.ignoreForeignListeners);
   const listeners = await listHybriePortListeners();
   let stoppedAny = false;
 
@@ -2543,6 +2544,9 @@ async function stopHybriePortListeners() {
       continue;
     }
     if (!isLikelyHybrieCommand(listener.command)) {
+      if (ignoreForeignListeners) {
+        continue;
+      }
       throw new Error(
         `HybrIE port ${getHybrieInferenceApiPort()} is occupied by ${listener.command || `PID ${listener.pid}`}; refusing to terminate an unrelated process.`,
       );
@@ -2646,7 +2650,8 @@ async function startHybrieServer(options = {}) {
   }
 }
 
-async function stopHybrieServer() {
+async function stopHybrieServer(options = {}) {
+  const ignoreForeignListeners = Boolean(options.ignoreForeignListeners);
   let stopped = false;
   if (!hybrieServerProcess || hybrieServerProcess.killed) {
     hybrieServerProcess = null;
@@ -2660,7 +2665,7 @@ async function stopHybrieServer() {
       hybrieServerProcess = null;
     }
   }
-  const stoppedListeners = await stopHybriePortListeners();
+  const stoppedListeners = await stopHybriePortListeners({ ignoreForeignListeners });
   return stopped || stoppedListeners;
 }
 
@@ -3847,41 +3852,31 @@ ipcMain.handle('desktop:hybrie-start', async () => {
 });
 
 ipcMain.handle('desktop:hybrie-stop', async () => {
+  let state = await readHybrieRuntimeState().catch(() => ({}));
   try {
-    await stopHybrieServer();
-    stopHybrieD2LBridge();
-    await unmountHybrieMount();
-    const state = await readHybrieRuntimeState();
     await writeHybrieRuntimeState({
       ...state,
       desiredEnabled: false,
       endpointId: null,
       lastError: null,
     });
+    await stopHybrieServer({ ignoreForeignListeners: true });
+    stopHybrieD2LBridge();
+    await unmountHybrieMount();
     return await getHybrieRuntimeStatus();
   } catch (error) {
-    return {
-      supported: true,
-      approved: false,
-      installed: false,
-      running: false,
-      installerAvailable: false,
-      installState: 'ready',
-      installPath: null,
-      runtimePath: '',
+    state = await writeHybrieRuntimeState({
+      ...state,
       desiredEnabled: false,
-      irohConnected: false,
       endpointId: null,
-      hostname: null,
-      version: null,
-      requiredVersion: readDesiredHybrieVersion(),
-      needsUpdate: false,
-      readiness: defaultHybrieRuntimeReadiness(),
-      approvedAt: null,
-      installedAt: null,
       lastError: null,
+    }).catch(() => state);
+    return {
+      ...buildHybrieRuntimeStatus(state, {
+        desiredEnabled: false,
+      }),
+      desiredEnabled: false,
       error: error instanceof Error ? error.message : 'Failed to stop hybrie server.',
-      capacityProfile: null,
     };
   }
 });

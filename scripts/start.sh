@@ -37,6 +37,7 @@ AGENT_PING_PORT=8091
 CHOREO_PORT=8080
 CODE_RUNTIME_PORT=2468
 HYBRIE_INFERENCE_PORT=8001
+HYBRIE_DOCKER_HOST_PORT="${HYBRIE_DOCKER_HOST_PORT:-8011}"
 
 is_port_listening() {
     local port="$1"
@@ -845,16 +846,16 @@ start_hybrie_docker() {
 
     # Start only the HybrIE server container — D2L bridge is on-demand, not pre-loaded.
     # The bridge loads a 16 GB PyTorch model that would compete with HybrIE for memory.
-    docker-compose --profile hybrie-docker up -d hybrie
+    docker-compose up -d hybrie
 
     # Wait for HybrIE
     log_info "Waiting for HybrIE inference API to be ready..."
     local max_attempts=30
     local attempt=0
-    local health_url="http://127.0.0.1:${HYBRIE_INFERENCE_PORT}/v1/health"
+    local health_url="http://127.0.0.1:${HYBRIE_DOCKER_HOST_PORT}/v1/health"
     while [ $attempt -lt $max_attempts ]; do
         if curl -fsS --connect-timeout 1 --max-time 2 "$health_url" > /dev/null 2>&1; then
-            log_success "HybrIE is ready (API: http://localhost:${HYBRIE_INFERENCE_PORT})"
+            log_success "HybrIE is ready (API: http://localhost:${HYBRIE_DOCKER_HOST_PORT})"
             return 0
         fi
         attempt=$((attempt + 1))
@@ -1268,14 +1269,27 @@ show_status() {
         echo -e "  Backend API:            ${RED}DOWN${NC}"
     fi
 
+    local native_hybrie_running=false
+    local docker_hybrie_running=false
+
     if curl -fsS "http://127.0.0.1:${HYBRIE_INFERENCE_PORT}/v1/health" > /dev/null 2>&1; then
-        local hybrie_mode="docker"
         local hybrie_pids
         hybrie_pids="$(lsof -tiTCP:${HYBRIE_INFERENCE_PORT} -sTCP:LISTEN 2>/dev/null || true)"
         if [ -n "$hybrie_pids" ] && ps -p $hybrie_pids -o comm= 2>/dev/null | grep -q hybrie-server; then
-            hybrie_mode="native/Metal"
+            native_hybrie_running=true
         fi
-        echo -e "  HybrIE Inference:       ${GREEN}RUNNING${NC} (http://localhost:${HYBRIE_INFERENCE_PORT}) [${hybrie_mode}]"
+    fi
+
+    if curl -fsS "http://127.0.0.1:${HYBRIE_DOCKER_HOST_PORT}/v1/health" > /dev/null 2>&1; then
+        docker_hybrie_running=true
+    fi
+
+    if [ "$native_hybrie_running" = true ] && [ "$docker_hybrie_running" = true ]; then
+        echo -e "  HybrIE Inference:       ${GREEN}RUNNING${NC} (native http://localhost:${HYBRIE_INFERENCE_PORT}, docker http://localhost:${HYBRIE_DOCKER_HOST_PORT})"
+    elif [ "$native_hybrie_running" = true ]; then
+        echo -e "  HybrIE Inference:       ${GREEN}RUNNING${NC} (http://localhost:${HYBRIE_INFERENCE_PORT}) [native/Metal]"
+    elif [ "$docker_hybrie_running" = true ]; then
+        echo -e "  HybrIE Inference:       ${GREEN}RUNNING${NC} (http://localhost:${HYBRIE_DOCKER_HOST_PORT}) [docker/cloud-proxy]"
     else
         echo -e "  HybrIE Inference:       ${RED}DOWN${NC}"
     fi
