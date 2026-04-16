@@ -469,6 +469,38 @@ async def test_handle_list_growth_signals_returns_cards():
     assert result["data"]["count"] == 1
     assert result["cards"][0]["type"] == "growth_signal_result"
     assert result["cards"][0]["payload"]["signalId"] == str(signal.id)
+    assert result["cards"][0]["actions"][0]["payload"]["capabilityKey"] == "qualify_growth_signal"
+    assert result["cards"][0]["actions"][1]["payload"]["capabilityKey"] == "dismiss_growth_signal"
+
+
+@pytest.mark.asyncio
+async def test_handle_search_growth_signals_empty_search_returns_capability_backed_actions():
+    class _Result:
+        def scalars(self):
+            return self
+
+        def all(self):
+            return []
+
+    business_profile_id = uuid4()
+    db = AsyncMock()
+    db.execute.return_value = _Result()
+
+    result = await cg._handle_search_growth_signals(
+        db=db,
+        scope={"businessProfileId": str(business_profile_id)},
+        args={"query": "R-Consulting", "limit": 5},
+        authorized_scope=SimpleNamespace(business_profile_id=business_profile_id),
+        invocation=SimpleNamespace(id=uuid4()),
+    )
+
+    assert result["success"] is True
+    assert result["data"]["count"] == 0
+    assert result["cards"][0]["type"] == "growth_empty_search"
+    assert result["cards"][0]["actions"][0]["payload"]["capabilityKey"] == "run_growth_radar_search"
+    assert result["cards"][0]["actions"][0]["payload"]["keywords"] == ["R-Consulting"]
+    assert result["cards"][0]["actions"][1]["payload"]["capabilityKey"] == "search_growth_signals"
+    assert result["cards"][0]["actions"][1]["payload"]["query"] == "R Consulting"
 
 
 @pytest.mark.asyncio

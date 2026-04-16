@@ -3331,8 +3331,20 @@ def _growth_signal_summary_card(
             ),
         ],
         "actions": [
-            {"id": "qualify", "label": "Qualify to lead", "kind": "primary", "eventType": "submit", "payload": {"signalId": str(signal.id)}},
-            {"id": "dismiss", "label": "Dismiss", "kind": "secondary", "eventType": "dismiss", "payload": {"signalId": str(signal.id)}},
+            {
+                "id": "qualify",
+                "label": "Qualify to lead",
+                "kind": "primary",
+                "eventType": "submit",
+                "payload": {"capabilityKey": "qualify_growth_signal", "signalId": str(signal.id)},
+            },
+            {
+                "id": "dismiss",
+                "label": "Dismiss",
+                "kind": "secondary",
+                "eventType": "submit",
+                "payload": {"capabilityKey": "dismiss_growth_signal", "signalId": str(signal.id)},
+            },
             {"id": "view_source", "label": "View source", "kind": "external", "eventType": "submit", "externalUrl": signal.source_url or ""},
         ],
     }
@@ -7039,8 +7051,20 @@ async def _handle_search_growth_signals(
                 }
             ],
             "actions": [
-                {"id": "qualify", "label": "Qualify to Lead", "kind": "primary", "eventType": "submit", "payload": {"signalId": str(sig.id)}},
-                {"id": "dismiss", "label": "Dismiss", "kind": "secondary", "eventType": "dismiss", "payload": {"signalId": str(sig.id)}},
+                {
+                    "id": "qualify",
+                    "label": "Qualify to Lead",
+                    "kind": "primary",
+                    "eventType": "submit",
+                    "payload": {"capabilityKey": "qualify_growth_signal", "signalId": str(sig.id)},
+                },
+                {
+                    "id": "dismiss",
+                    "label": "Dismiss",
+                    "kind": "secondary",
+                    "eventType": "submit",
+                    "payload": {"capabilityKey": "dismiss_growth_signal", "signalId": str(sig.id)},
+                },
                 {"id": "view_source", "label": "View Source", "kind": "external", "eventType": "submit", "externalUrl": sig.source_url or ""},
             ],
         })
@@ -7048,6 +7072,36 @@ async def _handle_search_growth_signals(
     if not signals:
         match_suffix = ' matching "' + query_text + '"' if query_text else ""
         empty_msg = f"No signals found{match_suffix}."
+        broadened_query = " ".join(part for part in re.split(r"[\W_]+", query_text) if part).strip()
+        radar_action_payload: dict[str, Any]
+        if query_text:
+            radar_action_payload = {
+                "capabilityKey": "run_growth_radar_search",
+                "platform": "web_search",
+                "keywords": [query_text],
+                "maxResults": 10,
+            }
+        else:
+            radar_action_payload = {"capabilityKey": "run_growth_radar"}
+        empty_actions: list[dict[str, Any]] = [
+            {
+                "id": "run_radar",
+                "label": "Run Demand Radar",
+                "kind": "primary",
+                "eventType": "submit",
+                "payload": radar_action_payload,
+            }
+        ]
+        if broadened_query and broadened_query != query_text:
+            empty_actions.append(
+                {
+                    "id": "broaden",
+                    "label": "Broaden Search",
+                    "kind": "secondary",
+                    "eventType": "submit",
+                    "payload": {"capabilityKey": "search_growth_signals", "query": broadened_query, "limit": limit},
+                }
+            )
         return {
             "success": True,
             "data": {"signals": [], "count": 0, "message": empty_msg},
@@ -7060,10 +7114,7 @@ async def _handle_search_growth_signals(
                     "description": f"{empty_msg} Run Demand Radar to discover new signals from Reddit, HackerNews, LinkedIn, and other sources.",
                     "status": "active",
                     "payload": {"query": query_text},
-                    "actions": [
-                        {"id": "run_radar", "label": "Run Demand Radar", "kind": "primary", "eventType": "submit"},
-                        {"id": "broaden", "label": "Broaden Search", "kind": "secondary", "eventType": "submit"},
-                    ],
+                    "actions": empty_actions,
                 }
             ],
         }

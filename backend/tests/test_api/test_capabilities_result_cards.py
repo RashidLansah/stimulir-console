@@ -1,19 +1,31 @@
+import pytest
+
 from app.api.v1.capabilities import _build_capability_result
 
 
-def test_build_capability_result_accepts_growth_lead_summary_card() -> None:
+@pytest.mark.parametrize(
+    "card_type",
+    [
+        "growth_lead_summary",
+        "growth_empty_search",
+        "growth_signal_result",
+        "engineering_pull_request_summary",
+        "custom_future_card",
+    ],
+)
+def test_build_capability_result_accepts_forward_compatible_card_types(card_type: str) -> None:
     result = _build_capability_result(
         {
             "success": True,
-            "data": {"lead": {"id": "lead-1"}},
+            "data": {"cardType": card_type},
             "cards": [
                 {
-                    "cardId": "lead-summary-1",
-                    "type": "growth_lead_summary",
+                    "cardId": "card-1",
+                    "type": card_type,
                     "status": "active",
-                    "title": "Arthur Goujon",
-                    "description": "Lead details updated.",
-                    "payload": {"leadId": "lead-1"},
+                    "title": "Example card",
+                    "description": "Card response should not fail validation.",
+                    "payload": {"cardType": card_type},
                 }
             ],
         },
@@ -22,5 +34,5 @@ def test_build_capability_result_accepts_growth_lead_summary_card() -> None:
 
     assert result.success is True
     assert len(result.cards) == 1
-    assert result.cards[0].type == "growth_lead_summary"
-    assert result.cards[0].payload["leadId"] == "lead-1"
+    assert result.cards[0].type == card_type
+    assert result.cards[0].payload["cardType"] == card_type

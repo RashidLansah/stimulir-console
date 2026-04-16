@@ -1128,6 +1128,7 @@ export function ExtAppCardHost({ cards, className, onSendPrompt }: { cards: Runt
       ...(action.payload || {}),
       values: readDraftValues(card),
     };
+    const capabilityKey = String((action.payload as Record<string, unknown> | undefined)?.capabilityKey || '').trim();
     updateBusy(card, true);
     try {
       if (action.confirmText && !window.confirm(action.confirmText)) return;
@@ -1228,6 +1229,32 @@ export function ExtAppCardHost({ cards, className, onSendPrompt }: { cards: Runt
         storeReturnTo(currentPath);
         const popup = window.open(action.externalUrl, '_blank', 'popup=yes,width=640,height=840');
         if (!popup) window.location.assign(action.externalUrl);
+        return;
+      }
+      if (capabilityKey) {
+        const draftArgs =
+          nextPayload.values && typeof nextPayload.values === 'object'
+            ? (nextPayload.values as Record<string, unknown>)
+            : {};
+        const capabilityArgs = {
+          ...draftArgs,
+          ...nextPayload,
+        };
+        delete (capabilityArgs as Record<string, unknown>).capabilityKey;
+        delete (capabilityArgs as Record<string, unknown>).values;
+        const response = await capabilitiesApi.execute({
+          key: capabilityKey,
+          scope: card.scope,
+          args: capabilityArgs,
+          confirmed: true,
+        });
+        applyUiActions(response);
+        const originalKey = runtimeCardKey(card);
+        setCardLocks((prev) => ({ ...prev, [originalKey]: null }));
+        replaceFromResponse(card, response);
+        if (response.result.success && (!response.result.cards || response.result.cards.length === 0)) {
+          addToast(response.result.data?.message || `${card.title} updated.`, 'success');
+        }
         return;
       }
       const response = await emitUiEvent(card, action, nextPayload);

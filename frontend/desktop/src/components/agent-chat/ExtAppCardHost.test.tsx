@@ -172,6 +172,95 @@ describe('ExtAppCardHost business profile onboarding card', () => {
   });
 });
 
+describe('ExtAppCardHost capability-backed submit actions', () => {
+  beforeEach(() => {
+    executeSpy.mockReset();
+  });
+
+  it('dispatches capability-backed submit actions through capabilities.execute', async () => {
+    executeSpy.mockResolvedValue({
+      invocationId: 'inv-radar-2',
+      result: {
+        success: true,
+        cards: [
+          {
+            cardId: 'growth-radar-search:inv-radar-2',
+            type: 'worker_dispatch_progress',
+            status: 'active',
+            title: 'Ad hoc radar search dispatched',
+            payload: {
+              taskId: 'task-1',
+            },
+            actions: [],
+          },
+        ],
+        uiActions: [],
+      },
+    });
+
+    const cards: RuntimeExtAppCard[] = [
+      {
+        invocationId: 'inv-radar-1',
+        scope: {
+          businessProfileId: 'bp-1',
+          opsDomain: 'growth_ops',
+          mode: 'chat',
+        },
+        cardId: 'empty-signal-search',
+        type: 'growth_empty_search',
+        status: 'active',
+        title: 'No signals found',
+        payload: {
+          query: 'R-Consulting',
+        },
+        actions: [
+          {
+            id: 'run_radar',
+            label: 'Run Demand Radar',
+            kind: 'primary',
+            eventType: 'submit',
+            payload: {
+              capabilityKey: 'run_growth_radar_search',
+              platform: 'web_search',
+              keywords: ['R-Consulting'],
+              maxResults: 10,
+            },
+          },
+        ],
+      },
+    ];
+
+    render(
+      <MemoryRouter>
+        <ToastProvider>
+          <ExtAppCardHost cards={cards} />
+        </ToastProvider>
+      </MemoryRouter>
+    );
+
+    fireEvent.click(screen.getByText('Run Demand Radar'));
+
+    await waitFor(() => {
+      expect(executeSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          key: 'run_growth_radar_search',
+          scope: expect.objectContaining({
+            businessProfileId: 'bp-1',
+            opsDomain: 'growth_ops',
+            mode: 'chat',
+          }),
+          args: expect.objectContaining({
+            platform: 'web_search',
+            keywords: ['R-Consulting'],
+            maxResults: 10,
+          }),
+          confirmed: true,
+        })
+      );
+    });
+  });
+});
+
 describe('ExtAppCardHost email recipient collapse behavior', () => {
   beforeEach(() => {
     executeSpy.mockReset();

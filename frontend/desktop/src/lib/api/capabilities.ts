@@ -3,7 +3,7 @@ import apiClient from './client';
 export type CapabilityOpsDomain = 'finance_ops' | 'growth_ops' | 'engineering_ops';
 export type CapabilityMode = 'chat' | 'govern';
 export type CapabilityModeContext = 'workspace' | 'task' | 'swipe' | 'list' | 'board' | 'setup';
-export type ExtAppCardType =
+export type KnownExtAppCardType =
   | 'business_profile_confirm'
   | 'free_tier_active'
   | 'onboarding_goal_select'
@@ -20,14 +20,17 @@ export type ExtAppCardType =
   | 'batch_approval_summary'
   | 'sync_status'
   | 'worker_dispatch_progress'
+  | 'growth_empty_search'
   | 'growth_radar_results'
   | 'growth_segment_compare'
   | 'growth_experiment_summary'
   | 'growth_analysis_report'
+  | 'growth_signal_result'
   | 'engineering_integration_summary'
   | 'engineering_pull_request_summary'
   | 'engineering_linear_issue_summary'
   | 'growth_lead_summary';
+export type ExtAppCardType = KnownExtAppCardType | (string & {});
 export type ExtAppCardStatus =
   | 'pending'
   | 'active'

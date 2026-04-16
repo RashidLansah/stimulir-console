@@ -123,26 +123,9 @@ class ExtAppAction(BaseModel):
 
 class ExtAppCard(BaseModel):
     cardId: str
-    type: Literal[
-        "business_profile_confirm",
-        "free_tier_active",
-        "onboarding_goal_select",
-        "plan_selection",
-        "integration_connect",
-        "integration_disconnect",
-        "first_task_launcher",
-        "subscription_nudge",
-        "usage_limit_notice",
-        "domain_preferences",
-        "enter_workspace",
-        "pending_confirmation",
-        "task_detail_edit",
-        "batch_approval_summary",
-        "sync_status",
-        "worker_dispatch_progress",
-        "growth_lead_summary",
-        "invoice_chase_sent",
-    ]
+    # Card types evolve faster than the REST response model; keep this forward
+    # compatible so new capability cards do not 500 until the API layer is updated.
+    type: str = Field(min_length=1)
     status: Literal["pending", "active", "in_progress", "awaiting_external", "complete", "failed", "dismissed"]
     title: str
     subtitle: Optional[str] = None
