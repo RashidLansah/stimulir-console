@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
@@ -66,6 +67,84 @@ def test_create_job_forwards_optional_input_document_id(monkeypatch):
     assert kwargs["json_body"]["input_document_id"] == "doc-in-1"
 
 
+def test_create_job_repairs_storage_origin_and_infers_existing_document_id(monkeypatch):
+    profile_id = uuid4()
+    user_id = str(uuid4())
+    existing_doc_id = uuid4()
+
+    fake_db = AsyncMock()
+    fake_db.execute = AsyncMock(return_value=_Result(existing_doc_id))
+
+    require_access = AsyncMock(return_value=None)
+    doc_post = AsyncMock(return_value={"job_id": "job-2"})
+    monkeypatch.setattr(bank_statements, "_require_business_profile_access", require_access)
+    monkeypatch.setattr(bank_statements, "_doc_post", doc_post)
+    monkeypatch.setattr(bank_statements.settings, "SUPABASE_URL", "https://test.supabase.co")
+    monkeypatch.setattr(bank_statements.supabase_storage_service, "_base_url", "https://test.supabase.co")
+
+    app = _build_app(fake_db, user_id)
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/v1/bank-statements/jobs",
+            headers={"Authorization": "Bearer test"},
+            json={
+                "business_profile_id": str(profile_id),
+                "input_file_url": "https://broken.supabase.co/storage/v1/object/public/session-recordings/chat-attachments/test-profile/statement.pdf",
+            },
+        )
+
+    assert resp.status_code == 200
+    _, kwargs = doc_post.await_args
+    assert kwargs["json_body"]["input_file_url"] == (
+        "https://test.supabase.co/storage/v1/object/public/"
+        "session-recordings/chat-attachments/test-profile/statement.pdf"
+    )
+    assert kwargs["json_body"]["input_document_id"] == str(existing_doc_id)
+
+
+def test_create_job_can_resolve_public_url_from_input_document_id(monkeypatch):
+    profile_id = uuid4()
+    user_id = str(uuid4())
+    document_id = uuid4()
+
+    fake_db = AsyncMock()
+    fake_db.execute = AsyncMock()
+
+    require_access = AsyncMock(return_value=None)
+    doc_post = AsyncMock(return_value={"job_id": "job-3"})
+    get_document = AsyncMock(
+        return_value=SimpleNamespace(
+            id=document_id,
+            bucket="session-recordings",
+            storage_key="chat-attachments/test-profile/statement.pdf",
+        )
+    )
+    monkeypatch.setattr(bank_statements, "_require_business_profile_access", require_access)
+    monkeypatch.setattr(bank_statements, "_doc_post", doc_post)
+    monkeypatch.setattr(bank_statements, "get_document_for_profile", get_document)
+    monkeypatch.setattr(bank_statements.settings, "SUPABASE_URL", "https://test.supabase.co")
+    monkeypatch.setattr(bank_statements.supabase_storage_service, "_base_url", "https://test.supabase.co")
+
+    app = _build_app(fake_db, user_id)
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/v1/bank-statements/jobs",
+            headers={"Authorization": "Bearer test"},
+            json={
+                "business_profile_id": str(profile_id),
+                "input_document_id": str(document_id),
+            },
+        )
+
+    assert resp.status_code == 200
+    _, kwargs = doc_post.await_args
+    assert kwargs["json_body"]["input_file_url"] == (
+        "https://test.supabase.co/storage/v1/object/public/"
+        "session-recordings/chat-attachments/test-profile/statement.pdf"
+    )
+    assert kwargs["json_body"]["input_document_id"] == str(document_id)
+
+
 def test_ingest_job_creates_tasks_with_doccli_output_document_ids(monkeypatch):
     profile_id = uuid4()
     user_id = str(uuid4())
@@ -92,8 +171,20 @@ def test_ingest_job_creates_tasks_with_doccli_output_document_ids(monkeypatch):
             }
         if path.endswith("/jobs/job-1/transactions"):
             return [
-                {"date": "2026-02-01", "amount": -10.5, "currency": "GBP", "description": "Coffee", "reference": "ref-1"},
-                {"date": "2026-02-02", "amount": 20.0, "currency": "GBP", "description": "Refund", "reference": "ref-2"},
+                {
+                    "date": "2026-02-01",
+                    "amount": -25.0,
+                    "currency": "GBP",
+                    "description": "CAR Linkedin P1037609844",
+                    "reference": "ref-1",
+                },
+                {
+                    "date": "2026-02-02",
+                    "amount": 75.0,
+                    "currency": "GBP",
+                    "description": "MOR From Oluwatosin D • Director Loan",
+                    "reference": "ref-2",
+                },
             ]
         raise AssertionError(f"Unexpected doc get path: {path}")
 
@@ -115,7 +206,23 @@ def test_ingest_job_creates_tasks_with_doccli_output_document_ids(monkeypatch):
     assert fake_db.add.call_count == 2
 
     first_task = fake_db.add.call_args_list[0].args[0]
+    assert first_task.status == bank_statements.TaskStatus.PENDING.value
     extracted = first_task.extracted_data or {}
     assert extracted["doccli_job_id"] == "job-1"
     assert extracted["output_csv_document_id"] == "doc-csv-1"
     assert extracted["output_json_document_id"] == "doc-json-1"
+    assert extracted["vendor_name"] == "Linkedin"
+    assert extracted["contact_name"] == "Linkedin"
+    assert extracted["statement_description"] == "CAR Linkedin P1037609844"
+    assert extracted["description"] == "Linkedin"
+    assert extracted["ingestion_skip_research"] is True
+    assert first_task.summary == "Review statement payment GBP 25.00 - Linkedin"
+
+    second_task = fake_db.add.call_args_list[1].args[0]
+    second_extracted = second_task.extracted_data or {}
+    assert second_task.status == bank_statements.TaskStatus.PENDING.value
+    assert second_extracted["vendor_name"] == "Oluwatosin D"
+    assert second_extracted["description"] == "Oluwatosin D - Director Loan"
+    assert second_extracted["statement_note"] == "Director Loan"
+    assert second_extracted["statement_direction_hint"] == "inbound"
+    assert second_task.summary == "Review statement receipt GBP 75.00 - Oluwatosin D - Director Loan"

@@ -11,6 +11,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.api import deps
+from app.core.database import get_db
 
 TEST_USER_ID = "11111111-1111-1111-1111-111111111111"
 TEST_BP_ID = "22222222-2222-2222-2222-222222222222"
@@ -69,6 +70,17 @@ def _scope_for_test(bp_id: str = TEST_BP_ID) -> SimpleNamespace:
     return SimpleNamespace(business_profile_id=UUID(bp_id), profile=None)
 
 
+def _internal_media_app(module, fake_db: AsyncMock | None = None) -> FastAPI:
+    app = FastAPI()
+    app.include_router(module.router, prefix="/api/v1/internal/media")
+
+    async def _fake_db():
+        yield fake_db or AsyncMock()
+
+    app.dependency_overrides[get_db] = _fake_db
+    return app
+
+
 def test_internal_media_upload_requires_internal_key(monkeypatch):
     from app.api.v1 import internal_media
 
@@ -84,8 +96,7 @@ def test_internal_media_upload_requires_internal_key(monkeypatch):
         AsyncMock(return_value="https://example.com/file"),
     )
 
-    app = FastAPI()
-    app.include_router(internal_media.router, prefix="/api/v1/internal/media")
+    app = _internal_media_app(internal_media)
 
     with TestClient(app) as client:
         resp = client.post(
@@ -106,6 +117,9 @@ def test_internal_media_upload_requires_internal_key(monkeypatch):
         body = resp.json()
         assert body["url"] == "https://example.com/file"
         assert body["business_profile_id"] == "bp-1"
+        assert body["document_id"] is None
+
+    app.dependency_overrides.clear()
 
 
 def test_internal_media_upload_allows_doccli_without_key(monkeypatch):
@@ -120,8 +134,7 @@ def test_internal_media_upload_allows_doccli_without_key(monkeypatch):
         AsyncMock(return_value="https://example.com/doc"),
     )
 
-    app = FastAPI()
-    app.include_router(internal_media.router, prefix="/api/v1/internal/media")
+    app = _internal_media_app(internal_media)
 
     with TestClient(app) as client:
         resp = client.post(
@@ -131,6 +144,9 @@ def test_internal_media_upload_allows_doccli_without_key(monkeypatch):
         )
         assert resp.status_code == 200
         assert resp.json()["url"] == "https://example.com/doc"
+        assert resp.json()["document_id"] is None
+
+    app.dependency_overrides.clear()
 
 
 def test_internal_media_upload_allows_mailcli_without_key(monkeypatch):
@@ -145,8 +161,7 @@ def test_internal_media_upload_allows_mailcli_without_key(monkeypatch):
         AsyncMock(return_value="https://example.com/mail"),
     )
 
-    app = FastAPI()
-    app.include_router(internal_media.router, prefix="/api/v1/internal/media")
+    app = _internal_media_app(internal_media)
 
     with TestClient(app) as client:
         resp = client.post(
@@ -156,6 +171,55 @@ def test_internal_media_upload_allows_mailcli_without_key(monkeypatch):
         )
         assert resp.status_code == 200
         assert resp.json()["url"] == "https://example.com/mail"
+        assert resp.json()["document_id"] is None
+
+    app.dependency_overrides.clear()
+
+
+def test_internal_media_upload_persists_document_id_for_valid_profile(monkeypatch):
+    from app.api.v1 import internal_media
+
+    fake_db = AsyncMock()
+    fake_doc = SimpleNamespace(id=UUID("33333333-3333-3333-3333-333333333333"))
+
+    monkeypatch.setattr(internal_media.settings, "MAILCLI_INTERNAL_API_KEY", "tool-key")
+    monkeypatch.setattr(internal_media.settings, "ACCOUNTINGCLI_INTERNAL_API_KEY", "")
+    monkeypatch.setattr(internal_media.settings, "DOCCLI_INTERNAL_API_KEY", "")
+    monkeypatch.setattr(
+        internal_media.supabase_storage_service,
+        "upload_generic",
+        AsyncMock(return_value="https://example.com/file"),
+    )
+    create_doc = AsyncMock(return_value=fake_doc)
+    monkeypatch.setattr(internal_media, "create_finance_document", create_doc)
+
+    app = _internal_media_app(internal_media, fake_db=fake_db)
+
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/v1/internal/media/upload",
+            headers={"X-Internal-API-Key": "tool-key"},
+            files={"file": ("x.txt", b"hello", "text/plain")},
+            data={
+                "business_profile_id": "22222222-2222-2222-2222-222222222222",
+                "provider": "mailcli",
+                "metadata_json": "{\"document_kind\":\"bank_statement_output_json\"}",
+            },
+        )
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["document_id"] == "33333333-3333-3333-3333-333333333333"
+    assert fake_db.commit.await_count == 1
+    args, _ = create_doc.await_args
+    inp = args[1]
+    assert inp.storage_key.startswith(
+        "tool-artifacts/22222222-2222-2222-2222-222222222222/mailcli/"
+    )
+    assert inp.storage_key.endswith("_x.txt")
+    assert inp.document_kind == "bank_statement_output_json"
+
+    app.dependency_overrides.clear()
 
 
 def test_tool_mail_authorize_url_proxies(monkeypatch):

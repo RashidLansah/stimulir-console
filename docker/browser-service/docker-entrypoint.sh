@@ -9,6 +9,7 @@ BROWSER_SERVICE_PID=""
 MAILCLI_PID=""
 ACCOUNTINGCLI_PID=""
 DOCCLI_PID=""
+DOCCLI_WORKER_PID=""
 
 cleanup() {
     kill "$XVFB_PID" 2>/dev/null || true
@@ -19,6 +20,7 @@ cleanup() {
     kill "$MAILCLI_PID" 2>/dev/null || true
     kill "$ACCOUNTINGCLI_PID" 2>/dev/null || true
     kill "$DOCCLI_PID" 2>/dev/null || true
+    kill "$DOCCLI_WORKER_PID" 2>/dev/null || true
 }
 trap cleanup EXIT
 
@@ -81,6 +83,7 @@ monitor_critical_processes() {
         "$MAILCLI_PID" \
         "$ACCOUNTINGCLI_PID" \
         "$DOCCLI_PID" \
+        "$DOCCLI_WORKER_PID" \
         "$CHAT_ADAPTER_RUNTIME_PID" \
         "$AGENT_PING_PID"
     do
@@ -364,6 +367,13 @@ if [ "${EXECUTION_ENGINE_ENABLE_EMBEDDED_TOOLS:-true}" = "true" ]; then
 
     if [ -n "$DOCCLI_PID" ]; then
         wait_for_embedded_tool_health "doccli" "$DOCCLI_PID" "http://127.0.0.1:${DOCCLI_PORT:-8003}/health" 30 "/tmp/doccli.log"
+        if [ "${DOCCLI_PROCESS_INLINE:-false}" = "true" ]; then
+            echo "INFO: doccli inline processing enabled; skipping doccli worker startup"
+        else
+            start_embedded_tool "doccli-worker" "/tmp/doccli-worker.log" "DOCCLI_WORKER_PID" \
+                env PYTHONPATH="/opt/tools/doccli/vendor:/opt/tools/doccli:${PYTHONPATH:-}" \
+                python3 /opt/tools/doccli/app/worker.py
+        fi
     fi
 fi
 

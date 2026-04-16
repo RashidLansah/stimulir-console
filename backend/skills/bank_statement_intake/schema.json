@@ -1,0 +1,24 @@
+{
+  "id": "bank_statement_intake",
+  "name": "Bank Statement Intake",
+  "domain": "finance_ops",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "bank statement",
+    "statement upload",
+    "attached statement",
+    "import statement",
+    "ingest statement",
+    "ingest bank statement",
+    "create bank transaction tasks",
+    "create new bank transactions",
+    "create new bank transactions for bank reconciliation",
+    "import bank transactions from statement",
+    "reconcile this statement",
+    "from this attached statement",
+    "bank statement into tasks"
+  ],
+  "output_format": "tool_intents",
+  "requires_data": [],
+  "inline": false
+}

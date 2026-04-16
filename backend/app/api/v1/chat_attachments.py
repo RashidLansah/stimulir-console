@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api import deps
 from app.api.v1.business_settings import check_business_access
 from app.core.database import get_db
+from app.services.finance_documents import DocumentCreateInput, create_finance_document, sha256_hex
 from app.services.growth_llm import get_growth_llm
 from app.services.supabase_storage import supabase_storage_service
 
@@ -186,6 +187,7 @@ async def upload_chat_attachment(
 
     attachment_id = f"attachment-{uuid4().hex[:12]}"
     stamped_name = f"{int(time.time())}_{attachment_id}_{safe_name}"
+    storage_key = f"chat-attachments/{business_profile_id}/{normalized_domain}/{stamped_name}"
     file_url = await supabase_storage_service.upload_generic(
         file_name=stamped_name,
         file_data=payload,
@@ -212,6 +214,37 @@ async def upload_chat_attachment(
         )
 
     summary = _summarize_preview(preview_text) or f"{safe_name} attached to {normalized_domain} workspace."
+    document_id: str | None = None
+    if normalized_domain == "finance":
+        try:
+            created_by = UUID(str(current_user["id"]))
+        except Exception:
+            created_by = None
+        try:
+            doc = await create_finance_document(
+                db,
+                DocumentCreateInput(
+                    business_profile_id=business_profile_id,
+                    bucket="session-recordings",
+                    storage_key=storage_key,
+                    document_kind="chat_attachment",
+                    content_type=content_type or "application/octet-stream",
+                    size_bytes=len(payload),
+                    source="chat_attachment_upload",
+                    source_ref={
+                        "attachment_id": attachment_id,
+                        "file_name": safe_name,
+                        "ops_domain": normalized_domain,
+                        "file_url": file_url,
+                    },
+                    created_by=created_by,
+                    sha256=sha256_hex(payload),
+                ),
+            )
+            await db.commit()
+            document_id = str(doc.id)
+        except Exception:
+            await db.rollback()
 
     return {
         "id": attachment_id,
@@ -225,4 +258,7 @@ async def upload_chat_attachment(
         "summary": summary,
         "ops_domain": normalized_domain,
         "uploaded_by": current_user["id"],
+        "document_id": document_id,
+        "bucket": "session-recordings",
+        "storage_key": storage_key,
     }

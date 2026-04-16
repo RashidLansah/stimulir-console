@@ -337,10 +337,11 @@ locals {
               EXECUTION_ENGINE_ENABLE_EMBEDDED_TOOLS = var.execution_engine_enable_tool_sidecars ? "true" : "false"
               EXECUTION_ENGINE_ENABLE_MAILCLI        = var.execution_engine_enable_tool_sidecars ? "true" : "false"
               EXECUTION_ENGINE_ENABLE_ACCOUNTINGCLI  = var.execution_engine_enable_tool_sidecars ? "true" : "false"
-              EXECUTION_ENGINE_ENABLE_DOCCLI         = "false"
+              EXECUTION_ENGINE_ENABLE_DOCCLI         = var.execution_engine_enable_tool_sidecars ? "true" : "false"
               MAILCLI_PORT                           = "8001"
               ACCOUNTINGCLI_PORT                     = "8002"
               DOCCLI_PORT                            = "8003"
+              DOCCLI_PROCESS_INLINE                  = var.execution_engine_enable_tool_sidecars ? "true" : "false"
               MAILCLI_USE_AWS_SECRETS_MANAGER        = "false"
               AWS_REGION                             = var.aws_region
               AWS_SECRETS_MANAGER_SECRET_IDS = join(",", compact([
@@ -393,6 +394,9 @@ locals {
               ACCOUNTINGCLI_INTERNAL_API_KEY     = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:ACCOUNTINGCLI_INTERNAL_API_KEY::"
               ACCOUNTINGCLI_TOKEN_ENCRYPTION_KEY = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:ACCOUNTINGCLI_TOKEN_ENCRYPTION_KEY::"
               ACCOUNTINGCLI_DATABASE_URL         = "${try(module.secrets_manager.secret_arns["backend/supabase"], "")}:TOOL_DATABASE_URL::"
+              DOCCLI_INTERNAL_API_KEY            = "${try(module.secrets_manager.secret_arns["backend/doccli"], "")}:DOCCLI_INTERNAL_API_KEY::"
+              DOCCLI_DATABASE_URL                = "${try(module.secrets_manager.secret_arns["backend/supabase"], "")}:DATABASE_URL::"
+              DOCCLI_VISION_MODEL                = "${try(module.secrets_manager.secret_arns["backend/doccli"], "")}:DOCCLI_VISION_MODEL::"
               XERO_CLIENT_ID                     = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:XERO_CLIENT_ID::"
               XERO_CLIENT_SECRET                 = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:XERO_CLIENT_SECRET::"
               XERO_SCOPE                         = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:XERO_SCOPE::"
@@ -420,10 +424,11 @@ locals {
             var.execution_engine_enable_tool_sidecars ? [
               { containerPort = 8001, protocol = "tcp" },
               { containerPort = 8002, protocol = "tcp" },
+              { containerPort = 8003, protocol = "tcp" },
             ] : []
           )
           health_check = {
-            command     = ["CMD-SHELL", "curl -fsS http://localhost:8888/health >/dev/null && curl -fsS http://localhost:8001/health >/dev/null && curl -fsS http://localhost:8002/health >/dev/null || exit 1"]
+            command     = ["CMD-SHELL", var.execution_engine_enable_tool_sidecars ? "curl -fsS http://localhost:8888/health >/dev/null && curl -fsS http://localhost:8001/health >/dev/null && curl -fsS http://localhost:8002/health >/dev/null && curl -fsS http://localhost:8003/health >/dev/null || exit 1" : "curl -fsS http://localhost:8888/health >/dev/null || exit 1"]
             interval    = 30
             timeout     = 10
             retries     = 3

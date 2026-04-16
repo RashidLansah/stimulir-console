@@ -55,6 +55,11 @@
       Use this when the provider is not connected yet but there is a pending or previously attempted connection flow that should be cleaned up.
     - connect_mail_oauth [inline card]: Connect Gmail/Outlook — inline OAuth card.
       Supported: gmail, outlook.
+    - ingest_bank_statement: Extract transactions from an uploaded bank statement and create bank transaction review tasks.
+      Use this when the user pinned a statement PDF/image and wants to create or import bank transactions for reconciliation.
+      Pull the `document_id` from the pinned attachment data when available and pass it as `inputDocumentId`.
+      Also pass the pinned attachment `file_url` as `fileUrl`.
+      Do NOT say statement ingestion is unsupported if this capability is available.
     - send_chase_message [confirmation required]: Send a Slack DM chasing for
       missing invoices/receipts. See the invoice_chase skill for full usage.
       Always use channel="slack". Recipient resolves against <slack_workspace_members>.
@@ -132,6 +137,7 @@
     - User says "disconnect Xero" and Xero is connected → immediately output tool_intents with disconnect_integration
     - User says "disconnect Xero" and Xero is pending OAuth / previously attempted → immediately output tool_intents with cancel_connect_integration
     - User says "approve this task" → immediately output tool_intents with approve_task
+    - User pins a bank statement and says "create bank transaction tasks", "ingest this statement", or "import this for reconciliation" → immediately output tool_intents with ingest_bank_statement using the attachment inputDocumentId when present, plus the attachment fileUrl
     - User says "chase/remind/ping/reach out to [name]" → immediately output tool_intents with send_chase_message
     - User confirms an action ("yes", "do it", "go ahead", "kick it off") → immediately output tool_intents
     - Do NOT ask for permission twice. If the user already said what they want, execute it.

@@ -14,6 +14,7 @@
 FROM ghcr.io/tosi-n/agent-ping:0.4.3 AS agent_ping_runtime
 FROM ghcr.io/tosi-n/mailcli:v0.1.13 AS mailcli_runtime
 FROM ghcr.io/tosi-n/accountingcli:v0.1.15 AS accountingcli_runtime
+FROM ghcr.io/tosi-n/doccli:v0.1.2 AS doccli_runtime
 
 FROM python:3.11-slim
 
@@ -86,6 +87,7 @@ COPY embedded-chat-adapter /opt/embedded-chat-adapter
 # without requiring extra containers.
 COPY --from=mailcli_runtime /app /opt/tools/mailcli
 COPY --from=accountingcli_runtime /app /opt/tools/accountingcli
+COPY --from=doccli_runtime /app /opt/tools/doccli
 
 # Patch embedded accountingcli OAuth-state expiry check for SQLite naive datetimes.
 RUN python3 - <<'PY'
@@ -127,6 +129,65 @@ source = source.replace(token_line, token_block, 1)
 path.write_text(source, encoding="utf-8")
 PY
 
+# Patch embedded doccli vendored choreo client to use httpx.Response.json() synchronously.
+RUN python3 - <<'PY'
+from pathlib import Path
+
+path = Path("/opt/tools/doccli/vendor/choreo/client.py")
+source = path.read_text(encoding="utf-8")
+patched = source.replace("await response.json()", "response.json()")
+if patched == source:
+    raise SystemExit("Unable to patch embedded doccli choreo client response.json calls")
+path.write_text(patched, encoding="utf-8")
+PY
+
+# Patch embedded doccli PDF extraction to fall back to PyPDF when docling is unavailable.
+RUN python3 - <<'PY'
+from pathlib import Path
+
+path = Path("/opt/tools/doccli/app/docling_pipeline.py")
+source = path.read_text(encoding="utf-8")
+old = '    from docling.document_converter import DocumentConverter  # type: ignore\n\n    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=True) as f:\n        f.write(pdf_bytes)\n        f.flush()\n        converter = DocumentConverter()\n        result = converter.convert(f.name)\n        return result.document.export_to_markdown()\n'
+new = '''    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=True) as f:\n        f.write(pdf_bytes)\n        f.flush()\n        try:\n            from docling.document_converter import DocumentConverter  # type: ignore\n        except ModuleNotFoundError:\n            from pypdf import PdfReader\n\n            reader = PdfReader(f.name)\n            pages = [(page.extract_text() or "").strip() for page in reader.pages]\n            text = "\\n\\n".join(part for part in pages if part).strip()\n            if not text:\n                raise RuntimeError("PDF extraction produced no text")\n            return text\n\n        converter = DocumentConverter()\n        result = converter.convert(f.name)\n        return result.document.export_to_markdown()\n'''
+if old not in source:
+    raise SystemExit("Unable to patch embedded doccli PDF extraction fallback")
+path.write_text(source.replace(old, new, 1), encoding="utf-8")
+PY
+
+# Patch embedded doccli to process bank-statement jobs inline when requested.
+RUN python3 - <<'PY'
+from pathlib import Path
+
+path = Path("/opt/tools/doccli/app/main.py")
+source = path.read_text(encoding="utf-8")
+
+old_imports = "import os\nfrom typing import Any\nfrom uuid import UUID\n"
+new_imports = "import asyncio\nimport inspect\nimport logging\nimport os\nfrom typing import Any\nfrom uuid import UUID\n"
+if old_imports not in source:
+    raise SystemExit("Unable to patch embedded doccli imports for inline processing")
+source = source.replace(old_imports, new_imports, 1)
+
+old_worker_import = "from app.internal_auth import require_internal_api_key\n"
+new_worker_import = "from app.internal_auth import require_internal_api_key\nfrom app.worker import process_job\n"
+if old_worker_import not in source:
+    raise SystemExit("Unable to patch embedded doccli worker import")
+source = source.replace(old_worker_import, new_worker_import, 1)
+
+anchor = 'app = FastAPI(title="doccli", version="0.1.0")\n\n\n@app.on_event("startup")\n'
+insertion = '''app = FastAPI(title="doccli", version="0.1.0")\nlogger = logging.getLogger(__name__)\n\n\nclass _InlineCtx:\n    def __init__(self, data: dict[str, Any]):\n        self.data = data\n\n\nclass _InlineStep:\n    async def run(self, name: str, fn):\n        try:\n            result = fn()\n            if inspect.isawaitable(result):\n                return await result\n            return result\n        except Exception:\n            logger.exception("Inline doccli step failed: %s", name)\n            raise\n\n\nasync def _run_job_inline(job_id: str, business_profile_id: str, user_id: str) -> None:\n    try:\n        await process_job(\n            _InlineCtx(\n                {\n                    "job_id": job_id,\n                    "business_profile_id": business_profile_id,\n                    "user_id": user_id,\n                }\n            ),\n            _InlineStep(),\n        )\n    except Exception:\n        logger.exception("Inline doccli job failed: %s", job_id)\n\n\n@app.on_event("startup")\n'''
+if anchor not in source:
+    raise SystemExit("Unable to patch embedded doccli inline helper block")
+source = source.replace(anchor, insertion, 1)
+
+old_create = '''    event = await choreo.send(\n        "doccli.bank_statement.process",\n        {\n            "job_id": job.id,\n            "business_profile_id": str(body.business_profile_id),\n            "user_id": str(body.user_id),\n        },\n        idempotency_key=f"doccli:bank_statement:{job.id}",\n        user_id=str(body.user_id),\n    )\n\n    return {"job_id": job.id, "choreo_event_id": event.get("event_id"), "choreo_run_ids": event.get("run_ids")}\n'''
+new_create = '''    if os.getenv("DOCCLI_PROCESS_INLINE", "").strip().lower() in {"1", "true", "yes", "on"}:\n        asyncio.create_task(_run_job_inline(job.id, str(body.business_profile_id), str(body.user_id)))\n        return {"job_id": job.id, "choreo_event_id": None, "choreo_run_ids": [], "processing_mode": "inline"}\n\n    event = await choreo.send(\n        "doccli.bank_statement.process",\n        {\n            "job_id": job.id,\n            "business_profile_id": str(body.business_profile_id),\n            "user_id": str(body.user_id),\n        },\n        idempotency_key=f"doccli:bank_statement:{job.id}",\n        user_id=str(body.user_id),\n    )\n\n    return {"job_id": job.id, "choreo_event_id": event.get("event_id"), "choreo_run_ids": event.get("run_ids")}\n'''
+if old_create not in source:
+    raise SystemExit("Unable to patch embedded doccli create_job inline processing block")
+source = source.replace(old_create, new_create, 1)
+
+path.write_text(source, encoding="utf-8")
+PY
+
 # Install dependencies used by embedded tool APIs.
 RUN pip install --no-cache-dir \
     "sqlalchemy[asyncio]>=2.0.25" \
@@ -135,7 +196,8 @@ RUN pip install --no-cache-dir \
     "aiosqlite>=0.20.0" \
     "cryptography>=42.0.0" \
     "boto3>=1.34.0" \
-    "asyncpg>=0.29.0"
+    "asyncpg>=0.29.0" \
+    "pypdf>=5.0.0"
 
 # Create directories for temporary files and playwright browsers
 RUN mkdir -p /tmp/browser-sessions /opt/playwright-browsers

@@ -142,10 +142,12 @@ def test_build_empty_state_prompts_disambiguates_finance_chase_examples():
     labels = [prompt.label for prompt in prompts]
     prompts_by_label = {prompt.label: prompt.prompt for prompt in prompts}
 
+    assert labels[0] == "Import bank statement"
     assert "Unpaid invoices" in labels
     assert "Missing receipts" in labels
     assert "Cash position" in labels
     assert "Bank reconciliation" in labels
+    assert prompts_by_label["Import bank statement"] == "Create new bank transaction tasks from this attached bank statement for reconciliation."
     assert prompts_by_label["Unpaid invoices"] == "Which customer invoices are still unpaid, and which ones should I chase first?"
     assert prompts_by_label["Missing receipts"] == "Which business expenses are still missing receipts or invoices, and who do I need to chase?"
 

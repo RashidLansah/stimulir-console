@@ -41,6 +41,16 @@ def _is_terminal_status(status: str | None) -> bool:
     }
 
 
+def _is_truthy_flag(value: object) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes"}
+    return False
+
+
 @event.listens_for(Session, "before_flush")
 def enforce_choreo_queue_invariants(
     session: Session,
@@ -71,6 +81,10 @@ def enforce_choreo_queue_invariants(
         if _is_terminal_status(obj.status):
             continue
 
+        extracted = obj.extracted_data if isinstance(obj.extracted_data, dict) else {}
+        if _is_truthy_flag(extracted.get("ingestion_skip_research")):
+            continue
+
         score = obj.confidence_score
         if score is None or score >= LOW_CONFIDENCE_THRESHOLD:
             continue
@@ -88,11 +102,7 @@ def enforce_choreo_queue_invariants(
             obj.leased_at = None
             obj.lease_expires_at = None
 
-            source = None
-            try:
-                source = (obj.extracted_data or {}).get("source")
-            except Exception:
-                source = None
+            source = extracted.get("source")
 
             logger.info(
                 "Coerced low-confidence bank_transaction to queued leased (pending->leased). task_id=%s source=%s",

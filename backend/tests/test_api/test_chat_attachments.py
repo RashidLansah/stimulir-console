@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
@@ -65,6 +66,7 @@ def test_upload_chat_attachment_returns_plain_text_preview(monkeypatch):
 def test_upload_chat_attachment_uses_vision_for_images(monkeypatch):
     profile_id = uuid4()
     user_id = str(uuid4())
+    document_id = uuid4()
 
     fake_db = AsyncMock()
     require_access = AsyncMock(return_value=None)
@@ -76,10 +78,12 @@ def test_upload_chat_attachment_uses_vision_for_images(monkeypatch):
         }
     )
     fake_llm = type("FakeLLM", (), {"analyze_image": analyze_image})()
+    create_document = AsyncMock(return_value=SimpleNamespace(id=document_id))
 
     monkeypatch.setattr(chat_attachments, "check_business_access", require_access)
     monkeypatch.setattr(chat_attachments.supabase_storage_service, "upload_generic", upload_generic)
     monkeypatch.setattr(chat_attachments, "get_growth_llm", lambda: fake_llm)
+    monkeypatch.setattr(chat_attachments, "create_finance_document", create_document)
 
     app = _build_app(fake_db, user_id)
     with TestClient(app) as client:
@@ -101,4 +105,8 @@ def test_upload_chat_attachment_uses_vision_for_images(monkeypatch):
     assert payload["preview_source"] == "vision"
     assert "Acme Labs" in payload["preview_text"]
     assert payload["summary"].startswith("Receipt image")
+    assert payload["document_id"] == str(document_id)
+    assert payload["bucket"] == "session-recordings"
+    assert "chat-attachments" in payload["storage_key"]
     assert analyze_image.await_count == 1
+    assert create_document.await_count == 1

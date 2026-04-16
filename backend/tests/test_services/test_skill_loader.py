@@ -136,3 +136,17 @@ async def test_match_and_format_skill_prefers_send_via_email_for_follow_up_email
     assert 'active_skill id="send_via_email"' in (block or "")
     assert "For normal send/reply/follow-up emails, DO NOT include `artifact_content`." in (block or "")
     assert "Always include the artifact content" not in (block or "")
+
+
+@pytest.mark.asyncio
+async def test_match_and_format_skill_prefers_bank_statement_intake_for_statement_import_requests():
+    block, metadata = await match_and_format_skill(
+        "Create new bank transactions for bank reconciliation from this attached statement",
+        domain="finance_ops",
+        runtime_context=None,
+    )
+
+    assert metadata is not None
+    assert metadata["skill_id"] == "bank_statement_intake"
+    assert 'active_skill id="bank_statement_intake"' in (block or "")
+    assert "ingest_bank_statement" in (block or "")

@@ -1,15 +1,22 @@
 from __future__ import annotations
 
+import json
+import logging
 import os
 import time
-from typing import Optional
+from typing import Any, Optional
+from uuid import UUID
 
-from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.database import get_db
 from app.core.config import settings
+from app.services.finance_documents import DocumentCreateInput, create_finance_document, sha256_hex
 from app.services.supabase_storage import supabase_storage_service
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 
 def _require_tool_key(request: Request, *, provider: str = "") -> None:
@@ -32,6 +39,18 @@ def _require_tool_key(request: Request, *, provider: str = "") -> None:
         raise HTTPException(status_code=401, detail="Invalid internal API key")
 
 
+def _parse_metadata_json(raw: Optional[str]) -> dict[str, Any]:
+    value = (raw or "").strip()
+    if not value:
+        return {}
+    try:
+        parsed = json.loads(value)
+    except json.JSONDecodeError:
+        logger.warning("Ignoring invalid internal media metadata_json payload")
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
 @router.post("/upload")
 async def upload_media(
     request: Request,
@@ -39,7 +58,8 @@ async def upload_media(
     business_profile_id: str = Form(...),
     provider: str = Form(""),
     filename: str = Form(""),
-    metadata_json: Optional[str] = Form(None),  # noqa: ARG001 (reserved for future indexing)
+    metadata_json: Optional[str] = Form(None),
+    db: AsyncSession = Depends(get_db),
 ):
     """
     Internal upload endpoint for tool-services.
@@ -56,6 +76,8 @@ async def upload_media(
     safe_name = os.path.basename(file.filename or filename or "file")
     stamped_name = f"{int(time.time())}_{safe_name}"
     folder_prefix = f"tool-artifacts/{business_profile_id}/{safe_provider}"
+    storage_key = f"{folder_prefix}/{stamped_name}"
+    metadata = _parse_metadata_json(metadata_json)
 
     url = await supabase_storage_service.upload_generic(
         file_name=stamped_name,
@@ -66,4 +88,42 @@ async def upload_media(
     if not url:
         raise HTTPException(status_code=500, detail="Upload failed")
 
-    return {"url": url, "business_profile_id": business_profile_id, "provider": provider}
+    document_id: str | None = None
+    try:
+        profile_uuid = UUID(str(business_profile_id))
+    except Exception:
+        profile_uuid = None
+
+    if profile_uuid is not None:
+        try:
+            doc = await create_finance_document(
+                db,
+                DocumentCreateInput(
+                    business_profile_id=profile_uuid,
+                    bucket="session-recordings",
+                    storage_key=storage_key,
+                    document_kind=str(metadata.get("document_kind") or f"{safe_provider}_artifact"),
+                    content_type=file.content_type or "application/octet-stream",
+                    size_bytes=len(data),
+                    source="tool_upload",
+                    source_ref={
+                        "provider": provider,
+                        "filename": safe_name,
+                        "url": url,
+                        "metadata": metadata,
+                    },
+                    sha256=sha256_hex(data),
+                ),
+            )
+            await db.commit()
+            document_id = str(doc.id)
+        except Exception as exc:
+            await db.rollback()
+            logger.warning("Failed to persist finance document for internal media upload: %s", exc)
+
+    return {
+        "url": url,
+        "business_profile_id": business_profile_id,
+        "provider": provider,
+        "document_id": document_id,
+    }

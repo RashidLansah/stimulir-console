@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import inspect
 import logging
 import re
@@ -18,6 +19,7 @@ from sqlalchemy import String, cast, desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1 import billing as billing_api
+from app.api.v1 import bank_statements as bank_statements_api
 from app.api.v1 import business_profiles as business_profiles_api
 from app.api.v1 import developer_worker as developer_worker_api
 from app.api.v1 import engineering_integrations as engineering_integrations_api
@@ -1520,6 +1522,35 @@ CAPABILITY_REGISTRY: dict[str, CapabilityDefinition] = {
         ext_app_supported=False,
         input_schema=_object_schema({}),
         output_schema=_object_schema({"available": {"type": "object"}, "pending": {"type": "object"}}),
+    ),
+    "ingest_bank_statement": CapabilityDefinition(
+        key="ingest_bank_statement",
+        kind="action",
+        title="Ingest bank statement",
+        description="Extract transactions from an uploaded bank statement file and create bank transaction review tasks in the finance queue. Use the pinned attachment's inputDocumentId when available and include fileUrl as the source URL fallback.",
+        domains=("finance_ops",),
+        mutates=True,
+        requires_confirmation=False,
+        audit_level="high",
+        ext_app_supported=True,
+        input_schema=_object_schema(
+            {
+                "fileUrl": {"type": "string", "description": "Uploaded bank statement file URL from pinned attachment data"},
+                "fileName": {"type": "string", "description": "Original attachment filename (optional)"},
+                "monthKey": {"type": "string", "description": "Month to associate with the statement ingestion (YYYY-MM)"},
+                "currency": {"type": "string", "description": "Expected statement currency (optional)"},
+                "inputDocumentId": {"type": "string", "description": "Optional upstream document identifier if already available"},
+            },
+            required=("fileUrl",),
+        ),
+        output_schema=_object_schema(
+            {
+                "jobId": {"type": "string"},
+                "tasksCreated": {"type": "integer"},
+                "tasksDeduped": {"type": "integer"},
+                "taskIds": {"type": "array"},
+            }
+        ),
     ),
     # -- Communication gateway capabilities (invoice chase, team messaging) -----
     "list_pending_chases": CapabilityDefinition(
@@ -7407,6 +7438,141 @@ async def _handle_query_stripe_balance(
     }
 
 
+async def _handle_ingest_bank_statement(
+    *,
+    db: AsyncSession,
+    scope: dict[str, Any],
+    args: dict[str, Any],
+    current_user: dict[str, Any],
+    authorized_scope: BusinessScope | None,
+    invocation: "CapabilityInvocation | None" = None,
+    **_: Any,
+) -> dict[str, Any]:
+    """Extract a pinned bank statement and create bank transaction review tasks."""
+    tenant_scope = _require_authorized_scope(authorized_scope, "ingest_bank_statement")
+
+    input_document_id = str(args.get("inputDocumentId") or args.get("input_document_id") or "").strip() or None
+    file_url = str(args.get("fileUrl") or args.get("file_url") or "").strip()
+    if not file_url:
+        attachment = args.get("attachment")
+        if isinstance(attachment, dict):
+            file_url = str(
+                attachment.get("fileUrl")
+                or attachment.get("file_url")
+                or attachment.get("url")
+                or ""
+            ).strip()
+            if not input_document_id:
+                input_document_id = str(
+                    attachment.get("inputDocumentId")
+                    or attachment.get("input_document_id")
+                    or attachment.get("document_id")
+                    or ""
+                ).strip() or None
+    if not file_url and not input_document_id:
+        raise CapabilityExecutionError(
+            "fileUrl or inputDocumentId is required. Use the pinned bank statement attachment data.",
+            status_code=422,
+        )
+
+    file_name = str(args.get("fileName") or args.get("file_name") or "").strip()
+    month_key = str(
+        args.get("monthKey")
+        or args.get("month_key")
+        or scope.get("monthKey")
+        or ""
+    ).strip() or None
+    currency = str(args.get("currency") or "").strip() or None
+    job = await bank_statements_api.create_job(
+        payload={
+            "business_profile_id": str(tenant_scope.business_profile_id),
+            "input_file_url": file_url,
+            "input_document_id": input_document_id,
+            "month_key": month_key,
+            "currency": currency,
+        },
+        current_user=current_user,
+        db=db,
+    )
+    job_id = str(job.get("job_id") or "").strip()
+    if not job_id:
+        raise CapabilityExecutionError("Bank statement job did not return a job_id.", status_code=502)
+
+    timeout_seconds = 300
+    poll_interval_seconds = 2
+    started_at = datetime.utcnow()
+    status_payload: dict[str, Any] | None = None
+    while True:
+        status_payload = await bank_statements_api.get_job(job_id=job_id, current_user=current_user)
+        status = str((status_payload or {}).get("status") or "").strip().lower()
+        if status in {"completed", "failed"}:
+            break
+        elapsed = (datetime.utcnow() - started_at).total_seconds()
+        if elapsed >= timeout_seconds:
+            raise CapabilityExecutionError(
+                f"Bank statement extraction timed out after {timeout_seconds} seconds.",
+                status_code=504,
+            )
+        await asyncio.sleep(poll_interval_seconds)
+
+    if not status_payload or str(status_payload.get("status") or "").strip().lower() != "completed":
+        error_text = str((status_payload or {}).get("error") or "").strip() or "Bank statement extraction failed."
+        raise CapabilityExecutionError(error_text, status_code=502)
+
+    ingest_result = await bank_statements_api.ingest_job(
+        job_id=job_id,
+        payload={"business_profile_id": str(tenant_scope.business_profile_id)},
+        db=db,
+        current_user=current_user,
+    )
+
+    tasks_created = int(ingest_result.get("tasks_created") or 0)
+    tasks_deduped = int(ingest_result.get("tasks_deduped") or 0)
+    task_ids = list(ingest_result.get("task_ids") or [])
+    title = "Bank statement ingested"
+    subtitle = (
+        f"Created {tasks_created} bank transaction task{'s' if tasks_created != 1 else ''}"
+        if tasks_created > 0
+        else f"No new bank transaction tasks created ({tasks_deduped} duplicates skipped)"
+    )
+    if file_name:
+        subtitle = f"{subtitle} from {file_name}"
+
+    inv_id = str(invocation.id) if invocation else ""
+    return {
+        "success": True,
+        "data": {
+            "jobId": job_id,
+            "tasksCreated": tasks_created,
+            "tasksDeduped": tasks_deduped,
+            "taskIds": task_ids,
+            "fileName": file_name or None,
+            "monthKey": month_key,
+        },
+        "cards": [
+            {
+                "invocationId": inv_id,
+                "cardId": f"bank-statement-ingest:{inv_id or job_id}",
+                "type": "sync_status",
+                "status": "complete",
+                "title": title,
+                "subtitle": subtitle,
+                "payload": {
+                    "jobId": job_id,
+                    "tasksCreated": tasks_created,
+                    "tasksDeduped": tasks_deduped,
+                    "taskIds": task_ids,
+                    "fileName": file_name or None,
+                },
+            }
+        ],
+        "uiActions": [
+            _refresh("tasks"),
+            _toast("success", subtitle),
+        ],
+    }
+
+
 async def _handle_list_pending_chases(
     *, db: AsyncSession, scope: dict[str, Any], args: dict[str, Any], authorized_scope: BusinessScope | None, invocation: "CapabilityInvocation | None" = None, **_: Any,
 ) -> dict[str, Any]:
@@ -8610,6 +8776,7 @@ CAPABILITY_HANDLERS: dict[str, CapabilityHandler] = {
     "query_stripe_invoices": _handle_query_stripe_invoices,
     "query_stripe_charges": _handle_query_stripe_charges,
     "query_stripe_balance": _handle_query_stripe_balance,
+    "ingest_bank_statement": _handle_ingest_bank_statement,
     "list_pending_chases": _handle_list_pending_chases,
     "send_chase_message": _handle_send_chase_message,
     "batch_chase": _handle_batch_chase,

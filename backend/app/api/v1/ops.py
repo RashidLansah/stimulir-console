@@ -132,9 +132,9 @@ async def _resolve_bootstrap_profile(
 DEFAULT_EMPTY_STATE_PROMPTS: dict[str, list[dict[str, str]]] = {
     "finance": [
         {
-            "key": "review-task-status",
-            "label": "Review task status",
-            "prompt": "What's the status of my tasks this month?",
+            "key": "import-bank-statement",
+            "label": "Import bank statement",
+            "prompt": "Create new bank transaction tasks from this attached bank statement for reconciliation.",
         },
         {
             "key": "revenue-dashboard",

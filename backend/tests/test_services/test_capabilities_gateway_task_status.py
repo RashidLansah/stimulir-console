@@ -37,6 +37,24 @@ sys.modules.setdefault(
         identify_context=lambda *args, **kwargs: None,
     ),
 )
+sys.modules.setdefault(
+    "supabase",
+    types.SimpleNamespace(
+        create_client=lambda *args, **kwargs: None,
+        Client=object,
+    ),
+)
+sys.modules.setdefault(
+    "openpyxl",
+    types.SimpleNamespace(
+        Workbook=object,
+        styles=types.SimpleNamespace(Alignment=object, Font=object),
+    ),
+)
+sys.modules.setdefault(
+    "openpyxl.styles",
+    types.SimpleNamespace(Alignment=object, Font=object),
+)
 cg = importlib.import_module("app.services.capabilities_gateway")
 
 
@@ -1823,3 +1841,51 @@ async def test_handle_send_via_email_passes_all_to_recipients_to_google_workspac
         "first@example.com",
         "second@example.com",
     ]
+
+
+@pytest.mark.asyncio
+async def test_handle_ingest_bank_statement_reuses_existing_statement_ingest_flow(monkeypatch):
+    invocation = SimpleNamespace(id=uuid4())
+    business_profile_id = uuid4()
+    user_id = uuid4()
+
+    create_job = AsyncMock(return_value={"job_id": "job-1"})
+    get_job = AsyncMock(return_value={"job_id": "job-1", "status": "completed"})
+    ingest_job = AsyncMock(
+        return_value={
+            "job_id": "job-1",
+            "business_profile_id": str(business_profile_id),
+            "tasks_created": 2,
+            "tasks_deduped": 1,
+            "task_ids": ["task-1", "task-2"],
+        }
+    )
+
+    monkeypatch.setattr(cg.bank_statements_api, "create_job", create_job)
+    monkeypatch.setattr(cg.bank_statements_api, "get_job", get_job)
+    monkeypatch.setattr(cg.bank_statements_api, "ingest_job", ingest_job)
+
+    result = await cg._handle_ingest_bank_statement(
+        db=AsyncMock(),
+        scope={"monthKey": "2026-02"},
+        args={
+            "fileUrl": "https://example.com/account-statement.pdf",
+            "fileName": "account-statement.pdf",
+        },
+        current_user={"id": str(user_id)},
+        authorized_scope=SimpleNamespace(business_profile_id=business_profile_id),
+        invocation=invocation,
+    )
+
+    assert result["success"] is True
+    assert result["data"]["jobId"] == "job-1"
+    assert result["data"]["tasksCreated"] == 2
+    assert result["data"]["tasksDeduped"] == 1
+    assert result["cards"][0]["type"] == "sync_status"
+    assert result["cards"][0]["title"] == "Bank statement ingested"
+    create_job.assert_awaited_once()
+    assert create_job.await_args.kwargs["payload"]["business_profile_id"] == str(business_profile_id)
+    assert create_job.await_args.kwargs["payload"]["input_file_url"] == "https://example.com/account-statement.pdf"
+    assert create_job.await_args.kwargs["payload"]["month_key"] == "2026-02"
+    get_job.assert_awaited_once()
+    ingest_job.assert_awaited_once()

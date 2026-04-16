@@ -7,6 +7,9 @@ export interface UploadedChatAttachment {
   mime_type: string;
   size_bytes: number;
   file_url: string;
+  document_id?: string | null;
+  bucket?: string | null;
+  storage_key?: string | null;
   preview_text?: string | null;
   preview_source?: string | null;
   summary?: string | null;

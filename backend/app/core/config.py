@@ -94,14 +94,14 @@ class Settings(BaseSettings):
     # ============================================
     # Tool-Services (internal microservices)
     # ============================================
-    MAILCLI_URL: str = "http://mailcli:8000"
+    MAILCLI_URL: str = "http://execution-engine:8001"
     MAILCLI_INTERNAL_API_KEY: str = ""
 
-    ACCOUNTINGCLI_URL: str = "http://accountingcli:8000"
+    ACCOUNTINGCLI_URL: str = "http://execution-engine:8002"
     ACCOUNTINGCLI_INTERNAL_API_KEY: str = ""
     ACCOUNTINGCLI_TOKEN_ENCRYPTION_KEY: str = ""
 
-    DOCCLI_URL: str = "http://doccli:8000"
+    DOCCLI_URL: str = "http://execution-engine:8003"
     DOCCLI_INTERNAL_API_KEY: str = ""
 
     # Finance document access/persistence

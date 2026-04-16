@@ -126,6 +126,12 @@ def render_capability_manifest(
             "For normal email follow-ups, emit only the minimal send args (`to_email`, `cc`/`bcc` if needed, `subject`, `body`, optional `template_id`, optional `sender_identity`). "
             "Do NOT serialize full artifact payloads into the tool_intents block unless a grid attachment explicitly requires it."
         )
+    if any(str(row.get("key") or "") == "ingest_bank_statement" for row in rows):
+        lines.append(
+            "When the user pins a bank statement PDF/image and asks to create bank transaction tasks, import the statement, or ingest it for reconciliation, "
+            "prefer `ingest_bank_statement` using the pinned attachment's `document_id` when present, and include the pinned attachment's `file_url` as the fileUrl fallback. "
+            "Do not refuse just because the statement arrived as a chat attachment; the capability is the supported path."
+        )
     for row in rows:
         flags: list[str] = [str(row.get("kind") or "query")]
         if bool(row.get("mutates")):
