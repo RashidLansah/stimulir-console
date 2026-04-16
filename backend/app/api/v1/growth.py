@@ -9957,15 +9957,24 @@ async def chat_completion_stream(
                 yield f"data: {json.dumps({'type': 'done'})}\n\n"
 
             return StreamingResponse(adaptive_error_stream(), media_type="text/event-stream", headers=sse_headers)
+    requested_workspace_mode = (
+        str(_stream_context.get("chat_mode") or _stream_context.get("chatMode") or "").strip().lower()
+        == "workspace"
+    )
     if use_growth_analysis_runtime and not workspace_tool_runtime_orchestrator.coding_runtime.is_configured():
         use_growth_analysis_runtime = False
-    runtime_context = {
-        **(_stream_context or {}),
-        "sandbox_enabled": use_growth_analysis_runtime,
-        "sandbox_mode": "force" if use_growth_analysis_runtime else "off",
-        "chat_mode": "workspace" if use_growth_analysis_runtime else "ops",
-        "coding_intent": "growth_analysis" if use_growth_analysis_runtime else None,
-    }
+    runtime_context = dict(_stream_context or {})
+    if use_growth_analysis_runtime:
+        runtime_context.update(
+            {
+                "sandbox_enabled": True,
+                "sandbox_mode": "force",
+                "chat_mode": "workspace",
+                "coding_intent": "growth_analysis",
+            }
+        )
+    else:
+        runtime_context["chat_mode"] = "workspace" if requested_workspace_mode else "ops"
     runtime_system_prompt = chat_system_prompt
     if use_growth_analysis_runtime:
         runtime_system_prompt = f"{chat_system_prompt}\n\n{_growth_analysis_runtime_contract()}"

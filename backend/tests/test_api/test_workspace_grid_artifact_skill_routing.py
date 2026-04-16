@@ -137,6 +137,87 @@ def test_growth_chat_stream_suppresses_inline_widget_skill_for_spreadsheet_reque
     assert "<active_skill id=\"growth_widget\"" not in stream_kwargs["system_prompt"]
 
 
+def test_growth_chat_stream_preserves_explicit_workspace_mode(route_client_factory):
+    client, _fake_db = route_client_factory(growth.router, "/api/v1/growth")
+    business_profile_id = uuid4()
+
+    with (
+        patch.object(
+            growth,
+            "resolve_authorized_business_scope",
+            new=AsyncMock(
+                return_value=BusinessScope(
+                    business_profile_id=business_profile_id,
+                    profile=BusinessProfile(id=business_profile_id, name="Acme Corporation"),
+                )
+            ),
+        ),
+        patch.object(
+            growth,
+            "augment_business_provider_prompt_context",
+            new=AsyncMock(side_effect=lambda **kwargs: kwargs["context"]),
+        ),
+        patch.object(
+            growth,
+            "_augment_growth_prompt_context",
+            new=AsyncMock(side_effect=lambda **kwargs: kwargs["context"]),
+        ),
+        patch.object(
+            growth,
+            "select_persona",
+            return_value=PersonaSelection(
+                mode="operator",
+                focus="pipeline",
+                goal="create a lead via runtime",
+                selection_reason="workspace runtime regression test",
+            ),
+        ),
+        patch(
+            "app.services.growth_llm.get_growth_llm",
+            return_value=SimpleNamespace(is_configured=lambda: True, model="test-growth-model"),
+        ),
+        patch.object(growth, "get_context_studio_system_prompt", new=AsyncMock(return_value="BASE PROMPT")),
+        patch.object(growth, "_growth_requires_advanced_analysis_runtime", return_value=False),
+        patch.object(
+            growth.workspace_tool_runtime_orchestrator,
+            "resolve_lane",
+            return_value=SimpleNamespace(use_sandbox=False),
+        ),
+        patch.object(
+            growth.workspace_tool_runtime_orchestrator,
+            "stream_chat_turn",
+            side_effect=lambda **kwargs: _dummy_stream(**kwargs),
+        ) as stream_turn_mock,
+        patch.object(growth, "persist_context_studio_stream", new=lambda **kwargs: kwargs["source"]),
+    ):
+        response = client.post(
+            "/api/v1/growth/chat/stream",
+            json={
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "Create a lead for Ilai Szpiezak at Pretty Prompt.",
+                    }
+                ],
+                "mode": "chat",
+                "context": {
+                    "business_profile_id": str(business_profile_id),
+                    "chat_mode": "workspace",
+                    "sandbox_enabled": True,
+                    "sandbox_mode": "auto",
+                    "sandbox_permission_profile": "default",
+                },
+            },
+        )
+
+    assert response.status_code == 200
+    stream_kwargs = stream_turn_mock.call_args.kwargs
+    assert stream_kwargs["context"]["chat_mode"] == "workspace"
+    assert stream_kwargs["context"]["sandbox_enabled"] is True
+    assert stream_kwargs["context"]["sandbox_mode"] == "auto"
+    assert stream_kwargs["context"]["sandbox_permission_profile"] == "default"
+
+
 def test_engineering_chat_stream_suppresses_inline_widget_skill_for_spreadsheet_requests(route_client_factory):
     client, _fake_db = route_client_factory(engineering_chat.router, "/api/v1/engineering-chat")
     business_profile_id = uuid4()

@@ -578,6 +578,46 @@ async def test_handle_create_growth_lead_scopes_current_user(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_handle_create_growth_lead_accepts_flat_args(monkeypatch):
+    lead = _make_growth_lead()
+    db = AsyncMock()
+    current_user = {"id": str(uuid4()), "email": "ops@example.com"}
+    authorized_scope = SimpleNamespace(business_profile_id=lead.business_profile_id)
+
+    create_mock = AsyncMock(
+        return_value=_ModelDumpResponse(
+            {
+                "id": str(lead.id),
+                "name": lead.name,
+                "company_name": lead.company_name,
+                "stage": lead.stage,
+            }
+        )
+    )
+    monkeypatch.setattr(cg.growth_api, "create_lead", create_mock)
+    monkeypatch.setattr(cg, "_get_growth_lead_in_scope", AsyncMock(return_value=lead))
+
+    result = await cg._handle_create_growth_lead(
+        db=db,
+        args={
+            "name": lead.name,
+            "company_name": lead.company_name,
+            "title": lead.job_title,
+        },
+        current_user=current_user,
+        authorized_scope=authorized_scope,
+    )
+
+    assert result["success"] is True
+    create_mock.assert_awaited_once()
+    kwargs = create_mock.await_args.kwargs
+    assert kwargs["lead"].name == lead.name
+    assert kwargs["lead"].company_name == lead.company_name
+    assert kwargs["lead"].title == lead.job_title
+    assert kwargs["current_user"]["business_profile_id"] == str(lead.business_profile_id)
+
+
+@pytest.mark.asyncio
 async def test_handle_unqualify_growth_lead_scopes_current_user(monkeypatch):
     lead = _make_growth_lead()
     db = AsyncMock()

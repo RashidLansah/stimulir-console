@@ -4282,6 +4282,51 @@ async def _handle_delete_growth_signal(
     }
 
 
+_GROWTH_LEAD_ARG_FIELDS: tuple[str, ...] = (
+    "email",
+    "name",
+    "linkedin_url",
+    "twitter_handle",
+    "company_name",
+    "company_url",
+    "company_domain",
+    "title",
+    "job_title",
+    "icp_id",
+    "stage",
+    "assigned_to",
+    "notes",
+    "tags",
+)
+
+_GROWTH_LEAD_ARG_ALIASES: dict[str, str] = {
+    "company": "company_name",
+    "domain": "company_domain",
+    "linkedin": "linkedin_url",
+    "twitter": "twitter_handle",
+}
+
+
+def _normalize_growth_lead_payload(args: dict[str, Any]) -> dict[str, Any]:
+    payload = dict(args.get("lead") or {}) if isinstance(args.get("lead"), dict) else {}
+
+    for field in _GROWTH_LEAD_ARG_FIELDS:
+        if field in payload:
+            continue
+        value = args.get(field)
+        if value is not None:
+            payload[field] = value
+
+    for source_field, target_field in _GROWTH_LEAD_ARG_ALIASES.items():
+        if target_field in payload:
+            continue
+        value = args.get(source_field)
+        if value is not None:
+            payload[target_field] = value
+
+    return payload
+
+
 async def _handle_create_growth_lead(
     *,
     db: AsyncSession,
@@ -4290,7 +4335,7 @@ async def _handle_create_growth_lead(
     authorized_scope: BusinessScope | None,
     **_: Any,
 ) -> dict[str, Any]:
-    payload = args.get("lead") if isinstance(args.get("lead"), dict) else {}
+    payload = _normalize_growth_lead_payload(args)
     if not any(
         str(payload.get(field) or "").strip()
         for field in (
