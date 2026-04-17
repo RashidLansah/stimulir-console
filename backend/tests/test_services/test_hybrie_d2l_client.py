@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 
 import httpx
@@ -7,13 +8,19 @@ import pytest
 
 os.environ.setdefault("DATABASE_URL", "sqlite+aiosqlite:///:memory:")
 
-from app.services.hybrie_d2l_client import HybrieD2LClient, HybrieD2LError
+from app.services.hybrie_d2l_client import (
+    HybrieD2LClient,
+    HybrieD2LError,
+    resolve_peer_hybrie_base_url,
+)
 
 
 @pytest.mark.asyncio
 async def test_internalize_and_get_adapter_round_trip():
     async def handler(request: httpx.Request) -> httpx.Response:
         if request.method == "POST" and request.url.path == "/v1/d2l/internalize":
+            assert request.headers["X-Hybrie-Preferred-Peer-Id"] == "peer-123"
+            assert json.loads(request.content.decode("utf-8"))["execution_mode"] == "dispatch"
             payload = {
                 "adapter_id": "adapter-123",
                 "adapter_version": "1775106428",
@@ -64,6 +71,8 @@ async def test_internalize_and_get_adapter_round_trip():
         name="test-pack",
         session_key="job:1",
         ttl_seconds=60,
+        execution_mode="dispatch",
+        preferred_peer_id="peer-123",
     )
     assert internalized.adapter_id == "adapter-123"
     assert internalized.target_modules == ["down_proj"]
@@ -94,3 +103,23 @@ async def test_internalize_raises_on_error_payload():
         await client.internalize_document(document_text="hello")
 
     assert "bridge unavailable" in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_resolve_peer_hybrie_base_url_matches_node_id():
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path != "/v1/node-id":
+            return httpx.Response(404, json={})
+        if request.url.host == "primary.test":
+            return httpx.Response(200, json={"node_id": "peer-other"})
+        if request.url.host == "direct.test":
+            return httpx.Response(200, json={"node_id": "peer-123"})
+        return httpx.Response(500, json={})
+
+    base_url = await resolve_peer_hybrie_base_url(
+        peer_id="peer-123",
+        candidates=["http://primary.test", "http://direct.test"],
+        transport=httpx.MockTransport(handler),
+    )
+
+    assert base_url == "http://direct.test"

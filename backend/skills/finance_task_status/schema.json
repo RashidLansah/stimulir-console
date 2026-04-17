@@ -4,10 +4,10 @@
   "domain": "finance_ops",
   "version": "1.0.0",
   "trigger_patterns": [
-    "task status", "what's pending", "my tasks", "finance activity",
+    "task status", "current finance task status", "what's pending", "my tasks", "finance activity",
     "what needs attention", "overview of tasks", "finance overview",
     "what's in progress", "blocked tasks", "failed tasks",
-    "approval queue", "month end status", "close status",
+    "approval queue", "month end status", "close status", "waiting on review",
     "whats pending", "task progress", "show me the queue",
     "finance pipeline", "approvals status"
   ],

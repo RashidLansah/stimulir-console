@@ -253,6 +253,27 @@ def _scope_context(scope: CapabilityScope) -> dict[str, Any]:
     return scope.model_dump(exclude_none=True)
 
 
+def _draft_value_diff_from_invocation(invocation: Any) -> dict[str, dict[str, Any]]:
+    """Build a before/after diff from confirmation-card draft values."""
+    args = dict(getattr(invocation, "args", {}) or {})
+    ui_state = dict(getattr(invocation, "ui_state", {}) or {})
+    ext_apps = dict(ui_state.get("ext_apps") or {}) if isinstance(ui_state.get("ext_apps"), dict) else {}
+    draft_values: dict[str, Any] = {}
+    for ext_state in ext_apps.values():
+        if not isinstance(ext_state, dict):
+            continue
+        values = ext_state.get("values")
+        if isinstance(values, dict):
+            draft_values.update(values)
+
+    diff: dict[str, dict[str, Any]] = {}
+    for key, after in draft_values.items():
+        before = args.get(key)
+        if before != after:
+            diff[str(key)] = {"before": before, "after": after}
+    return diff
+
+
 def _build_diagnostics(result: dict[str, Any]) -> DiagnosticCompleteness | None:
     """Extract and validate the diagnostics payload from a capability result dict.
 
@@ -458,6 +479,31 @@ async def confirm_capability_route(
         invocation_id=payload.invocationId,
         authorized_scope=authorized_scope,
     )
+    try:
+        from app.services.skill_feedback import (
+            record_skill_correction,
+            update_skill_execution_outcome_for_invocation,
+        )
+
+        correction_diff = _draft_value_diff_from_invocation(invocation)
+        if correction_diff:
+            await record_skill_correction(
+                db,
+                invocation_id=payload.invocationId,
+                correction_diff=correction_diff,
+            )
+        await update_skill_execution_outcome_for_invocation(
+            db,
+            invocation_id=payload.invocationId,
+            outcome="completed" if bool((result or {}).get("success")) else "failed",
+            capability_keys=[str(invocation.capability_key or "").strip()],
+        )
+    except Exception:
+        logger.debug(
+            "Failed to persist skill feedback for confirmed invocation %s",
+            payload.invocationId,
+            exc_info=True,
+        )
     await db.commit()
     return CapabilityExecuteResponse(
         invocationId=str(invocation.id),
@@ -494,6 +540,22 @@ async def capability_ui_events(
         instance_id=payload.instanceId,
         payload=payload.payload,
     )
+    try:
+        if str(payload.eventType or "").strip().lower() == "dismiss":
+            from app.services.skill_feedback import update_skill_execution_outcome_for_invocation
+
+            await update_skill_execution_outcome_for_invocation(
+                db,
+                invocation_id=payload.invocationId,
+                outcome="dismissed",
+                capability_keys=[str(invocation.capability_key or "").strip()],
+            )
+    except Exception:
+        logger.debug(
+            "Failed to persist skill feedback for ui-event invocation %s",
+            payload.invocationId,
+            exc_info=True,
+        )
     await db.commit()
     return CapabilityExecuteResponse(
         invocationId=str(invocation.id),

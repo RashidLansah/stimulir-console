@@ -29,7 +29,15 @@ from app.services.adapter_promotion_service import (
 )
 from app.services.adapter_validation_service import mark_manifest_validated
 from app.services.choreo_runtime import choreo
-from app.services.hybrie_d2l_client import HybrieD2LClient, HybrieD2LError
+from app.services.hybrie_d2l_client import (
+    HybrieD2LClient,
+    HybrieD2LError,
+    resolve_peer_hybrie_base_url,
+)
+from app.services.workspace_peer_scheduler import (
+    PLATFORM_MODEL_MODE_D2L_ONLY,
+    select_workspace_peer_execution_plan,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -79,9 +87,8 @@ async def process_adapter_generation_job(
     *,
     client: HybrieD2LClient | None = None,
 ) -> dict[str, Any]:
-    client = client or HybrieD2LClient(
-        timeout_seconds=float(getattr(settings, "ADAPTIVE_EXECUTION_GENERATION_TIMEOUT_SECONDS", 1200) or 1200)
-    )
+    timeout_seconds = float(getattr(settings, "ADAPTIVE_EXECUTION_GENERATION_TIMEOUT_SECONDS", 1200) or 1200)
+    client = client or HybrieD2LClient(timeout_seconds=timeout_seconds)
 
     async with get_async_session() as db:
         result = await db.execute(
@@ -99,19 +106,58 @@ async def process_adapter_generation_job(
                 "reason": f"job_status={job.status}",
                 "job_id": str(job_id),
             }
+        peer_execution_plan = await select_workspace_peer_execution_plan(
+            db,
+            business_profile_id=pack.business_profile_id,
+            platform_model_mode=PLATFORM_MODEL_MODE_D2L_ONLY,
+        )
+        runtime_policy = dict(job.runtime_policy or {})
+        direct_peer_base_url = None
+        if peer_execution_plan is not None:
+            direct_peer_base_url = await resolve_peer_hybrie_base_url(
+                peer_id=peer_execution_plan.peer_id,
+                timeout_seconds=min(timeout_seconds, 5.0),
+                transport=client.transport,
+            )
+            runtime_policy["execution_mode"] = "direct" if direct_peer_base_url else "dispatch"
+            runtime_policy["runtime_mode"] = peer_execution_plan.runtime_mode
+            runtime_policy["peer_execution"] = {
+                **peer_execution_plan.as_metadata(),
+                "hybrie_base_url": direct_peer_base_url,
+            }
+        else:
+            runtime_policy["execution_mode"] = str(runtime_policy.get("execution_mode") or "local")
+            runtime_policy.pop("peer_execution", None)
+        job.runtime_policy = runtime_policy
         await mark_generation_job_running(db, job_id=job.id)
         pack.status = PACK_STATUS_COMPILING
         await db.commit()
+        execution_mode = "local" if direct_peer_base_url else str(job.runtime_policy.get("execution_mode") or "local")
+        preferred_peer_id = (
+            peer_execution_plan.peer_id if peer_execution_plan is not None and not direct_peer_base_url else None
+        )
+        effective_client = (
+            HybrieD2LClient(
+                base_url=direct_peer_base_url,
+                api_key=client.api_key,
+                timeout_seconds=client.timeout_seconds,
+                transport=client.transport,
+            )
+            if direct_peer_base_url
+            else client
+        )
 
     try:
-        internalize_result = await client.internalize_document(
+        internalize_result = await effective_client.internalize_document(
             document_text=_serialize_internalization_document(pack),
             name=pack.title,
             session_key=f"pack:{pack.id}:job:{job.id}",
             ttl_seconds=int(getattr(settings, "ADAPTIVE_EXECUTION_INTERNALIZATION_TTL_SECONDS", 21600) or 21600),
             pin=False,
+            execution_mode=execution_mode,
+            preferred_peer_id=preferred_peer_id,
         )
-        adapter_record = await client.get_adapter(internalize_result.adapter_id)
+        adapter_record = await effective_client.get_adapter(internalize_result.adapter_id)
     except HybrieD2LError as exc:
         async with get_async_session() as db:
             result = await db.execute(

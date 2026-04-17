@@ -53,6 +53,7 @@ async def update_skill_execution_outcome(
     capability_keys: Optional[list[str]] = None,
     invocation_id: Optional[UUID] = None,
     execution_time_ms: Optional[int] = None,
+    commit: bool = False,
 ) -> None:
     """Update the outcome after capability execution completes."""
     result = await db.execute(
@@ -61,14 +62,48 @@ async def update_skill_execution_outcome(
     row = result.scalar_one_or_none()
     if not row:
         return
-    row.outcome = outcome
-    if capability_keys:
-        row.capability_keys = capability_keys
+    normalized_capability_keys = [str(key).strip() for key in (capability_keys or []) if str(key).strip()]
+    if row.user_corrected and outcome == "completed":
+        row.outcome = "corrected"
+    else:
+        row.outcome = outcome
+    if normalized_capability_keys:
+        row.capability_keys = normalized_capability_keys
     if invocation_id:
         row.invocation_id = invocation_id
     if execution_time_ms is not None:
         row.execution_time_ms = execution_time_ms
     await db.flush()
+    if commit:
+        await db.commit()
+
+
+async def bind_skill_execution_invocation(
+    db: AsyncSession,
+    *,
+    execution_id: UUID,
+    invocation_id: UUID,
+    capability_keys: Optional[list[str]] = None,
+    commit: bool = False,
+) -> None:
+    """Attach a pending capability invocation to a skill execution.
+
+    This is required for confirmation-gated capabilities where the actual
+    terminal outcome is written later via the invocation id.
+    """
+    result = await db.execute(
+        select(SkillExecution).where(SkillExecution.id == execution_id)
+    )
+    row = result.scalar_one_or_none()
+    if not row:
+        return
+    row.invocation_id = invocation_id
+    normalized_capability_keys = [str(key).strip() for key in (capability_keys or []) if str(key).strip()]
+    if normalized_capability_keys:
+        row.capability_keys = normalized_capability_keys
+    await db.flush()
+    if commit:
+        await db.commit()
 
 
 async def record_skill_correction(
@@ -76,6 +111,7 @@ async def record_skill_correction(
     *,
     invocation_id: UUID,
     correction_diff: dict[str, Any],
+    commit: bool = False,
 ) -> None:
     """Record that the user edited ext-app card fields before confirming.
 
@@ -93,7 +129,36 @@ async def record_skill_correction(
     if row.outcome == "pending":
         row.outcome = "corrected"
     await db.flush()
+    if commit:
+        await db.commit()
     logger.info("Recorded correction for skill execution %s (invocation=%s)", row.id, invocation_id)
+
+
+async def update_skill_execution_outcome_for_invocation(
+    db: AsyncSession,
+    *,
+    invocation_id: UUID,
+    outcome: str,
+    capability_keys: Optional[list[str]] = None,
+    execution_time_ms: Optional[int] = None,
+    commit: bool = False,
+) -> None:
+    """Resolve a skill execution through the linked capability invocation."""
+    result = await db.execute(
+        select(SkillExecution).where(SkillExecution.invocation_id == invocation_id)
+    )
+    row = result.scalar_one_or_none()
+    if not row:
+        return
+    await update_skill_execution_outcome(
+        db,
+        execution_id=row.id,
+        outcome=outcome,
+        capability_keys=capability_keys,
+        invocation_id=invocation_id,
+        execution_time_ms=execution_time_ms,
+        commit=commit,
+    )
 
 
 async def compute_skill_metrics(

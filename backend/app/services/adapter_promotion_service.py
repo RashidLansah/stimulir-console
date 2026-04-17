@@ -332,7 +332,13 @@ async def mark_generation_job_running(
     await db.execute(
         update(AdapterGenerationJob)
         .where(AdapterGenerationJob.id == job_id)
-        .values(status=JOB_STATUS_RUNNING, started_at=datetime.utcnow())
+        .values(
+            status=JOB_STATUS_RUNNING,
+            started_at=datetime.utcnow(),
+            completed_at=None,
+            error_message=None,
+            error_payload={},
+        )
     )
     await db.flush()
 

@@ -21,7 +21,6 @@ describe('workspace tutor helpers', () => {
         key: 'confirm-business-profile',
         label: 'Confirm business profile',
         prompt: 'Help me complete onboarding.',
-        action_type: 'open_business_profile_confirm',
       },
       {
         key: 'connect-first-integration',
@@ -32,7 +31,6 @@ describe('workspace tutor helpers', () => {
         key: 'run-first-task',
         label: 'Choose first task',
         prompt: 'Show me the fastest first task.',
-        action_type: 'open_first_task_launcher',
       },
     ])
 

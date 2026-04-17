@@ -12,6 +12,7 @@ from typing import Any
 import httpx
 
 from app.core.config import settings
+from app.services.hybrie_endpoints import resolve_hybrie_base_urls
 
 
 class HybrieD2LError(RuntimeError):
@@ -67,10 +68,12 @@ class HybrieD2LClient:
         session_key: str | None = None,
         ttl_seconds: int | None = None,
         pin: bool = False,
+        execution_mode: str | None = None,
+        preferred_peer_id: str | None = None,
     ) -> HybrieD2LInternalizeResult:
         payload: dict[str, Any] = {
             "document_text": document_text,
-            "execution_mode": "local",
+            "execution_mode": str(execution_mode or "local").strip() or "local",
             "pin": bool(pin),
         }
         if name:
@@ -80,7 +83,17 @@ class HybrieD2LClient:
         if ttl_seconds:
             payload["ttl_seconds"] = int(ttl_seconds)
 
-        data = await self._request_json("POST", "/v1/d2l/internalize", json=payload)
+        headers: dict[str, str] = {}
+        normalized_preferred_peer_id = str(preferred_peer_id or "").strip()
+        if normalized_preferred_peer_id:
+            headers["X-Hybrie-Preferred-Peer-Id"] = normalized_preferred_peer_id
+
+        data = await self._request_json(
+            "POST",
+            "/v1/d2l/internalize",
+            json=payload,
+            headers=headers,
+        )
         return HybrieD2LInternalizeResult(
             adapter_id=str(data.get("adapter_id") or "").strip(),
             adapter_version=str(data.get("adapter_version") or "").strip(),
@@ -170,3 +183,38 @@ class HybrieD2LClient:
         if not error_message:
             error_message = response.text[:500] or f"status={response.status_code}"
         raise HybrieD2LError(f"HybrIE {method} {path} failed: {error_message}")
+
+
+async def resolve_peer_hybrie_base_url(
+    *,
+    peer_id: str,
+    candidates: list[str] | None = None,
+    timeout_seconds: float = 5.0,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> str | None:
+    normalized_peer_id = str(peer_id or "").strip()
+    if not normalized_peer_id:
+        return None
+
+    candidate_urls = candidates or resolve_hybrie_base_urls()
+    async with httpx.AsyncClient(timeout=timeout_seconds, transport=transport) as client:
+        for base_url in candidate_urls:
+            normalized_base_url = str(base_url or "").strip().rstrip("/")
+            if not normalized_base_url:
+                continue
+            try:
+                response = await client.get(f"{normalized_base_url}/v1/node-id")
+            except httpx.HTTPError:
+                continue
+            if not response.is_success:
+                continue
+            try:
+                payload = response.json()
+            except ValueError:
+                continue
+            if not isinstance(payload, dict):
+                continue
+            node_id = str(payload.get("node_id") or "").strip()
+            if node_id == normalized_peer_id:
+                return normalized_base_url
+    return None

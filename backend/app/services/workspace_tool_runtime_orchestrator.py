@@ -2466,6 +2466,7 @@ class WorkspaceToolRuntimeOrchestrator:
                             db, execution_id=__import__("uuid").UUID(_skill_exec_id),
                             outcome="no_tool_intent",
                             execution_time_ms=int((time.monotonic() - stream_started_at) * 1000),
+                            commit=True,
                         )
                     except Exception:
                         pass
@@ -2562,6 +2563,25 @@ class WorkspaceToolRuntimeOrchestrator:
                         confirmation_info = result["requiresConfirmation"]
                         cards = result.get("cards", [])
                         invocation_id = confirmation_info.get("invocationId", str(invocation.id) if invocation else "")
+                        _skill_exec_id = (context or {}).get("_skill_execution_id")
+                        if _skill_exec_id and invocation and db:
+                            try:
+                                from app.services.skill_feedback import bind_skill_execution_invocation
+
+                                await bind_skill_execution_invocation(
+                                    db,
+                                    execution_id=__import__("uuid").UUID(_skill_exec_id),
+                                    invocation_id=invocation.id,
+                                    capability_keys=[capability_key],
+                                    commit=True,
+                                )
+                            except Exception:
+                                logger.debug(
+                                    "Failed to bind skill execution %s to pending invocation %s",
+                                    _skill_exec_id,
+                                    invocation_id,
+                                    exc_info=True,
+                                )
                         # Emit as tool_call_result so frontend can extract cards
                         yield self._sse({
                             "type": "tool_call_result",
@@ -2599,9 +2619,14 @@ class WorkspaceToolRuntimeOrchestrator:
                                 outcome="completed" if tool_success else "failed",
                                 capability_keys=[capability_key],
                                 invocation_id=invocation.id if invocation else None,
+                                commit=True,
                             )
                         except Exception:
-                            pass
+                            logger.debug(
+                                "Failed to persist skill execution outcome for %s",
+                                _skill_exec_id,
+                                exc_info=True,
+                            )
 
                     # Extract ext-app cards from capability result for frontend persistence
                     _cards = result.get("cards", []) if isinstance(result, dict) else []
@@ -2647,6 +2672,25 @@ class WorkspaceToolRuntimeOrchestrator:
                         "error": exc.message if hasattr(exc, "message") else str(exc),
                     })
                     tool_success = False
+                    _skill_exec_id = (context or {}).get("_skill_execution_id")
+                    if _skill_exec_id and db:
+                        try:
+                            from app.services.skill_feedback import update_skill_execution_outcome
+
+                            await update_skill_execution_outcome(
+                                db,
+                                execution_id=__import__("uuid").UUID(_skill_exec_id),
+                                outcome="failed",
+                                capability_keys=[capability_key],
+                                execution_time_ms=int((time.monotonic() - stream_started_at) * 1000),
+                                commit=True,
+                            )
+                        except Exception:
+                            logger.debug(
+                                "Failed to persist failed skill outcome for %s",
+                                _skill_exec_id,
+                                exc_info=True,
+                            )
                     yield self._sse({
                         "type": "tool_call_result",
                         "tool_call_id": _tool_call_id,
@@ -2681,6 +2725,25 @@ class WorkspaceToolRuntimeOrchestrator:
                         "error": str(exc) or "Tool execution failed",
                     })
                     tool_success = False
+                    _skill_exec_id = (context or {}).get("_skill_execution_id")
+                    if _skill_exec_id and db:
+                        try:
+                            from app.services.skill_feedback import update_skill_execution_outcome
+
+                            await update_skill_execution_outcome(
+                                db,
+                                execution_id=__import__("uuid").UUID(_skill_exec_id),
+                                outcome="failed",
+                                capability_keys=[capability_key],
+                                execution_time_ms=int((time.monotonic() - stream_started_at) * 1000),
+                                commit=True,
+                            )
+                        except Exception:
+                            logger.debug(
+                                "Failed to persist unexpected skill failure for %s",
+                                _skill_exec_id,
+                                exc_info=True,
+                            )
                     yield self._sse({
                         "type": "tool_call_result",
                         "tool_call_id": _tool_call_id,
@@ -2744,9 +2807,23 @@ class WorkspaceToolRuntimeOrchestrator:
         # ── Resolve skill metadata for SSE emission ─────
         _active_skill = (context or {}).get("_active_skill")
         _skill_activation_emitted = False
-        _active_skill_id = str((_active_skill or {}).get("skill_id") or "").strip() if isinstance(_active_skill, dict) else ""
+        _active_skill_id = (
+            str(
+                ((_active_skill or {}).get("skill_id") if isinstance(_active_skill, dict) else "")
+                or (context or {}).get("adaptive_skill_id")
+                or (context or {}).get("base_skill_id")
+                or ""
+            ).strip()
+        )
         _active_skill_name = str((_active_skill or {}).get("skill_name") or _active_skill_id).strip() if isinstance(_active_skill, dict) else ""
-        _active_skill_version = str((_active_skill or {}).get("skill_version") or "").strip() if isinstance(_active_skill, dict) else ""
+        _active_skill_version = (
+            str(
+                ((_active_skill or {}).get("skill_version") if isinstance(_active_skill, dict) else "")
+                or (context or {}).get("adaptive_skill_version")
+                or (context or {}).get("base_skill_version")
+                or ""
+            ).strip()
+        )
         _skill_execution_id: UUID | None = None
         raw_skill_execution_id = str((context or {}).get("_skill_execution_id") or "").strip()
         if raw_skill_execution_id:

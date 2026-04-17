@@ -158,8 +158,16 @@ async def maybe_select_adaptive_execution(
         or ctx.get("internalization_scope_key")
         or ctx.get("scope_key_override")
     )
-    skill_id = _text((active_skill_meta or {}).get("skill_id"))
-    skill_version = _text((active_skill_meta or {}).get("skill_version"))
+    skill_id = _text(
+        (active_skill_meta or {}).get("skill_id")
+        or ctx.get("adaptive_skill_id")
+        or ctx.get("base_skill_id")
+    )
+    skill_version = _text(
+        (active_skill_meta or {}).get("skill_version")
+        or ctx.get("adaptive_skill_version")
+        or ctx.get("base_skill_version")
+    )
 
     if explicit_scope_type:
         scope_type = explicit_scope_type

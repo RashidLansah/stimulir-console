@@ -35,7 +35,7 @@ cleanup_runtime_bin_dir() {
 PLATFORM="$(uname -s)"
 ARCH="$(uname -m)"
 
-HYBRIE_VERSION="${HYBRIE_VERSION:-0.1.22}"
+HYBRIE_VERSION="${HYBRIE_VERSION:-0.1.23}"
 MANIFEST_PATH="$RUNTIME_ROOT/manifest.json"
 INSTALLED_VERSION=""
 

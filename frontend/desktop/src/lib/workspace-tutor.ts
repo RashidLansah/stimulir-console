@@ -28,11 +28,10 @@ export function isTutorEligibleThreadType(threadType?: string | null): boolean {
 }
 
 export function resolveWorkspacePromptTutorStep(prompt: OpsEmptyStatePrompt): string {
-  const actionType = String(prompt.action_type || 'prefill_prompt').trim().toLowerCase()
   const key = String(prompt.key || '').trim().toLowerCase()
 
-  if (actionType === 'open_business_profile_confirm') return 'business_profile_confirm'
-  if (actionType === 'open_first_task_launcher') return 'first_task'
+  if (key === 'confirm-business-profile') return 'business_profile_confirm'
+  if (key === 'run-first-task') return 'first_task'
   if (key === 'connect-first-integration') return 'integration_connect'
   return 'prompt_example'
 }

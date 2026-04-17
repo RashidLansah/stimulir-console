@@ -329,7 +329,7 @@ function getHybrieD2LBaseModelDir() {
 
 function getHybrieD2LModelCacheDir() {
   return String(
-    process.env.HYBRIE_D2L_MODEL_CACHE || path.join(getHybrieMountRoot(), 'cache', 'doc-to-lora')
+    process.env.HYBRIE_D2L_MODEL_CACHE || path.join(getHybrieRuntimeRoot(), 'cache', 'doc-to-lora')
   ).trim();
 }
 
@@ -2173,6 +2173,7 @@ async function startHybrieD2LBridge() {
     cwd: path.dirname(scriptPath),
     env: {
       ...process.env,
+      STIMULIR_HYBRIE_RUNTIME_ROOT: getHybrieRuntimeRoot(),
       HYBRIE_MOUNT_ROOT: getHybrieMountRoot(),
       HYBRIE_HF_BUCKET: getHybrieHfBucket(),
       HYBRIE_D2L_BASE_MODEL_DIR: getHybrieD2LBaseModelDir(),

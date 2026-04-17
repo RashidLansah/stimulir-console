@@ -5,6 +5,7 @@ from app.services.skill_loader import (
     SkillDefinition,
     detect_forced_skill_id_from_messages,
     get_skill_context_block,
+    match_skill,
     match_and_format_skill,
     restore_skill_from_context,
 )
@@ -150,3 +151,46 @@ async def test_match_and_format_skill_prefers_bank_statement_intake_for_statemen
     assert metadata["skill_id"] == "bank_statement_intake"
     assert 'active_skill id="bank_statement_intake"' in (block or "")
     assert "ingest_bank_statement" in (block or "")
+
+
+@pytest.mark.asyncio
+async def test_match_skill_does_not_treat_ar_as_substring_inside_onboarding():
+    skill = await match_skill(
+        "Help me complete onboarding by confirming my business profile and choosing what I want to do first.",
+        domain="finance_ops",
+    )
+
+    assert skill is None or skill.id not in {"accounts_receivable", "calendar_invite", "integration_setup"}
+
+
+@pytest.mark.asyncio
+async def test_match_skill_still_matches_accounts_receivable_for_standalone_ar():
+    skill = skill_loader.get_skill_definition("accounts_receivable")
+
+    assert skill is not None
+    assert skill.matches_intent(
+        "Show me our AR aging and tell me who owes us money.",
+        domain="finance_ops",
+    ) >= 0.25
+
+
+@pytest.mark.asyncio
+async def test_match_skill_still_matches_integration_setup_for_explicit_connection_requests():
+    skill = await match_skill(
+        "What integrations do I have connected right now?",
+        domain="finance_ops",
+    )
+
+    assert skill is not None
+    assert skill.id == "integration_setup"
+
+
+@pytest.mark.asyncio
+async def test_match_skill_prefers_finance_task_status_for_status_summary_prompt():
+    skill = await match_skill(
+        "Show me the current finance task status and call out anything blocked, overdue, or waiting on review.",
+        domain="finance_ops",
+    )
+
+    assert skill is not None
+    assert skill.id == "finance_task_status"

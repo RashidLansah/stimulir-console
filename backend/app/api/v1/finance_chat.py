@@ -89,8 +89,6 @@ from app.services.adaptive_execution_runtime import (
     merge_adaptive_execution_context,
     PLATFORM_MODEL_MODE_D2L_CHAIN,
     PLATFORM_MODEL_MODE_D2L_ONLY,
-    PLATFORM_MODEL_MODE_LLM_DIRECT,
-    platform_model_mode_requires_adaptive,
     record_adaptive_execution_executed,
     record_adaptive_execution_failed,
     record_adaptive_execution_loaded,
@@ -2092,85 +2090,30 @@ def _adaptive_execution_requested(
     context: Optional[Dict[str, Any]],
     active_skill_meta: Optional[Dict[str, Any]] = None,
 ) -> bool:
-    ctx = context or {}
-    platform_model_mode = resolve_platform_model_mode(ctx)
-    if platform_model_mode == PLATFORM_MODEL_MODE_LLM_DIRECT:
-        return False
-    if platform_model_mode_requires_adaptive(platform_model_mode):
-        return True
-    truthy_keys = (
-        "adaptive_execution",
-        "adaptive_execution_required",
-        "context_internalization",
-        "context_internalization_required",
-        "strict_adaptive_execution",
-    )
-    for key in truthy_keys:
-        value = ctx.get(key)
-        if isinstance(value, bool) and value:
-            return True
-        if str(value or "").strip().lower() in {"1", "true", "yes", "on"}:
-            return True
-    for key in (
-        "adaptive_scope_type",
-        "adaptive_scope_key",
-        "internalization_scope_type",
-        "internalization_scope_key",
-    ):
-        if str(ctx.get(key) or "").strip():
-            return True
-    return bool(str((active_skill_meta or {}).get("skill_id") or "").strip())
+    from app.services.adaptive_execution_runtime import adaptive_execution_requested
+
+    return adaptive_execution_requested(context, active_skill_meta=active_skill_meta)
 
 
-def _prepare_adaptive_execution_context(
+async def _prepare_adaptive_execution_context(
+    db: AsyncSession,
     context: Optional[Dict[str, Any]],
     *,
     business_profile_id: UUID,
+    ops_domain: str,
     active_skill_meta: Optional[Dict[str, Any]] = None,
     selection_query: str | None = None,
 ) -> Dict[str, Any]:
-    from app.services.adaptive_execution_runtime import default_skill_scope_key
-    from app.services.adapter_control_plane import (
-        LOCAL_RUNTIME_MODE,
-        SCOPE_BUSINESS_PATTERN,
-        SCOPE_SKILL_ADAPTATION,
+    from app.services.adaptive_entrypoint_resolver import prepare_adaptive_entrypoint_context
+
+    return await prepare_adaptive_entrypoint_context(
+        db,
+        business_profile_id=business_profile_id,
+        ops_domain=ops_domain,
+        context=context,
+        active_skill_meta=active_skill_meta,
+        selection_query=selection_query,
     )
-
-    ctx: Dict[str, Any] = dict(context or {})
-    if not _adaptive_execution_requested(ctx, active_skill_meta):
-        return ctx
-
-    skill_id = str((active_skill_meta or {}).get("skill_id") or "").strip()
-    skill_version = str((active_skill_meta or {}).get("skill_version") or "").strip() or None
-    scope_type = str(
-        ctx.get("adaptive_scope_type")
-        or ctx.get("internalization_scope_type")
-        or ""
-    ).strip()
-    scope_key = str(
-        ctx.get("adaptive_scope_key")
-        or ctx.get("internalization_scope_key")
-        or ""
-    ).strip()
-
-    ctx["adaptive_execution"] = True
-    ctx["adaptive_execution_required"] = True
-    ctx.setdefault("adaptive_runtime_mode", LOCAL_RUNTIME_MODE)
-    if selection_query and str(selection_query).strip():
-        ctx.setdefault("selection_query", str(selection_query).strip())
-
-    if not scope_type:
-        scope_type = SCOPE_SKILL_ADAPTATION if skill_id else SCOPE_BUSINESS_PATTERN
-        ctx["adaptive_scope_type"] = scope_type
-
-    if not scope_key:
-        if scope_type == SCOPE_SKILL_ADAPTATION and skill_id:
-            scope_key = default_skill_scope_key(skill_id, skill_version)
-        else:
-            scope_key = str(business_profile_id)
-        ctx["adaptive_scope_key"] = scope_key
-
-    return ctx
 
 
 def _build_adaptive_execution_sse_error_payload(
@@ -4654,9 +4597,11 @@ async def finance_chat_stream(
     if _active_skill_meta:
         _stream_context["_active_skill"] = _active_skill_meta
 
-    _stream_context = _prepare_adaptive_execution_context(
+    _stream_context = await _prepare_adaptive_execution_context(
+        db,
         _stream_context,
         business_profile_id=scope.business_profile_id,
+        ops_domain="finance_ops",
         active_skill_meta=_active_skill_meta,
         selection_query=last_user_message,
     )

@@ -143,16 +143,17 @@ def test_build_empty_state_prompts_disambiguates_finance_chase_examples():
     prompts_by_label = {prompt.label: prompt.prompt for prompt in prompts}
 
     assert labels[0] == "Import bank statement"
-    assert "Unpaid invoices" in labels
+    assert labels[1] == "Task status"
+    assert "Unpaid invoices" not in labels
     assert "Missing receipts" in labels
     assert "Cash position" in labels
     assert "Bank reconciliation" in labels
     assert prompts_by_label["Import bank statement"] == "Create new bank transaction tasks from this attached bank statement for reconciliation."
-    assert prompts_by_label["Unpaid invoices"] == "Which customer invoices are still unpaid, and which ones should I chase first?"
+    assert prompts_by_label["Task status"] == "Show me the current finance task status and call out anything blocked, overdue, or waiting on review."
     assert prompts_by_label["Missing receipts"] == "Which business expenses are still missing receipts or invoices, and who do I need to chase?"
 
 
-def test_build_empty_state_prompts_for_draft_profile_prefills_confirm_prompt_but_keeps_first_task_launcher():
+def test_build_empty_state_prompts_for_draft_profile_keeps_onboarding_prompts_as_prefill_examples():
     profile_id = uuid4()
 
     prompts = ops._build_empty_state_prompts(
@@ -175,5 +176,5 @@ def test_build_empty_state_prompts_for_draft_profile_prefills_confirm_prompt_but
     assert [prompt.action_type for prompt in prompts] == [
         "prefill_prompt",
         "prefill_prompt",
-        "open_first_task_launcher",
+        "prefill_prompt",
     ]

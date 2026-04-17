@@ -49,14 +49,6 @@ import { publishOpsDomainContext, useBusiness } from '@/lib/business-context';
 import { SuggestedPrompts } from '@/components/agent-chat/SuggestedPrompts';
 import { useContextStudioStore } from '@/lib/stores/context-studio-store';
 import {
-  capabilitiesApi,
-  mergeRuntimeExtAppCards,
-  toRuntimeExtAppCards,
-  type CapabilityExecuteResponse,
-  type RuntimeExtAppCard,
-} from '@/lib/api/capabilities';
-import { buildChatCapabilityScopeFromMetadata } from '@/lib/capabilities/scope';
-import {
   isInlineWidgetArtifactPayload,
   normalizeArtifactContentForType,
   parseArtifactsFromText,
@@ -2874,7 +2866,6 @@ export function ContextStudio({
   const { addToast } = useToast();
   const { prompt, alert, confirm, select: selectDialog } = useAppDialog();
   const [input, setInput] = useState(chat.initialPrompt || '');
-  const [onboardingPromptCards, setOnboardingPromptCards] = useState<RuntimeExtAppCard[]>([]);
   const [scheduleFlag, setScheduleFlag] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
   const describeContextStudioError = useCallback((value: unknown, fallback: string): string => {
@@ -2900,10 +2891,6 @@ export function ContextStudio({
     }
     return fallback;
   }, []);
-  const onboardingPromptScope = useMemo(
-    () => buildChatCapabilityScopeFromMetadata(chat.sessionMetadata || {}),
-    [chat.sessionMetadata],
-  );
   const [attachmentUploadBusy, setAttachmentUploadBusy] = useState(false);
   const [chatInputRequests, setChatInputRequests] = useState<ChatAgentInputRequest[]>([]);
   const [chatInputLoading, setChatInputLoading] = useState(false);
@@ -5377,62 +5364,11 @@ export function ContextStudio({
     }
   }, [sendContextPrompt, isStreaming]);
 
-  const pushOnboardingPromptCards = useCallback((response: CapabilityExecuteResponse) => {
-    const scope = {
-      ...onboardingPromptScope,
-      businessProfileId: activeProfile?.id || onboardingPromptScope.businessProfileId,
-      sessionId: session?.id || onboardingPromptScope.sessionId,
-    };
-    const cards = toRuntimeExtAppCards(response, scope);
-    if (cards.length === 0) return;
-    setOnboardingPromptCards((prev) => mergeRuntimeExtAppCards(prev, cards));
-  }, [activeProfile?.id, onboardingPromptScope, session?.id]);
-
-  const handleSuggestedPrompt = useCallback(async (promptChip: { prompt: string; action_type?: string }) => {
+  const handleSuggestedPrompt = useCallback((promptChip: { prompt: string; action_type?: string }) => {
     const promptText = String(promptChip.prompt || '').trim();
-    const actionType = String(promptChip.action_type || 'prefill_prompt').trim().toLowerCase();
-    if (!promptText && actionType === 'prefill_prompt') return;
-
-    try {
-      if (actionType === 'open_business_profile_confirm') {
-        const response = await capabilitiesApi.execute({
-          key: 'get_business_profile_confirmation_card',
-          scope: {
-            ...onboardingPromptScope,
-            businessProfileId: activeProfile?.id || onboardingPromptScope.businessProfileId,
-            sessionId: session?.id || onboardingPromptScope.sessionId,
-          },
-          args: {
-            profileId: activeProfile?.id || onboardingPromptScope.businessProfileId,
-          },
-          confirmed: true,
-        });
-        pushOnboardingPromptCards(response);
-        return;
-      }
-      if (actionType === 'open_first_task_launcher') {
-        const response = await capabilitiesApi.execute({
-          key: 'get_first_task_launcher',
-          scope: {
-            ...onboardingPromptScope,
-            businessProfileId: activeProfile?.id || onboardingPromptScope.businessProfileId,
-            sessionId: session?.id || onboardingPromptScope.sessionId,
-          },
-          args: {
-            goal: String(chat.sessionMetadata?.onboardingGoal || '').trim() || undefined,
-          },
-          confirmed: true,
-        });
-        pushOnboardingPromptCards(response);
-        return;
-      }
-    } catch (error) {
-      console.error('[ContextStudio] structured onboarding prompt failed', error);
-      addToast('Failed to open the onboarding mini-app. Falling back to chat prompt.', 'warning');
-    }
-
+    if (!promptText) return;
     setInput(promptText);
-  }, [activeProfile?.id, addToast, chat.sessionMetadata, onboardingPromptScope, pushOnboardingPromptCards, session?.id]);
+  }, []);
 
   useEffect(() => {
     if (!chat.initialPrompt) return;
@@ -5486,10 +5422,6 @@ export function ContextStudio({
     session,
   ]);
 
-  useEffect(() => {
-    setOnboardingPromptCards([]);
-  }, [chat.sessionTopicId, scopeKey, activeProfile?.id]);
-
   const chatError = localError || error || null;
 
   const handleConfirmPendingAction = useCallback(
@@ -5522,10 +5454,6 @@ export function ContextStudio({
   const extAppCardBlock =
     (extAppCards?.length ?? 0) > 0 ? (
       <ExtAppCardHost cards={extAppCards || []} />
-    ) : null;
-  const onboardingPromptCardBlock =
-    onboardingPromptCards.length > 0 ? (
-      <ExtAppCardHost cards={onboardingPromptCards} onSendPrompt={handleWidgetPrompt} />
     ) : null;
 
   const handleInlineOpenArtifact = useCallback((payload: ParsedArtifactPayload, sourceMessageId?: string) => {
@@ -5628,7 +5556,6 @@ export function ContextStudio({
     renderMessages.length === 0 &&
     pendingActions.length === 0 &&
     !inlineCards &&
-    onboardingPromptCards.length === 0 &&
     !voiceConversationActive &&
     !chatError &&
     chatInputRequests.length === 0;
@@ -6054,7 +5981,6 @@ export function ContextStudio({
                 <div ref={tutorSurfaceContainerRef} className="relative flex h-full min-h-0 flex-col">
                   {chatMessages}
                   {inlineCardsBlock}
-                  {onboardingPromptCardBlock}
                   {/* ext-app cards now render inline within tool call blocks */}
                   {pendingActionCards}
                   <div data-tutor-target-id={WORKSPACE_TUTOR_TARGET_IDS.composer}>
@@ -6185,7 +6111,6 @@ export function ContextStudio({
                 <>
                   {chatMessages}
                   {inlineCardsBlock}
-                  {onboardingPromptCardBlock}
                   {/* ext-app cards now render inline within tool call blocks */}
                   {pendingActionCards}
                   <div data-tutor-target-id={WORKSPACE_TUTOR_TARGET_IDS.composer}>

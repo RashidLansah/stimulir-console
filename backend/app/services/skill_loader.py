@@ -65,7 +65,7 @@ class SkillDefinition:
         for pattern in self.trigger_patterns:
             pattern_lower = pattern.lower()
             # Exact substring match (highest confidence)
-            if pattern_lower in text:
+            if _pattern_matches_text(pattern_lower, text):
                 weight = len(pattern_lower) / max(len(text), 1)
                 score += 0.3 + (weight * 0.7)
                 matched_patterns += 1
@@ -84,6 +84,25 @@ class SkillDefinition:
         return min(1.0, score / max(matched_patterns, 1) + (matched_patterns - 1) * 0.1)
 
 
+def _pattern_matches_text(pattern: str, text: str) -> bool:
+    """Match trigger patterns while protecting short acronyms from word-internal hits.
+
+    Patterns like `AR`, `GL`, or `MTD` should only match as standalone tokens,
+    not inside unrelated words like `onboarding`.
+    """
+    candidate = str(pattern or "").strip().lower()
+    haystack = str(text or "").strip().lower()
+    if not candidate or not haystack:
+        return False
+
+    compact = re.sub(r"[^a-z0-9]+", "", candidate)
+    if " " not in candidate and compact and len(compact) <= 3:
+        token_pattern = re.compile(rf"(?<![a-z0-9]){re.escape(candidate)}(?![a-z0-9])")
+        return bool(token_pattern.search(haystack))
+
+    return candidate in haystack
+
+
 _skill_cache: dict[str, SkillDefinition] = {}
 _cache_loaded = False
 # Utility scores from the feedback loop (skill_id -> 0.0-1.0)
@@ -94,6 +113,21 @@ _CALENDAR_INVITE_EMAIL_RE = re.compile(r"\b[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2
 _CALENDAR_INVITE_TIME_RE = re.compile(r"\b(?:at\s+)?\d{1,2}(?::\d{2})?\s?(?:am|pm)\b", re.IGNORECASE)
 _CALENDAR_INVITE_HINT_RE = re.compile(
     r"\b(meeting|calendar|invite|event|book time|calendar invite)\b",
+    re.IGNORECASE,
+)
+_INTEGRATION_SETUP_HINT_RE = re.compile(
+    r"\b(connect|disconnect|reconnect|unlink|link|integration|integrations|connection|connections|provider|providers|"
+    r"xero|quickbooks|attio|stripe|truelayer|gmail|outlook|free agent|free_agent|what('?s| is) connected)\b",
+    re.IGNORECASE,
+)
+_TASK_ACTION_SUMMARY_HINT_RE = re.compile(
+    r"\b(task status|status of my tasks|what('?s| is) pending|what needs attention|blocked|overdue|waiting on review|"
+    r"approval queue|show me the queue|queue status|month end status|close status|in progress)\b",
+    re.IGNORECASE,
+)
+_TASK_ACTION_DIRECTIVE_HINT_RE = re.compile(
+    r"\b(approve(?: all)?|reject(?: all)?|delete task|batch approve|show details|details for|go ahead|do it|"
+    r"review (?:this|that|the|task|tasks|invoice|expense|transaction|reconciliation|entry|item|details))\b",
     re.IGNORECASE,
 )
 _RECURRING_SCHEDULE_HINT_RE = re.compile(
@@ -202,6 +236,17 @@ def _looks_like_calendar_invite_request(user_message: str) -> bool:
 
 
 def _skill_blocked_for_message(skill: SkillDefinition, user_message: str) -> bool:
+    text = str(user_message or "")
+    if skill.id == "calendar_invite" and not _CALENDAR_INVITE_HINT_RE.search(str(user_message or "")):
+        return True
+    if skill.id == "integration_setup" and not _INTEGRATION_SETUP_HINT_RE.search(str(user_message or "")):
+        return True
+    if (
+        skill.id == "task_action_cards"
+        and _TASK_ACTION_SUMMARY_HINT_RE.search(text)
+        and not _TASK_ACTION_DIRECTIVE_HINT_RE.search(text)
+    ):
+        return True
     if skill.id == "schedule" and _looks_like_calendar_invite_request(user_message):
         return True
     return False

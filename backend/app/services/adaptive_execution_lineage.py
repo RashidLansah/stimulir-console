@@ -514,6 +514,12 @@ async def build_business_adaptive_execution_lineage(
         ),
         failed_activations=await _count_model_rows(
             db,
+            AdapterGenerationJob,
+            AdapterGenerationJob.business_profile_id == business_id,
+            AdapterGenerationJob.status == "failed",
+        )
+        + await _count_model_rows(
+            db,
             RuntimeActivation,
             RuntimeActivation.business_profile_id == business_id,
             RuntimeActivation.status == "failed",

@@ -684,6 +684,89 @@ def test_finance_chat_stream_suppresses_inline_widget_skill_for_spreadsheet_requ
     assert "artifact output required" in stream_kwargs["system_prompt"]
 
 
+def test_finance_chat_stream_keeps_onboarding_prompt_on_normal_stream_path(finance_action_client):
+    client, fake_db = finance_action_client
+    business_profile_id = uuid4()
+    assemble_prompt_mock = AsyncMock(return_value="BASE PROMPT")
+
+    async def _dummy_stream(**_kwargs):
+        yield 'data: {"type":"done"}\n\n'
+
+    with (
+        patch.object(
+            finance_chat,
+            "resolve_authorized_business_scope",
+            new=AsyncMock(
+                return_value=BusinessScope(
+                    business_profile_id=business_profile_id,
+                    profile=BusinessProfile(id=business_profile_id, name="Acme Corporation"),
+                )
+            ),
+        ),
+        patch.object(
+            finance_chat,
+            "_augment_finance_prompt_context",
+            new=AsyncMock(
+                return_value={
+                    "business_profile_id": str(business_profile_id),
+                    "month_key": "2026-03",
+                }
+            ),
+        ),
+        patch.object(finance_chat, "_build_finance_assembled_prompt", new=assemble_prompt_mock),
+        patch("app.services.chat_capability_manifest.render_slack_team_members_context", new=AsyncMock(return_value=None)),
+        patch.object(
+            finance_chat,
+            "select_persona",
+            return_value=PersonaSelection(
+                mode="finance_operator",
+                focus="operator setup context",
+                goal="Answer onboarding-style finance questions in the normal chat lane",
+                selection_reason="onboarding should stay on the normal stream path",
+            ),
+        ),
+        patch.object(finance_chat, "_is_llm_ready", return_value=True),
+        patch.object(
+            finance_chat.workspace_tool_runtime_orchestrator,
+            "resolve_lane",
+            return_value=SimpleNamespace(use_sandbox=True, mode="force", sandbox_enabled=True),
+        ),
+        patch("app.services.skill_loader.match_and_format_skill", new=AsyncMock(return_value=(None, None))),
+        patch("app.services.skill_loader.restore_skill_from_context", return_value=(None, None)),
+        patch(
+            "app.services.capabilities_gateway.execute_capability",
+            new=AsyncMock(),
+        ) as execute_capability_mock,
+        patch.object(
+            finance_chat.workspace_tool_runtime_orchestrator,
+            "stream_chat_turn",
+            side_effect=lambda **kwargs: _dummy_stream(**kwargs),
+        ) as stream_turn_mock,
+    ):
+        response = client.post(
+            "/api/v1/finance-chat/chat/stream",
+            json={
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "Help me complete onboarding by confirming my business profile and choosing what I want to do first.",
+                    }
+                ],
+                "mode": "chat",
+                "context": {
+                    "business_profile_id": str(business_profile_id),
+                },
+            },
+        )
+
+    assert response.status_code == 200
+    stream_turn_mock.assert_called_once()
+    execute_capability_mock.assert_not_awaited()
+    fake_db.commit.assert_not_awaited()
+    stream_kwargs = stream_turn_mock.call_args.kwargs
+    assert "get_business_profile_confirmation_card" not in stream_kwargs["system_prompt"]
+
+
 def test_finance_chat_infers_typed_revenue_artifact_from_prompt(finance_action_client):
     client, _fake_db = finance_action_client
     business_profile_id = uuid4()

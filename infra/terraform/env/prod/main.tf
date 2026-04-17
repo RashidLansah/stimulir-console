@@ -118,6 +118,7 @@ locals {
     try(module.secrets_manager.secret_arns["backend/notification"], null),
     try(module.secrets_manager.secret_arns["backend/mail"], null),
     try(module.secrets_manager.secret_arns["backend/accounting"], null),
+    try(module.secrets_manager.secret_arns["backend/doccli"], null),
     try(module.secrets_manager.secret_arns["backend/billing"], null),
     try(module.secrets_manager.secret_arns["backend/engineering"], null),
     try(module.secrets_manager.secret_arns["execution-engine/chat-adapters"], null),

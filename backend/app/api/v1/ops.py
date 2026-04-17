@@ -54,7 +54,7 @@ class OpsEmptyStatePromptOut(BaseModel):
     label: str
     prompt: str
     variant: Literal["default", "accent"] = "default"
-    action_type: Literal["prefill_prompt", "open_business_profile_confirm", "open_first_task_launcher"] = "prefill_prompt"
+    action_type: Literal["prefill_prompt"] = "prefill_prompt"
 
 
 class OpsBootstrapOut(BaseModel):
@@ -137,6 +137,11 @@ DEFAULT_EMPTY_STATE_PROMPTS: dict[str, list[dict[str, str]]] = {
             "prompt": "Create new bank transaction tasks from this attached bank statement for reconciliation.",
         },
         {
+            "key": "task-status",
+            "label": "Task status",
+            "prompt": "Show me the current finance task status and call out anything blocked, overdue, or waiting on review.",
+        },
+        {
             "key": "revenue-dashboard",
             "label": "Revenue dashboard",
             "prompt": "Build a revenue dashboard for this month and highlight the main drivers.",
@@ -145,11 +150,6 @@ DEFAULT_EMPTY_STATE_PROMPTS: dict[str, list[dict[str, str]]] = {
             "key": "outstanding-items",
             "label": "Outstanding items",
             "prompt": "Show the outstanding items for this month and tell me what needs attention first.",
-        },
-        {
-            "key": "unpaid-customer-invoices",
-            "label": "Unpaid invoices",
-            "prompt": "Which customer invoices are still unpaid, and which ones should I chase first?",
         },
         {
             "key": "missing-business-receipts",
@@ -317,7 +317,6 @@ def _build_empty_state_prompts(
                 "key": "run-first-task",
                 "label": "Choose first task",
                 "prompt": "Show me the fastest first task I can run in this workspace in under two minutes.",
-                "action_type": "open_first_task_launcher",
             },
         ]
     elif active_profile and not _profile_has_active_integrations(active_profile):

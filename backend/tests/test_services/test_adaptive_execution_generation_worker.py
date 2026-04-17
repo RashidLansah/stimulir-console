@@ -59,6 +59,7 @@ async def test_process_adapter_generation_job_success(monkeypatch):
 
     pack = SimpleNamespace(
         id=pack_id,
+        business_profile_id=uuid4(),
         title="BCME business pattern pack",
         summary="Compiled pack",
         scope_type="business_pattern_pack",
@@ -96,6 +97,8 @@ async def test_process_adapter_generation_job_success(monkeypatch):
     monkeypatch.setattr(worker, "promote_manifest", promote)
     monkeypatch.setattr(worker, "mark_generation_job_succeeded", mark_succeeded)
     monkeypatch.setattr(worker, "register_adapter_manifest", register_manifest)
+    monkeypatch.setattr(worker, "resolve_peer_hybrie_base_url", AsyncMock(return_value=None))
+    monkeypatch.setattr(worker, "select_workspace_peer_execution_plan", AsyncMock(return_value=None))
 
     client = SimpleNamespace(
         internalize_document=AsyncMock(
@@ -141,3 +144,159 @@ async def test_process_adapter_generation_job_success(monkeypatch):
     register_kwargs = register_manifest.await_args.kwargs
     assert register_kwargs["artifact_uri"].endswith("adapter_model.safetensors")
     assert register_kwargs["artifact_hash"] == "sha256:deadbeef"
+
+
+@pytest.mark.asyncio
+async def test_process_adapter_generation_job_prefers_direct_peer_runtime(monkeypatch):
+    job_id = uuid4()
+    pack_id = uuid4()
+    manifest_id = uuid4()
+    policy_id = uuid4()
+    peer_plan = SimpleNamespace(
+        peer_id="peer-123",
+        runtime_mode="peer_gpu",
+        as_metadata=lambda: {
+            "peer_id": "peer-123",
+            "device_id": str(uuid4()),
+            "hostname": "Tosin",
+            "compute_profile": "hybrid_compute",
+            "workload": "adaptive",
+            "execution_mode": "cloud",
+            "runtime_mode": "peer_gpu",
+            "allow_adapter_mount_access": True,
+            "allow_reciprocal_compute": False,
+            "available_memory_gb": 24.0,
+            "available_gpu_memory_gb": 24.0,
+            "cpu_logical_cores": 16,
+            "score": 999.0,
+        },
+    )
+
+    pack = SimpleNamespace(
+        id=pack_id,
+        business_profile_id=uuid4(),
+        title="signal_search skill adaptation pack",
+        summary="Compiled pack",
+        scope_type="skill_adaptation_pack",
+        scope_key="signal_search",
+        base_skill_id="signal_search",
+        base_skill_version=None,
+        base_model_id="Qwen/Qwen3-4B-Instruct-2507",
+        pack_version=1,
+        promotion_reason="compiled from reflections",
+        quality_score=0.88,
+        source_kind="skill_reflection_aggregate",
+        compiled_input={"summary": "hello"},
+        source_refs=[],
+        status="approved",
+    )
+    job = SimpleNamespace(
+        id=job_id,
+        status="queued",
+        runtime_policy={"selection_mode": "semantic_skill", "requires_adapter": True},
+        internalization_pack_id=pack_id,
+    )
+
+    first_session = _FakeSession([(job, pack)])
+    second_session = _FakeSession([(job, pack)])
+    monkeypatch.setattr(worker, "get_async_session", _SessionFactory([first_session, second_session]))
+    monkeypatch.setattr(worker, "select_workspace_peer_execution_plan", AsyncMock(return_value=peer_plan))
+    monkeypatch.setattr(worker, "resolve_peer_hybrie_base_url", AsyncMock(return_value="http://host.docker.internal:8001"))
+
+    mark_running = AsyncMock()
+    mark_validated = AsyncMock()
+    promote = AsyncMock(return_value=SimpleNamespace(id=policy_id))
+    mark_succeeded = AsyncMock()
+    register_manifest = AsyncMock(return_value=SimpleNamespace(id=manifest_id))
+
+    monkeypatch.setattr(worker, "mark_generation_job_running", mark_running)
+    monkeypatch.setattr(worker, "mark_manifest_validated", mark_validated)
+    monkeypatch.setattr(worker, "promote_manifest", promote)
+    monkeypatch.setattr(worker, "mark_generation_job_succeeded", mark_succeeded)
+    monkeypatch.setattr(worker, "register_adapter_manifest", register_manifest)
+
+    client = SimpleNamespace(
+        api_key="hybrie",
+        timeout_seconds=1200.0,
+        transport=None,
+        internalize_document=AsyncMock(
+            return_value=HybrieD2LInternalizeResult(
+                adapter_id="signal-search-adapter",
+                adapter_version="1775108000",
+                model="Qwen/Qwen3-4B-Instruct-2507",
+                doc_sha256="abc",
+                target_modules=["down_proj"],
+                expires_at="2026-04-06T12:00:00Z",
+                backends=[{"backend": "local-d2l", "state": "loaded", "error": None}],
+                chat_hints={"adapter_id": "signal-search-adapter"},
+            )
+        ),
+        get_adapter=AsyncMock(
+            return_value=HybrieAdapterRecord(
+                adapter_id="signal-search-adapter",
+                adapter_version="1775108000",
+                base_model="Qwen/Qwen3-4B-Instruct-2507",
+                rank=16,
+                alpha=32.0,
+                target_modules=["down_proj"],
+                artifact_ref="/Users/tosi-n/.stimulir/hybrie/d2l/signal-search-adapter/adapter_model.safetensors",
+                checksum="sha256:feedface",
+                created_at="2026-04-06T10:00:00Z",
+                backend_states={"local-d2l": {"state": "loaded"}},
+                raw={},
+            )
+        ),
+    )
+
+    direct_client = SimpleNamespace(
+        internalize_document=AsyncMock(
+            return_value=HybrieD2LInternalizeResult(
+                adapter_id="signal-search-adapter",
+                adapter_version="1775108000",
+                model="Qwen/Qwen3-4B-Instruct-2507",
+                doc_sha256="abc",
+                target_modules=["down_proj"],
+                expires_at="2026-04-06T12:00:00Z",
+                backends=[{"backend": "local-d2l", "state": "loaded", "error": None}],
+                chat_hints={"adapter_id": "signal-search-adapter"},
+            )
+        ),
+        get_adapter=AsyncMock(
+            return_value=HybrieAdapterRecord(
+                adapter_id="signal-search-adapter",
+                adapter_version="1775108000",
+                base_model="Qwen/Qwen3-4B-Instruct-2507",
+                rank=16,
+                alpha=32.0,
+                target_modules=["down_proj"],
+                artifact_ref="/Users/tosi-n/.stimulir/hybrie/d2l/signal-search-adapter/adapter_model.safetensors",
+                checksum="sha256:feedface",
+                created_at="2026-04-06T10:00:00Z",
+                backend_states={"local-d2l": {"state": "loaded"}},
+                raw={},
+            )
+        ),
+    )
+
+    created_clients = []
+
+    def _client_factory(**kwargs):
+        created_clients.append(kwargs)
+        return direct_client
+
+    monkeypatch.setattr(worker, "HybrieD2LClient", _client_factory)
+
+    result = await worker.process_adapter_generation_job(job_id, client=client)
+
+    assert result["processed"] is True
+    assert created_clients == [{
+        "base_url": "http://host.docker.internal:8001",
+        "api_key": "hybrie",
+        "timeout_seconds": 1200.0,
+        "transport": None,
+    }]
+    direct_client.internalize_document.assert_awaited_once()
+    assert direct_client.internalize_document.await_args.kwargs["execution_mode"] == "local"
+    assert direct_client.internalize_document.await_args.kwargs["preferred_peer_id"] is None
+    assert job.runtime_policy["execution_mode"] == "direct"
+    assert job.runtime_policy["peer_execution"]["hybrie_base_url"] == "http://host.docker.internal:8001"
