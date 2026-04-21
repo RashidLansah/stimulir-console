@@ -1462,7 +1462,7 @@ export function ChatThreadScreen() {
   useEffect(() => {
     if (!useHomeChrome || availableWorkspaces.length === 0) return;
     if (isWorkspaceAccessible(routeDomain)) return;
-    navigation.replace('ChatThreadNew', { opsDomain: defaultWorkspace, source: 'home' });
+    navigation.replace('ChatThreadNew', { opsDomain: defaultWorkspace, source: 'inbox' });
   }, [availableWorkspaces.length, defaultWorkspace, isWorkspaceAccessible, navigation, routeDomain, useHomeChrome]);
 
   const handlePrimaryModeChange = useCallback(
@@ -1484,7 +1484,7 @@ export function ChatThreadScreen() {
       return;
     }
     if (!navigation.canGoBack()) {
-      navigation.navigate('Main', { screen: 'Home', params: { opsDomain: routeDomain } });
+      navigation.replace('ChatThreadNew', { opsDomain: routeDomain, source: 'inbox' });
       return;
     }
     navigation.goBack();
@@ -2014,7 +2014,7 @@ export function ChatThreadScreen() {
           onSelectProfile={(id) => {
             void setSelectedProfileId(id);
             setBusinessOpen(false);
-            navigation.replace('ChatThreadNew', { opsDomain: routeDomain, source: 'home' });
+            navigation.replace('ChatThreadNew', { opsDomain: routeDomain, source: 'inbox' });
           }}
           onClose={() => setBusinessOpen(false)}
         />

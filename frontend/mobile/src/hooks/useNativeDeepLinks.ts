@@ -54,8 +54,13 @@ export function useNativeDeepLinks(params: {
         navigationRef.navigate('Main', { screen, params: { opsDomain: domain } });
       };
 
+      const toFreshInboxChat = async (domain: OpsDomain) => {
+        await toMain('Inbox', domain);
+        navigationRef.navigate('ChatThreadNew', { opsDomain: domain, source: 'inbox' });
+      };
+
       if (parsed.kind === 'ops-home') {
-        await toMain('Home', parsed.opsDomain);
+        await toFreshInboxChat(parsed.opsDomain);
         return;
       }
       if (parsed.kind === 'ops-inbox') {
@@ -63,8 +68,7 @@ export function useNativeDeepLinks(params: {
         return;
       }
       if (parsed.kind === 'ops-inbox-new') {
-        await toMain('Inbox', parsed.opsDomain);
-        navigationRef.navigate('ChatThreadNew', { opsDomain: parsed.opsDomain });
+        await toFreshInboxChat(parsed.opsDomain);
         return;
       }
       if (parsed.kind === 'ops-inbox-session') {

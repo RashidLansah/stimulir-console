@@ -30,6 +30,11 @@ function getDeepestRouteName(state: any): string | undefined {
   return route.name as string;
 }
 
+function shouldDiscardStoredNavigationState(state: any): boolean {
+  // Mobile home is a fresh inbox chat. Do not restore the legacy native Home tab as startup state.
+  return getDeepestRouteName(state) === 'Home';
+}
+
 export default function App() {
   usePushDeepLinks();
 
@@ -82,7 +87,12 @@ function NavigationRoot() {
         }
         const rawState = await AsyncStorage.getItem(NAVIGATION_STATE_STORAGE_KEY);
         if (!mounted || !rawState) return;
-        setInitialNavState(JSON.parse(rawState) as unknown);
+        const parsedState = JSON.parse(rawState) as unknown;
+        if (shouldDiscardStoredNavigationState(parsedState)) {
+          await AsyncStorage.removeItem(NAVIGATION_STATE_STORAGE_KEY);
+          return;
+        }
+        setInitialNavState(parsedState);
       } catch {
         // ignore
       } finally {

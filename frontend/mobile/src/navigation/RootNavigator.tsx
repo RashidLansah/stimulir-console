@@ -10,18 +10,20 @@ import { LoadingScreen } from '../screens/LoadingScreen';
 import { WebAppScreen } from '../screens/WebAppScreen';
 import { ChatThreadScreen } from '../screens/ChatThreadScreen';
 import { ManagedAuthScreen } from '../screens/ManagedAuthScreen';
+import { useOpsDomain } from '../state/ops-domain';
 
 const Stack = createNativeStackNavigator<RootStackParamList>();
 
 export function RootNavigator() {
   const { ready, isAuthenticated } = useAuth();
+  const { opsDomain } = useOpsDomain();
 
   if (!ready) {
     return <LoadingScreen />;
   }
 
   return (
-    <Stack.Navigator screenOptions={{ headerShown: false }}>
+    <Stack.Navigator initialRouteName={isAuthenticated ? 'ChatThreadNew' : 'SignIn'} screenOptions={{ headerShown: false }}>
       {!isAuthenticated ? (
         <Stack.Screen name="SignIn" component={SignInScreen} />
       ) : (
@@ -34,7 +36,12 @@ export function RootNavigator() {
         options={{ headerShown: false }}
       />
       <Stack.Screen name="ManagedAuth" component={ManagedAuthScreen} options={{ headerShown: false }} />
-      <Stack.Screen name="ChatThreadNew" component={ChatThreadScreen} options={{ headerShown: false }} />
+      <Stack.Screen
+        name="ChatThreadNew"
+        component={ChatThreadScreen}
+        initialParams={{ opsDomain, source: 'inbox' }}
+        options={{ headerShown: false }}
+      />
       <Stack.Screen name="ChatThreadSession" component={ChatThreadScreen} options={{ headerShown: false }} />
       <Stack.Screen name="WebApp" component={WebAppScreen} />
     </Stack.Navigator>

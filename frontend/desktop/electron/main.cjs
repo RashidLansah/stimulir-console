@@ -2083,41 +2083,148 @@ async function unmountHybrieMount() {
     return false;
   }
 
-  const attempts =
+  const gracefulAttempts =
     process.platform === 'linux'
       ? [
           ['fusermount3', ['-u', mountRoot]],
           ['fusermount', ['-u', mountRoot]],
           ['umount', [mountRoot]],
         ]
-      : [
-          ['umount', [mountRoot]],
-        ];
+      : process.platform === 'darwin'
+        ? [
+            ['diskutil', ['unmount', mountRoot]],
+            ['umount', [mountRoot]],
+          ]
+        : [
+            ['umount', [mountRoot]],
+          ];
+
+  const forceAttempts =
+    process.platform === 'linux'
+      ? [
+          ['fusermount3', ['-uz', mountRoot]],
+          ['fusermount', ['-uz', mountRoot]],
+          ['umount', ['-l', mountRoot]],
+          ['umount', ['-f', mountRoot]],
+        ]
+      : process.platform === 'darwin'
+        ? [
+            ['diskutil', ['unmount', 'force', mountRoot]],
+            ['umount', ['-f', mountRoot]],
+          ]
+        : [
+            ['umount', ['-f', mountRoot]],
+          ];
 
   let lastError = null;
 
-  for (const [command, args] of attempts) {
-    try {
-      await runExecFile(command, args, { timeout: 30_000 });
-      if (!(await isMountActive(mountRoot))) {
-        return true;
+  async function runUnmountAttempts(attempts) {
+    for (const [command, args] of attempts) {
+      try {
+        await runExecFile(command, args, { timeout: 30_000 });
+        if (!(await isMountActive(mountRoot))) {
+          return true;
+        }
+      } catch (error) {
+        if (error?.code === 'ENOENT') {
+          continue;
+        }
+        lastError = error;
       }
-    } catch (error) {
-      if (error?.code === 'ENOENT') {
-        continue;
-      }
-      lastError = error;
     }
+    return !(await isMountActive(mountRoot));
+  }
+
+  if (await runUnmountAttempts(gracefulAttempts)) {
+    await stopHybrieMountHelperProcesses(mountRoot);
+    return true;
+  }
+
+  await stopHybrieMountHelperProcesses(mountRoot);
+  await sleep(500);
+
+  if (await runUnmountAttempts(forceAttempts)) {
+    return true;
   }
 
   if (await isMountActive(mountRoot)) {
+    const holders = await summarizeHybrieMountHolders(mountRoot);
+    const holderSuffix = holders ? ` Active holders: ${holders}` : '';
     if (lastError instanceof Error) {
-      throw new Error(`Failed to unmount HybrIE mount at ${mountRoot}: ${lastError.message}`);
+      throw new Error(`Failed to unmount HybrIE mount at ${mountRoot}: ${lastError.message}.${holderSuffix}`);
     }
-    throw new Error(`Failed to unmount HybrIE mount at ${mountRoot}.`);
+    throw new Error(`Failed to unmount HybrIE mount at ${mountRoot}.${holderSuffix}`);
   }
 
   return true;
+}
+
+async function stopHybrieMountHelperProcesses(mountRoot) {
+  let stdout = '';
+  try {
+    const result = await runExecFile('ps', ['ax', '-o', 'pid=', '-o', 'command='], { timeout: 5_000 });
+    stdout = result.stdout;
+  } catch (_error) {
+    return false;
+  }
+
+  const pids = [];
+  for (const rawLine of stdout.split('\n')) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (!line.includes('hf-mount') || !line.includes(mountRoot)) continue;
+    const match = line.match(/^(\d+)\s+/);
+    const pid = match ? Number(match[1]) : 0;
+    if (Number.isFinite(pid) && pid > 0) {
+      pids.push(pid);
+    }
+  }
+
+  let stoppedAny = false;
+  for (const pid of pids) {
+    try {
+      process.kill(pid, 'SIGTERM');
+      stoppedAny = true;
+    } catch (error) {
+      if (error?.code !== 'ESRCH') {
+        continue;
+      }
+    }
+  }
+
+  for (const pid of pids) {
+    const exited = await waitForProcessExit(pid, 3_000);
+    if (!exited) {
+      try {
+        process.kill(pid, 'SIGKILL');
+        stoppedAny = true;
+      } catch (_error) {
+        // Best-effort cleanup only.
+      }
+    }
+  }
+
+  return stoppedAny;
+}
+
+async function summarizeHybrieMountHolders(mountRoot) {
+  try {
+    const { stdout } = await runExecFile('lsof', ['-nP', '+D', mountRoot], {
+      timeout: 5_000,
+      maxBuffer: 1024 * 1024,
+    });
+    const holders = new Set();
+    for (const line of stdout.split('\n').slice(1)) {
+      const fields = line.trim().split(/\s+/);
+      if (fields[0] && fields[1]) {
+        holders.add(`${fields[0]}:${fields[1]}`);
+      }
+      if (holders.size >= 6) break;
+    }
+    return [...holders].join(', ');
+  } catch (_error) {
+    return '';
+  }
 }
 
 function buildHybrieRuntimeConfigToml() {

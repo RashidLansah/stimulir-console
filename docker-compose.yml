@@ -64,7 +64,7 @@ services:
       - INFERENCE_ALLOWED_PROVIDERS=${HYBRIE_EXECUTION_ALLOWED_PROVIDERS:-cloud}
       - INFERENCE_STRICT_PROVIDER_MODE=${HYBRIE_INFERENCE_STRICT_PROVIDER_MODE:-true}
     volumes:
-      - ${HYBRIE_MOUNT_ROOT_HOST:-/Users/tosi-n/hybrie-mounts}:/hybrie-mounts
+      - hybrie-runtime-cache:/hybrie-mounts
     ports:
       - "${HYBRIE_DOCKER_HOST_PORT:-8011}:8080"
       - "${HYBRIE_DOCKER_GRPC_HOST_PORT:-9091}:9090"
@@ -408,8 +408,7 @@ services:
     volumes:
       - ./backend:/app
       - ${HOME}/.aws:/aws-config:ro
-      - ${HYBRIE_MOUNT_ROOT_HOST:-/Users/tosi-n/hybrie-mounts}:/hybrie-mounts
-      - ${HYBRIE_MOUNT_ROOT_HOST:-/Users/tosi-n/hybrie-mounts}:${HYBRIE_MOUNT_ROOT_HOST:-/Users/tosi-n/hybrie-mounts}
+      - hybrie-runtime-cache:/hybrie-mounts
     depends_on:
       - choreo
       - hybrie
@@ -569,3 +568,4 @@ volumes:
   choreo-data:
   agent-ping-data:
   execution-engine-tools-data:
+  hybrie-runtime-cache:

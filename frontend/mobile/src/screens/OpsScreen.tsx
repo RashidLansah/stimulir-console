@@ -393,7 +393,7 @@ export function OpsScreen() {
   const handleSelectPrimaryMode = useCallback(
     (next: PrimaryMode) => {
       if (next === 'chat') {
-        navigation.navigate('ChatThreadNew', { opsDomain, source: 'home' });
+        navigation.navigate('ChatThreadNew', { opsDomain, source: 'inbox' });
       }
     },
     [navigation, opsDomain]
