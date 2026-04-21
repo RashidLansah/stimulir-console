@@ -125,8 +125,8 @@ describe('chat history helpers', () => {
   });
 
   it('falls back to all chat domains when workspace access has not resolved yet', () => {
-    expect(getAllowedChatDomains()).toEqual(['finance_ops', 'engineering_ops', 'growth_ops']);
-    expect(getAllowedChatDomains([])).toEqual(['finance_ops', 'engineering_ops', 'growth_ops']);
+    expect(getAllowedChatDomains()).toEqual(['finance_ops', 'engineering_ops', 'growth_ops', 'legal_ops']);
+    expect(getAllowedChatDomains([])).toEqual(['finance_ops', 'engineering_ops', 'growth_ops', 'legal_ops']);
   });
 
   it('retains finance session summaries in metadata', () => {

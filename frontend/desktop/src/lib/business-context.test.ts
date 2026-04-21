@@ -2,13 +2,15 @@ import { createElement } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { render, screen, waitFor } from '@testing-library/react';
 
-const refetchSpy = vi.hoisted(() => vi.fn(async () => ({
-  data: {
+const refetchSpy = vi.hoisted(() => vi.fn(async () => {
+  const nextData = {
     profiles: [{ id: 'bp-1', name: 'Better Company', industry: 'Salon' }],
     empty_state_prompts: [],
     active_profile_id: 'bp-1',
-  },
-})));
+  };
+  queryState.data = nextData;
+  return { data: nextData };
+}));
 
 const queryState = vi.hoisted(() => ({
   data: {
