@@ -2,8 +2,14 @@ import { createElement } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { render, screen, waitFor } from '@testing-library/react';
 
+type QueryData = {
+  profiles: Array<{ id: string; name: string; industry: string | null }>;
+  empty_state_prompts: never[];
+  active_profile_id: string;
+};
+
 const refetchSpy = vi.hoisted(() => vi.fn(async () => {
-  const nextData = {
+  const nextData: QueryData = {
     profiles: [{ id: 'bp-1', name: 'Better Company', industry: 'Salon' }],
     empty_state_prompts: [],
     active_profile_id: 'bp-1',
@@ -17,7 +23,7 @@ const queryState = vi.hoisted(() => ({
     profiles: [{ id: 'bp-1', name: 'Pribodunke Hair', industry: null }],
     empty_state_prompts: [],
     active_profile_id: 'bp-1',
-  },
+  } as QueryData,
   isPending: false,
   isFetching: false,
   error: null,
@@ -74,7 +80,7 @@ describe('business context', () => {
       profiles: [{ id: 'bp-1', name: 'Pribodunke Hair', industry: null }],
       empty_state_prompts: [],
       active_profile_id: 'bp-1',
-    };
+    } as QueryData;
     queryState.isPending = false;
     queryState.isFetching = false;
     queryState.error = null;
