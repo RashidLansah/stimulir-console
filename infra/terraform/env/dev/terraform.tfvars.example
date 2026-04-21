@@ -1,0 +1,59 @@
+aws_region  = "eu-west-2"
+root_domain = "stimulir.com"
+
+# GoDaddy external DNS mode
+manage_dns_in_route53          = false
+manage_certificates_in_terraform = true
+wait_for_certificate_validation  = false
+
+# Phase 1: request certs + SES identity and output DNS records
+enable_custom_domains = false
+enable_ses            = true
+
+# Optional manual overrides (leave empty to let Terraform request certs)
+api_certificate_arn        = ""
+cloudfront_certificate_arn = ""
+
+# Container release tag used by ECS task definitions
+image_tag = "latest"
+# Prefix under the environment namespace for runtime-created business OAuth secrets.
+business_integration_secret_prefix = "business-integrations"
+# Terraform creates stimulir-dev/backend/finance with placeholder values.
+# After apply, update that Secrets Manager JSON with ATTIO_* and STRIPE_CONNECT_* keys.
+# Optional override for Choreo server image (full image URI)
+choreo_image = ""
+# Optional overrides for tool-service images (full image URI)
+mailcli_api_image           = "ghcr.io/tosi-n/mailcli:v0.1.13"
+accountingcli_api_image     = "ghcr.io/tosi-n/accountingcli:v0.1.15"
+accountingcli_worker_image  = "ghcr.io/tosi-n/accountingcli:v0.1.15-worker"
+doccli_api_image            = "ghcr.io/tosi-n/doccli:v0.1.2"
+doccli_worker_image         = "ghcr.io/tosi-n/doccli:v0.1.2-worker"
+
+# Optional explicit namespace (defaults to "<environment>.stimulir.internal")
+service_discovery_namespace = ""
+
+# Service scale
+api_desired_count               = 1
+worker_research_desired_count   = 1
+worker_bookkeeper_desired_count = 1
+worker_growth_desired_count     = 1
+scheduler_desired_count         = 1
+code_runtime_desired_count      = 1
+choreo_desired_count            = 1
+agent_auth_desired_count        = 1
+growth_browser_service_desired_count     = 1
+agent_browser_service_desired_count      = 1
+bookkeeper_browser_service_desired_count = 1
+research_browser_service_desired_count   = 1
+mailcli_api_desired_count                = 1
+
+# Runtime toggles
+enable_choreo               = true
+enable_bookkeeper_worker    = true
+enable_growth_worker        = true
+enable_experiment_scheduler = false
+enable_truelayer_sync_scheduler = false
+enable_plaid_sync_scheduler     = false
+enable_truelayer_consent_reminder = true
+enable_agent_ping           = true
+agent_ping_token            = ""
