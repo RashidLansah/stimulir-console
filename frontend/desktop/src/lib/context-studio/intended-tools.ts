@@ -1,4 +1,4 @@
-export type OpsDomain = 'finance' | 'engineering' | 'growth';
+export type OpsDomain = 'finance' | 'engineering' | 'growth' | 'legal';
 
 export type IntendedToolTag =
   | 'linear'
@@ -9,7 +9,8 @@ export type IntendedToolTag =
   | 'developer_worker'
   | 'radar'
   | 'leads'
-  | 'experiment_lab';
+  | 'experiment_lab'
+  | 'companies_house';
 
 export function getToolsIntendedForOpsDomain(opsDomain: OpsDomain): IntendedToolTag[] {
   if (opsDomain === 'engineering') {
@@ -17,6 +18,9 @@ export function getToolsIntendedForOpsDomain(opsDomain: OpsDomain): IntendedTool
   }
   if (opsDomain === 'growth') {
     return ['radar', 'leads', 'experiment_lab', 'developer_worker', 'notion', 'google_workspace'];
+  }
+  if (opsDomain === 'legal') {
+    return ['companies_house', 'notion', 'google_workspace', 'developer_worker'];
   }
   return ['accounting', 'notion', 'google_workspace', 'developer_worker'];
 }

@@ -22,7 +22,7 @@ from app.services.google_workspace import (
 
 router = APIRouter(prefix="/google-workspace", tags=["google-workspace"])
 
-Domain = Literal["finance_ops", "growth_ops", "engineering_ops"]
+Domain = Literal["finance_ops", "growth_ops", "engineering_ops", "legal_ops"]
 
 
 class GoogleWorkspaceStatusOut(BaseModel):

@@ -596,10 +596,30 @@ function isGrowthTaskForContextStudio(task: Task): boolean {
   return false;
 }
 
-function matchesTaskToContextStudioDomain(task: Task, transport: 'finance' | 'engineering' | 'growth'): boolean {
+function isLegalTaskForContextStudio(task: Task): boolean {
+  const extracted = (task.extractedData || {}) as Record<string, any>;
+  const rawDomain = String(
+    extracted.ops_domain ??
+      extracted.operation_domain ??
+      extracted.domain ??
+      ''
+  )
+    .toLowerCase()
+    .trim();
+  const tagSet = new Set((task.tags || []).map((tag) => String(tag).toLowerCase().trim()));
+  const taskType = String(task.type || '').toLowerCase().trim();
+
+  if (rawDomain === 'legal_ops' || rawDomain === 'legal') return true;
+  if (tagSet.has('legal_ops') || tagSet.has('legal')) return true;
+  if (taskType === 'companies_house_filing' || taskType.startsWith('legal_')) return true;
+  return false;
+}
+
+function matchesTaskToContextStudioDomain(task: Task, transport: 'finance' | 'engineering' | 'growth' | 'legal'): boolean {
   if (transport === 'engineering') return isEngineeringTaskForContextStudio(task);
   if (transport === 'growth') return isGrowthTaskForContextStudio(task);
-  return !isEngineeringTaskForContextStudio(task) && !isGrowthTaskForContextStudio(task);
+  if (transport === 'legal') return isLegalTaskForContextStudio(task);
+  return !isEngineeringTaskForContextStudio(task) && !isGrowthTaskForContextStudio(task) && !isLegalTaskForContextStudio(task);
 }
 
 function parseMonthKey(monthKey: string): { year: number; month: number } | null {
@@ -625,7 +645,7 @@ function formatContextStudioMonth(monthKey: string): string {
 }
 
 type ContextStudioWorkspaceSwitchOption = {
-  key: 'finance' | 'engineering' | 'growth';
+  key: 'finance' | 'engineering' | 'growth' | 'legal';
   label: string;
   preview?: boolean;
 };
@@ -1213,7 +1233,7 @@ function ChatInputArea({
   onAttachFile?: (file: File) => Promise<void>;
   attachmentUploadBusy?: boolean;
   taskPickerBusinessProfileId?: string;
-  taskPickerTransport: 'finance' | 'engineering' | 'growth';
+  taskPickerTransport: 'finance' | 'engineering' | 'growth' | 'legal';
   taskPickerMonthKey?: string;
   onTaskPickerMonthChange?: (monthKey: string) => void;
   taskPickerThreadType?: string;
@@ -2822,7 +2842,7 @@ export interface ContextStudioProps {
     chromeVariant?: 'studio' | 'ops';
   };
   chat: {
-    transport: 'finance' | 'engineering' | 'growth';
+    transport: 'finance' | 'engineering' | 'growth' | 'legal';
     sessionTopicId: string;
     sessionMetadata: Record<string, any>;
     autoResume?: boolean;
@@ -3104,16 +3124,18 @@ export function ContextStudio({
   );
   const publishDomain = useMemo<OpsDomainTag>(() => {
     const explicit = String(chat.sessionMetadata?.domain || '').trim().toLowerCase();
-    if (explicit === 'finance_ops' || explicit === 'growth_ops' || explicit === 'engineering_ops') {
+    if (explicit === 'finance_ops' || explicit === 'growth_ops' || explicit === 'engineering_ops' || explicit === 'legal_ops') {
       return explicit as OpsDomainTag;
     }
     if (chat.transport === 'growth') return 'growth_ops';
     if (chat.transport === 'engineering') return 'engineering_ops';
+    if (chat.transport === 'legal') return 'legal_ops';
     return 'finance_ops';
   }, [chat.sessionMetadata?.domain, chat.transport]);
-  const voiceOpsDomain = useMemo<'finance' | 'growth' | 'engineering'>(() => {
+  const voiceOpsDomain = useMemo<'finance' | 'growth' | 'engineering' | 'legal'>(() => {
     if (publishDomain === 'growth_ops') return 'growth';
     if (publishDomain === 'engineering_ops') return 'engineering';
+    if (publishDomain === 'legal_ops') return 'legal';
     return 'finance';
   }, [publishDomain]);
   const pendingGoogleWorkspacePublishRef = useRef<PendingGoogleWorkspacePublish | null>(
@@ -3797,10 +3819,10 @@ export function ContextStudio({
     [businessProfileId]
   );
   const workspaceSwitchOptions = useMemo<ContextStudioWorkspaceSwitchOption[]>(() => {
-    const ordered: ContextStudioWorkspaceSwitchOption['key'][] = ['finance', 'engineering', 'growth'];
+    const ordered: ContextStudioWorkspaceSwitchOption['key'][] = ['finance', 'engineering', 'growth', 'legal'];
     const allowed = new Set(
       availableWorkspaceDomains.filter((domain): domain is ContextStudioWorkspaceSwitchOption['key'] =>
-        domain === 'finance' || domain === 'engineering' || domain === 'growth'
+        domain === 'finance' || domain === 'engineering' || domain === 'growth' || domain === 'legal'
       )
     );
     return ordered
@@ -3809,7 +3831,14 @@ export function ContextStudio({
         const workspaceRow = getWorkspace(domain);
         return {
           key: domain,
-          label: domain === 'engineering' ? 'Engineering' : domain === 'growth' ? 'Growth' : 'Finance',
+          label:
+            domain === 'engineering'
+              ? 'Engineering'
+              : domain === 'growth'
+                ? 'Growth'
+                : domain === 'legal'
+                  ? 'Legal'
+                  : 'Finance',
           preview: Boolean(workspaceRow?.is_preview),
         };
       });
@@ -3822,10 +3851,13 @@ export function ContextStudio({
         null;
       const rootPrefix = location.pathname.startsWith('/mobile/') ? '/mobile' : '/ops';
       const basePath = `${rootPrefix}/${domain}`;
+      const inMobileChatRoute =
+        isMobilePlatform ||
+        /^\/(?:ops|mobile)\/(?:finance|engineering|growth|legal)\/inbox(?:\/|$)/.test(location.pathname);
       publishOpsDomainContext(domain, { basePath });
       writeLastOpsPrimaryMode(domain, 'chat', businessProfileId || null, monthKey || undefined);
       const target =
-        rootPrefix === '/mobile'
+        rootPrefix === '/mobile' || inMobileChatRoute
           ? monthKey
             ? `${basePath}/inbox/new?month=${monthKey}`
             : `${basePath}/inbox/new`
@@ -3835,7 +3867,7 @@ export function ContextStudio({
             });
       navigate(target);
     },
-    [buildFreshChatToken, businessProfileId, chat.sessionMetadata?.monthKey, location.pathname, location.search, navigate]
+    [buildFreshChatToken, businessProfileId, chat.sessionMetadata?.monthKey, isMobilePlatform, location.pathname, location.search, navigate]
   );
   const voiceTaskId = useMemo(() => {
     const metadata = (chat.sessionMetadata as Record<string, any> | undefined) || {};

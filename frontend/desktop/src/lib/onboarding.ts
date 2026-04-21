@@ -1,7 +1,7 @@
 import type { BusinessProfile } from '@/components/profile/BusinessProfileCard';
 import { hasCompletedPlanOnboarding, type SyncedUser } from '@/lib/auth/auth-context';
 
-export type OnboardingOpsDomain = 'finance' | 'engineering' | 'growth';
+export type OnboardingOpsDomain = 'finance' | 'engineering' | 'growth' | 'legal';
 
 export type AppAccessPhase =
   | 'needs_details'
@@ -57,7 +57,7 @@ export function getDefaultOpsDomain(
   const stored =
     readNullableString(metadata.default_ops_domain) ||
     readNullableString(metadata.stimulir_default_ops_domain);
-  if (stored === 'finance' || stored === 'engineering' || stored === 'growth') {
+  if (stored === 'finance' || stored === 'engineering' || stored === 'growth' || stored === 'legal') {
     return stored;
   }
   return fallback;
@@ -68,7 +68,7 @@ export function hasExplicitDefaultOpsDomain(user: SyncedUser | null | undefined)
   const stored =
     readNullableString(metadata.default_ops_domain) ||
     readNullableString(metadata.stimulir_default_ops_domain);
-  return stored === 'finance' || stored === 'engineering' || stored === 'growth';
+  return stored === 'finance' || stored === 'engineering' || stored === 'growth' || stored === 'legal';
 }
 
 export function hasCompletedSetupCheckpoint(user: SyncedUser | null | undefined): boolean {

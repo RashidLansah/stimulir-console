@@ -36,8 +36,7 @@ DOCCLI_PORT=8003
 AGENT_PING_PORT=8091
 CHOREO_PORT=8080
 CODE_RUNTIME_PORT=2468
-HYBRIE_INFERENCE_PORT=8001
-HYBRIE_DOCKER_HOST_PORT="${HYBRIE_DOCKER_HOST_PORT:-8011}"
+HYBRIE_HOST_PORT="${HYBRIE_DOCKER_HOST_PORT:-8011}"
 
 is_port_listening() {
     local port="$1"
@@ -50,6 +49,53 @@ is_pid_running() {
         return 1
     fi
     kill -0 "$pid" > /dev/null 2>&1
+}
+
+wait_for_port_to_clear() {
+    local port="$1"
+    local max_attempts="${2:-10}"
+    local attempt=0
+
+    while [ "$attempt" -lt "$max_attempts" ]; do
+        if ! is_port_listening "$port"; then
+            return 0
+        fi
+        attempt=$((attempt + 1))
+        sleep 1
+    done
+
+    ! is_port_listening "$port"
+}
+
+stop_listener_on_port() {
+    local port="$1"
+    local service_name="$2"
+    local pids
+
+    pids="$(lsof -tiTCP:${port} -sTCP:LISTEN 2>/dev/null || true)"
+    if [ -z "$pids" ]; then
+        return 0
+    fi
+
+    log_info "Stopping ${service_name} (PIDs: ${pids})..."
+    kill $pids 2>/dev/null || true
+
+    if wait_for_port_to_clear "$port" 8; then
+        return 0
+    fi
+
+    pids="$(lsof -tiTCP:${port} -sTCP:LISTEN 2>/dev/null || true)"
+    if [ -n "$pids" ]; then
+        log_warn "${service_name} did not exit after SIGTERM; forcing shutdown"
+        kill -9 $pids 2>/dev/null || true
+    fi
+
+    if wait_for_port_to_clear "$port" 5; then
+        return 0
+    fi
+
+    log_error "${service_name} is still listening on port ${port}"
+    return 1
 }
 
 is_true() {
@@ -226,25 +272,6 @@ resolve_hybrie_server_image_tag() {
         tag="$(
             gh api -H "Accept: application/vnd.github+json" \
                 "users/tosi-n/packages/container/hybrie-server/versions?per_page=30" \
-                --jq '.[].metadata.container.tags[]' 2>/dev/null \
-            | tr -d '\r' \
-            | grep -E '^[0-9]+\\.[0-9]+\\.[0-9]+(-ci)?$' \
-            | grep -v '^latest$' \
-            | head -n1 \
-            || true
-        )"
-    fi
-
-    printf '%s' "$tag"
-}
-
-resolve_hybrie_d2l_bridge_image_tag() {
-    local tag=""
-
-    if command -v gh > /dev/null 2>&1; then
-        tag="$(
-            gh api -H "Accept: application/vnd.github+json" \
-                "users/tosi-n/packages/container/hybrie-d2l-bridge/versions?per_page=30" \
                 --jq '.[].metadata.container.tags[]' 2>/dev/null \
             | tr -d '\r' \
             | grep -E '^[0-9]+\\.[0-9]+\\.[0-9]+(-ci)?$' \
@@ -549,18 +576,6 @@ load_env() {
         fi
     fi
 
-    if [ -z "${HYBRIE_D2L_BRIDGE_IMAGE_TAG:-}" ] || [ "${HYBRIE_D2L_BRIDGE_IMAGE_TAG:-}" = "auto" ]; then
-        local resolved_bridge_tag
-        resolved_bridge_tag="$(resolve_hybrie_d2l_bridge_image_tag)"
-        if [ -n "$resolved_bridge_tag" ]; then
-            export HYBRIE_D2L_BRIDGE_IMAGE_TAG="$resolved_bridge_tag"
-            log_info "Resolved HYBRIE_D2L_BRIDGE_IMAGE_TAG=${HYBRIE_D2L_BRIDGE_IMAGE_TAG} from GHCR"
-        else
-            export HYBRIE_D2L_BRIDGE_IMAGE_TAG="${HYBRIE_D2L_BRIDGE_IMAGE_TAG_FALLBACK:-${HYBRIE_SERVER_IMAGE_TAG}}"
-            log_info "Defaulting HYBRIE_D2L_BRIDGE_IMAGE_TAG=${HYBRIE_D2L_BRIDGE_IMAGE_TAG}"
-        fi
-    fi
-
     if [ -z "${CODE_RUNTIME_IMAGE_TAG:-}" ] || [ "${CODE_RUNTIME_IMAGE_TAG:-}" = "auto" ]; then
         local resolved_code_runtime_tag
         resolved_code_runtime_tag="$(resolve_code_runtime_image_tag)"
@@ -716,121 +731,18 @@ require_backend_secrets() {
     fi
 }
 
-start_d2l_bridge() {
-    log_info "Starting D2L bridge container..."
-    cd "$PROJECT_ROOT"
-
-    export HYBRIE_D2L_BRIDGE_IMAGE_TAG
-
-    docker-compose up -d d2l-bridge
-
-    log_info "Waiting for D2L bridge to be ready..."
-    local bridge_attempt=0
-    local bridge_health_url="http://127.0.0.1:8787/health"
-    while [ $bridge_attempt -lt 30 ]; do
-        if curl -fsS --connect-timeout 1 --max-time 2 "$bridge_health_url" > /dev/null 2>&1; then
-            log_success "D2L bridge is ready (API: http://localhost:8787)"
-            return 0
-        fi
-        bridge_attempt=$((bridge_attempt + 1))
-        sleep 2
-    done
-    log_error "D2L bridge failed to start within 60 seconds"
-    log_info "Check logs with: docker-compose logs d2l-bridge"
-    return 1
-}
-
-start_hybrie_native() {
-    log_section "HybrIE Inference (cloud proxy)"
-
-    local hybrie_repo="${HYBRIE_REPO_DIR:-/Users/tosi-n/Documents/Dev/ai-engineer/workspace/hybrie}"
-    local native_port="${HYBRIE_NATIVE_INFERENCE_PORT:-8001}"
-
-    if [ ! -d "$hybrie_repo" ]; then
-        log_error "HybrIE repo not found at $hybrie_repo"
-        log_info "Set HYBRIE_REPO_DIR to the hybrie workspace path."
-        return 1
-    fi
-
-    # HybrIE always starts as a cloud-only proxy (~1 GB RAM).
-    # Local GPU inference (Metal) and D2L bridge are activated separately
-    # via the Desktop Compute toggle in the desktop app settings.
-    # The bridge is NEVER pre-loaded — it uses 16 GB and must be on-demand.
-
-    # Check if native HybrIE is already running on the target port
-    if is_port_listening "$native_port"; then
-        if curl -fsS --connect-timeout 1 --max-time 2 "http://127.0.0.1:${native_port}/v1/health" > /dev/null 2>&1; then
-            log_success "HybrIE already running on port ${native_port}"
-            return 0
-        fi
-        log_warn "Port ${native_port} is occupied but HybrIE health check failed"
-        log_info "Kill the existing process on port ${native_port} and retry."
-        return 1
-    fi
-
-    log_info "Building and launching HybrIE (cloud-only proxy)..."
-    log_info "Repo: ${hybrie_repo}"
-    log_info "Inference API will bind to 0.0.0.0:${native_port}"
-    log_info "Local GPU + D2L available via Desktop Compute toggle in settings"
-
-    # Build with grpc only — no Metal/CUDA weight loading for the cloud proxy
-    (cd "$hybrie_repo" && cargo build --release --features grpc --bin hybrie-server) || {
-        log_error "HybrIE build failed"
-        return 1
-    }
-
-    # Launch in background — cloud-only mode, no local model, no mount required
-    HYBRIE_INFERENCE_API_ENABLED=true \
-    HYBRIE_INFERENCE_API_BIND="0.0.0.0:${native_port}" \
-    HYBRIE_API_KEY="${HYBRIE_API_KEY:-hybrie}" \
-    HYBRIE_REQUIRE_BUCKET_MOUNT=false \
-    INFERENCE_ALLOWED_PROVIDERS="cloud" \
-    INFERENCE_DEFAULT_PROVIDER="cloud" \
-    RUST_LOG="${RUST_LOG:-info}" \
-        nohup "${hybrie_repo}/target/release/hybrie-server" \
-            --config "${hybrie_repo}/hybrie-config.toml" \
-            > "${PROJECT_ROOT}/logs/hybrie-native.log" 2>&1 &
-
-    local hybrie_pid=$!
-    log_info "Native HybrIE started (PID: ${hybrie_pid})"
-
-    # Wait for health
-    log_info "Waiting for native HybrIE inference API to be ready..."
-    local max_attempts=45
-    local attempt=0
-    local health_url="http://127.0.0.1:${native_port}/v1/health"
-    while [ $attempt -lt $max_attempts ]; do
-        if ! is_pid_running "$hybrie_pid"; then
-            log_error "Native HybrIE process exited unexpectedly"
-            log_info "Check logs: ${PROJECT_ROOT}/logs/hybrie-native.log"
-            return 1
-        fi
-        if curl -fsS --connect-timeout 1 --max-time 2 "$health_url" > /dev/null 2>&1; then
-            log_success "Native HybrIE is ready (API: http://localhost:${native_port}, PID: ${hybrie_pid})"
-            return 0
-        fi
-        attempt=$((attempt + 1))
-        sleep 2
-    done
-
-    log_error "Native HybrIE failed to start within 90 seconds"
-    log_info "Check logs: ${PROJECT_ROOT}/logs/hybrie-native.log"
-    return 1
-}
-
-start_hybrie_docker() {
-    log_section "HybrIE Inference (Docker container)"
+start_hybrie() {
+    log_section "HybrIE Runtime"
 
     local mount_root="${HYBRIE_MOUNT_ROOT_HOST:-/Users/tosi-n/hybrie-mounts}"
     local required_model_dir="${mount_root%/}/models/public/qwen3-4b-instruct-2507"
 
     if [ ! -d "$mount_root" ] || [ ! -d "$required_model_dir" ]; then
-        log_warn "Local model not available — Docker HybrIE will run in cloud-only mode"
-        log_info "Enable Desktop Compute in settings to use local GPU inference and D2L"
+        log_warn "Local model not available in ${mount_root}; HybrIE will stay on the cloud lane until Adaptive Compute mounts it."
     fi
 
     cd "$PROJECT_ROOT"
-    export HYBRIE_API_KEY HYBRIE_SERVER_IMAGE_TAG HYBRIE_D2L_BRIDGE_IMAGE_TAG
+    export HYBRIE_API_KEY HYBRIE_SERVER_IMAGE_TAG
     export OPENAI_API_KEY ANTHROPIC_API_KEY GEMINI_API_KEY RUNWARE_API_KEY
     export HYBRIE_CLOUD_ALLOWED_PROVIDERS
     export HYBRIE_CLOUD_DEFAULT_PROVIDER HYBRIE_CLOUD_DEFAULT_LLM_PROVIDER
@@ -841,21 +753,20 @@ start_hybrie_docker() {
     export HYBRIE_EXECUTION_DEFAULT_PROVIDER HYBRIE_EXECUTION_ALLOWED_PROVIDERS
     export HYBRIE_INFERENCE_STRICT_PROVIDER_MODE
 
-    # Set internal URL for other containers to reach dockerised HybrIE
+    # Internal URL for other containers in the local dev stack.
     export HYBRIE_INTERNAL_URL="http://hybrie:8080"
 
-    # Start only the HybrIE server container — D2L bridge is on-demand, not pre-loaded.
-    # The bridge loads a 16 GB PyTorch model that would compete with HybrIE for memory.
+    # Start only the HybrIE server container for the local dev stack.
     docker-compose up -d hybrie
 
     # Wait for HybrIE
     log_info "Waiting for HybrIE inference API to be ready..."
     local max_attempts=30
     local attempt=0
-    local health_url="http://127.0.0.1:${HYBRIE_DOCKER_HOST_PORT}/v1/health"
+    local health_url="http://127.0.0.1:${HYBRIE_HOST_PORT}/v1/health"
     while [ $attempt -lt $max_attempts ]; do
         if curl -fsS --connect-timeout 1 --max-time 2 "$health_url" > /dev/null 2>&1; then
-            log_success "HybrIE is ready (API: http://localhost:${HYBRIE_DOCKER_HOST_PORT})"
+            log_success "HybrIE is ready (API: http://localhost:${HYBRIE_HOST_PORT})"
             return 0
         fi
         attempt=$((attempt + 1))
@@ -865,14 +776,6 @@ start_hybrie_docker() {
     log_error "HybrIE failed to start within 60 seconds"
     log_info "Check logs with: docker-compose logs hybrie"
     return 1
-}
-
-start_hybrie() {
-    if is_true "${HYBRIE_NATIVE:-true}"; then
-        start_hybrie_native
-    else
-        start_hybrie_docker
-    fi
 }
 
 start_choreo() {
@@ -1097,24 +1000,20 @@ start_backend() {
 
     kill_stale_processes
 
-    if [ -z "${APP_ROLE:-}" ]; then
-        local default_app_role="${STIMULIR_BACKEND_APP_ROLE:-}"
-        if [ -z "$default_app_role" ]; then
-            if printf '%s' "${DATABASE_URL:-}" | grep -q '\.pooler\.supabase\.com'; then
-                default_app_role="api"
-                log_info "Defaulting APP_ROLE=api for local startup because DATABASE_URL uses the Supabase pooler"
-                log_info "Set STIMULIR_BACKEND_APP_ROLE=all only when you explicitly want workers and scheduler loops locally"
-            else
-                default_app_role="all"
-                log_info "Defaulting APP_ROLE=all for local startup so backend co-hosts API and worker loops"
-            fi
+    local backend_app_role="${BACKEND_APP_ROLE:-${APP_ROLE:-}}"
+    if [ -z "$backend_app_role" ]; then
+        backend_app_role="${STIMULIR_BACKEND_APP_ROLE:-}"
+        if [ -z "$backend_app_role" ]; then
+            backend_app_role="api"
+            log_info "Defaulting BACKEND_APP_ROLE=api for local startup"
+            log_info "Set STIMULIR_BACKEND_APP_ROLE=all only when you explicitly want workers and scheduler loops locally"
         else
-            log_info "Defaulting APP_ROLE=${default_app_role} from STIMULIR_BACKEND_APP_ROLE"
+            log_info "Defaulting BACKEND_APP_ROLE=${backend_app_role} from STIMULIR_BACKEND_APP_ROLE"
         fi
-        export APP_ROLE="$default_app_role"
     else
-        log_info "Using APP_ROLE=${APP_ROLE} for backend startup"
+        log_info "Using BACKEND_APP_ROLE=${backend_app_role} for backend startup"
     fi
+    export BACKEND_APP_ROLE="$backend_app_role"
 
     export DATABASE_URL SUPABASE_URL SUPABASE_KEY SUPABASE_SERVICE_KEY NANGO_SECRET_KEY HYBRIE_API_KEY
 
@@ -1271,35 +1170,10 @@ show_status() {
         echo -e "  Backend API:            ${RED}DOWN${NC}"
     fi
 
-    local native_hybrie_running=false
-    local docker_hybrie_running=false
-
-    if curl -fsS "http://127.0.0.1:${HYBRIE_INFERENCE_PORT}/v1/health" > /dev/null 2>&1; then
-        local hybrie_pids
-        hybrie_pids="$(lsof -tiTCP:${HYBRIE_INFERENCE_PORT} -sTCP:LISTEN 2>/dev/null || true)"
-        if [ -n "$hybrie_pids" ] && ps -p $hybrie_pids -o comm= 2>/dev/null | grep -q hybrie-server; then
-            native_hybrie_running=true
-        fi
-    fi
-
-    if curl -fsS "http://127.0.0.1:${HYBRIE_DOCKER_HOST_PORT}/v1/health" > /dev/null 2>&1; then
-        docker_hybrie_running=true
-    fi
-
-    if [ "$native_hybrie_running" = true ] && [ "$docker_hybrie_running" = true ]; then
-        echo -e "  HybrIE Inference:       ${GREEN}RUNNING${NC} (native http://localhost:${HYBRIE_INFERENCE_PORT}, docker http://localhost:${HYBRIE_DOCKER_HOST_PORT})"
-    elif [ "$native_hybrie_running" = true ]; then
-        echo -e "  HybrIE Inference:       ${GREEN}RUNNING${NC} (http://localhost:${HYBRIE_INFERENCE_PORT}) [native/Metal]"
-    elif [ "$docker_hybrie_running" = true ]; then
-        echo -e "  HybrIE Inference:       ${GREEN}RUNNING${NC} (http://localhost:${HYBRIE_DOCKER_HOST_PORT}) [docker/cloud-proxy]"
+    if curl -fsS "http://127.0.0.1:${HYBRIE_HOST_PORT}/v1/health" > /dev/null 2>&1; then
+        echo -e "  HybrIE Runtime:         ${GREEN}RUNNING${NC} (http://localhost:${HYBRIE_HOST_PORT})"
     else
-        echo -e "  HybrIE Inference:       ${RED}DOWN${NC}"
-    fi
-
-    if curl -fsS "http://127.0.0.1:8787/health" > /dev/null 2>&1; then
-        echo -e "  D2L Bridge:             ${GREEN}RUNNING${NC} (http://localhost:8787)"
-    else
-        echo -e "  D2L Bridge:             ${RED}DOWN${NC}"
+        echo -e "  HybrIE Runtime:         ${RED}DOWN${NC}"
     fi
 
     if curl -fsS "http://localhost:${CHOREO_PORT}/health" > /dev/null 2>&1; then
@@ -1395,15 +1269,6 @@ stop_services() {
         kill $stale_frontend_pids 2>/dev/null || true
     fi
 
-    # Stop native HybrIE if running
-    local native_port="${HYBRIE_NATIVE_INFERENCE_PORT:-8001}"
-    local hybrie_pids
-    hybrie_pids="$(lsof -tiTCP:${native_port} -sTCP:LISTEN 2>/dev/null || true)"
-    if [ -n "$hybrie_pids" ]; then
-        log_info "Stopping native HybrIE (PIDs: ${hybrie_pids})..."
-        kill $hybrie_pids 2>/dev/null || true
-    fi
-
     log_success "All services stopped"
 }
 
@@ -1426,7 +1291,7 @@ usage() {
     echo "  logs          Show logs (add service name to filter)"
     echo ""
     echo "Individual Services:"
-    echo "  hybrie        Start HybrIE inference (native Metal by default; HYBRIE_NATIVE=false for Docker)"
+    echo "  hybrie        Start the shared HybrIE runtime for the local dev stack"
     echo "  choreo        Start Choreo orchestration server"
     echo "  execution     Start execution-engine core (browser + agent-ping)"
     echo "  tools         Enable embedded tool APIs (mail/accounting/doc)"

@@ -14,7 +14,7 @@ import { publishOpsDomainContext, useBusiness } from '@/lib/business-context';
 import { isGovernModeEnabled } from '@/lib/govern-mode';
 import { ComputeStatusDot } from '@/components/settings/DesktopComputeToggle';
 
-export type OpsDomain = 'finance' | 'engineering' | 'growth';
+export type OpsDomain = 'finance' | 'engineering' | 'growth' | 'legal';
 const VISIBILITY_RESUME_REFRESH_MS = 60_000;
 const LIVE_STATUS_POLL_MS = 15_000;
 

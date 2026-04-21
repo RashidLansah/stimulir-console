@@ -128,6 +128,7 @@ async def test_process_adapter_generation_job_success(monkeypatch):
                 raw={},
             )
         ),
+        push_conditioning=AsyncMock(return_value={"stored": True}),
     )
 
     result = await worker.process_adapter_generation_job(job_id, client=client)
@@ -144,6 +145,10 @@ async def test_process_adapter_generation_job_success(monkeypatch):
     register_kwargs = register_manifest.await_args.kwargs
     assert register_kwargs["artifact_uri"].endswith("adapter_model.safetensors")
     assert register_kwargs["artifact_hash"] == "sha256:deadbeef"
+    client.push_conditioning.assert_awaited_once()
+    assert client.push_conditioning.await_args.kwargs["adapter_id"] == "d2l-bcme-123"
+    assert client.push_conditioning.await_args.kwargs["scope_type"] == "business_pattern_pack"
+    assert client.push_conditioning.await_args.kwargs["scope_key"] == "business-1"
 
 
 @pytest.mark.asyncio
@@ -161,7 +166,7 @@ async def test_process_adapter_generation_job_prefers_direct_peer_runtime(monkey
             "hostname": "Tosin",
             "compute_profile": "hybrid_compute",
             "workload": "adaptive",
-            "execution_mode": "cloud",
+            "execution_mode": "local",
             "runtime_mode": "peer_gpu",
             "allow_adapter_mount_access": True,
             "allow_reciprocal_compute": False,
@@ -246,6 +251,7 @@ async def test_process_adapter_generation_job_prefers_direct_peer_runtime(monkey
                 raw={},
             )
         ),
+        push_conditioning=AsyncMock(return_value={"stored": True}),
     )
 
     direct_client = SimpleNamespace(
@@ -300,3 +306,5 @@ async def test_process_adapter_generation_job_prefers_direct_peer_runtime(monkey
     assert direct_client.internalize_document.await_args.kwargs["preferred_peer_id"] is None
     assert job.runtime_policy["execution_mode"] == "direct"
     assert job.runtime_policy["peer_execution"]["hybrie_base_url"] == "http://host.docker.internal:8001"
+    client.push_conditioning.assert_awaited_once()
+    assert client.push_conditioning.await_args.kwargs["adapter_id"] == "signal-search-adapter"

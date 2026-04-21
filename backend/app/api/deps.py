@@ -8,6 +8,7 @@ from uuid import UUID
 
 from fastapi import Depends, Header, HTTPException, Request
 from sqlalchemy import func
+from sqlalchemy.exc import OperationalError, TimeoutError as SQLAlchemyTimeoutError
 from sqlalchemy.future import select
 
 from app.core.auth import AuthService
@@ -55,6 +56,10 @@ class _ImpersonationTarget:
 
 
 _local_user_cache: OrderedDict[str, tuple[float, _LocalUserSnapshot | None]] = OrderedDict()
+
+
+class LocalUserResolutionUnavailable(RuntimeError):
+    """Raised when local-user resolution fails because backend dependencies are unavailable."""
 
 
 def _local_user_cache_key(user: dict) -> str | None:
@@ -148,6 +153,7 @@ async def _resolve_local_user(user: dict) -> _LocalUserSnapshot | None:
     # --- L3: Database ---
     raw_id = user.get("id")
     email = str(user.get("email") or "").strip().lower()
+    resolution_unavailable = False
 
     async with get_async_session() as db:
         local_user: User | None = None
@@ -156,6 +162,13 @@ async def _resolve_local_user(user: dict) -> _LocalUserSnapshot | None:
                 user_id = UUID(str(raw_id))
                 result = await db.execute(select(User).where(User.id == user_id))
                 local_user = result.scalar_one_or_none()
+            except (SQLAlchemyTimeoutError, OperationalError):
+                await db.rollback()
+                resolution_unavailable = True
+                logger.exception(
+                    "Local user lookup unavailable while resolving user by id",
+                    extra={"raw_id": str(raw_id)},
+                )
             except Exception:
                 await db.rollback()
                 logger.exception("Failed resolving local user by id; falling back to email lookup", extra={"raw_id": str(raw_id)})
@@ -165,12 +178,23 @@ async def _resolve_local_user(user: dict) -> _LocalUserSnapshot | None:
             try:
                 by_email = await db.execute(select(User).where(func.lower(User.email) == email))
                 local_user = by_email.scalar_one_or_none()
+            except (SQLAlchemyTimeoutError, OperationalError):
+                await db.rollback()
+                resolution_unavailable = True
+                logger.exception(
+                    "Local user lookup unavailable while resolving user by email",
+                    extra={"email": email},
+                )
             except Exception:
                 await db.rollback()
                 logger.exception("Failed resolving local user by email", extra={"email": email})
                 local_user = None
 
         if local_user is None:
+            if resolution_unavailable:
+                raise LocalUserResolutionUnavailable(
+                    "User resolution is temporarily unavailable because the database pool is exhausted."
+                )
             _write_cached_local_user(cache_key, None)
             if cache_key:
                 await cache_set(f"user:{cache_key}", _REDIS_NULL_SENTINEL, ttl=TTL_SHORT)
@@ -273,7 +297,10 @@ async def get_current_user(
 
     # Normalize token UUID to local DB UUID when environments were cloned and
     # auth provider IDs diverged but email is stable.
-    local_user = await _resolve_local_user(user)
+    try:
+        local_user = await _resolve_local_user(user)
+    except LocalUserResolutionUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     if local_user is not None:
         normalized = dict(user)
         normalized["id"] = str(local_user.id)

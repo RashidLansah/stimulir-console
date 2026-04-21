@@ -29,12 +29,19 @@ import {
   ArrowLeft,
   Plus,
   Building2,
+  Brain,
+  BriefcaseBusiness,
+  Clock3,
+  FileCheck2,
   Search,
   TrendingUp,
   Activity,
   PieChart,
   Link2Off,
   CheckCircle2,
+  MapPin,
+  ShieldCheck,
+  Workflow,
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
@@ -46,8 +53,6 @@ interface ProfileStats {
   rejected_tasks: number;
   needs_context_tasks: number;
   avg_confidence: number;
-  top_vendors: { name: string; count: number }[];
-  top_categories: { name: string; count: number }[];
   verification_rate: number;
 }
 
@@ -87,19 +92,29 @@ export function BusinessProfiles() {
   const [searchParams, setSearchParams] = useSearchParams();
   const editorStateKey = 'stimulir:business_profiles_editor:v1';
   const [editorRestoreDone, setEditorRestoreDone] = useState(false);
-  const { availableWorkspaceDomains, defaultWorkspace } = useBusinessAiAccess();
   const { activeProfile: contextActiveProfile, refreshProfiles, setActiveProfile } = useBusiness();
+  const aiAccessProfileId = selectedProfile?.id ?? contextActiveProfile?.id ?? null;
+  const {
+    data: selectedAiAccessData,
+    loading: selectedAiAccessLoading,
+    availableWorkspaceDomains,
+    defaultWorkspace,
+    getFeature,
+  } = useBusinessAiAccess({
+    businessProfileId: aiAccessProfileId,
+    enabled: Boolean(aiAccessProfileId),
+  });
   const governModeEnabled = isGovernModeEnabled(contextActiveProfile);
 
-  const resolveOpsDomain = (): 'finance' | 'engineering' | 'growth' => {
-    const available: Array<'finance' | 'engineering' | 'growth'> =
+  const resolveOpsDomain = (): 'finance' | 'engineering' | 'growth' | 'legal' => {
+    const available: Array<'finance' | 'engineering' | 'growth' | 'legal'> =
       availableWorkspaceDomains.length > 0 ? availableWorkspaceDomains : ['finance'];
-    let ops: 'finance' | 'engineering' | 'growth' = defaultWorkspace;
+    let ops: 'finance' | 'engineering' | 'growth' | 'legal' = defaultWorkspace;
     try {
       const last = localStorage.getItem('stimulir_last_ops_domain');
       const lastDomain =
-        last === 'finance' || last === 'engineering' || last === 'growth'
-          ? (last as 'finance' | 'engineering' | 'growth')
+        last === 'finance' || last === 'engineering' || last === 'growth' || last === 'legal'
+          ? (last as 'finance' | 'engineering' | 'growth' | 'legal')
           : null;
       if (lastDomain && available.includes(lastDomain)) {
         ops = lastDomain;
@@ -229,9 +244,9 @@ export function BusinessProfiles() {
       }
 
       setSelectedProfile(match);
+      setSelectedLineage(null);
       void fetchProfileStats(match.id);
       void fetchBrowserContextRequests(match.id);
-      void fetchAdaptiveMemoryLineage(match.id);
       setIsEditorOpen(true);
     } catch {
       // ignore
@@ -314,10 +329,10 @@ export function BusinessProfiles() {
 
   const handleProfileSelect = async (profile: BusinessProfile) => {
     setSelectedProfile(profile);
+    setSelectedLineage(null);
     await Promise.all([
       fetchProfileStats(profile.id),
       fetchBrowserContextRequests(profile.id),
-      fetchAdaptiveMemoryLineage(profile.id),
     ]);
   };
 
@@ -375,6 +390,33 @@ export function BusinessProfiles() {
     p.industry?.toLowerCase().includes(searchQuery.toLowerCase())
   );
   const selectedActiveIntegrations = selectedProfile ? getActiveProfileIntegrations(selectedProfile) : [];
+  const selectedGovernModeEnabled = isGovernModeEnabled(selectedProfile);
+  const selectedProfileLocation = String(selectedProfile?.metadata?.location || '').trim();
+  const selectedProfileSize = String(selectedProfile?.metadata?.size || '').trim();
+  const selectedCompanyRecord = selectedProfile ? resolveCompanyRecord(selectedProfile) : null;
+  const selectedProfilePatternCount = selectedProfile
+    ? Object.keys(selectedProfile.context_patterns || {}).length
+    : 0;
+  const selectedProfileRuleCount = selectedProfile
+    ? Object.keys(selectedProfile.vendor_patterns || {}).length + Object.keys(selectedProfile.entity_mappings || {}).length
+    : 0;
+  const selectedWorkspaceLabels = availableWorkspaceDomains.length > 0
+    ? availableWorkspaceDomains.map(formatOpsDomainLabel)
+    : [formatOpsDomainLabel(defaultWorkspace)];
+  const selectedIntegrationLabels = selectedActiveIntegrations.map(getProfileIntegrationDisplayName);
+  const selectedActiveAdapterCount = selectedLineage?.summary?.active_manifests ?? 0;
+  const selectedActivePolicyCount = selectedLineage?.summary?.active_policies ?? 0;
+  const adaptiveComputeFeature = getFeature('adaptive_compute');
+  const adaptiveComputeAccessPending = Boolean(selectedProfile && selectedAiAccessLoading && !selectedAiAccessData);
+  const adaptiveMemoryVisible = adaptiveComputeAccessPending || Boolean(adaptiveComputeFeature?.accessible);
+  const adaptiveMemoryPreview = adaptiveMemoryVisible && Boolean(adaptiveComputeFeature?.is_preview);
+  const profileTabs = [
+    { key: 'overview' as const, label: 'Overview', preview: false },
+    ...(adaptiveMemoryVisible
+      ? [{ key: 'adaptive-memory' as const, label: isMobile ? 'Memory' : 'Adaptive Memory', preview: adaptiveMemoryPreview }]
+      : []),
+    { key: 'billing' as const, label: 'Billing', preview: false },
+  ];
 
   const setBusinessViewTab = (nextTab: ProfileViewTab) => {
     setProfileViewTab(nextTab);
@@ -388,6 +430,26 @@ export function BusinessProfiles() {
     }
     setSearchParams(nextParams, { replace: true });
   };
+
+  useEffect(() => {
+    if (profileViewTab !== 'adaptive-memory' || adaptiveMemoryVisible) return;
+    setBusinessViewTab('overview');
+  }, [adaptiveMemoryVisible, profileViewTab]);
+
+  useEffect(() => {
+    if (!selectedProfile) {
+      setSelectedLineage(null);
+      setLineageLoading(false);
+      return;
+    }
+    if (adaptiveComputeAccessPending) return;
+    if (!adaptiveMemoryVisible) {
+      setSelectedLineage(null);
+      setLineageLoading(false);
+      return;
+    }
+    void fetchAdaptiveMemoryLineage(selectedProfile.id);
+  }, [adaptiveComputeAccessPending, adaptiveMemoryVisible, selectedProfile?.id]);
 
   if (loading) {
     return (
@@ -404,7 +466,7 @@ export function BusinessProfiles() {
     <div className={cn('finance-ops-theme bg-background', isMobile ? 'h-[100dvh] flex flex-col overflow-hidden' : 'min-h-screen')}>
       {/* Header */}
       <header className="fixed inset-x-0 top-0 z-30 border-b border-border bg-card/95 px-3 py-3 backdrop-blur sm:px-4 sm:py-3 lg:px-6 lg:py-4">
-        <div className="max-w-7xl mx-auto">
+        <div className="mx-auto max-w-[1480px] 2xl:max-w-[1560px]">
           {/* Mobile header: company dropdown + + button */}
           <div className="flex sm:hidden items-center justify-between gap-3">
             <div className="min-w-0 flex-1">
@@ -463,7 +525,7 @@ export function BusinessProfiles() {
 
       <div
         className={cn(
-          'max-w-7xl mx-auto px-3 pt-24 sm:px-6 sm:pt-28 lg:pt-32 py-4 sm:py-6',
+          'mx-auto max-w-[1480px] px-3 pt-24 py-4 sm:px-6 sm:pt-28 sm:py-6 lg:pt-32 2xl:max-w-[1560px]',
           isMobile
             ? cn(
                 'flex-1 min-h-0 pb-[calc(4rem+env(safe-area-inset-bottom)+12px)]',
@@ -472,9 +534,9 @@ export function BusinessProfiles() {
             : ''
         )}
       >
-        <div className="flex flex-col lg:flex-row gap-4 lg:gap-6">
+        <div className="grid grid-cols-1 gap-4 xl:grid-cols-[320px_minmax(0,1fr)] xl:gap-6 2xl:grid-cols-[340px_minmax(0,1fr)] 2xl:gap-8">
           {/* Left: Profile List */}
-          <div className="w-full lg:w-96 flex-shrink-0">
+          <div className="w-full">
             {/* Search */}
             <div className="relative mb-4">
               <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
@@ -547,14 +609,10 @@ export function BusinessProfiles() {
                   <div
                     className={cn(
                       'rounded-xl border border-border bg-secondary/35 p-1',
-                      isMobile ? 'grid grid-cols-3 gap-1' : 'inline-flex'
+                      isMobile ? (profileTabs.length === 2 ? 'grid grid-cols-2 gap-1' : 'grid grid-cols-3 gap-1') : 'inline-flex'
                     )}
                   >
-                    {[
-                      { key: 'overview' as const, label: 'Overview' },
-                      { key: 'adaptive-memory' as const, label: isMobile ? 'Memory' : 'Adaptive Memory' },
-                      { key: 'billing' as const, label: 'Billing' },
-                    ].map((tab) => (
+                    {profileTabs.map((tab) => (
                       <button
                         key={tab.key}
                         onClick={() => setBusinessViewTab(tab.key)}
@@ -566,7 +624,14 @@ export function BusinessProfiles() {
                             : 'text-muted-foreground hover:bg-card/70 hover:text-foreground',
                         )}
                       >
-                        {tab.label}
+                        <span className="inline-flex min-w-0 items-center justify-center gap-1.5">
+                          <span className="truncate">{tab.label}</span>
+                          {tab.preview ? (
+                            <span className="shrink-0 rounded-md border border-border bg-secondary/60 px-1.5 py-0.5 text-[10px] font-semibold text-muted-foreground">
+                              Preview
+                            </span>
+                          ) : null}
+                        </span>
                       </button>
                     ))}
                   </div>
@@ -580,13 +645,25 @@ export function BusinessProfiles() {
                   />
                 ) : profileViewTab === 'adaptive-memory' ? (
                   <div className="space-y-4">
-                    <div className="rounded-xl border border-border bg-secondary/10 px-4 py-3">
-                      <div className="text-sm font-semibold text-foreground">Adaptive Memory</div>
-                      <div className="mt-1 text-xs text-muted-foreground">
-                        Business-scoped adapter lineage across learned patterns, internalization packs, manifests, versions, and runtime activations.
-                      </div>
-                    </div>
-                    <AdaptiveExecutionLineageCard data={selectedLineage} loading={lineageLoading} />
+                    <AdaptiveExecutionLineageCard
+                      data={selectedLineage}
+                      loading={lineageLoading}
+                      presentation="profile"
+                      context={
+                        selectedProfile
+                          ? {
+                              name: selectedProfile.name,
+                              industry: selectedProfile.industry || null,
+                              location: String(selectedProfile.metadata?.location || '').trim() || null,
+                              updated_at: selectedProfile.updated_at,
+                              integration_labels: getActiveProfileIntegrations(selectedProfile).map(getProfileIntegrationDisplayName),
+                              task_count: selectedStats?.total_tasks ?? null,
+                              description:
+                                'Business-scoped system that learns from patterns and skill outcomes, compiles them into adapters, and reuses those adapters to tailor future inference.',
+                            }
+                          : null
+                      }
+                    />
                   </div>
                 ) : !selectedStats ? (
                   <div className="rounded-xl border border-border bg-secondary/20 p-4 text-sm text-muted-foreground">
@@ -622,43 +699,110 @@ export function BusinessProfiles() {
                       />
                     </div>
 
-                    {/* Top Vendors & Categories */}
+                    {/* Business Context */}
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 sm:gap-6">
-                      <div>
-                        <h3 className="text-sm font-medium text-muted-foreground uppercase tracking-wider mb-3">
-                          Top Vendors
-                        </h3>
-                        {selectedStats.top_vendors.length > 0 ? (
-                          <div className="space-y-2">
-                            {selectedStats.top_vendors.map((vendor) => (
-                              <div key={vendor.name} className="flex items-center justify-between gap-3 px-3 py-2 bg-secondary/50 rounded-lg">
-                                <span className="text-sm font-medium truncate">{vendor.name}</span>
-                                <span className="text-xs text-muted-foreground">{vendor.count} tasks</span>
-                              </div>
-                            ))}
-                          </div>
-                        ) : (
-                          <p className="text-sm text-muted-foreground">No vendors yet</p>
-                        )}
-                      </div>
+                      <ProfileOverviewPanel
+                        title="Operating Context"
+                        icon={<BriefcaseBusiness className="h-4 w-4" />}
+                      >
+                        <ProfileOverviewRow
+                          icon={<Building2 className="h-4 w-4" />}
+                          label="Industry"
+                          value={selectedProfile.industry || 'Not set'}
+                          tone={selectedProfile.industry ? 'default' : 'muted'}
+                        />
+                        <ProfileOverviewRow
+                          icon={<MapPin className="h-4 w-4" />}
+                          label="Location"
+                          value={selectedProfileLocation || 'Not set'}
+                          tone={selectedProfileLocation ? 'default' : 'muted'}
+                        />
+                        <ProfileOverviewRow
+                          icon={<Activity className="h-4 w-4" />}
+                          label="Team size"
+                          value={selectedProfileSize || 'Not set'}
+                          tone={selectedProfileSize ? 'default' : 'muted'}
+                        />
+                        <ProfileOverviewRow
+                          icon={<FileCheck2 className="h-4 w-4" />}
+                          label="Company record"
+                          value={selectedCompanyRecord?.value || 'Not set'}
+                          meta={selectedCompanyRecord?.meta}
+                          detail={selectedCompanyRecord?.detail}
+                          tone={selectedCompanyRecord?.tone || 'muted'}
+                        />
+                        <ProfileOverviewRow
+                          icon={<Clock3 className="h-4 w-4" />}
+                          label="Profile updated"
+                          value={formatProfileDate(selectedProfile.updated_at)}
+                          tone="default"
+                        />
+                      </ProfileOverviewPanel>
 
-                      <div>
-                        <h3 className="text-sm font-medium text-muted-foreground uppercase tracking-wider mb-3">
-                          Top Categories
-                        </h3>
-                        {selectedStats.top_categories.length > 0 ? (
-                          <div className="space-y-2">
-                            {selectedStats.top_categories.map((cat) => (
-                              <div key={cat.name} className="flex items-center justify-between gap-3 px-3 py-2 bg-secondary/50 rounded-lg">
-                                <span className="text-sm font-medium truncate">{cat.name}</span>
-                                <span className="text-xs text-muted-foreground">{cat.count} tasks</span>
-                              </div>
-                            ))}
-                          </div>
-                        ) : (
-                          <p className="text-sm text-muted-foreground">No categories yet</p>
-                        )}
-                      </div>
+                      <ProfileOverviewPanel
+                        title="Stimulir Setup"
+                        icon={<Workflow className="h-4 w-4" />}
+                      >
+                        <ProfileOverviewRow
+                          icon={<Workflow className="h-4 w-4" />}
+                          label="Enabled domains"
+                          value={selectedWorkspaceLabels.join(', ')}
+                          meta={pluralize(selectedWorkspaceLabels.length, 'domain')}
+                          tone="default"
+                        />
+                        <ProfileOverviewRow
+                          icon={<CheckCircle2 className="h-4 w-4" />}
+                          label="Connected apps"
+                          value={selectedActiveIntegrations.length > 0 ? pluralize(selectedActiveIntegrations.length, 'integration') : 'None'}
+                          detail={selectedIntegrationLabels.slice(0, 3).join(', ') || undefined}
+                          tone={selectedActiveIntegrations.length > 0 ? 'success' : 'muted'}
+                        />
+                        <ProfileOverviewRow
+                          icon={<Activity className="h-4 w-4" />}
+                          label="Browser context"
+                          value={
+                            contextLoading
+                              ? 'Checking'
+                              : contextRequests.length > 0
+                                ? pluralize(contextRequests.length, 'active request')
+                                : 'Clear'
+                          }
+                          tone={contextLoading || contextRequests.length > 0 ? 'default' : 'success'}
+                        />
+                        <ProfileOverviewRow
+                          icon={<ShieldCheck className="h-4 w-4" />}
+                          label="Govern mode"
+                          value={selectedGovernModeEnabled ? 'Enabled' : 'Off'}
+                          meta={selectedProfileRuleCount > 0 ? pluralize(selectedProfileRuleCount, 'control rule') : undefined}
+                          tone={selectedGovernModeEnabled ? 'success' : 'muted'}
+                        />
+                        {adaptiveMemoryVisible ? (
+                          <ProfileOverviewRow
+                            icon={<Brain className="h-4 w-4" />}
+                            label="Adaptive memory"
+                            value={
+                              selectedActiveAdapterCount > 0
+                                ? pluralize(selectedActiveAdapterCount, 'active adapter')
+                                : selectedProfilePatternCount > 0
+                                  ? pluralize(selectedProfilePatternCount, 'pattern')
+                                  : 'No patterns yet'
+                            }
+                            meta={
+                              adaptiveMemoryPreview
+                                ? 'Preview'
+                                : selectedActivePolicyCount > 0
+                                  ? pluralize(selectedActivePolicyCount, 'policy', 'policies')
+                                  : undefined
+                            }
+                            detail={
+                              adaptiveMemoryPreview && selectedActivePolicyCount > 0
+                                ? pluralize(selectedActivePolicyCount, 'policy', 'policies')
+                                : undefined
+                            }
+                            tone={selectedActiveAdapterCount > 0 || selectedProfilePatternCount > 0 ? 'success' : 'muted'}
+                          />
+                        ) : null}
+                      </ProfileOverviewPanel>
                     </div>
 
                     {/* Task Distribution */}
@@ -700,7 +844,7 @@ export function BusinessProfiles() {
                       </div>
                     </div>
 
-                    {/* Accounting Quick View */}
+                    {/* Integration Quick View */}
                     <div className="mt-6 pt-6 border-t border-border">
                       <div className="flex items-center justify-between mb-3">
                         <h3 className="text-sm font-medium text-muted-foreground uppercase tracking-wider">
@@ -866,6 +1010,163 @@ function StatCard({ label, value, icon, color }: { label: string; value: string 
       </div>
       <p className="text-xl sm:text-2xl font-bold text-foreground leading-tight">{value}</p>
       <p className="text-xs sm:text-sm text-muted-foreground leading-tight">{label}</p>
+    </div>
+  );
+}
+
+function formatOpsDomainLabel(domain: string): string {
+  const labels: Record<string, string> = {
+    finance: 'Finance',
+    engineering: 'Engineering',
+    growth: 'Growth',
+    legal: 'Legal',
+  };
+  return labels[domain] || domain;
+}
+
+function formatProfileDate(value?: string | null): string {
+  if (!value) return 'Not set';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return 'Not set';
+
+  return new Intl.DateTimeFormat(undefined, {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+  }).format(date);
+}
+
+function readProfileMetadataString(profile: BusinessProfile, keys: string[]): string {
+  const metadata = profile.metadata || {};
+  for (const key of keys) {
+    const value = metadata[key];
+    if (typeof value === 'string' && value.trim()) return value.trim();
+    if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  }
+  return '';
+}
+
+function resolveCompanyRecord(profile: BusinessProfile): {
+  value: string;
+  meta?: string;
+  detail?: string;
+  tone: ProfileOverviewTone;
+} {
+  const companyNumber = readProfileMetadataString(profile, [
+    'company_number',
+    'companyNumber',
+    'companies_house_number',
+    'companiesHouseNumber',
+    'company_registration_number',
+    'companyRegistrationNumber',
+    'registration_number',
+    'registered_number',
+  ]);
+  const incorporatedOn = readProfileMetadataString(profile, [
+    'incorporated_on',
+    'incorporatedOn',
+    'incorporation_date',
+    'incorporationDate',
+    'date_of_incorporation',
+    'dateOfIncorporation',
+  ]);
+  const entityType = readProfileMetadataString(profile, [
+    'company_type',
+    'companyType',
+    'legal_entity_type',
+    'legalEntityType',
+    'entity_type',
+    'entityType',
+  ]);
+  const registry = readProfileMetadataString(profile, [
+    'company_registry',
+    'companyRegistry',
+    'registration_authority',
+    'registrationAuthority',
+    'jurisdiction',
+  ]);
+  const valueParts = [
+    companyNumber ? `No. ${companyNumber}` : '',
+    incorporatedOn ? `Incorporated ${formatProfileDate(incorporatedOn)}` : '',
+  ].filter(Boolean);
+
+  return {
+    value: valueParts.length > 0 ? valueParts.join(' · ') : 'Not set',
+    meta: entityType || undefined,
+    detail: registry || (companyNumber ? 'Company register' : undefined),
+    tone: valueParts.length > 0 ? 'default' : 'muted',
+  };
+}
+
+function pluralize(count: number, singular: string, plural = `${singular}s`): string {
+  return `${count} ${count === 1 ? singular : plural}`;
+}
+
+type ProfileOverviewTone = 'default' | 'success' | 'muted';
+
+function ProfileOverviewPanel({
+  title,
+  icon,
+  children,
+}: {
+  title: string;
+  icon: React.ReactNode;
+  children: React.ReactNode;
+}) {
+  return (
+    <section className="min-w-0 rounded-xl bg-secondary/25 p-4">
+      <div className="mb-3 flex items-center gap-2 text-sm font-medium uppercase tracking-wider text-muted-foreground">
+        <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-card text-primary ring-1 ring-border">
+          {icon}
+        </span>
+        <span className="truncate">{title}</span>
+      </div>
+      <div className="grid auto-rows-[58px] gap-2">{children}</div>
+    </section>
+  );
+}
+
+function ProfileOverviewRow({
+  icon,
+  label,
+  value,
+  meta,
+  detail,
+  tone = 'default',
+}: {
+  icon: React.ReactNode;
+  label: string;
+  value: string;
+  meta?: string;
+  detail?: string;
+  tone?: ProfileOverviewTone;
+}) {
+  const toneClass: Record<ProfileOverviewTone, string> = {
+    default: 'border-l-2 border-l-transparent bg-card text-foreground ring-border',
+    success: 'border-l-2 border-l-primary bg-card text-foreground ring-border',
+    muted: 'border-l-2 border-l-transparent bg-secondary/35 text-muted-foreground ring-border',
+  };
+  const iconClass: Record<ProfileOverviewTone, string> = {
+    default: 'text-muted-foreground',
+    success: 'text-primary',
+    muted: 'text-muted-foreground',
+  };
+
+  return (
+    <div className={cn('flex h-full min-w-0 items-center gap-3 rounded-lg px-3 py-2 ring-1', toneClass[tone])}>
+      <span className={cn('shrink-0', iconClass[tone])}>{icon}</span>
+      <div className="min-w-0 flex-1">
+        <div className="flex min-w-0 items-center justify-between gap-3">
+          <p className="truncate text-xs font-semibold uppercase tracking-wider text-muted-foreground">{label}</p>
+          {meta ? <p className="shrink-0 text-xs text-muted-foreground">{meta}</p> : null}
+        </div>
+        <div className="mt-1 flex min-w-0 items-baseline gap-2">
+          <p className={cn('truncate text-sm font-semibold', detail ? 'max-w-[48%] shrink-0' : 'min-w-0 flex-1')}>
+            {value}
+          </p>
+          {detail ? <p className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{detail}</p> : null}
+        </div>
+      </div>
     </div>
   );
 }

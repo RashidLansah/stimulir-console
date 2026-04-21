@@ -78,6 +78,27 @@ _GROWTH_PERSONAS: Dict[str, PersonaSelection] = {
     ),
 }
 
+_LEGAL_PERSONAS: Dict[str, PersonaSelection] = {
+    "corpsec_filing_clerk": PersonaSelection(
+        mode="corpsec_filing_clerk",
+        focus="Companies House filings, statutory registers, and confirmation gates",
+        goal="Prepare accurate filing steps while keeping irreversible submissions under user confirmation",
+        selection_reason="LegalOps corporate-secretarial filing intent detected",
+    ),
+    "governance_operator": PersonaSelection(
+        mode="governance_operator",
+        focus="Governance records, approvals, and audit-ready evidence",
+        goal="Keep company records in good standing with clear next actions",
+        selection_reason="LegalOps governance intent detected",
+    ),
+    "contract_ops_coordinator": PersonaSelection(
+        mode="contract_ops_coordinator",
+        focus="Contract intake, renewal context, and document workflow routing",
+        goal="Turn legal documents into tracked operational work without giving regulated legal advice",
+        selection_reason="LegalOps contract/document intent detected",
+    ),
+}
+
 
 def _has_any(text: str, patterns: Iterable[str]) -> bool:
     return any(re.search(pattern, text, flags=re.IGNORECASE) for pattern in patterns)
@@ -126,6 +147,18 @@ def _growth_mode(operation_type: str, text: str) -> str:
     if _has_any(text, [r"\b(email|outreach|copy|message|sequence|cta|linkedin dm|pitch)\b"]):
         return "messaging_closer"
     return "pipeline_strategist"
+
+
+def _legal_mode(operation_type: str, text: str) -> str:
+    if operation_type in {"corpsec", "companies_house", "company_filing", "confirmation_statement", "statutory_register"}:
+        return "corpsec_filing_clerk"
+    if operation_type in {"contract", "contract_review", "clm", "renewal"}:
+        return "contract_ops_coordinator"
+    if _has_any(text, [r"\b(companies house|webfiling|confirmation statement|cs01|sh01|nm01|psc|officer|registered office|registered email)\b"]):
+        return "corpsec_filing_clerk"
+    if _has_any(text, [r"\b(contract|nda|msa|docusign|signature|renewal|vendor agreement)\b"]):
+        return "contract_ops_coordinator"
+    return "governance_operator"
 
 
 def select_persona(
@@ -182,6 +215,13 @@ def select_persona(
             default = _growth_mode("", "")
             if mode == default:
                 selected = _GROWTH_PERSONAS[previous_mode]
+    elif domain_key in {"legal", "legal_ops"}:
+        mode = _legal_mode(operation_type, text)
+        selected = _LEGAL_PERSONAS[mode]
+        if previous_mode and previous_mode in _LEGAL_PERSONAS and mode != previous_mode:
+            default = _legal_mode("", "")
+            if mode == default:
+                selected = _LEGAL_PERSONAS[previous_mode]
     else:
         raise ValueError(f"Unsupported persona routing domain: {domain}")
 

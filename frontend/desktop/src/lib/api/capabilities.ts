@@ -1,6 +1,6 @@
 import apiClient from './client';
 
-export type CapabilityOpsDomain = 'finance_ops' | 'growth_ops' | 'engineering_ops';
+export type CapabilityOpsDomain = 'finance_ops' | 'growth_ops' | 'engineering_ops' | 'legal_ops';
 export type CapabilityMode = 'chat' | 'govern';
 export type CapabilityModeContext = 'workspace' | 'task' | 'swipe' | 'list' | 'board' | 'setup';
 export type KnownExtAppCardType =

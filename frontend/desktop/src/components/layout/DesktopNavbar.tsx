@@ -100,7 +100,7 @@ export function DesktopNavbarActionStrip({
   inbox?: {
     fallbackTaskId: string | null;
     currentMonthKey: string;
-    currentOpsDomain: 'finance' | 'engineering' | 'growth';
+    currentOpsDomain: 'finance' | 'engineering' | 'growth' | 'legal';
     onOpenTask: (taskId: string) => void;
   };
   showProfile?: boolean;

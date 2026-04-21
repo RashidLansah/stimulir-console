@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
+import re
 import uuid
 from datetime import datetime
 from typing import Any
@@ -32,6 +34,7 @@ from app.services.choreo_runtime import choreo
 from app.services.hybrie_d2l_client import (
     HybrieD2LClient,
     HybrieD2LError,
+    HybrieD2LInternalizeResult,
     resolve_peer_hybrie_base_url,
 )
 from app.services.workspace_peer_scheduler import (
@@ -40,6 +43,7 @@ from app.services.workspace_peer_scheduler import (
 )
 
 logger = logging.getLogger(__name__)
+_HYBRIE_EXISTING_ADAPTER_RE = re.compile(r"adapter '([^']+)' already exists")
 
 
 def _serialize_internalization_document(pack: InternalizationPack) -> str:
@@ -82,6 +86,18 @@ def _selection_mode_from_scope(scope_type: str) -> str:
     return "semantic_skill"
 
 
+def _existing_adapter_id_from_error(message: str) -> str | None:
+    match = _HYBRIE_EXISTING_ADAPTER_RE.search(str(message or ""))
+    if not match:
+        return None
+    adapter_id = str(match.group(1) or "").strip()
+    return adapter_id or None
+
+
+def _document_sha256(document_text: str) -> str:
+    return hashlib.sha256(document_text.encode("utf-8")).hexdigest()
+
+
 async def process_adapter_generation_job(
     job_id: UUID,
     *,
@@ -89,6 +105,8 @@ async def process_adapter_generation_job(
 ) -> dict[str, Any]:
     timeout_seconds = float(getattr(settings, "ADAPTIVE_EXECUTION_GENERATION_TIMEOUT_SECONDS", 1200) or 1200)
     client = client or HybrieD2LClient(timeout_seconds=timeout_seconds)
+
+    serialized_document: str | None = None
 
     async with get_async_session() as db:
         result = await db.execute(
@@ -129,6 +147,7 @@ async def process_adapter_generation_job(
             runtime_policy["execution_mode"] = str(runtime_policy.get("execution_mode") or "local")
             runtime_policy.pop("peer_execution", None)
         job.runtime_policy = runtime_policy
+        serialized_document = _serialize_internalization_document(pack)
         await mark_generation_job_running(db, job_id=job.id)
         pack.status = PACK_STATUS_COMPILING
         await db.commit()
@@ -149,7 +168,7 @@ async def process_adapter_generation_job(
 
     try:
         internalize_result = await effective_client.internalize_document(
-            document_text=_serialize_internalization_document(pack),
+            document_text=serialized_document or _serialize_internalization_document(pack),
             name=pack.title,
             session_key=f"pack:{pack.id}:job:{job.id}",
             ttl_seconds=int(getattr(settings, "ADAPTIVE_EXECUTION_INTERNALIZATION_TTL_SECONDS", 21600) or 21600),
@@ -158,26 +177,57 @@ async def process_adapter_generation_job(
             preferred_peer_id=preferred_peer_id,
         )
         adapter_record = await effective_client.get_adapter(internalize_result.adapter_id)
+        await client.push_conditioning(
+            adapter_id=adapter_record.adapter_id,
+            source_document=serialized_document or _serialize_internalization_document(pack),
+            scope_type=pack.scope_type,
+            scope_key=pack.scope_key,
+            ttl_seconds=int(getattr(settings, "ADAPTIVE_EXECUTION_INTERNALIZATION_TTL_SECONDS", 21600) or 21600),
+        )
     except HybrieD2LError as exc:
-        async with get_async_session() as db:
-            result = await db.execute(
-                select(AdapterGenerationJob, InternalizationPack)
-                .join(InternalizationPack, AdapterGenerationJob.internalization_pack_id == InternalizationPack.id)
-                .where(AdapterGenerationJob.id == job_id)
+        existing_adapter_id = _existing_adapter_id_from_error(str(exc))
+        if existing_adapter_id:
+            adapter_record = await effective_client.get_adapter(existing_adapter_id)
+            await client.push_conditioning(
+                adapter_id=adapter_record.adapter_id,
+                source_document=serialized_document or _serialize_internalization_document(pack),
+                scope_type=pack.scope_type,
+                scope_key=pack.scope_key,
+                ttl_seconds=int(getattr(settings, "ADAPTIVE_EXECUTION_INTERNALIZATION_TTL_SECONDS", 21600) or 21600),
             )
-            row = result.first()
-            if row is not None:
-                job, pack = row
-                pack.status = PACK_STATUS_APPROVED
-                await mark_generation_job_failed(
-                    db,
-                    job_id=job.id,
-                    error_message=str(exc),
-                    error_payload={"error_class": exc.__class__.__name__},
+            internalize_result = HybrieD2LInternalizeResult(
+                adapter_id=adapter_record.adapter_id,
+                adapter_version=adapter_record.adapter_version,
+                model=adapter_record.base_model,
+                doc_sha256=_document_sha256(serialized_document or _serialize_internalization_document(pack)),
+                target_modules=adapter_record.target_modules,
+                expires_at=None,
+                backends=[{"backend": "local-d2l", "state": "reused", "error": "adapter already existed"}],
+                chat_hints={
+                    "model": adapter_record.base_model,
+                    "x-hybrie-adapter-id": adapter_record.adapter_id,
+                },
+            )
+        else:
+            async with get_async_session() as db:
+                result = await db.execute(
+                    select(AdapterGenerationJob, InternalizationPack)
+                    .join(InternalizationPack, AdapterGenerationJob.internalization_pack_id == InternalizationPack.id)
+                    .where(AdapterGenerationJob.id == job_id)
                 )
-                await db.commit()
-        logger.warning("adaptive_execution_generation: job %s failed: %s", job_id, exc)
-        return {"processed": False, "job_id": str(job_id), "error": str(exc)}
+                row = result.first()
+                if row is not None:
+                    job, pack = row
+                    pack.status = PACK_STATUS_APPROVED
+                    await mark_generation_job_failed(
+                        db,
+                        job_id=job.id,
+                        error_message=str(exc),
+                        error_payload={"error_class": exc.__class__.__name__},
+                    )
+                    await db.commit()
+            logger.warning("adaptive_execution_generation: job %s failed: %s", job_id, exc)
+            return {"processed": False, "job_id": str(job_id), "error": str(exc)}
 
     artifact_hash = adapter_record.checksum or ""
     if not adapter_record.artifact_ref or not artifact_hash:
@@ -224,6 +274,14 @@ async def process_adapter_generation_job(
                 validation_summary={
                     "hybrie_internalize": {
                         "adapter_version": internalize_result.adapter_version,
+                        "register_spec": {
+                            "base_model": adapter_record.base_model,
+                            "rank": adapter_record.rank,
+                            "alpha": adapter_record.alpha,
+                            "target_modules": adapter_record.target_modules,
+                            "artifact_ref": adapter_record.artifact_ref,
+                            "checksum": artifact_hash,
+                        },
                         "doc_sha256": internalize_result.doc_sha256,
                         "target_modules": internalize_result.target_modules,
                         "backends": internalize_result.backends,
@@ -239,6 +297,14 @@ async def process_adapter_generation_job(
                 report={
                     "validator": "hybrie_internalize",
                     "adapter_id": adapter_record.adapter_id,
+                    "register_spec": {
+                        "base_model": adapter_record.base_model,
+                        "rank": adapter_record.rank,
+                        "alpha": adapter_record.alpha,
+                        "target_modules": adapter_record.target_modules,
+                        "artifact_ref": adapter_record.artifact_ref,
+                        "checksum": artifact_hash,
+                    },
                     "artifact_uri": adapter_record.artifact_ref,
                     "artifact_hash": artifact_hash,
                     "target_modules": adapter_record.target_modules,

@@ -100,6 +100,24 @@ const TASK_SEEDS: Record<OpsDomain, TaskSeed[]> = {
       tags: ['growth_ops'],
     },
   ],
+  legal: [
+    {
+      id: '44444444-4444-4444-8444-444444444441',
+      summary: 'Companies House confirmation statement needs review',
+      status: 'pending',
+      confidence: 88,
+      taskType: 'companies_house_filing',
+      tags: ['legal_ops', 'companies_house'],
+    },
+    {
+      id: '44444444-4444-4444-8444-444444444442',
+      summary: 'Registered office address change is waiting for confirmation',
+      status: 'needs_context',
+      confidence: 76,
+      taskType: 'companies_house_filing',
+      tags: ['legal_ops', 'registered_office'],
+    },
+  ],
 };
 
 function makeTask(seed: TaskSeed, domain: OpsDomain, idx: number): Task {
@@ -114,7 +132,14 @@ function makeTask(seed: TaskSeed, domain: OpsDomain, idx: number): Task {
     verified_at: seed.status === 'approved' || seed.status === 'rejected' ? new Date(Date.now() - (idx + 1) * 3_600_000).toISOString() : null,
     tags: seed.tags,
     extracted_data: {
-      ops_domain: domain === 'finance' ? 'finance_ops' : domain === 'engineering' ? 'engineering_ops' : 'growth_ops',
+      ops_domain:
+        domain === 'finance'
+          ? 'finance_ops'
+          : domain === 'engineering'
+            ? 'engineering_ops'
+            : domain === 'legal'
+              ? 'legal_ops'
+              : 'growth_ops',
       source: 'parity_fixture',
     },
   };
@@ -184,7 +209,7 @@ export function getFixtureTasks(domain: OpsDomain): Task[] {
 
 export function getFixtureTaskById(taskId: string, domain?: OpsDomain): Task | null {
   if (domain) return getFixtureTasks(domain).find((t) => t.id === taskId) || null;
-  for (const d of ['finance', 'engineering', 'growth'] as const) {
+  for (const d of ['finance', 'engineering', 'growth', 'legal'] as const) {
     const found = getFixtureTasks(d).find((t) => t.id === taskId);
     if (found) return found;
   }

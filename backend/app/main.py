@@ -21,6 +21,7 @@ from app.services.runtime_launcher import (
     stop_runtime_tasks,
     sync_prompts,
 )
+from app.services.adapter_runtime_sync import sync_active_adapter_manifests_to_hybrie
 from asyncpg.exceptions import CannotConnectNowError
 from sqlalchemy.exc import DisconnectionError, OperationalError, TimeoutError as SQLAlchemyTimeoutError
 
@@ -53,6 +54,23 @@ async def lifespan(app: FastAPI):
     # Warm the Redis connection (non-blocking -- falls back to local if unavailable)
     from app.core.cache import get_redis
     await get_redis()
+
+    if includes_role(APP_ROLE, "api"):
+        try:
+            from app.core.database import get_async_session
+
+            async with get_async_session() as db:
+                sync_result = await sync_active_adapter_manifests_to_hybrie(db)
+                await db.commit()
+            logger.info(
+                "Adaptive adapter runtime sync finished: manifests=%s targets=%s synced=%s errors=%s",
+                sync_result.get("manifests", 0),
+                sync_result.get("targets", 0),
+                len(sync_result.get("synced") or []),
+                len(sync_result.get("errors") or []),
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Adaptive adapter runtime sync on startup failed: %s", exc)
 
     # Initialize PostHog client on startup (warms the LRU cache)
     try:

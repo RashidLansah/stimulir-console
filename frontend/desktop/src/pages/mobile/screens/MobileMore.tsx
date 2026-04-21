@@ -7,37 +7,22 @@ import { useAuth } from '@/lib/auth/auth-context';
 import { useScopeStore } from '@/lib/stores/scope-store';
 import { cn } from '@/lib/utils';
 import { useMobileBasePath } from '../MobileNavContext';
-import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
-import { Badge } from '@/components/ui/badge';
 
-export function MobileMore({ opsDomain }: { opsDomain: OpsDomain }) {
+export function MobileMore({ opsDomain: _opsDomain }: { opsDomain: OpsDomain }) {
   const navigate = useNavigate();
   const basePath = useMobileBasePath();
   const { signOut } = useAuth();
   const { profiles, activeProfile, setActiveProfile } = useBusiness();
-  const { availableWorkspaceDomains, getWorkspace } = useBusinessAiAccess();
   const monthScope = useScopeStore((s) => s.monthScope);
   const setMonthScope = useScopeStore((s) => s.setMonthScope);
   const [searchParams] = useSearchParams();
   const section = searchParams.get('section') || '';
-
-  const rootPrefix = basePath.startsWith('/mobile/') ? '/mobile' : '/ops';
 
   const monthKey = `${monthScope.year}-${String(monthScope.month).padStart(2, '0')}`;
   const monthTitle = useMemo(() => {
     const d = new Date(monthScope.year, monthScope.month - 1, 1);
     return d.toLocaleString(undefined, { month: 'long', year: 'numeric' });
   }, [monthScope.month, monthScope.year]);
-
-  const workspaceOptions = useMemo(
-    () =>
-      availableWorkspaceDomains.map((id) => ({
-        id,
-        label: id === 'engineering' ? 'Engineering' : id === 'growth' ? 'Growth' : 'Finance',
-        preview: Boolean(getWorkspace(id)?.is_preview),
-      })),
-    [availableWorkspaceDomains, getWorkspace]
-  );
 
   return (
     <div className="flex h-full flex-col overflow-hidden pb-[calc(4rem+env(safe-area-inset-bottom))]">
@@ -53,7 +38,7 @@ export function MobileMore({ opsDomain }: { opsDomain: OpsDomain }) {
               <Building2 className="h-4 w-4 text-muted-foreground" />
               <div>
                 <div className="text-sm font-semibold">Business</div>
-                <div className="text-xs text-muted-foreground">Switch company and workspace</div>
+                <div className="text-xs text-muted-foreground">Switch company profile</div>
               </div>
             </div>
             <span className="text-xs font-semibold text-muted-foreground">{profiles.length}</span>
@@ -88,54 +73,6 @@ export function MobileMore({ opsDomain }: { opsDomain: OpsDomain }) {
                 </button>
               );
             })}
-
-            <div className="mt-3 rounded-2xl border border-border bg-secondary/20 p-3">
-              <div className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground">
-                Ops workspace
-              </div>
-              <div
-                className={cn(
-                  'mt-2 grid gap-2',
-                  workspaceOptions.length <= 1
-                    ? 'grid-cols-1'
-                    : workspaceOptions.length === 2
-                      ? 'grid-cols-2'
-                      : 'grid-cols-3'
-                )}
-              >
-                {workspaceOptions.map(({ id, label, preview }) => {
-                  const active = opsDomain === id;
-                  return (
-                    <button
-                      key={id}
-                      type="button"
-                      onClick={() => navigate(`${rootPrefix}/${id}/more?section=business`)}
-                      className={cn(
-                        'rounded-xl border px-2 py-2 text-xs font-bold transition-colors',
-                        active
-                          ? 'border-primary/25 bg-[hsl(var(--accent,28_30%_95%))] text-foreground'
-                          : 'border-border bg-card hover:bg-secondary/60 text-muted-foreground'
-                      )}
-                    >
-                      <span className="inline-flex items-center gap-1.5">
-                        <span>{label}</span>
-                        {preview ? (
-                          <Badge
-                            variant="secondary"
-                            className="border-border bg-secondary/50 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground"
-                          >
-                            Preview
-                          </Badge>
-                        ) : null}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-              <div className="mt-2 text-[11px] text-muted-foreground">
-                Workspace is part of the company switcher.
-              </div>
-            </div>
 
             <button
               type="button"

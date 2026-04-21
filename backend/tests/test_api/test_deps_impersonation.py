@@ -159,3 +159,36 @@ async def test_get_current_user_ignores_impersonation_on_admin_routes(monkeypatc
     assert user["email"] == "admin@example.com"
     resolve_impersonation_target.assert_not_awaited()
     enforce_mock.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_get_current_user_returns_503_when_local_user_resolution_unavailable(monkeypatch):
+    user_id = uuid4()
+    auth_service = SimpleNamespace(
+        is_configured=True,
+        init_error=None,
+        get_current_user=AsyncMock(
+            return_value={"id": str(user_id), "email": "member@example.com", "metadata": {}}
+        ),
+    )
+
+    monkeypatch.setattr(
+        deps,
+        "_resolve_local_user",
+        AsyncMock(
+            side_effect=deps.LocalUserResolutionUnavailable(
+                "User resolution is temporarily unavailable because the database pool is exhausted."
+            )
+        ),
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        await deps.get_current_user(
+            _build_request("/api/v1/tasks"),
+            authorization="Bearer test-token",
+            x_impersonate_user_id=None,
+            auth_service=auth_service,
+        )
+
+    assert exc_info.value.status_code == 503
+    assert "database pool is exhausted" in str(exc_info.value.detail).lower()

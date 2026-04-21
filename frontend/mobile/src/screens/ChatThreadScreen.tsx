@@ -41,6 +41,7 @@ import { useMonthScope, monthScopeKey, type MonthScope } from '../state/month-sc
 import { useProfiles } from '../state/profile';
 import { useOpsDomain } from '../state/ops-domain';
 import type { Task } from '../types/api';
+import type { OpsDomain } from '../lib/ops-domain';
 import { mapGrowthBoardCardToTask, mapLeadToGrowthBoardCard, mapSignalToGrowthBoardCard } from '../lib/growth-board-mapper';
 import { useBusinessAiAccess } from '../hooks/useBusinessAiAccess';
 import { FinanceArtifactPanel, isFinanceArtifact } from '../components/mobile/FinanceArtifactPanel';
@@ -93,6 +94,7 @@ type ToolTag =
   | 'google_workspace'
   | 'github'
   | 'linear'
+  | 'companies_house'
   | 'developer_worker'
   | 'growth_radar'
   | 'growth_experiment'
@@ -207,6 +209,7 @@ function toolTagLabel(tag: ToolTag): string {
   if (tag === 'growth_radar') return 'Growth Radar';
   if (tag === 'growth_experiment') return 'Growth Experiment';
   if (tag === 'growth_apply_lead') return 'Apply Lead';
+  if (tag === 'companies_house') return 'Companies House';
   if (tag === 'accounting') return 'Accounting';
   if (tag === 'google_workspace') return 'Google Workspace';
   if (tag === 'github') return 'GitHub';
@@ -242,7 +245,7 @@ function appendStreamChunk(accumulated: string, incoming: string): string {
   return accumulated + next;
 }
 
-function parseMentionedTools(input: string, domain: 'finance' | 'engineering' | 'growth'): ToolTag[] {
+function parseMentionedTools(input: string, domain: OpsDomain): ToolTag[] {
   const text = String(input || '').toLowerCase();
   const tags = new Set<ToolTag>();
   if (/@notion\b/.test(text)) tags.add('notion');
@@ -258,6 +261,9 @@ function parseMentionedTools(input: string, domain: 'finance' | 'engineering' | 
     tags.add('growth_experiment');
   }
   if (domain === 'growth' && /@lead\b|@apply-lead\b|@lead-apply\b|@apply_lead\b/.test(text)) tags.add('growth_apply_lead');
+  if (domain === 'legal' && /@companies-house\b|@companies_house\b|@company-filings?\b|@filings?\b/.test(text)) {
+    tags.add('companies_house');
+  }
   return Array.from(tags);
 }
 
@@ -434,9 +440,10 @@ function isRenderableArtifact(
   return true;
 }
 
-function toolsIntendedForDomain(domain: 'finance' | 'engineering' | 'growth'): ToolTag[] {
+function toolsIntendedForDomain(domain: OpsDomain): ToolTag[] {
   if (domain === 'engineering') return ['developer_worker', 'github', 'linear', 'notion', 'google_workspace'];
   if (domain === 'growth') return ['growth_radar', 'growth_experiment', 'growth_apply_lead', 'notion', 'google_workspace'];
+  if (domain === 'legal') return ['companies_house', 'notion', 'google_workspace', 'developer_worker'];
   return ['accounting', 'notion', 'google_workspace', 'developer_worker'];
 }
 
@@ -477,13 +484,14 @@ function formatMonthScopeTitle(scope: MonthScope) {
   });
 }
 
-function formatOpsDomainLabel(domain: 'finance' | 'engineering' | 'growth') {
+function formatOpsDomainLabel(domain: OpsDomain) {
   if (domain === 'engineering') return 'Engineering';
   if (domain === 'growth') return 'Growth';
+  if (domain === 'legal') return 'Legal';
   return 'Finance';
 }
 
-function starterPromptsForDomain(domain: 'finance' | 'engineering' | 'growth'): string[] {
+function starterPromptsForDomain(domain: OpsDomain): string[] {
   if (domain === 'engineering') {
     return [
       'Summarize what is blocked right now.',
@@ -496,6 +504,14 @@ function starterPromptsForDomain(domain: 'finance' | 'engineering' | 'growth'): 
       'Summarize the best growth signals this month.',
       'What needs follow-up right now?',
       'Where are we losing momentum?',
+    ];
+  }
+  if (domain === 'legal') {
+    return [
+      'Prepare a Companies House filing',
+      'Review confirmation statement tasks',
+      'Check officer and PSC updates',
+      'Draft a filing checklist',
     ];
   }
   return [
@@ -521,7 +537,7 @@ function formatTaskMonthBadge(value: string | null | undefined) {
   return dt.toLocaleString(undefined, { month: 'short', year: 'numeric' });
 }
 
-function formatTaskStatusLabel(task: Task, routeDomain: 'finance' | 'engineering' | 'growth') {
+function formatTaskStatusLabel(task: Task, routeDomain: OpsDomain) {
   if (routeDomain === 'growth') {
     const extracted = (task.extracted_data || {}) as Record<string, unknown>;
     const stage = String(extracted.growth_stage || extracted.stage || task.status || 'signals')
@@ -536,7 +552,7 @@ function formatTaskStatusLabel(task: Task, routeDomain: 'finance' | 'engineering
   return normalized ? normalized.replace(/\b\w/g, (char) => char.toUpperCase()) : 'Pending';
 }
 
-function taskPickerStatusPriority(status: string, routeDomain: 'finance' | 'engineering' | 'growth'): number {
+function taskPickerStatusPriority(status: string, routeDomain: OpsDomain): number {
   if (routeDomain === 'engineering') {
     if (status === 'blocked' || status === 'needs_context') return 0;
     if (status === 'backlog' || status === 'pending') return 1;
@@ -557,7 +573,7 @@ function taskPickerStatusPriority(status: string, routeDomain: 'finance' | 'engi
   return 6;
 }
 
-function sortTaskPickerTasks(tasks: Task[], routeDomain: 'finance' | 'engineering' | 'growth'): Task[] {
+function sortTaskPickerTasks(tasks: Task[], routeDomain: OpsDomain): Task[] {
   return [...tasks].sort((left, right) => {
     const statusDelta =
       taskPickerStatusPriority(normalizeMobileTaskStatus(left), routeDomain) -
@@ -667,6 +683,7 @@ export function ChatThreadScreen() {
 
   const [toolsOpen, setToolsOpen] = useState(false);
   const [toolQuery, setToolQuery] = useState('');
+  const [domainPickerOpen, setDomainPickerOpen] = useState(false);
   const [taskPickerOpen, setTaskPickerOpen] = useState(false);
   const [taskPickerQuery, setTaskPickerQuery] = useState('');
   const [taskPickerDraftIds, setTaskPickerDraftIds] = useState<string[]>([]);
@@ -688,6 +705,17 @@ export function ChatThreadScreen() {
   const monthKey = useMemo(() => monthScopeKey(monthScope), [monthScope]);
   const monthTitle = useMemo(() => formatMonthScopeTitle(monthScope), [monthScope]);
   const routeDomainLabel = useMemo(() => formatOpsDomainLabel(routeDomain), [routeDomain]);
+  const domainOptions = useMemo(
+    () =>
+      availableWorkspaces
+        .filter((domain) => domain !== routeDomain)
+        .map((domain) => ({
+          value: domain,
+          label: formatOpsDomainLabel(domain),
+          preview: Boolean(getWorkspace(domain)?.is_preview),
+        })),
+    [availableWorkspaces, getWorkspace, routeDomain]
+  );
   const activeProfileName = useMemo(
     () => profiles.find((profile) => profile.id === selectedProfileId)?.name || 'All businesses',
     [profiles, selectedProfileId]
@@ -697,15 +725,6 @@ export function ChatThreadScreen() {
     [profiles, selectedProfileId]
   );
   const governModeEnabled = useMemo(() => isGovernModeEnabled(activeProfile), [activeProfile]);
-  const workspaceOptions = useMemo(
-    () =>
-      availableWorkspaces.map((value) => ({
-        value,
-        label: value === 'engineering' ? 'Engineering' : value === 'growth' ? 'Growth' : 'Finance',
-        preview: Boolean(getWorkspace(value)?.is_preview),
-      })),
-    [availableWorkspaces, getWorkspace]
-  );
   const toolsIntended = useMemo(() => {
     if (routeDomain !== 'growth') return toolsIntendedForDomain(routeDomain);
     const tools: ToolTag[] = ['notion'];
@@ -1371,6 +1390,16 @@ export function ChatThreadScreen() {
         icon: 'file-text',
       });
     }
+    if (routeDomain === 'legal') {
+      items.push({
+        id: 'companies-house',
+        name: 'Companies House',
+        handle: '@companies-house',
+        tag: 'companies_house',
+        desc: 'Prepare statutory filings and register checks',
+        icon: 'file-text',
+      });
+    }
     if (routeDomain === 'growth') {
       items.push(
         {
@@ -1428,6 +1457,16 @@ export function ChatThreadScreen() {
     }
     navigation.goBack();
   }, [navigation, routeDomain, showHistoryShortcut]);
+
+  const switchDomainToNewChat = useCallback(
+    async (nextDomain: OpsDomain) => {
+      await setOpsDomain(nextDomain);
+      setDomainPickerOpen(false);
+      setToolsOpen(false);
+      navigation.replace('ChatThreadNew', { opsDomain: nextDomain, source: 'inbox' });
+    },
+    [navigation, setOpsDomain]
+  );
 
   const bottomTabsActive: BottomTabKey = governModeEnabled
     ? entrySource === 'inbox'
@@ -1911,19 +1950,12 @@ export function ChatThreadScreen() {
           visible={businessOpen}
           profiles={profiles}
           selectedProfileId={selectedProfileId}
-          opsDomain={routeDomain}
-          workspaceOptions={workspaceOptions}
           compact={compactUi}
           short={shortHeight}
           onSelectProfile={(id) => {
             void setSelectedProfileId(id);
             setBusinessOpen(false);
             navigation.replace('ChatThreadNew', { opsDomain: routeDomain, source: 'home' });
-          }}
-          onSelectDomain={(nextDomain) => {
-            void setOpsDomain(nextDomain);
-            setBusinessOpen(false);
-            navigation.replace('ChatThreadNew', { opsDomain: nextDomain, source: 'home' });
           }}
           onClose={() => setBusinessOpen(false)}
         />
@@ -2007,6 +2039,23 @@ export function ChatThreadScreen() {
               </View>
 
               <ScrollView contentContainerStyle={styles.toolsList}>
+                {domainOptions.length > 0 ? (
+                  <TouchableOpacity
+                    style={styles.toolRow}
+                    onPress={() => setDomainPickerOpen(true)}
+                  >
+                    <View style={styles.toolIconWrap}>
+                      <Icon name="globe" size={16} color={colors.primary} />
+                    </View>
+                    <View style={styles.toolBody}>
+                      <View style={styles.toolTopRow}>
+                        <Text style={styles.toolName}>Domain</Text>
+                        <Text style={styles.toolHandle}>{domainOptions.length} available</Text>
+                      </View>
+                      <Text style={styles.toolDesc}>Switch from {routeDomainLabel} to a fresh chat in another domain.</Text>
+                    </View>
+                  </TouchableOpacity>
+                ) : null}
                 <TouchableOpacity
                   style={[styles.toolRow, pinnedTaskIds.length > 0 && styles.toolRowAttached]}
                   onPress={openTaskPicker}
@@ -2053,6 +2102,43 @@ export function ChatThreadScreen() {
                     </TouchableOpacity>
                   );
                 })}
+              </ScrollView>
+            </Pressable>
+          </Pressable>
+        </Modal>
+
+        <Modal visible={domainPickerOpen} transparent animationType="slide" onRequestClose={() => setDomainPickerOpen(false)}>
+          <Pressable style={styles.toolsBackdrop} onPress={() => setDomainPickerOpen(false)}>
+            <Pressable style={styles.toolsSheet} onPress={(event) => event.stopPropagation()}>
+              <View style={styles.toolsHeader}>
+                <View>
+                  <Text style={styles.toolsTitle}>Domain</Text>
+                  <Text style={styles.toolsSub}>Switch from {routeDomainLabel} to another enabled domain.</Text>
+                </View>
+                <TouchableOpacity style={styles.toolsClose} onPress={() => setDomainPickerOpen(false)}>
+                  <Icon name="x" size={16} color={colors.foreground} />
+                </TouchableOpacity>
+              </View>
+
+              <ScrollView contentContainerStyle={styles.toolsList}>
+                {domainOptions.map((domain) => (
+                  <TouchableOpacity
+                    key={domain.value}
+                    style={styles.toolRow}
+                    onPress={() => void switchDomainToNewChat(domain.value)}
+                  >
+                    <View style={styles.toolIconWrap}>
+                      <Icon name="globe" size={16} color={colors.primary} />
+                    </View>
+                    <View style={styles.toolBody}>
+                      <View style={styles.toolTopRow}>
+                        <Text style={styles.toolName}>{domain.label}</Text>
+                        {domain.preview ? <Text style={styles.toolHandle}>Preview</Text> : null}
+                      </View>
+                      <Text style={styles.toolDesc}>Open a new {domain.label} chat.</Text>
+                    </View>
+                  </TouchableOpacity>
+                ))}
               </ScrollView>
             </Pressable>
           </Pressable>
@@ -2268,12 +2354,12 @@ function PinnedTaskContextCard({
   onRemove,
 }: {
   attachment: TaskAttachment;
-  routeDomain: 'finance' | 'engineering' | 'growth';
+  routeDomain: OpsDomain;
   onRemove: () => void;
 }) {
   const data = (attachment.data || {}) as Record<string, unknown>;
   const status = normalizeMobileTaskStatus({
-    status: data.status,
+    status: String(data.status || ''),
     tags: Array.isArray(data.tags) ? (data.tags as string[]) : [],
   });
   const statusTone = taskStatusTone(status);

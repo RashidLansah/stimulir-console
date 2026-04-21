@@ -16,6 +16,7 @@ function normalizeDomain(value: unknown): OpsDomain {
   const s = String(value || '').toLowerCase().trim();
   if (s === 'engineering') return 'engineering';
   if (s === 'growth') return 'growth';
+  if (s === 'legal') return 'legal';
   return 'finance';
 }
 

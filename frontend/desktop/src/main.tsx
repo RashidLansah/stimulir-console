@@ -24,7 +24,7 @@ import { getDefaultOpsDomain, resolveAppAccessPhase } from './lib/onboarding'
 import { resolveLastOpsLaunchPath } from './lib/ops/routing'
 import { useIsMobile } from './lib/hooks/useIsMobile'
 
-function resolveMobileWorkspaceLaunchPath(domain: 'finance' | 'engineering' | 'growth', options?: {
+function resolveMobileWorkspaceLaunchPath(domain: 'finance' | 'engineering' | 'growth' | 'legal', options?: {
   monthKey?: string | null;
 }) {
   const params = new URLSearchParams();
@@ -186,7 +186,7 @@ function IndexRouteRedirect() {
   return <Navigate to={resolveLaunchPath()} replace />;
 }
 
-function MobileOpsRoute({ opsDomain }: { opsDomain: 'finance' | 'engineering' | 'growth' }) {
+function MobileOpsRoute({ opsDomain }: { opsDomain: 'finance' | 'engineering' | 'growth' | 'legal' }) {
   // In "app mode" we always render the mobile shell, even on wide screens.
   return <ResponsiveOpsRoute opsDomain={opsDomain} shellMode="mobile" routeRoot="mobile" />;
 }
@@ -274,6 +274,14 @@ const routes = [
         ),
       },
       {
+        path: "mobile/legal/*",
+        element: (
+          <RequireAuth>
+            <MobileOpsRoute opsDomain="legal" />
+          </RequireAuth>
+        ),
+      },
+      {
         path: "ops/finance/context/:taskId",
         element: withSuspense(
           <RequireAuth>
@@ -335,6 +343,34 @@ const routes = [
           <RequireAuth>
             <ErrorBoundary name="Context Studio">
               <ContextStudioPage opsDomain="growth" />
+            </ErrorBoundary>
+          </RequireAuth>
+        ),
+      },
+      {
+        path: "ops/legal/*",
+        element: (
+          <RequireAuth>
+            <ResponsiveOpsRoute opsDomain="legal" />
+          </RequireAuth>
+        ),
+      },
+      {
+        path: "ops/legal/chat",
+        element: withSuspense(
+          <RequireAuth>
+            <ErrorBoundary name="Context Studio">
+              <ContextStudioPage opsDomain="legal" defaultThreadType="workspace" />
+            </ErrorBoundary>
+          </RequireAuth>
+        ),
+      },
+      {
+        path: "ops/legal/context/:taskId",
+        element: withSuspense(
+          <RequireAuth>
+            <ErrorBoundary name="Context Studio">
+              <ContextStudioPage opsDomain="legal" />
             </ErrorBoundary>
           </RequireAuth>
         ),

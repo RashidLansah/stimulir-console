@@ -14,7 +14,7 @@ const CLOUD_NODE: HybriePeer = {
   status: 'online',
   capabilities: {
     hasGpu: false,
-    hasD2lBridge: false,
+    hasAdapterRuntime: false,
     hasEmbeddedLlm: false,
     hasConditioning: false,
     totalMemoryGb: 0,

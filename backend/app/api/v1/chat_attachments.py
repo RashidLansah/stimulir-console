@@ -36,13 +36,15 @@ IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic", ".heif"}
 SUPPORTED_EXTENSIONS = IMAGE_EXTENSIONS | {".pdf", ".doc", ".docx", ".txt", ".md", ".csv", ".json"}
 
 
-def _normalize_ops_domain(value: str) -> Literal["finance", "engineering", "growth"] | None:
+def _normalize_ops_domain(value: str) -> Literal["finance", "engineering", "growth", "legal"] | None:
     normalized = str(value or "").strip().lower()
-    if normalized == "engineering":
+    if normalized in {"engineering", "engineering_ops"}:
         return "engineering"
-    if normalized == "growth":
+    if normalized in {"growth", "growth_ops"}:
         return "growth"
-    if normalized == "finance":
+    if normalized in {"legal", "legal_ops"}:
+        return "legal"
+    if normalized in {"finance", "finance_ops"}:
         return "finance"
     return None
 

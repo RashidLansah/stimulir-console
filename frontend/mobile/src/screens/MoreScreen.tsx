@@ -23,10 +23,8 @@ export function MoreScreen() {
   const { opsDomain, setOpsDomain } = useOpsDomain();
   const { monthScope, monthScopeMode, setMonthScope, followCurrentMonth } = useMonthScope();
   const {
-    availableWorkspaces,
     defaultWorkspace,
     isWorkspaceAccessible,
-    getWorkspace,
     loading: aiAccessLoading,
     data: aiAccessData,
   } = useBusinessAiAccess();
@@ -35,16 +33,6 @@ export function MoreScreen() {
     () => new Date(monthScope.year, monthScope.month - 1, 1).toLocaleString(undefined, { month: 'long', year: 'numeric' }),
     [monthScope.month, monthScope.year]
   );
-  const workspaceOptions = useMemo(
-    () =>
-      availableWorkspaces.map((value) => ({
-        value,
-        label: value === 'engineering' ? 'Engineering' : value === 'growth' ? 'Growth' : 'Finance',
-        preview: Boolean(getWorkspace(value)?.is_preview),
-      })),
-    [availableWorkspaces, getWorkspace]
-  );
-
   useEffect(() => {
     if (aiAccessLoading || !aiAccessData) return;
     if (isWorkspaceAccessible(opsDomain)) return;
@@ -61,10 +49,10 @@ export function MoreScreen() {
       <ScrollView contentContainerStyle={styles.scroll}>
         <View style={styles.section}>
           <View style={styles.sectionHead}>
-            <Icon name="building-2" size={14} strokeWidth={1.75} color={colors.mutedForeground} />
+              <Icon name="building-2" size={14} strokeWidth={1.75} color={colors.mutedForeground} />
             <View style={styles.sectionHeadText}>
               <Text style={styles.sectionHeadTitle}>Business</Text>
-              <Text style={styles.sectionHeadSub}>Switch company and workspace</Text>
+              <Text style={styles.sectionHeadSub}>Switch company profile</Text>
             </View>
             <Text style={styles.sectionCount}>{profiles.length}</Text>
           </View>
@@ -95,32 +83,6 @@ export function MoreScreen() {
                 <Text style={styles.emptyBusinessSub}>Create your first business profile to get started.</Text>
               </View>
             ) : null}
-
-            <View style={styles.workspaceBlock}>
-              <Text style={styles.opsLabel}>OPS WORKSPACE</Text>
-              <View style={styles.domainRow}>
-                {workspaceOptions.map(({ value, label, preview }) => {
-                  const active = value === opsDomain;
-                  return (
-                    <TouchableOpacity
-                      key={value}
-                      style={[styles.domainPill, active && styles.domainPillActive]}
-                      onPress={() => void setOpsDomain(value)}
-                    >
-                      <View style={styles.domainPillContent}>
-                        <Text style={[styles.domainText, active && styles.domainTextActive]}>{label}</Text>
-                        {preview ? (
-                          <View style={styles.domainPreviewBadge}>
-                            <Text style={styles.domainPreviewBadgeText}>Preview</Text>
-                          </View>
-                        ) : null}
-                      </View>
-                    </TouchableOpacity>
-                  );
-                })}
-              </View>
-              <Text style={styles.domainHint}>Workspace is part of the company switcher.</Text>
-            </View>
 
             <TouchableOpacity style={styles.manageRow} onPress={() => navigation.navigate('ManageProfiles')}>
               <View style={styles.manageRowLeft}>
@@ -269,67 +231,6 @@ const styles = StyleSheet.create({
   },
   emptyBusinessTitle: { ...typography.bodyStrong, color: colors.foreground, fontSize: 14, lineHeight: 20 },
   emptyBusinessSub: { ...typography.caption, color: colors.mutedForeground, fontWeight: '500' },
-
-  workspaceBlock: {
-    borderRadius: radii.lg,
-    borderWidth: 1,
-    borderColor: colors.border,
-    backgroundColor: colors.secondarySoft,
-    padding: spacing.md,
-    gap: spacing.sm,
-  },
-  opsLabel: {
-    ...typography.caption,
-    fontWeight: '700',
-    letterSpacing: 0.6,
-    color: colors.mutedForeground,
-    textTransform: 'uppercase',
-  },
-  domainRow: {
-    flexDirection: 'row',
-    gap: spacing.sm,
-  },
-  domainPillContent: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-  },
-  domainPill: {
-    flex: 1,
-    minHeight: 40,
-    borderRadius: radii.md,
-    borderWidth: 1,
-    borderColor: colors.border,
-    backgroundColor: colors.card,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  domainPillActive: {
-    borderColor: colors.foreground,
-    backgroundColor: colors.secondary,
-  },
-  domainText: { ...typography.caption, color: colors.mutedForeground, fontWeight: '700' },
-  domainTextActive: { color: colors.foreground, fontWeight: '700' },
-  domainPreviewBadge: {
-    borderWidth: 1,
-    borderColor: colors.border,
-    backgroundColor: colors.secondarySoft,
-    borderRadius: 999,
-    paddingHorizontal: 6,
-    paddingVertical: 2,
-  },
-  domainPreviewBadgeText: {
-    ...typography.caption,
-    color: colors.mutedForeground,
-    fontSize: 10,
-    lineHeight: 12,
-    fontWeight: '700',
-  },
-  domainHint: {
-    ...typography.caption,
-    color: colors.mutedForeground,
-    fontWeight: '500',
-  },
 
   manageRow: {
     flexDirection: 'row',

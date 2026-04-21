@@ -118,7 +118,7 @@ def _default_realtime_config(use_playbook: bool) -> Any:
         generate_responses=True,
         use_playbook=use_playbook,
         playbook_id=None,
-        model_name="moonshotai/Kimi-K2.5",
+        model_name="MiniMaxAI/MiniMax-M2.5-fast",
         temperature=0.7,
         max_tokens=4096,
     )

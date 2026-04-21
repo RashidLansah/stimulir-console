@@ -20,7 +20,7 @@ export interface InboxThreadParityFixture {
 }
 
 export interface LiveParityFixture {
-  opsDomain: 'finance' | 'engineering' | 'growth';
+  opsDomain: 'finance' | 'engineering' | 'growth' | 'legal';
   researchActive: boolean;
   bookkeeperActive: boolean;
   growthActive: boolean;
@@ -31,5 +31,5 @@ export interface MoreParityFixture {
   activeProfileName: string;
   profileCount: number;
   currentMonth: string;
-  opsDomain: 'finance' | 'engineering' | 'growth';
+  opsDomain: 'finance' | 'engineering' | 'growth' | 'legal';
 }

@@ -1,7 +1,7 @@
 """
 LLM Playbook Generator Service
 
-Uses HybrIE Kimi K2 Thinking model to generate:
+Uses HybrIE's default text model to generate:
 - Value propositions tailored to ICP
 - Objection handlers based on common concerns
 - Discovery questions for sales conversations
@@ -24,8 +24,6 @@ from app.core.config import settings
 from app.models.growth import (
     GrowthICP,
     GrowthPlaybook,
-    GrowthLead,
-    DemandSignal,
 )
 from app.services.trace_logger import ChatTraceLogger
 
@@ -33,7 +31,7 @@ logger = logging.getLogger(__name__)
 
 # HybrIE inference (OpenAI-compatible) configuration
 HYBRIE_API_URL = settings.HYBRIE_API_URL.rstrip("/")
-HYBRIE_KIMI_K2_MODEL = "moonshotai/Kimi-K2.5"
+HYBRIE_PRIMARY_MODEL = "MiniMaxAI/MiniMax-M2.5-fast"
 
 # Trace context type
 GROWTH_PLAYBOOK_CONTEXT = "growth_playbook"
@@ -43,21 +41,21 @@ GROWTH_PLAYBOOK_CONTEXT = "growth_playbook"
 # LLM CLIENT
 # =============================================================================
 
-async def call_kimi_k2(
+async def call_primary_llm(
     system_prompt: str,
     user_prompt: str,
     temperature: float = 0.7,
     max_tokens: int = 4096,
 ) -> Dict[str, Any]:
     """
-    Call HybrIE Kimi K2 Thinking model.
-    
+    Call the default HybrIE text model.
+
     Returns parsed JSON response or raw text.
     """
     api_key = settings.HYBRIE_API_KEY
     if not api_key:
         raise ValueError("HYBRIE_API_KEY is required for playbook generation")
-    
+
     async with httpx.AsyncClient(timeout=120.0) as client:
         response = await client.post(
             f"{HYBRIE_API_URL}/chat/completions",
@@ -66,7 +64,7 @@ async def call_kimi_k2(
                 "Content-Type": "application/json",
             },
             json={
-                "model": HYBRIE_KIMI_K2_MODEL,
+                "model": HYBRIE_PRIMARY_MODEL,
                 "messages": [
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt},
@@ -75,12 +73,12 @@ async def call_kimi_k2(
                 "max_tokens": max_tokens,
             },
         )
-        
+
         response.raise_for_status()
         data = response.json()
-        
+
         content = data["choices"][0]["message"]["content"]
-        
+
         # Try to parse as JSON
         try:
             # Handle markdown code blocks
@@ -107,11 +105,11 @@ async def generate_value_props(
 ) -> List[Dict[str, str]]:
     """
     Generate value propositions tailored to an ICP.
-    
+
     Returns list of value props with headline, description, and proof.
     """
     context = context or {}
-    
+
     system_prompt = """You are a B2B marketing strategist specializing in value proposition development.
 Your task is to create compelling, specific value propositions that resonate with the target buyer persona.
 
@@ -157,8 +155,8 @@ Return as JSON array:
 ]"""
 
     try:
-        result = await call_kimi_k2(system_prompt, user_prompt)
-        
+        result = await call_primary_llm(system_prompt, user_prompt)
+
         if isinstance(result, list):
             return result
         elif isinstance(result, dict) and "value_props" in result:
@@ -168,7 +166,7 @@ Return as JSON array:
             return []
         else:
             return []
-            
+
     except Exception as e:
         logger.error(f"Failed to generate value props: {e}")
         return []
@@ -184,7 +182,7 @@ async def generate_objection_handlers(
 ) -> Dict[str, str]:
     """
     Generate objection handlers for common sales objections.
-    
+
     Returns dict mapping objection to response.
     """
     system_prompt = """You are a sales enablement expert specializing in objection handling.
@@ -232,13 +230,13 @@ Return as JSON object:
 }}"""
 
     try:
-        result = await call_kimi_k2(system_prompt, user_prompt, temperature=0.6)
-        
+        result = await call_primary_llm(system_prompt, user_prompt, temperature=0.6)
+
         if isinstance(result, dict) and "raw_content" not in result:
             return result
         else:
             return {}
-            
+
     except Exception as e:
         logger.error(f"Failed to generate objection handlers: {e}")
         return {}
@@ -254,11 +252,11 @@ async def generate_discovery_questions(
 ) -> List[str]:
     """
     Generate discovery questions for sales conversations.
-    
+
     Args:
         icp: Target ICP
         stage: Conversation stage (initial, qualification, demo, negotiation)
-    
+
     Returns list of discovery questions.
     """
     system_prompt = """You are a sales methodology expert specializing in consultative selling.
@@ -306,15 +304,15 @@ Return as JSON array:
 ]"""
 
     try:
-        result = await call_kimi_k2(system_prompt, user_prompt, temperature=0.7)
-        
+        result = await call_primary_llm(system_prompt, user_prompt, temperature=0.7)
+
         if isinstance(result, list):
             return result
         elif isinstance(result, dict) and "questions" in result:
             return result["questions"]
         else:
             return []
-            
+
     except Exception as e:
         logger.error(f"Failed to generate discovery questions: {e}")
         return []
@@ -331,7 +329,7 @@ async def generate_competitive_positioning(
 ) -> Dict[str, Any]:
     """
     Generate competitive positioning matrix and battle cards.
-    
+
     Returns competitive matrix with positioning against each competitor.
     """
     system_prompt = """You are a competitive intelligence analyst specializing in B2B software.
@@ -379,13 +377,13 @@ Return as JSON:
 }}"""
 
     try:
-        result = await call_kimi_k2(system_prompt, user_prompt, temperature=0.5)
-        
+        result = await call_primary_llm(system_prompt, user_prompt, temperature=0.5)
+
         if isinstance(result, dict) and "raw_content" not in result:
             return result
         else:
             return {"competitors": {}, "positioning_statement": ""}
-            
+
     except Exception as e:
         logger.error(f"Failed to generate competitive positioning: {e}")
         return {"competitors": {}, "positioning_statement": ""}
@@ -404,14 +402,14 @@ async def generate_full_playbook(
 ) -> Dict[str, Any]:
     """
     Generate a complete playbook for an ICP.
-    
+
     Sections:
     - value_props: Value propositions
     - objection_handlers: Objection responses
     - discovery_questions: Sales discovery questions
     - competitive_positioning: Competitive matrix
     - positioning_statement: Overall positioning
-    
+
     Returns generated playbook content.
     """
     # Get ICP
@@ -419,10 +417,10 @@ async def generate_full_playbook(
         select(GrowthICP).where(GrowthICP.id == icp_id)
     )
     icp = result.scalar_one_or_none()
-    
+
     if not icp:
         raise ValueError(f"ICP {icp_id} not found")
-    
+
     # Default sections
     sections = include_sections or [
         "value_props",
@@ -430,26 +428,26 @@ async def generate_full_playbook(
         "discovery_questions",
         "competitive_positioning",
     ]
-    
+
     # Default competitors if not provided
     if not competitors:
         competitors = ["Status Quo (spreadsheets/manual)", "Incumbent Solution", "Alternative Tool"]
-    
+
     if trace:
-        await trace.log_info(f"Starting playbook generation", {
+        await trace.log_info("Starting playbook generation", {
             "icp_id": str(icp_id),
             "icp_name": icp.name,
             "sections": sections,
             "competitors": competitors,
         })
-    
+
     playbook_content = {
         "icp_id": str(icp.id),
         "icp_name": icp.name,
         "generated_at": datetime.utcnow().isoformat(),
-        "model": HYBRIE_KIMI_K2_MODEL,
+        "model": HYBRIE_PRIMARY_MODEL,
     }
-    
+
     # Generate each section
     if "value_props" in sections:
         logger.info(f"Generating value props for ICP {icp.name}")
@@ -458,7 +456,7 @@ async def generate_full_playbook(
         playbook_content["value_props"] = await generate_value_props(icp)
         if trace:
             await trace.log_info(f"Generated {len(playbook_content['value_props'])} value props")
-    
+
     if "objection_handlers" in sections:
         logger.info(f"Generating objection handlers for ICP {icp.name}")
         if trace:
@@ -466,7 +464,7 @@ async def generate_full_playbook(
         playbook_content["objection_handlers"] = await generate_objection_handlers(icp)
         if trace:
             await trace.log_info(f"Generated {len(playbook_content['objection_handlers'])} handlers")
-    
+
     if "discovery_questions" in sections:
         logger.info(f"Generating discovery questions for ICP {icp.name}")
         if trace:
@@ -479,7 +477,7 @@ async def generate_full_playbook(
             total_questions = len(playbook_content["discovery_questions"].get("initial", [])) + \
                              len(playbook_content["discovery_questions"].get("qualification", []))
             await trace.log_info(f"Generated {total_questions} discovery questions")
-    
+
     if "competitive_positioning" in sections:
         logger.info(f"Generating competitive positioning for ICP {icp.name}")
         if trace:
@@ -489,7 +487,7 @@ async def generate_full_playbook(
         playbook_content["positioning_statement"] = competitive.get("positioning_statement", "")
         if trace:
             await trace.log_info(f"Generated positioning for {len(playbook_content['competitive_matrix'])} competitors")
-    
+
     return playbook_content
 
 
@@ -501,7 +499,7 @@ async def create_or_update_playbook(
 ) -> GrowthPlaybook:
     """
     Generate and save a playbook for an ICP.
-    
+
     If a playbook already exists for this ICP, creates a new version.
     """
     # Create trace for playbook generation
@@ -510,31 +508,31 @@ async def create_or_update_playbook(
         context_type=GROWTH_PLAYBOOK_CONTEXT,
         prompt_key="create_playbook",
     )
-    
+
     try:
         await trace.start()
-        
+
         # Get ICP
         result = await session.execute(
             select(GrowthICP).where(GrowthICP.id == icp_id)
         )
         icp = result.scalar_one_or_none()
-        
+
         if not icp:
             await trace.log_error(f"ICP {icp_id} not found")
             await trace.complete(success=False, error="ICP not found")
             raise ValueError(f"ICP {icp_id} not found")
-        
+
         trace.set_title(f"Generate Playbook: {icp.name}")
         await trace.log_info("Starting playbook generation", {
             "icp_id": str(icp_id),
             "icp_name": icp.name,
             "competitors": competitors,
         })
-        
+
         # Generate playbook content
         content = await generate_full_playbook(session, icp_id, competitors, trace=trace)
-        
+
         # Check for existing playbook
         result = await session.execute(
             select(GrowthPlaybook)
@@ -546,10 +544,10 @@ async def create_or_update_playbook(
             .limit(1)
         )
         existing = result.scalar_one_or_none()
-        
+
         # Create new playbook
         new_version = (existing.version + 1.0) if existing else 1.0
-        
+
         playbook = GrowthPlaybook(
             icp_id=icp_id,
             business_profile_id=icp.business_profile_id,
@@ -563,12 +561,12 @@ async def create_or_update_playbook(
             version=new_version,
             parent_id=existing.id if existing else None,
         )
-        
+
         session.add(playbook)
         await session.flush()
-        
+
         logger.info(f"Created playbook {playbook.id} (v{new_version}) for ICP {icp.name}")
-        
+
         await trace.log_info("Playbook created successfully", {
             "playbook_id": str(playbook.id),
             "version": new_version,
@@ -577,9 +575,9 @@ async def create_or_update_playbook(
             "discovery_questions_count": len(playbook.discovery_questions or []),
         })
         await trace.complete(success=True)
-        
+
         return playbook
-        
+
     except Exception as e:
         logger.error(f"Failed to create playbook: {e}")
         await trace.log_error(f"Playbook creation failed: {e}")

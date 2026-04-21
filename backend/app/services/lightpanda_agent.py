@@ -26,7 +26,7 @@ logger = logging.getLogger(__name__)
 
 # HybrIE-compatible OpenAI-style endpoint
 HYBRIE_API_URL = settings.HYBRIE_API_URL.rstrip("/")
-HYBRIE_MODEL = "moonshotai/Kimi-K2.5"
+HYBRIE_MODEL = "MiniMaxAI/MiniMax-M2.5-fast"
 
 # Limits based on intuition
 MAX_STEPS_DEFAULT = 30  # Reasonable for most Xero tasks
@@ -99,10 +99,10 @@ class ActionResult:
 class LightpandaBrowserAgent:
     """
     Lightweight browser-use framework for Lightpanda.
-    
+
     For bookkeeper worker ONLY - research worker keeps using browser_use_service.
     """
-    
+
     def __init__(self, cdp_url: str = None):
         self.cdp_url = cdp_url or settings.LIGHTPANDA_URL
         self.playwright = None
@@ -111,20 +111,20 @@ class LightpandaBrowserAgent:
         self.page = None
         self.step_count = 0
         self.history: List[Dict[str, Any]] = []
-        
+
     async def connect(self):
         """Connect to Lightpanda via CDP."""
         from playwright.async_api import async_playwright
-        
+
         logger.info(f"Connecting to Lightpanda at {self.cdp_url}")
-        
+
         self.playwright = await async_playwright().start()
         self.browser = await self.playwright.chromium.connect_over_cdp(self.cdp_url)
         self.context = await self.browser.new_context()
         self.page = await self.context.new_page()
-        
+
         logger.info("Connected to Lightpanda successfully")
-        
+
     async def close(self):
         """Close browser connection."""
         try:
@@ -139,7 +139,7 @@ class LightpandaBrowserAgent:
             logger.info("Browser connection closed")
         except Exception as e:
             logger.warning(f"Error closing browser: {e}")
-    
+
     async def execute(
         self,
         task: str,
@@ -149,13 +149,13 @@ class LightpandaBrowserAgent:
     ) -> Dict[str, Any]:
         """
         Execute task with LLM-driven browser automation.
-        
+
         Args:
             task: Task prompt (from bookkeeper_prompts.py)
             credentials: {"email": ..., "password": ...}
             task_id: Task ID for timeline events
             max_steps: Maximum LLM iterations
-        
+
         Returns:
             {
                 "success": bool,
@@ -167,10 +167,10 @@ class LightpandaBrowserAgent:
         start_time = datetime.now()
         self.step_count = 0
         self.history = []
-        
+
         try:
             await self.connect()
-            
+
             # Emit task started event
             if task_id:
                 await self._emit_timeline_event(
@@ -181,19 +181,19 @@ class LightpandaBrowserAgent:
                         "max_steps": max_steps,
                     }
                 )
-            
+
             # Build initial prompt with credentials
             augmented_task = f"{task}\n\nCREDENTIALS (use when needed):\n- Email: {credentials.get('email', 'N/A')}\n- Password: {credentials.get('password', 'N/A')}"
-            
+
             # Execute LLM loop
             result = await self._execute_llm_loop(
                 augmented_task,
                 task_id,
                 max_steps,
             )
-            
+
             duration_ms = int((datetime.now() - start_time).total_seconds() * 1000)
-            
+
             # Emit task completed event
             if task_id:
                 await self._emit_timeline_event(
@@ -206,19 +206,19 @@ class LightpandaBrowserAgent:
                         "steps_executed": self.step_count,
                     }
                 )
-            
+
             return {
                 "success": result.get("success", False),
                 "result": result.get("result", {}),
                 "history": self.history,
                 "total_duration_ms": duration_ms,
             }
-            
+
         except Exception as e:
             logger.error(f"LightpandaAgent execution failed: {e}", exc_info=True)
-            
+
             duration_ms = int((datetime.now() - start_time).total_seconds() * 1000)
-            
+
             if task_id:
                 await self._emit_timeline_event(
                     task_id,
@@ -228,7 +228,7 @@ class LightpandaBrowserAgent:
                         "duration_ms": duration_ms,
                     }
                 )
-            
+
             return {
                 "success": False,
                 "error": str(e),
@@ -237,7 +237,7 @@ class LightpandaBrowserAgent:
             }
         finally:
             await self.close()
-    
+
     async def _execute_llm_loop(
         self,
         task: str,
@@ -246,21 +246,21 @@ class LightpandaBrowserAgent:
     ) -> Dict[str, Any]:
         """Execute LLM-driven action loop."""
         from openai import AsyncOpenAI
-        
+
         # Initialize LLM client
         client = AsyncOpenAI(
             api_key=settings.HYBRIE_API_KEY,
             base_url=HYBRIE_API_URL,
         )
-        
+
         messages = [
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": task},
         ]
-        
+
         while self.step_count < max_steps:
             self.step_count += 1
-            
+
             # Call LLM
             try:
                 response = await client.chat.completions.create(
@@ -269,10 +269,10 @@ class LightpandaBrowserAgent:
                     temperature=0.3,
                     max_tokens=2048,
                 )
-                
+
                 llm_output = response.choices[0].message.content.strip()
                 logger.info(f"Step {self.step_count} LLM output: {llm_output[:200]}")
-                
+
                 # Parse action - extract JSON from markdown if needed
                 action = self._extract_json_from_llm_output(llm_output)
                 if not action:
@@ -281,16 +281,16 @@ class LightpandaBrowserAgent:
                         "success": False,
                         "error": f"LLM output not valid JSON: {llm_output[:200]}",
                     }
-                
+
                 # Check if done
                 if action.get("action") == "done":
                     result = action.get("result", {})
                     logger.info(f"Task completed: {result}")
                     return {"success": True, "result": result}
-                
+
                 # Execute action
                 action_result = await self._execute_action(action)
-                
+
                 # Record in history (format for frontend timeline compatibility)
                 history_event = {
                     "type": action.get("action", "unknown"),
@@ -302,9 +302,9 @@ class LightpandaBrowserAgent:
                 }
                 if not action_result.success and action_result.error:
                     history_event["error"] = action_result.error[:200]
-                
+
                 self.history.append(history_event)
-                
+
                 # Emit step event
                 if task_id:
                     await self._emit_timeline_event(
@@ -317,33 +317,33 @@ class LightpandaBrowserAgent:
                             "error": action_result.error,
                         }
                     )
-                
+
                 # Add result to conversation
                 messages.append({"role": "assistant", "content": llm_output})
                 messages.append({
                     "role": "user",
                     "content": json.dumps(action_result.data if action_result.success else {"error": action_result.error})
                 })
-                
+
             except Exception as e:
                 logger.error(f"Step {self.step_count} failed: {e}")
                 return {
                     "success": False,
                     "error": f"Step {self.step_count} failed: {str(e)}",
                 }
-        
+
         # Max steps reached
         logger.warning(f"Max steps ({max_steps}) reached without completion")
         return {
             "success": False,
             "error": f"Max steps ({max_steps}) reached without task completion",
         }
-    
+
     async def _execute_action(self, action: Dict[str, Any]) -> ActionResult:
         """Execute a single browser action."""
         action_type = action.get("action")
         start_time = datetime.now()
-        
+
         try:
             if action_type == "navigate":
                 url = action.get("url")
@@ -354,7 +354,7 @@ class LightpandaBrowserAgent:
                     data={"url": self.page.url},
                     duration_ms=duration_ms,
                 )
-            
+
             elif action_type == "click":
                 selector = action.get("selector")
                 await self.page.locator(selector).first.click(timeout=ACTION_TIMEOUT_MS)
@@ -364,7 +364,7 @@ class LightpandaBrowserAgent:
                     data={"clicked": True},
                     duration_ms=duration_ms,
                 )
-            
+
             elif action_type == "fill":
                 selector = action.get("selector")
                 value = action.get("value", "")
@@ -375,7 +375,7 @@ class LightpandaBrowserAgent:
                     data={"filled": True},
                     duration_ms=duration_ms,
                 )
-            
+
             elif action_type == "wait":
                 selector = action.get("selector")
                 await self.page.locator(selector).first.wait_for(
@@ -388,7 +388,7 @@ class LightpandaBrowserAgent:
                     data={"visible": True},
                     duration_ms=duration_ms,
                 )
-            
+
             elif action_type == "wait_seconds":
                 seconds = action.get("seconds", 1)
                 await asyncio.sleep(seconds)
@@ -398,7 +398,7 @@ class LightpandaBrowserAgent:
                     data={"waited": seconds},
                     duration_ms=duration_ms,
                 )
-            
+
             elif action_type == "get_dom":
                 # Get simplified DOM text
                 dom_text = await self.page.evaluate("""
@@ -415,7 +415,7 @@ class LightpandaBrowserAgent:
                     data={"dom_text": dom_text},
                     duration_ms=duration_ms,
                 )
-            
+
             elif action_type == "get_url":
                 duration_ms = int((datetime.now() - start_time).total_seconds() * 1000)
                 return ActionResult(
@@ -423,14 +423,14 @@ class LightpandaBrowserAgent:
                     data={"url": self.page.url},
                     duration_ms=duration_ms,
                 )
-            
+
             else:
                 return ActionResult(
                     success=False,
                     data={},
                     error=f"Unknown action type: {action_type}",
                 )
-        
+
         except Exception as e:
             duration_ms = int((datetime.now() - start_time).total_seconds() * 1000)
             logger.error(f"Action {action_type} failed: {e}")
@@ -440,7 +440,7 @@ class LightpandaBrowserAgent:
                 error=str(e),
                 duration_ms=duration_ms,
             )
-    
+
     async def _emit_timeline_event(
         self,
         task_id: str,
@@ -450,11 +450,11 @@ class LightpandaBrowserAgent:
         """Emit timeline event to durable_sessions."""
         try:
             from uuid import UUID
-            
+
             async with get_async_session() as db:
                 session_id = UUID(task_id)
                 fork = await ds.get_latest_fork(db, session_id=session_id)
-                
+
                 if not fork:
                     fork = await ds.create_fork(
                         db,
@@ -463,7 +463,7 @@ class LightpandaBrowserAgent:
                         reason="bookkeeper_orchestration",
                     )
                     await db.commit()
-                
+
                 await ds.append_event(
                     db,
                     session_id=session_id,
@@ -477,17 +477,17 @@ class LightpandaBrowserAgent:
                 await db.commit()
         except Exception as e:
             logger.warning(f"Failed to emit timeline event: {e}")
-    
+
     def _extract_json_from_llm_output(self, output: str) -> Optional[Dict[str, Any]]:
         """Extract JSON from LLM output, handling markdown code blocks."""
         import re
-        
+
         # Try direct JSON parse first
         try:
             return json.loads(output)
         except json.JSONDecodeError:
             pass
-        
+
         # Extract from markdown code block: ```json {...} ```
         markdown_match = re.search(r'```(?:json)?\s*(\{.*?\})\s*```', output, re.DOTALL)
         if markdown_match:
@@ -495,7 +495,7 @@ class LightpandaBrowserAgent:
                 return json.loads(markdown_match.group(1))
             except json.JSONDecodeError:
                 pass
-        
+
         # Extract any JSON object from text
         json_match = re.search(r'\{.*\}', output, re.DOTALL)
         if json_match:
@@ -503,13 +503,13 @@ class LightpandaBrowserAgent:
                 return json.loads(json_match.group())
             except json.JSONDecodeError:
                 pass
-        
+
         return None
-    
+
     def _format_action_description(self, action: Dict[str, Any], result: ActionResult) -> str:
         """Format action as human-readable description for timeline."""
         action_type = action.get("action", "unknown")
-        
+
         if action_type == "navigate":
             url = action.get("url", "")
             return f"Navigate to {url}"

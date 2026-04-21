@@ -114,7 +114,7 @@ function resolveDomainFallbackPath(): string {
     if (lastBase.startsWith('/mobile/')) return lastBase;
 
     const domain = String(localStorage.getItem('stimulir_last_ops_domain') || '').trim();
-    if (domain === 'engineering' || domain === 'growth') return `/ops/${domain}/chat`;
+    if (domain === 'engineering' || domain === 'growth' || domain === 'legal') return `/ops/${domain}/chat`;
   } catch {
     // ignore
   }
@@ -137,11 +137,11 @@ function stripSessionFromPath(path: string): string {
 /** If the path is a govern route or bare ops base, return the chat route for that domain instead. */
 function preferChatOverGovern(path: string): string {
   // Bare /ops/{domain} would render DesktopSplitView → govern redirect
-  const bareMatch = path.match(/^\/ops\/(finance|engineering|growth)\/?$/);
+  const bareMatch = path.match(/^\/ops\/(finance|engineering|growth|legal)\/?$/);
   if (bareMatch) {
     return `/ops/${bareMatch[1]}/chat`;
   }
-  const governMatch = path.match(/^\/ops\/(finance|engineering|growth)\/govern(?:\/|$)/);
+  const governMatch = path.match(/^\/ops\/(finance|engineering|growth|legal)\/govern(?:\/|$)/);
   if (governMatch) {
     return `/ops/${governMatch[1]}/chat`;
   }
@@ -182,7 +182,7 @@ export function resolveBackToAppPath(): string {
 
 export function normalizeMobileChatHomePath(path: string): string {
   const value = String(path || '').trim();
-  const chatMatch = value.match(/^\/ops\/(finance|engineering|growth)\/chat(?:\?([^#]+))?$/);
+  const chatMatch = value.match(/^\/ops\/(finance|engineering|growth|legal)\/chat(?:\?([^#]+))?$/);
   if (chatMatch) {
     const domain = chatMatch[1];
     const params = new URLSearchParams(chatMatch[2] || '');
@@ -193,7 +193,7 @@ export function normalizeMobileChatHomePath(path: string): string {
     return `/ops/${domain}/inbox/new${query ? `?${query}` : ''}`;
   }
 
-  const baseMatch = value.match(/^\/ops\/(finance|engineering|growth)\/?(?:\?([^#]+))?$/);
+  const baseMatch = value.match(/^\/ops\/(finance|engineering|growth|legal)\/?(?:\?([^#]+))?$/);
   if (baseMatch) {
     const domain = baseMatch[1];
     const query = String(baseMatch[2] || '').trim();

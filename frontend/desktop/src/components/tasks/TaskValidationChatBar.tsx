@@ -19,7 +19,7 @@ import {
 } from '@/lib/local-runtime/preferences';
 
 interface TaskValidationChatBarProps {
-  opsDomain?: 'finance' | 'engineering' | 'growth';
+  opsDomain?: 'finance' | 'engineering' | 'growth' | 'legal';
   viewMode: ViewMode;
   currentTask: Task | null;
   selectedTask: Task | null;

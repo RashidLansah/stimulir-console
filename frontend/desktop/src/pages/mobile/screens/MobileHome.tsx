@@ -18,8 +18,7 @@ import { TaskCardMini } from '@/components/tasks/TaskCardMini';
 import { leadsApi, signalsApi } from '@/lib/api/growth';
 import { resyncIntegrationViaCapability } from '@/lib/api/integrations';
 import type { PipelineStage } from '@/lib/types/growth';
-import { useBusinessAiAccess, type OpsWorkspace } from '@/lib/hooks/useBusinessAiAccess';
-import { Badge } from '@/components/ui/badge';
+import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
 import { isGovernModeEnabled } from '@/lib/govern-mode';
 
 interface IntegrationConnectionSummary {
@@ -50,7 +49,7 @@ export function MobileHome({ opsDomain }: { opsDomain: OpsDomain }) {
   const basePath = useMobileBasePath();
   const { activeProfile, profiles, setActiveProfile } = useBusiness();
   const { addToast } = useToast();
-  const { availableWorkspaceDomains, getFeature, getWorkspace } = useBusinessAiAccess();
+  const { getFeature } = useBusinessAiAccess();
   const governModeEnabled = isGovernModeEnabled(activeProfile);
 
   const [viewMode, setViewMode] = useState<MobileViewMode>(opsDomain === 'engineering' || opsDomain === 'growth' ? 'kanban' : 'swipe');
@@ -306,15 +305,6 @@ export function MobileHome({ opsDomain }: { opsDomain: OpsDomain }) {
   };
 
   const headerTitle = activeProfile?.name || 'Business';
-  const workspaceOptions = useMemo(
-    () =>
-      availableWorkspaceDomains.map((id) => ({
-        id,
-        label: id === 'engineering' ? 'Engineering' : id === 'growth' ? 'Growth' : 'Finance',
-        preview: Boolean(getWorkspace(id)?.is_preview),
-      })),
-    [availableWorkspaceDomains, getWorkspace]
-  );
   const quickValidationFeature = getFeature('quick_validation');
   const quickValidationEnabled = Boolean(quickValidationFeature?.accessible);
 
@@ -759,10 +749,10 @@ export function MobileHome({ opsDomain }: { opsDomain: OpsDomain }) {
             >
               <div className="flex items-center justify-between border-b border-border px-4 py-4">
                 <div className="flex items-center gap-2">
-                  <Building2 className="h-4 w-4 text-muted-foreground" />
+                    <Building2 className="h-4 w-4 text-muted-foreground" />
                   <div>
                     <div className="text-sm font-bold">Business</div>
-                    <div className="text-xs text-muted-foreground">Switch company and workspace</div>
+                    <div className="text-xs text-muted-foreground">Switch company profile</div>
                   </div>
                 </div>
                 <button
@@ -802,58 +792,6 @@ export function MobileHome({ opsDomain }: { opsDomain: OpsDomain }) {
                     </button>
                   );
                 })}
-
-                <div className="rounded-2xl border border-border bg-secondary/20 p-3">
-                  <div className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground">
-                    Ops workspace
-                  </div>
-                  <div
-                    className={cn(
-                      'mt-2 grid gap-2',
-                      workspaceOptions.length <= 1
-                        ? 'grid-cols-1'
-                        : workspaceOptions.length === 2
-                          ? 'grid-cols-2'
-                          : 'grid-cols-3'
-                    )}
-                  >
-                    {workspaceOptions.map(({ id, label, preview }) => {
-                      const active = opsDomain === id;
-                      const rootPrefix = basePath.startsWith('/mobile/') ? '/mobile' : '/ops';
-                      return (
-                        <button
-                          key={id}
-                          type="button"
-                          onClick={() => {
-                            setBusinessOpen(false);
-                            navigate(`${rootPrefix}/${id as OpsWorkspace}`);
-                          }}
-                          className={cn(
-                            'rounded-xl border px-2 py-2 text-xs font-bold transition-colors',
-                            active
-                              ? 'border-primary/25 bg-[hsl(var(--accent,28_30%_95%))] text-foreground'
-                              : 'border-border bg-card hover:bg-secondary/60 text-muted-foreground'
-                          )}
-                        >
-                          <span className="inline-flex items-center gap-1.5">
-                            <span>{label}</span>
-                            {preview ? (
-                              <Badge
-                                variant="secondary"
-                                className="border-border bg-secondary/50 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground"
-                              >
-                                Preview
-                              </Badge>
-                            ) : null}
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                  <div className="mt-2 text-[11px] text-muted-foreground">
-                    Workspace is part of the company switcher.
-                  </div>
-                </div>
               </div>
             </motion.div>
           </>

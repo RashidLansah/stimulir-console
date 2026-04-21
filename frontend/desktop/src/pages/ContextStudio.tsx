@@ -185,6 +185,26 @@ function isGrowthTaskForHeader(task: Task): boolean {
   return false;
 }
 
+function isLegalTaskForHeader(task: Task): boolean {
+  const extracted = (task.extractedData || {}) as Record<string, any>;
+  const rawDomain = (
+    extracted.ops_domain ??
+    extracted.operation_domain ??
+    extracted.domain ??
+    ''
+  )
+    .toString()
+    .toLowerCase()
+    .trim();
+  const tagSet = new Set((task.tags || []).map((tag) => String(tag).toLowerCase().trim()));
+  const taskType = String(task.type || '').toLowerCase().trim();
+
+  if (rawDomain === 'legal_ops' || rawDomain === 'legal') return true;
+  if (tagSet.has('legal_ops') || tagSet.has('legal')) return true;
+  if (taskType === 'companies_house_filing' || taskType.startsWith('legal_')) return true;
+  return false;
+}
+
 function matchesOpsDomainForHeader(task: Task, opsDomain: OnboardingOpsDomain): boolean {
   if (opsDomain === 'engineering') {
     return isEngineeringTaskForHeader(task);
@@ -192,7 +212,10 @@ function matchesOpsDomainForHeader(task: Task, opsDomain: OnboardingOpsDomain): 
   if (opsDomain === 'growth') {
     return isGrowthTaskForHeader(task);
   }
-  return !isEngineeringTaskForHeader(task) && !isGrowthTaskForHeader(task);
+  if (opsDomain === 'legal') {
+    return isLegalTaskForHeader(task);
+  }
+  return !isEngineeringTaskForHeader(task) && !isGrowthTaskForHeader(task) && !isLegalTaskForHeader(task);
 }
 
 function dedupeTasksByIdForHeader(tasks: Task[]): Task[] {
@@ -217,7 +240,7 @@ function mapRowsToScopedHeaderTasks(
 }
 
 interface ContextStudioProps {
-  opsDomain?: 'finance' | 'engineering' | 'growth';
+  opsDomain?: OnboardingOpsDomain;
   defaultThreadType?: 'task' | 'workspace' | 'setup';
 }
 
@@ -265,6 +288,8 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
       ? 'engineering_ops'
       : activeOpsDomain === 'growth'
         ? 'growth_ops'
+        : activeOpsDomain === 'legal'
+          ? 'legal_ops'
         : 'finance_ops';
   const sessionDomainTag = isSetupThread ? 'setup' : opsContextDomain;
   const toolsIntended = useMemo(() => getToolsIntendedForOpsDomain(activeOpsDomain), [activeOpsDomain]);
@@ -998,7 +1023,14 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
           onExit: hasActiveConversation ? handleExitStudio : undefined,
         }}
         chat={{
-          transport: activeOpsDomain === 'growth' ? 'growth' : activeOpsDomain === 'engineering' ? 'engineering' : 'finance',
+          transport:
+            activeOpsDomain === 'growth'
+              ? 'growth'
+              : activeOpsDomain === 'engineering'
+                ? 'engineering'
+                : activeOpsDomain === 'legal'
+                  ? 'legal'
+                  : 'finance',
           sessionId: sessionRef || undefined,
           onSessionCreated: (sessionId) => {
             const next = new URLSearchParams(searchParams);

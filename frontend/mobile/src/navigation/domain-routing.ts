@@ -4,12 +4,14 @@ export function normalizeOpsDomain(value: unknown): OpsDomain {
   const s = String(value || '').toLowerCase().trim();
   if (s === 'engineering') return 'engineering';
   if (s === 'growth') return 'growth';
+  if (s === 'legal') return 'legal';
   return 'finance';
 }
 
-export function toDomainTag(domain: OpsDomain): 'finance_ops' | 'engineering_ops' | 'growth_ops' {
+export function toDomainTag(domain: OpsDomain): 'finance_ops' | 'engineering_ops' | 'growth_ops' | 'legal_ops' {
   if (domain === 'engineering') return 'engineering_ops';
   if (domain === 'growth') return 'growth_ops';
+  if (domain === 'legal') return 'legal_ops';
   return 'finance_ops';
 }
 

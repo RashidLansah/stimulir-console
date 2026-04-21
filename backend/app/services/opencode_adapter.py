@@ -4,7 +4,7 @@ OpenCode Adapter for Analysis Worker
 Python wrapper for the OpenCode CLI that enables:
 - Running analysis prompts via subprocess
 - Streaming JSON output parsing
-- Model selection (default: HybrIE/Kimi K2 via Token Factory)
+- Model selection (default: HybrIE MiniMax M2.5 Fast via Token Factory)
 - Session management for multi-turn conversations
 - Dynamic config generation for HybrIE provider
 - Configurable execution modes (subprocess/docker) for cloud vs desktop
@@ -16,9 +16,9 @@ Execution Modes:
 
 Usage:
     # Cloud backend (default)
-    adapter = OpenCodeAdapter(model="hybrie-token-factory/moonshotai/Kimi-K2.5")
+    adapter = OpenCodeAdapter(model="hybrie-token-factory/MiniMaxAI/MiniMax-M2.5-fast")
     result = await adapter.run("Analyze this signal: ...")
-    
+
     # With Docker isolation
     adapter = OpenCodeAdapter(execution_mode="docker")
     result = await adapter.run("Analyze this signal: ...")
@@ -27,13 +27,11 @@ import asyncio
 import json
 import logging
 import os
-import resource
 import shutil
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
 from typing import Any, AsyncIterator, Dict, List, Literal, Optional
-from uuid import UUID
 
 from app.core.config import settings
 from app.services.opencode_config import (
@@ -61,16 +59,16 @@ class ExecutionMode(str, Enum):
 class ExecutionConfig:
     """Configuration for execution environment."""
     mode: ExecutionMode = ExecutionMode.SUBPROCESS
-    
+
     # Resource limits (subprocess mode)
     max_memory_mb: int = 512        # Max memory in MB
     max_cpu_time_seconds: int = 300  # Max CPU time
-    
+
     # Docker config (docker mode)
     docker_image: str = "node:22-slim"
     docker_network: str = "none"    # Network isolation
     docker_mount_config: bool = True  # Mount config dir
-    
+
     # Common
     working_dir: Optional[str] = None
 
@@ -99,21 +97,21 @@ class OpenCodeResult:
 class OpenCodeAdapter:
     """
     Adapter for OpenCode CLI.
-    
+
     Spawns opencode as a subprocess and parses JSON output.
     Supports both synchronous (wait for completion) and streaming modes.
-    
-    Supports HybrIE Token Factory for Kimi K2 model via dynamic config generation.
+
+    Supports HybrIE Token Factory model selection via dynamic config generation.
     Available providers: hybrie-token-factory, anthropic, openai, google, groq, opencode
-    
+
     Execution Modes:
     - subprocess: Direct execution with optional resource limits (default)
     - docker: Containerized execution for stronger isolation
     """
-    
+
     def __init__(
         self,
-        model: str = None,  # Default to HybrIE Kimi K2
+        model: str = None,  # Default to HybrIE MiniMax M2.5 Fast
         timeout: float = 120.0,
         working_dir: Optional[str] = None,
         use_hybrie: bool = True,
@@ -122,12 +120,12 @@ class OpenCodeAdapter:
     ):
         """
         Initialize OpenCode adapter.
-        
+
         Args:
-            model: Model to use in provider/model format. If None, uses HybrIE Kimi K2.
+            model: Model to use in provider/model format. If None, uses HybrIE MiniMax M2.5 Fast.
             timeout: Timeout in seconds for command execution
             working_dir: Working directory for opencode (defaults to temp dir)
-            use_hybrie: If True and model is None, use HybrIE Kimi K2 as default
+            use_hybrie: If True and model is None, use the default HybrIE text model
             execution_mode: "subprocess" (default) or "docker" for containerized execution
             execution_config: Optional ExecutionConfig for advanced settings
         """
@@ -139,33 +137,33 @@ class OpenCodeAdapter:
                 self.model = "anthropic/claude-sonnet-4-5"
         else:
             # If model looks like a HybrIE model, ensure proper format
-            if "kimi" in model.lower() or "hybrie" in model.lower():
+            if any(token in model.lower() for token in ("kimi", "hybrie", "minimax", "glm", "qwen", "deepseek")):
                 self.model = get_hybrie_model_id(model)
             else:
                 self.model = model
-        
+
         self.timeout = timeout
         self.working_dir = working_dir
-        
+
         # Execution configuration
         self.execution_mode = ExecutionMode(execution_mode)
         self.execution_config = execution_config or ExecutionConfig(mode=self.execution_mode)
-        
+
         # Find opencode path (for subprocess mode)
         if self.execution_mode == ExecutionMode.SUBPROCESS:
             self._opencode_path = self._find_opencode()
         else:
             self._opencode_path = "opencode"  # Will be resolved in container
-        
+
         logger.info(f"OpenCodeAdapter initialized: model={self.model}, mode={self.execution_mode.value}")
-        
+
     def _find_opencode(self) -> str:
         """Find opencode executable path."""
         # Check if opencode is in PATH
         opencode_path = shutil.which("opencode")
         if opencode_path:
             return opencode_path
-        
+
         # Check common locations
         common_paths = [
             os.path.expanduser("~/.nvm/versions/node/v22.14.0/bin/opencode"),
@@ -175,9 +173,9 @@ class OpenCodeAdapter:
         for path in common_paths:
             if os.path.exists(path):
                 return path
-        
+
         raise RuntimeError("OpenCode CLI not found. Install with: npm install -g opencode")
-    
+
     async def run(
         self,
         message: str,
@@ -187,13 +185,13 @@ class OpenCodeAdapter:
     ) -> OpenCodeResult:
         """
         Run OpenCode with a message and return the result.
-        
+
         Args:
             message: The prompt/message to send
             session_id: Optional session ID to continue
             files: Optional list of file paths to attach
             agent: Optional agent name to use
-            
+
         Returns:
             OpenCodeResult with output and metadata
         """
@@ -201,7 +199,7 @@ class OpenCodeAdapter:
             return await self._run_docker(message, session_id, files, agent)
         else:
             return await self._run_subprocess(message, session_id, files, agent)
-    
+
     async def _run_subprocess(
         self,
         message: str,
@@ -213,7 +211,7 @@ class OpenCodeAdapter:
         start_time = datetime.utcnow()
         events: List[OpenCodeEvent] = []
         output_lines: List[str] = []
-        
+
         # Build command
         cmd = [
             self._opencode_path,
@@ -222,26 +220,26 @@ class OpenCodeAdapter:
             "--model", self.model,
             "--format", "json",
         ]
-        
+
         if session_id:
             cmd.extend(["--session", session_id])
-        
+
         if files:
             for f in files:
                 cmd.extend(["--file", f])
-        
+
         if agent:
             cmd.extend(["--agent", agent])
-        
+
         logger.info(f"Running OpenCode (subprocess): {' '.join(cmd[:5])}...")
-        
+
         try:
             # Build environment with API keys and dynamic config
             # This generates opencode.json with HybrIE provider configured
             subprocess_env = ensure_opencode_config()
-            
+
             logger.debug(f"OpenCode env configured with OPENCODE_CONFIG={subprocess_env.get('OPENCODE_CONFIG')}")
-            
+
             # Create subprocess
             process = await asyncio.create_subprocess_exec(
                 *cmd,
@@ -250,7 +248,7 @@ class OpenCodeAdapter:
                 cwd=self.working_dir,
                 env=subprocess_env,
             )
-            
+
             # Read output with timeout
             try:
                 stdout, stderr = await asyncio.wait_for(
@@ -266,17 +264,17 @@ class OpenCodeAdapter:
                     events=events,
                     error=f"OpenCode timed out after {self.timeout}s",
                 )
-            
+
             # Parse JSON events from stdout
             stdout_text = stdout.decode("utf-8", errors="replace")
             session_id_found = None
             model_used = None
             tokens_used = None
-            
+
             for line in stdout_text.strip().split("\n"):
                 if not line.strip():
                     continue
-                
+
                 try:
                     event_data = json.loads(line)
                     event = OpenCodeEvent(
@@ -285,7 +283,7 @@ class OpenCodeAdapter:
                         timestamp=datetime.utcnow(),
                     )
                     events.append(event)
-                    
+
                     # Extract useful info from events
                     # OpenCode uses different event formats in different versions
                     if event.type == "session.start":
@@ -319,11 +317,11 @@ class OpenCodeAdapter:
                         usage = event_data.get("usage", {})
                         tokens_used = usage.get("input", 0) + usage.get("output", 0)
                         model_used = event_data.get("model")
-                        
+
                 except json.JSONDecodeError:
                     # Not JSON, might be plain text output
                     output_lines.append(line)
-            
+
             # Check for errors
             if process.returncode != 0:
                 stderr_text = stderr.decode("utf-8", errors="replace")
@@ -334,10 +332,10 @@ class OpenCodeAdapter:
                     error=stderr_text or f"OpenCode exited with code {process.returncode}",
                     session_id=session_id_found,
                 )
-            
+
             # Calculate duration
             duration_ms = int((datetime.utcnow() - start_time).total_seconds() * 1000)
-            
+
             return OpenCodeResult(
                 success=True,
                 output="\n".join(output_lines),
@@ -347,7 +345,7 @@ class OpenCodeAdapter:
                 duration_ms=duration_ms,
                 session_id=session_id_found,
             )
-            
+
         except Exception as e:
             logger.exception(f"OpenCode execution failed: {e}")
             return OpenCodeResult(
@@ -356,7 +354,7 @@ class OpenCodeAdapter:
                 events=events,
                 error=str(e),
             )
-    
+
     async def _run_docker(
         self,
         message: str,
@@ -366,7 +364,7 @@ class OpenCodeAdapter:
     ) -> OpenCodeResult:
         """
         Run OpenCode in a Docker container for isolation.
-        
+
         This mode provides:
         - Process isolation from host system
         - Network isolation (optional)
@@ -376,11 +374,11 @@ class OpenCodeAdapter:
         start_time = datetime.utcnow()
         events: List[OpenCodeEvent] = []
         output_lines: List[str] = []
-        
+
         # Ensure config is generated
-        subprocess_env = ensure_opencode_config()
+        ensure_opencode_config()
         config_dir = str(get_config_dir())
-        
+
         # Build Docker command
         docker_cmd = [
             "docker", "run",
@@ -388,19 +386,19 @@ class OpenCodeAdapter:
             "-i",                           # Interactive (for stdin)
             f"--network={self.execution_config.docker_network}",  # Network isolation
             f"--memory={self.execution_config.max_memory_mb}m",   # Memory limit
-            f"--cpus=1",                    # CPU limit
+            "--cpus=1",                     # CPU limit
         ]
-        
+
         # Mount config directory if enabled
         if self.execution_config.docker_mount_config:
             docker_cmd.extend(["-v", f"{config_dir}:/root/.config/opencode:ro"])
-        
+
         # Pass environment variables
         if settings.HYBRIE_API_KEY:
             docker_cmd.extend(["-e", f"HYBRIE_API_KEY={settings.HYBRIE_API_KEY}"])
         docker_cmd.extend(["-e", "NO_COLOR=1"])
         docker_cmd.extend(["-e", "OPENCODE_CONFIG=/root/.config/opencode/opencode.json"])
-        
+
         # Add image and command
         docker_cmd.extend([
             self.execution_config.docker_image,
@@ -408,15 +406,15 @@ class OpenCodeAdapter:
             "--model", self.model,
             "--format", "json",
         ])
-        
+
         if session_id:
             docker_cmd.extend(["--session", session_id])
-        
+
         if agent:
             docker_cmd.extend(["--agent", agent])
-        
+
         logger.info(f"Running OpenCode (docker): {self.execution_config.docker_image}")
-        
+
         try:
             # Create subprocess for Docker
             process = await asyncio.create_subprocess_exec(
@@ -424,7 +422,7 @@ class OpenCodeAdapter:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
-            
+
             # Read output with timeout
             try:
                 stdout, stderr = await asyncio.wait_for(
@@ -441,17 +439,17 @@ class OpenCodeAdapter:
                     events=events,
                     error=f"Docker execution timed out after {self.timeout}s",
                 )
-            
+
             # Parse output (same as subprocess mode)
             stdout_text = stdout.decode("utf-8", errors="replace")
             session_id_found = None
             model_used = None
             tokens_used = None
-            
+
             for line in stdout_text.strip().split("\n"):
                 if not line.strip():
                     continue
-                
+
                 try:
                     event_data = json.loads(line)
                     event = OpenCodeEvent(
@@ -460,7 +458,7 @@ class OpenCodeAdapter:
                         timestamp=datetime.utcnow(),
                     )
                     events.append(event)
-                    
+
                     # Extract useful info (same parsing logic)
                     if event.type in ("session.start", "step_start"):
                         session_id_found = event_data.get("sessionID") or event_data.get("properties", {}).get("sessionID")
@@ -472,10 +470,10 @@ class OpenCodeAdapter:
                         tokens = event_data.get("part", {}).get("tokens", {})
                         if tokens:
                             tokens_used = tokens.get("input", 0) + tokens.get("output", 0)
-                            
+
                 except json.JSONDecodeError:
                     output_lines.append(line)
-            
+
             # Check for errors
             if process.returncode != 0:
                 stderr_text = stderr.decode("utf-8", errors="replace")
@@ -486,10 +484,10 @@ class OpenCodeAdapter:
                     error=stderr_text or f"Docker execution failed with code {process.returncode}",
                     session_id=session_id_found,
                 )
-            
+
             # Calculate duration
             duration_ms = int((datetime.utcnow() - start_time).total_seconds() * 1000)
-            
+
             return OpenCodeResult(
                 success=True,
                 output="\n".join(output_lines),
@@ -499,7 +497,7 @@ class OpenCodeAdapter:
                 duration_ms=duration_ms,
                 session_id=session_id_found,
             )
-            
+
         except Exception as e:
             logger.exception(f"Docker OpenCode execution failed: {e}")
             return OpenCodeResult(
@@ -508,7 +506,7 @@ class OpenCodeAdapter:
                 events=events,
                 error=str(e),
             )
-    
+
     async def run_stream(
         self,
         message: str,
@@ -516,7 +514,7 @@ class OpenCodeAdapter:
     ) -> AsyncIterator[OpenCodeEvent]:
         """
         Run OpenCode and stream events as they arrive.
-        
+
         Yields OpenCodeEvent objects as they're received.
         """
         cmd = [
@@ -526,13 +524,13 @@ class OpenCodeAdapter:
             "--model", self.model,
             "--format", "json",
         ]
-        
+
         if session_id:
             cmd.extend(["--session", session_id])
-        
+
         # Build environment with API keys and dynamic config
         subprocess_env = ensure_opencode_config()
-        
+
         process = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
@@ -540,13 +538,13 @@ class OpenCodeAdapter:
             cwd=self.working_dir,
             env=subprocess_env,
         )
-        
+
         try:
             async for line in process.stdout:
                 line_text = line.decode("utf-8", errors="replace").strip()
                 if not line_text:
                     continue
-                
+
                 try:
                     event_data = json.loads(line_text)
                     yield OpenCodeEvent(
@@ -565,11 +563,11 @@ class OpenCodeAdapter:
             if process.returncode is None:
                 process.kill()
                 await process.wait()
-    
+
     def parse_json_output(self, output: str) -> Optional[Dict[str, Any]]:
         """
         Extract JSON from OpenCode output.
-        
+
         Handles cases where JSON is embedded in markdown code blocks.
         """
         # Try direct JSON parse
@@ -577,10 +575,10 @@ class OpenCodeAdapter:
             return json.loads(output)
         except json.JSONDecodeError:
             pass
-        
+
         # Try to find JSON in markdown code block
         import re
-        
+
         # Match ```json ... ``` or ``` ... ```
         json_match = re.search(r'```(?:json)?\s*([\s\S]*?)\s*```', output)
         if json_match:
@@ -588,7 +586,7 @@ class OpenCodeAdapter:
                 return json.loads(json_match.group(1))
             except json.JSONDecodeError:
                 pass
-        
+
         # Try to find raw JSON object or array
         json_match = re.search(r'(\{[\s\S]*\}|\[[\s\S]*\])', output)
         if json_match:
@@ -596,7 +594,7 @@ class OpenCodeAdapter:
                 return json.loads(json_match.group(1))
             except json.JSONDecodeError:
                 pass
-        
+
         return None
 
 
@@ -611,14 +609,14 @@ def get_opencode_adapter(
 ) -> OpenCodeAdapter:
     """
     Get or create OpenCode adapter instance.
-    
+
     Args:
-        model: Model to use. If None, uses HybrIE Kimi K2 (if available) or Claude.
+        model: Model to use. If None, uses the default HybrIE text model (if available) or Claude.
         use_hybrie: Whether to prefer HybrIE as default provider.
         execution_mode: "subprocess" or "docker". If None, uses OPENCODE_EXECUTION_MODE from settings.
     """
     global _adapter_instance
-    
+
     # Determine effective model
     if model is None and use_hybrie and settings.HYBRIE_API_KEY:
         effective_model = get_hybrie_model_id(DEFAULT_HYBRIE_MODEL)
@@ -626,10 +624,10 @@ def get_opencode_adapter(
         effective_model = "anthropic/claude-sonnet-4-5"
     else:
         effective_model = model
-    
+
     # Determine execution mode from settings if not specified
     effective_mode = execution_mode or settings.OPENCODE_EXECUTION_MODE
-    
+
     # Build execution config for docker mode
     exec_config = None
     if effective_mode == "docker":
@@ -637,17 +635,17 @@ def get_opencode_adapter(
             mode=ExecutionMode.DOCKER,
             docker_image=settings.OPENCODE_DOCKER_IMAGE,
         )
-    
+
     # Check if we need a new instance (model or execution mode changed)
     needs_new = (
-        _adapter_instance is None or 
+        _adapter_instance is None or
         _adapter_instance.model != effective_model or
         _adapter_instance.execution_mode.value != effective_mode
     )
-    
+
     if needs_new:
         _adapter_instance = OpenCodeAdapter(
-            model=effective_model, 
+            model=effective_model,
             use_hybrie=use_hybrie,
             execution_mode=effective_mode,
             execution_config=exec_config,
@@ -663,18 +661,18 @@ async def analyze_with_opencode(
 ) -> Dict[str, Any]:
     """
     Convenience function to run analysis with OpenCode.
-    
+
     Args:
         prompt: The analysis prompt
         context: Optional context dict to include in prompt
-        model: Model to use. If None, uses HybrIE Kimi K2 (if available) or Claude.
+        model: Model to use. If None, uses the default HybrIE text model (if available) or Claude.
         use_hybrie: Whether to prefer HybrIE as default provider.
-        
+
     Returns:
         Dict with analysis result or error
     """
     adapter = get_opencode_adapter(model, use_hybrie=use_hybrie)
-    
+
     # Build full prompt with context
     full_prompt = prompt
     if context:
@@ -686,18 +684,18 @@ async def analyze_with_opencode(
 {prompt}
 
 Return your analysis as valid JSON."""
-    
+
     result = await adapter.run(full_prompt)
-    
+
     if not result.success:
         return {
             "success": False,
             "error": result.error,
         }
-    
+
     # Try to parse JSON from output
     parsed = adapter.parse_json_output(result.output)
-    
+
     return {
         "success": True,
         "result": parsed or result.output,

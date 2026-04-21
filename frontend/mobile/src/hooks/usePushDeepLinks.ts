@@ -57,7 +57,7 @@ function deepLinkFromMobilePath(path: string, search: string): string | null {
   if (parts[0] !== 'mobile') return null;
 
   const domain = parts[1];
-  if (domain !== 'finance' && domain !== 'engineering' && domain !== 'growth') return null;
+  if (domain !== 'finance' && domain !== 'engineering' && domain !== 'growth' && domain !== 'legal') return null;
 
   const section = parts[2] || '';
   if (!section) return `stimulir://ops/${domain}${search}`;

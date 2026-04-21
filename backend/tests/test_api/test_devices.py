@@ -28,6 +28,9 @@ class _Result:
     def scalars(self):
         return _Scalars(self._items)
 
+    def all(self):
+        return self._items
+
 
 class _ScalarOneResult:
     def __init__(self, item):
@@ -88,6 +91,7 @@ def test_list_hybrie_peers_accepts_dict_auth_user_and_serializes_peer():
             "status": "online",
             "capabilities": {
                 "hasGpu": True,
+                "hasAdapterRuntime": True,
                 "hasD2lBridge": True,
                 "hasEmbeddedLlm": False,
                 "hasConditioning": False,
@@ -199,30 +203,243 @@ def test_register_device_deactivates_superseded_desktop_peer_for_same_hostname()
 
     fake_db.execute = AsyncMock(
         side_effect=[
+            _Result([]),
             _ScalarOneResult(current_device),
             _Result([stale_device]),
+            _ScalarOneResult(None),
         ]
     )
 
-    app = _build_app(fake_db, user_id)
-    with TestClient(app) as client:
-        response = client.post(
-            "/api/v1/devices/register",
-            json={
-                "peer_id": "peer-desktop-current",
-                "endpoint_id": "peer-desktop-current",
-                "hostname": "Tosin",
-                "role": "desktop",
-                "has_gpu": True,
-                "has_d2l_bridge": True,
-                "has_embedded_llm": False,
-                "total_memory_gb": 64,
-            },
-        )
+    original_forward = devices._forward_peer_to_hybrie
+    devices._forward_peer_to_hybrie = AsyncMock()
+    try:
+        app = _build_app(fake_db, user_id)
+        with TestClient(app) as client:
+            response = client.post(
+                "/api/v1/devices/register",
+                json={
+                    "peer_id": "peer-desktop-current",
+                    "endpoint_id": "peer-desktop-current",
+                    "hostname": "Tosin",
+                    "role": "desktop",
+                    "has_gpu": True,
+                    "has_d2l_bridge": True,
+                    "has_embedded_llm": False,
+                    "total_memory_gb": 64,
+                },
+            )
+    finally:
+        devices._forward_peer_to_hybrie = original_forward
 
     assert response.status_code == 200
     assert stale_device.active is False
     assert current_device.active is True
+    fake_db.commit.assert_awaited()
+    fake_db.refresh.assert_awaited_with(current_device)
+
+
+def test_register_device_uses_workspace_header_scope_for_existing_device():
+    user_id = str(uuid4())
+    profile_id = uuid4()
+    fake_db = AsyncMock()
+
+    current_device = Device(
+        user_id=user_id,
+        peer_id="peer-desktop-current",
+        hostname="Tosin",
+        role=DeviceRole.DESKTOP.value,
+        endpoint_id="peer-desktop-current",
+        active=True,
+        has_gpu=True,
+        has_d2l_bridge=True,
+        has_embedded_llm=False,
+        total_memory_gb=64,
+    )
+    current_device.id = uuid4()
+    current_device.registered_at = datetime.now(timezone.utc) - timedelta(minutes=5)
+    current_device.last_seen_at = datetime.now(timezone.utc) - timedelta(seconds=10)
+    current_device.business_profile_id = None
+
+    fake_db.execute = AsyncMock(
+        side_effect=[
+            _ScalarOneResult(current_device),
+            _Result([]),
+            _ScalarOneResult(None),
+        ]
+    )
+
+    original_scope = devices.resolve_authorized_business_scope
+    original_forward = devices._forward_peer_to_hybrie
+    devices.resolve_authorized_business_scope = AsyncMock(
+        return_value=SimpleNamespace(business_profile_id=profile_id)
+    )
+    devices._forward_peer_to_hybrie = AsyncMock()
+    try:
+        app = _build_app(fake_db, user_id)
+        with TestClient(app) as client:
+            response = client.post(
+                "/api/v1/devices/register",
+                headers={"X-Business-Profile-Id": str(profile_id)},
+                json={
+                    "peer_id": "peer-desktop-current",
+                    "endpoint_id": "peer-desktop-current",
+                    "hostname": "Tosin",
+                    "role": "desktop",
+                    "has_gpu": True,
+                    "has_d2l_bridge": True,
+                    "has_embedded_llm": False,
+                    "total_memory_gb": 64,
+                },
+            )
+    finally:
+        devices.resolve_authorized_business_scope = original_scope
+        devices._forward_peer_to_hybrie = original_forward
+
+    assert response.status_code == 200
+    assert current_device.business_profile_id == profile_id
+    fake_db.commit.assert_awaited()
+    fake_db.refresh.assert_awaited_with(current_device)
+
+
+def test_register_device_accepts_new_adapter_runtime_field_and_returns_compat_shape():
+    user_id = str(uuid4())
+    fake_db = AsyncMock()
+
+    existing = Device(
+        user_id=user_id,
+        peer_id="peer-desktop-current",
+        hostname="Tosin",
+        role=DeviceRole.DESKTOP.value,
+        endpoint_id="peer-desktop-current",
+        active=True,
+        has_gpu=True,
+        has_adapter_runtime=False,
+        has_embedded_llm=False,
+        total_memory_gb=64,
+    )
+    existing.id = uuid4()
+    existing.registered_at = datetime.now(timezone.utc) - timedelta(minutes=5)
+    existing.last_seen_at = datetime.now(timezone.utc) - timedelta(seconds=10)
+
+    fake_db.execute = AsyncMock(
+        side_effect=[
+            _Result([]),
+            _ScalarOneResult(existing),
+            _Result([]),
+            _ScalarOneResult(None),
+        ]
+    )
+
+    original_scope = devices.resolve_authorized_business_scope
+    original_forward = devices._forward_peer_to_hybrie
+    devices.resolve_authorized_business_scope = AsyncMock(return_value=None)
+    devices._forward_peer_to_hybrie = AsyncMock()
+    try:
+        app = _build_app(fake_db, user_id)
+        with TestClient(app) as client:
+            response = client.post(
+                "/api/v1/devices/register",
+                json={
+                    "peer_id": "peer-desktop-current",
+                    "endpoint_id": "peer-desktop-current",
+                    "hostname": "Tosin",
+                    "role": "desktop",
+                    "has_gpu": True,
+                    "has_adapter_runtime": True,
+                    "has_embedded_llm": False,
+                    "total_memory_gb": 64,
+                },
+            )
+    finally:
+        devices.resolve_authorized_business_scope = original_scope
+        devices._forward_peer_to_hybrie = original_forward
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["has_adapter_runtime"] is True
+    assert payload["has_d2l_bridge"] is True
+    assert existing.has_adapter_runtime is True
+
+
+def test_register_device_infers_workspace_from_superseded_desktop_peer_when_scope_missing():
+    user_id = str(uuid4())
+    profile_id = uuid4()
+    fake_db = AsyncMock()
+
+    current_device = Device(
+        user_id=user_id,
+        peer_id="peer-desktop-current",
+        hostname="Tosin",
+        role=DeviceRole.DESKTOP.value,
+        endpoint_id="peer-desktop-current",
+        active=True,
+        has_gpu=True,
+        has_d2l_bridge=True,
+        has_embedded_llm=False,
+        total_memory_gb=64,
+    )
+    current_device.id = uuid4()
+    current_device.registered_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+    current_device.last_seen_at = datetime.now(timezone.utc) - timedelta(seconds=10)
+    current_device.business_profile_id = None
+
+    superseded_device = Device(
+        user_id=user_id,
+        business_profile_id=profile_id,
+        peer_id="peer-desktop-old",
+        hostname="Tosin",
+        role=DeviceRole.DESKTOP.value,
+        endpoint_id="peer-desktop-old",
+        active=False,
+        has_gpu=True,
+        has_d2l_bridge=True,
+        has_embedded_llm=False,
+        total_memory_gb=64,
+    )
+    superseded_device.id = uuid4()
+    superseded_device.registered_at = datetime.now(timezone.utc) - timedelta(hours=1)
+    superseded_device.last_seen_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+
+    superseded_admission = SimpleNamespace(
+        business_profile_id=profile_id,
+        status='admitted',
+    )
+
+    fake_db.execute = AsyncMock(
+        side_effect=[
+            _Result([(superseded_device, superseded_admission)]),
+            _ScalarOneResult(current_device),
+            _Result([]),
+            _ScalarOneResult(None),
+        ]
+    )
+
+    original_scope = devices.resolve_authorized_business_scope
+    original_forward = devices._forward_peer_to_hybrie
+    devices.resolve_authorized_business_scope = AsyncMock(return_value=None)
+    devices._forward_peer_to_hybrie = AsyncMock()
+    try:
+        app = _build_app(fake_db, user_id)
+        with TestClient(app) as client:
+            response = client.post(
+                "/api/v1/devices/register",
+                json={
+                    "peer_id": "peer-desktop-current",
+                    "endpoint_id": "peer-desktop-current",
+                    "hostname": "Tosin",
+                    "role": "desktop",
+                    "has_gpu": True,
+                    "has_d2l_bridge": True,
+                    "has_embedded_llm": False,
+                    "total_memory_gb": 64,
+                },
+            )
+    finally:
+        devices.resolve_authorized_business_scope = original_scope
+        devices._forward_peer_to_hybrie = original_forward
+
+    assert response.status_code == 200
+    assert current_device.business_profile_id == profile_id
     fake_db.commit.assert_awaited()
     fake_db.refresh.assert_awaited_with(current_device)
 

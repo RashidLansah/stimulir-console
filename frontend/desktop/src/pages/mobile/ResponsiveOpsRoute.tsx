@@ -47,38 +47,38 @@ type RouteRoot = 'ops' | 'mobile';
 type ShellMode = 'responsive' | 'mobile';
 
 function extractDomainFromPath(pathname: string): OpsDomain | null {
-  const match = pathname.match(/^\/(?:ops|mobile)\/(finance|engineering|growth)(?:\/|$)/);
+  const match = pathname.match(/^\/(?:ops|mobile)\/(finance|engineering|growth|legal)(?:\/|$)/);
   const domain = match?.[1];
-  if (domain === 'finance' || domain === 'engineering' || domain === 'growth') {
+  if (domain === 'finance' || domain === 'engineering' || domain === 'growth' || domain === 'legal') {
     return domain;
   }
   return null;
 }
 
 function replaceDomainInPath(pathname: string, domain: OpsDomain, fallbackRoot: RouteRoot): string {
-  if (/^\/(?:ops|mobile)\/(finance|engineering|growth)(?:\/|$)/.test(pathname)) {
-    return pathname.replace(/^\/(ops|mobile)\/(finance|engineering|growth)/, (_full, root) => `/${root}/${domain}`);
+  if (/^\/(?:ops|mobile)\/(finance|engineering|growth|legal)(?:\/|$)/.test(pathname)) {
+    return pathname.replace(/^\/(ops|mobile)\/(finance|engineering|growth|legal)/, (_full, root) => `/${root}/${domain}`);
   }
   return `/${fallbackRoot}/${domain}`;
 }
 
 function mapDesktopChatPathToMobilePath(pathname: string, domain: OpsDomain, routeRoot: RouteRoot): string | null {
-  const mobileBaseMatch = pathname.match(/^\/ops\/(finance|engineering|growth)\/?$/);
+  const mobileBaseMatch = pathname.match(/^\/ops\/(finance|engineering|growth|legal)\/?$/);
   if (mobileBaseMatch) {
     return `/${routeRoot}/${domain}/inbox/new`;
   }
 
-  const governMatch = pathname.match(/^\/ops\/(finance|engineering|growth)\/govern(?:\/[^/?#]+)?$/);
+  const governMatch = pathname.match(/^\/ops\/(finance|engineering|growth|legal)\/govern(?:\/[^/?#]+)?$/);
   if (governMatch) {
     return `/${routeRoot}/${domain}/govern`;
   }
 
-  const chatMatch = pathname.match(/^\/ops\/(finance|engineering|growth)\/chat(?:\/)?$/);
+  const chatMatch = pathname.match(/^\/ops\/(finance|engineering|growth|legal)\/chat(?:\/)?$/);
   if (chatMatch) {
     return `/${routeRoot}/${domain}/inbox/new`;
   }
 
-  const contextMatch = pathname.match(/^\/ops\/(finance|engineering|growth)\/context\/([^/?#]+)(?:\/)?$/);
+  const contextMatch = pathname.match(/^\/ops\/(finance|engineering|growth|legal)\/context\/([^/?#]+)(?:\/)?$/);
   if (contextMatch) {
     return `/${routeRoot}/${domain}/task/${contextMatch[2]}`;
   }

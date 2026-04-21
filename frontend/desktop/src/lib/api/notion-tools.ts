@@ -1,6 +1,6 @@
 import apiClient from './client';
 
-export type OpsDomainTag = 'finance_ops' | 'growth_ops' | 'engineering_ops';
+export type OpsDomainTag = 'finance_ops' | 'growth_ops' | 'engineering_ops' | 'legal_ops';
 export type NotionObject = 'page' | 'database';
 
 export interface NotionTarget {

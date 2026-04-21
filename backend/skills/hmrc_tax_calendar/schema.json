@@ -1,0 +1,32 @@
+{
+  "id": "hmrc_tax_calendar",
+  "name": "HMRC Tax Calendar",
+  "domain": "finance_ops",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "tax calendar",
+    "HMRC deadlines",
+    "upcoming HMRC deadlines",
+    "what filings are due",
+    "filings due this month",
+    "annual compliance calendar",
+    "VAT return due",
+    "when is my VAT return due",
+    "corporation tax deadline",
+    "CT deadline",
+    "P11D due date",
+    "PAYE due",
+    "when do I pay PAYE",
+    "Self Assessment deadline",
+    "CIS300 deadline",
+    "pension declaration of compliance",
+    "what's coming up",
+    "anything due soon",
+    "am I late for anything",
+    "set up tax reminders"
+  ],
+  "output_format": "prose",
+  "requires_data": ["business_profile", "month_key"],
+  "inline": false,
+  "include_references": true
+}

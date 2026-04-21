@@ -62,7 +62,7 @@ def test_session_summary_endpoint_uses_llm_output_when_available(finance_chat_cl
                 '{"title":"Completed Tasks Review",'
                 '"summary":"Reviewed completed tasks and highlighted follow-up checks."}'
             ),
-            "model": "moonshotai/Kimi-K2.5",
+            "model": "MiniMaxAI/MiniMax-M2.5-fast",
         }
     )
 
@@ -81,4 +81,4 @@ def test_session_summary_endpoint_uses_llm_output_when_available(finance_chat_cl
     assert data["success"] is True
     assert data["title"] == "Completed Tasks Review"
     assert len(data["summary"]) <= 180
-    assert data["model"] == "moonshotai/Kimi-K2.5"
+    assert data["model"] == "MiniMaxAI/MiniMax-M2.5-fast"

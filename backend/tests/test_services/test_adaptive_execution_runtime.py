@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from unittest.mock import Mock
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
@@ -15,6 +16,7 @@ from app.services.adapter_control_plane import (
     PEER_RUNTIME_MODE,
     SCOPE_BUSINESS_PATTERN,
 )
+from app.services.adapter_runtime_sync import AdapterRuntimeSyncError
 from app.services.workspace_peer_scheduler import WorkspacePeerExecutionPlan
 
 
@@ -61,6 +63,27 @@ async def test_d2l_only_fails_closed_when_no_active_adapter_policy(monkeypatch):
     assert request.runtime_mode == LOCAL_RUNTIME_MODE
 
 
+def test_resolve_platform_model_mode_defaults_to_d2l_chain_for_adaptive_selection():
+    selection = AdapterSelectionResult(
+        selected=True,
+        failure_code=None,
+        failure_detail=None,
+        business_profile_id=uuid4(),
+        scope_type=SCOPE_BUSINESS_PATTERN,
+        scope_key="scope-1",
+        base_model_id="Qwen/Qwen3-4B-Instruct-2507",
+        policy_id=uuid4(),
+        manifest_id=uuid4(),
+        adapter_id="adapter-test",
+        artifact_uri="hf://mount/adapters/test/1/adapter_model.safetensors",
+        artifact_hash="sha256:deadbeef",
+        runtime_mode=LOCAL_RUNTIME_MODE,
+        runtime_context={},
+    )
+
+    assert runtime.resolve_platform_model_mode({}, selection) == runtime.PLATFORM_MODEL_MODE_D2L_CHAIN
+
+
 @pytest.mark.asyncio
 async def test_adaptive_selection_prefers_admitted_workspace_peer(monkeypatch):
     business_profile_id = uuid4()
@@ -88,6 +111,8 @@ async def test_adaptive_selection_prefers_admitted_workspace_peer(monkeypatch):
         runtime_context={},
     )
     monkeypatch.setattr(runtime, "select_adapter", AsyncMock(return_value=selected))
+    ensure_registered_mock = AsyncMock(return_value=object())
+    monkeypatch.setattr(runtime, "ensure_selection_adapter_registered", ensure_registered_mock)
     monkeypatch.setattr(
         runtime,
         "select_workspace_peer_execution_plan",
@@ -98,7 +123,7 @@ async def test_adaptive_selection_prefers_admitted_workspace_peer(monkeypatch):
                 hostname="Remote GPU",
                 compute_profile="hybrid_compute",
                 workload="adaptive",
-                execution_mode="cloud",
+                execution_mode="local",
                 runtime_mode=PEER_RUNTIME_MODE,
                 allow_adapter_mount_access=True,
                 allow_reciprocal_compute=False,
@@ -120,6 +145,7 @@ async def test_adaptive_selection_prefers_admitted_workspace_peer(monkeypatch):
     assert result is not None
     assert result.runtime_mode == PEER_RUNTIME_MODE
     assert result.runtime_context["peer_execution"]["peer_id"] == "peer-remote-1"
+    ensure_registered_mock.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -152,6 +178,7 @@ async def test_maybe_select_adaptive_execution_uses_inferred_skill_from_context(
     )
     select_adapter_mock = AsyncMock(return_value=selected)
     monkeypatch.setattr(runtime, "select_adapter", select_adapter_mock)
+    monkeypatch.setattr(runtime, "ensure_selection_adapter_registered", AsyncMock(return_value=object()))
     monkeypatch.setattr(runtime, "select_workspace_peer_execution_plan", AsyncMock(return_value=None))
 
     result = await runtime.maybe_select_adaptive_execution(
@@ -174,7 +201,7 @@ async def test_maybe_select_adaptive_execution_uses_inferred_skill_from_context(
     assert request.scope_key == "finance_task_status@1.4.0"
 
 
-def test_merge_adaptive_execution_context_uses_cloud_mode_for_peer_runtime():
+def test_merge_adaptive_execution_context_uses_local_mode_for_peer_runtime():
     business_profile_id = uuid4()
     selection = AdapterSelectionResult(
         selected=True,
@@ -198,6 +225,112 @@ def test_merge_adaptive_execution_context_uses_cloud_mode_for_peer_runtime():
         selection,
     )
 
-    assert merged["execution_mode"] == "cloud"
+    assert merged["execution_mode"] == "local"
     assert merged["preferred_peer_id"] == "peer-remote-1"
     assert merged["_adaptive_execution"]["preferred_peer_id"] == "peer-remote-1"
+
+
+def test_adaptive_inference_overrides_keep_local_metadata_for_d2l_chain():
+    business_profile_id = uuid4()
+    selection = AdapterSelectionResult(
+        selected=True,
+        failure_code=None,
+        failure_detail=None,
+        business_profile_id=business_profile_id,
+        scope_type=SCOPE_BUSINESS_PATTERN,
+        scope_key=str(business_profile_id),
+        base_model_id="Qwen/Qwen3-4B-Instruct-2507",
+        policy_id=uuid4(),
+        manifest_id=uuid4(),
+        adapter_id="adapter-test-4",
+        artifact_uri="hf://mount/adapters/test/4/adapter_model.safetensors",
+        artifact_hash="sha256:deadbeef",
+        runtime_mode=PEER_RUNTIME_MODE,
+        runtime_context={"peer_execution": {"peer_id": "peer-remote-1", "execution_mode": "local"}},
+    )
+    context = runtime.merge_adaptive_execution_context(
+        {"platform_model_mode": runtime.PLATFORM_MODEL_MODE_D2L_CHAIN},
+        selection,
+    )
+
+    overrides = runtime.adaptive_inference_overrides(context, selection)
+
+    assert overrides["metadata"]["execution_mode"] == "local"
+    assert overrides["metadata"]["preferred_peer_id"] == "peer-remote-1"
+    assert "model" not in overrides
+
+
+def test_adaptive_inference_overrides_only_pin_model_for_d2l_only():
+    business_profile_id = uuid4()
+    selection = AdapterSelectionResult(
+        selected=True,
+        failure_code=None,
+        failure_detail=None,
+        business_profile_id=business_profile_id,
+        scope_type=SCOPE_BUSINESS_PATTERN,
+        scope_key=str(business_profile_id),
+        base_model_id="Qwen/Qwen3-4B-Instruct-2507",
+        policy_id=uuid4(),
+        manifest_id=uuid4(),
+        adapter_id="adapter-test-5",
+        artifact_uri="hf://mount/adapters/test/5/adapter_model.safetensors",
+        artifact_hash="sha256:deadbeef",
+        runtime_mode=LOCAL_RUNTIME_MODE,
+        runtime_context={},
+    )
+    context = runtime.merge_adaptive_execution_context(
+        {"platform_model_mode": runtime.PLATFORM_MODEL_MODE_D2L_ONLY},
+        selection,
+    )
+
+    overrides = runtime.adaptive_inference_overrides(context, selection)
+
+    assert overrides["metadata"]["execution_mode"] == "local"
+    assert overrides["model"] == "Qwen/Qwen3-4B-Instruct-2507"
+
+
+@pytest.mark.asyncio
+async def test_maybe_select_adaptive_execution_fails_closed_when_runtime_rehydration_fails(monkeypatch):
+    business_profile_id = uuid4()
+    db = AsyncMock()
+    db.add = Mock()
+
+    monkeypatch.setattr(runtime.settings, "ADAPTIVE_EXECUTION_ENABLED", True, raising=False)
+    monkeypatch.setattr(runtime.settings, "ADAPTIVE_EXECUTION_AUTO_SELECT_BUSINESS_PATTERNS", True, raising=False)
+    monkeypatch.setattr(runtime.settings, "ADAPTIVE_EXECUTION_BASE_MODEL_ID", "Qwen/Qwen3-4B-Instruct-2507", raising=False)
+    monkeypatch.setattr(runtime.settings, "ADAPTIVE_EXECUTION_RUNTIME_MODE", LOCAL_RUNTIME_MODE, raising=False)
+
+    selected = AdapterSelectionResult(
+        selected=True,
+        failure_code=None,
+        failure_detail=None,
+        business_profile_id=business_profile_id,
+        scope_type=SCOPE_BUSINESS_PATTERN,
+        scope_key=str(business_profile_id),
+        base_model_id="Qwen/Qwen3-4B-Instruct-2507",
+        policy_id=uuid4(),
+        manifest_id=uuid4(),
+        adapter_id="adapter-test-runtime-fail",
+        artifact_uri="hf://mount/adapters/test/runtime-fail/adapter_model.safetensors",
+        artifact_hash="sha256:deadbeef",
+        runtime_mode=LOCAL_RUNTIME_MODE,
+        runtime_context={},
+    )
+    monkeypatch.setattr(runtime, "select_adapter", AsyncMock(return_value=selected))
+    monkeypatch.setattr(runtime, "select_workspace_peer_execution_plan", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        runtime,
+        "ensure_selection_adapter_registered",
+        AsyncMock(side_effect=AdapterRuntimeSyncError("runtime rehydration failed")),
+    )
+
+    with pytest.raises(runtime.AdaptiveExecutionSelectionError) as exc_info:
+        await runtime.maybe_select_adaptive_execution(
+            db,
+            business_profile_id=business_profile_id,
+            ops_domain="finance_ops",
+            context={"platform_model_mode": runtime.PLATFORM_MODEL_MODE_D2L_ONLY},
+        )
+
+    assert exc_info.value.failure_code == "adapter_load_failed"
+    assert "runtime rehydration failed" in exc_info.value.failure_detail

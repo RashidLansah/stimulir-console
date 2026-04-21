@@ -29,6 +29,65 @@ class _ExecuteResult:
 
 
 @pytest.mark.asyncio
+async def test_select_workspace_peer_execution_plan_accepts_adapter_runtime_ready_key():
+    business_profile_id = uuid4()
+    now = datetime.now(timezone.utc)
+
+    native_device = Device(
+        id=uuid4(),
+        user_id=uuid4(),
+        business_profile_id=business_profile_id,
+        peer_id="peer-native-compat-1",
+        hostname="Native Adapter Runtime",
+        role=DeviceRole.DESKTOP.value,
+        active=True,
+        has_gpu=True,
+        has_adapter_runtime=False,
+        has_embedded_llm=False,
+        total_memory_gb=64,
+        capabilities_json={
+            "memory": {"freeBytes": 48 * 1024 ** 3},
+            "gpu": {"availableVramBytes": 40 * 1024 ** 3},
+            "cpu": {"logicalCores": 16},
+            "adaptive_compute": {"adapterRuntimeReady": True},
+        },
+    )
+    native_device.last_seen_at = now - timedelta(seconds=10)
+    native_device.registered_at = now - timedelta(minutes=5)
+
+    native_admission = PeerAdmission(
+        id=uuid4(),
+        device_id=native_device.id,
+        business_profile_id=business_profile_id,
+        requested_by_user_id=uuid4(),
+        approved_by_user_id=uuid4(),
+        peer_id=native_device.peer_id,
+        peer_label="Native Adapter Runtime",
+        peer_role="desktop",
+        compute_profile="hybrid_compute",
+        status=PeerAdmissionStatus.ADMITTED.value,
+        allow_inference_execution=True,
+        allow_adapter_generation=True,
+        allow_adapter_mount_access=True,
+        allow_reciprocal_compute=False,
+    )
+
+    db = SimpleNamespace(
+        execute=AsyncMock(return_value=SimpleNamespace(all=lambda: [(native_admission, native_device)]))
+    )
+
+    plan = await scheduler.select_workspace_peer_execution_plan(
+        db,
+        business_profile_id=business_profile_id,
+        platform_model_mode="d2l_only",
+    )
+
+    assert plan is not None
+    assert plan.peer_id == native_device.peer_id
+    assert plan.runtime_mode == "peer_gpu"
+
+
+@pytest.mark.asyncio
 async def test_select_workspace_peer_execution_plan_prefers_gpu_ready_adaptive_peer():
     business_profile_id = uuid4()
     now = datetime.now(timezone.utc)
@@ -128,6 +187,66 @@ async def test_select_workspace_peer_execution_plan_prefers_gpu_ready_adaptive_p
     assert plan is not None
     assert plan.peer_id == adaptive_device.peer_id
     assert plan.allow_adapter_mount_access is True
+    assert plan.execution_mode == "local"
+    assert plan.runtime_mode == "peer_gpu"
+
+
+@pytest.mark.asyncio
+async def test_select_workspace_peer_execution_plan_accepts_native_adaptive_readiness_without_bridge_flag():
+    business_profile_id = uuid4()
+    now = datetime.now(timezone.utc)
+
+    native_device = Device(
+        id=uuid4(),
+        user_id=uuid4(),
+        business_profile_id=business_profile_id,
+        peer_id="peer-native-1",
+        hostname="Native Adaptive",
+        role=DeviceRole.DESKTOP.value,
+        active=True,
+        has_gpu=True,
+        has_d2l_bridge=False,
+        has_embedded_llm=False,
+        total_memory_gb=64,
+        capabilities_json={
+            "memory": {"freeBytes": 48 * 1024 ** 3},
+            "gpu": {"availableVramBytes": 40 * 1024 ** 3},
+            "cpu": {"logicalCores": 16},
+            "adaptive_compute": {"d2lReady": True},
+        },
+    )
+    native_device.last_seen_at = now - timedelta(seconds=10)
+    native_device.registered_at = now - timedelta(minutes=5)
+
+    native_admission = PeerAdmission(
+        id=uuid4(),
+        device_id=native_device.id,
+        business_profile_id=business_profile_id,
+        requested_by_user_id=uuid4(),
+        approved_by_user_id=uuid4(),
+        peer_id=native_device.peer_id,
+        peer_label="Native Adaptive",
+        peer_role="desktop",
+        compute_profile="hybrid_compute",
+        status=PeerAdmissionStatus.ADMITTED.value,
+        allow_inference_execution=True,
+        allow_adapter_generation=True,
+        allow_adapter_mount_access=True,
+        allow_reciprocal_compute=False,
+    )
+
+    db = SimpleNamespace(
+        execute=AsyncMock(return_value=SimpleNamespace(all=lambda: [(native_admission, native_device)]))
+    )
+
+    plan = await scheduler.select_workspace_peer_execution_plan(
+        db,
+        business_profile_id=business_profile_id,
+        platform_model_mode="d2l_only",
+    )
+
+    assert plan is not None
+    assert plan.peer_id == native_device.peer_id
     assert plan.runtime_mode == "peer_gpu"
 
 

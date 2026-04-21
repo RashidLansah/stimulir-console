@@ -178,7 +178,7 @@ class ExtensionSettingsOut(BaseModel):
 
 
 AiAccessScope = Literal["workspace", "worker", "feature"]
-AiAccessWorkspaceKey = Literal["finance", "engineering", "growth"]
+AiAccessWorkspaceKey = Literal["finance", "engineering", "growth", "legal"]
 
 
 class AiAccessToggleOut(BaseModel):
@@ -416,6 +416,8 @@ def _coerce_workspace_key(value: Any) -> Optional[AiAccessWorkspaceKey]:
         return "engineering"
     if key == "growth":
         return "growth"
+    if key == "legal":
+        return "legal"
     return None
 
 

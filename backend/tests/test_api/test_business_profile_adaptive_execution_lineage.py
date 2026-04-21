@@ -5,6 +5,7 @@ from uuid import uuid4
 import pytest
 
 from app.api.v1 import business_profiles
+from app.api.v1 import business_settings
 from app.services.adaptive_execution_lineage import (
     AdaptiveExecutionLineageSummaryOut,
     BusinessAdaptiveExecutionLineageOut,
@@ -39,6 +40,11 @@ async def test_business_profile_adaptive_execution_lineage_returns_payload(monke
         business_profiles,
         'build_business_adaptive_execution_lineage',
         AsyncMock(return_value=expected),
+    )
+    monkeypatch.setattr(
+        business_settings,
+        'ensure_business_ai_feature_accessible',
+        AsyncMock(return_value=None),
     )
 
     result = await business_profiles.get_business_profile_adaptive_execution_lineage(

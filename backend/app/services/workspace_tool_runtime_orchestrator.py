@@ -73,6 +73,7 @@ from app.services.adaptive_execution_runtime import (
     PLATFORM_MODEL_MODE_D2L_CHAIN,
     PLATFORM_MODEL_MODE_D2L_ONLY,
     PLATFORM_MODEL_MODE_LLM_DIRECT,
+    adaptive_inference_overrides,
     selection_from_context,
     resolve_platform_model_mode,
 )
@@ -1051,7 +1052,6 @@ class WorkspaceToolRuntimeOrchestrator:
                 "scope_key",
                 "base_model_id",
                 "platform_model_mode",
-                "execution_mode",
             ):
                 if key in context:
                     merged[key] = context.get(key)
@@ -1064,8 +1064,11 @@ class WorkspaceToolRuntimeOrchestrator:
         merged["fail_closed"] = True
         merged["adaptive_execution_mode"] = resolve_platform_model_mode(context, selection)
         merged["platform_model_mode"] = resolve_platform_model_mode(context, selection)
-        merged["execution_mode"] = str(merged.get("execution_mode") or "local").strip()
+        merged["execution_mode"] = WorkspaceToolRuntimeOrchestrator._selection_execution_mode(selection)
         merged["runtime_mode"] = str(selection.runtime_mode or "local_gpu").strip()
+        preferred_peer_id = WorkspaceToolRuntimeOrchestrator._selection_preferred_peer_id(selection)
+        if preferred_peer_id:
+            merged["preferred_peer_id"] = preferred_peer_id
         merged["activation_policy_id"] = str(selection.policy_id) if getattr(selection, "policy_id", None) else None
         merged["adapter_manifest_id"] = str(selection.manifest_id) if getattr(selection, "manifest_id", None) else None
         merged["adapter_version"] = (
@@ -1080,6 +1083,28 @@ class WorkspaceToolRuntimeOrchestrator:
         merged["base_skill_id"] = active_skill_id or merged.get("base_skill_id")
         merged["base_skill_version"] = active_skill_version or merged.get("base_skill_version")
         return {key: value for key, value in merged.items() if value is not None}
+
+    @staticmethod
+    def _selection_execution_mode(selection: Any) -> str:
+        runtime_context = getattr(selection, "runtime_context", None) or {}
+        if isinstance(runtime_context, dict):
+            peer_execution = runtime_context.get("peer_execution")
+            if isinstance(peer_execution, dict):
+                execution_mode = str(peer_execution.get("execution_mode") or "").strip()
+                if execution_mode:
+                    return execution_mode
+        return "local"
+
+    @staticmethod
+    def _selection_preferred_peer_id(selection: Any) -> str | None:
+        runtime_context = getattr(selection, "runtime_context", None) or {}
+        if isinstance(runtime_context, dict):
+            peer_execution = runtime_context.get("peer_execution")
+            if isinstance(peer_execution, dict):
+                peer_id = str(peer_execution.get("peer_id") or "").strip()
+                if peer_id:
+                    return peer_id
+        return None
 
     def _adaptive_lifecycle_event(
         self,
@@ -2249,7 +2274,7 @@ class WorkspaceToolRuntimeOrchestrator:
 
         # Build tool definitions for this scope
         # Normalize bare domain strings ("finance") to registry keys ("finance_ops")
-        _DOMAIN_TO_OPS = {"finance": "finance_ops", "growth": "growth_ops", "engineering": "engineering_ops"}
+        _DOMAIN_TO_OPS = {"finance": "finance_ops", "growth": "growth_ops", "engineering": "engineering_ops", "legal": "legal_ops"}
         ops_domain = _DOMAIN_TO_OPS.get(domain.strip().lower(), domain) if domain else "finance_ops"
         cap_scope = build_capability_scope(
             context=context,
@@ -3040,7 +3065,6 @@ class WorkspaceToolRuntimeOrchestrator:
                             status=ACTIVATION_STATUS_LOADED,
                         )
                         yield self._adaptive_lifecycle_event(phase="loaded", selection=adaptive_selection)
-                        adaptive_metadata = dict((context or {}).get("_adaptive_execution") or adaptive_selection.as_metadata())
                         if platform_model_mode == PLATFORM_MODEL_MODE_D2L_CHAIN:
                             try:
                                 adaptive_context_block = await generate_adaptive_context_block(
@@ -3072,9 +3096,7 @@ class WorkspaceToolRuntimeOrchestrator:
                         "prompt": prompt,
                         "system_prompt": direct_system_prompt,
                     }
-                    if adaptive_selection and platform_model_mode == PLATFORM_MODEL_MODE_D2L_ONLY:
-                        direct_llm_kwargs["model"] = adaptive_selection.base_model_id
-                        direct_llm_kwargs["metadata"] = adaptive_metadata
+                    direct_llm_kwargs.update(adaptive_inference_overrides(context, adaptive_selection))
                     event_source = self._iter_direct_llm_events(**direct_llm_kwargs)
 
                 while True:
@@ -3360,7 +3382,7 @@ class WorkspaceToolRuntimeOrchestrator:
                             from app.services.chat_capability_manifest import build_capability_scope
                             from app.api.business_scope import BusinessScope, authorize_business_profile_access_or_superadmin
 
-                            _DOMAIN_TO_OPS = {"finance": "finance_ops", "growth": "growth_ops", "engineering": "engineering_ops"}
+                            _DOMAIN_TO_OPS = {"finance": "finance_ops", "growth": "growth_ops", "engineering": "engineering_ops", "legal": "legal_ops"}
                             _ops = _DOMAIN_TO_OPS.get(domain.strip().lower(), domain) if domain else "finance_ops"
                             _cap_scope = build_capability_scope(
                                 context=context or {},
@@ -4164,7 +4186,7 @@ class WorkspaceToolRuntimeOrchestrator:
                             )
                             from app.services.chat_capability_manifest import build_capability_scope
 
-                            _DOMAIN_TO_OPS = {"finance": "finance_ops", "growth": "growth_ops", "engineering": "engineering_ops"}
+                            _DOMAIN_TO_OPS = {"finance": "finance_ops", "growth": "growth_ops", "engineering": "engineering_ops", "legal": "legal_ops"}
                             _ops = _DOMAIN_TO_OPS.get(domain.strip().lower(), domain) if domain else "finance_ops"
                             _cap_scope = build_capability_scope(
                                 context=context or {},

@@ -86,6 +86,90 @@ async def test_internalize_and_get_adapter_round_trip():
 
 
 @pytest.mark.asyncio
+async def test_push_conditioning_round_trip():
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/v1/d2l/conditioning":
+            payload = json.loads(request.content.decode("utf-8"))
+            assert payload["adapter_id"] == "adapter-123"
+            assert payload["source_document"] == "hello"
+            assert payload["scope_type"] == "skill_adaptation_pack"
+            assert payload["scope_key"] == "signal_search"
+            assert payload["ttl_seconds"] == 60
+            return httpx.Response(200, json={"stored": True})
+        return httpx.Response(404, json={"error": {"message": "not found"}})
+
+    client = HybrieD2LClient(
+        base_url="http://testserver",
+        api_key="hybrie",
+        transport=httpx.MockTransport(handler),
+    )
+
+    result = await client.push_conditioning(
+        adapter_id="adapter-123",
+        source_document="hello",
+        scope_type="skill_adaptation_pack",
+        scope_key="signal_search",
+        ttl_seconds=60,
+    )
+
+    assert result == {"stored": True}
+
+
+@pytest.mark.asyncio
+async def test_register_adapter_round_trip():
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/v1/adapters":
+            payload = json.loads(request.content.decode("utf-8"))
+            assert payload["id"] == "adapter-123"
+            assert payload["version"] == "1775106428"
+            assert payload["base_model"] == "Qwen/Qwen3-4B-Instruct-2507"
+            assert payload["rank"] == 16
+            assert payload["alpha"] == 32.0
+            assert payload["target_modules"] == ["down_proj"]
+            assert payload["artifact_ref"].endswith("adapter_model.safetensors")
+            assert payload["checksum"] == "sha256:deadbeef"
+            return httpx.Response(
+                201,
+                json={
+                    "spec": {
+                        "id": "adapter-123",
+                        "version": "1775106428",
+                        "base_model": "Qwen/Qwen3-4B-Instruct-2507",
+                        "rank": 16,
+                        "alpha": 32.0,
+                        "target_modules": ["down_proj"],
+                        "artifact_ref": payload["artifact_ref"],
+                        "checksum": "sha256:deadbeef",
+                        "created_at": "2026-04-06T10:00:00Z",
+                    },
+                    "backends": {},
+                },
+            )
+        return httpx.Response(404, json={"error": {"message": "not found"}})
+
+    client = HybrieD2LClient(
+        base_url="http://testserver",
+        api_key="hybrie",
+        transport=httpx.MockTransport(handler),
+    )
+
+    adapter = await client.register_adapter(
+        adapter_id="adapter-123",
+        version="1775106428",
+        base_model="Qwen/Qwen3-4B-Instruct-2507",
+        rank=16,
+        alpha=32.0,
+        target_modules=["down_proj"],
+        artifact_ref="/Users/tosi-n/hybrie-mounts/adapters/adapter_model.safetensors",
+        checksum="sha256:deadbeef",
+    )
+
+    assert adapter.adapter_id == "adapter-123"
+    assert adapter.adapter_version == "1775106428"
+    assert adapter.rank == 16
+
+
+@pytest.mark.asyncio
 async def test_internalize_raises_on_error_payload():
     async def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
@@ -103,6 +187,7 @@ async def test_internalize_raises_on_error_payload():
         await client.internalize_document(document_text="hello")
 
     assert "bridge unavailable" in str(exc_info.value)
+    assert exc_info.value.status_code == 503
 
 
 @pytest.mark.asyncio

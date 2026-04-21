@@ -1,7 +1,7 @@
 {
   "id": "git_delivery",
   "name": "Git Delivery",
-  "domain": "engineering_workspace",
+  "domain": "engineering_ops",
   "version": "1.0.0",
   "trigger_patterns": [
     "commit and push",

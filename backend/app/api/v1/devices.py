@@ -8,7 +8,7 @@ from uuid import UUID, uuid4
 
 import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
-from pydantic import BaseModel, Field
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -96,7 +96,8 @@ def _device_response(device: Device) -> "DeviceResponse":
         role=_role_value(device.role),
         active=bool(device.active),
         has_gpu=bool(device.has_gpu),
-        has_d2l_bridge=bool(device.has_d2l_bridge),
+        has_adapter_runtime=bool(device.has_adapter_runtime),
+        has_d2l_bridge=bool(device.has_adapter_runtime),
         has_embedded_llm=bool(device.has_embedded_llm),
         total_memory_gb=device.total_memory_gb,
         last_seen_at=device.last_seen_at.isoformat() if device.last_seen_at else None,
@@ -108,7 +109,7 @@ async def _forward_peer_to_hybrie(
     endpoint_id: str,
     hostname: str,
     role: str,
-    has_d2l_bridge: bool,
+    has_adapter_runtime: bool,
     has_gpu: bool,
 ) -> None:
     if not endpoint_id:
@@ -118,7 +119,7 @@ async def _forward_peer_to_hybrie(
         "endpoint_id": endpoint_id,
         "hostname": hostname or "",
         "role": role or DeviceRole.DESKTOP.value,
-        "has_d2l_bridge": has_d2l_bridge,
+        "has_d2l_bridge": has_adapter_runtime,
         "has_gpu": has_gpu,
     }
     for base_url in resolve_hybrie_base_urls():
@@ -156,6 +157,52 @@ async def _deactivate_superseded_desktop_peers(
     )
     for stale_device in stale_result.scalars().all():
         stale_device.active = False
+
+
+async def _infer_workspace_from_superseded_desktop_peer(
+    *,
+    db: AsyncSession,
+    user_id: UUID,
+    current_peer_id: str,
+    hostname: str | None,
+    role: str,
+) -> UUID | None:
+    normalized_hostname = str(hostname or "").strip()
+    if role != DeviceRole.DESKTOP.value or not normalized_hostname:
+        return None
+
+    result = await db.execute(
+        select(Device, PeerAdmission)
+        .join(PeerAdmission, PeerAdmission.device_id == Device.id, isouter=True)
+        .where(
+            Device.user_id == user_id,
+            Device.role == DeviceRole.DESKTOP.value,
+            Device.hostname == normalized_hostname,
+            Device.peer_id != current_peer_id,
+        )
+        .order_by(Device.registered_at.desc())
+    )
+
+    candidate_ids: list[UUID] = []
+    seen: set[UUID] = set()
+    for device, admission in result.all():
+        candidate = None
+        if (
+            admission is not None
+            and admission.status == PeerAdmissionStatus.ADMITTED.value
+            and admission.business_profile_id is not None
+        ):
+            candidate = admission.business_profile_id
+        elif device.business_profile_id is not None:
+            candidate = device.business_profile_id
+        if candidate is None or candidate in seen:
+            continue
+        seen.add(candidate)
+        candidate_ids.append(candidate)
+
+    if len(candidate_ids) == 1:
+        return candidate_ids[0]
+    return None
 
 
 def _normalize_deep_link_path(path: str | None) -> str:
@@ -236,7 +283,8 @@ def _build_peer_capabilities(device: Device) -> dict[str, Any]:
 
     return {
         "hasGpu": bool(device.has_gpu),
-        "hasD2lBridge": bool(device.has_d2l_bridge),
+        "hasAdapterRuntime": bool(device.has_adapter_runtime),
+        "hasD2lBridge": bool(device.has_adapter_runtime),
         "hasEmbeddedLlm": bool(device.has_embedded_llm),
         "hasConditioning": False,
         "totalMemoryGb": total_memory_gb,
@@ -265,9 +313,9 @@ def _build_peer_payload(device: Device) -> dict[str, Any]:
 
 
 def _infer_compute_profile_for_device(device: Device) -> str:
-    if bool(device.has_gpu) and bool(device.has_d2l_bridge):
+    if bool(device.has_gpu) and bool(device.has_adapter_runtime):
         return PeerAdmissionComputeProfile.HYBRID_COMPUTE.value
-    if bool(device.has_d2l_bridge):
+    if bool(device.has_adapter_runtime):
         return PeerAdmissionComputeProfile.ADAPTER_GENERATION.value
     return PeerAdmissionComputeProfile.OVERFLOW_INFERENCE.value
 
@@ -328,38 +376,48 @@ async def _sync_workspace_admission_for_device(
 
 
 class DeviceRegisterRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
     peer_id: str = Field(..., min_length=1, max_length=128)
     hostname: str | None = None
     role: str = Field(default=DeviceRole.DESKTOP.value)
     endpoint_id: str | None = None
     business_profile_id: UUID | None = None
     has_gpu: bool = False
-    has_d2l_bridge: bool = False
+    has_adapter_runtime: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("has_adapter_runtime", "has_d2l_bridge"),
+    )
     has_embedded_llm: bool = False
     total_memory_gb: float | None = None
     capabilities: dict[str, Any] | None = None
 
 
 class DeviceResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True, populate_by_name=True)
+
     id: str
     peer_id: str
     hostname: str | None
     role: str
     active: bool
     has_gpu: bool
+    has_adapter_runtime: bool
     has_d2l_bridge: bool
     has_embedded_llm: bool
     total_memory_gb: float | None
     last_seen_at: str | None
     registered_at: str
 
-    class Config:
-        from_attributes = True
-
 
 class DeviceHeartbeatRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
     has_gpu: bool | None = None
-    has_d2l_bridge: bool | None = None
+    has_adapter_runtime: bool | None = Field(
+        default=None,
+        validation_alias=AliasChoices("has_adapter_runtime", "has_d2l_bridge"),
+    )
     has_embedded_llm: bool | None = None
     total_memory_gb: float | None = None
 
@@ -396,17 +454,31 @@ class PeerAdmissionResponse(BaseModel):
 
 @router.post("/register", response_model=DeviceResponse)
 async def register_device(
+    request: Request,
     body: DeviceRegisterRequest,
+    x_business_profile_id: str | None = Header(default=None, alias="X-Business-Profile-Id"),
     current_user: dict = Depends(deps.get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
     user_id = _current_user_id(current_user)
     role_value = _role_value(body.role)
-    if body.business_profile_id:
-        await authorize_business_profile_access_or_superadmin(
+    scope = await resolve_authorized_business_scope(
+        db=db,
+        current_user=current_user,
+        request=request,
+        x_business_profile_id=x_business_profile_id,
+        body_business_profile_id=body.business_profile_id,
+        required=False,
+        context="device registration",
+    )
+    effective_business_profile_id = scope.business_profile_id if scope is not None else None
+    if effective_business_profile_id is None:
+        effective_business_profile_id = await _infer_workspace_from_superseded_desktop_peer(
             db=db,
-            business_profile_id=body.business_profile_id,
-            current_user=current_user,
+            user_id=user_id,
+            current_peer_id=body.peer_id,
+            hostname=body.hostname,
+            role=role_value,
         )
 
     existing_result = await db.execute(select(Device).where(Device.peer_id == body.peer_id))
@@ -418,9 +490,9 @@ async def register_device(
         existing.hostname = body.hostname or existing.hostname
         existing.role = role_value
         existing.endpoint_id = body.endpoint_id or existing.endpoint_id
-        existing.business_profile_id = body.business_profile_id or existing.business_profile_id
+        existing.business_profile_id = effective_business_profile_id or existing.business_profile_id
         existing.has_gpu = body.has_gpu
-        existing.has_d2l_bridge = body.has_d2l_bridge
+        existing.has_adapter_runtime = body.has_adapter_runtime
         existing.has_embedded_llm = body.has_embedded_llm
         existing.total_memory_gb = body.total_memory_gb
         existing.capabilities_json = body.capabilities
@@ -448,20 +520,20 @@ async def register_device(
             endpoint_id=existing.endpoint_id or "",
             hostname=existing.hostname or "",
             role=role_value,
-            has_d2l_bridge=bool(existing.has_d2l_bridge),
+            has_adapter_runtime=bool(existing.has_adapter_runtime),
             has_gpu=bool(existing.has_gpu),
         )
         return _device_response(existing)
 
     device = Device(
         user_id=user_id,
-        business_profile_id=body.business_profile_id,
+        business_profile_id=effective_business_profile_id,
         peer_id=body.peer_id,
         hostname=body.hostname,
         role=role_value,
         endpoint_id=body.endpoint_id,
         has_gpu=body.has_gpu,
-        has_d2l_bridge=body.has_d2l_bridge,
+        has_adapter_runtime=body.has_adapter_runtime,
         has_embedded_llm=body.has_embedded_llm,
         total_memory_gb=body.total_memory_gb,
         capabilities_json=body.capabilities,
@@ -492,7 +564,7 @@ async def register_device(
         endpoint_id=device.endpoint_id or "",
         hostname=device.hostname or "",
         role=role_value,
-        has_d2l_bridge=bool(device.has_d2l_bridge),
+        has_adapter_runtime=bool(device.has_adapter_runtime),
         has_gpu=bool(device.has_gpu),
     )
     return _device_response(device)
@@ -530,8 +602,8 @@ async def device_heartbeat(
     device.last_seen_at = datetime.utcnow()
     if body.has_gpu is not None:
         device.has_gpu = body.has_gpu
-    if body.has_d2l_bridge is not None:
-        device.has_d2l_bridge = body.has_d2l_bridge
+    if body.has_adapter_runtime is not None:
+        device.has_adapter_runtime = body.has_adapter_runtime
     if body.has_embedded_llm is not None:
         device.has_embedded_llm = body.has_embedded_llm
     if body.total_memory_gb is not None:
@@ -544,7 +616,7 @@ async def device_heartbeat(
         endpoint_id=device.endpoint_id or "",
         hostname=device.hostname or "",
         role=_role_value(device.role),
-        has_d2l_bridge=bool(device.has_d2l_bridge),
+        has_adapter_runtime=bool(device.has_adapter_runtime),
         has_gpu=bool(device.has_gpu),
     )
     return _device_response(device)

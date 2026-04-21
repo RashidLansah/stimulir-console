@@ -111,8 +111,8 @@ const MOCK_SESSION: BrowserSession = {
 type ViewMode = GovernViewMode;
 type KanbanStatus = 'pending' | 'needs_context' | 'approved' | 'rejected' | 'leased' | 'failed';
 type BoardLane = KanbanStatus | GrowthPipelineLane;
-type OpsDomain = 'finance' | 'engineering' | 'growth';
-type ContextDomain = 'finance_ops' | 'engineering_ops' | 'growth_ops';
+type OpsDomain = 'finance' | 'engineering' | 'growth' | 'legal';
+type ContextDomain = 'finance_ops' | 'engineering_ops' | 'growth_ops' | 'legal_ops';
 type GrowthLeadPanelTab = 'details' | 'activity' | 'notes' | 'artifacts';
 const FINANCE_DEFAULT_LIST_STATUSES = new Set(['pending', 'approved', 'rejected', 'needs_context']);
 
@@ -404,6 +404,27 @@ function isGrowthTask(task: Task): boolean {
   return false;
 }
 
+function isLegalTask(task: Task): boolean {
+  const extracted = (task.extractedData || {}) as Record<string, any>;
+  const rawDomain = (
+    extracted.ops_domain ??
+    extracted.operation_domain ??
+    extracted.domain ??
+    ''
+  )
+    .toString()
+    .toLowerCase()
+    .trim();
+
+  const tagSet = new Set((task.tags || []).map((tag) => String(tag).toLowerCase().trim()));
+  const taskType = String(task.type || '').toLowerCase().trim();
+
+  if (rawDomain === 'legal_ops' || rawDomain === 'legal') return true;
+  if (tagSet.has('legal_ops') || tagSet.has('legal')) return true;
+  if (taskType === 'companies_house_filing' || taskType.startsWith('legal_')) return true;
+  return false;
+}
+
 function matchesOpsDomain(task: Task, opsDomain: OpsDomain): boolean {
   if (opsDomain === 'engineering') {
     return isEngineeringTask(task);
@@ -411,7 +432,10 @@ function matchesOpsDomain(task: Task, opsDomain: OpsDomain): boolean {
   if (opsDomain === 'growth') {
     return isGrowthTask(task);
   }
-  return !isEngineeringTask(task) && !isGrowthTask(task);
+  if (opsDomain === 'legal') {
+    return isLegalTask(task);
+  }
+  return !isEngineeringTask(task) && !isGrowthTask(task) && !isLegalTask(task);
 }
 
 function dedupeTasksById(tasks: Task[]): Task[] {
@@ -871,9 +895,21 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
     [activeProfile?.id, monthKey, opsDomain]
   );
   const contextDomain: ContextDomain =
-    opsDomain === 'engineering' ? 'engineering_ops' : opsDomain === 'growth' ? 'growth_ops' : 'finance_ops';
+    opsDomain === 'engineering'
+      ? 'engineering_ops'
+      : opsDomain === 'growth'
+        ? 'growth_ops'
+        : opsDomain === 'legal'
+          ? 'legal_ops'
+          : 'finance_ops';
   const contextPathBase =
-    opsDomain === 'engineering' ? '/ops/engineering/context' : opsDomain === 'growth' ? '/ops/growth/context' : '/ops/finance/context';
+    opsDomain === 'engineering'
+      ? '/ops/engineering/context'
+      : opsDomain === 'growth'
+        ? '/ops/growth/context'
+        : opsDomain === 'legal'
+          ? '/ops/legal/context'
+          : '/ops/finance/context';
   const kanbanLanes =
     opsDomain === 'engineering'
       ? ENGINEERING_KANBAN_LANES

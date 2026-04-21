@@ -41,7 +41,7 @@ router = APIRouter(prefix="/notion", tags=["notion"])
 FEATURE_ARTIFACT_PUBLISH_NOTION = "artifact_publish_notion"
 
 
-Domain = Literal["finance_ops", "growth_ops", "engineering_ops"]
+Domain = Literal["finance_ops", "growth_ops", "engineering_ops", "legal_ops"]
 NotionObject = Literal["page", "database"]
 
 
@@ -231,7 +231,7 @@ def _get_defaults_by_domain(cfg: EngineeringIntegrationConfig) -> Dict[str, Noti
         return {}
     out: Dict[str, NotionTarget] = {}
     for domain, target in raw.items():
-        if domain not in ("finance_ops", "growth_ops", "engineering_ops"):
+        if domain not in ("finance_ops", "growth_ops", "engineering_ops", "legal_ops"):
             continue
         if not isinstance(target, dict):
             continue

@@ -1,0 +1,33 @@
+{
+  "id": "cis_filing",
+  "name": "CIS Filing",
+  "domain": "finance_ops",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "CIS",
+    "CIS return",
+    "CIS300",
+    "Construction Industry Scheme",
+    "subcontractor verification",
+    "CIS deduction",
+    "30% deduction",
+    "20% deduction",
+    "gross payment status",
+    "CIS monthly return due",
+    "contractor PAYE",
+    "offset CIS suffered",
+    "CIS statement",
+    "CIS registration",
+    "UTR verification",
+    "verify a subcontractor",
+    "paying subcontractors",
+    "CIS nil return",
+    "CIS302",
+    "CIS305",
+    "CIS341"
+  ],
+  "output_format": "prose",
+  "requires_data": ["business_profile", "workspace_tasks", "connected_providers"],
+  "inline": false,
+  "include_references": true
+}

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime
+from datetime import timezone
 from typing import Any, Iterable
 from uuid import UUID
 
@@ -221,6 +222,9 @@ async def register_adapter_manifest(
     """Persist a manifest and its source links."""
 
     pack_row = await _resolve_pack(db, pack)
+    normalized_expires_at = expires_at
+    if normalized_expires_at is not None and normalized_expires_at.tzinfo is not None:
+        normalized_expires_at = normalized_expires_at.astimezone(timezone.utc).replace(tzinfo=None)
     version = adapter_version or await _next_adapter_version(
         db,
         business_profile_id=pack_row.business_profile_id,
@@ -244,7 +248,7 @@ async def register_adapter_manifest(
         validation_summary=validation_summary or {},
         promotion_reason=promotion_reason,
         supersedes_manifest_id=supersedes_manifest_id,
-        expires_at=expires_at,
+        expires_at=normalized_expires_at,
     )
     db.add(manifest)
     await db.flush()

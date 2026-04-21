@@ -8,7 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
-OpsDomain = Literal["finance_ops", "growth_ops", "engineering_ops"]
+OpsDomain = Literal["finance_ops", "growth_ops", "engineering_ops", "legal_ops"]
 ModeContext = Literal["workspace", "task", "swipe", "list", "board", "setup"]
 ExecutionLane = Literal["sandbox", "direct", "auto"]
 
@@ -53,6 +53,13 @@ RUNTIME_POLICIES: dict[tuple[str, str], RuntimePolicy] = {
     ("engineering_ops", "list"): RuntimePolicy(domain="engineering_ops", mode_context="list", default_lane="direct", sandbox_allowed=False, max_tool_turns=5),
     ("engineering_ops", "board"): RuntimePolicy(domain="engineering_ops", mode_context="board", default_lane="direct", sandbox_allowed=False, max_tool_turns=5),
     ("engineering_ops", "swipe"): RuntimePolicy(domain="engineering_ops", mode_context="swipe", default_lane="direct", sandbox_allowed=False, max_tool_turns=3),
+    # Legal — direct browser/business workflow by default
+    ("legal_ops", "workspace"): RuntimePolicy(domain="legal_ops", mode_context="workspace", default_lane="direct", sandbox_allowed=False, max_tool_turns=8),
+    ("legal_ops", "task"): RuntimePolicy(domain="legal_ops", mode_context="task", default_lane="direct", sandbox_allowed=False, max_tool_turns=5),
+    ("legal_ops", "board"): RuntimePolicy(domain="legal_ops", mode_context="board", default_lane="direct", sandbox_allowed=False, max_tool_turns=5),
+    ("legal_ops", "setup"): RuntimePolicy(domain="legal_ops", mode_context="setup", default_lane="direct", sandbox_allowed=False, max_tool_turns=5),
+    ("legal_ops", "list"): RuntimePolicy(domain="legal_ops", mode_context="list", default_lane="direct", sandbox_allowed=False, max_tool_turns=5),
+    ("legal_ops", "swipe"): RuntimePolicy(domain="legal_ops", mode_context="swipe", default_lane="direct", sandbox_allowed=False, max_tool_turns=3),
 }
 
 _DEFAULT_POLICY = RuntimePolicy(
@@ -68,6 +75,7 @@ _DOMAIN_ALIASES: dict[str, str] = {
     "finance": "finance_ops",
     "growth": "growth_ops",
     "engineering": "engineering_ops",
+    "legal": "legal_ops",
 }
 
 

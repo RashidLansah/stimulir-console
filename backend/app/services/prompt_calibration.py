@@ -62,6 +62,8 @@ def _canonical_domain(domain: str) -> str:
         return "engineering_ops"
     if value in {"growth", "growth_ops"}:
         return "growth"
+    if value in {"legal", "legal_ops"}:
+        return "legal_ops"
     return "finance_ops"
 
 
@@ -84,12 +86,18 @@ def _default_primary_objective(domain: str, operation_type: str) -> str:
             "pipeline_review": "Rank pipeline opportunities by upside and execution confidence.",
             "experiment_review": "Convert experiment learnings into immediate growth actions.",
         },
+        "legal_ops": {
+            "corpsec": "Keep statutory records and filings accurate, timely, and confirmation-gated.",
+            "companies_house": "Prepare Companies House filing work with evidence and user confirmation before submit.",
+            "contract_review": "Route contract work with clear facts, deadlines, and review boundaries.",
+        },
     }
     defaults = mapping.get(domain, {})
     return defaults.get(operation) or {
         "finance_ops": "Protect close quality while maintaining execution speed.",
         "engineering_ops": "Drive reliable execution with clear ownership and sequencing.",
         "growth": "Increase qualified pipeline through focused, data-backed actions.",
+        "legal_ops": "Keep legal operations in good standing with clear confirmation gates.",
     }.get(domain, "Drive clear operator decisions from current context.")
 
 
@@ -112,12 +120,18 @@ def _default_urgency_window(domain: str, operation_type: str) -> str:
             "pipeline_review": "Next outreach and qualification window.",
             "experiment_review": "Current experiment cycle.",
         },
+        "legal_ops": {
+            "corpsec": "Before the relevant statutory deadline.",
+            "companies_house": "Before the Companies House filing deadline.",
+            "contract_review": "Before the next legal decision checkpoint.",
+        },
     }
     defaults = mapping.get(domain, {})
     return defaults.get(operation) or {
         "finance_ops": "Current operating cycle.",
         "engineering_ops": "Current delivery cycle.",
         "growth": "Current demand cycle.",
+        "legal_ops": "Current governance cycle.",
     }.get(domain, "Current operating cycle.")
 
 
@@ -140,6 +154,12 @@ def _domain_defaults(domain: str) -> Dict[str, str]:
             "risk_tolerance": "Moderate risk with fast learning loops.",
             "decision_style": "Experiment-led and outcome-focused.",
             "response_rhythm": "Opportunity -> signal -> action.",
+        },
+        "legal_ops": {
+            "operator_role": "Legal operations coordinator",
+            "risk_tolerance": "Low tolerance for inaccurate filings or missing authority.",
+            "decision_style": "Evidence-led with explicit confirmation gates.",
+            "response_rhythm": "Filing posture -> required facts -> confirmation-gated next step.",
         },
     }.get(domain, {})
 

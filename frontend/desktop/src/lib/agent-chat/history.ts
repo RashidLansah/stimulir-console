@@ -1,5 +1,5 @@
 export interface ChatHistoryMeta {
-  domain?: 'finance_ops' | 'engineering_ops' | 'growth_ops' | 'setup' | string;
+  domain?: 'finance_ops' | 'engineering_ops' | 'growth_ops' | 'legal_ops' | 'setup' | string;
   threadType?: 'task_thread' | 'month_workspace' | 'setup_thread';
   modeContext?: 'swipe' | 'list' | 'kanban';
   monthKey?: string;
@@ -27,7 +27,8 @@ const CHAT_MESSAGES_KEY = 'stimulir_chat_messages';
 const FINANCE_DOMAIN = 'finance_ops';
 const ENGINEERING_DOMAIN = 'engineering_ops';
 const GROWTH_DOMAIN = 'growth_ops';
-const ALL_CHAT_DOMAINS = [FINANCE_DOMAIN, ENGINEERING_DOMAIN, GROWTH_DOMAIN] as const;
+const LEGAL_DOMAIN = 'legal_ops';
+const ALL_CHAT_DOMAINS = [FINANCE_DOMAIN, ENGINEERING_DOMAIN, GROWTH_DOMAIN, LEGAL_DOMAIN] as const;
 export const LOCAL_CHAT_HISTORY_CHANGED_EVENT = 'stimulir:chat-history-changed';
 
 export function emitLocalChatHistoryChanged(): void {
@@ -35,7 +36,7 @@ export function emitLocalChatHistoryChanged(): void {
   window.dispatchEvent(new CustomEvent(LOCAL_CHAT_HISTORY_CHANGED_EVENT));
 }
 
-export function getAllowedChatDomains(input?: boolean | Array<'finance' | 'engineering' | 'growth'>): string[] {
+export function getAllowedChatDomains(input?: boolean | Array<'finance' | 'engineering' | 'growth' | 'legal'>): string[] {
   if (typeof input === 'undefined') {
     return [...ALL_CHAT_DOMAINS];
   }
@@ -49,11 +50,12 @@ export function getAllowedChatDomains(input?: boolean | Array<'finance' | 'engin
     if (keys.has('finance')) domains.push(FINANCE_DOMAIN);
     if (keys.has('engineering')) domains.push(ENGINEERING_DOMAIN);
     if (keys.has('growth')) domains.push(GROWTH_DOMAIN);
+    if (keys.has('legal')) domains.push(LEGAL_DOMAIN);
     return domains.length > 0 ? domains : [...ALL_CHAT_DOMAINS];
   }
 
   const isOverlord = Boolean(input);
-  return isOverlord ? [FINANCE_DOMAIN, ENGINEERING_DOMAIN, GROWTH_DOMAIN] : [FINANCE_DOMAIN];
+  return isOverlord ? [FINANCE_DOMAIN, ENGINEERING_DOMAIN, GROWTH_DOMAIN, LEGAL_DOMAIN] : [FINANCE_DOMAIN];
 }
 
 export function getLocalChatHistorySessions(options?: { allowedDomains?: string[] }): LocalChatHistorySession[] {

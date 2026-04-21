@@ -3,7 +3,8 @@ export type ConnectionStatus = 'online' | 'connecting' | 'offline'
 
 export interface PeerCapabilities {
   hasGpu: boolean
-  hasD2lBridge: boolean
+  hasAdapterRuntime: boolean
+  hasD2lBridge?: boolean
   hasEmbeddedLlm: boolean
   hasConditioning: boolean
   totalMemoryGb: number

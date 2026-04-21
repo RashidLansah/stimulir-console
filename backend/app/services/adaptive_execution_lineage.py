@@ -36,6 +36,7 @@ class AdaptiveExecutionLineageNodeOut(BaseModel):
     kind: str
     label: str
     status: str | None = None
+    health: str | None = None
     timestamp: datetime | None = None
     meta: Dict[str, Any] = Field(default_factory=dict)
 
@@ -51,7 +52,10 @@ class AdaptiveExecutionLineageEventOut(BaseModel):
     kind: str
     title: str
     status: str | None = None
+    severity: str | None = None
     timestamp: datetime | None = None
+    related_node_id: str | None = None
+    duration_ms: int | None = None
     detail: str | None = None
 
 
@@ -78,6 +82,56 @@ def _coerce_source_refs(value: Any) -> List[Dict[str, Any]]:
     if isinstance(value, list):
         return [item for item in value if isinstance(item, dict)]
     return []
+
+
+def _display_adapter_label(
+    adapter_id: str | None,
+    *,
+    scope_type: str | None = None,
+    scope_key: str | None = None,
+) -> str:
+    normalized_scope_key = str(scope_key or "").strip()
+    if normalized_scope_key and _uuid_or_none(normalized_scope_key) is None:
+        return f"{normalized_scope_key} adapter"
+
+    normalized_scope_type = str(scope_type or "").strip()
+    if normalized_scope_type == "business_pattern_pack":
+        return "Business pattern adapter"
+
+    normalized_adapter_id = str(adapter_id or "").strip()
+    if normalized_adapter_id.startswith("d2l-pack-"):
+        return f"adapter-{normalized_adapter_id[len('d2l-pack-'):]}"
+    if normalized_adapter_id.startswith("d2l-"):
+        return f"adapter-{normalized_adapter_id[len('d2l-'):]}"
+    return normalized_adapter_id or "adapter"
+
+
+def _status_health(status: Any) -> str:
+    normalized = str(status or "").strip().lower()
+    if normalized in {
+        "active",
+        "validated",
+        "passed",
+        "executed",
+        "loaded",
+        "selected",
+        "succeeded",
+        "approved",
+        "completed",
+    }:
+        return "ok"
+    if normalized in {"failed", "revoked", "rejected", "cancelled", "dismissed"}:
+        return "fail"
+    if normalized in {"queued", "running", "draft", "compiling", "pending", "paused", "deprecated", "superseded"}:
+        return "warn"
+    return "neutral"
+
+
+def _duration_ms(started_at: datetime | None, completed_at: datetime | None) -> int | None:
+    if started_at is None or completed_at is None:
+        return None
+    delta_ms = int((completed_at - started_at).total_seconds() * 1000)
+    return max(delta_ms, 0)
 
 
 async def _count_model_rows(db: AsyncSession, model: Any, *conditions: Any) -> int:
@@ -241,6 +295,7 @@ async def build_business_adaptive_execution_lineage(
                 kind="business_pattern",
                 label=pattern.pattern_key,
                 status="active" if pattern.active else "inactive",
+                health=_status_health("active" if pattern.active else "inactive"),
                 timestamp=pattern.last_observed_at or pattern.updated_at,
                 meta={
                     "pattern_type": pattern.pattern_type,
@@ -259,12 +314,16 @@ async def build_business_adaptive_execution_lineage(
                 kind="skill_execution",
                 label=execution.skill_id,
                 status=execution.outcome,
+                health=_status_health(execution.outcome),
                 timestamp=execution.created_at,
                 meta={
                     "skill_version": execution.skill_version,
                     "match_tier": execution.match_tier,
+                    "match_score": execution.match_score,
                     "outcome": execution.outcome,
                     "ops_domain": execution.ops_domain,
+                    "execution_time_ms": execution.execution_time_ms,
+                    "capability_keys": execution.capability_keys,
                 },
             )
         )
@@ -277,12 +336,15 @@ async def build_business_adaptive_execution_lineage(
                 kind="internalization_pack",
                 label=pack.title,
                 status=pack.status,
+                health=_status_health(pack.status),
                 timestamp=pack.created_at,
                 meta={
                     "scope_type": pack.scope_type,
                     "scope_key": pack.scope_key,
+                    "base_model_id": pack.base_model_id,
                     "source_kind": pack.source_kind,
                     "quality_score": pack.quality_score,
+                    "promotion_reason": pack.promotion_reason,
                 },
             )
         )
@@ -323,11 +385,17 @@ async def build_business_adaptive_execution_lineage(
                 kind="generation_job",
                 label=job.scope_key or job.scope_type,
                 status=job.status,
+                health=_status_health(job.status),
                 timestamp=job.created_at,
                 meta={
                     "trigger_kind": job.trigger_kind,
                     "scope_type": job.scope_type,
                     "scope_key": job.scope_key,
+                    "base_model_id": job.base_model_id,
+                    "selection_mode": (job.runtime_policy or {}).get("selection_mode"),
+                    "runtime_mode": (job.runtime_policy or {}).get("runtime_mode"),
+                    "result_manifest_id": str(job.result_manifest_id) if job.result_manifest_id else None,
+                    "error_message": job.error_message,
                 },
             )
         )
@@ -354,14 +422,21 @@ async def build_business_adaptive_execution_lineage(
                 id=_stable_lineage_node_id("manifest", manifest.id),
                 column="manifests",
                 kind="adapter_manifest",
-                label=manifest.adapter_id,
+                label=_display_adapter_label(
+                    manifest.adapter_id,
+                    scope_type=manifest.scope_type,
+                    scope_key=manifest.scope_key,
+                ),
                 status=manifest.status,
+                health=_status_health(manifest.status),
                 timestamp=manifest.activated_at or manifest.validated_at or manifest.created_at,
                 meta={
                     "scope_type": manifest.scope_type,
                     "scope_key": manifest.scope_key,
+                    "base_model_id": manifest.base_model_id,
                     "artifact_uri": manifest.artifact_uri,
                     "adapter_version": manifest.adapter_version,
+                    "promotion_reason": manifest.promotion_reason,
                 },
             )
         )
@@ -390,11 +465,17 @@ async def build_business_adaptive_execution_lineage(
                 kind="activation_policy",
                 label=policy.scope_key or policy.scope_type,
                 status=policy.status,
+                health=_status_health(policy.status),
                 timestamp=policy.updated_at or policy.created_at,
                 meta={
+                    "scope_type": policy.scope_type,
+                    "scope_key": policy.scope_key,
+                    "base_model_id": policy.base_model_id,
+                    "base_skill_id": policy.base_skill_id,
                     "selection_mode": policy.selection_mode,
                     "requires_adapter": policy.requires_adapter,
                     "priority": policy.priority,
+                    "manifest_id": str(policy.manifest_id),
                 },
             )
         )
@@ -415,10 +496,15 @@ async def build_business_adaptive_execution_lineage(
                 kind="runtime_activation",
                 label=activation.runtime_mode,
                 status=activation.status,
+                health=_status_health(activation.status),
                 timestamp=activation.created_at,
                 meta={
                     "failure_code": activation.failure_code,
                     "skill_execution_id": str(activation.skill_execution_id) if activation.skill_execution_id else None,
+                    "adapter_manifest_id": str(activation.adapter_manifest_id),
+                    "activation_policy_id": str(activation.activation_policy_id),
+                    "request_scope": activation.request_scope,
+                    "failure_detail": activation.failure_detail,
                 },
             )
         )
@@ -440,7 +526,9 @@ async def build_business_adaptive_execution_lineage(
                 kind="pattern_observation",
                 title=title,
                 status="observed",
+                severity=_status_health("observed"),
                 timestamp=observation.observed_at,
+                related_node_id=_stable_lineage_node_id("pattern", observation.pattern_id),
                 detail=observation.source_kind,
             )
         )
@@ -452,7 +540,10 @@ async def build_business_adaptive_execution_lineage(
                 kind="generation_job",
                 title=job.scope_key or job.scope_type,
                 status=job.status,
+                severity=_status_health(job.status),
                 timestamp=job.completed_at or job.started_at or job.created_at,
+                related_node_id=_stable_lineage_node_id("job", job.id),
+                duration_ms=_duration_ms(job.started_at, job.completed_at),
                 detail=job.error_message or job.trigger_kind,
             )
         )
@@ -464,7 +555,10 @@ async def build_business_adaptive_execution_lineage(
                 kind="adapter_validation",
                 title=validation.validator_kind,
                 status=validation.status,
+                severity=_status_health(validation.status),
                 timestamp=validation.completed_at or validation.created_at,
+                related_node_id=_stable_lineage_node_id("manifest", validation.adapter_manifest_id),
+                duration_ms=_duration_ms(validation.created_at, validation.completed_at),
                 detail=f"score={validation.score}" if validation.score is not None else None,
             )
         )
@@ -476,7 +570,10 @@ async def build_business_adaptive_execution_lineage(
                 kind="runtime_activation",
                 title=activation.runtime_mode,
                 status=activation.status,
+                severity=_status_health(activation.status),
                 timestamp=activation.completed_at or activation.created_at,
+                related_node_id=_stable_lineage_node_id("activation", activation.id),
+                duration_ms=_duration_ms(activation.created_at, activation.completed_at),
                 detail=activation.failure_detail or activation.failure_code,
             )
         )

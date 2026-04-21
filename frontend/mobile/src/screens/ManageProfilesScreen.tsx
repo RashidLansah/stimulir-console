@@ -2658,7 +2658,7 @@ function BusinessProfileEditorModal({
     for (const row of aiWorkspaceAccess?.workspaces || []) {
       const workspaceKey = String(row.workspace || row.key || '').trim().toLowerCase();
       if (!row.effective_enabled || !row.accessible) continue;
-      if (workspaceKey === 'finance' || workspaceKey === 'engineering' || workspaceKey === 'growth') {
+      if (workspaceKey === 'finance' || workspaceKey === 'engineering' || workspaceKey === 'growth' || workspaceKey === 'legal') {
         keys.add(workspaceKey);
       }
     }

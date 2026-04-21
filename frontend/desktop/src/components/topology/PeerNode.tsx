@@ -103,7 +103,7 @@ export function PeerNode({ data }: { data: HybriePeer }) {
 
       <div className="mt-2 flex flex-wrap gap-1">
         <CapabilityBadge label="GPU" active={caps.hasGpu} />
-        <CapabilityBadge label="Adapters" active={caps.hasD2lBridge} />
+        <CapabilityBadge label="Adapters" active={caps.hasAdapterRuntime || Boolean(caps.hasD2lBridge)} />
         <CapabilityBadge label="LLM" active={caps.hasEmbeddedLlm} />
         <CapabilityBadge label="Cond" active={caps.hasConditioning} />
         {data.role === 'cloud' && caps.accessChannel && (

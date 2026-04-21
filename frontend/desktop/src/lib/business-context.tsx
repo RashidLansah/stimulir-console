@@ -76,12 +76,12 @@ function writeCachedBusinessContext(
 function resolveCurrentOpsDomain(): OpsDomain {
   try {
     const pathname = String(window.location?.pathname || '');
-    const fromPath = pathname.match(/^\/(?:ops|mobile)\/(finance|engineering|growth)(?:\/|$)/)?.[1];
-    if (fromPath === 'finance' || fromPath === 'engineering' || fromPath === 'growth') {
+    const fromPath = pathname.match(/^\/(?:ops|mobile)\/(finance|engineering|growth|legal)(?:\/|$)/)?.[1];
+    if (fromPath === 'finance' || fromPath === 'engineering' || fromPath === 'growth' || fromPath === 'legal') {
       return fromPath;
     }
     const fromStorage = String(localStorage.getItem('stimulir_last_ops_domain') || '').trim();
-    if (fromStorage === 'finance' || fromStorage === 'engineering' || fromStorage === 'growth') {
+    if (fromStorage === 'finance' || fromStorage === 'engineering' || fromStorage === 'growth' || fromStorage === 'legal') {
       return fromStorage;
     }
   } catch {

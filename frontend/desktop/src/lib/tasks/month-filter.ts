@@ -5,7 +5,7 @@ export interface MonthScope {
   month: number;
 }
 
-export type TaskMonthScopedDomain = 'finance' | 'engineering' | 'growth';
+export type TaskMonthScopedDomain = 'finance' | 'engineering' | 'growth' | 'legal';
 
 export function filterTasksByMonth(tasks: Task[], scope: MonthScope): Task[] {
   return tasks.filter((task) => {

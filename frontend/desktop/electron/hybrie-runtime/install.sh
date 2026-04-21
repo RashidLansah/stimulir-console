@@ -35,7 +35,7 @@ cleanup_runtime_bin_dir() {
 PLATFORM="$(uname -s)"
 ARCH="$(uname -m)"
 
-HYBRIE_VERSION="${HYBRIE_VERSION:-0.1.23}"
+HYBRIE_VERSION="${HYBRIE_VERSION:-0.1.26}"
 MANIFEST_PATH="$RUNTIME_ROOT/manifest.json"
 INSTALLED_VERSION=""
 
@@ -119,13 +119,13 @@ fi
 cat > "$RUNTIME_ROOT/config/hybrie-config.toml" <<'TOML'
 [server]
 host = "127.0.0.1"
-port = 9090
+port = 9099
 max_concurrent_requests = 1
 request_timeout_seconds = 300
 
 [llm]
 enabled = true
-embedded_runtime_enabled = false
+embedded_runtime_enabled = true
 
 [llm.d2l]
 enabled = true

@@ -113,10 +113,27 @@ function isGrowthTask(task: Task): boolean {
   return false;
 }
 
+function isLegalTask(task: Task): boolean {
+  const extracted = (task.extractedData || {}) as Record<string, any>;
+  const rawDomain = (
+    extracted.ops_domain ?? extracted.operation_domain ?? extracted.domain ?? ''
+  )
+    .toString()
+    .toLowerCase()
+    .trim();
+  const tagSet = new Set((task.tags || []).map((tag) => String(tag).toLowerCase().trim()));
+  const taskType = String(task.type || '').toLowerCase().trim();
+  if (rawDomain === 'legal_ops' || rawDomain === 'legal') return true;
+  if (tagSet.has('legal_ops') || tagSet.has('legal')) return true;
+  if (taskType === 'companies_house_filing' || taskType.startsWith('legal_')) return true;
+  return false;
+}
+
 function matchesOpsDomain(task: Task, opsDomain: OpsDomain): boolean {
   if (opsDomain === 'engineering') return isEngineeringTask(task);
   if (opsDomain === 'growth') return isGrowthTask(task);
-  return !isEngineeringTask(task) && !isGrowthTask(task);
+  if (opsDomain === 'legal') return isLegalTask(task);
+  return !isEngineeringTask(task) && !isGrowthTask(task) && !isLegalTask(task);
 }
 
 function getKanbanStatus(task: Task): 'pending' | 'needs_context' | 'approved' | 'rejected' | 'leased' | 'failed' | null {

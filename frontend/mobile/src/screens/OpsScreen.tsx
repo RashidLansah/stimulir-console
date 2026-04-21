@@ -369,7 +369,6 @@ export function OpsScreen() {
     defaultWorkspace,
     getFeature,
     isWorkspaceAccessible,
-    getWorkspace,
     loading: aiAccessLoading,
     data: aiAccessData,
   } = useBusinessAiAccess(selectedProfileId);
@@ -506,16 +505,6 @@ export function OpsScreen() {
     [profiles, selectedProfileId]
   );
   const governModeEnabled = useMemo(() => isGovernModeEnabled(activeProfile), [activeProfile]);
-  const workspaceOptions = useMemo(
-    () =>
-      availableWorkspaces.map((value) => ({
-        value,
-        label: value === 'engineering' ? 'Engineering' : value === 'growth' ? 'Growth' : 'Finance',
-        preview: Boolean(getWorkspace(value)?.is_preview),
-      })),
-    [availableWorkspaces, getWorkspace]
-  );
-
   useEffect(() => {
     if (aiAccessLoading || !aiAccessData) return;
     if (isWorkspaceAccessible(opsDomain)) return;
@@ -1200,16 +1189,10 @@ export function OpsScreen() {
         visible={businessOpen}
         profiles={profiles}
         selectedProfileId={selectedProfileId}
-        opsDomain={opsDomain}
-        workspaceOptions={workspaceOptions}
         compact={compactUi}
         short={shortHeight}
         onSelectProfile={(id) => {
           void setSelectedProfileId(id);
-          setBusinessOpen(false);
-        }}
-        onSelectDomain={(nextDomain) => {
-          void setOpsDomain(nextDomain);
           setBusinessOpen(false);
         }}
         onClose={() => setBusinessOpen(false)}
@@ -1485,23 +1468,17 @@ function BusinessSheet({
   visible,
   profiles,
   selectedProfileId,
-  opsDomain,
-  workspaceOptions,
   compact,
   short,
   onSelectProfile,
-  onSelectDomain,
   onClose,
 }: {
   visible: boolean;
   profiles: Array<{ id: string; name: string; industry?: string | null }>;
   selectedProfileId: string | null;
-  opsDomain: OpsDomain;
-  workspaceOptions: Array<{ value: OpsDomain; label: string; preview?: boolean }>;
   compact: boolean;
   short: boolean;
   onSelectProfile: (id: string) => void;
-  onSelectDomain: (domain: OpsDomain) => void;
   onClose: () => void;
 }) {
   const stopSheetDismiss = (event: GestureResponderEvent) => {
@@ -1521,7 +1498,7 @@ function BusinessSheet({
                 <Icon name="building-2" size={15} color={colors.mutedForeground} />
                 <Text style={styles.sheetTitle}>Business</Text>
               </View>
-              <Text style={styles.sheetSubtitle}>Switch company and workspace</Text>
+              <Text style={styles.sheetSubtitle}>Switch company profile</Text>
             </View>
             <TouchableOpacity style={styles.sheetClose} onPress={onClose}>
               <Icon name="x" size={16} color={colors.foreground} />
@@ -1552,32 +1529,6 @@ function BusinessSheet({
                 </TouchableOpacity>
               );
             })}
-
-            <View style={styles.workspaceBlock}>
-              <Text style={styles.workspaceLabel}>OPS WORKSPACE</Text>
-              <View style={styles.workspaceRow}>
-                {workspaceOptions.map((domain) => {
-                  const active = opsDomain === domain.value;
-                  return (
-                    <TouchableOpacity
-                      key={domain.value}
-                      style={[styles.workspacePill, compact && styles.workspacePillCompact, active && styles.workspacePillActive]}
-                      onPress={() => onSelectDomain(domain.value)}
-                    >
-                      <View style={styles.workspacePillContent}>
-                        <Text style={[styles.workspacePillText, compact && styles.workspacePillTextCompact, active && styles.workspacePillTextActive]}>{domain.label}</Text>
-                        {domain.preview ? (
-                          <View style={styles.workspacePreviewBadge}>
-                            <Text style={styles.workspacePreviewBadgeText}>Preview</Text>
-                          </View>
-                        ) : null}
-                      </View>
-                    </TouchableOpacity>
-                  );
-                })}
-              </View>
-              <Text style={styles.workspaceHint}>Workspace is part of the company switcher.</Text>
-            </View>
           </ScrollView>
         </Pressable>
       </Pressable>
@@ -2515,62 +2466,6 @@ const styles = StyleSheet.create({
   },
   profileEmptyTitle: { ...typography.bodyStrong, color: colors.foreground },
   profileEmptyText: { ...typography.caption, color: colors.mutedForeground },
-
-  workspaceBlock: {
-    gap: spacing.sm,
-    marginTop: spacing.xs,
-    borderRadius: radii.lg,
-    borderWidth: 1,
-    borderColor: colors.border,
-    backgroundColor: colors.secondarySoft,
-    padding: spacing.md,
-  },
-  workspaceLabel: {
-    ...typography.caption,
-    textTransform: 'uppercase',
-    color: colors.mutedForeground,
-    fontWeight: '700',
-    letterSpacing: 0.6,
-  },
-  workspaceRow: { flexDirection: 'row', gap: spacing.sm },
-  workspacePillContent: { flexDirection: 'row', alignItems: 'center', gap: 6 },
-  workspacePill: {
-    flex: 1,
-    minHeight: 42,
-    borderRadius: radii.md,
-    borderWidth: 1,
-    borderColor: colors.border,
-    backgroundColor: colors.card,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  workspacePillCompact: {
-    minHeight: 38,
-    borderRadius: radii.sm,
-  },
-  workspacePillActive: {
-    borderColor: colors.foreground,
-    backgroundColor: colors.secondary,
-  },
-  workspacePillText: { ...typography.bodyStrong, color: colors.mutedForeground },
-  workspacePillTextCompact: { fontSize: 12, lineHeight: 16 },
-  workspacePillTextActive: { color: colors.foreground, fontWeight: '700' },
-  workspacePreviewBadge: {
-    borderWidth: 1,
-    borderColor: colors.border,
-    backgroundColor: colors.secondarySoft,
-    borderRadius: 999,
-    paddingHorizontal: 6,
-    paddingVertical: 2,
-  },
-  workspacePreviewBadgeText: {
-    ...typography.caption,
-    color: colors.mutedForeground,
-    fontSize: 10,
-    lineHeight: 12,
-    fontWeight: '700',
-  },
-  workspaceHint: { ...typography.caption, color: colors.mutedForeground },
 
   monthGrid: {
     paddingHorizontal: spacing.md,

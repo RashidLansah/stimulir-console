@@ -30,7 +30,7 @@ class Device(Base):
 
     # Capabilities snapshot from the device
     has_gpu = Column(Boolean, nullable=False, default=False)
-    has_d2l_bridge = Column(Boolean, nullable=False, default=False)
+    has_adapter_runtime = Column("has_d2l_bridge", Boolean, nullable=False, default=False)
     has_embedded_llm = Column(Boolean, nullable=False, default=False)
     total_memory_gb = Column(Float, nullable=True)
 
@@ -44,3 +44,11 @@ class Device(Base):
         Index("ix_devices_user_active", "user_id", "active"),
         Index("ix_devices_peer_id", "peer_id", unique=True),
     )
+
+    @property
+    def has_d2l_bridge(self) -> bool:
+        return bool(self.has_adapter_runtime)
+
+    @has_d2l_bridge.setter
+    def has_d2l_bridge(self, value: bool) -> None:
+        self.has_adapter_runtime = bool(value)

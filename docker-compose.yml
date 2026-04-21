@@ -27,9 +27,8 @@ services:
       timeout: 10s
       retries: 3
 
-  # HybrIE - Always-on Docker cloud proxy for local dev.
-  # Keep this separate from the host-native desktop Adaptive Compute runtime,
-  # which binds to 127.0.0.1:8001 when enabled in Electron.
+  # HybrIE - Shared runtime and API surface for the local dev stack.
+  # Local containers use `http://hybrie:8080`; the host exposes the same service on `${HYBRIE_DOCKER_HOST_PORT:-8011}`.
   hybrie:
     image: ghcr.io/tosi-n/hybrie-server:${HYBRIE_SERVER_IMAGE_TAG:-0.1.22}
     platform: linux/amd64
@@ -55,6 +54,9 @@ services:
       - HYBRIE_CLOUD_DEFAULT_MODEL=${HYBRIE_CLOUD_DEFAULT_MODEL:-}
       - HYBRIE_INFERENCE_API_ENABLED=true
       - HYBRIE_INFERENCE_API_BIND=0.0.0.0:8080
+      - HYBRIE_LLM_ENABLED=${HYBRIE_LLM_ENABLED:-false}
+      - HYBRIE_LLM_EMBEDDED_RUNTIME_ENABLED=${HYBRIE_LLM_EMBEDDED_RUNTIME_ENABLED:-false}
+      - HYBRIE_LLM_D2L_ENABLED=${HYBRIE_LLM_D2L_ENABLED:-false}
       - HYBRIE_REQUIRE_BUCKET_MOUNT=${HYBRIE_REQUIRE_BUCKET_MOUNT:-false}
       - HYBRIE_CLOUD_REQUEST_TIMEOUT_SECONDS=${HYBRIE_CLOUD_REQUEST_TIMEOUT_SECONDS:-600}
       - HYBRIE_P2P_ENABLED=${HYBRIE_P2P_ENABLED:-true}
@@ -68,37 +70,8 @@ services:
       - "${HYBRIE_DOCKER_GRPC_HOST_PORT:-9091}:9090"
     networks:
       - stimulir-network
-    depends_on:
-      - d2l-bridge
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8080/v1/health"]
-      interval: 30s
-      timeout: 10s
-      retries: 5
-
-  # D2L Bridge - LoRA adapter generation (pure Python, no GPU requirement).
-  # Always starts as a core service — shared mount lets native HybrIE read generated adapters.
-  d2l-bridge:
-    image: ghcr.io/tosi-n/hybrie-d2l-bridge:${HYBRIE_D2L_BRIDGE_IMAGE_TAG:-0.1.15}
-    platform: linux/amd64
-    restart: unless-stopped
-    environment:
-      - HYBRIE_HF_BUCKET=${HYBRIE_HF_BUCKET:-tosi-n/hybrie-mount}
-      - HYBRIE_MOUNT_ROOT=/hybrie-mounts
-      - HYBRIE_D2L_BASE_MODEL_DIR=/hybrie-mounts/models/public/qwen3-4b-instruct-2507
-      - HYBRIE_D2L_MODEL_CACHE=/hybrie-mounts/cache/doc-to-lora
-      - HYBRIE_D2L_BRIDGE_HOST=0.0.0.0
-      - HYBRIE_D2L_BRIDGE_PORT=8787
-    volumes:
-      - ${HYBRIE_MOUNT_ROOT_HOST:-/Users/tosi-n/hybrie-mounts}:/hybrie-mounts
-      # Identity mount so native HybrIE's host-path output_dir is writable inside the container
-      - ${HYBRIE_MOUNT_ROOT_HOST:-/Users/tosi-n/hybrie-mounts}:${HYBRIE_MOUNT_ROOT_HOST:-/Users/tosi-n/hybrie-mounts}
-    ports:
-      - "8787:8787"
-    networks:
-      - stimulir-network
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8787/health"]
+      test: ["CMD", "curl", "-f", "http://localhost:8080/v1/node-id"]
       interval: 30s
       timeout: 10s
       retries: 5
@@ -341,6 +314,7 @@ services:
       - EXA_API_KEY=${EXA_API_KEY:-}
       - HYBRIE_API_URL=${HYBRIE_INTERNAL_URL:-http://hybrie:8080}
       - HYBRIE_ENDPOINT=${HYBRIE_INTERNAL_URL:-http://hybrie:8080}
+      - HYBRIE_MOUNT_ROOT=/hybrie-mounts
       - ADAPTIVE_EXECUTION_ENABLED=${ADAPTIVE_EXECUTION_ENABLED:-true}
       - ADAPTIVE_EXECUTION_BASE_MODEL_ID=${ADAPTIVE_EXECUTION_BASE_MODEL_ID:-Qwen/Qwen3-4B-Instruct-2507}
       - SKILL_FEEDBACK_DISPATCHER_ENABLED=${SKILL_FEEDBACK_DISPATCHER_ENABLED:-true}
@@ -414,7 +388,7 @@ services:
       - GROWTH_WORKER_MAX_PARALLEL_TASKS=${GROWTH_WORKER_MAX_PARALLEL_TASKS:-10}
       - GROWTH_CHOREO_MAX_LEASES=${GROWTH_CHOREO_MAX_LEASES:-10}
       - GROWTH_WORKER_ENABLED=${GROWTH_WORKER_ENABLED:-false}
-      - APP_ROLE=${APP_ROLE:-api}
+      - APP_ROLE=${BACKEND_APP_ROLE:-api}
       - CODE_RUNTIME_BASE_URL=${BACKEND_CODE_RUNTIME_BASE_URL:-http://code-runtime:2468}
       - CODE_RUNTIME_API_KEY=${CODE_RUNTIME_API_KEY:-code-runtime-dev-token}
       - CODE_RUNTIME_DEFAULT_AGENT=opencode
@@ -434,6 +408,8 @@ services:
     volumes:
       - ./backend:/app
       - ${HOME}/.aws:/aws-config:ro
+      - ${HYBRIE_MOUNT_ROOT_HOST:-/Users/tosi-n/hybrie-mounts}:/hybrie-mounts
+      - ${HYBRIE_MOUNT_ROOT_HOST:-/Users/tosi-n/hybrie-mounts}:${HYBRIE_MOUNT_ROOT_HOST:-/Users/tosi-n/hybrie-mounts}
     depends_on:
       - choreo
       - hybrie
@@ -446,6 +422,7 @@ services:
       interval: 30s
       timeout: 10s
       retries: 3
+      start_period: 180s
 
   # Optional split-role scheduler process
   backend-scheduler:

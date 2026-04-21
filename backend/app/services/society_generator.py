@@ -4,7 +4,7 @@ from typing import Dict, Any, List
 
 from app.core.config import settings
 from app.models.growth import GrowthArtifact, GrowthPersona, DemandSignal, GrowthLead
-from app.services.playbook_generator import call_kimi_k2
+from app.services.playbook_generator import call_primary_llm
 
 logger = logging.getLogger(__name__)
 
@@ -67,13 +67,13 @@ async def generate_society_profile(
     ]
     lead_summary = [
         {
-            "id": str(l.id),
-            "name": l.name,
-            "company": l.company_name or l.company_domain,
-            "title": l.job_title,
-            "icp_score": l.icp_score,
+            "id": str(lead.id),
+            "name": lead.name,
+            "company": lead.company_name or lead.company_domain,
+            "title": lead.job_title,
+            "icp_score": lead.icp_score,
         }
-        for l in leads
+        for lead in leads
     ]
 
     system_prompt = (
@@ -98,12 +98,12 @@ async def generate_society_profile(
     })
 
     try:
-        response = await call_kimi_k2(system_prompt, user_prompt, temperature=0.4)
+        response = await call_primary_llm(system_prompt, user_prompt, temperature=0.4)
     except Exception as exc:
         logger.warning("Society profile generation failed", extra={"error": str(exc)})
         return _fallback_profile(platforms, personas)
 
-    payload = _extract_json(response.get("content", ""))
+    payload = response if "raw_content" not in response else _extract_json(response.get("raw_content", ""))
     if not payload:
         return _fallback_profile(platforms, personas)
 

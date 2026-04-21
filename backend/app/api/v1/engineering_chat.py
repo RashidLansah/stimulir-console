@@ -37,10 +37,10 @@ from app.services.response_quality_gate import (
 )
 from app.services.adaptive_execution_runtime import (
     AdaptiveExecutionSelectionError,
+    adaptive_inference_overrides,
     maybe_select_adaptive_execution,
     merge_adaptive_execution_context,
     PLATFORM_MODEL_MODE_D2L_CHAIN,
-    PLATFORM_MODEL_MODE_D2L_ONLY,
     record_adaptive_execution_executed,
     record_adaptive_execution_failed,
     record_adaptive_execution_loaded,
@@ -1453,10 +1453,8 @@ async def engineering_chat(
             )
 
         platform_model_mode = resolve_platform_model_mode(adaptive_context, adaptive_selection)
-        adaptive_metadata: Optional[Dict[str, Any]] = None
         if adaptive_selection:
             await record_adaptive_execution_loaded(db, selection=adaptive_selection)
-            adaptive_metadata = dict((adaptive_context or {}).get("_adaptive_execution") or adaptive_selection.as_metadata())
             try:
                 adaptive_context_block = None
                 if platform_model_mode == PLATFORM_MODEL_MODE_D2L_CHAIN:
@@ -1486,8 +1484,7 @@ async def engineering_chat(
             system_prompt=assembled_system or None,
             temperature=0.2,
             max_tokens=MAX_OUTPUT_TOKENS,
-            model=adaptive_selection.base_model_id if adaptive_selection and platform_model_mode == PLATFORM_MODEL_MODE_D2L_ONLY else None,
-            metadata=adaptive_metadata if adaptive_selection and platform_model_mode == PLATFORM_MODEL_MODE_D2L_ONLY else None,
+            **adaptive_inference_overrides(adaptive_context, adaptive_selection),
         )
         if not llm_response.get("success"):
             if adaptive_selection:
@@ -2133,7 +2130,7 @@ async def _engineering_chat_stream_impl(
         )
         trace = await trace_cm.__aenter__()
         trace.set_model(
-            getattr(settings, "CODE_RUNTIME_DEFAULT_MODEL", "hybrie-token-factory/moonshotai/Kimi-K2.5"),
+            getattr(settings, "CODE_RUNTIME_DEFAULT_MODEL", "hybrie-token-factory/MiniMaxAI/MiniMax-M2.5-fast"),
             "code-runtime/opencode",
         )
         trace.set_title("EngineeringOps Chat")

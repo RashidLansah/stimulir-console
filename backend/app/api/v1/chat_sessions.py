@@ -31,6 +31,8 @@ DOMAIN_ALIASES = {
     "engineering_ops": "engineering_ops",
     "growth": "growth_ops",
     "growth_ops": "growth_ops",
+    "legal": "legal_ops",
+    "legal_ops": "legal_ops",
 }
 
 FINANCE_CONTEXT_TYPES = {
@@ -39,6 +41,9 @@ FINANCE_CONTEXT_TYPES = {
 }
 ENGINEERING_CONTEXT_TYPES = {
     "engineering_ops_chat",
+}
+LEGAL_CONTEXT_TYPES = {
+    "legal_ops_chat",
 }
 
 
@@ -127,6 +132,8 @@ def _infer_domain(chat: AgentChat) -> str:
         return "engineering_ops"
     if op_domain == "growth_ops":
         return "growth_ops"
+    if op_domain == "legal_ops":
+        return "legal_ops"
 
     ctx = str(chat.context_type or "").strip().lower()
     if ctx in FINANCE_CONTEXT_TYPES or ctx.startswith("finance_"):
@@ -135,6 +142,8 @@ def _infer_domain(chat: AgentChat) -> str:
         return "engineering_ops"
     if ctx.startswith("growth") or ctx.startswith("agent_chat"):
         return "growth_ops"
+    if ctx in LEGAL_CONTEXT_TYPES or "legal" in ctx:
+        return "legal_ops"
     return "finance_ops"
 
 
@@ -443,6 +452,14 @@ async def list_chat_sessions(
                 BusinessOperation.domain == "growth_ops",
                 AgentChat.context_type.like("growth%"),
                 AgentChat.context_type.like("agent_chat%"),
+            )
+        )
+    elif normalized_domain == "legal_ops":
+        filters.append(
+            or_(
+                BusinessOperation.domain == "legal_ops",
+                AgentChat.context_type.in_(LEGAL_CONTEXT_TYPES),
+                AgentChat.context_type.like("legal%"),
             )
         )
 

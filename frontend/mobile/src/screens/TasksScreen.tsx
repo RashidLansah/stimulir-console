@@ -135,7 +135,7 @@ function taskMatchesFilter(task: Task, filterStatus: FilterStatus): boolean {
 
 export function TasksScreen() {
   const navigation = useNavigation<Nav>();
-  const { opsDomain, setOpsDomain } = useOpsDomain();
+  const { opsDomain } = useOpsDomain();
   const { profiles, selectedProfileId, setSelectedProfileId } = useProfiles();
 
   const [viewMode, setViewMode] = useState<ViewMode>('swipe');
@@ -331,9 +331,7 @@ export function TasksScreen() {
         visible={businessOpen}
         profiles={profiles}
         selectedProfileId={selectedProfileId}
-        opsDomain={opsDomain}
         onSelectProfile={setSelectedProfileId}
-        onSelectDomain={(d) => void setOpsDomain(d)}
         onClose={() => setBusinessOpen(false)}
       />
       <FilterDrawer
@@ -667,23 +665,14 @@ function ActionBar({
 
 // ─── Business Drawer ──────────────────────────────────────────────────────────
 
-type OpsDomainValue = 'finance' | 'engineering' | 'growth';
-const OPS_DOMAINS: { value: OpsDomainValue; label: string }[] = [
-  { value: 'finance', label: 'Finance' },
-  { value: 'engineering', label: 'Engineering' },
-  { value: 'growth', label: 'Growth' },
-];
-
 function BusinessDrawer({
-  visible, profiles, selectedProfileId, opsDomain,
-  onSelectProfile, onSelectDomain, onClose,
+  visible, profiles, selectedProfileId,
+  onSelectProfile, onClose,
 }: {
   visible: boolean;
   profiles: { id: string; name: string; industry?: string | null }[];
   selectedProfileId: string | null;
-  opsDomain: string;
   onSelectProfile: (id: string | null) => void;
-  onSelectDomain: (d: OpsDomainValue) => void;
   onClose: () => void;
 }) {
   return (
@@ -697,7 +686,7 @@ function BusinessDrawer({
               </View>
               <View>
                 <Text style={styles.sheetTitle}>Business</Text>
-                <Text style={styles.sheetSubtitle}>Switch company and workspace</Text>
+                <Text style={styles.sheetSubtitle}>Switch company profile</Text>
               </View>
             </View>
             <TouchableOpacity style={styles.sheetClose} onPress={onClose}>
@@ -722,25 +711,6 @@ function BusinessDrawer({
                 </TouchableOpacity>
               );
             })}
-
-            <View style={styles.opsSection}>
-              <Text style={styles.opsLabel}>OPS WORKSPACE</Text>
-              <View style={styles.opsPillsRow}>
-                {OPS_DOMAINS.map(({ value, label }) => {
-                  const active = value === opsDomain;
-                  return (
-                    <TouchableOpacity
-                      key={value}
-                      style={[styles.opsPill, active && styles.opsPillActive]}
-                      onPress={() => { onSelectDomain(value); onClose(); }}
-                    >
-                      <Text style={[styles.opsPillText, active && styles.opsPillTextActive]}>{label}</Text>
-                    </TouchableOpacity>
-                  );
-                })}
-              </View>
-              <Text style={styles.opsHint}>Workspace is part of the company switcher.</Text>
-            </View>
           </ScrollView>
         </Pressable>
       </Pressable>
@@ -1136,21 +1106,6 @@ const styles = StyleSheet.create({
   profileCardActive: { backgroundColor: colors.accent, borderColor: colors.primary },
   profileCardName: { ...typography.bodyStrong, color: colors.foreground },
   profileCardIndustry: { ...typography.caption, color: colors.mutedForeground, marginTop: 2 },
-  opsSection: { gap: spacing.sm, marginTop: spacing.xs },
-  opsLabel: {
-    ...typography.caption, fontWeight: '700', letterSpacing: 0.6,
-    color: colors.mutedForeground, textTransform: 'uppercase',
-  },
-  opsPillsRow: { flexDirection: 'row', gap: spacing.sm },
-  opsPill: {
-    flex: 1, minHeight: 36, borderRadius: radii.md, borderWidth: 1,
-    borderColor: colors.border, backgroundColor: colors.secondary,
-    alignItems: 'center', justifyContent: 'center',
-  },
-  opsPillActive: { borderColor: colors.foreground, backgroundColor: colors.foreground },
-  opsPillText: { ...typography.caption, color: colors.foreground, fontWeight: '600' },
-  opsPillTextActive: { color: colors.primaryForeground, fontWeight: '700' },
-  opsHint: { ...typography.caption, color: colors.mutedForeground },
 
   // Month drawer
   monthGrid: {

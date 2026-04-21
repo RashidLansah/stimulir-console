@@ -133,17 +133,18 @@ function writeSeenMap(map: SeenMap) {
   localStorage.setItem(CHAT_SEEN_KEY, JSON.stringify(map));
 }
 
-type HistoryDomainFilter = 'all' | 'finance_ops' | 'engineering_ops' | 'growth_ops';
+type HistoryDomainFilter = 'all' | 'finance_ops' | 'engineering_ops' | 'growth_ops' | 'legal_ops';
 
 const HISTORY_DOMAIN_OPTIONS: Array<{
   value: HistoryDomainFilter;
   label: string;
-  domainKey?: 'finance_ops' | 'engineering_ops' | 'growth_ops';
+  domainKey?: 'finance_ops' | 'engineering_ops' | 'growth_ops' | 'legal_ops';
 }> = [
   { value: 'all', label: 'All ops' },
   { value: 'finance_ops', label: 'Finance', domainKey: 'finance_ops' },
   { value: 'engineering_ops', label: 'Engineering', domainKey: 'engineering_ops' },
   { value: 'growth_ops', label: 'Growth', domainKey: 'growth_ops' },
+  { value: 'legal_ops', label: 'Legal', domainKey: 'legal_ops' },
 ];
 
 function markHistorySessionSeen(
@@ -166,7 +167,7 @@ export function InboxPopover({
 }: {
   fallbackTaskId: string | null;
   currentMonthKey: string;
-  currentOpsDomain: 'finance' | 'engineering' | 'growth';
+  currentOpsDomain: 'finance' | 'engineering' | 'growth' | 'legal';
   onOpenTask: (taskId: string) => void;
   density?: DesktopHeaderDensity;
 }) {
@@ -214,7 +215,8 @@ export function InboxPopover({
         nextFilter === 'all' ||
         nextFilter === 'finance_ops' ||
         nextFilter === 'engineering_ops' ||
-        nextFilter === 'growth_ops'
+        nextFilter === 'growth_ops' ||
+        nextFilter === 'legal_ops'
       ) {
         setHistoryDomainFilter(nextFilter);
       }
@@ -276,12 +278,15 @@ export function InboxPopover({
     (domain?: string) => {
       if (domain === 'engineering_ops') return '/ops/engineering';
       if (domain === 'growth_ops') return '/ops/growth';
+      if (domain === 'legal_ops') return '/ops/legal';
       if (domain === 'finance_ops') return '/ops/finance';
       return currentOpsDomain === 'engineering'
         ? '/ops/engineering'
         : currentOpsDomain === 'growth'
           ? '/ops/growth'
-          : '/ops/finance';
+          : currentOpsDomain === 'legal'
+            ? '/ops/legal'
+            : '/ops/finance';
     },
     [currentOpsDomain]
   );

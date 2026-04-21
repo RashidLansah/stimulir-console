@@ -15,6 +15,7 @@ if "supabase" not in sys.modules:
 
 from app.api import deps
 from app.api.v1 import business_profiles
+from app.api.v1 import business_settings
 from app.models.task import BusinessProfile
 
 
@@ -51,6 +52,11 @@ def test_adaptive_execution_lineage_requires_billing_access(monkeypatch):
         business_profiles,
         "_get_member_profile_or_403",
         AsyncMock(return_value=(profile, "owner")),
+    )
+    monkeypatch.setattr(
+        business_settings,
+        "ensure_business_ai_feature_accessible",
+        AsyncMock(return_value=None),
     )
     monkeypatch.setattr(
         business_profiles,

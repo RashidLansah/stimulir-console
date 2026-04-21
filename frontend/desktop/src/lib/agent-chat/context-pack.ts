@@ -44,7 +44,7 @@ export interface ContextTaskAttachment {
 }
 
 export interface ContextPack {
-  domain: 'finance_ops' | 'engineering_ops' | 'growth_ops';
+  domain: 'finance_ops' | 'engineering_ops' | 'growth_ops' | 'legal_ops';
   threadType: ThreadTypeTag;
   operationType: 'month_end_close' | 'reporting' | 'forecasting' | 'board_updates' | string;
   mode: 'swipe' | 'list' | 'kanban';
@@ -61,7 +61,7 @@ export function buildContextPack(params: {
   taskId?: string;
   tasks: Task[];
   seed?: string;
-  domain?: 'finance_ops' | 'engineering_ops' | 'growth_ops';
+  domain?: 'finance_ops' | 'engineering_ops' | 'growth_ops' | 'legal_ops';
 }): ContextPack {
   const pickString = (value: unknown): string | null => {
     if (typeof value !== 'string') return null;

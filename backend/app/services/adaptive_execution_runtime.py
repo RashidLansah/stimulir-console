@@ -27,6 +27,10 @@ from app.services.adapter_control_plane import (
     SCOPE_SKILL_ADAPTATION,
 )
 from app.services.adapter_runtime_selector import record_runtime_activation, select_adapter
+from app.services.adapter_runtime_sync import (
+    AdapterRuntimeSyncError,
+    ensure_selection_adapter_registered,
+)
 from app.services.workspace_peer_scheduler import select_workspace_peer_execution_plan
 
 PLATFORM_MODEL_MODE_LLM_DIRECT = "llm_direct"
@@ -118,6 +122,33 @@ def platform_model_mode_requires_adaptive(mode: str | None) -> bool:
         PLATFORM_MODEL_MODE_D2L_ONLY,
         PLATFORM_MODEL_MODE_D2L_CHAIN,
     }
+
+
+def adaptive_inference_overrides(
+    context: dict[str, Any] | None,
+    selection: AdapterSelectionResult | None,
+) -> dict[str, Any]:
+    """Build inference kwargs for an adaptive request.
+
+    Direct/native adaptive requests must always carry metadata so the
+    inference router preserves the explicit local execution mode instead of
+    falling back to its cloud default. Only `d2l_only` needs a base-model
+    override; `d2l_chain` still needs the metadata.
+    """
+
+    if selection is None:
+        return {}
+
+    platform_model_mode = resolve_platform_model_mode(context, selection)
+    if not platform_model_mode_requires_adaptive(platform_model_mode):
+        return {}
+
+    overrides: dict[str, Any] = {
+        "metadata": dict((context or {}).get("_adaptive_execution") or selection.as_metadata()),
+    }
+    if platform_model_mode == PLATFORM_MODEL_MODE_D2L_ONLY:
+        overrides["model"] = selection.base_model_id
+    return overrides
 
 
 async def maybe_select_adaptive_execution(
@@ -239,6 +270,25 @@ async def maybe_select_adaptive_execution(
                 runtime_mode=PEER_RUNTIME_MODE,
                 runtime_context=runtime_context,
             )
+        try:
+            await ensure_selection_adapter_registered(db, selection=selection)
+        except AdapterRuntimeSyncError as exc:
+            failure_detail = str(exc)
+            failed_selection = replace(
+                selection,
+                selected=False,
+                failure_code="adapter_load_failed",
+                failure_detail=failure_detail,
+            )
+            await record_runtime_activation(
+                db,
+                selection=failed_selection,
+                skill_execution_id=skill_execution_id,
+                status=ACTIVATION_STATUS_FAILED,
+                failure_code="adapter_load_failed",
+                failure_detail=failure_detail,
+            )
+            raise AdaptiveExecutionSelectionError(failed_selection) from exc
         return selection
 
     # Missing policy means "not configured yet". Any other failure is a real
@@ -303,8 +353,14 @@ def merge_adaptive_execution_context(
 
 
 def _selection_execution_mode(selection: AdapterSelectionResult) -> str:
+    runtime_context = selection.runtime_context or {}
+    peer_execution = runtime_context.get("peer_execution")
+    if isinstance(peer_execution, dict):
+        execution_mode = _text(peer_execution.get("execution_mode"))
+        if execution_mode:
+            return execution_mode
     if (selection.runtime_mode or "").strip() == PEER_RUNTIME_MODE:
-        return "cloud"
+        return "local"
     return "local"
 
 

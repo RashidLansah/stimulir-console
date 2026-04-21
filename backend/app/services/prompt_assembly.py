@@ -44,6 +44,7 @@ PROMPT_BLOCK_KEYS = {
     "finance_response_schema": "stimulir_finance_response_schema_v1",
     "growth_response_schema": "stimulir_growth_response_schema_v1",
     "engineering_response_schema": "stimulir_engineering_response_schema_v1",
+    "legal_response_schema": "stimulir_legal_response_schema_v1",
 }
 
 # Required blocks gate modular mode. Optional blocks are included when present.
@@ -110,12 +111,14 @@ DOMAIN_OVERLAY_KEYS = {
     "finance_ops": "stimulir_domain_finance_v1",
     "engineering_ops": "stimulir_domain_engineering_v1",
     "growth": "stimulir_domain_growth_v1",
+    "legal_ops": "stimulir_domain_legal_v1",
 }
 
 DOMAIN_RESPONSE_SCHEMA_KEYS = {
     "finance_ops": "finance_response_schema",
     "engineering_ops": "engineering_response_schema",
     "growth": "growth_response_schema",
+    "legal_ops": "legal_response_schema",
 }
 
 SURFACE_MODE_BLOCK_KEYS = {
@@ -205,6 +208,18 @@ _FALLBACK_BLOCKS: dict[str, str] = {
         "- Never fabricate test results or build outputs.\n"
         "- When proposing code changes, show the diff context.\n"
         "- Sandbox outputs: clearly label what came from sandbox execution vs. your analysis."
+    ),
+    "legal_response_schema": (
+        "LegalOps response structure:\n"
+        "1. Filing posture: state what filing or company-secretarial action is needed.\n"
+        "2. Authority and deadline: name the relevant registry/regulator, form, statutory deadline, and consequence when known.\n"
+        "3. Required facts: list only the missing company details needed to proceed.\n"
+        "4. Submission gate: before irreversible filings, summarize the old -> new change and ask for explicit confirmation.\n\n"
+        "Constraints:\n"
+        "- Do not provide regulated legal advice beyond operational filing guidance.\n"
+        "- Never ask for or type passwords, one-time codes, or company authentication codes.\n"
+        "- For Companies House filings, prefer direct WebFiling/official-service paths and record filing references.\n"
+        "- Treat public-register changes as high-impact: verify on the public register after submission when the workflow supports it."
     ),
 }
 

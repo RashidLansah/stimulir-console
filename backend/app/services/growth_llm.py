@@ -27,7 +27,7 @@ logger = logging.getLogger(__name__)
 # HybrIE configuration
 # =============================================================================
 
-DEFAULT_CLOUD_CHAT_MODEL = "MiniMaxAI/MiniMax-M2.5"
+DEFAULT_CLOUD_CHAT_MODEL = "MiniMaxAI/MiniMax-M2.5-fast"
 DEFAULT_LOCAL_CHAT_MODEL = "Qwen/Qwen3-4B-Instruct-2507"
 HYBRIE_VISION_MODEL = "Qwen/Qwen2.5-VL-72B-Instruct"
 DEFAULT_MAX_OUTPUT_TOKENS = 32_000
@@ -57,7 +57,7 @@ class GrowthLLMClient:
     Uses HybrIE unified inference endpoint via shared router.
 
     Supports two models:
-    - Default (Kimi K2.5): General chat and artifact generation
+    - Default (MiniMax M2.5 Fast): General chat and artifact generation
     - Vision (Qwen2.5-VL): Image understanding and multimodal tasks
     """
 

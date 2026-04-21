@@ -50,10 +50,10 @@ from app.services.prompt_calibration import (
 )
 from app.services.adaptive_execution_runtime import (
     AdaptiveExecutionSelectionError,
+    adaptive_inference_overrides,
     maybe_select_adaptive_execution,
     merge_adaptive_execution_context,
     PLATFORM_MODEL_MODE_D2L_CHAIN,
-    PLATFORM_MODEL_MODE_D2L_ONLY,
     record_adaptive_execution_executed,
     record_adaptive_execution_failed,
     record_adaptive_execution_loaded,
@@ -9448,10 +9448,8 @@ async def chat_completion(
     try:
         logger.info("Calling HybrIE LLM...")
         platform_model_mode = resolve_platform_model_mode(adaptive_context, adaptive_selection)
-        adaptive_metadata: Optional[Dict[str, Any]] = None
         if adaptive_selection:
             await record_adaptive_execution_loaded(db, selection=adaptive_selection)
-            adaptive_metadata = dict((adaptive_context or {}).get("_adaptive_execution") or adaptive_selection.as_metadata())
             adaptive_context_block = None
             if platform_model_mode == PLATFORM_MODEL_MODE_D2L_CHAIN:
                 adaptive_context_block = await generate_adaptive_context_block(
@@ -9467,8 +9465,7 @@ async def chat_completion(
             system_prompt=system_prompt,
             temperature=0.7,
             max_tokens=MAX_OUTPUT_TOKENS,
-            model=adaptive_selection.base_model_id if adaptive_selection and platform_model_mode == PLATFORM_MODEL_MODE_D2L_ONLY else None,
-            metadata=adaptive_metadata if adaptive_selection and platform_model_mode == PLATFORM_MODEL_MODE_D2L_ONLY else None,
+            **adaptive_inference_overrides(adaptive_context, adaptive_selection),
         )
 
         logger.info(f"LLM result: success={result.get('success')}, model={result.get('model')}")
@@ -10833,6 +10830,43 @@ async def toggle_auto_execute(
 # AGENT CHAT BROWSER MODE ENDPOINTS
 # =============================================================================
 
+CODE_MODEL_OPTIONS = {
+    "minimax-m2.5-fast": {
+        "id": "MiniMaxAI/MiniMax-M2.5-fast",
+        "name": "MiniMax M2.5 Fast",
+        "description": "Default",
+    },
+    "minimax-m2.1": {
+        "id": "MiniMaxAI/MiniMax-M2.1",
+        "name": "MiniMax M2.1",
+        "description": "Fallback (fast)",
+    },
+    "glm-4.7": {
+        "id": "zai-org/GLM-4.7-FP8",
+        "name": "GLM 4.7",
+        "description": "Alternative reasoning",
+    },
+    "kimi-k2.5": {
+        "id": "MiniMaxAI/MiniMax-M2.5-fast",
+        "name": "MiniMax M2.5 Fast",
+        "description": "Legacy alias for the default model",
+    },
+    "kimi-k2": {
+        "id": "MiniMaxAI/MiniMax-M2.5-fast",
+        "name": "MiniMax M2.5 Fast",
+        "description": "Legacy alias for the default model",
+    },
+}
+
+
+def _resolve_agent_model_selection(model: Optional[str]) -> str:
+    selected = str(model or settings.DEFAULT_AGENT_MODEL).strip()
+    option = CODE_MODEL_OPTIONS.get(selected)
+    if option:
+        return str(option["id"])
+    return selected
+
+
 class BrowserExecuteRequest(BaseModel):
     """Request for agent chat browser execution."""
     chat_session_id: str
@@ -10841,7 +10875,7 @@ class BrowserExecuteRequest(BaseModel):
     target_url: Optional[str] = None  # Specific URL to navigate to
     business_profile_id: Optional[str] = None  # For fetching stored browser context
     conversation_history: Optional[List[ChatMessage]] = None
-    model: Optional[str] = None  # Model key: minimax-m2.1 (default), kimi-k2, glm-4.7
+    model: Optional[str] = None  # Model selection key or provider model id
 
 
 class BrowserExecutionStep(BaseModel):
@@ -11035,7 +11069,7 @@ User Request: {request.message}
 
             # Execute with the agent browser service (headed mode with noVNC)
             # Model selection: use request.model or default from settings
-            selected_model = request.model or settings.DEFAULT_AGENT_MODEL
+            selected_model = _resolve_agent_model_selection(request.model)
 
             result = await execute_growth_browser_task(
                 prompt=task_prompt,
@@ -11259,7 +11293,7 @@ class CodeGenerateRequest(BaseModel):
     execute: bool = True  # Execute after generation
     show_in_terminal: bool = True
     timeout: float = 60.0
-    model: Optional[str] = None  # Model key: minimax-m2.1, kimi-k2, glm-4.7
+    model: Optional[str] = None  # Model selection key or provider model id
     # File content for analysis (from attachments)
     file_content: Optional[str] = None
     file_name: Optional[str] = None
@@ -11301,7 +11335,7 @@ async def execute_code_task(
         )
 
     execute_url = f"{agent_service_url.rstrip('/')}/code/execute"
-    selected_model = request.model or settings.DEFAULT_AGENT_MODEL
+    selected_model = _resolve_agent_model_selection(request.model)
 
     logger.info(f"Code execute request: language={request.language}, model={selected_model}")
 
@@ -11372,7 +11406,7 @@ async def generate_code_task(
         )
 
     generate_url = f"{agent_service_url.rstrip('/')}/code/generate"
-    selected_model = request.model or settings.DEFAULT_AGENT_MODEL
+    selected_model = _resolve_agent_model_selection(request.model)
 
     logger.info(f"Code generate request: language={request.language}, model={selected_model}")
 
@@ -11434,26 +11468,5 @@ async def list_code_models(
     """
     return {
         "default": settings.DEFAULT_AGENT_MODEL,
-        "models": {
-            "kimi-k2.5": {
-                "id": "moonshotai/Kimi-K2.5",
-                "name": "Kimi K2.5",
-                "description": "Default",
-            },
-            "minimax-m2.1": {
-                "id": "MiniMaxAI/MiniMax-M2.1",
-                "name": "MiniMax M2.1",
-                "description": "Fallback (fast)",
-            },
-            "kimi-k2": {
-                "id": "moonshotai/Kimi-K2.5",
-                "name": "Kimi K2 (alias)",
-                "description": "Alias for K2.5",
-            },
-            "glm-4.7": {
-                "id": "zai-org/GLM-4.7-FP8",
-                "name": "GLM 4.7",
-                "description": "Alternative reasoning",
-            },
-        },
+        "models": CODE_MODEL_OPTIONS,
     }

@@ -9,13 +9,14 @@ import {
 import { useProfiles } from '../state/profile';
 import type { BusinessAiAccess, OpsWorkspace } from '../types/api';
 
-const WORKSPACE_ORDER: OpsWorkspace[] = ['finance', 'engineering', 'growth'];
+const WORKSPACE_ORDER: OpsWorkspace[] = ['finance', 'engineering', 'growth', 'legal'];
 
 function normalizeWorkspace(value: unknown): OpsWorkspace | null {
   const key = String(value || '').trim().toLowerCase();
   if (key === 'finance') return 'finance';
   if (key === 'engineering') return 'engineering';
   if (key === 'growth') return 'growth';
+  if (key === 'legal') return 'legal';
   return null;
 }
 

@@ -157,7 +157,7 @@ async def execute_growth_browser_task(
     business_profile_id: Optional[UUID] = None,
     record_session: bool = False,  # Disabled for headless growth workers
     service_url: Optional[str] = None,
-    model: Optional[str] = None,  # Model key: minimax-m2.1, kimi-k2, glm-4.7
+    model: Optional[str] = None,  # Model selection key or provider model id
 ) -> Dict[str, Any]:
     """
     Execute a browser task using the growth-browser-service container.
@@ -173,7 +173,7 @@ async def execute_growth_browser_task(
         business_profile_id: Business profile to get auth context for
         record_session: Whether to record the session (default False for headless)
         service_url: Override for browser service URL
-        model: Model key for LLM (minimax-m2.1, kimi-k2, glm-4.7)
+        model: Model selection key or provider model id for the LLM
 
     The browser-service API expects:
     - task_description: The prompt/instructions
@@ -1114,7 +1114,7 @@ async def generate_artifact_content(
         if trace:
             await trace.log_info(f"Calling LLM for {llm_artifact_type}", {
                 "llm_artifact_type": llm_artifact_type,
-                "model": "moonshotai/Kimi-K2.5",
+                "model": "MiniMaxAI/MiniMax-M2.5-fast",
                 "has_lead_context": lead_context is not None,
             })
 

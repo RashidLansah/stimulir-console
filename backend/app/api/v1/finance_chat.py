@@ -85,10 +85,10 @@ from app.services.llm_runtime import (
 )
 from app.services.adaptive_execution_runtime import (
     AdaptiveExecutionSelectionError,
+    adaptive_inference_overrides,
     maybe_select_adaptive_execution,
     merge_adaptive_execution_context,
     PLATFORM_MODEL_MODE_D2L_CHAIN,
-    PLATFORM_MODEL_MODE_D2L_ONLY,
     record_adaptive_execution_executed,
     record_adaptive_execution_failed,
     record_adaptive_execution_loaded,
@@ -2991,6 +2991,30 @@ def _build_trace_kwargs(context: Optional[Dict[str, Any]], current_user: Optiona
     }
 
 
+def _normalize_ops_domain_tag(value: Any, default: str = "finance_ops") -> str:
+    raw = str(value or default).strip().lower()
+    if raw in {"finance", "finance_ops", "finance_accounting"}:
+        return "finance_ops"
+    if raw in {"engineering", "engineering_ops"}:
+        return "engineering_ops"
+    if raw in {"growth", "growth_ops"}:
+        return "growth_ops"
+    if raw in {"legal", "legal_ops"}:
+        return "legal_ops"
+    return default
+
+
+def _runtime_lane_domain(value: str) -> str:
+    domain = _normalize_ops_domain_tag(value)
+    if domain == "engineering_ops":
+        return "engineering"
+    if domain == "growth_ops":
+        return "growth"
+    if domain == "legal_ops":
+        return "legal"
+    return "finance"
+
+
 def _finance_artifact_augmentation(
     require_artifact: bool,
     preferred_artifact_type: str,
@@ -3110,6 +3134,7 @@ async def _build_finance_assembled_prompt(
     """Build finance system prompt using modular assembly + artifact augmentation."""
     ctx = context or {}
     workspace_mode = _finance_workspace_mode(ctx)
+    domain_tag = _normalize_ops_domain_tag(ctx.get("domain"))
 
     # Extract tool tags for variable substitution
     tool_tags: List[str] = []
@@ -3120,7 +3145,7 @@ async def _build_finance_assembled_prompt(
             break
     tool_tags = tool_tags[:12]
 
-    calibration_vars = build_prompt_calibration_variables("finance_ops", ctx)
+    calibration_vars = build_prompt_calibration_variables(domain_tag, ctx)
     behavioral_vars = build_behavioral_prompt_variables(ctx)
 
     variables = {
@@ -3149,7 +3174,7 @@ async def _build_finance_assembled_prompt(
             "Artifact is the primary deliverable when required; chat commentary is mandatory and should not duplicate the artifact."
         ),
         **calibration_vars,
-        "workspace_domain": "finance_workspace" if workspace_mode else "finance_ops",
+        "workspace_domain": "finance_workspace" if workspace_mode and domain_tag == "finance_ops" else domain_tag,
     }
 
     # Temporal anchor is now injected at the platform level by prompt_assembly.
@@ -3157,7 +3182,7 @@ async def _build_finance_assembled_prompt(
     _month_key = str(ctx.get("month_key") or "").strip()
 
     runtime_context = {
-        "domain": str(ctx.get("domain") or "finance_ops"),
+        "domain": domain_tag,
         "chat_mode": "workspace" if workspace_mode else "ops",
         "operation_type": str(ctx.get("operation_type") or ""),
         "surface_mode": behavioral_vars["surface_mode"],
@@ -3196,7 +3221,7 @@ async def _build_finance_assembled_prompt(
         cap_scope = build_capability_scope(
             context=ctx,
             business_profile_id=str(ctx.get("business_profile_id") or ""),
-            ops_domain="finance_ops",
+            ops_domain=domain_tag,
             mode=str(runtime_context.get("surface_mode") or "chat"),
         )
         runtime_context["capability_manifest"] = render_capability_manifest(
@@ -3205,7 +3230,7 @@ async def _build_finance_assembled_prompt(
 
     assembled = await assemble_prompt(
         db,
-        domain="finance_ops",
+        domain=domain_tag,
         variables=variables,
         runtime_context=runtime_context,
     )
@@ -3897,6 +3922,8 @@ async def finance_chat_completion(
         )
     ctx = dict(request.context or {})
     ctx["business_profile_id"] = str(scope.business_profile_id)
+    domain_tag = _normalize_ops_domain_tag(ctx.get("domain"))
+    ctx["domain"] = domain_tag
 
     charge = prepare_cloud_query_charge(
         context=ctx,
@@ -3939,7 +3966,7 @@ async def finance_chat_completion(
     )
     prompt = _build_prompt_from_messages(request.messages)
     pinned_tasks = extract_pinned_tasks_from_messages(request.messages)
-    pinned_tasks = await hydrate_pinned_tasks_from_db(db, pinned_tasks, scope.business_profile_id, domain=str(ctx.get("domain") or "finance_ops"))
+    pinned_tasks = await hydrate_pinned_tasks_from_db(db, pinned_tasks, scope.business_profile_id, domain=domain_tag)
     ctx_for_policy = _context_with_task_ids_from_pins(ctx, pinned_tasks)
     require_artifact = _artifact_required(ctx_for_policy, last_user_message)
     preferred_artifact_type = _preferred_artifact_type(ctx_for_policy, last_user_message)
@@ -3951,7 +3978,7 @@ async def finance_chat_completion(
     artifact_allowed = require_artifact
     visualization_required = bool(ctx_for_policy.get("visualization_required"))
     persona_selection = select_persona(
-        "finance_ops",
+        domain_tag,
         user_prompt=last_user_message,
         context=ctx_for_policy,
     )
@@ -4052,7 +4079,7 @@ async def finance_chat_completion(
         adaptive_selection = await maybe_select_adaptive_execution(
             db,
             business_profile_id=scope.business_profile_id,
-            ops_domain="finance_ops",
+            ops_domain=domain_tag,
             context=adaptive_context,
         )
         if adaptive_selection:
@@ -4078,14 +4105,12 @@ async def finance_chat_completion(
 
     try:
         platform_model_mode = resolve_platform_model_mode(adaptive_context, adaptive_selection)
-        adaptive_metadata: Optional[Dict[str, Any]] = None
         if adaptive_selection:
             await record_adaptive_execution_loaded(db, selection=adaptive_selection)
-            adaptive_metadata = dict((adaptive_context or {}).get("_adaptive_execution") or adaptive_selection.as_metadata())
             adaptive_context_block = None
             if platform_model_mode == PLATFORM_MODEL_MODE_D2L_CHAIN:
                 adaptive_context_block = await generate_adaptive_context_block(
-                    domain="finance",
+                    domain=_runtime_lane_domain(domain_tag),
                     selection=adaptive_selection,
                     prompt=prompt or last_user_message,
                     context=adaptive_context,
@@ -4097,8 +4122,7 @@ async def finance_chat_completion(
             system_prompt=system_prompt,
             temperature=0.2,
             max_tokens=MAX_OUTPUT_TOKENS,
-            model=adaptive_selection.base_model_id if adaptive_selection and platform_model_mode == PLATFORM_MODEL_MODE_D2L_ONLY else None,
-            metadata=adaptive_metadata if adaptive_selection and platform_model_mode == PLATFORM_MODEL_MODE_D2L_ONLY else None,
+            **adaptive_inference_overrides(adaptive_context, adaptive_selection),
         )
         retried_grid_artifact = False
         if result.get("success"):
@@ -4348,10 +4372,11 @@ async def finance_chat_stream(
         return StreamingResponse(error_stream(), media_type="text/event-stream", headers=sse_headers)
     ctx = dict(request.context or {})
     ctx["business_profile_id"] = str(scope.business_profile_id)
+    domain_tag = _normalize_ops_domain_tag(ctx.get("domain"))
+    ctx["domain"] = domain_tag
 
     last_user_message = user_messages[-1].content
     pinned_tasks = extract_pinned_tasks_from_messages(request.messages)
-    domain_tag = str(ctx.get("domain") or "finance_ops").strip()
     pinned_tasks = await hydrate_pinned_tasks_from_db(db, pinned_tasks, scope.business_profile_id, domain=domain_tag)
     ctx_for_policy = _context_with_task_ids_from_pins(ctx, pinned_tasks)
     require_artifact = _artifact_required(ctx_for_policy, last_user_message)
@@ -4388,7 +4413,7 @@ async def finance_chat_stream(
             cap_scope = build_capability_scope(
                 context=ctx_for_prompt,
                 business_profile_id=str(scope.business_profile_id),
-                ops_domain="finance_ops",
+                ops_domain=domain_tag,
                 mode="chat",
                 default_mode_context="workspace",
             )
@@ -4411,12 +4436,12 @@ async def finance_chat_stream(
                 assistant_text=assistant_text,
             )
     persona_selection = select_persona(
-        "finance_ops",
+        domain_tag,
         user_prompt=last_user_message,
         context=ctx_for_prompt,
     )
     lane_decision = workspace_tool_runtime_orchestrator.resolve_lane(
-        domain="finance",
+        domain=_runtime_lane_domain(domain_tag),
         context=ctx,
     )
     trace: Optional[ChatTraceLogger] = None
@@ -4453,6 +4478,7 @@ async def finance_chat_stream(
         current_user=current_user,
     )
     _stream_context = dict(request.context or {})
+    _skill_domain = _normalize_ops_domain_tag(_stream_context.get("domain"))
 
     # ── Skill matching and injection ──────────────────────────────────
     _active_skill_meta: Optional[Dict[str, Any]] = None
@@ -4491,13 +4517,13 @@ async def finance_chat_stream(
         if not _skill_block:
             _skill_block, _active_skill_meta = await match_and_format_skill(
                 user_message=last_user_message,
-                domain="finance_ops",
+                domain=_skill_domain,
                 runtime_context=_skill_runtime_ctx if _skill_runtime_ctx else None,
             )
         if not _skill_block:
             _skill_block, _active_skill_meta = restore_skill_from_context(
                 request.context,
-                domain="finance_ops",
+                domain=_skill_domain,
                 runtime_context=_skill_runtime_ctx if _skill_runtime_ctx else None,
             )
         if _should_suppress_skill_for_preferred_artifact(
@@ -4563,7 +4589,7 @@ async def finance_chat_stream(
                     match_tier="forced" if _forced_skill_id else None,
                     match_score=None,
                     user_message=last_user_message,
-                    ops_domain="finance_ops",
+                    ops_domain=_skill_domain,
                     chat_session_id=str(request.context.get("sessionId", "") if request.context else ""),
                 )
                 _stream_context["_skill_execution_id"] = str(_skill_exec.id)
@@ -4601,7 +4627,7 @@ async def finance_chat_stream(
         db,
         _stream_context,
         business_profile_id=scope.business_profile_id,
-        ops_domain="finance_ops",
+        ops_domain=_skill_domain,
         active_skill_meta=_active_skill_meta,
         selection_query=last_user_message,
     )
@@ -4619,7 +4645,7 @@ async def finance_chat_stream(
         _adaptive_selection = await maybe_select_adaptive_execution(
             db,
             business_profile_id=scope.business_profile_id,
-            ops_domain="finance_ops",
+            ops_domain=_skill_domain,
             context=_stream_context,
             active_skill_meta=_active_skill_meta,
             skill_execution_id=_adaptive_skill_execution_id,
@@ -4639,7 +4665,7 @@ async def finance_chat_stream(
         if _adaptive_selection:
             _stream_context = merge_adaptive_execution_context(_stream_context, _adaptive_selection)
             lane_decision = workspace_tool_runtime_orchestrator.resolve_lane(
-                domain="finance",
+                domain=_runtime_lane_domain(_skill_domain),
                 context=_stream_context,
             )
     except AdaptiveExecutionSelectionError as exc:
@@ -4656,7 +4682,7 @@ async def finance_chat_stream(
 
     if lane_decision.use_sandbox:
         stream = workspace_tool_runtime_orchestrator.stream_chat_turn(
-            domain="finance",
+            domain=_runtime_lane_domain(_skill_domain),
             context=_stream_context,
             messages=[message.model_dump() for message in request.messages],
             system_prompt=chat_system_prompt,
@@ -4667,7 +4693,7 @@ async def finance_chat_stream(
         return StreamingResponse(
             persist_context_studio_stream(
                 source=stream,
-                domain="finance",
+                domain=_runtime_lane_domain(_skill_domain),
                 context=_stream_context,
                 messages=[message.model_dump() for message in request.messages],
                 system_prompt=chat_system_prompt,
@@ -4679,7 +4705,7 @@ async def finance_chat_stream(
     # Direct LLM path: sandbox not available — stream via orchestrator's
     # direct LLM lane (and eventually the native tool loop when B2+R1 lands).
     stream = workspace_tool_runtime_orchestrator.stream_chat_turn(
-        domain="finance",
+        domain=_runtime_lane_domain(_skill_domain),
         context={**_stream_context, "sandbox_enabled": False, "sandbox_mode": "off"},
         messages=[message.model_dump() for message in request.messages],
         system_prompt=chat_system_prompt,
@@ -4690,7 +4716,7 @@ async def finance_chat_stream(
     return StreamingResponse(
         persist_context_studio_stream(
             source=stream,
-            domain="finance",
+            domain=_runtime_lane_domain(_skill_domain),
             context={**_stream_context, "sandbox_enabled": False, "sandbox_mode": "off"},
             messages=[message.model_dump() for message in request.messages],
             system_prompt=chat_system_prompt,
@@ -4738,18 +4764,19 @@ async def finance_chat_stream_vercel_debug(
         required=True,
         context="finance_chat_stream_vercel_debug",
     )
+    domain_tag = _normalize_ops_domain_tag((request.context or {}).get("domain"))
     pinned_tasks = await hydrate_pinned_tasks_from_db(
         db,
         pinned_tasks,
         scope.business_profile_id,
-        domain=str((request.context or {}).get("domain") or "finance_ops"),
+        domain=domain_tag,
     )
     ctx_for_policy = _context_with_task_ids_from_pins(request.context, pinned_tasks)
     require_artifact = _artifact_required(ctx_for_policy, last_user_message)
     preferred_artifact_type = _preferred_artifact_type(ctx_for_policy, last_user_message)
     visualization_required = bool(ctx_for_policy.get("visualization_required"))
     persona_selection = select_persona(
-        "finance_ops",
+        domain_tag,
         user_prompt=last_user_message,
         context=ctx_for_policy,
     )
@@ -4776,7 +4803,7 @@ async def finance_chat_stream_vercel_debug(
         adaptive_selection = await maybe_select_adaptive_execution(
             db,
             business_profile_id=scope.business_profile_id,
-            ops_domain="finance_ops",
+            ops_domain=domain_tag,
             context=adaptive_context,
         )
         if adaptive_selection:
@@ -4812,14 +4839,12 @@ async def finance_chat_stream_vercel_debug(
         try:
             final_system_prompt = system_prompt
             platform_model_mode = resolve_platform_model_mode(adaptive_context, adaptive_selection)
-            adaptive_metadata: Optional[Dict[str, Any]] = None
             if adaptive_selection:
                 await record_adaptive_execution_loaded(db, selection=adaptive_selection)
-                adaptive_metadata = dict((adaptive_context or {}).get("_adaptive_execution") or adaptive_selection.as_metadata())
                 adaptive_context_block = None
                 if platform_model_mode == PLATFORM_MODEL_MODE_D2L_CHAIN:
                     adaptive_context_block = await generate_adaptive_context_block(
-                        domain="finance",
+                        domain=_runtime_lane_domain(domain_tag),
                         selection=adaptive_selection,
                         prompt=prompt or last_user_message,
                         context=adaptive_context,
@@ -4831,8 +4856,7 @@ async def finance_chat_stream_vercel_debug(
                 system_prompt=final_system_prompt,
                 temperature=0.2,
                 max_tokens=MAX_OUTPUT_TOKENS,
-                model=adaptive_selection.base_model_id if adaptive_selection and platform_model_mode == PLATFORM_MODEL_MODE_D2L_ONLY else None,
-                metadata=adaptive_metadata if adaptive_selection and platform_model_mode == PLATFORM_MODEL_MODE_D2L_ONLY else None,
+                **adaptive_inference_overrides(adaptive_context, adaptive_selection),
             ):
                 canonical = from_legacy_inference_chunk(chunk)
                 if canonical is None:
@@ -4898,8 +4922,9 @@ async def finance_chat_prompt_debug(
     if not user_messages:
         raise HTTPException(status_code=400, detail="No user message provided")
     last_user_message = user_messages[-1].content
+    domain_tag = _normalize_ops_domain_tag((request.context or {}).get("domain"))
     pinned_tasks = extract_pinned_tasks_from_messages(request.messages)
-    pinned_tasks = await hydrate_pinned_tasks_from_db(db, pinned_tasks, scope.business_profile_id, domain=str((request.context or {}).get("domain") or "finance_ops"))
+    pinned_tasks = await hydrate_pinned_tasks_from_db(db, pinned_tasks, scope.business_profile_id, domain=domain_tag)
     ctx_for_policy = _context_with_task_ids_from_pins(request.context, pinned_tasks)
     require_artifact = _artifact_required(ctx_for_policy, last_user_message)
     preferred_artifact_type = _preferred_artifact_type(ctx_for_policy, last_user_message)
@@ -4912,7 +4937,7 @@ async def finance_chat_prompt_debug(
         pinned_tasks=pinned_tasks,
         current_user=current_user,
     )
-    persona_selection = select_persona("finance_ops", user_prompt=last_user_message, context=ctx_for_prompt)
+    persona_selection = select_persona(domain_tag, user_prompt=last_user_message, context=ctx_for_prompt)
     system_prompt = await _build_finance_assembled_prompt(
         db,
         ctx_for_prompt,

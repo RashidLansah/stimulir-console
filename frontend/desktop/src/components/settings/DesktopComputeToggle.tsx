@@ -52,20 +52,20 @@ function bytesToGiB(value: number | null | undefined): number | null {
 
 function describeDesktopRuntime(state: ComputeState, status: HybrieRuntimeStatus | null): string | null {
   if (state === 'cloud') {
-    return 'Toggle on to enable local GPU, mount, bridge, and adaptive compute.'
+    return 'Toggle on to enable local GPU, mount, native adapter generation, and adaptive compute.'
   }
   if (state === 'installing') {
-    return 'Preparing runtime, mount, and bridge.'
+    return 'Preparing runtime, mount, and native adapter generation.'
   }
   if (!status) return null
   if (state === 'connected') {
-    return 'GPU active · Mount ready · Bridge ready · Peer connected'
+    return 'GPU active · Mount ready · Native adapter ready · Peer connected'
   }
 
   const blockers: string[] = []
   if (!status.running) blockers.push('Runtime offline')
   if (!status.readiness?.mountReady) blockers.push('Mount not ready')
-  if (!status.readiness?.bridgeReady) blockers.push('Bridge not ready')
+  if (status.readiness?.mountReady && !status.readiness?.d2lReady) blockers.push('Adapter runtime not ready')
   if (status.running && !status.endpointId) blockers.push('Peer pending')
   return blockers.join(' · ') || 'Adaptive compute not ready'
 }
@@ -128,16 +128,22 @@ export function ComputeStatusDot({
         role: 'desktop',
         business_profile_id: activeProfile?.id || undefined,
         has_gpu: hasGpu,
-        has_d2l_bridge: Boolean(runtimeStatus.readiness?.d2lReady),
+        has_adapter_runtime: Boolean(runtimeStatus.readiness?.d2lReady),
         has_embedded_llm: false,
         total_memory_gb: totalMemoryGb,
         capabilities: capacityProfile
           ? {
               ...capacityProfile,
-              adaptive_compute: runtimeStatus.readiness ?? null,
+              adaptive_compute: {
+                ...(runtimeStatus.readiness ?? {}),
+                adapterRuntimeReady: Boolean(runtimeStatus.readiness?.d2lReady),
+              },
             }
           : {
-              adaptive_compute: runtimeStatus.readiness ?? null,
+              adaptive_compute: {
+                ...(runtimeStatus.readiness ?? {}),
+                adapterRuntimeReady: Boolean(runtimeStatus.readiness?.d2lReady),
+              },
             },
       })
       lastRegistrationRef.current = { endpointId, at: now }
@@ -241,7 +247,7 @@ export function ComputeStatusDot({
         {
           value: 'adapter_generation',
           label: 'Adapter generation',
-          description: 'Reserve the peer for mount-backed D2L adapter builds and heterogenous prep work.',
+          description: 'Reserve the peer for mount-backed adapter builds and heterogenous prep work.',
         },
         {
           value: 'hybrid_compute',

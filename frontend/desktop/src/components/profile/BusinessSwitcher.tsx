@@ -1,13 +1,11 @@
 import React, { useState, useRef, useEffect, useMemo } from 'react';
-import { publishOpsDomainContext, useBusiness } from '@/lib/business-context';
+import { useBusiness } from '@/lib/business-context';
 import {
   Building2,
   ChevronDown,
   Plus,
   Check,
-  LayoutDashboard,
-  BriefcaseBusiness,
-  Wrench
+  LayoutDashboard
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { cn } from '@/lib/utils';
@@ -16,11 +14,15 @@ import { useLocation, useNavigate } from 'react-router-dom';
 import { useIsMobile } from '@/lib/hooks/useIsMobile';
 import { readOverlayState, writeOverlayState } from '@/lib/ui/popover-continuity';
 import { type OpsWorkspace, useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
-import { Badge } from '@/components/ui/badge';
-import { getOpsChatPath, writeLastOpsPrimaryMode } from '@/lib/ops/routing';
-import { reportDomainSwitched } from '@/lib/tutor/use-tutor-completion';
+import { getOpsChatPath } from '@/lib/ops/routing';
 
 type BusinessSwitcherVariant = 'default' | 'header';
+
+const OPS_WORKSPACES: OpsWorkspace[] = ['finance', 'engineering', 'growth', 'legal'];
+
+function isOpsWorkspace(value: unknown): value is OpsWorkspace {
+  return typeof value === 'string' && (OPS_WORKSPACES as readonly string[]).includes(value);
+}
 
 const HEADER_DENSITY_STYLES: Record<
   DesktopHeaderDensity,
@@ -108,39 +110,7 @@ export function BusinessSwitcher({
   const isHeader = variant === 'header';
   const headerStyles = HEADER_DENSITY_STYLES[density];
   const resolvedSubtitle = subtitle ?? activeProfile?.industry ?? 'Accounting';
-  const { availableWorkspaceDomains, defaultWorkspace, getWorkspace } = useBusinessAiAccess();
-
-  const operationOptions = useMemo(() => {
-    const ordered: OpsWorkspace[] = ['finance', 'engineering', 'growth'];
-    const allowed = new Set(availableWorkspaceDomains);
-    return ordered
-      .filter((key) => allowed.has(key))
-      .map((key) => {
-        const workspaceRow = getWorkspace(key);
-        if (key === 'engineering') {
-          return {
-            key,
-            label: 'Engineering',
-            icon: Wrench,
-            preview: Boolean(workspaceRow?.is_preview),
-          };
-        }
-        if (key === 'growth') {
-          return {
-            key,
-            label: 'Growth',
-            icon: LayoutDashboard,
-            preview: Boolean(workspaceRow?.is_preview),
-          };
-        }
-        return {
-          key,
-          label: 'Finance',
-          icon: BriefcaseBusiness,
-          preview: Boolean(workspaceRow?.is_preview),
-        };
-      });
-  }, [availableWorkspaceDomains, getWorkspace]);
+  const { availableWorkspaceDomains, defaultWorkspace } = useBusinessAiAccess();
 
   if (loading && !activeProfile) {
     return (
@@ -154,22 +124,23 @@ export function BusinessSwitcher({
   }
 
   const activeOp = (() => {
-    const fromPath = location.pathname.match(/^\/(?:ops|mobile)\/(finance|engineering|growth)(?:\/|$)/)?.[1];
-    if (fromPath === 'finance' || fromPath === 'engineering' || fromPath === 'growth') {
-      if (operationOptions.some((entry) => entry.key === fromPath)) {
-        return fromPath;
-      }
+    const allowed = new Set<OpsWorkspace>(
+      availableWorkspaceDomains.length > 0 ? availableWorkspaceDomains : [defaultWorkspace]
+    );
+    const fromPath = location.pathname.match(/^\/(?:ops|mobile)\/(finance|engineering|growth|legal)(?:\/|$)/)?.[1];
+    if (isOpsWorkspace(fromPath) && allowed.has(fromPath)) {
+      return fromPath;
     }
     try {
       const last = localStorage.getItem('stimulir_last_ops_domain');
-      if (
-        (last === 'finance' || last === 'engineering' || last === 'growth') &&
-        operationOptions.some((entry) => entry.key === last)
-      ) {
+      if (isOpsWorkspace(last) && allowed.has(last)) {
         return last;
       }
     } catch {
       // ignore
+    }
+    if (allowed.has(defaultWorkspace)) {
+      return defaultWorkspace;
     }
     return defaultWorkspace;
   })();
@@ -183,31 +154,6 @@ export function BusinessSwitcher({
 
   const buildFreshChatToken = (domain: OpsWorkspace, profileId: string | null | undefined, month: string | null) =>
     [domain, profileId || 'none', month || 'none'].join(':');
-
-  const openOps = (domain: OpsWorkspace) => {
-    const rootPrefix = location.pathname.startsWith('/mobile/') ? '/mobile' : '/ops';
-    const month = new URLSearchParams(location.search).get('month');
-    const basePath = `${rootPrefix}/${domain}`;
-    publishOpsDomainContext(domain, { basePath });
-    const target =
-      rootPrefix === '/mobile'
-        ? month
-          ? `${basePath}/inbox/new?month=${month}`
-          : `${basePath}/inbox/new`
-        : getOpsChatPath(domain, {
-            monthKey: month || undefined,
-            freshToken: buildFreshChatToken(domain, activeProfile?.id, month),
-          });
-    writeLastOpsPrimaryMode(domain, 'chat', activeProfile?.id, month || undefined);
-
-    // Report tutor completion when user switches between domains
-    if (activeProfile?.id) {
-      reportDomainSwitched(activeProfile.id);
-    }
-
-    setIsOpen(false);
-    navigate(target);
-  };
 
   return (
     <div className="relative" ref={dropdownRef}>
@@ -292,9 +238,9 @@ export function BusinessSwitcher({
                       const target =
                         rootPrefix === '/mobile'
                           ? `${rootPrefix}/${activeOp}/inbox/new${month ? `?month=${month}` : ''}`
-                          : getOpsChatPath(activeOp as any, {
+                          : getOpsChatPath(activeOp, {
                               monthKey: month || undefined,
-                              freshToken: buildFreshChatToken(activeOp as any, profile.id, month),
+                              freshToken: buildFreshChatToken(activeOp, profile.id, month),
                             });
                       navigate(target);
                     }
@@ -322,43 +268,6 @@ export function BusinessSwitcher({
                   No businesses found.
                 </p>
               )}
-            </div>
-
-            <div className="p-2 border-t border-border bg-secondary/20" data-tutor-target-id="business.switcher.domain">
-              <p className="px-2 py-1 text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
-                Operations
-              </p>
-              <div className="space-y-1">
-                {operationOptions.map((option) => {
-                  const Icon = option.icon;
-                  return (
-                    <button
-                      key={option.key}
-                      onClick={() => openOps(option.key)}
-                      className={cn(
-                        'flex w-full items-center gap-2 rounded-lg px-3 py-2 text-sm transition-colors',
-                        activeOp === option.key
-                          ? 'bg-primary/10 text-foreground'
-                          : 'text-foreground hover:bg-secondary'
-                      )}
-                    >
-                      <Icon className="h-4 w-4 text-primary" />
-                      <span className="flex flex-1 items-center gap-2 text-left">
-                        <span>{option.label}</span>
-                        {option.preview ? (
-                          <Badge
-                            variant="secondary"
-                            className="border-border bg-secondary/50 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground"
-                          >
-                            Preview
-                          </Badge>
-                        ) : null}
-                      </span>
-                      {activeOp === option.key ? <Check className="h-4 w-4" /> : null}
-                    </button>
-                  );
-                })}
-              </div>
             </div>
 
             <div className="p-1 border-t border-border mt-1">

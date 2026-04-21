@@ -10,7 +10,6 @@ import {
   View,
 } from 'react-native';
 
-import type { OpsDomain } from '../../lib/ops-domain';
 import { colors, radii, spacing, typography } from '../../lib/theme';
 import { Icon } from './Icon';
 
@@ -20,33 +19,21 @@ export type BusinessSheetProfile = {
   industry?: string | null;
 };
 
-export type BusinessSheetWorkspaceOption = {
-  value: OpsDomain;
-  label: string;
-  preview?: boolean;
-};
-
 export function BusinessSheet({
   visible,
   profiles,
   selectedProfileId,
-  opsDomain,
-  workspaceOptions,
   compact,
   short,
   onSelectProfile,
-  onSelectDomain,
   onClose,
 }: {
   visible: boolean;
   profiles: BusinessSheetProfile[];
   selectedProfileId: string | null;
-  opsDomain: OpsDomain;
-  workspaceOptions: BusinessSheetWorkspaceOption[];
   compact: boolean;
   short: boolean;
   onSelectProfile: (id: string) => void;
-  onSelectDomain: (domain: OpsDomain) => void;
   onClose: () => void;
 }) {
   const stopSheetDismiss = (event: GestureResponderEvent) => {
@@ -66,7 +53,7 @@ export function BusinessSheet({
                 <Icon name="building-2" size={15} color={colors.mutedForeground} />
                 <Text style={styles.sheetTitle}>Business</Text>
               </View>
-              <Text style={styles.sheetSubtitle}>Switch company and workspace</Text>
+              <Text style={styles.sheetSubtitle}>Switch company profile</Text>
             </View>
             <TouchableOpacity style={styles.sheetClose} onPress={onClose}>
               <Icon name="x" size={16} color={colors.foreground} />
@@ -97,32 +84,6 @@ export function BusinessSheet({
                 </TouchableOpacity>
               );
             })}
-
-            <View style={styles.workspaceBlock}>
-              <Text style={styles.workspaceLabel}>OPS WORKSPACE</Text>
-              <View style={styles.workspaceRow}>
-                {workspaceOptions.map((domain) => {
-                  const active = opsDomain === domain.value;
-                  return (
-                    <TouchableOpacity
-                      key={domain.value}
-                      style={[styles.workspacePill, compact && styles.workspacePillCompact, active && styles.workspacePillActive]}
-                      onPress={() => onSelectDomain(domain.value)}
-                    >
-                      <View style={styles.workspacePillContent}>
-                        <Text style={[styles.workspacePillText, compact && styles.workspacePillTextCompact, active && styles.workspacePillTextActive]}>{domain.label}</Text>
-                        {domain.preview ? (
-                          <View style={styles.workspacePreviewBadge}>
-                            <Text style={styles.workspacePreviewBadgeText}>Preview</Text>
-                          </View>
-                        ) : null}
-                      </View>
-                    </TouchableOpacity>
-                  );
-                })}
-              </View>
-              <Text style={styles.workspaceHint}>Workspace is part of the company switcher.</Text>
-            </View>
           </ScrollView>
         </Pressable>
       </Pressable>
@@ -200,59 +161,4 @@ const styles = StyleSheet.create({
   },
   profileEmptyTitle: { ...typography.bodyStrong, color: colors.foreground },
   profileEmptyText: { ...typography.caption, color: colors.mutedForeground },
-  workspaceBlock: {
-    gap: spacing.sm,
-    marginTop: spacing.xs,
-    borderRadius: radii.lg,
-    borderWidth: 1,
-    borderColor: colors.border,
-    backgroundColor: colors.secondarySoft,
-    padding: spacing.md,
-  },
-  workspaceLabel: {
-    ...typography.caption,
-    textTransform: 'uppercase',
-    color: colors.mutedForeground,
-    fontWeight: '700',
-    letterSpacing: 0.6,
-  },
-  workspaceRow: { flexDirection: 'row', gap: spacing.sm },
-  workspacePillContent: { flexDirection: 'row', alignItems: 'center', gap: 6 },
-  workspacePill: {
-    flex: 1,
-    minHeight: 42,
-    borderRadius: radii.md,
-    borderWidth: 1,
-    borderColor: colors.border,
-    backgroundColor: colors.card,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  workspacePillCompact: {
-    minHeight: 38,
-    borderRadius: radii.sm,
-  },
-  workspacePillActive: {
-    borderColor: colors.foreground,
-    backgroundColor: colors.secondary,
-  },
-  workspacePillText: { ...typography.bodyStrong, color: colors.mutedForeground },
-  workspacePillTextCompact: { fontSize: 12, lineHeight: 16 },
-  workspacePillTextActive: { color: colors.foreground, fontWeight: '700' },
-  workspacePreviewBadge: {
-    borderWidth: 1,
-    borderColor: colors.border,
-    backgroundColor: colors.secondarySoft,
-    borderRadius: 999,
-    paddingHorizontal: 6,
-    paddingVertical: 2,
-  },
-  workspacePreviewBadgeText: {
-    ...typography.caption,
-    color: colors.mutedForeground,
-    fontSize: 10,
-    lineHeight: 12,
-    fontWeight: '700',
-  },
-  workspaceHint: { ...typography.caption, color: colors.mutedForeground },
 });

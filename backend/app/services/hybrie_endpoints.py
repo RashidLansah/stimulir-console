@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import os
+from urllib.parse import urlsplit, urlunsplit
 from typing import Iterable
 
 from app.core.config import settings
 
 _DEFAULT_LOCAL_ENDPOINTS = (
     "http://hybrie:8080",
+    "http://host.docker.internal:8011",
+    "http://localhost:8011",
+    "http://127.0.0.1:8011",
     "http://host.docker.internal:8001",
     "http://localhost:8001",
     "http://127.0.0.1:8001",
@@ -19,7 +23,21 @@ def _normalize_base_url(value: str | None) -> str | None:
     text = str(value or "").strip()
     if not text:
         return None
-    return text.rstrip("/")
+    normalized = text.rstrip("/")
+    try:
+        parts = urlsplit(normalized)
+    except ValueError:
+        return normalized
+    if parts.scheme and parts.hostname == "localhost":
+        port = f":{parts.port}" if parts.port is not None else ""
+        netloc = f"127.0.0.1{port}"
+        if parts.username:
+            auth = parts.username
+            if parts.password:
+                auth = f"{auth}:{parts.password}"
+            netloc = f"{auth}@{netloc}"
+        return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+    return normalized
 
 
 def resolve_hybrie_base_urls(preferred: str | None = None) -> list[str]:

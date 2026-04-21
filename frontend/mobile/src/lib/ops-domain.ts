@@ -1,6 +1,6 @@
 import type { Task } from '../types/api';
 
-export type OpsDomain = 'finance' | 'engineering' | 'growth';
+export type OpsDomain = 'finance' | 'engineering' | 'growth' | 'legal';
 
 function toTagSet(tags: unknown): Set<string> {
   const list = Array.isArray(tags) ? tags : [];
@@ -36,8 +36,20 @@ export function isGrowthTask(task: Task): boolean {
   return false;
 }
 
+export function isLegalTask(task: Task): boolean {
+  const rawDomain = getRawDomain(task);
+  const tagSet = toTagSet(task.tags);
+  const taskType = String(task.task_type || '').toLowerCase().trim();
+
+  if (rawDomain === 'legal_ops' || rawDomain === 'legal') return true;
+  if (tagSet.has('legal_ops') || tagSet.has('legal')) return true;
+  if (taskType === 'companies_house_filing' || taskType.startsWith('legal_')) return true;
+  return false;
+}
+
 export function matchesOpsDomain(task: Task, opsDomain: OpsDomain): boolean {
   if (opsDomain === 'engineering') return isEngineeringTask(task);
   if (opsDomain === 'growth') return isGrowthTask(task);
-  return !isEngineeringTask(task) && !isGrowthTask(task);
+  if (opsDomain === 'legal') return isLegalTask(task);
+  return !isEngineeringTask(task) && !isGrowthTask(task) && !isLegalTask(task);
 }

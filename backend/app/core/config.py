@@ -43,8 +43,8 @@ class Settings(BaseSettings):
     REDIS_URL: str = "redis://localhost:6379"
 
     # HybrIE
-    # Local dev default: native HybrIE on :8001 (Metal) or docker-compose mapping (hybrie:8080 -> :8001).
-    HYBRIE_ENDPOINT: str = "http://localhost:8001"
+    # Local dev default: the script-managed HybrIE runtime on :8011.
+    HYBRIE_ENDPOINT: str = "http://localhost:8011"
 
     # Supabase Auth
     SUPABASE_URL: str
@@ -128,8 +128,8 @@ class Settings(BaseSettings):
     # Bookkeeper browser model retry policy:
     # - Use the primary model for early attempts to maximize repeatability.
     # - Switch to the secondary model only on tail retries for model diversity.
-    BOOKKEEPER_RETRY_PRIMARY_MODEL: str = "moonshotai/Kimi-K2.5"
-    BOOKKEEPER_RETRY_SECONDARY_MODEL: str = "moonshotai/Kimi-K2.5"
+    BOOKKEEPER_RETRY_PRIMARY_MODEL: str = "MiniMaxAI/MiniMax-M2.5-fast"
+    BOOKKEEPER_RETRY_SECONDARY_MODEL: str = "MiniMaxAI/MiniMax-M2.5-fast"
     BOOKKEEPER_RETRY_SECONDARY_START_ATTEMPT: int = 5
     BOOKKEEPER_PAID_MATCH_V2_ENABLED: bool = True
     BOOKKEEPER_PAID_MATCH_V2_MODEL: str = ""
@@ -144,7 +144,7 @@ class Settings(BaseSettings):
     # Global LLM API Keys (used when business settings have "use_global")
     # ============================================
     HYBRIE_API_KEY: str = "hybrie"  # Default key for local HybrIE
-    HYBRIE_API_URL: str = "http://localhost:8001"  # Local HybrIE inference API base
+    HYBRIE_API_URL: str = "http://localhost:8011"  # Local HybrIE inference API base
     INFERENCE_ROUTER_DEFAULT_PROVIDER: str = "hybrie"
     INFERENCE_ROUTER_ALLOWED_PROVIDERS: str = "hybrie"
     INFERENCE_ROUTER_FALLBACK_PROVIDERS: str = ""
@@ -161,7 +161,7 @@ class Settings(BaseSettings):
     ADAPTIVE_EXECUTION_ENABLED: bool = False
     ADAPTIVE_EXECUTION_BASE_MODEL_ID: str = "Qwen/Qwen3-4B-Instruct-2507"
     ADAPTIVE_EXECUTION_RUNTIME_MODE: str = "local_gpu"
-    ADAPTIVE_EXECUTION_DEFAULT_PLATFORM_MODEL_MODE: str = "llm_direct"
+    ADAPTIVE_EXECUTION_DEFAULT_PLATFORM_MODEL_MODE: str = "d2l_chain"
     ADAPTIVE_EXECUTION_AUTO_SELECT_SKILL_ADAPTERS: bool = True
     ADAPTIVE_EXECUTION_AUTO_SELECT_BUSINESS_PATTERNS: bool = True
     ADAPTIVE_EXECUTION_GENERATION_BATCH_SIZE: int = 5
@@ -598,7 +598,7 @@ class Settings(BaseSettings):
     CODE_RUNTIME_BASE_URL: str = ""
     CODE_RUNTIME_API_KEY: str = ""
     CODE_RUNTIME_DEFAULT_AGENT: str = "opencode"
-    CODE_RUNTIME_DEFAULT_MODEL: str = "hybrie-token-factory/moonshotai/Kimi-K2.5"
+    CODE_RUNTIME_DEFAULT_MODEL: str = "hybrie-token-factory/MiniMaxAI/MiniMax-M2.5-fast"
     CODE_RUNTIME_DEFAULT_PERMISSION_MODE: str = "bypass"
     CODE_RUNTIME_USE_REST_API: bool = True  # REST API is the default for code-runtime.
     CODE_RUNTIME_DEFAULT_AGENT_MODE: str = "build"
@@ -643,8 +643,8 @@ class Settings(BaseSettings):
     # Unified Agent Container Configuration
     # ============================================
     # Default model for agent tasks (browser + code modes)
-    DEFAULT_AGENT_MODEL: str = "kimi-k2.5"
-    # All models accessed via HybrIE relay
+    DEFAULT_AGENT_MODEL: str = "minimax-m2.5-fast"
+    # All models accessed via HybrIE
     AGENT_MODEL_BASE_URL: str = "http://localhost:9090"
 
     # ============================================

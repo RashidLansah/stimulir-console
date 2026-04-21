@@ -215,6 +215,13 @@ AI_WORKSPACE_DEFAULTS: Dict[str, Dict[str, Any]] = {
         "superadmin_only": False,
         "business_admin_toggleable": False,
     },
+    "legal": {
+        "label": "Legal Ops",
+        "enabled": True,
+        "is_preview": False,
+        "superadmin_only": False,
+        "business_admin_toggleable": True,
+    },
 }
 
 AI_WORKER_DEFAULTS: Dict[str, Dict[str, Any]] = {

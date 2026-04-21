@@ -5,8 +5,9 @@ import * as WebBrowser from 'expo-web-browser';
 
 import type { RootStackParamList } from '../navigation/types';
 import { parseDeepLink } from '../navigation/domain-routing';
+import type { OpsDomain } from '../lib/ops-domain';
 
-type SetOpsDomain = (next: 'finance' | 'engineering' | 'growth') => Promise<void>;
+type SetOpsDomain = (next: OpsDomain) => Promise<void>;
 
 function isLikelyFileUrl(urlValue: string): boolean {
   const value = String(urlValue || '').trim();
@@ -41,7 +42,7 @@ export function useNativeDeepLinks(params: {
         return;
       }
 
-      const toMain = async (screen: 'Home' | 'Inbox' | 'Live' | 'More', domain: 'finance' | 'engineering' | 'growth') => {
+      const toMain = async (screen: 'Home' | 'Inbox' | 'Live' | 'More', domain: OpsDomain) => {
         await setOpsDomain(domain);
         if (screen === 'More') {
           navigationRef.navigate('Main', {

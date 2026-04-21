@@ -41,7 +41,7 @@ class CapabilityFilters(BaseModel):
 
 class CapabilityScope(BaseModel):
     businessProfileId: Optional[str] = None
-    opsDomain: Literal["finance_ops", "growth_ops", "engineering_ops"]
+    opsDomain: Literal["finance_ops", "growth_ops", "engineering_ops", "legal_ops"]
     monthKey: Optional[str] = None
     taskId: Optional[str] = None
     topicId: Optional[str] = None
@@ -383,7 +383,7 @@ async def get_onboarding_status(
 @router.get("", response_model=CapabilityListResponse)
 async def list_capabilities(
     request: Request,
-    ops_domain: Literal["finance_ops", "growth_ops", "engineering_ops"] = Query(alias="opsDomain"),
+    ops_domain: Literal["finance_ops", "growth_ops", "engineering_ops", "legal_ops"] = Query(alias="opsDomain"),
     business_profile_id: Optional[str] = Query(default=None, alias="businessProfileId"),
     month_key: Optional[str] = Query(default=None, alias="monthKey"),
     task_id: Optional[str] = Query(default=None, alias="taskId"),

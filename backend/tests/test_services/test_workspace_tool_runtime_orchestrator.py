@@ -8,6 +8,9 @@ from uuid import uuid4
 
 import pytest
 
+from app.services import adaptive_execution_runtime as runtime
+from app.services.adaptive_execution_runtime import PLATFORM_MODEL_MODE_D2L_ONLY
+from app.services.adapter_control_plane import PEER_RUNTIME_MODE
 from app.services.coding_runtime_client import CodingRuntimeClientError
 from app.services.autumn import AutumnError
 from app.services.workspace_tool_runtime_orchestrator import WorkspaceToolRuntimeOrchestrator
@@ -216,6 +219,93 @@ def test_strip_send_email_preview_noise_removes_malformed_send_via_email_json():
     )
 
     assert cleaned == ""
+
+
+def test_build_adaptive_runtime_metadata_ignores_cloud_context_for_peer_execution():
+    selection = SimpleNamespace(
+        runtime_mode=PEER_RUNTIME_MODE,
+        runtime_context={"peer_execution": {"peer_id": "peer-remote-1", "execution_mode": "local"}},
+        policy_id=uuid4(),
+        manifest_id=uuid4(),
+        manifest={},
+        policy={},
+        as_metadata=lambda: {
+            "selected": True,
+            "runtime_context": {"peer_execution": {"peer_id": "peer-remote-1", "execution_mode": "local"}},
+        },
+    )
+
+    metadata = WorkspaceToolRuntimeOrchestrator._build_adaptive_runtime_metadata(
+        selection,
+        context={
+            "execution_mode": "cloud",
+            "platform_model_mode": PLATFORM_MODEL_MODE_D2L_ONLY,
+        },
+        active_skill_id="finance_task_status",
+        active_skill_version="1.0.0",
+    )
+
+    assert metadata["execution_mode"] == "local"
+    assert metadata["runtime_mode"] == PEER_RUNTIME_MODE
+
+
+@pytest.mark.asyncio
+async def test_stream_chat_turn_passes_local_adaptive_metadata_for_d2l_chain(monkeypatch):
+    orchestrator = WorkspaceToolRuntimeOrchestrator()
+    business_profile_id = uuid4()
+    selection = runtime.AdapterSelectionResult(
+        selected=True,
+        failure_code=None,
+        failure_detail=None,
+        business_profile_id=business_profile_id,
+        scope_type=runtime.SCOPE_BUSINESS_PATTERN,
+        scope_key=str(business_profile_id),
+        base_model_id="Qwen/Qwen3-4B-Instruct-2507",
+        policy_id=uuid4(),
+        manifest_id=uuid4(),
+        adapter_id="adapter-test-chain",
+        artifact_uri="hf://mount/adapters/test/chain/adapter_model.safetensors",
+        artifact_hash="sha256:deadbeef",
+        runtime_mode=PEER_RUNTIME_MODE,
+        runtime_context={"peer_execution": {"peer_id": "peer-remote-1", "execution_mode": "local"}},
+    )
+    adaptive_context = runtime.merge_adaptive_execution_context(
+        {"platform_model_mode": runtime.PLATFORM_MODEL_MODE_D2L_CHAIN},
+        selection,
+    )
+    adaptive_context["business_profile_id"] = str(business_profile_id)
+
+    captured: dict[str, object] = {}
+
+    async def fake_iter_direct_llm_events(**kwargs):
+        captured.update(kwargs)
+        yield {"type": "turn.ended", "data": {}}
+
+    monkeypatch.setattr(orchestrator, "_iter_direct_llm_events", fake_iter_direct_llm_events)
+    monkeypatch.setattr(
+        "app.services.workspace_tool_runtime_orchestrator.record_runtime_activation",
+        AsyncMock(return_value=None),
+    )
+    monkeypatch.setattr(
+        "app.services.workspace_tool_runtime_orchestrator.generate_adaptive_context_block",
+        AsyncMock(return_value="<adaptive_context>ctx</adaptive_context>"),
+    )
+
+    payloads: list[dict] = []
+    async for line in orchestrator.stream_chat_turn(
+        domain="finance",
+        context=adaptive_context,
+        messages=[{"role": "user", "content": "Show finance task status"}],
+        system_prompt="finance prompt",
+        db=AsyncMock(),
+        current_user={"id": str(uuid4())},
+    ):
+        payloads.append(_parse_sse_line(line))
+
+    assert captured["metadata"]["execution_mode"] == "local"
+    assert captured["metadata"]["preferred_peer_id"] == "peer-remote-1"
+    assert "model" not in captured
+    assert any(payload.get("type") == "runtime_selected" for payload in payloads)
 
 
 @pytest.mark.asyncio

@@ -186,7 +186,7 @@ interface BusinessAiWorkspaceToggleState {
   scope: 'workspace' | 'worker' | 'feature';
   key: string;
   label: string;
-  workspace?: 'finance' | 'engineering' | 'growth' | null;
+  workspace?: 'finance' | 'engineering' | 'growth' | 'legal' | null;
   business_enabled: boolean;
   platform_enabled: boolean;
   effective_enabled: boolean;
@@ -199,8 +199,8 @@ interface BusinessAiWorkspaceToggleState {
 interface BusinessAiAccessState {
   business_profile_id: string;
   is_superadmin: boolean;
-  default_workspace: 'finance' | 'engineering' | 'growth' | null;
-  available_workspaces: Array<'finance' | 'engineering' | 'growth'>;
+  default_workspace: 'finance' | 'engineering' | 'growth' | 'legal' | null;
+  available_workspaces: Array<'finance' | 'engineering' | 'growth' | 'legal'>;
   workspaces: BusinessAiWorkspaceToggleState[];
   workers: BusinessAiWorkspaceToggleState[];
   features: BusinessAiWorkspaceToggleState[];
@@ -766,7 +766,7 @@ export function BusinessProfileEditor({
     for (const row of aiWorkspaceAccess?.workspaces || []) {
       const workspaceKey = String(row.workspace || row.key || '').trim().toLowerCase();
       if (!row.effective_enabled || !row.accessible) continue;
-      if (workspaceKey === 'finance' || workspaceKey === 'engineering' || workspaceKey === 'growth') {
+      if (workspaceKey === 'finance' || workspaceKey === 'engineering' || workspaceKey === 'growth' || workspaceKey === 'legal') {
         keys.add(workspaceKey);
       }
     }

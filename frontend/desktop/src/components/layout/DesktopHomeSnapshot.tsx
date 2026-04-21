@@ -6,6 +6,7 @@ import {
   Clock3,
   HandCoins,
   RefreshCw,
+  Scale,
   TrendingUp,
   Wrench,
 } from 'lucide-react';
@@ -47,6 +48,12 @@ const DOMAIN_COPY: Record<
     title: 'Pipeline snapshot first',
     description: 'Render pipeline signal density first, then bring in the full board.',
     icon: TrendingUp,
+  },
+  legal: {
+    eyebrow: 'Legal',
+    title: 'Filing snapshot first',
+    description: 'Show governance status first, then hydrate filings and legal records.',
+    icon: Scale,
   },
 };
 

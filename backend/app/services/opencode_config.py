@@ -9,7 +9,7 @@ This approach (inspired by OpenWork) allows us to:
 
 Usage:
     from app.services.opencode_config import generate_opencode_config
-    
+
     config_path = generate_opencode_config()
     # OpenCode will use this config when OPENCODE_CONFIG env var is set
 """
@@ -34,8 +34,8 @@ HYBRIE_API_URL = settings.HYBRIE_API_URL.rstrip("/")
 
 # Available HybrIE models (via Token Factory)
 HYBRIE_MODELS = {
-    "moonshotai/Kimi-K2.5": {
-        "name": "Kimi K2.5",
+    "MiniMaxAI/MiniMax-M2.5-fast": {
+        "name": "MiniMax M2.5 Fast",
         "limit": {
             "context": 131072,
             "output": 8192,
@@ -58,7 +58,7 @@ HYBRIE_MODELS = {
 }
 
 # Default model for analysis
-DEFAULT_HYBRIE_MODEL = "moonshotai/Kimi-K2.5"
+DEFAULT_HYBRIE_MODEL = "MiniMaxAI/MiniMax-M2.5-fast"
 
 
 def get_config_dir() -> Path:
@@ -73,31 +73,31 @@ def generate_opencode_config(
 ) -> str:
     """
     Generate OpenCode configuration file with HybrIE provider.
-    
+
     Args:
         enabled_providers: List of providers to enable (defaults to hybrie + anthropic)
         custom_models: Additional models to add to providers
-        
+
     Returns:
         Path to the generated config file
     """
     config_dir = get_config_dir()
     config_path = config_dir / "opencode.json"
-    
+
     # Default providers
     if enabled_providers is None:
         enabled_providers = ["hybrie", "anthropic", "openai"]
-    
+
     # Build config
     config: Dict[str, Any] = {
         "$schema": "https://opencode.ai/config.json",
         "enabled_providers": enabled_providers,
         "permission": "allow",  # Auto-allow for headless operation
     }
-    
+
     # Add provider configurations
     providers: Dict[str, Any] = {}
-    
+
     # Configure HybrIE
     # This is an OpenAI-compatible provider endpoint
     if "hybrie" in enabled_providers:
@@ -109,26 +109,26 @@ def generate_opencode_config(
             },
             "models": HYBRIE_MODELS,
         }
-        
+
         # Add API key from settings if available (via env var reference)
         # OpenCode supports {env:VAR_NAME} syntax for env vars
         if settings.HYBRIE_API_KEY:
             hybrie_config["options"]["apiKey"] = "{env:HYBRIE_API_KEY}"
-        
+
         providers["hybrie"] = hybrie_config
-        
+
         # If custom models provided for HybrIE, merge them
         if custom_models and "hybrie" in custom_models:
             providers["hybrie"]["models"].update(custom_models["hybrie"])
-    
+
     # Add other provider configs if needed
     if providers:
         config["provider"] = providers
-    
+
     # Write config file
     config_json = json.dumps(config, indent=2)
     config_path.write_text(config_json)
-    
+
     logger.info(f"Generated OpenCode config at: {config_path}")
     return str(config_path)
 
@@ -136,29 +136,29 @@ def generate_opencode_config(
 def generate_auth_json() -> str:
     """
     Generate auth.json with API keys from settings.
-    
+
     OpenCode stores credentials in ~/.local/share/opencode/auth.json
     but we can also set env vars which OpenCode reads.
-    
+
     Returns:
         Path to the generated auth file
     """
     config_dir = get_config_dir()
     auth_path = config_dir / "auth.json"
-    
+
     auth: Dict[str, Any] = {}
-    
+
     # Add HybrIE credentials if available
     if settings.HYBRIE_API_KEY:
         auth["hybrie"] = {
             "type": "api_key",
             "api_key": settings.HYBRIE_API_KEY,
         }
-    
+
     # Write auth file
     auth_json = json.dumps(auth, indent=2)
     auth_path.write_text(auth_json)
-    
+
     logger.info(f"Generated OpenCode auth at: {auth_path}")
     return str(auth_path)
 
@@ -166,10 +166,10 @@ def generate_auth_json() -> str:
 def get_opencode_env() -> Dict[str, str]:
     """
     Get environment variables for OpenCode subprocess.
-    
+
     OpenCode reads API keys from environment variables.
     The env var names follow the pattern: {PROVIDER}_API_KEY
-    
+
     Returns:
         Dict of environment variables to pass to subprocess
     """
@@ -177,47 +177,47 @@ def get_opencode_env() -> Dict[str, str]:
         **os.environ,
         "NO_COLOR": "1",  # Disable ANSI colors for parsing
     }
-    
+
     # Get config path
     config_path = generate_opencode_config()
     env["OPENCODE_CONFIG"] = config_path
-    
+
     # HybrIE uses HYBRIE_API_KEY
     if settings.HYBRIE_API_KEY:
         env["HYBRIE_API_KEY"] = settings.HYBRIE_API_KEY
-    
+
     # Also support standard provider keys
     # OpenCode auto-detects these for built-in providers
-    
+
     return env
 
 
 def get_hybrie_model_id(model_name: str = None) -> str:
     """
     Get the full model ID for HybrIE.
-    
+
     Args:
         model_name: Short model name or None for default
-        
+
     Returns:
         Full model ID in provider/model format
     """
     if model_name is None:
         model_name = DEFAULT_HYBRIE_MODEL
-    
+
     # If already has provider prefix, return as-is
     if "/" in model_name and model_name.startswith("hybrie-token-factory/"):
         return model_name
-    
+
     # Check if it's a known HybrIE model
     if model_name in HYBRIE_MODELS:
         return f"hybrie-token-factory/{model_name}"
-    
+
     # Check partial matches
     for model_id in HYBRIE_MODELS:
         if model_name.lower() in model_id.lower():
             return f"hybrie-token-factory/{model_id}"
-    
+
     # Return with HybrIE prefix if unknown
     return f"hybrie-token-factory/{model_name}"
 
@@ -225,9 +225,9 @@ def get_hybrie_model_id(model_name: str = None) -> str:
 def ensure_opencode_config() -> Dict[str, str]:
     """
     Ensure OpenCode config exists and return env vars.
-    
+
     Convenience function that handles config generation.
-    
+
     Returns:
         Dict of environment variables for subprocess
     """

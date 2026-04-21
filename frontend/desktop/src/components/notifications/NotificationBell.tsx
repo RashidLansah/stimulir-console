@@ -118,9 +118,10 @@ export function NotificationBell({ onOpenTask }: NotificationBellProps) {
   const lastUnreadCountRef = useRef<number | null>(null);
   const lastNotifiedIdRef = useRef<string | null>(null);
   const { activeProfile } = useBusiness();
-  const currentOpsDomain = useMemo<'finance' | 'engineering' | 'growth'>(() => {
+  const currentOpsDomain = useMemo<'finance' | 'engineering' | 'growth' | 'legal'>(() => {
     if (location.pathname.includes('/ops/engineering')) return 'engineering';
     if (location.pathname.includes('/ops/growth')) return 'growth';
+    if (location.pathname.includes('/ops/legal')) return 'legal';
     return 'finance';
   }, [location.pathname]);
   const continuityKey = useMemo(

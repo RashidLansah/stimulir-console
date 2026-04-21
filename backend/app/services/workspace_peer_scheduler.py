@@ -111,6 +111,8 @@ def _build_execution_plan(
     if not _is_online(device.last_seen_at or device.registered_at):
         return None
 
+    adaptive_ready = _adaptive_compute_ready(device)
+
     if workload == PEER_WORKLOAD_ADAPTIVE:
         if not bool(admission.allow_adapter_generation):
             return None
@@ -118,7 +120,7 @@ def _build_execution_plan(
             return None
         if not bool(device.has_gpu):
             return None
-        if not bool(device.has_d2l_bridge):
+        if not adaptive_ready:
             return None
     else:
         if not bool(admission.allow_inference_execution):
@@ -135,7 +137,7 @@ def _build_execution_plan(
     score += float(cpu_logical_cores) * 0.5
     if device.has_gpu:
         score += 50.0
-    if device.has_d2l_bridge:
+    if adaptive_ready:
         score += 25.0
     if preferred_peer_id and admission.peer_id == preferred_peer_id:
         score += 10_000.0
@@ -146,7 +148,7 @@ def _build_execution_plan(
         hostname=device.hostname,
         compute_profile=admission.compute_profile,
         workload=workload,
-        execution_mode="cloud",
+        execution_mode="local",
         runtime_mode=PEER_RUNTIME_MODE,
         allow_adapter_mount_access=bool(admission.allow_adapter_mount_access),
         allow_reciprocal_compute=bool(admission.allow_reciprocal_compute),
@@ -163,6 +165,16 @@ def _capability_value(device: Device, section: str, key: str) -> Any:
     if not isinstance(subsection, dict):
         return None
     return subsection.get(key)
+
+
+def _adaptive_compute_ready(device: Device) -> bool:
+    value = _capability_value(device, "adaptive_compute", "adapterRuntimeReady")
+    if isinstance(value, bool):
+        return value
+    value = _capability_value(device, "adaptive_compute", "d2lReady")
+    if isinstance(value, bool):
+        return value
+    return bool(device.has_adapter_runtime)
 
 
 def _memory_gb_from_bytes(value: Any) -> float:

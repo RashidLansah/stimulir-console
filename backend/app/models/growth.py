@@ -927,7 +927,7 @@ class GrowthAnalysisConfig(Base):
     playbook_id = Column(UUID(as_uuid=True), ForeignKey("growth_playbooks.id"), nullable=True)  # Override default ICP playbook
 
     # Model configuration
-    model_name = Column(String, default="moonshotai/Kimi-K2.5")
+    model_name = Column(String, default="MiniMaxAI/MiniMax-M2.5-fast")
     temperature = Column(Float, default=0.7)
     max_tokens = Column(Integer, default=4096)
 

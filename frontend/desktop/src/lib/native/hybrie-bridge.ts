@@ -61,9 +61,8 @@ export interface HybrieRuntimeReadiness {
   mountRoot: string | null
   mountReady: boolean
   mountScriptAvailable: boolean
-  bridgeUrl: string | null
-  bridgeReady: boolean
-  bridgeScriptAvailable: boolean
+  nativeCheckpointDir: string | null
+  nativeCheckpointReady: boolean
   d2lReady: boolean
 }
 
@@ -118,9 +117,8 @@ function defaultReadiness(): HybrieRuntimeReadiness {
     mountRoot: null,
     mountReady: false,
     mountScriptAvailable: false,
-    bridgeUrl: null,
-    bridgeReady: false,
-    bridgeScriptAvailable: false,
+    nativeCheckpointDir: null,
+    nativeCheckpointReady: false,
     d2lReady: false,
   }
 }

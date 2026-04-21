@@ -107,7 +107,7 @@ type ExecutionWorkerSectionRow = {
   videos: AuditVideoEntry[];
 };
 
-type TaskDetailsWorkspace = 'finance' | 'engineering' | 'growth-lead' | 'growth-signal' | 'growth-other';
+type TaskDetailsWorkspace = 'finance' | 'engineering' | 'growth-lead' | 'growth-signal' | 'growth-other' | 'legal';
 
 type TaskEditFormState = {
   summary: string;
@@ -1098,6 +1098,9 @@ function getTaskDetailsWorkspace(task: Task): TaskDetailsWorkspace {
   if (rawDomain === 'engineering_ops' || taskType.startsWith('engineering_') || taskType === 'developer_task') {
     return 'engineering';
   }
+  if (rawDomain === 'legal_ops' || rawDomain === 'legal' || taskType === 'companies_house_filing' || taskType.startsWith('legal_')) {
+    return 'legal';
+  }
   return 'finance';
 }
 
@@ -1391,6 +1394,16 @@ function buildToolItems(domain: OpsDomain, query: string): ToolItem[] {
         icon: 'tag',
       }
     );
+  }
+
+  if (domain === 'legal') {
+    tools.push({
+      id: 'companies-house',
+      name: 'Companies House',
+      handle: '@companies-house',
+      desc: 'Prepare statutory filings and register checks',
+      icon: 'file-text',
+    });
   }
 
   const needle = query.trim().toLowerCase();
@@ -1888,7 +1901,9 @@ export function TaskDetailScreen() {
               ? 'growth_ops'
               : activeDomain === 'engineering'
                 ? 'engineering_ops'
-                : 'finance_ops',
+                : activeDomain === 'legal'
+                  ? 'legal_ops'
+                  : 'finance_ops',
         });
         setTask(updated);
         setEditOpen(false);

@@ -1162,6 +1162,8 @@ def _context_domain(context: Optional[Dict[str, Any]]) -> str:
         return "engineering_ops"
     if domain in {"growth", "growth_ops"}:
         return "growth"
+    if domain in {"legal", "legal_ops"}:
+        return "legal_ops"
     return "finance_ops"
 
 
@@ -1190,6 +1192,18 @@ def _domain_fallback_copy(context: Optional[Dict[str, Any]]) -> Dict[str, str]:
             "stack_subtext": "Review the artifact for blocker rank and owner-level execution moves.",
             "artifact_suffix": "Engineering Ops Summary",
             "item_noun": "work items",
+        }
+    if domain == "legal_ops":
+        return {
+            "risk_label": "Filing risk",
+            "next_action_default": "Open the artifact for filing status, required evidence, and next submission steps.",
+            "next_action_failed": "Resolve rejected or blocked filings first, then clear missing statutory details.",
+            "next_action_needs_context": "Collect the missing company details first, then continue the filing workflow.",
+            "next_action_pending": "Work the pending filing stack in statutory deadline order.",
+            "stack_label": "Top filings",
+            "stack_subtext": "Review the artifact for Companies House filing steps and governance actions.",
+            "artifact_suffix": "LegalOps Summary",
+            "item_noun": "filings",
         }
     return {
         "risk_label": "Financial risk",

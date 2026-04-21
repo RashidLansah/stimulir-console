@@ -5,7 +5,7 @@ Self-hosted browser-use with storage_state injection for executing browser mode 
 
 Key features:
 - Uses browser-use library for browser automation
-- Uses HybrIE AI Studio with Kimi K2.5 model (default)
+- Uses HybrIE AI Studio with MiniMax M2.5 Fast model (default)
 - Injects storage_state (cookies + localStorage) from extension
 - Runs headed browser with Xvfb for noVNC live view
 - Disables highlight elements for cleaner UX
@@ -35,7 +35,7 @@ _BROWSER_USE_BRANDING_PATCHED = False
 
 # HybrIE inference endpoint (OpenAI-compatible)
 HYBRIE_API_URL = settings.HYBRIE_API_URL
-HYBRIE_MODEL = "moonshotai/Kimi-K2.5"
+HYBRIE_MODEL = "MiniMaxAI/MiniMax-M2.5-fast"
 
 # Agent GUI Protocol: System prompt for dynamic input requests
 # The agent can request user input by outputting a special JSON structure
@@ -511,7 +511,7 @@ class BrowserUseService:
         """
         Internal method to execute task with browser-use.
 
-        Uses HybrIE AI Studio with Kimi K2 Thinking model.
+        Uses HybrIE AI Studio with MiniMax M2.5 Fast.
         Supports Agent GUI Protocol for dynamic user input requests.
 
         Args:
@@ -541,8 +541,7 @@ class BrowserUseService:
             highlight_elements=False,  # Disable red boundary highlighting
         )
 
-        # Create LLM for agent using HybrIE (OpenAI-compatible API)
-        # Uses Kimi K2 Thinking model
+        # Create the text-only LLM used for browser action planning.
         llm = self._ChatOpenAI(
             model=HYBRIE_MODEL,
             api_key=hybrie_api_key,
@@ -588,14 +587,13 @@ class BrowserUseService:
         # Auth-wall early abort detector
         auth_wall_on_step_end, auth_wall_was_aborted = _make_auth_wall_detector()
 
-        # Create agent with:
-        # - use_vision=False: Kimi K2 Thinking doesn't support vision/multimodal
+        # Create agent with text-only planning for the browser-use lane.
         # Note: highlight_elements is now set on Browser, not Agent in 0.11.x
         agent = self._Agent(
             task=full_task,
             llm=llm,
             browser=browser,
-            use_vision=False,  # Kimi K2 Thinking doesn't support multimodal
+            use_vision=False,
         )
 
         # Run agent with auth-wall detector and reduced max_steps for research

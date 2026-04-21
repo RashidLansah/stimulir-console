@@ -15,13 +15,16 @@ const VOICE_TRANSCRIBE_TIMEOUT_MS = 90_000;
 const VOICE_TRANSCRIBE_MODEL = process.env.STIMULIR_VOICE_MODEL || 'tiny.en';
 const HYBRIE_RUNTIME_STATE_FILE = 'state.json';
 const HYBRIE_RUNTIME_STATE_VERSION = 2;
-const HYBRIE_SERVER_PORT = 9090;
-const HYBRIE_INFERENCE_API_BIND = '127.0.0.1:8001';
+const HYBRIE_SERVER_PORT = 9099;
+const HYBRIE_INFERENCE_API_BIND = '127.0.0.1:8019';
+const HYBRIE_LEGACY_SERVER_PORTS = [9090];
+const HYBRIE_LEGACY_INFERENCE_API_PORTS = [8001];
+const HYBRIE_D2L_MODEL_ID = 'Qwen/Qwen3-4B-Instruct-2507';
 const HYBRIE_HEALTH_TIMEOUT_MS = 15_000;
 const HYBRIE_NODE_ID_TIMEOUT_MS = 15_000;
 const HYBRIE_NODE_ID_POLL_MS = 500;
 const HYBRIE_CAPACITY_CACHE_MS = 30_000;
-const HYBRIE_D2L_BRIDGE_HEALTH_TIMEOUT_MS = 20_000;
+const HYBRIE_D2L_CHECKPOINT_VERSION = 'native-checkpoint-20000';
 const LOCAL_RUNTIME_PREFS_FILE = 'local-runtime.json';
 const LOCAL_PERMISSIONS_FILE = 'permissions.json';
 const LOCAL_DEV_EVENT_CHANNEL = 'desktop:local-dev-worker-event';
@@ -67,7 +70,6 @@ let stimulirHomeReadyPromise = null;
 let voiceRuntimeMigrationPromise = null;
 let voiceAgentProcess = null;
 let hybrieServerProcess = null;
-let hybrieD2LBridgeProcess = null;
 let hybrieCapacityProfileCache = { value: null, expiresAt: 0 };
 let hybrieCapacityProfilePromise = null;
 const localDevSessions = new Map();
@@ -301,10 +303,6 @@ function getHybrieLogPath() {
   return path.join(getHybrieLogsDir(), 'hybrie-server.log');
 }
 
-function getHybrieBridgeLogPath() {
-  return path.join(getHybrieLogsDir(), 'd2l-bridge.log');
-}
-
 function getHybrieMountRoot() {
   return String(process.env.HYBRIE_MOUNT_ROOT || path.join(os.homedir(), 'hybrie-mounts')).trim();
 }
@@ -322,9 +320,12 @@ function getHybrieOutputsDir() {
 }
 
 function getHybrieD2LBaseModelDir() {
-  return String(
-    process.env.HYBRIE_D2L_BASE_MODEL_DIR || path.join(getHybrieMountRoot(), 'models', 'public', 'qwen3-4b-instruct-2507')
-  ).trim();
+  const explicit = String(process.env.HYBRIE_D2L_BASE_MODEL_DIR || '').trim();
+  if (explicit) {
+    return explicit;
+  }
+
+  return path.join(getHybrieMountRoot(), 'models', 'public', 'qwen3-4b-instruct-2507');
 }
 
 function getHybrieD2LModelCacheDir() {
@@ -339,12 +340,19 @@ function getHybrieD2LArtifactRoot() {
   ).trim();
 }
 
+function getHybrieD2LNativeCheckpointDir() {
+  return String(
+    process.env.HYBRIE_D2L_NATIVE_CHECKPOINT_DIR
+      || path.join(getHybrieD2LModelCacheDir(), 'qwen_4b_d2l', HYBRIE_D2L_CHECKPOINT_VERSION)
+  ).trim();
+}
+
 function getHybrieStorageLocalCacheDir() {
   return String(process.env.HYBRIE_LOCAL_CACHE_DIR || path.join(getHybrieMountRoot(), 'models')).trim();
 }
 
-function getHybrieD2LBridgeUrl() {
-  return String(process.env.HYBRIE_D2L_BRIDGE_URL || 'http://127.0.0.1:8787').trim();
+function getHybrieLocalRuntimeGrpcEndpoint() {
+  return `http://127.0.0.1:${HYBRIE_SERVER_PORT}`;
 }
 
 function resolveHybrieWorkspaceRoot() {
@@ -1973,9 +1981,8 @@ function defaultHybrieRuntimeReadiness() {
     mountRoot: getHybrieMountRoot(),
     mountReady: false,
     mountScriptAvailable: Boolean(resolveHybrieScriptPath('mount-hf-bucket.sh')),
-    bridgeUrl: getHybrieD2LBridgeUrl(),
-    bridgeReady: false,
-    bridgeScriptAvailable: Boolean(resolveHybrieScriptPath('start-d2l-bridge-local.sh')),
+    nativeCheckpointDir: getHybrieD2LNativeCheckpointDir(),
+    nativeCheckpointReady: false,
     d2lReady: false,
   };
 }
@@ -1989,34 +1996,50 @@ async function isMountActive(mountRoot) {
   }
 }
 
-async function isHybrieD2LBridgeHealthy(timeoutMs = 1_500) {
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+async function isHybrieNativeCheckpointReady() {
+  const checkpointDir = getHybrieD2LNativeCheckpointDir();
+  const requiredPaths = [
+    path.join(checkpointDir, 'metadata.json'),
+    path.join(checkpointDir, 'model.safetensors'),
+  ];
+
   try {
-    const response = await fetch(`${getHybrieD2LBridgeUrl().replace(/\/$/, '')}/health`, {
-      method: 'GET',
-      headers: { accept: 'application/json' },
-      signal: controller.signal,
-    });
-    return response.ok;
+    await Promise.all(requiredPaths.map((target) => fs.promises.access(target, fs.constants.R_OK)));
+    return true;
   } catch (_error) {
     return false;
-  } finally {
-    clearTimeout(timeoutId);
+  }
+}
+
+async function isHybrieD2LBaseModelReady() {
+  const modelDir = getHybrieD2LBaseModelDir();
+  const requiredPaths = [
+    path.join(modelDir, 'config.json'),
+    path.join(modelDir, 'tokenizer.json'),
+    path.join(modelDir, 'model.safetensors.index.json'),
+  ];
+
+  try {
+    await Promise.all(requiredPaths.map((target) => fs.promises.access(target, fs.constants.R_OK)));
+    return true;
+  } catch (_error) {
+    return false;
   }
 }
 
 async function collectHybrieRuntimeReadiness() {
   const base = defaultHybrieRuntimeReadiness();
-  const [mountReady, bridgeReady] = await Promise.all([
+  const [mountReady, baseModelReady, nativeCheckpointReady] = await Promise.all([
     isMountActive(base.mountRoot),
-    isHybrieD2LBridgeHealthy(),
+    isHybrieD2LBaseModelReady(),
+    isHybrieNativeCheckpointReady(),
   ]);
+  const adapterRuntimeReady = baseModelReady || nativeCheckpointReady;
   return {
     ...base,
     mountReady,
-    bridgeReady,
-    d2lReady: mountReady && bridgeReady,
+    nativeCheckpointReady: adapterRuntimeReady,
+    d2lReady: mountReady && adapterRuntimeReady,
   };
 }
 
@@ -2098,7 +2121,7 @@ async function unmountHybrieMount() {
 }
 
 function buildHybrieRuntimeConfigToml() {
-  return [
+  const lines = [
     '[server]',
     `host = ${toTomlString('127.0.0.1')}`,
     `port = ${HYBRIE_SERVER_PORT}`,
@@ -2113,13 +2136,14 @@ function buildHybrieRuntimeConfigToml() {
     '',
     '[llm]',
     'enabled = true',
-    'embedded_runtime_enabled = false',
+    'embedded_runtime_enabled = true',
+    'gpu_memory_fraction = 0.7',
     '',
     '[llm.d2l]',
     'enabled = true',
-    `model_id = ${toTomlString('Qwen/Qwen3-4B-Instruct-2507')}`,
+    `model_id = ${toTomlString(HYBRIE_D2L_MODEL_ID)}`,
     `model_dir = ${toTomlString(getHybrieD2LBaseModelDir())}`,
-    `bridge_url = ${toTomlString(getHybrieD2LBridgeUrl())}`,
+    `canonical_model_id = ${toTomlString(HYBRIE_D2L_MODEL_ID)}`,
     `artifact_root = ${toTomlString(getHybrieD2LArtifactRoot())}`,
     '',
     '[storage]',
@@ -2129,7 +2153,16 @@ function buildHybrieRuntimeConfigToml() {
     'enabled = true',
     `transport = ${toTomlString('iroh')}`,
     '',
-  ].join('\n');
+  ];
+
+  const nativeCheckpointDir = getHybrieD2LNativeCheckpointDir();
+  if (fs.existsSync(nativeCheckpointDir)) {
+    const storageIndex = lines.findIndex((line) => line === '[storage]');
+    const insertAt = storageIndex > 0 ? storageIndex - 1 : lines.length;
+    lines.splice(insertAt, 0, `native_checkpoint_dir = ${toTomlString(nativeCheckpointDir)}`);
+  }
+
+  return lines.join('\n');
 }
 
 async function rewriteHybrieRuntimeConfig() {
@@ -2139,92 +2172,8 @@ async function rewriteHybrieRuntimeConfig() {
   return configPath;
 }
 
-async function waitForHybrieD2LBridgeHealthy(timeoutMs = HYBRIE_D2L_BRIDGE_HEALTH_TIMEOUT_MS) {
-  const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
-    if (await isHybrieD2LBridgeHealthy()) {
-      return true;
-    }
-    await sleep(500);
-  }
-  throw new Error('HybrIE D2L bridge failed health check');
-}
-
-async function startHybrieD2LBridge() {
-  if (await isHybrieD2LBridgeHealthy()) {
-    return;
-  }
-
-  if (hybrieD2LBridgeProcess && !hybrieD2LBridgeProcess.killed) {
-    await waitForHybrieD2LBridgeHealthy();
-    return;
-  }
-
-  const scriptPath = resolveHybrieScriptPath('start-d2l-bridge-local.sh');
-  if (!scriptPath) {
-    throw new Error('HybrIE D2L bridge launcher is unavailable. Set STIMULIR_HYBRIE_WORKSPACE_ROOT or start the bridge manually.');
-  }
-
-  const logsDir = getHybrieLogsDir();
-  await fs.promises.mkdir(logsDir, { recursive: true });
-  const logStream = fs.createWriteStream(getHybrieBridgeLogPath(), { flags: 'a' });
-
-  const child = spawn('/bin/bash', [scriptPath], {
-    cwd: path.dirname(scriptPath),
-    env: {
-      ...process.env,
-      STIMULIR_HYBRIE_RUNTIME_ROOT: getHybrieRuntimeRoot(),
-      HYBRIE_MOUNT_ROOT: getHybrieMountRoot(),
-      HYBRIE_HF_BUCKET: getHybrieHfBucket(),
-      HYBRIE_D2L_BASE_MODEL_DIR: getHybrieD2LBaseModelDir(),
-      HYBRIE_D2L_MODEL_CACHE: getHybrieD2LModelCacheDir(),
-      HYBRIE_D2L_BRIDGE_PORT: '8787',
-    },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-
-  child.stdout.on('data', (chunk) => {
-    logStream.write(chunk);
-  });
-  child.stderr.on('data', (chunk) => {
-    logStream.write(chunk);
-  });
-  child.on('exit', () => {
-    hybrieD2LBridgeProcess = null;
-    logStream.end();
-  });
-
-  hybrieD2LBridgeProcess = child;
-  try {
-    await waitForHybrieD2LBridgeHealthy();
-  } catch (error) {
-    try {
-      child.kill('SIGTERM');
-    } catch (_killError) {
-      // Ignore best-effort cleanup.
-    }
-    throw error;
-  }
-}
-
-function stopHybrieD2LBridge() {
-  if (!hybrieD2LBridgeProcess || hybrieD2LBridgeProcess.killed) {
-    hybrieD2LBridgeProcess = null;
-    return false;
-  }
-  try {
-    hybrieD2LBridgeProcess.kill('SIGTERM');
-  } catch (_error) {
-    // Ignore best-effort cleanup.
-  } finally {
-    hybrieD2LBridgeProcess = null;
-  }
-  return true;
-}
-
 async function ensureHybrieRuntimeBootstrapReady() {
   await ensureHybrieMountReady();
-  await startHybrieD2LBridge();
   await rewriteHybrieRuntimeConfig();
   return await collectHybrieRuntimeReadiness();
 }
@@ -2316,35 +2265,46 @@ async function getHybrieRuntimeStatus() {
     return baseStatus;
   }
 
-  const healthy = await isHybrieHealthy();
   let endpointId = state.endpointId || null;
   let irohConnected = false;
+  let sidecarResponsive = false;
 
-  if (healthy) {
-    try {
-      const payload = await fetchHybrieNodeIdPayload(1_500);
-      const liveEndpointId = typeof payload?.node_id === 'string' ? payload.node_id.trim() : '';
-      if (liveEndpointId) {
-        endpointId = liveEndpointId;
-        irohConnected = true;
-        const nextHostname = capacityProfile?.host?.hostname || state.hostname || os.hostname();
-        if (state.endpointId !== liveEndpointId || state.hostname !== nextHostname) {
-          state = await writeHybrieRuntimeState({
-            ...state,
-            endpointId: liveEndpointId,
-            hostname: nextHostname,
-            lastError: null,
-          });
-        }
+  try {
+    const payload = await fetchHybrieNodeIdPayload(1_500);
+    const liveEndpointId = typeof payload?.node_id === 'string' ? payload.node_id.trim() : '';
+    if (liveEndpointId) {
+      sidecarResponsive = true;
+      endpointId = liveEndpointId;
+      irohConnected = true;
+      const nextHostname = capacityProfile?.host?.hostname || state.hostname || os.hostname();
+      if (state.endpointId !== liveEndpointId || state.hostname !== nextHostname || state.lastError) {
+        state = await writeHybrieRuntimeState({
+          ...state,
+          endpointId: liveEndpointId,
+          hostname: nextHostname,
+          lastError: null,
+        });
       }
-    } catch (_error) {
-      // Keep the persisted endpoint when the local sidecar is healthy but
-      // the node-id endpoint is still warming up.
     }
+  } catch (_error) {
+    // The native health endpoint can block while the embedded model/adapters
+    // warm up. Peering only needs node identity, so status polling must not
+    // trigger heavyweight health checks.
+  }
+
+  if (!sidecarResponsive) {
+    sidecarResponsive = await hasHybrieInferenceApiListener().catch(() => false);
+  }
+
+  if (sidecarResponsive && state.lastError) {
+    state = await writeHybrieRuntimeState({
+      ...state,
+      lastError: null,
+    });
   }
 
   return buildHybrieRuntimeStatus(state, {
-    running: healthy || baseStatus.running,
+    running: sidecarResponsive || baseStatus.running,
     endpointId,
     irohConnected,
     hostname: capacityProfile?.host?.hostname || state.hostname || os.hostname(),
@@ -2476,8 +2436,7 @@ function isLikelyHybrieCommand(command) {
   return String(command || '').toLowerCase().includes('hybrie');
 }
 
-async function listHybriePortListeners() {
-  const port = getHybrieInferenceApiPort();
+async function listTcpPortListeners(port) {
   if (!port) {
     return [];
   }
@@ -2512,6 +2471,15 @@ async function listHybriePortListeners() {
     }
     throw error;
   }
+}
+
+async function listHybriePortListeners() {
+  return await listTcpPortListeners(getHybrieInferenceApiPort());
+}
+
+async function hasHybrieInferenceApiListener() {
+  const listeners = await listHybriePortListeners();
+  return listeners.some((listener) => isLikelyHybrieCommand(listener.command));
 }
 
 function isProcessAlive(pid) {
@@ -2576,6 +2544,54 @@ async function stopHybriePortListeners(options = {}) {
   return stoppedAny;
 }
 
+async function stopLikelyHybrieListenersOnPort(port) {
+  const listeners = await listTcpPortListeners(port);
+  let stoppedAny = false;
+
+  for (const listener of listeners) {
+    if (!listener?.pid || listener.pid <= 0) continue;
+    if (!isLikelyHybrieCommand(listener.command)) {
+      continue;
+    }
+    try {
+      process.kill(listener.pid, 'SIGTERM');
+    } catch (error) {
+      if (error?.code !== 'ESRCH') {
+        throw error;
+      }
+    }
+    const exited = await waitForProcessExit(listener.pid);
+    if (!exited) {
+      try {
+        process.kill(listener.pid, 'SIGKILL');
+      } catch (error) {
+        if (error?.code !== 'ESRCH') {
+          throw error;
+        }
+      }
+      await waitForProcessExit(listener.pid, 1_000);
+    }
+    stoppedAny = true;
+  }
+
+  return stoppedAny;
+}
+
+async function stopLegacyHybrieListeners() {
+  const ports = [
+    ...HYBRIE_LEGACY_INFERENCE_API_PORTS,
+    ...HYBRIE_LEGACY_SERVER_PORTS,
+  ].filter((port, index, all) => {
+    if (!Number.isFinite(port) || port <= 0) return false;
+    if (all.indexOf(port) !== index) return false;
+    return port !== getHybrieInferenceApiPort() && port !== HYBRIE_SERVER_PORT;
+  });
+
+  for (const port of ports) {
+    await stopLikelyHybrieListenersOnPort(port);
+  }
+}
+
 async function startHybrieServer(options = {}) {
   const forceRestart = Boolean(options.forceRestart);
   await ensureHybrieRuntimeBootstrapReady();
@@ -2585,13 +2601,14 @@ async function startHybrieServer(options = {}) {
   }
 
   if (hybrieServerProcess && !hybrieServerProcess.killed) {
-    await waitForHybrieHealthy();
     const endpointId = await registerHybrieDevice();
     if (endpointId) {
       console.log(`[hybrie] Registered device with endpoint ID: ${endpointId}`);
     }
     return;
   }
+
+  await stopLegacyHybrieListeners();
 
   const listeners = await listHybriePortListeners();
   if (listeners.length > 0) {
@@ -2611,7 +2628,14 @@ async function startHybrieServer(options = {}) {
   await fs.promises.mkdir(logsDir, { recursive: true });
   const logStream = fs.createWriteStream(getHybrieLogPath(), { flags: 'a' });
 
-  const child = spawn(binaryPath, ['--config', configPath, '--inference-api-bind', HYBRIE_INFERENCE_API_BIND], {
+  const child = spawn(binaryPath, [
+    '--config',
+    configPath,
+    '--inference-api-bind',
+    HYBRIE_INFERENCE_API_BIND,
+    '--inference-api-enabled',
+    '--grpc-enabled',
+  ], {
     cwd: getHybrieRuntimeRoot(),
     env: {
       ...process.env,
@@ -2635,19 +2659,11 @@ async function startHybrieServer(options = {}) {
   });
 
   hybrieServerProcess = child;
-  try {
-    await waitForHybrieHealthy();
-    const endpointId = await registerHybrieDevice();
-    if (endpointId) {
-      console.log(`[hybrie] Registered device with endpoint ID: ${endpointId}`);
-    }
-  } catch (error) {
-    try {
-      child.kill('SIGTERM');
-    } catch (_killError) {
-      // Ignore best-effort cleanup.
-    }
-    throw error;
+  const endpointId = await registerHybrieDevice();
+  if (endpointId) {
+    console.log(`[hybrie] Registered device with endpoint ID: ${endpointId}`);
+  } else {
+    console.warn('[hybrie] Started sidecar before endpoint ID became available; status polling will retry peering.');
   }
 }
 
@@ -2726,7 +2742,6 @@ async function ensureHybrieRuntimeDependenciesReady() {
     }
 
     await stopHybrieServer();
-    stopHybrieD2LBridge();
     await runHybrieInstaller(status.installPath);
     state = await writeHybrieRuntimeState({
       ...state,
@@ -2734,8 +2749,7 @@ async function ensureHybrieRuntimeDependenciesReady() {
       lastError: null,
     });
     await startHybrieServer();
-    state = await readHybrieRuntimeState();
-    return buildHybrieRuntimeStatus(state);
+    return await getHybrieRuntimeStatus();
   } catch (error) {
     state = await writeHybrieRuntimeState({
       ...state,
@@ -3508,13 +3522,6 @@ app.on('window-all-closed', () => {
       // Ignore best-effort cleanup.
     }
   }
-  if (hybrieD2LBridgeProcess && !hybrieD2LBridgeProcess.killed) {
-    try {
-      hybrieD2LBridgeProcess.kill('SIGTERM');
-    } catch (_error) {
-      // Ignore best-effort cleanup.
-    }
-  }
   if (process.platform !== 'darwin') {
     app.quit();
   }
@@ -3538,13 +3545,6 @@ app.on('before-quit', () => {
   if (hybrieServerProcess && !hybrieServerProcess.killed) {
     try {
       hybrieServerProcess.kill('SIGTERM');
-    } catch (_error) {
-      // Ignore best-effort cleanup.
-    }
-  }
-  if (hybrieD2LBridgeProcess && !hybrieD2LBridgeProcess.killed) {
-    try {
-      hybrieD2LBridgeProcess.kill('SIGTERM');
     } catch (_error) {
       // Ignore best-effort cleanup.
     }
@@ -3838,7 +3838,6 @@ ipcMain.handle('desktop:hybrie-start', async () => {
       !status.running ||
       !status.desiredEnabled ||
       !status.readiness?.mountReady ||
-      !status.readiness?.bridgeReady ||
       !status.readiness?.d2lReady ||
       !status.endpointId;
     await startHybrieServer({ forceRestart: shouldReconcileRuntime });
@@ -3862,7 +3861,6 @@ ipcMain.handle('desktop:hybrie-stop', async () => {
       lastError: null,
     });
     await stopHybrieServer({ ignoreForeignListeners: true });
-    stopHybrieD2LBridge();
     await unmountHybrieMount();
     return await getHybrieRuntimeStatus();
   } catch (error) {

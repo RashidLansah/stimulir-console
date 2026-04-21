@@ -28,6 +28,15 @@ EMBEDDING_MODEL = os.getenv("SKILL_EMBEDDING_MODEL", "Qwen/Qwen3-Embedding-8B")
 SEMANTIC_THRESHOLD = float(os.getenv("SKILL_SEMANTIC_THRESHOLD", "0.35"))
 _embeddings_cache: dict[str, list[float]] = {}  # skill_id -> embedding vector
 
+_DOMAIN_ALIASES: dict[str, str] = {
+    "engineering_workspace": "engineering_ops",
+}
+
+
+def _normalize_skill_domain(domain: str | None) -> str:
+    raw = str(domain or "").strip()
+    return _DOMAIN_ALIASES.get(raw, raw)
+
 
 class SkillDefinition:
     __slots__ = (
@@ -39,7 +48,7 @@ class SkillDefinition:
     def __init__(self, schema: dict[str, Any], skill_md: str):
         self.id: str = schema.get("id", "")
         self.name: str = schema.get("name", "")
-        self.domain: str = schema.get("domain", "")
+        self.domain: str = _normalize_skill_domain(schema.get("domain", ""))
         self.version: str = schema.get("version", "1.0.0")
         self.trigger_patterns: list[str] = schema.get("trigger_patterns", [])
         self.output_format: str = schema.get("output_format", "prose")
@@ -52,7 +61,8 @@ class SkillDefinition:
 
     def matches_intent(self, user_message: str, domain: str = "") -> float:
         """Return a 0-1 confidence score for how well this skill matches the user intent."""
-        if self.domain and domain and self.domain != domain:
+        requested_domain = _normalize_skill_domain(domain)
+        if self.domain and requested_domain and self.domain != requested_domain:
             return 0.0
 
         text = user_message.lower().strip()
@@ -207,6 +217,29 @@ def _load_all_skills() -> dict[str, SkillDefinition]:
         try:
             schema = json.loads(schema_path.read_text(encoding="utf-8"))
             skill_md = skill_md_path.read_text(encoding="utf-8")
+            reference_blocks: list[str] = []
+            reference_paths: list[Path] = []
+            if schema.get("include_references") is True:
+                reference_paths = sorted((skill_dir / "references").glob("*.md"))
+            elif isinstance(schema.get("references"), list):
+                reference_paths = [
+                    skill_dir / str(item)
+                    for item in schema.get("references", [])
+                    if str(item or "").strip()
+                ]
+            for reference_path in reference_paths:
+                try:
+                    if not reference_path.exists() or not reference_path.is_file():
+                        continue
+                    relative_name = reference_path.relative_to(skill_dir)
+                    reference_blocks.append(
+                        f"\n\n---\n\n# Reference: {relative_name}\n\n"
+                        f"{reference_path.read_text(encoding='utf-8').strip()}"
+                    )
+                except Exception as ref_exc:
+                    logger.debug("Skipping skill reference %s: %s", reference_path, ref_exc)
+            if reference_blocks:
+                skill_md = f"{skill_md.rstrip()}{''.join(reference_blocks)}\n"
             skill = SkillDefinition(schema=schema, skill_md=skill_md)
             _skill_cache[skill.id] = skill
             logger.info("Loaded skill: %s (%s)", skill.id, skill.name)
@@ -365,12 +398,13 @@ def _tfidf_match(
     query_tokens = _tokenize(user_message)
     if not query_tokens:
         return None
+    requested_domain = _normalize_skill_domain(domain)
 
     best_skill: Optional[SkillDefinition] = None
     best_score = 0.0
 
     for skill in skills.values():
-        if skill.domain and domain and skill.domain != domain:
+        if skill.domain and requested_domain and skill.domain != requested_domain:
             continue
         if _skill_blocked_for_message(skill, user_message):
             continue
@@ -463,12 +497,13 @@ async def _semantic_match(
     query_embedding = await _embed_text(user_message)
     if not query_embedding:
         return None
+    requested_domain = _normalize_skill_domain(domain)
 
     best_skill: Optional[SkillDefinition] = None
     best_score = 0.0
 
     for skill in skills.values():
-        if skill.domain and domain and skill.domain != domain:
+        if skill.domain and requested_domain and skill.domain != requested_domain:
             continue
         if _skill_blocked_for_message(skill, user_message):
             continue
@@ -683,7 +718,8 @@ def restore_skill_from_context(
     skill = get_skill_definition(skill_id)
     if not skill:
         return None, None
-    if skill.domain and domain and skill.domain != domain:
+    requested_domain = _normalize_skill_domain(domain)
+    if skill.domain and requested_domain and skill.domain != requested_domain:
         return None, None
 
     context_block = get_skill_context_block(

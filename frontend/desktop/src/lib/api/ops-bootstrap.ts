@@ -1,7 +1,7 @@
 import { fetchStartupJson } from '@/lib/api/startup-auth';
 import type { BusinessProfile } from '@/components/profile/BusinessProfileCard';
 
-export type OpsDomain = 'finance' | 'engineering' | 'growth';
+export type OpsDomain = 'finance' | 'engineering' | 'growth' | 'legal';
 
 export interface OpsBootstrapAiAccessToggle {
   scope: 'workspace' | 'worker' | 'feature';

@@ -16,11 +16,9 @@ import sqlite3
 import sys
 import tempfile
 from datetime import datetime
-from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 from uuid import UUID
 
-from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 
 from app.core.config import settings
@@ -29,8 +27,6 @@ from app.models.growth import (
     GrowthExperiment,
     GrowthPersona,
     ArtifactType,
-    SocialPlatform,
-    NetworkRegion,
 )
 from app.services.trace_logger import ChatTraceLogger
 
@@ -53,7 +49,7 @@ try:
     from camel.models import ModelFactory
     from camel.types import ModelPlatformType, ModelType
     from camel.prompts import TextPrompt
-    
+
     OASIS_AVAILABLE = True
     logger.info("OASIS library loaded successfully")
 except ImportError as e:
@@ -105,7 +101,7 @@ except ImportError as e:
 
 # HybrIE endpoint configuration for OASIS simulation
 HYBRIE_API_URL = settings.HYBRIE_API_URL.rstrip("/")
-HYBRIE_KIMI_K2_MODEL = "moonshotai/Kimi-K2.5"
+HYBRIE_PRIMARY_MODEL = "MiniMaxAI/MiniMax-M2.5-fast"
 
 
 # =============================================================================
@@ -228,48 +224,48 @@ class OASISSimulator:
     """
     OASIS-powered multi-agent simulation for testing GTM campaigns.
     """
-    
+
     def __init__(self, use_oasis: bool = True):
         """Initialize the simulator."""
         self.use_oasis = use_oasis and OASIS_AVAILABLE
         self.model = None
         self.db_path = None
-        
+
     async def initialize(self):
-        """Initialize the LLM model for OASIS using HybrIE Kimi K2."""
+        """Initialize the LLM model for OASIS using the default HybrIE text model."""
         if not self.use_oasis:
             logger.info("Using fallback simulation (OASIS not available)")
             return
-        
+
         try:
-            # Use HybrIE AI Studio with Kimi K2 via OpenAI-compatible API
+            # Use HybrIE via its OpenAI-compatible API.
             hybrie_api_key = settings.HYBRIE_API_KEY
             if not hybrie_api_key:
                 raise ValueError("HYBRIE_API_KEY is required for OASIS simulations")
-            
+
             # CAMEL/OASIS supports OpenAI-compatible endpoints
             # Configure to use HybrIE
             os.environ["OPENAI_API_KEY"] = hybrie_api_key
             os.environ["OPENAI_API_BASE"] = HYBRIE_API_URL
-            
-            # Create model using HybrIE Kimi K2 (thinking model)
+
+            # Create the OASIS model using the current HybrIE default text model.
             self.model = ModelFactory.create(
                 model_platform=ModelPlatformType.OPENAI,  # OpenAI-compatible interface
                 model_type=ModelType.GPT_4O_MINI,  # Placeholder type, actual model specified below
                 model_config_dict={
-                    "model": HYBRIE_KIMI_K2_MODEL,
+                    "model": HYBRIE_PRIMARY_MODEL,
                     "api_key": hybrie_api_key,
                     "base_url": HYBRIE_API_URL,
                     "temperature": 0.7,
                     "max_tokens": 4096,
                 }
             )
-            logger.info(f"OASIS model initialized: HybrIE ({HYBRIE_KIMI_K2_MODEL})")
-            
+            logger.info(f"OASIS model initialized: HybrIE ({HYBRIE_PRIMARY_MODEL})")
+
         except Exception as e:
             logger.error(f"Failed to initialize OASIS model: {e}")
             self.use_oasis = False
-    
+
     def _convert_persona_to_user_info(
         self,
         persona: GrowthPersona,
@@ -282,7 +278,7 @@ class OASISSimulator:
             persona.persona_type.lower(),
             PERSONA_TYPE_PROFILES["founder"]
         )
-        
+
         # Build skepticism description
         skepticism = persona.skepticism_level or 0.5
         if skepticism > 0.7:
@@ -291,7 +287,7 @@ class OASISSimulator:
             skepticism_desc = "somewhat skeptical but open to good solutions"
         else:
             skepticism_desc = "generally receptive to new solutions that address your needs"
-        
+
         # Build research depth description
         research = persona.research_depth or "moderate"
         if research == "thorough":
@@ -300,7 +296,7 @@ class OASISSimulator:
             research_desc = "quick"
         else:
             research_desc = "moderate"
-        
+
         # Build the profile dict for OASIS
         profile = {
             "nodes": [],
@@ -325,10 +321,10 @@ class OASISSimulator:
                 "industry": persona.industry or "technology",
             }
         }
-        
+
         # Create unique username
         username = f"{persona.name.lower().replace(' ', '_')}_{variation_id}"
-        
+
         return UserInfo(
             user_name=username,
             name=persona.name or f"Persona {persona.persona_type}",
@@ -336,7 +332,7 @@ class OASISSimulator:
             profile=profile,
             recsys_type=PLATFORM_MAPPING.get(platform, "reddit"),
         )
-    
+
     def _infer_mbti(self, persona: GrowthPersona) -> str:
         """Infer MBTI type based on persona characteristics."""
         # Simple heuristic based on persona type
@@ -351,7 +347,7 @@ class OASISSimulator:
             "consultant": "ENTP",  # Analytical, adaptable
         }
         return mbti_map.get(persona.persona_type.lower(), "INTJ")
-    
+
     def _region_to_country(self, region: str) -> str:
         """Convert region to country code."""
         region_map = {
@@ -362,7 +358,7 @@ class OASISSimulator:
             "apac": "SG",
         }
         return region_map.get(region, "US")
-    
+
     async def run_simulation(
         self,
         experiment: GrowthExperiment,
@@ -371,7 +367,7 @@ class OASISSimulator:
     ) -> Dict[str, Any]:
         """
         Run a full OASIS simulation for the experiment.
-        
+
         Returns aggregated results with engagement metrics, objections, and insights.
         """
         config = experiment.config or {}
@@ -391,17 +387,17 @@ class OASISSimulator:
             platforms = ["linkedin"]
         if not regions:
             regions = ["us_west"]
-        
+
         logger.info(f"Starting OASIS simulation: {num_personas} personas, {rounds} rounds")
-        
+
         if not self.use_oasis:
             # Fallback to deterministic simulation
             from app.services.experiment_simulation import ExperimentSimulator
             fallback = ExperimentSimulator()
             return await fallback.run(experiment, artifacts, personas)
-        
+
         await self.initialize()
-        
+
         results = {
             "rounds": [],
             "aggregate": {},
@@ -414,7 +410,7 @@ class OASISSimulator:
             "artifact_scores": {},
             "playbook_scores": {},
         }
-        
+
         # Run simulation for each platform
         for platform in platforms:
             platform_results = await self._run_platform_simulation(
@@ -446,7 +442,7 @@ class OASISSimulator:
 
         return results
 
-    
+
     async def _run_platform_simulation(
         self,
         artifacts: List[GrowthArtifact],
@@ -460,11 +456,11 @@ class OASISSimulator:
         # Create temp database for this simulation
         with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as f:
             self.db_path = f.name
-        
+
         try:
             # Create agent graph with personas
             agent_graph = AgentGraph()
-            
+
             # Available actions for personas
             available_actions = [
                 ActionType.LIKE_POST,
@@ -472,25 +468,25 @@ class OASISSimulator:
                 ActionType.CREATE_COMMENT,
                 ActionType.DO_NOTHING,
             ]
-            
+
             # Create agents from personas
             agents_per_persona = max(1, num_personas // len(personas))
             agent_id = 0
-            
+
             for persona in personas:
                 for variation in range(agents_per_persona):
                     if agent_id >= num_personas:
                         break
-                    
+
                     # Assign region (round-robin)
                     region = regions[variation % len(regions)]
-                    
+
                     user_info = self._convert_persona_to_user_info(
                         persona=persona,
                         platform=platform,
                         variation_id=variation,
                     )
-                    
+
                     # Create OASIS agent
                     agent = SocialAgent(
                         agent_id=agent_id,
@@ -501,7 +497,7 @@ class OASISSimulator:
                         available_actions=available_actions,
                     )
                     agent_graph.add_agent(agent)
-                    
+
                     # Store metadata for later analysis
                     agent._stimulir_metadata = {
                         "persona_id": str(persona.id),
@@ -510,48 +506,48 @@ class OASISSimulator:
                         "region": region,
                         "platform": platform,
                     }
-                    
+
                     agent_id += 1
-            
+
             logger.info(f"Created {agent_id} OASIS agents for {platform}")
-            
+
             # Create OASIS environment
             oasis_platform = oasis.DefaultPlatformType.REDDIT if platform in ["linkedin", "reddit", "hackernews"] else oasis.DefaultPlatformType.TWITTER
-            
+
             env = oasis.make(
                 agent_graph=agent_graph,
                 platform=oasis_platform,
                 database_path=self.db_path,
             )
-            
+
             await env.reset()
-            
+
             reactions = []
             interviews = []
-            
+
             # Simulation rounds
             for round_num in range(rounds):
                 logger.info(f"Running round {round_num + 1}/{rounds} on {platform}")
-                
+
                 # Step 1: Post artifacts as content
                 for i, artifact in enumerate(artifacts):
                     # Use agent 0 as the "brand" posting content
                     content = self._artifact_to_post_content(artifact)
-                    
+
                     await env.step({
                         env.agent_graph.get_agent(0): ManualAction(
                             action_type=ActionType.CREATE_POST,
                             action_args={"content": content}
                         )
                     })
-                
+
                 # Step 2: Let all agents react via LLM
                 all_agents_actions = {
                     agent: LLMAction()
                     for _, agent in env.agent_graph.get_agents()
                 }
                 await env.step(all_agents_actions)
-                
+
                 # Step 3: Interview a sample of agents about the content
                 if round_num == rounds - 1:  # Final round
                     sample_size = min(10, agent_id)
@@ -568,13 +564,13 @@ class OASISSimulator:
                             })
                         except Exception as e:
                             logger.warning(f"Interview failed for agent {sample_id}: {e}")
-            
+
             await env.close()
-            
+
             # Extract results from database
             reactions, interviews = self._extract_simulation_results(agent_graph)
             aggregate = self._aggregate_results(reactions)
-            
+
             return {
                 "platform": platform,
                 "reactions": reactions,
@@ -582,7 +578,7 @@ class OASISSimulator:
                 "aggregate": aggregate,
                 "agent_count": agent_id,
             }
-            
+
         except Exception as e:
             logger.error(f"OASIS simulation failed for {platform}: {e}")
             return {
@@ -596,13 +592,13 @@ class OASISSimulator:
             if self.db_path and os.path.exists(self.db_path):
                 try:
                     os.remove(self.db_path)
-                except:
+                except Exception:
                     pass
-    
+
     def _artifact_to_post_content(self, artifact: GrowthArtifact) -> str:
         """Convert an artifact to post content for simulation."""
         content = artifact.content or {}
-        
+
         if artifact.artifact_type == ArtifactType.EMAIL_SEQUENCE.value:
             # Use subject line and first paragraph
             emails = content.get("emails", [content])
@@ -611,47 +607,47 @@ class OASISSimulator:
                 subject = first_email.get("subject", "")
                 body = first_email.get("body", first_email.get("content", ""))[:500]
                 return f"{subject}\n\n{body}"
-        
+
         elif artifact.artifact_type == ArtifactType.LINKEDIN_POST.value:
             return content.get("post", content.get("content", str(content)))[:1000]
-        
+
         elif artifact.artifact_type == ArtifactType.TWITTER_THREAD.value:
             tweets = content.get("tweets", [content])
             if tweets:
                 return "\n\n".join(t.get("text", str(t))[:280] for t in tweets[:5])
-        
+
         elif artifact.artifact_type == ArtifactType.COLD_DM.value:
             return content.get("message", content.get("content", str(content)))[:500]
-        
+
         else:
             # Generic handling
             if isinstance(content, str):
                 return content[:1000]
             return json.dumps(content, indent=2)[:1000]
-    
+
     def _extract_simulation_results(self, agent_graph: AgentGraph) -> tuple:
         """Extract simulation results from the database."""
         reactions = []
         interviews = []
-        
+
         try:
             conn = sqlite3.connect(self.db_path)
             cursor = conn.cursor()
-            
+
             # Get all trace records
             cursor.execute("""
-                SELECT user_id, action, info, created_at 
-                FROM trace 
+                SELECT user_id, action, info, created_at
+                FROM trace
                 ORDER BY created_at
             """)
-            
+
             for user_id, action, info_json, timestamp in cursor.fetchall():
                 info = json.loads(info_json) if info_json else {}
-                
+
                 # Get agent metadata
                 agent = agent_graph.get_agent(user_id)
                 metadata = getattr(agent, '_stimulir_metadata', {}) if agent else {}
-                
+
                 if action == "interview":
                     interviews.append({
                         "agent_id": user_id,
@@ -675,13 +671,13 @@ class OASISSimulator:
                         "would_engage": action in ["like_post", "create_comment", "repost"],
                         "would_click": action in ["like_post", "create_comment"],
                     })
-            
+
             # Get post engagement stats
             cursor.execute("""
-                SELECT post_id, num_likes, num_dislikes, num_shares 
+                SELECT post_id, num_likes, num_dislikes, num_shares
                 FROM post
             """)
-            
+
             post_stats = {}
             for post_id, likes, dislikes, shares in cursor.fetchall():
                 post_stats[post_id] = {
@@ -689,28 +685,28 @@ class OASISSimulator:
                     "dislikes": dislikes or 0,
                     "shares": shares or 0,
                 }
-            
+
             conn.close()
-            
+
             # Enrich reactions with post stats
             for reaction in reactions:
                 if "post_id" in reaction.get("info", {}):
                     post_id = reaction["info"]["post_id"]
                     if post_id in post_stats:
                         reaction["post_stats"] = post_stats[post_id]
-            
+
         except Exception as e:
             logger.error(f"Failed to extract simulation results: {e}")
-        
+
         return reactions, interviews
-    
+
     def _aggregate_results(self, reactions: List[Dict]) -> Dict[str, Any]:
         """Aggregate all reactions into summary metrics."""
         if not reactions:
             return {}
-        
+
         total = len(reactions)
-        
+
         # Count engagement types
         engages = sum(1 for r in reactions if r.get("would_engage"))
         clicks = sum(1 for r in reactions if r.get("would_click"))
@@ -718,7 +714,7 @@ class OASISSimulator:
         dislikes = sum(1 for r in reactions if r.get("action") == "dislike_post")
         comments = sum(1 for r in reactions if r.get("action") == "create_comment")
         do_nothing = sum(1 for r in reactions if r.get("action") == "do_nothing")
-        
+
         return {
             "total_reactions": total,
             "engagement_rate": engages / total if total > 0 else 0,
@@ -729,23 +725,23 @@ class OASISSimulator:
             "ignore_rate": do_nothing / total if total > 0 else 0,
             "net_sentiment": (likes - dislikes) / max(likes + dislikes, 1),
         }
-    
+
     def _aggregate_by_region(self, reactions: List[Dict], regions: List[str]) -> Dict[str, Dict]:
         """Aggregate results by region."""
         results = {}
-        
+
         for region in regions:
             region_reactions = [r for r in reactions if r.get("region") == region]
             if region_reactions:
                 results[region] = self._aggregate_results(region_reactions)
                 results[region]["count"] = len(region_reactions)
-        
+
         return results
-    
+
     def _aggregate_by_persona_type(self, reactions: List[Dict]) -> Dict[str, Dict]:
         """Aggregate results by persona type."""
         results = {}
-        
+
         # Group by persona type
         by_type = {}
         for r in reactions:
@@ -753,24 +749,24 @@ class OASISSimulator:
             if ptype not in by_type:
                 by_type[ptype] = []
             by_type[ptype].append(r)
-        
+
         for ptype, type_reactions in by_type.items():
             if type_reactions:
                 results[ptype] = self._aggregate_results(type_reactions)
                 results[ptype]["count"] = len(type_reactions)
-        
+
         return results
-    
+
     def _generate_insights(self, results: Dict[str, Any]) -> List[str]:
         """Generate actionable insights from simulation results."""
         insights = []
-        
+
         aggregate = results.get("aggregate", {})
         by_platform = results.get("by_platform", {})
         by_region = results.get("by_region", {})
         by_persona = results.get("by_persona_type", {})
         interviews = results.get("interview_responses", [])
-        
+
         # Overall engagement insight
         engagement_rate = aggregate.get("engagement_rate", 0)
         if engagement_rate >= 0.3:
@@ -779,18 +775,18 @@ class OASISSimulator:
             insights.append(f"Moderate engagement ({engagement_rate*100:.0f}%). Room for improvement in messaging.")
         else:
             insights.append(f"Low engagement ({engagement_rate*100:.0f}%). Consider revising content strategy.")
-        
+
         # Sentiment insight
         net_sentiment = aggregate.get("net_sentiment", 0)
         if net_sentiment > 0.3:
             insights.append("Positive sentiment overall. Messaging is well-received.")
         elif net_sentiment < -0.2:
             insights.append("Negative sentiment detected. Review content for pain point alignment.")
-        
+
         # Platform comparison
         if len(by_platform) > 1:
             platform_engagement = {
-                p: data.get("aggregate", {}).get("engagement_rate", 0) 
+                p: data.get("aggregate", {}).get("engagement_rate", 0)
                 for p, data in by_platform.items()
             }
             if platform_engagement:
@@ -798,21 +794,21 @@ class OASISSimulator:
                 worst = min(platform_engagement.items(), key=lambda x: x[1])
                 if best[1] > worst[1] * 1.5:
                     insights.append(f"{best[0].title()} outperforms {worst[0].title()} by {((best[1]/max(worst[1],0.01))-1)*100:.0f}%.")
-        
+
         # Regional insights
         if len(by_region) > 1:
             region_engagement = {r: data.get("engagement_rate", 0) for r, data in by_region.items()}
             if region_engagement:
                 best = max(region_engagement.items(), key=lambda x: x[1])
                 insights.append(f"{best[0].replace('_', ' ').title()} shows strongest engagement ({best[1]*100:.0f}%).")
-        
+
         # Persona insights
         if by_persona:
             persona_engagement = {p: data.get("engagement_rate", 0) for p, data in by_persona.items()}
             if persona_engagement:
                 best = max(persona_engagement.items(), key=lambda x: x[1])
                 insights.append(f"{best[0].replace('_', ' ').title()} personas respond most positively ({best[1]*100:.0f}%).")
-        
+
         # Interview insights
         if interviews:
             positives = [i for i in interviews if any(kw in i.get("response", "").lower() for kw in ["good", "interesting", "helpful", "useful", "yes"])]
@@ -821,7 +817,7 @@ class OASISSimulator:
                 insights.append(f"Interview feedback generally positive ({len(positives)}/{len(interviews)} positive signals).")
             elif negatives and len(negatives) > len(positives):
                 insights.append(f"Interview feedback suggests content improvement needed ({len(negatives)}/{len(interviews)} negative signals).")
-        
+
         return insights
 
     def _score_artifacts(self, platform_results: Dict[str, Any], artifacts: List[GrowthArtifact]) -> Dict[str, Any]:
@@ -877,15 +873,15 @@ class OASISSimulator:
 async def run_oasis_experiment(experiment_id: UUID) -> Dict[str, Any]:
     """
     Entry point for running an OASIS experiment.
-    
+
     This is called from the experiment endpoint as a background task.
     """
     from app.core.database import get_async_session
     from app.models.growth import GrowthExperiment, GrowthArtifact, GrowthPersona, ExperimentStatus
     from app.services.experiment_personas import ensure_default_personas
-    
+
     logger.info(f"Starting OASIS experiment {experiment_id}")
-    
+
     async with get_async_session() as session:
         try:
             # Get experiment
@@ -893,7 +889,7 @@ async def run_oasis_experiment(experiment_id: UUID) -> Dict[str, Any]:
                 select(GrowthExperiment).where(GrowthExperiment.id == experiment_id)
             )
             experiment = result.scalar_one_or_none()
-            
+
             if not experiment:
                 logger.error(f"Experiment {experiment_id} not found")
                 return {"error": "Experiment not found"}
@@ -906,14 +902,14 @@ async def run_oasis_experiment(experiment_id: UUID) -> Dict[str, Any]:
                 prompt_key="oasis_simulation",
             )
             await trace.start()
-            
+
             trace.set_title(f"OASIS Simulation: {experiment.name}")
             await trace.log_info("Starting OASIS experiment", {
                 "experiment_id": str(experiment_id),
                 "experiment_name": experiment.name,
                 "config": experiment.config,
             })
-            
+
             config = experiment.config or {}
             scan_enabled = config.get("platform_scan_enabled", True)
             scan_mode = config.get("platform_scan_mode", "signals_db")
@@ -935,7 +931,7 @@ async def run_oasis_experiment(experiment_id: UUID) -> Dict[str, Any]:
             experiment.status = ExperimentStatus.RUNNING.value
             experiment.started_at = datetime.utcnow()
             await session.commit()
-            
+
             # Get artifacts
             artifacts = []
             for aid in (experiment.artifact_ids or []):
@@ -945,12 +941,12 @@ async def run_oasis_experiment(experiment_id: UUID) -> Dict[str, Any]:
                 artifact = result.scalar_one_or_none()
                 if artifact:
                     artifacts.append(artifact)
-            
+
             await trace.log_info(f"Loaded {len(artifacts)} artifacts for simulation", {
                 "artifact_ids": [str(a.id) for a in artifacts],
                 "artifact_types": [a.artifact_type for a in artifacts],
             })
-            
+
             if not artifacts:
                 experiment.status = ExperimentStatus.FAILED.value
                 experiment.results = {"error": "No artifacts found"}
@@ -958,7 +954,7 @@ async def run_oasis_experiment(experiment_id: UUID) -> Dict[str, Any]:
                 await trace.log_error("No artifacts found for experiment")
                 await trace.complete(success=False, error="No artifacts found")
                 return {"error": "No artifacts found"}
-            
+
             # Get personas
             personas = []
             if experiment.persona_ids:
@@ -969,7 +965,7 @@ async def run_oasis_experiment(experiment_id: UUID) -> Dict[str, Any]:
                     persona = result.scalar_one_or_none()
                     if persona:
                         personas.append(persona)
-            
+
             if not personas:
                 personas = await ensure_default_personas(
                     session,
@@ -989,13 +985,13 @@ async def run_oasis_experiment(experiment_id: UUID) -> Dict[str, Any]:
                 await trace.log_error("No personas found for experiment")
                 await trace.complete(success=False, error="No personas found")
                 return {"error": "No personas found"}
-            
+
             # Run OASIS simulation
             await trace.log_info("Starting OASIS simulation", {
                 "oasis_available": OASIS_AVAILABLE,
                 "use_fallback": not OASIS_AVAILABLE,
             })
-            
+
             simulator = OASISSimulator(use_oasis=OASIS_AVAILABLE)
             results = await simulator.run_simulation(experiment, artifacts, personas)
 
@@ -1005,7 +1001,7 @@ async def run_oasis_experiment(experiment_id: UUID) -> Dict[str, Any]:
                 aggregate=results.get("aggregate", {}),
                 limit=20,
             )
-            
+
             run_history = experiment.results.get("run_history", []) if isinstance(experiment.results, dict) else []
             run_history.append({
                 "run_id": str(trace.chat.id) if trace.chat else None,
@@ -1027,10 +1023,10 @@ async def run_oasis_experiment(experiment_id: UUID) -> Dict[str, Any]:
             experiment.status = ExperimentStatus.COMPLETED.value
             experiment.progress = 100.0
             experiment.completed_at = datetime.utcnow()
-            
+
             await session.commit()
             logger.info(f"OASIS experiment {experiment_id} completed successfully")
-            
+
             await trace.log_info("OASIS experiment completed", {
                 "experiment_id": str(experiment_id),
                 "aggregate_results": results.get("aggregate", {}),
@@ -1038,9 +1034,9 @@ async def run_oasis_experiment(experiment_id: UUID) -> Dict[str, Any]:
                 "reaction_count": len(results.get("raw_reactions", [])),
             })
             await trace.complete(success=True)
-            
+
             return results
-            
+
         except Exception as e:
             logger.error(f"OASIS experiment failed: {e}")
             await trace.log_error(f"OASIS experiment failed: {e}")
@@ -1049,6 +1045,6 @@ async def run_oasis_experiment(experiment_id: UUID) -> Dict[str, Any]:
                 experiment.status = ExperimentStatus.FAILED.value
                 experiment.results = {"error": str(e)}
                 await session.commit()
-            except:
+            except Exception:
                 pass
             return {"error": str(e)}

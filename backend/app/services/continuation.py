@@ -37,6 +37,10 @@ def _infer_ops_domain(task: Task) -> str:
         return "growth"
     if "engineering" in task_type or "dev" in task_type:
         return "engineering"
+    if "legal" in task_type or task_type == "companies_house_filing":
+        return "legal"
+    if isinstance(tags, list) and any("legal" in str(tag).lower() for tag in tags):
+        return "legal"
     return "finance"
 
 

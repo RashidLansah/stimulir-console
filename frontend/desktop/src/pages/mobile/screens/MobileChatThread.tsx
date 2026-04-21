@@ -24,11 +24,17 @@ type Mode = 'new' | 'session';
 type MobilePrimaryMode = 'chat' | 'govern';
 
 function domainTag(opsDomain: OpsDomain): string {
-  return opsDomain === 'engineering' ? 'engineering_ops' : opsDomain === 'growth' ? 'growth_ops' : 'finance_ops';
+  return opsDomain === 'engineering'
+    ? 'engineering_ops'
+    : opsDomain === 'growth'
+      ? 'growth_ops'
+      : opsDomain === 'legal'
+        ? 'legal_ops'
+        : 'finance_ops';
 }
 
-function transportTag(opsDomain: OpsDomain): 'finance' | 'engineering' | 'growth' {
-  return opsDomain === 'growth' ? 'growth' : opsDomain === 'engineering' ? 'engineering' : 'finance';
+function transportTag(opsDomain: OpsDomain): 'finance' | 'engineering' | 'growth' | 'legal' {
+  return opsDomain === 'growth' ? 'growth' : opsDomain === 'engineering' ? 'engineering' : opsDomain === 'legal' ? 'legal' : 'finance';
 }
 
 async function fetchThreadTaskForEntity(parsed: MobileEntityRef, opsDomain: OpsDomain): Promise<any | null> {

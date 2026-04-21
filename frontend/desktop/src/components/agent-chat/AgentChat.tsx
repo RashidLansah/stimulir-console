@@ -107,25 +107,35 @@ const MODE_CONFIG = {
 
 // Model configuration for HybrIE AI models
 const MODEL_CONFIG = {
-  'kimi-k2.5': {
-    label: 'Kimi K2.5',
+  'minimax-m2.5-fast': {
+    label: 'MiniMax M2.5 Fast',
     description: 'Default',
     color: 'blue',
+    hidden: false,
   },
   'minimax-m2.1': {
     label: 'MiniMax M2.1',
     description: 'Fallback (fast)',
     color: 'emerald',
+    hidden: false,
+  },
+  'kimi-k2.5': {
+    label: 'MiniMax M2.5 Fast',
+    description: 'Legacy alias',
+    color: 'blue',
+    hidden: true,
   },
   'kimi-k2': {
-    label: 'Kimi K2',
-    description: 'Alias for K2.5',
+    label: 'MiniMax M2.5 Fast',
+    description: 'Legacy alias',
     color: 'blue',
+    hidden: true,
   },
   'glm-4.7': {
     label: 'GLM 4.7',
     description: 'Alternative reasoning',
     color: 'violet',
+    hidden: false,
   },
 };
 
@@ -881,7 +891,9 @@ export function AgentChat({
                 <div className="px-3 py-2 border-b border-border">
                   <div className="text-xs font-medium text-muted-foreground">Select Model</div>
                 </div>
-                {(Object.entries(MODEL_CONFIG) as [ModelKey, typeof MODEL_CONFIG['minimax-m2.1']][]).map(([key, config]) => (
+                {(Object.entries(MODEL_CONFIG) as [ModelKey, typeof MODEL_CONFIG['minimax-m2.1']][])
+                  .filter(([, config]) => !config.hidden)
+                  .map(([key, config]) => (
                   <button
                     key={key}
                     onClick={() => {

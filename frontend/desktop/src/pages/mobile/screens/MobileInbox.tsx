@@ -48,21 +48,22 @@ interface Notification {
 
 type MobileInboxPersistedState = {
   tab?: Tab;
-  domainFilter?: 'all' | 'finance_ops' | 'engineering_ops' | 'growth_ops';
+  domainFilter?: 'all' | 'finance_ops' | 'engineering_ops' | 'growth_ops' | 'legal_ops';
   search?: string;
 };
 
-type HistoryDomainFilter = 'all' | 'finance_ops' | 'engineering_ops' | 'growth_ops';
+type HistoryDomainFilter = 'all' | 'finance_ops' | 'engineering_ops' | 'growth_ops' | 'legal_ops';
 
 const HISTORY_DOMAIN_OPTIONS: Array<{
   value: HistoryDomainFilter;
   label: string;
-  domainKey?: 'finance_ops' | 'engineering_ops' | 'growth_ops';
+  domainKey?: 'finance_ops' | 'engineering_ops' | 'growth_ops' | 'legal_ops';
 }> = [
   { value: 'all', label: 'All ops' },
   { value: 'finance_ops', label: 'Finance', domainKey: 'finance_ops' },
   { value: 'engineering_ops', label: 'Engineering', domainKey: 'engineering_ops' },
   { value: 'growth_ops', label: 'Growth', domainKey: 'growth_ops' },
+  { value: 'legal_ops', label: 'Legal', domainKey: 'legal_ops' },
 ];
 
 export function MobileInbox({ opsDomain }: { opsDomain: OpsDomain }) {
@@ -110,7 +111,8 @@ export function MobileInbox({ opsDomain }: { opsDomain: OpsDomain }) {
         parsed.domainFilter === 'all' ||
         parsed.domainFilter === 'finance_ops' ||
         parsed.domainFilter === 'engineering_ops' ||
-        parsed.domainFilter === 'growth_ops'
+        parsed.domainFilter === 'growth_ops' ||
+        parsed.domainFilter === 'legal_ops'
       ) {
         setDomainFilter(parsed.domainFilter);
       }

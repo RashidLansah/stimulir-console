@@ -6,7 +6,7 @@ import { isBootstrapFreshForProfile } from '@/lib/ops/bootstrap-cache';
 import { fetchStartupJson } from '@/lib/api/startup-auth';
 import { readStoredActiveProfileId } from '@/lib/active-profile-storage';
 
-export type OpsWorkspace = 'finance' | 'engineering' | 'growth';
+export type OpsWorkspace = 'finance' | 'engineering' | 'growth' | 'legal';
 export type AiAccessScope = 'workspace' | 'worker' | 'feature';
 
 export interface AiAccessToggle {
@@ -33,7 +33,7 @@ export interface BusinessAiAccess {
   features: AiAccessToggle[];
 }
 
-const WORKSPACE_ORDER: OpsWorkspace[] = ['finance', 'engineering', 'growth'];
+const WORKSPACE_ORDER: OpsWorkspace[] = ['finance', 'engineering', 'growth', 'legal'];
 const AI_ACCESS_REQUEST_TIMEOUT_MS = 8_000;
 const FOCUS_REFRESH_MIN_INTERVAL_MS = 5 * 60_000;
 const AI_ACCESS_CACHE_TTL_MS = 10 * 60 * 1000;
@@ -74,6 +74,7 @@ function normalizeWorkspace(value: unknown): OpsWorkspace | null {
   if (key === 'finance') return 'finance';
   if (key === 'engineering') return 'engineering';
   if (key === 'growth') return 'growth';
+  if (key === 'legal') return 'legal';
   return null;
 }
 

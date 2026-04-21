@@ -18,7 +18,7 @@ const profileMetaKey = (profileId: string) => `${BOOTSTRAP_PROFILE_META_PREFIX}$
 export async function readCurrentOpsDomainFromStorage(): Promise<OpsWorkspace> {
   try {
     const raw = String((await AsyncStorage.getItem(OPS_DOMAIN_STORAGE_KEY)) || '').toLowerCase().trim();
-    if (raw === 'engineering' || raw === 'growth') return raw;
+    if (raw === 'engineering' || raw === 'growth' || raw === 'legal') return raw;
   } catch {
     // ignore
   }

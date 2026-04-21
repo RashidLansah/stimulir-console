@@ -789,4 +789,39 @@ describe('ContextStudio tool pin visibility', () => {
       expect(screen.getByTestId('location-probe').textContent).toContain('/ops/growth/chat?month=2026-03');
     });
   });
+
+  it('routes mobile webview domain switches to a fresh inbox chat', async () => {
+    useBusinessAiAccessMock.mockReturnValue({
+      data: null,
+      loading: false,
+      availableWorkspaceDomains: ['finance', 'engineering', 'growth'],
+      defaultWorkspace: 'finance',
+      getWorkspace: vi.fn((workspace: string) => ({ key: workspace, is_preview: false })),
+      getFeature: vi.fn(() => null),
+    });
+
+    renderStudio(
+      <ContextStudio
+        workspace={{ scopeKey: 'scope-1', title: 'Workspace' }}
+        chat={{
+          transport: 'finance',
+          sessionTopicId: 'topic-1',
+          sessionMetadata: {
+            businessProfileId: '24c7a1f8-485e-4053-ad69-5adacc95e6d1',
+            monthKey: '2026-03',
+            threadType: 'month_workspace',
+          },
+        }}
+      />,
+      ['/ops/finance/inbox/new?month=2026-03']
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Open tools' }));
+    fireEvent.click((await screen.findByText('Domain')).closest('button') as HTMLButtonElement);
+    fireEvent.click(await screen.findByText('Growth'));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('location-probe').textContent).toContain('/ops/growth/inbox/new?month=2026-03');
+    });
+  });
 });

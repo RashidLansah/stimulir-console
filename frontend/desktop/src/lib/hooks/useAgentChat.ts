@@ -45,7 +45,7 @@ interface StoredSession {
   updatedAt: string;
   messageCount: number;
   metadata?: {
-    domain?: 'finance_ops' | 'engineering_ops' | 'growth_ops' | 'setup' | string;
+    domain?: 'finance_ops' | 'engineering_ops' | 'growth_ops' | 'legal_ops' | 'setup' | string;
     threadType?: 'task_thread' | 'month_workspace' | 'setup_thread';
     operationType?: 'month_end_close' | 'reporting' | 'forecasting' | 'board_updates' | string;
     modeContext?: 'swipe' | 'list' | 'kanban';
@@ -1204,7 +1204,7 @@ async function saveConversationWithGeneratedTitle(
   userContent: string,
   assistantContent: string,
   isFirstResponse: boolean,
-  transport: 'finance' | 'engineering' | 'growth' = 'finance'
+  transport: 'finance' | 'engineering' | 'growth' | 'legal' = 'finance'
 ) {
   if (!isFirstResponse) {
     saveConversationToStorage(sessionId, allMessages);
@@ -1223,8 +1223,8 @@ async function saveConversationWithGeneratedTitle(
     return;
   }
 
-  // Growth transport does not use finance-chat session-summary.
-  if (transport === 'growth') {
+  // Non-finance transports do not use finance-chat session-summary.
+  if (transport !== 'finance') {
     const cleanedAssistant = stripArtifactMarkupFromText(assistantContent || '').replace(/\s+/g, ' ').trim();
     const fallback = parseSessionSummaryResponse(undefined, userContent, cleanedAssistant);
     saveConversationToStorage(sessionId, allMessages, {
@@ -1340,7 +1340,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
   const [isCodeExecuting, setIsCodeExecuting] = useState(false);
   const [codeExecutionId, setCodeExecutionId] = useState<string | null>(null);
   const [lastGeneratedCode, setLastGeneratedCode] = useState<string | null>(null);
-  const [selectedModel, setSelectedModel] = useState<string>('kimi-k2.5');
+  const [selectedModel, setSelectedModel] = useState<string>('minimax-m2.5-fast');
 
   useEffect(() => {
     if (!sessionRef.current) return;

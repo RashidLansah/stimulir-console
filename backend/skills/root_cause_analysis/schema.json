@@ -1,7 +1,7 @@
 {
   "id": "root_cause_analysis",
   "name": "Root Cause Analysis",
-  "domain": "engineering_workspace",
+  "domain": "engineering_ops",
   "version": "1.0.0",
   "trigger_patterns": [
     "root cause by file",

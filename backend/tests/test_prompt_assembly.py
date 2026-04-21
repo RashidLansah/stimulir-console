@@ -121,7 +121,7 @@ def test_all_capabilities_have_domains():
     for key, defn in CAPABILITY_REGISTRY.items():
         assert len(defn.domains) > 0, f"No domains for {key}"
         for domain in defn.domains:
-            assert domain in ("finance_ops", "growth_ops", "engineering_ops"), (
+            assert domain in ("finance_ops", "growth_ops", "engineering_ops", "legal_ops"), (
                 f"Invalid domain {domain} in {key}"
             )
 

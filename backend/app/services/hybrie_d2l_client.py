@@ -18,6 +18,17 @@ from app.services.hybrie_endpoints import resolve_hybrie_base_urls
 class HybrieD2LError(RuntimeError):
     """Raised when HybrIE D2L generation or registry lookup fails."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        payload: Any | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.payload = payload
+
 
 @dataclass(frozen=True)
 class HybrieD2LInternalizeResult:
@@ -55,7 +66,7 @@ class HybrieD2LClient:
         timeout_seconds: float = 1200.0,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
-        self.base_url = (base_url or settings.HYBRIE_API_URL).rstrip("/")
+        self.base_url = resolve_hybrie_base_urls(base_url or settings.HYBRIE_API_URL)[0]
         self.api_key = (api_key if api_key is not None else settings.HYBRIE_API_KEY) or ""
         self.timeout_seconds = float(timeout_seconds)
         self.transport = transport
@@ -134,6 +145,42 @@ class HybrieD2LClient:
 
     async def get_adapter(self, adapter_id: str) -> HybrieAdapterRecord:
         data = await self._request_json("GET", f"/v1/adapters/{adapter_id}")
+        return self._parse_adapter_record(data, adapter_id=adapter_id)
+
+    async def register_adapter(
+        self,
+        *,
+        adapter_id: str,
+        base_model: str,
+        rank: int,
+        alpha: float,
+        target_modules: list[str],
+        artifact_ref: str,
+        checksum: str | None = None,
+        version: str | None = None,
+        pinned: bool = False,
+    ) -> HybrieAdapterRecord:
+        data = await self._request_json(
+            "POST",
+            "/v1/adapters",
+            json={
+                "id": adapter_id,
+                "version": version,
+                "base_model": base_model,
+                "rank": int(rank),
+                "alpha": float(alpha),
+                "target_modules": [str(item) for item in target_modules],
+                "artifact_ref": artifact_ref,
+                "checksum": checksum,
+                "pinned": bool(pinned),
+            },
+        )
+        return self._parse_adapter_record(data, adapter_id=adapter_id)
+
+    async def adapter_status(self) -> dict[str, Any]:
+        return await self._request_json("GET", "/v1/adapters/status")
+
+    def _parse_adapter_record(self, data: dict[str, Any], *, adapter_id: str) -> HybrieAdapterRecord:
         spec = dict(data.get("spec") or {})
         return HybrieAdapterRecord(
             adapter_id=str(spec.get("id") or adapter_id).strip(),
@@ -182,7 +229,11 @@ class HybrieD2LClient:
                 error_message = error_block.get("message") or error_block.get("type")
         if not error_message:
             error_message = response.text[:500] or f"status={response.status_code}"
-        raise HybrieD2LError(f"HybrIE {method} {path} failed: {error_message}")
+        raise HybrieD2LError(
+            f"HybrIE {method} {path} failed: {error_message}",
+            status_code=response.status_code,
+            payload=payload,
+        )
 
 
 async def resolve_peer_hybrie_base_url(

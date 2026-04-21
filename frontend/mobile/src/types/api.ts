@@ -630,7 +630,7 @@ export interface BusinessAuditSettings {
 }
 
 export type AiAccessScope = 'workspace' | 'worker' | 'feature';
-export type OpsWorkspace = 'finance' | 'engineering' | 'growth';
+export type OpsWorkspace = 'finance' | 'engineering' | 'growth' | 'legal';
 
 export interface BusinessAiAccessToggle {
   scope: AiAccessScope;

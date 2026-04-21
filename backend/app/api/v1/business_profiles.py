@@ -66,6 +66,7 @@ COMMUNICATION_PROFILE_PROVIDERS = {
     "whatsapp",
     "discord",
 }
+ADAPTIVE_COMPUTE_FEATURE_KEY = "adaptive_compute"
 PROFILE_INTEGRATION_STATUS_RANK = {
     ConnectionStatus.ACTIVE.value: 0,
     ConnectionStatus.EXPIRED.value: 1,
@@ -1035,6 +1036,15 @@ async def get_business_profile_adaptive_execution_lineage(
 ):
     """Return per-business adaptive memory lineage for members of the profile."""
     profile, _role = await _get_member_profile_or_403(profile_id, current_user, db)
+    from app.api.v1.business_settings import ensure_business_ai_feature_accessible
+
+    await ensure_business_ai_feature_accessible(
+        db,
+        profile_id,
+        current_user,
+        ADAPTIVE_COMPUTE_FEATURE_KEY,
+        detail="Adaptive Compute is disabled for this business",
+    )
     customer_data = {
         "name": str(getattr(profile, "name", "") or "").strip(),
         "email": str(current_user.get("email") or "").strip(),

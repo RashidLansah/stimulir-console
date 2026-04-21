@@ -28,7 +28,7 @@ Stimulir Console uses the following brand colors:
 ┌─────────────────┐     ┌─────────────────┐
 │  Stimulir       │────▶│  HybrIE         │
 │  Console        │     │  (HTTP /v1)     │
-│                 │     │  localhost:8001 │
+│                 │     │  localhost:8011 │
 └─────────────────┘     └─────────────────┘
          │
          │ WebSocket
@@ -73,8 +73,8 @@ Create `backend/.env`:
 ```bash
 DATABASE_URL=postgresql://user:password@localhost/stimulir_console
 REDIS_URL=redis://localhost:6379
-HYBRIE_ENDPOINT=http://localhost:8001
-HYBRIE_API_URL=http://localhost:8001
+HYBRIE_ENDPOINT=http://localhost:8011
+HYBRIE_API_URL=http://localhost:8011
 HYBRIE_API_KEY=hybrie
 SECRET_KEY=your-secret-key-here
 ENVIRONMENT=development
@@ -180,7 +180,7 @@ source ~/.nvm/nvm.sh && nvm use 22
 ```
 
 That starts:
-- native HybrIE from `../hybrie` on `http://localhost:8001`
+- HybrIE on `http://localhost:8011`
 - backend on `http://localhost:8000`
 - frontend web app on `http://127.0.0.1:5174`
 - execution-engine and other required local services
@@ -212,7 +212,7 @@ cd frontend/desktop && npm run electron:dev
 docker-compose up -d
 ```
 
-If you want HybrIE itself containerized instead of native, set `HYBRIE_NATIVE=false` before running `./scripts/start.sh hybrie` or `./scripts/start.sh start`.
+`docker-compose up -d` also exposes the same HybrIE service on `http://localhost:8011` for the rest of the local stack.
 
 ## Shared Authentication Setup
 
@@ -247,7 +247,7 @@ Both Stimulir Browser and Stimulir Console use Supabase Auth:
 ### 1. Verify HybrIE Connection
 
 ```bash
-curl http://localhost:8001/v1/health
+curl http://localhost:8011/v1/health
 curl http://localhost:8000/livez
 ```
 

@@ -48,11 +48,14 @@ function mapDeepLinkToConsolePath(url: string): string | null {
       .filter(Boolean);
     const parts = [host, ...pathParts];
     const domainFromQuery = String(u.searchParams.get('domain') || '').toLowerCase().trim();
-    const normalizedDomain = domainFromQuery === 'engineering' || domainFromQuery === 'growth' ? domainFromQuery : 'finance';
+    const normalizedDomain =
+      domainFromQuery === 'engineering' || domainFromQuery === 'growth' || domainFromQuery === 'legal'
+        ? domainFromQuery
+        : 'finance';
 
     // Contract: stimulir://ops/{domain}/...
     if (parts[0] === 'ops') {
-      const domain = parts[1] === 'engineering' || parts[1] === 'growth' ? parts[1] : 'finance';
+      const domain = parts[1] === 'engineering' || parts[1] === 'growth' || parts[1] === 'legal' ? parts[1] : 'finance';
       const route = parts[2] || '';
       const targetId = parts[3] || '';
       const q = new URLSearchParams(u.searchParams);

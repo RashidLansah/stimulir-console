@@ -50,6 +50,7 @@ _DOMAIN_ALIAS = {
     "finance_accounting": "finance",
     "engineering_ops": "engineering",
     "growth_ops": "growth",
+    "legal_ops": "legal",
 }
 
 

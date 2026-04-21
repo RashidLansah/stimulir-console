@@ -57,8 +57,11 @@ class OpsEmptyStatePromptOut(BaseModel):
     action_type: Literal["prefill_prompt"] = "prefill_prompt"
 
 
+OpsDomainKey = Literal["finance", "engineering", "growth", "legal"]
+
+
 class OpsBootstrapOut(BaseModel):
-    ops_domain: Literal["finance", "engineering", "growth"]
+    ops_domain: OpsDomainKey
     month: Optional[str] = None
     fetched_at: datetime
     profiles: List[BusinessProfileOut]
@@ -84,7 +87,7 @@ class OpsHomeSnapshotPreviewOut(BaseModel):
 
 
 class OpsHomeSnapshotOut(BaseModel):
-    ops_domain: Literal["finance", "engineering", "growth"]
+    ops_domain: OpsDomainKey
     business_profile_id: UUID
     business_name: Optional[str] = None
     month: Optional[str] = None
@@ -241,6 +244,43 @@ DEFAULT_EMPTY_STATE_PROMPTS: dict[str, list[dict[str, str]]] = {
             "prompt": "Show me pull requests or engineering tasks that are blocked on review, failing checks, or missing owners.",
         },
     ],
+    "legal": [
+        {
+            "key": "companies-house-filing",
+            "label": "Companies House filing",
+            "prompt": "Help me file a Companies House update for this company. Start by identifying the right form and what details you need.",
+        },
+        {
+            "key": "confirmation-statement",
+            "label": "Confirmation statement",
+            "prompt": "Help me prepare and file the next Companies House confirmation statement.",
+        },
+        {
+            "key": "registered-office",
+            "label": "Registered office",
+            "prompt": "Help me change the registered office address at Companies House and avoid duplicated address fields.",
+        },
+        {
+            "key": "officer-change",
+            "label": "Officer change",
+            "prompt": "Help me appoint, update, or terminate a company officer at Companies House.",
+        },
+        {
+            "key": "psc-update",
+            "label": "PSC update",
+            "prompt": "Help me update the PSC register and file the matching Companies House form.",
+        },
+        {
+            "key": "share-allotment",
+            "label": "Share allotment",
+            "prompt": "Help me prepare a share allotment filing and identify the details needed for SH01.",
+        },
+        {
+            "key": "registered-email",
+            "label": "Registered email",
+            "prompt": "Help me update the registered email address for this company.",
+        },
+    ],
 }
 
 
@@ -259,6 +299,11 @@ ONBOARDING_EMPTY_STATE_PROMPTS: dict[str, dict[str, str]] = {
         "key": "connect-first-integration",
         "label": "Connect first integration",
         "prompt": "Help me connect my first engineering integration and recommend the best source to start with.",
+    },
+    "legal": {
+        "key": "start-company-record",
+        "label": "Start company record",
+        "prompt": "Help me set up the company legal record and identify which Companies House filing is due first.",
     },
 }
 
@@ -291,7 +336,7 @@ def _profile_is_setup_draft(profile: Optional[dict]) -> bool:
 
 def _build_empty_state_prompts(
     *,
-    ops_domain: Literal["finance", "engineering", "growth"],
+    ops_domain: OpsDomainKey,
     profiles: List[dict],
     active_profile_id: Optional[UUID],
 ) -> List[OpsEmptyStatePromptOut]:
@@ -340,7 +385,7 @@ def _build_empty_state_prompts(
 @router.get("/bootstrap", response_model=OpsBootstrapOut)
 async def get_ops_bootstrap(
     request: Request,
-    ops_domain: Literal["finance", "engineering", "growth"] = "finance",
+    ops_domain: OpsDomainKey = "finance",
     month: Optional[str] = None,
     business_profile_id: Optional[UUID] = None,
     x_business_profile_id: Optional[str] = Header(default=None, alias="X-Business-Profile-Id"),
@@ -440,7 +485,7 @@ async def get_ops_bootstrap(
 @router.get("/home-snapshot", response_model=OpsHomeSnapshotOut)
 async def get_ops_home_snapshot(
     request: Request,
-    ops_domain: Literal["finance", "engineering", "growth"] = "finance",
+    ops_domain: OpsDomainKey = "finance",
     month: Optional[str] = None,
     business_profile_id: UUID = Query(...),
     x_business_profile_id: Optional[str] = Header(default=None, alias="X-Business-Profile-Id"),

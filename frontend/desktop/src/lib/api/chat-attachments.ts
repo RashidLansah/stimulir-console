@@ -13,14 +13,14 @@ export interface UploadedChatAttachment {
   preview_text?: string | null;
   preview_source?: string | null;
   summary?: string | null;
-  ops_domain: 'finance' | 'engineering' | 'growth';
+  ops_domain: 'finance' | 'engineering' | 'growth' | 'legal';
   uploaded_by: string;
 }
 
 export async function uploadChatAttachment(
   file: File,
   businessProfileId: string,
-  opsDomain: 'finance' | 'engineering' | 'growth',
+  opsDomain: 'finance' | 'engineering' | 'growth' | 'legal',
 ): Promise<UploadedChatAttachment> {
   const form = new FormData();
   form.append('business_profile_id', businessProfileId);

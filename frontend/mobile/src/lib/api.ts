@@ -194,7 +194,8 @@ export type HybriePeer = {
   status: HybriePeerStatus;
   capabilities: {
     hasGpu: boolean;
-    hasD2lBridge: boolean;
+    hasAdapterRuntime: boolean;
+    hasD2lBridge?: boolean;
     hasEmbeddedLlm: boolean;
     hasConditioning: boolean;
     totalMemoryGb: number;
@@ -1202,7 +1203,7 @@ export async function updateTaskStatus(params: {
   });
 }
 
-export type CapabilityOpsDomain = 'finance_ops' | 'growth_ops' | 'engineering_ops';
+export type CapabilityOpsDomain = 'finance_ops' | 'growth_ops' | 'engineering_ops' | 'legal_ops';
 export type CapabilityMode = 'chat' | 'govern';
 export type CapabilityModeContext = 'workspace' | 'task' | 'swipe' | 'list' | 'board' | 'setup';
 
@@ -1761,7 +1762,7 @@ export async function sendAgentPingMessage(params: {
   });
 }
 
-export type NotionOpsDomainTag = 'finance_ops' | 'growth_ops' | 'engineering_ops';
+export type NotionOpsDomainTag = 'finance_ops' | 'growth_ops' | 'engineering_ops' | 'legal_ops';
 
 export async function publishArtifactToNotion(params: {
   businessProfileId: string;

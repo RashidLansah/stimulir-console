@@ -20,7 +20,7 @@ async def test_create_session_sends_default_sandbox_payload(monkeypatch):
     monkeypatch.setattr(settings, "ENGINEERING_OPS_ENABLED", True)
     monkeypatch.setattr(settings, "CODE_RUNTIME_BASE_URL", "http://code-runtime:2468")
     monkeypatch.setattr(settings, "CODE_RUNTIME_DEFAULT_AGENT", "opencode")
-    monkeypatch.setattr(settings, "CODE_RUNTIME_DEFAULT_MODEL", "hybrie-token-factory/moonshotai/Kimi-K2.5")
+    monkeypatch.setattr(settings, "CODE_RUNTIME_DEFAULT_MODEL", "hybrie-token-factory/MiniMaxAI/MiniMax-M2.5-fast")
     monkeypatch.setattr(settings, "CODE_RUNTIME_DEFAULT_PERMISSION_MODE", "bypass")
     monkeypatch.setattr(settings, "CODE_RUNTIME_DEFAULT_AGENT_MODE", "build")
 
