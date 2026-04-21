@@ -18,6 +18,7 @@ import {
 } from 'react-native';
 import { useNavigation, useRoute } from '@react-navigation/native';
 import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Markdown from 'react-native-markdown-display';
 import { WebView } from 'react-native-webview';
 
@@ -74,6 +75,7 @@ type UiToolCall = {
   detail?: string;
 };
 type PrimaryMode = 'chat' | 'govern';
+type DeferredToolsPicker = 'domain' | 'tasks';
 
 type MobileEntityRef =
   | { kind: 'task'; id: string }
@@ -631,6 +633,7 @@ function streamActivityIcon(activity: string): IconName {
 export function ChatThreadScreen() {
   const navigation = useNavigation<Nav>();
   const route = useRoute<any>();
+  const safeAreaInsets = useSafeAreaInsets();
   const { width: windowWidth, height: windowHeight } = useWindowDimensions();
   const scrollRef = useRef<ScrollView | null>(null);
   const inputRef = useRef<TextInput | null>(null);
@@ -682,6 +685,7 @@ export function ChatThreadScreen() {
   const [selectedTools, setSelectedTools] = useState<ToolTag[]>(() => parseMentionedTools(initialPrompt, routeDomain));
 
   const [toolsOpen, setToolsOpen] = useState(false);
+  const [deferredToolsPicker, setDeferredToolsPicker] = useState<DeferredToolsPicker | null>(null);
   const [toolQuery, setToolQuery] = useState('');
   const [domainPickerOpen, setDomainPickerOpen] = useState(false);
   const [taskPickerOpen, setTaskPickerOpen] = useState(false);
@@ -799,9 +803,9 @@ export function ChatThreadScreen() {
     () => ({
       paddingHorizontal: horizontalPad,
       paddingTop: showInlineNewChatComposer ? spacing.lg : spacing.xs,
-      paddingBottom: showInlineNewChatComposer ? mobileMetrics.bottomTabsHeight + spacing.xxl : effectivePinnedAttachments.length > 0 ? 294 : 214,
+      paddingBottom: showInlineNewChatComposer ? spacing.xxl + safeAreaInsets.bottom : effectivePinnedAttachments.length > 0 ? 294 : 214,
     }),
-    [effectivePinnedAttachments.length, horizontalPad, showInlineNewChatComposer]
+    [effectivePinnedAttachments.length, horizontalPad, safeAreaInsets.bottom, showInlineNewChatComposer]
   );
   const pinnedTaskIds = useMemo(
     () => effectivePinnedAttachments.map((attachment) => String(attachment.id)),
@@ -884,12 +888,16 @@ export function ChatThreadScreen() {
     [compactUi]
   );
 
-  const openTaskPicker = useCallback(() => {
+  const openDeferredToolsPicker = useCallback((picker: DeferredToolsPicker) => {
+    setDeferredToolsPicker(picker);
     setToolsOpen(false);
+  }, []);
+
+  const openTaskPicker = useCallback(() => {
     setTaskPickerQuery('');
     setTaskPickerDraftIds(pinnedTaskIds);
-    setTaskPickerOpen(true);
-  }, [pinnedTaskIds]);
+    openDeferredToolsPicker('tasks');
+  }, [openDeferredToolsPicker, pinnedTaskIds]);
 
   const applyTaskPickerSelection = useCallback(() => {
     const next = new Map<string, TaskAttachment>();
@@ -914,6 +922,23 @@ export function ChatThreadScreen() {
     setTaskAttachments((prev) => prev.filter((attachment) => String(attachment.id) !== attachmentId));
     setTaskAttachmentsReady(true);
   }, []);
+
+  const openDeferredPickerAfterToolsClose = useCallback(() => {
+    if (!deferredToolsPicker) return;
+    const picker = deferredToolsPicker;
+    setDeferredToolsPicker(null);
+    if (picker === 'domain') {
+      setDomainPickerOpen(true);
+      return;
+    }
+    setTaskPickerOpen(true);
+  }, [deferredToolsPicker]);
+
+  useEffect(() => {
+    if (toolsOpen || !deferredToolsPicker) return undefined;
+    const timer = setTimeout(openDeferredPickerAfterToolsClose, Platform.OS === 'ios' ? 350 : 0);
+    return () => clearTimeout(timer);
+  }, [deferredToolsPicker, openDeferredPickerAfterToolsClose, toolsOpen]);
 
   useEffect(() => {
     const allowed = new Set<ToolTag>(toolsIntended);
@@ -1455,6 +1480,10 @@ export function ChatThreadScreen() {
       navigation.navigate('Main', { screen: 'Inbox', params: { opsDomain: routeDomain } });
       return;
     }
+    if (!navigation.canGoBack()) {
+      navigation.navigate('Main', { screen: 'Home', params: { opsDomain: routeDomain } });
+      return;
+    }
     navigation.goBack();
   }, [navigation, routeDomain, showHistoryShortcut]);
 
@@ -1575,109 +1604,103 @@ export function ChatThreadScreen() {
     artifactDrawerStartHeight.current = artifactDrawerMinHeight;
   }, [artifactDrawerHeight, artifactDrawerMinHeight, openArtifact]);
 
-  return (
-    <SafeAreaView style={styles.safe}>
-      <View style={styles.root}>
-        <View style={styles.headerShell}>
-          {showInlineNewChatComposer ? (
-            <View style={styles.inlineHeaderRow}>
-              <TouchableOpacity
-                style={styles.headerIconButton}
-                onPress={handleBackPress}
-                accessibilityLabel={showHistoryShortcut ? 'Back to inbox' : 'Back'}
-              >
-                <Icon name="menu" size={16} color={colors.foreground} />
-              </TouchableOpacity>
-            </View>
-          ) : useHomeChrome ? (
-            <View style={[styles.topBar, compactUi && styles.topBarCompact]}>
-              <TouchableOpacity
-                style={[styles.headerChip, styles.headerChipCompany, compactUi && styles.headerChipCompact]}
-                onPress={() => setBusinessOpen(true)}
-              >
-                <Text style={[styles.headerChipText, compactUi && styles.headerChipTextCompact]} numberOfLines={1}>
-                  Workspace
-                </Text>
-                <Icon name="chevron-down" size={topChevronSize} color={colors.mutedForeground} />
-              </TouchableOpacity>
+  const ScreenShell = showInlineNewChatComposer ? View : SafeAreaView;
 
-              {governModeEnabled ? (
-                <View style={styles.topBarModeSlot}>
+  return (
+    <ScreenShell style={[styles.safe, showInlineNewChatComposer ? { paddingTop: safeAreaInsets.top } : null]}>
+      <View style={styles.root}>
+        {showInlineNewChatComposer ? null : (
+          <View style={styles.headerShell}>
+            {useHomeChrome ? (
+              <View style={[styles.topBar, compactUi && styles.topBarCompact]}>
+                <TouchableOpacity
+                  style={[styles.headerChip, styles.headerChipCompany, compactUi && styles.headerChipCompact]}
+                  onPress={() => setBusinessOpen(true)}
+                >
+                  <Text style={[styles.headerChipText, compactUi && styles.headerChipTextCompact]} numberOfLines={1}>
+                    Workspace
+                  </Text>
+                  <Icon name="chevron-down" size={topChevronSize} color={colors.mutedForeground} />
+                </TouchableOpacity>
+
+                {governModeEnabled ? (
+                  <View style={styles.topBarModeSlot}>
+                    <MobileSegmentedControl<PrimaryMode>
+                      value="chat"
+                      onChange={handlePrimaryModeChange}
+                      compact={compactUi}
+                      style={styles.topBarModeControl}
+                      items={[
+                        {
+                          value: 'chat',
+                          label: 'Chat',
+                          icon: <Icon name="message-square-text" size={toolbarIconSize} color={colors.foreground} />,
+                        },
+                        {
+                          value: 'govern',
+                          label: 'Govern',
+                          icon: <Icon name="settings" size={toolbarIconSize} color={colors.mutedForeground} />,
+                        },
+                      ]}
+                    />
+                  </View>
+                ) : null}
+              </View>
+            ) : (
+              <View style={styles.header}>
+                <TouchableOpacity
+                  style={styles.backButton}
+                  onPress={handleBackPress}
+                  accessibilityLabel={showHistoryShortcut ? 'Back to inbox' : 'Back'}
+                >
+                  <Icon
+                    name={showHistoryShortcut ? 'menu' : 'arrow-left'}
+                    size={16}
+                    color={colors.foreground}
+                  />
+                  <Text style={styles.backText}>{showHistoryShortcut ? 'Inbox' : 'Back'}</Text>
+                </TouchableOpacity>
+
+                <View style={styles.headerCenter}>
+                  <Text style={styles.headerTitle} numberOfLines={1} ellipsizeMode="tail">
+                    {sessionTitle}
+                  </Text>
+                </View>
+                {governModeEnabled ? (
                   <MobileSegmentedControl<PrimaryMode>
                     value="chat"
                     onChange={handlePrimaryModeChange}
-                    compact={compactUi}
-                    style={styles.topBarModeControl}
                     items={[
                       {
                         value: 'chat',
                         label: 'Chat',
-                        icon: <Icon name="message-square-text" size={toolbarIconSize} color={colors.foreground} />,
+                        icon: <Icon name="message-square-text" size={16} color={colors.foreground} />,
+                        iconOnly: true,
                       },
                       {
                         value: 'govern',
                         label: 'Govern',
-                        icon: <Icon name="settings" size={toolbarIconSize} color={colors.mutedForeground} />,
+                        icon: <Icon name="settings" size={16} color={colors.mutedForeground} />,
+                        iconOnly: true,
                       },
                     ]}
+                    compact
+                    style={styles.headerModeInline}
                   />
-                </View>
-              ) : null}
-            </View>
-          ) : (
-            <View style={styles.header}>
-              <TouchableOpacity
-                style={styles.backButton}
-                onPress={handleBackPress}
-                accessibilityLabel={showHistoryShortcut ? 'Back to inbox' : 'Back'}
-              >
-                <Icon
-                  name={showHistoryShortcut ? 'menu' : 'arrow-left'}
-                  size={16}
-                  color={colors.foreground}
-                />
-                <Text style={styles.backText}>{showHistoryShortcut ? 'Inbox' : 'Back'}</Text>
-              </TouchableOpacity>
-
-              <View style={styles.headerCenter}>
-                <Text style={styles.headerTitle} numberOfLines={1} ellipsizeMode="tail">
-                  {sessionTitle}
-                </Text>
+                ) : null}
               </View>
-              {governModeEnabled ? (
-                <MobileSegmentedControl<PrimaryMode>
-                  value="chat"
-                  onChange={handlePrimaryModeChange}
-                  items={[
-                    {
-                      value: 'chat',
-                      label: 'Chat',
-                      icon: <Icon name="message-square-text" size={16} color={colors.foreground} />,
-                      iconOnly: true,
-                    },
-                    {
-                      value: 'govern',
-                      label: 'Govern',
-                      icon: <Icon name="settings" size={16} color={colors.mutedForeground} />,
-                      iconOnly: true,
-                    },
-                  ]}
-                  compact
-                  style={styles.headerModeInline}
-                />
-              ) : null}
-            </View>
-          )}
-          {allArtifacts.length > 0 ? (
-            <View style={styles.headerArtifactsRow}>
-              <TouchableOpacity style={styles.headerArtifactsButton} onPress={() => setArtifactsOpen(true)}>
-                <Text style={styles.headerArtifactsText} numberOfLines={1} ellipsizeMode="tail">
-                  Artifacts ({allArtifacts.length})
-                </Text>
-              </TouchableOpacity>
-            </View>
-          ) : null}
-        </View>
+            )}
+            {allArtifacts.length > 0 ? (
+              <View style={styles.headerArtifactsRow}>
+                <TouchableOpacity style={styles.headerArtifactsButton} onPress={() => setArtifactsOpen(true)}>
+                  <Text style={styles.headerArtifactsText} numberOfLines={1} ellipsizeMode="tail">
+                    Artifacts ({allArtifacts.length})
+                  </Text>
+                </TouchableOpacity>
+              </View>
+            ) : null}
+          </View>
+        )}
 
         {loading ? (
           <View style={styles.center}>
@@ -1693,6 +1716,24 @@ export function ChatThreadScreen() {
           >
             {showInlineNewChatComposer ? (
               <View style={styles.inlineNewChatWrap}>
+                <View style={styles.inlineNewChatTopRow}>
+                  <TouchableOpacity
+                    style={styles.inlineBackButton}
+                    onPress={handleBackPress}
+                    accessibilityLabel={showHistoryShortcut ? 'Back to inbox' : 'Back'}
+                  >
+                    <Icon name="arrow-left" size={16} color={colors.foreground} />
+                  </TouchableOpacity>
+                  <View style={styles.inlineNewChatTitleBlock}>
+                    <Text style={styles.inlineNewChatTitle} numberOfLines={1}>
+                      New chat
+                    </Text>
+                    <Text style={styles.inlineNewChatMeta} numberOfLines={1}>
+                      {routeDomainLabel} · {monthTitle}
+                    </Text>
+                  </View>
+                </View>
+
                 <View style={[styles.composerCard, styles.inlineComposerCard]}>
                   <TouchableOpacity style={[styles.plusButton, styles.inlineComposerButton]} onPress={() => setToolsOpen(true)}>
                     <Icon name="plus" size={15} color={colors.mutedForeground} />
@@ -1960,12 +2001,12 @@ export function ChatThreadScreen() {
           onClose={() => setBusinessOpen(false)}
         />
 
-        <KeyboardAvoidingView
-          style={styles.bottomDock}
-          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-          keyboardVerticalOffset={0}
-        >
-          {showInlineNewChatComposer ? null : (
+        {showInlineNewChatComposer ? null : (
+          <KeyboardAvoidingView
+            style={styles.bottomDock}
+            behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+            keyboardVerticalOffset={0}
+          >
             <View style={styles.composerWrap}>
               {effectivePinnedAttachments.length > 0 ? (
                 <View style={styles.pinnedContextBlock}>
@@ -2006,12 +2047,18 @@ export function ChatThreadScreen() {
               </View>
               <Text style={styles.disclaimer}>Stimulir may make mistakes. Verify important information.</Text>
             </View>
-          )}
 
-          <MobileBottomTabs active={bottomTabsActive} onNavigate={navigateTab} showHome={governModeEnabled} />
-        </KeyboardAvoidingView>
+            <MobileBottomTabs active={bottomTabsActive} onNavigate={navigateTab} showHome={governModeEnabled} />
+          </KeyboardAvoidingView>
+        )}
 
-        <Modal visible={toolsOpen} transparent animationType="fade" onRequestClose={() => setToolsOpen(false)}>
+        <Modal
+          visible={toolsOpen}
+          transparent
+          animationType="fade"
+          onDismiss={openDeferredPickerAfterToolsClose}
+          onRequestClose={() => setToolsOpen(false)}
+        >
           <Pressable style={styles.toolsBackdrop} onPress={() => setToolsOpen(false)}>
             <Pressable style={styles.toolsSheet} onPress={() => undefined}>
               <View style={styles.toolsHeader}>
@@ -2042,7 +2089,7 @@ export function ChatThreadScreen() {
                 {domainOptions.length > 0 ? (
                   <TouchableOpacity
                     style={styles.toolRow}
-                    onPress={() => setDomainPickerOpen(true)}
+                    onPress={() => openDeferredToolsPicker('domain')}
                   >
                     <View style={styles.toolIconWrap}>
                       <Icon name="globe" size={16} color={colors.primary} />
@@ -2336,7 +2383,7 @@ export function ChatThreadScreen() {
           </Pressable>
         </Modal>
       </View>
-    </SafeAreaView>
+    </ScreenShell>
   );
 }
 
@@ -2514,22 +2561,6 @@ const styles = StyleSheet.create({
     borderBottomColor: colors.border,
     backgroundColor: colors.card,
   },
-  inlineHeaderRow: {
-    paddingHorizontal: spacing.md,
-    paddingTop: spacing.sm,
-    paddingBottom: spacing.sm,
-    alignItems: 'flex-start',
-  },
-  headerIconButton: {
-    width: 36,
-    height: 36,
-    borderRadius: radii.md,
-    borderWidth: 1,
-    borderColor: colors.border,
-    backgroundColor: colors.card,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
   header: {
     paddingHorizontal: spacing.md,
     paddingTop: spacing.sm,
@@ -2575,9 +2606,43 @@ const styles = StyleSheet.create({
   headerArtifactsText: { ...typography.bodyStrong, color: colors.foreground, fontWeight: '500' },
   center: { flex: 1, alignItems: 'center', justifyContent: 'center' },
   inlineNewChatWrap: {
-    paddingTop: spacing.md,
+    paddingTop: spacing.xs,
     alignItems: 'stretch',
-    gap: spacing.xl,
+    gap: spacing.lg,
+  },
+  inlineNewChatTopRow: {
+    minHeight: 40,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+  },
+  inlineBackButton: {
+    width: 40,
+    height: 40,
+    borderRadius: radii.md,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
+  },
+  inlineNewChatTitleBlock: {
+    flex: 1,
+    minWidth: 0,
+  },
+  inlineNewChatTitle: {
+    ...typography.bodyStrong,
+    color: colors.foreground,
+    fontSize: 17,
+    lineHeight: 22,
+    fontWeight: '700',
+  },
+  inlineNewChatMeta: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    marginTop: 2,
+    fontWeight: '600',
   },
   inlineComposerCard: {
     minHeight: 50,
