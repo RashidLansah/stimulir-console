@@ -2940,7 +2940,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
           <div className="flex justify-between items-center">
             <div className="flex items-center gap-2 sm:gap-3">
               <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-card shadow-sm ring-1 ring-border">
-                <StimulirLogo size={22} />
+                <StimulirLogo to="/" size={22} />
               </div>
               <h1 className="text-lg sm:text-xl font-bold text-foreground whitespace-nowrap">Stimulir Console</h1>
             </div>

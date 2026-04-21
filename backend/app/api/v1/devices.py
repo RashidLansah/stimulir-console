@@ -38,6 +38,8 @@ COMPUTE_PROFILE_LABELS: dict[str, str] = {
     PeerAdmissionComputeProfile.ADAPTER_GENERATION: "adapter generation",
     PeerAdmissionComputeProfile.HYBRID_COMPUTE: "hybrid compute",
 }
+ADAPTIVE_COMPUTE_FEATURE_KEY = "adaptive_compute"
+ADAPTIVE_COMPUTE_DISABLED_DETAIL = "Adaptive Compute is disabled for this business"
 
 
 def _current_user_id(current_user: dict[str, Any] | Any) -> UUID:
@@ -64,6 +66,27 @@ def _current_user_name(current_user: dict[str, Any] | Any) -> str | None:
         raw_name = current_user.get("full_name")
     value = str(raw_name or "").strip()
     return value or None
+
+
+async def _ensure_adaptive_compute_accessible(
+    *,
+    db: AsyncSession,
+    business_profile_id: UUID | None,
+    current_user: dict[str, Any],
+) -> None:
+    if business_profile_id is None:
+        return
+
+    # Imported lazily to avoid importing the broader business settings router at module load time.
+    from app.api.v1.business_settings import ensure_business_ai_feature_accessible
+
+    await ensure_business_ai_feature_accessible(
+        db,
+        business_profile_id,
+        current_user,
+        ADAPTIVE_COMPUTE_FEATURE_KEY,
+        detail=ADAPTIVE_COMPUTE_DISABLED_DETAIL,
+    )
 
 
 def _coerce_utc(value: datetime | None) -> datetime | None:
@@ -480,6 +503,11 @@ async def register_device(
             hostname=body.hostname,
             role=role_value,
         )
+    await _ensure_adaptive_compute_accessible(
+        db=db,
+        business_profile_id=effective_business_profile_id,
+        current_user=current_user,
+    )
 
     existing_result = await db.execute(select(Device).where(Device.peer_id == body.peer_id))
     existing = existing_result.scalar_one_or_none()
@@ -598,6 +626,11 @@ async def device_heartbeat(
     device = result.scalar_one_or_none()
     if not device:
         raise HTTPException(status_code=404, detail="Device not found")
+    await _ensure_adaptive_compute_accessible(
+        db=db,
+        business_profile_id=device.business_profile_id,
+        current_user=current_user,
+    )
 
     device.last_seen_at = datetime.utcnow()
     if body.has_gpu is not None:
@@ -666,6 +699,11 @@ async def list_hybrie_peers(
         context="device peer topology",
     )
     if scope is not None:
+        await _ensure_adaptive_compute_accessible(
+            db=db,
+            business_profile_id=scope.business_profile_id,
+            current_user=current_user,
+        )
         result = await db.execute(
             select(Device)
             .join(PeerAdmission, PeerAdmission.device_id == Device.id)
@@ -741,6 +779,11 @@ async def request_peer_admission(
         )
         profile_id = body.business_profile_id
         profile_name = str(profile.name or "").strip() or None
+        await _ensure_adaptive_compute_accessible(
+            db=db,
+            business_profile_id=profile_id,
+            current_user=current_user,
+        )
 
     device_result = await db.execute(select(Device).where(Device.peer_id == normalized_peer_id))
     device = device_result.scalar_one_or_none()

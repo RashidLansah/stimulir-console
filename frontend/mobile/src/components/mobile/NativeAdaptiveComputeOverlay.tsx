@@ -15,6 +15,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { fetchHybriePeers, type HybriePeer } from '../../lib/api';
 import { colors, radii, spacing, typography } from '../../lib/theme';
+import { useBusinessAiAccess } from '../../hooks/useBusinessAiAccess';
 import { Icon } from './Icon';
 
 const REFRESH_INTERVAL_MS = 10_000;
@@ -40,13 +41,15 @@ function statusTone(status: HybriePeer['status']): string {
 export function NativeAdaptiveComputeOverlay({ visible = true }: { visible?: boolean }) {
   const insets = useSafeAreaInsets();
   const [open, setOpen] = useState(false);
+  const { getFeature } = useBusinessAiAccess();
+  const adaptiveComputeVisible = visible && Boolean(getFeature('adaptive_compute')?.accessible);
   const { data, isLoading, isFetching, error } = useQuery({
     queryKey: ['hybrie', 'peers', 'native'],
     queryFn: fetchHybriePeers,
-    enabled: visible,
+    enabled: adaptiveComputeVisible,
     staleTime: 5_000,
     retry: 1,
-    refetchInterval: visible ? REFRESH_INTERVAL_MS : false,
+    refetchInterval: adaptiveComputeVisible ? REFRESH_INTERVAL_MS : false,
   });
 
   const peers = data?.peers || [];
@@ -62,7 +65,7 @@ export function NativeAdaptiveComputeOverlay({ visible = true }: { visible?: boo
   }, [error, isFetching, isLoading, onlineDesktopPeer]);
   const dotColor = onlineDesktopPeer ? colors.success : colors.adapterAccent;
 
-  if (!visible) return null;
+  if (!adaptiveComputeVisible) return null;
 
   return (
     <>

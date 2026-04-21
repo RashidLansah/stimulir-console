@@ -5,7 +5,7 @@ import apiClient from '@/lib/api/client';
 import { useAuth } from '@/lib/auth/auth-context';
 import { useBusiness } from '@/lib/business-context';
 import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
-import { publicAssetPath } from '@/lib/public-assets';
+import { StimulirLogo } from '@/components/brand/StimulirLogo';
 import { Check, X, MessageSquare, SkipForward, Filter } from 'lucide-react';
 
 const VISIBILITY_RESUME_REFRESH_MS = 60_000;
@@ -261,11 +261,7 @@ function Header({ pendingCount }: { pendingCount: number }) {
     <header className="bg-card border-b border-border px-6 py-4">
       <div className="flex justify-between items-center max-w-4xl mx-auto">
         <div className="flex items-center gap-3">
-          <img
-            src={publicAssetPath('icon-48.png')}
-            alt="Stimulir"
-            className="w-10 h-10"
-          />
+          <StimulirLogo to="/" className="h-10 w-10" />
           <h1 className="text-xl font-bold text-foreground">Stimulir Console</h1>
         </div>
 

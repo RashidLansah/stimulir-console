@@ -6,6 +6,7 @@ import { PeerTopology } from '@/components/topology/PeerTopology'
 import { usePeerTopology } from '@/hooks/usePeerTopology'
 import apiClient from '@/lib/api/client'
 import { useBusiness } from '@/lib/business-context'
+import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess'
 import { useToast } from '@/components/ui/toaster'
 import { useAppDialog } from '@/components/ui/app-dialog'
 import {
@@ -88,10 +89,25 @@ export function ComputeStatusDot({
   const lastRegistrationRef = useRef<{ endpointId: string; at: number } | null>(null)
   const location = useLocation()
   const { activeProfile } = useBusiness()
+  const {
+    data: aiAccessData,
+    getFeature,
+  } = useBusinessAiAccess({
+    businessProfileId: activeProfile?.id ?? null,
+    enabled: Boolean(activeProfile?.id),
+  })
   const { addToast } = useToast()
   const { alert, prompt, select } = useAppDialog()
+  const adaptiveComputeFeature = getFeature('adaptive_compute')
+  const adaptiveComputeAccessResolved = Boolean(
+    activeProfile?.id &&
+      aiAccessData?.business_profile_id &&
+      String(aiAccessData.business_profile_id) === String(activeProfile.id)
+  )
+  const adaptiveComputeAccessible = Boolean(adaptiveComputeFeature?.accessible)
+  const shouldRenderAdaptiveCompute = adaptiveComputeAccessResolved && adaptiveComputeAccessible
   // Desktop: poll when toggle is on. Web/mobile: always poll to see connected peers.
-  const { peers } = usePeerTopology(isDesktop ? enabled : true)
+  const { peers } = usePeerTopology(shouldRenderAdaptiveCompute && (isDesktop ? enabled : true))
   const hasDesktopPeer = peers.some((p) => p.role === 'desktop' && p.status === 'online')
 
   const state = resolveState(enabled, installing, status)
@@ -153,6 +169,7 @@ export function ComputeStatusDot({
   }, [activeProfile?.id])
 
   const refreshRuntimeStatus = useCallback(async (options?: { forceRegister?: boolean }) => {
+    if (!shouldRenderAdaptiveCompute) return null
     const nextStatus = await getHybrieStatus()
     setStatus(nextStatus)
     setEnabled(nextStatus.desiredEnabled)
@@ -160,18 +177,26 @@ export function ComputeStatusDot({
       await syncRuntimePeer(nextStatus, { force: options?.forceRegister })
     }
     return nextStatus
-  }, [isDesktop, syncRuntimePeer])
+  }, [isDesktop, shouldRenderAdaptiveCompute, syncRuntimePeer])
 
   useEffect(() => {
     let cancelled = false
 
     const syncNow = async (forceRegister = false) => {
+      if (!shouldRenderAdaptiveCompute) return
       const nextStatus = await getHybrieStatus()
       if (cancelled) return
       setStatus(nextStatus)
       setEnabled(nextStatus.desiredEnabled)
       if (isDesktop) {
         await syncRuntimePeer(nextStatus, { force: forceRegister })
+      }
+    }
+
+    if (!shouldRenderAdaptiveCompute) {
+      setExpanded(false)
+      return () => {
+        cancelled = true
       }
     }
 
@@ -191,7 +216,35 @@ export function ComputeStatusDot({
       cancelled = true
       window.clearInterval(intervalId)
     }
-  }, [isDesktop, syncRuntimePeer])
+  }, [isDesktop, shouldRenderAdaptiveCompute, syncRuntimePeer])
+
+  useEffect(() => {
+    if (!adaptiveComputeAccessResolved || adaptiveComputeAccessible || !isDesktop) return
+    let cancelled = false
+
+    const stopRuntimeIfFeatureDisabled = async () => {
+      try {
+        const current = await getHybrieStatus()
+        if (cancelled) return
+        setStatus(current)
+        setEnabled(Boolean(current.desiredEnabled))
+        if (!current.desiredEnabled && !current.running) return
+
+        const stopped = await stopHybrie()
+        if (cancelled) return
+        setStatus(stopped)
+        setEnabled(Boolean(stopped.desiredEnabled))
+      } catch (error) {
+        console.warn('Failed to stop Adaptive Compute after access was disabled:', error)
+      }
+    }
+
+    void stopRuntimeIfFeatureDisabled()
+
+    return () => {
+      cancelled = true
+    }
+  }, [adaptiveComputeAccessResolved, adaptiveComputeAccessible, isDesktop])
 
   useEffect(() => {
     if (!expanded) return
@@ -205,6 +258,13 @@ export function ComputeStatusDot({
   }, [expanded])
 
   const requestPeerAdmission = useCallback(async () => {
+    if (!shouldRenderAdaptiveCompute) {
+      await alert({
+        title: 'Adaptive Compute disabled',
+        message: 'Adaptive Compute is disabled for this business by the platform controls.',
+      })
+      return
+    }
     if (!activeProfile?.id) {
       await alert({
         title: 'Select a workspace first',
@@ -295,6 +355,7 @@ export function ComputeStatusDot({
     location.search,
     prompt,
     select,
+    shouldRenderAdaptiveCompute,
   ])
 
   const renderPeerAdmissionButton = useCallback((compact: boolean) => (
@@ -317,6 +378,7 @@ export function ComputeStatusDot({
 
   const toggle = useCallback(async () => {
     console.log('[adaptive-compute] toggle clicked', { enabled, installing, isDesktop, state })
+    if (!shouldRenderAdaptiveCompute) return
     try {
       if (enabled) {
         const prevEndpointId = status?.endpointId
@@ -365,7 +427,11 @@ export function ComputeStatusDot({
       console.error('[adaptive-compute] Toggle failed:', e)
       setInstalling(false)
     }
-  }, [enabled, isDesktop, refreshRuntimeStatus, status, syncRuntimePeer])
+  }, [enabled, isDesktop, refreshRuntimeStatus, shouldRenderAdaptiveCompute, status, syncRuntimePeer])
+
+  if (!shouldRenderAdaptiveCompute) {
+    return null
+  }
 
   return (
     <div

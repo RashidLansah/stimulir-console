@@ -1907,7 +1907,7 @@ export function AdminDashboard() {
           <div className="flex items-center justify-between mb-4">
             <div className="flex items-center gap-3">
               <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-accent shadow-sm ring-1 ring-primary/20">
-                <StimulirLogo size={22} />
+                <StimulirLogo to={resolveBackToAppPath()} size={22} />
               </div>
               <h1 className="flex items-center gap-2 text-xl font-bold text-foreground">
                 <span>Stimulir</span>

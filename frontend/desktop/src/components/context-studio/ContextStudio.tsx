@@ -5725,7 +5725,7 @@ export function ContextStudio({
                           : 'h-9 w-9 rounded-xl'
                     )}
                   >
-                    <StimulirLogo size={workspace.headerDensity === 'dense' ? 18 : 22} />
+                    <StimulirLogo to="/" size={workspace.headerDensity === 'dense' ? 18 : 22} />
                   </div>
                   <div className="min-w-0">
                     <p

@@ -498,7 +498,7 @@ export function BusinessProfiles() {
                 <ArrowLeft className="h-4 w-4" />
               </button>
               <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-card shadow-sm ring-1 ring-border">
-                <StimulirLogo size={22} />
+                <StimulirLogo to="/" size={22} />
               </div>
               <div className="min-w-0">
                 <p className="text-[28px] font-semibold leading-none text-foreground">Business Profiles</p>

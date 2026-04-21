@@ -43,7 +43,7 @@ export function DesktopNavbarIdentity({
           density === 'dense' ? 'h-8 w-8 rounded-lg' : 'h-9 w-9 rounded-xl'
         )}
       >
-        <StimulirLogo size={density === 'dense' ? 18 : 22} />
+        <StimulirLogo to="/" size={density === 'dense' ? 18 : 22} />
       </div>
       <BusinessSwitcher variant="header" subtitle={monthKey} density={density} hideSubtitle={hideSubtitle} />
     </div>

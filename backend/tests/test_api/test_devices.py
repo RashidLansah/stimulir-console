@@ -3,7 +3,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
 from app.api import deps
@@ -145,8 +145,48 @@ def test_list_hybrie_peers_uses_workspace_admissions_when_profile_scope_present(
     fake_db.execute = AsyncMock(return_value=_Result([device]))
 
     original_scope = devices.resolve_authorized_business_scope
+    original_gate = devices._ensure_adaptive_compute_accessible
     devices.resolve_authorized_business_scope = AsyncMock(
         return_value=SimpleNamespace(business_profile_id=profile_id)
+    )
+    devices._ensure_adaptive_compute_accessible = AsyncMock()
+    try:
+        app = _build_app(fake_db, user_id)
+        with TestClient(app) as client:
+            response = client.get(
+                "/api/v1/devices/hybrie/peers",
+                headers={"X-Business-Profile-Id": str(profile_id)},
+            )
+    finally:
+        devices.resolve_authorized_business_scope = original_scope
+        devices._ensure_adaptive_compute_accessible = original_gate
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["peers"][0]["peerId"] == "peer-workspace-1"
+    assert payload["peers"][0]["capabilities"]["availableMemoryGb"] == 32.0
+    assert payload["peers"][0]["capabilities"]["gpuTotalVramGb"] == 48.0
+    assert payload["peers"][0]["capabilities"]["gpuAvailableVramGb"] == 32.0
+    assert payload["peers"][0]["capabilities"]["unifiedMemory"] is True
+    assert payload["peers"][0]["capabilities"]["cpuLogicalCores"] == 16
+
+
+def test_list_hybrie_peers_rejects_profile_scope_when_adaptive_compute_disabled():
+    user_id = str(uuid4())
+    profile_id = uuid4()
+    fake_db = AsyncMock()
+    fake_db.execute = AsyncMock()
+
+    original_scope = devices.resolve_authorized_business_scope
+    original_gate = devices._ensure_adaptive_compute_accessible
+    devices.resolve_authorized_business_scope = AsyncMock(
+        return_value=SimpleNamespace(business_profile_id=profile_id)
+    )
+    devices._ensure_adaptive_compute_accessible = AsyncMock(
+        side_effect=HTTPException(
+            status_code=403,
+            detail="Adaptive Compute is disabled for this business",
+        )
     )
     try:
         app = _build_app(fake_db, user_id)
@@ -157,15 +197,11 @@ def test_list_hybrie_peers_uses_workspace_admissions_when_profile_scope_present(
             )
     finally:
         devices.resolve_authorized_business_scope = original_scope
+        devices._ensure_adaptive_compute_accessible = original_gate
 
-    assert response.status_code == 200
-    payload = response.json()
-    assert payload["peers"][0]["peerId"] == "peer-workspace-1"
-    assert payload["peers"][0]["capabilities"]["availableMemoryGb"] == 32.0
-    assert payload["peers"][0]["capabilities"]["gpuTotalVramGb"] == 48.0
-    assert payload["peers"][0]["capabilities"]["gpuAvailableVramGb"] == 32.0
-    assert payload["peers"][0]["capabilities"]["unifiedMemory"] is True
-    assert payload["peers"][0]["capabilities"]["cpuLogicalCores"] == 16
+    assert response.status_code == 403
+    assert response.json()["detail"] == "Adaptive Compute is disabled for this business"
+    fake_db.execute.assert_not_awaited()
 
 
 def test_register_device_deactivates_superseded_desktop_peer_for_same_hostname():
@@ -270,10 +306,12 @@ def test_register_device_uses_workspace_header_scope_for_existing_device():
 
     original_scope = devices.resolve_authorized_business_scope
     original_forward = devices._forward_peer_to_hybrie
+    original_gate = devices._ensure_adaptive_compute_accessible
     devices.resolve_authorized_business_scope = AsyncMock(
         return_value=SimpleNamespace(business_profile_id=profile_id)
     )
     devices._forward_peer_to_hybrie = AsyncMock()
+    devices._ensure_adaptive_compute_accessible = AsyncMock()
     try:
         app = _build_app(fake_db, user_id)
         with TestClient(app) as client:
@@ -294,6 +332,7 @@ def test_register_device_uses_workspace_header_scope_for_existing_device():
     finally:
         devices.resolve_authorized_business_scope = original_scope
         devices._forward_peer_to_hybrie = original_forward
+        devices._ensure_adaptive_compute_accessible = original_gate
 
     assert response.status_code == 200
     assert current_device.business_profile_id == profile_id
@@ -332,8 +371,10 @@ def test_register_device_accepts_new_adapter_runtime_field_and_returns_compat_sh
 
     original_scope = devices.resolve_authorized_business_scope
     original_forward = devices._forward_peer_to_hybrie
+    original_gate = devices._ensure_adaptive_compute_accessible
     devices.resolve_authorized_business_scope = AsyncMock(return_value=None)
     devices._forward_peer_to_hybrie = AsyncMock()
+    devices._ensure_adaptive_compute_accessible = AsyncMock()
     try:
         app = _build_app(fake_db, user_id)
         with TestClient(app) as client:
@@ -353,6 +394,7 @@ def test_register_device_accepts_new_adapter_runtime_field_and_returns_compat_sh
     finally:
         devices.resolve_authorized_business_scope = original_scope
         devices._forward_peer_to_hybrie = original_forward
+        devices._ensure_adaptive_compute_accessible = original_gate
 
     assert response.status_code == 200
     payload = response.json()
@@ -416,8 +458,10 @@ def test_register_device_infers_workspace_from_superseded_desktop_peer_when_scop
 
     original_scope = devices.resolve_authorized_business_scope
     original_forward = devices._forward_peer_to_hybrie
+    original_gate = devices._ensure_adaptive_compute_accessible
     devices.resolve_authorized_business_scope = AsyncMock(return_value=None)
     devices._forward_peer_to_hybrie = AsyncMock()
+    devices._ensure_adaptive_compute_accessible = AsyncMock()
     try:
         app = _build_app(fake_db, user_id)
         with TestClient(app) as client:
@@ -437,6 +481,7 @@ def test_register_device_infers_workspace_from_superseded_desktop_peer_when_scop
     finally:
         devices.resolve_authorized_business_scope = original_scope
         devices._forward_peer_to_hybrie = original_forward
+        devices._ensure_adaptive_compute_accessible = original_gate
 
     assert response.status_code == 200
     assert current_device.business_profile_id == profile_id
@@ -451,12 +496,14 @@ def test_request_peer_admission_creates_notification_for_current_user():
     original_create_notification = devices.create_notification
     original_notify_profile_members = devices.notify_profile_members
     original_authorize = devices.authorize_business_profile_access_or_superadmin
+    original_gate = devices._ensure_adaptive_compute_accessible
     notification_mock = AsyncMock(return_value=SimpleNamespace(id=uuid4()))
     notify_profile_members_mock = AsyncMock(return_value=[SimpleNamespace(id=uuid4())])
     authorize_mock = AsyncMock(return_value=SimpleNamespace(name="Acme"))
     devices.create_notification = notification_mock
     devices.notify_profile_members = notify_profile_members_mock
     devices.authorize_business_profile_access_or_superadmin = authorize_mock
+    devices._ensure_adaptive_compute_accessible = AsyncMock()
     fake_db.execute = AsyncMock(side_effect=[_ScalarOneResult(None), _ScalarOneResult(None)])
 
     try:
@@ -478,6 +525,7 @@ def test_request_peer_admission_creates_notification_for_current_user():
         devices.create_notification = original_create_notification
         devices.notify_profile_members = original_notify_profile_members
         devices.authorize_business_profile_access_or_superadmin = original_authorize
+        devices._ensure_adaptive_compute_accessible = original_gate
 
     assert response.status_code == 200
     payload = response.json()
