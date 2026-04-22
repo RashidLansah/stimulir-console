@@ -1712,6 +1712,7 @@ export function ArtifactPane({
                         type="button"
                         onClick={handleDownloadDoc}
                         disabled={!docxAction.enabled}
+                        aria-label={docxAction.preview ? 'Download as .doc Preview' : 'Download as .doc'}
                         className="flex w-full items-center gap-1.5 rounded-lg px-2 py-1.5 text-left text-xs font-medium text-foreground hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] disabled:cursor-not-allowed disabled:opacity-50"
                       >
                         <span>Download as .doc</span>
@@ -1726,6 +1727,7 @@ export function ArtifactPane({
                         type="button"
                         onClick={handleDownloadPdf}
                         disabled={!pdfAction.enabled}
+                        aria-label={pdfAction.preview ? 'Download as .pdf Preview' : 'Download as .pdf'}
                         className="flex w-full items-center gap-1.5 rounded-lg px-2 py-1.5 text-left text-xs font-medium text-foreground hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] disabled:cursor-not-allowed disabled:opacity-50"
                       >
                         <span>Download as .pdf</span>
@@ -1775,6 +1777,7 @@ export function ArtifactPane({
                     type="button"
                     onClick={() => handlePublishAction(action.id)}
                     disabled={!action.enabled}
+                    aria-label={action.preview ? `${action.label} Preview` : action.label}
                     className="flex w-full flex-col items-start rounded-lg px-2 py-1.5 text-left hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     <span className="inline-flex items-center gap-1.5 text-xs font-medium text-foreground">
