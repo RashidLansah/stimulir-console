@@ -37,6 +37,7 @@ import type { RootStackParamList } from '../navigation/types';
 import { fixturesEnabled, getFixtureChatSessions } from '../lib/parity-fixtures';
 import { MobileBottomTabs, type BottomTabKey } from '../components/mobile/MobileBottomTabs';
 import { Icon, type IconName } from '../components/mobile/Icon';
+import { PreviewIndicator } from '../components/mobile/PreviewIndicator';
 import { parseArtifactsFromText, type ParsedArtifact } from '../lib/artifacts';
 import { useMonthScope, monthScopeKey, type MonthScope } from '../state/month-scope';
 import { useProfiles } from '../state/profile';
@@ -2198,7 +2199,7 @@ export function ChatThreadScreen() {
                     <View style={styles.toolBody}>
                       <View style={styles.toolTopRow}>
                         <Text style={styles.toolName}>{domain.label}</Text>
-                        {domain.preview ? <Text style={styles.toolHandle}>Preview</Text> : null}
+                        {domain.preview ? <PreviewIndicator /> : null}
                       </View>
                       <Text style={styles.toolDesc}>Open a new {domain.label} chat.</Text>
                     </View>

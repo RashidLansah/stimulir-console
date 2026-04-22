@@ -69,6 +69,7 @@ import { colors, radii, spacing, typography } from '../lib/theme';
 import { fixturesEnabled, getFixtureLiveStatus, getFixtureTasks } from '../lib/parity-fixtures';
 import { Icon } from '../components/mobile/Icon';
 import { MobileSegmentedControl } from '../components/mobile/MobileSegmentedControl';
+import { PreviewIndicator } from '../components/mobile/PreviewIndicator';
 import { matchesOpsDomain } from '../lib/ops-domain';
 import { useBusinessAiAccess } from '../hooks/useBusinessAiAccess';
 
@@ -2347,7 +2348,7 @@ export function LiveScreen() {
                     onPress={() => setGrowthTab(id)}
                   >
                     <Text style={[styles.growthTabText, active && styles.growthTabTextActive]}>{label}</Text>
-                    {preview ? <Text style={styles.growthPreviewBadge}>Preview</Text> : null}
+                    {preview ? <PreviewIndicator /> : null}
                   </TouchableOpacity>
                 );
               })}
@@ -4731,20 +4732,6 @@ const styles = StyleSheet.create({
   },
   growthTabText: { ...typography.caption, color: colors.mutedForeground, fontWeight: '500', fontSize: 12, lineHeight: 16 },
   growthTabTextActive: { color: colors.foreground, fontWeight: '700' },
-  growthPreviewBadge: {
-    ...typography.caption,
-    fontSize: 9,
-    lineHeight: 11,
-    fontWeight: '700',
-    textTransform: 'uppercase',
-    color: colors.primary,
-    backgroundColor: colors.secondary,
-    borderColor: colors.border,
-    borderWidth: 1,
-    borderRadius: radii.pill,
-    paddingHorizontal: 5,
-    paddingVertical: 1,
-  },
 
   growthPanel: {
     borderRadius: radii.lg,

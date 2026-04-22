@@ -21,6 +21,7 @@ import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
 import { useBusiness } from '@/lib/business-context';
 import { isGovernModeEnabled } from '@/lib/govern-mode';
 import { BillingPlansPanel } from '@/pages/Billing';
+import { PreviewIndicator } from '@/components/ui/preview-indicator';
 import {
   AdaptiveExecutionLineageCard,
   type BusinessAdaptiveExecutionLineage,
@@ -413,7 +414,7 @@ export function BusinessProfiles() {
   const profileTabs = [
     { key: 'overview' as const, label: 'Overview', preview: false },
     ...(adaptiveMemoryVisible
-      ? [{ key: 'adaptive-memory' as const, label: isMobile ? 'Memory' : 'Adaptive Memory', preview: adaptiveMemoryPreview }]
+      ? [{ key: 'adaptive-memory' as const, label: 'Adaptive Memory', preview: adaptiveMemoryPreview }]
       : []),
     { key: 'billing' as const, label: 'Billing', preview: false },
   ];
@@ -609,27 +610,41 @@ export function BusinessProfiles() {
                   <div
                     className={cn(
                       'rounded-xl border border-border bg-secondary/35 p-1',
-                      isMobile ? (profileTabs.length === 2 ? 'grid grid-cols-2 gap-1' : 'grid grid-cols-3 gap-1') : 'inline-flex'
+                      isMobile
+                        ? profileTabs.length === 2
+                          ? 'grid grid-cols-2 gap-1'
+                          : 'grid grid-cols-[1fr_1.3fr_1fr] gap-1'
+                        : 'inline-flex'
                     )}
                   >
                     {profileTabs.map((tab) => (
                       <button
                         key={tab.key}
                         onClick={() => setBusinessViewTab(tab.key)}
+                        aria-label={tab.preview ? `${tab.label} preview` : tab.label}
                         className={cn(
-                          'rounded-lg px-3 py-2 text-sm font-semibold transition-colors',
-                          isMobile ? 'min-w-0 text-center' : tab.key === 'adaptive-memory' ? 'min-w-[138px]' : 'min-w-[108px]',
+                          'rounded-lg font-semibold transition-colors',
+                          isMobile
+                            ? 'min-h-[42px] min-w-0 overflow-hidden px-1.5 py-1.5 text-center text-[11px] leading-tight'
+                            : tab.key === 'adaptive-memory'
+                              ? 'min-w-[138px] px-3 py-2 text-sm'
+                              : 'min-w-[108px] px-3 py-2 text-sm',
                           profileViewTab === tab.key
                             ? 'bg-card text-foreground shadow-sm ring-1 ring-primary/20'
                             : 'text-muted-foreground hover:bg-card/70 hover:text-foreground',
                         )}
                       >
-                        <span className="inline-flex min-w-0 items-center justify-center gap-1.5">
-                          <span className="truncate">{tab.label}</span>
+                        <span
+                          className={cn(
+                            'min-w-0 items-center justify-center overflow-hidden',
+                            isMobile ? 'inline-flex w-full gap-1' : 'inline-flex gap-1.5'
+                          )}
+                        >
+                          <span className={cn('min-w-0 text-center', isMobile ? 'max-w-full truncate' : 'truncate')}>
+                            {tab.label}
+                          </span>
                           {tab.preview ? (
-                            <span className="shrink-0 rounded-md border border-border bg-secondary/60 px-1.5 py-0.5 text-[10px] font-semibold text-muted-foreground">
-                              Preview
-                            </span>
+                            <PreviewIndicator iconOnly={isMobile} className={isMobile ? 'h-4 w-4' : undefined} />
                           ) : null}
                         </span>
                       </button>
@@ -659,7 +674,7 @@ export function BusinessProfiles() {
                               integration_labels: getActiveProfileIntegrations(selectedProfile).map(getProfileIntegrationDisplayName),
                               task_count: selectedStats?.total_tasks ?? null,
                               description:
-                                'Business-scoped system that learns from patterns and skill outcomes, compiles them into adapters, and reuses those adapters to tailor future inference.',
+                                'Business-scoped system that learns from operating context and skill outcomes, compiles them into adapters, and reuses those adapters to tailor future inference.',
                             }
                           : null
                       }
@@ -784,12 +799,12 @@ export function BusinessProfiles() {
                               selectedActiveAdapterCount > 0
                                 ? pluralize(selectedActiveAdapterCount, 'active adapter')
                                 : selectedProfilePatternCount > 0
-                                  ? pluralize(selectedProfilePatternCount, 'pattern')
-                                  : 'No patterns yet'
+                                  ? pluralize(selectedProfilePatternCount, 'adaptation')
+                                  : 'No adaptations yet'
                             }
                             meta={
                               adaptiveMemoryPreview
-                                ? 'Preview'
+                                ? <PreviewIndicator responsive className="bg-secondary/50" />
                                 : selectedActivePolicyCount > 0
                                   ? pluralize(selectedActivePolicyCount, 'policy', 'policies')
                                   : undefined
@@ -933,7 +948,7 @@ export function BusinessProfiles() {
                 <Building2 className="w-16 h-16 mx-auto mb-4 text-muted-foreground/30" />
                 <h3 className="text-lg font-medium text-foreground mb-2">Select a Profile</h3>
                 <p className="text-muted-foreground">
-                  Choose a business profile from the list to view its statistics and patterns.
+                  Choose a business profile from the list to view its setup and adaptive memory.
                 </p>
               </div>
             )}
@@ -1137,7 +1152,7 @@ function ProfileOverviewRow({
   icon: React.ReactNode;
   label: string;
   value: string;
-  meta?: string;
+  meta?: React.ReactNode;
   detail?: string;
   tone?: ProfileOverviewTone;
 }) {
@@ -1158,7 +1173,9 @@ function ProfileOverviewRow({
       <div className="min-w-0 flex-1">
         <div className="flex min-w-0 items-center justify-between gap-3">
           <p className="truncate text-xs font-semibold uppercase tracking-wider text-muted-foreground">{label}</p>
-          {meta ? <p className="shrink-0 text-xs text-muted-foreground">{meta}</p> : null}
+          {meta ? (
+            <div className="shrink-0 text-xs text-muted-foreground">{meta}</div>
+          ) : null}
         </div>
         <div className="mt-1 flex min-w-0 items-baseline gap-2">
           <p className={cn('truncate text-sm font-semibold', detail ? 'max-w-[48%] shrink-0' : 'min-w-0 flex-1')}>

@@ -468,9 +468,9 @@ locals {
       }
     }
     "stimulir-hybrie" = {
-      image         = trimspace(var.hybrie_image) != "" ? trimspace(var.hybrie_image) : "ghcr.io/tosi-n/hybrie-server:0.1.15"
-      cpu           = 256
-      memory        = 512
+      image         = trimspace(var.hybrie_image) != "" ? trimspace(var.hybrie_image) : "ghcr.io/tosi-n/hybrie-server:0.1.26"
+      cpu           = 1024
+      memory        = 2048
       port          = 8080
       ports         = [8080, 9090]
       desired_count = var.hybrie_desired_count
@@ -479,6 +479,11 @@ locals {
         RUST_BACKTRACE                           = "1"
         HYBRIE_INFERENCE_API_ENABLED             = "true"
         HYBRIE_INFERENCE_API_BIND                = "0.0.0.0:8080"
+        HYBRIE_GRPC_ENABLED                      = "false"
+        HYBRIE_LLM_ENABLED                       = "false"
+        HYBRIE_LLM_EMBEDDED_RUNTIME_ENABLED      = "false"
+        HYBRIE_LLM_D2L_ENABLED                   = "false"
+        HYBRIE_REQUIRE_BUCKET_MOUNT              = "false"
         INFERENCE_DEFAULT_PROVIDER               = "cloud"
         INFERENCE_ALLOWED_PROVIDERS              = "cloud"
         INFERENCE_STRICT_PROVIDER_MODE           = "true"

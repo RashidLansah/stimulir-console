@@ -12,6 +12,7 @@ import { FinanceArtifactPanel } from './finance-artifacts/FinanceArtifactPanel';
 import { GridArtifactPanel } from './grid-artifacts/GridArtifactPanel';
 import { parseFinanceArtifactContent } from '@/lib/types/finance-artifacts';
 import { InlineArtifactWidget, isInlineWidgetArtifact } from '@/components/agent-chat/InlineArtifactWidget';
+import { PreviewIndicator } from '@/components/ui/preview-indicator';
 
 async function writeTextToClipboard(text: string): Promise<void> {
   if (typeof window !== 'undefined' && (window as any).electron?.writeClipboardText) {
@@ -1711,10 +1712,10 @@ export function ArtifactPane({
                         type="button"
                         onClick={handleDownloadDoc}
                         disabled={!docxAction.enabled}
-                        className="flex w-full items-center rounded-lg px-2 py-1.5 text-left text-xs font-medium text-foreground hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] disabled:cursor-not-allowed disabled:opacity-50"
+                        className="flex w-full items-center gap-1.5 rounded-lg px-2 py-1.5 text-left text-xs font-medium text-foreground hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] disabled:cursor-not-allowed disabled:opacity-50"
                       >
-                        Download as .doc
-                        {docxAction.preview ? ' (Preview)' : ''}
+                        <span>Download as .doc</span>
+                        {docxAction.preview ? <PreviewIndicator responsive className="rounded-full" /> : null}
                         {!docxAction.enabled && !docxAction.preview && docxAction.disabledReason
                           ? ` (${docxAction.disabledReason})`
                           : ''}
@@ -1725,10 +1726,10 @@ export function ArtifactPane({
                         type="button"
                         onClick={handleDownloadPdf}
                         disabled={!pdfAction.enabled}
-                        className="flex w-full items-center rounded-lg px-2 py-1.5 text-left text-xs font-medium text-foreground hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] disabled:cursor-not-allowed disabled:opacity-50"
+                        className="flex w-full items-center gap-1.5 rounded-lg px-2 py-1.5 text-left text-xs font-medium text-foreground hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] disabled:cursor-not-allowed disabled:opacity-50"
                       >
-                        Download as .pdf
-                        {pdfAction.preview ? ' (Preview)' : ''}
+                        <span>Download as .pdf</span>
+                        {pdfAction.preview ? <PreviewIndicator responsive className="rounded-full" /> : null}
                         {!pdfAction.enabled && !pdfAction.preview && pdfAction.disabledReason
                           ? ` (${pdfAction.disabledReason})`
                           : ''}
@@ -1776,9 +1777,9 @@ export function ArtifactPane({
                     disabled={!action.enabled}
                     className="flex w-full flex-col items-start rounded-lg px-2 py-1.5 text-left hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] disabled:cursor-not-allowed disabled:opacity-50"
                   >
-                    <span className="text-xs font-medium text-foreground">
-                      {action.label}
-                      {action.preview ? ' (Preview)' : ''}
+                    <span className="inline-flex items-center gap-1.5 text-xs font-medium text-foreground">
+                      <span>{action.label}</span>
+                      {action.preview ? <PreviewIndicator responsive className="rounded-full" /> : null}
                     </span>
                     {action.description ? (
                       <span className="text-[11px] text-[hsl(var(--chat-muted,30_10%_55%))]/80">{action.description}</span>

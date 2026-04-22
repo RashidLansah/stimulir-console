@@ -53,6 +53,7 @@ import {
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useToast } from '@/components/ui/toaster';
 import { useAppDialog } from '@/components/ui/app-dialog';
+import { PreviewIndicator } from '@/components/ui/preview-indicator';
 import { PROVIDER_ICONS } from '@/lib/types/integration';
 import {
   COMMUNICATION_PROVIDER_ORDER,
@@ -2133,9 +2134,7 @@ export function AdminDashboard() {
                                 </span>
                               ) : null}
                               {row.is_preview ? (
-                                <span className="rounded-md border border-border bg-secondary/50 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
-                                  Preview
-                                </span>
+                                <PreviewIndicator responsive className="bg-secondary/50" />
                               ) : null}
                               {row.superadmin_only ? (
                                 <span className="rounded-md border border-border bg-secondary/50 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
@@ -2164,8 +2163,9 @@ export function AdminDashboard() {
                                 />
                               </div>
                               <div className="flex items-center justify-between">
-                                <span className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
-                                  Preview
+                                <span className="inline-flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
+                                  <Eye className="h-3 w-3" aria-hidden="true" />
+                                  <span>Preview</span>
                                 </span>
                                 <ToggleSwitch
                                   checked={row.is_preview}
@@ -2529,9 +2529,7 @@ export function AdminDashboard() {
                                 {formatProviderLabel(provider)}
                               </span>
                               {isPreviewProvider ? (
-                                <span className="rounded-md border border-border bg-secondary/50 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
-                                  Preview
-                                </span>
+                                <PreviewIndicator responsive className="bg-secondary/50" />
                               ) : null}
                               {isSuperadminOnly ? (
                                 <span className="rounded-md border border-border bg-secondary/50 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
@@ -2631,9 +2629,7 @@ export function AdminDashboard() {
                           <ProviderLogo provider={providerToggle.provider} className="h-5 w-5 object-contain" />
                           <span className="text-sm font-semibold">{formatProviderLabel(providerToggle.provider)}</span>
                           {providerToggle.is_preview ? (
-                            <span className="rounded-md border border-border bg-secondary/50 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
-                              Preview
-                            </span>
+                            <PreviewIndicator responsive className="bg-secondary/50" />
                           ) : null}
                           {providerToggle.superadmin_only ? (
                             <span className="rounded-md border border-border bg-secondary/50 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
@@ -2658,8 +2654,9 @@ export function AdminDashboard() {
                           />
                         </div>
                         <div className="flex items-center justify-between">
-                          <span className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
-                            Preview Label
+                          <span className="inline-flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
+                            <Eye className="h-3 w-3" aria-hidden="true" />
+                            <span>Preview Label</span>
                           </span>
                           <ToggleSwitch
                             checked={providerToggle.is_preview}
@@ -3570,9 +3567,7 @@ export function AdminDashboard() {
                                 <p className="text-sm font-medium flex items-center gap-2">
                                   <span>{formatProviderLabel(providerToggle.provider)}</span>
                                   {providerToggle.is_preview ? (
-                                    <span className="rounded-md border border-border bg-secondary/50 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
-                                      Preview
-                                    </span>
+                                    <PreviewIndicator responsive className="bg-secondary/50" />
                                   ) : null}
                                   {providerToggle.superadmin_only ? (
                                     <span className="rounded-md border border-border bg-secondary/50 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
@@ -3650,9 +3645,7 @@ export function AdminDashboard() {
                                         </span>
                                       ) : null}
                                       {row.is_preview ? (
-                                        <span className="rounded-md border border-border bg-secondary/50 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
-                                          Preview
-                                        </span>
+                                        <PreviewIndicator responsive className="bg-secondary/50" />
                                       ) : null}
                                       {row.superadmin_only ? (
                                         <span className="rounded-md border border-border bg-secondary/50 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">

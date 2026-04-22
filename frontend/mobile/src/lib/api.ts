@@ -3,6 +3,7 @@ import { supabase } from './supabase';
 import { readSelectedBusinessProfileId } from './profile-storage';
 import type {
   AuditMode,
+  BusinessAdaptiveExecutionLineage,
   BusinessAiAccess,
   BusinessAuditSettings,
   BusinessProfile,
@@ -2306,6 +2307,12 @@ export async function updateBusinessAuditSettings(
 
 export async function fetchBusinessAiAccess(profileId: string): Promise<BusinessAiAccess> {
   return authFetch(`/api/v1/business-settings/${encodeURIComponent(profileId)}/ai-access`);
+}
+
+export async function fetchBusinessAdaptiveExecutionLineage(
+  profileId: string
+): Promise<BusinessAdaptiveExecutionLineage> {
+  return authFetch(`/api/v1/business-profiles/${encodeURIComponent(profileId)}/adaptive-execution/lineage`);
 }
 
 export async function updateBusinessAiWorkspaceEnabled(

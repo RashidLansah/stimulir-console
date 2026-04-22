@@ -40,6 +40,7 @@ import {
   disconnectIntegration,
   fetchBillingCustomer,
   fetchBillingProducts,
+  fetchBusinessAdaptiveExecutionLineage,
   fetchFinanceOAuthConnections,
   fetchEngineeringIntegrations,
   fetchAdminIntegrationProviderToggles,
@@ -57,7 +58,6 @@ import {
   fetchLedgerVatReturns,
   fetchPendingBrowserContextRequests,
   fetchBusinessAuditSettings,
-  markBrowserContextNeedsReauth,
   fetchMailOAuthStatus,
   fetchBusinessProfileMembers,
   fetchBusinessProfileStats,
@@ -88,14 +88,19 @@ import {
 import { fixturesEnabled } from '../lib/parity-fixtures';
 import { colors, radii, spacing, typography } from '../lib/theme';
 import { Icon } from '../components/mobile/Icon';
+import { PreviewIndicator } from '../components/mobile/PreviewIndicator';
+import { useBusinessAiAccess } from '../hooks/useBusinessAiAccess';
 import type { MoreStackParamList } from '../navigation/types';
 import { useAuth } from '../state/auth';
 import { useProfiles } from '../state/profile';
 import { monthScopeKey, useMonthScope } from '../state/month-scope';
 import type {
   BusinessAuditSettings,
+  AdaptiveExecutionLineageEvent,
+  AdaptiveExecutionLineageNode,
   AgentPingMessage,
   AgentPingSession,
+  BusinessAdaptiveExecutionLineage,
   BusinessAiAccess,
   BusinessProfile,
   BusinessProfileMember,
@@ -114,14 +119,16 @@ import type {
   LedgerTaxCodeRecord,
   LedgerVatPeriodRecord,
   LedgerVatReturnRecord,
+  OpsWorkspace,
 } from '../types/api';
 import type { PendingBrowserContextRequest } from '../lib/api';
 
 type Navigation = NativeStackNavigationProp<MoreStackParamList, 'ManageProfiles'>;
 type ScreenRoute = RouteProp<MoreStackParamList, 'ManageProfiles'>;
+type MobileIconName = React.ComponentProps<typeof Icon>['name'];
 type EditorMode = 'create' | 'edit';
-type EditorTab = 'general' | 'team' | 'integrations' | 'workflows' | 'patterns';
-type ProfileViewTab = 'overview' | 'billing';
+type EditorTab = 'general' | 'team' | 'integrations' | 'workflows';
+type ProfileViewTab = 'overview' | 'adaptive-memory' | 'billing';
 type BusinessOpsProvider = 'attio' | 'stripe';
 type LedgerDrilldownKey =
   | 'accounts'
@@ -163,6 +170,7 @@ const BILLING_SCENARIO_TEXT: Record<string, string> = {
 };
 const WORKSPACE_AUDIT_FEATURE_KEY = 'workspace_audit';
 const QUICK_VALIDATION_FEATURE_KEY = 'quick_validation';
+const ADAPTIVE_COMPUTE_FEATURE_KEY = 'adaptive_compute';
 
 const INDUSTRY_OPTIONS = [
   'Technology',
@@ -176,18 +184,16 @@ const INDUSTRY_OPTIONS = [
 
 const COMPANY_SIZE_OPTIONS = ['1-10', '11-50', '51-200', '201-500', '500+'];
 
-const EDIT_TABS: Array<{ key: EditorTab; label: string; icon: 'building-2' | 'settings' | 'trending-up' | 'link' | 'layers' }> = [
+const EDIT_TABS: Array<{ key: EditorTab; label: string; icon: 'building-2' | 'settings' | 'link' | 'layers' }> = [
   { key: 'general', label: 'General', icon: 'building-2' },
   { key: 'team', label: 'Team', icon: 'layers' },
   { key: 'integrations', label: 'Integrations', icon: 'link' },
   { key: 'workflows', label: 'Workflows', icon: 'settings' },
-  { key: 'patterns', label: 'Patterns', icon: 'trending-up' },
 ];
 
-const CREATE_TABS: Array<{ key: EditorTab; label: string; icon: 'building-2' | 'settings' | 'trending-up' }> = [
+const CREATE_TABS: Array<{ key: EditorTab; label: string; icon: 'building-2' | 'settings' }> = [
   { key: 'general', label: 'General', icon: 'building-2' },
   { key: 'workflows', label: 'Workflows', icon: 'settings' },
-  { key: 'patterns', label: 'Patterns', icon: 'trending-up' },
 ];
 
 type McpProvider = EngineeringIntegrationProvider;
@@ -822,6 +828,265 @@ function extractApiErrorMessage(error: unknown, fallback: string): string {
   return message || fallback;
 }
 
+type ProfileOverviewTone = 'default' | 'muted';
+type AdaptiveLayoutMode = 'columns' | 'grouped';
+type AdaptiveEventFilter = 'all' | 'failed' | 'running' | 'queued' | 'succeeded';
+
+const ADAPTIVE_COLUMN_ORDER = ['sources', 'packs', 'manifests', 'policies', 'activations'] as const;
+const ADAPTIVE_COLUMN_LABELS: Record<string, string> = {
+  sources: 'Adaptations',
+  packs: 'Packs',
+  manifests: 'Adapters',
+  policies: 'Policies',
+  activations: 'Runtime',
+};
+const ADAPTIVE_EVENT_FILTERS: Array<{ key: AdaptiveEventFilter; label: string }> = [
+  { key: 'all', label: 'all' },
+  { key: 'failed', label: 'failed' },
+  { key: 'running', label: 'in-progress' },
+  { key: 'queued', label: 'queued' },
+  { key: 'succeeded', label: 'succeeded' },
+];
+
+function formatOpsDomainLabel(domain: string): string {
+  const labels: Record<string, string> = {
+    finance: 'Finance',
+    engineering: 'Engineering',
+    growth: 'Growth',
+    legal: 'Legal',
+  };
+  return labels[domain] || titleCase(domain);
+}
+
+function readProfileMetadataString(profile: BusinessProfile, keys: string[]): string {
+  const metadata = profile.metadata || {};
+  for (const key of keys) {
+    const value = metadata[key];
+    if (typeof value === 'string' && value.trim()) return value.trim();
+    if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  }
+  return '';
+}
+
+function formatProfileDate(value?: string | null): string {
+  if (!value) return 'Not set';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return 'Not set';
+  return date.toLocaleDateString(undefined, { day: '2-digit', month: 'short', year: 'numeric' });
+}
+
+function resolveCompanyRecord(profile: BusinessProfile): {
+  value: string;
+  meta?: string;
+  detail?: string;
+  tone: ProfileOverviewTone;
+} {
+  const companyNumber = readProfileMetadataString(profile, [
+    'company_number',
+    'companyNumber',
+    'companies_house_number',
+    'companiesHouseNumber',
+    'company_registration_number',
+    'companyRegistrationNumber',
+    'registration_number',
+    'registered_number',
+  ]);
+  const incorporatedOn = readProfileMetadataString(profile, [
+    'incorporated_on',
+    'incorporatedOn',
+    'incorporation_date',
+    'incorporationDate',
+    'date_of_incorporation',
+    'dateOfIncorporation',
+  ]);
+  const entityType = readProfileMetadataString(profile, [
+    'company_type',
+    'companyType',
+    'legal_entity_type',
+    'legalEntityType',
+    'entity_type',
+    'entityType',
+  ]);
+  const registry = readProfileMetadataString(profile, [
+    'company_registry',
+    'companyRegistry',
+    'registration_authority',
+    'registrationAuthority',
+    'jurisdiction',
+  ]);
+  const valueParts = [
+    companyNumber ? `No. ${companyNumber}` : '',
+    incorporatedOn ? `Incorporated ${formatProfileDate(incorporatedOn)}` : '',
+  ].filter(Boolean);
+
+  return {
+    value: valueParts.length > 0 ? valueParts.join(' · ') : 'Not set',
+    meta: entityType || undefined,
+    detail: registry || (companyNumber ? 'Company register' : undefined),
+    tone: valueParts.length > 0 ? 'default' : 'muted',
+  };
+}
+
+function isGovernModeEnabled(profile: BusinessProfile | null): boolean {
+  if (!profile) return false;
+  const workflows = profile.approval_workflows || {};
+  return Boolean(workflows.govern_mode_enabled);
+}
+
+function adaptiveStatusBucket(status?: string | null): AdaptiveEventFilter | 'neutral' {
+  const value = String(status || '').toLowerCase();
+  if (['failed', 'error', 'cancelled'].includes(value)) return 'failed';
+  if (['running', 'in_progress', 'processing', 'active'].includes(value)) return 'running';
+  if (['queued', 'pending', 'scheduled'].includes(value)) return 'queued';
+  if (['succeeded', 'success', 'completed', 'compiled', 'adapted', 'ok'].includes(value)) return 'succeeded';
+  return 'neutral';
+}
+
+function sortAdaptiveByRecency<T extends { timestamp?: string | null }>(left: T, right: T): number {
+  const leftTime = new Date(left.timestamp || 0).getTime() || 0;
+  const rightTime = new Date(right.timestamp || 0).getTime() || 0;
+  return rightTime - leftTime;
+}
+
+function adaptiveKindLabel(kind?: string | null): string {
+  const value = String(kind || '').replace(/[_-]/g, ' ');
+  if (!value.trim()) return 'Record';
+  return value
+    .split(' ')
+    .filter(Boolean)
+    .map((chunk) => chunk.charAt(0).toUpperCase() + chunk.slice(1))
+    .join(' ');
+}
+
+function adaptiveNodeLabel(node: AdaptiveExecutionLineageNode): string {
+  const label = String(node.label || '').trim();
+  if (label) return label;
+  const metaLabel = String(node.meta?.name || node.meta?.title || '').trim();
+  return metaLabel || adaptiveKindLabel(node.kind);
+}
+
+function adaptiveNodeSubtitle(node: AdaptiveExecutionLineageNode): string | null {
+  const scope = String(node.meta?.scope || node.meta?.source || node.meta?.domain || '').trim();
+  if (scope) return scope;
+  const column = ADAPTIVE_COLUMN_LABELS[node.column];
+  return column || null;
+}
+
+function adaptiveShortText(value: string, maxLength = 42): string {
+  const text = String(value || '').trim();
+  if (text.length <= maxLength) return text;
+  return `${text.slice(0, Math.max(0, maxLength - 1)).trim()}…`;
+}
+
+function formatAdaptiveTimestamp(value?: string | null): string {
+  if (!value) return '—';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '—';
+  return date.toLocaleDateString(undefined, {
+    day: '2-digit',
+    month: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+function adaptiveNodeAccentColor(kind?: string | null): string {
+  const value = String(kind || '').toLowerCase();
+  if (value.includes('manifest') || value.includes('adapter_pack')) return '#0ea5e9';
+  if (value.includes('adapter')) return '#f97316';
+  if (value.includes('policy')) return '#f59e0b';
+  if (value.includes('runtime') || value.includes('generation')) return '#10b981';
+  return colors.primary;
+}
+
+function adaptiveStatusColor(status?: string | null): string {
+  const bucket = adaptiveStatusBucket(status);
+  if (bucket === 'failed') return colors.reject;
+  if (bucket === 'running') return '#f59e0b';
+  if (bucket === 'queued') return '#6366f1';
+  if (bucket === 'succeeded') return colors.success;
+  return colors.mutedForeground;
+}
+
+function adaptiveStatusSoftColor(status?: string | null): string {
+  const bucket = adaptiveStatusBucket(status);
+  if (bucket === 'failed') return colors.rejectSoft;
+  if (bucket === 'running') return colors.warningSoft;
+  if (bucket === 'queued') return '#eef2ff';
+  if (bucket === 'succeeded') return colors.successSoft;
+  return colors.cardSoft;
+}
+
+function matchesAdaptiveNodeQuery(node: AdaptiveExecutionLineageNode, query: string): boolean {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  const haystack = [
+    node.id,
+    node.label,
+    node.kind,
+    node.column,
+    node.status,
+    ...Object.entries(node.meta || {}).map(([key, value]) => `${key} ${String(value)}`),
+  ]
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase();
+  return haystack.includes(needle);
+}
+
+function matchesAdaptiveEventQuery(
+  event: AdaptiveExecutionLineageEvent,
+  query: string,
+  nodeMap: Map<string, AdaptiveExecutionLineageNode>
+): boolean {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  const relatedNode = event.related_node_id ? nodeMap.get(event.related_node_id) : null;
+  const haystack = [event.title, event.kind, event.status, event.detail, relatedNode?.label]
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase();
+  return haystack.includes(needle);
+}
+
+function makeFixtureAdaptiveLineage(profileId: string): BusinessAdaptiveExecutionLineage {
+  const now = new Date();
+  const isoMinutesAgo = (minutes: number) => new Date(now.getTime() - minutes * 60 * 1000).toISOString();
+  const nodes: AdaptiveExecutionLineageNode[] = [
+    { id: 'source-business-pattern', column: 'sources', kind: 'business_pattern', label: 'Business pattern adapted', status: 'adapted', timestamp: isoMinutesAgo(9), meta: { scope: 'business' } },
+    { id: 'source-skill', column: 'sources', kind: 'skill_adapted', label: 'Skill adapted', status: 'failed', timestamp: isoMinutesAgo(14), meta: { scope: 'skill' } },
+    { id: 'pack-1', column: 'packs', kind: 'adapter_pack', label: 'Skill adapted pack', status: 'succeeded', timestamp: isoMinutesAgo(6), meta: { source: 'skill adapted' } },
+    { id: 'manifest-1', column: 'manifests', kind: 'adapter', label: 'Skill adapted build', status: 'completed', timestamp: isoMinutesAgo(4), meta: { domain: 'finance' } },
+    { id: 'policy-1', column: 'policies', kind: 'policy', label: 'Business pattern route', status: 'running', timestamp: isoMinutesAgo(3), meta: { domain: 'finance' } },
+    { id: 'runtime-1', column: 'activations', kind: 'runtime', label: 'system:adaptive-loop-probe', status: 'succeeded', timestamp: isoMinutesAgo(2), meta: { source: 'generation' } },
+  ];
+  return {
+    business_id: profileId,
+    summary: {
+      active_patterns: 1,
+      internalization_packs: 3,
+      active_manifests: 1,
+      active_policies: 1,
+      runtime_activations: 1,
+      failed_activations: 1,
+    },
+    nodes,
+    edges: [
+      { source: 'source-business-pattern', target: 'pack-1', label: 'adapted' },
+      { source: 'source-skill', target: 'pack-1', label: 'compiled' },
+      { source: 'pack-1', target: 'manifest-1', label: 'compiled' },
+      { source: 'manifest-1', target: 'policy-1', label: 'queued' },
+      { source: 'policy-1', target: 'runtime-1', label: 'runtime' },
+    ],
+    events: [
+      { id: 'event-1', kind: 'system:adaptive-loop-probe', title: 'system:adaptive-loop-probe', status: 'succeeded', timestamp: isoMinutesAgo(2), related_node_id: 'runtime-1', detail: 'generation · Skill adapted build · ok' },
+      { id: 'event-2', kind: 'smoke_runtime_load', title: 'smoke_runtime_load', status: 'succeeded', timestamp: isoMinutesAgo(3), related_node_id: 'manifest-1', detail: 'adapter validation · Skill adapted adapter · ok' },
+      { id: 'event-3', kind: 'signal_search', title: 'signal_search', status: 'failed', timestamp: isoMinutesAgo(12), related_node_id: 'source-skill', detail: 'generation · Skill adapted build · fail' },
+      { id: 'event-4', kind: '24c7a1f8-485e-4053-ac69-5adacc95e6d1', title: '24c7a1f8-485e-4053-ac69-5adacc95e6d1', status: 'running', timestamp: isoMinutesAgo(20), related_node_id: 'policy-1', detail: 'generation · Business pattern adapted build · warn' },
+    ],
+  };
+}
+
 export function ManageProfilesScreen() {
   const navigation = useNavigation<Navigation>();
   const route = useRoute<ScreenRoute>();
@@ -852,6 +1117,71 @@ export function ManageProfilesScreen() {
     () => profiles.find((profile) => profile.id === selectedProfileId) || null,
     [profiles, selectedProfileId]
   );
+  const {
+    data: selectedAiAccessData,
+    loading: selectedAiAccessLoading,
+    availableWorkspaces,
+    defaultWorkspace,
+    getFeature,
+  } = useBusinessAiAccess(selectedProfile?.id ?? null);
+  const [selectedLineage, setSelectedLineage] = useState<BusinessAdaptiveExecutionLineage | null>(null);
+  const [lineageLoading, setLineageLoading] = useState(false);
+
+  const adaptiveComputeFeature = getFeature(ADAPTIVE_COMPUTE_FEATURE_KEY);
+  const adaptiveMemoryAccessPending = Boolean(selectedProfile && selectedAiAccessLoading && !selectedAiAccessData);
+  const adaptiveMemoryVisible = Boolean(
+    selectedProfile && (fixturesEnabled || adaptiveMemoryAccessPending || adaptiveComputeFeature?.accessible)
+  );
+  const adaptiveMemoryPreview = adaptiveMemoryVisible && (fixturesEnabled || Boolean(adaptiveComputeFeature?.is_preview));
+  const profileTabs = useMemo<Array<{ key: ProfileViewTab; label: string; preview?: boolean }>>(
+    () => [
+      { key: 'overview', label: 'Overview' },
+      ...(adaptiveMemoryVisible
+        ? [{ key: 'adaptive-memory' as const, label: 'Adaptive Memory', preview: adaptiveMemoryPreview }]
+        : []),
+      { key: 'billing', label: 'Billing' },
+    ],
+    [adaptiveMemoryPreview, adaptiveMemoryVisible]
+  );
+
+  useEffect(() => {
+    if (profileViewTab === 'adaptive-memory' && !adaptiveMemoryVisible) {
+      setProfileViewTab('overview');
+    }
+  }, [adaptiveMemoryVisible, profileViewTab]);
+
+  useEffect(() => {
+    const profileId = String(selectedProfile?.id || '').trim();
+    if (!profileId || (!fixturesEnabled && !adaptiveComputeFeature?.accessible)) {
+      setSelectedLineage(null);
+      setLineageLoading(false);
+      return;
+    }
+
+    let cancelled = false;
+    setLineageLoading(true);
+
+    if (fixturesEnabled) {
+      setSelectedLineage(makeFixtureAdaptiveLineage(profileId));
+      setLineageLoading(false);
+      return;
+    }
+
+    void fetchBusinessAdaptiveExecutionLineage(profileId)
+      .then((lineage) => {
+        if (!cancelled) setSelectedLineage(lineage);
+      })
+      .catch(() => {
+        if (!cancelled) setSelectedLineage(null);
+      })
+      .finally(() => {
+        if (!cancelled) setLineageLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [adaptiveComputeFeature?.accessible, selectedProfile?.id]);
 
   return (
     <SafeAreaView style={styles.safe}>
@@ -973,7 +1303,7 @@ export function ManageProfilesScreen() {
                   <View style={styles.statCell}>
                     <Icon name="trending-up" size={14} color={colors.mutedForeground} />
                     <Text style={styles.statValue}>{Object.keys(profile.context_patterns || {}).length}</Text>
-                    <Text style={styles.statLabel}>Patterns</Text>
+                    <Text style={styles.statLabel}>Memory</Text>
                   </View>
                 </View>
 
@@ -1033,30 +1363,49 @@ export function ManageProfilesScreen() {
                 </TouchableOpacity>
               </View>
               <View style={styles.profileTabRow}>
-                <TouchableOpacity
-                  style={[styles.profileTabBtn, profileViewTab === 'overview' && styles.profileTabBtnActive]}
-                  onPress={() => setProfileViewTab('overview')}
-                >
-                  <Text style={[styles.profileTabText, profileViewTab === 'overview' && styles.profileTabTextActive]}>
-                    Overview
-                  </Text>
-                </TouchableOpacity>
-                <TouchableOpacity
-                  style={[styles.profileTabBtn, profileViewTab === 'billing' && styles.profileTabBtnActive]}
-                  onPress={() => setProfileViewTab('billing')}
-                >
-                  <Text style={[styles.profileTabText, profileViewTab === 'billing' && styles.profileTabTextActive]}>
-                    Billing
-                  </Text>
-                </TouchableOpacity>
+                {profileTabs.map((tab) => {
+                  const active = profileViewTab === tab.key;
+                  return (
+                    <TouchableOpacity
+                      key={tab.key}
+                      style={[styles.profileTabBtn, active && styles.profileTabBtnActive]}
+                      onPress={() => setProfileViewTab(tab.key)}
+                      accessibilityLabel={tab.preview ? `${tab.label} preview` : tab.label}
+                    >
+                      <View style={styles.profileTabTextRow}>
+                        <Text
+                          style={[styles.profileTabText, active && styles.profileTabTextActive]}
+                          numberOfLines={1}
+                          adjustsFontSizeToFit
+                          minimumFontScale={0.82}
+                        >
+                          {tab.label}
+                        </Text>
+                        {tab.preview ? <PreviewIndicator /> : null}
+                      </View>
+                    </TouchableOpacity>
+                  );
+                })}
               </View>
             </View>
 
             {profileViewTab === 'billing' ? (
               <BusinessProfileBillingPanel profile={selectedProfile} />
+            ) : profileViewTab === 'adaptive-memory' ? (
+              <BusinessProfileAdaptiveMemoryPanel
+                profile={selectedProfile}
+                lineage={selectedLineage}
+                loading={lineageLoading || adaptiveMemoryAccessPending}
+              />
             ) : (
               <BusinessProfileOverviewPanel
                 profile={selectedProfile}
+                adaptiveMemoryVisible={adaptiveMemoryVisible}
+                adaptiveMemoryPreview={adaptiveMemoryPreview}
+                adaptiveLineage={selectedLineage}
+                adaptiveLineageLoading={lineageLoading || adaptiveMemoryAccessPending}
+                availableWorkspaces={availableWorkspaces}
+                defaultWorkspace={defaultWorkspace}
                 onEditProfile={() => {
                   setEditingProfile(selectedProfile);
                   setEditorMode('edit');
@@ -1071,7 +1420,7 @@ export function ManageProfilesScreen() {
             </View>
             <Text style={styles.placeholderTitle}>Select a Profile</Text>
             <Text style={styles.placeholderSub}>
-              Choose a business profile from the list to view its statistics and patterns.
+              Choose a business profile from the list to view its setup and adaptive memory.
             </Text>
           </View>
         )}
@@ -1524,11 +1873,497 @@ function BusinessProfileBillingPanel({ profile }: { profile: BusinessProfile }) 
   );
 }
 
+function BusinessProfileAdaptiveMemoryPanel({
+  profile,
+  lineage,
+  loading,
+}: {
+  profile: BusinessProfile;
+  lineage: BusinessAdaptiveExecutionLineage | null;
+  loading: boolean;
+}) {
+  const [nodeQuery, setNodeQuery] = useState('');
+  const [eventQuery, setEventQuery] = useState('');
+  const [eventFilter, setEventFilter] = useState<AdaptiveEventFilter>('all');
+  const [layoutMode, setLayoutMode] = useState<AdaptiveLayoutMode>('columns');
+  const [zoomLevel, setZoomLevel] = useState(1);
+
+  const allNodes = lineage?.nodes || [];
+  const allEdges = lineage?.edges || [];
+  const allEvents = lineage?.events || [];
+  const nodeMap = useMemo(() => new Map(allNodes.map((node) => [node.id, node])), [allNodes]);
+
+  const filteredNodes = useMemo(() => {
+    const visible = allNodes.filter((node) => matchesAdaptiveNodeQuery(node, nodeQuery));
+    return visible.length > 0 ? visible : allNodes;
+  }, [allNodes, nodeQuery]);
+
+  const graph = useMemo(() => {
+    const visibleNodeIds = new Set(filteredNodes.map((node) => node.id));
+    const visibleEdges = allEdges.filter((edge) => visibleNodeIds.has(edge.source) && visibleNodeIds.has(edge.target));
+    const grouped = ADAPTIVE_COLUMN_ORDER.map((column) => {
+      const nodes = filteredNodes
+        .filter((node) => node.column === column)
+        .sort((left, right) => {
+          if (layoutMode === 'grouped') {
+            const order = ['failed', 'running', 'queued', 'succeeded', 'neutral'];
+            const delta =
+              order.indexOf(adaptiveStatusBucket(left.status)) -
+              order.indexOf(adaptiveStatusBucket(right.status));
+            if (delta !== 0) return delta;
+          }
+          return sortAdaptiveByRecency(left, right);
+        });
+      return { column, nodes };
+    });
+
+    const nodeWidth = Math.round(190 * zoomLevel);
+    const nodeHeight = Math.round(88 * zoomLevel);
+    const columnGap = Math.round(34 * zoomLevel);
+    const rowGap = Math.round(16 * zoomLevel);
+    const padding = Math.round(24 * zoomLevel);
+    const headerHeight = Math.round(36 * zoomLevel);
+    const maxRows = Math.max(...grouped.map((group) => group.nodes.length), 1);
+    const graphWidth = padding * 2 + ADAPTIVE_COLUMN_ORDER.length * nodeWidth + (ADAPTIVE_COLUMN_ORDER.length - 1) * columnGap;
+    const graphHeight = headerHeight + padding * 2 + maxRows * nodeHeight + Math.max(0, maxRows - 1) * rowGap;
+
+    const positions = new Map<string, AdaptiveExecutionLineageNode & { x: number; y: number }>();
+    const positioned: Array<AdaptiveExecutionLineageNode & { x: number; y: number }> = [];
+    grouped.forEach((group, columnIndex) => {
+      group.nodes.forEach((node, rowIndex) => {
+        const positionedNode = {
+          ...node,
+          x: padding + columnIndex * (nodeWidth + columnGap),
+          y: headerHeight + padding + rowIndex * (nodeHeight + rowGap),
+        };
+        positions.set(node.id, positionedNode);
+        positioned.push(positionedNode);
+      });
+    });
+
+    return {
+      visibleEdges,
+      grouped,
+      positioned,
+      positions,
+      nodeWidth,
+      nodeHeight,
+      graphWidth,
+      graphHeight,
+      headerHeight,
+      padding,
+    };
+  }, [allEdges, filteredNodes, layoutMode, zoomLevel]);
+
+  const filteredEvents = useMemo(() => {
+    return allEvents
+      .filter((event) => eventFilter === 'all' || adaptiveStatusBucket(event.status) === eventFilter)
+      .filter((event) => matchesAdaptiveEventQuery(event, eventQuery, nodeMap))
+      .sort(sortAdaptiveByRecency);
+  }, [allEvents, eventFilter, eventQuery, nodeMap]);
+
+  const activeJobCount = useMemo(
+    () =>
+      allNodes.filter(
+        (node) =>
+          String(node.kind || '').toLowerCase().includes('generation') &&
+          ['running', 'queued'].includes(adaptiveStatusBucket(node.status))
+      ).length,
+    [allNodes]
+  );
+  const failureCount = useMemo(
+    () => allEvents.filter((event) => adaptiveStatusBucket(event.status) === 'failed').length,
+    [allEvents]
+  );
+  const eventStatusCounts = useMemo(
+    () => ({
+      all: allEvents.length,
+      failed: allEvents.filter((event) => adaptiveStatusBucket(event.status) === 'failed').length,
+      running: allEvents.filter((event) => adaptiveStatusBucket(event.status) === 'running').length,
+      queued: allEvents.filter((event) => adaptiveStatusBucket(event.status) === 'queued').length,
+      succeeded: allEvents.filter((event) => adaptiveStatusBucket(event.status) === 'succeeded').length,
+    }),
+    [allEvents]
+  );
+
+  if (loading) {
+    return (
+      <View style={styles.adaptiveLoadingCard}>
+        <Text style={styles.billingLoadingText}>Loading adaptive memory…</Text>
+      </View>
+    );
+  }
+
+  if (!lineage) {
+    return (
+      <View style={styles.adaptiveLoadingCard}>
+        <Text style={styles.billingLoadingText}>No adaptive memory available yet.</Text>
+        <Text style={styles.billingSummaryHintText}>{profile.name}</Text>
+      </View>
+    );
+  }
+
+  const summaryMetrics = [
+    {
+      label: 'Adaptations',
+      value: lineage.summary.active_patterns,
+      hint: `${lineage.summary.internalization_packs} packs`,
+      icon: 'zap' as const,
+    },
+    {
+      label: 'Nodes',
+      value: allNodes.length,
+      hint: `${failureCount} failing`,
+      icon: 'layers' as const,
+    },
+    {
+      label: 'Adapters',
+      value: lineage.summary.active_manifests,
+      hint: `${lineage.summary.internalization_packs} compiled`,
+      icon: 'eye' as const,
+    },
+    {
+      label: 'Policies',
+      value: lineage.summary.active_policies,
+      hint: `${lineage.summary.runtime_activations} active routes`,
+      icon: 'link' as const,
+    },
+    {
+      label: 'Active Jobs',
+      value: activeJobCount,
+      hint: 'queued + running',
+      icon: 'grid' as const,
+    },
+    {
+      label: 'Failures (24h)',
+      value: failureCount,
+      hint: 'generation + runtime',
+      icon: 'trending-down' as const,
+    },
+  ];
+  const zoomPercentage = Math.round(zoomLevel * 100);
+
+  return (
+    <View style={styles.adaptiveMemoryWrap}>
+      <View style={styles.adaptiveMetricsCard}>
+        {summaryMetrics.map((metric, index) => (
+          <View
+            key={metric.label}
+            style={[
+              styles.adaptiveMetricRow,
+              index === summaryMetrics.length - 1 && styles.adaptiveMetricRowLast,
+            ]}
+          >
+            <View style={styles.adaptiveMetricLabelRow}>
+              <Icon name={metric.icon} size={13} color={colors.mutedForeground} strokeWidth={1.75} />
+              <Text style={styles.adaptiveMetricLabel}>{metric.label}</Text>
+            </View>
+            <Text style={styles.adaptiveMetricValue}>{metric.value}</Text>
+            <Text style={styles.adaptiveMetricHint}>{metric.hint}</Text>
+          </View>
+        ))}
+      </View>
+
+      <View style={styles.adaptiveTopologyCard}>
+        <View style={styles.adaptiveTopologyHeader}>
+          <View style={styles.adaptiveTopologyTitleRow}>
+            <Text style={styles.adaptiveSectionTitle}>Topology</Text>
+            <Text style={styles.adaptiveTopologyMeta}>{filteredNodes.length} nodes</Text>
+            <Text style={styles.adaptiveTopologyMeta}>{graph.visibleEdges.length} edges</Text>
+          </View>
+
+          <View style={styles.adaptiveSearchWrap}>
+            <Icon name="search" size={13} color={colors.mutedForeground} />
+            <TextInput
+              value={nodeQuery}
+              onChangeText={setNodeQuery}
+              placeholder="Filter nodes or metadata"
+              placeholderTextColor={colors.mutedForeground}
+              style={styles.adaptiveSearchInput}
+            />
+          </View>
+
+          <View style={styles.adaptiveControlWrap}>
+            <View style={styles.adaptiveModeGroup}>
+              {([
+                { key: 'columns' as const, label: 'Columns' },
+                { key: 'flow' as const, label: 'Flow', disabled: true },
+                { key: 'grouped' as const, label: 'Grouped' },
+              ]).map((button) => {
+                const active = button.key === layoutMode;
+                return (
+                  <TouchableOpacity
+                    key={button.key}
+                    style={[
+                      styles.adaptiveModeButton,
+                      active && styles.adaptiveModeButtonActive,
+                      button.disabled && styles.adaptiveModeButtonDisabled,
+                    ]}
+                    disabled={button.disabled}
+                    onPress={() => {
+                      if (button.key === 'columns' || button.key === 'grouped') setLayoutMode(button.key);
+                    }}
+                  >
+                    <Text
+                      style={[
+                        styles.adaptiveModeButtonText,
+                        active && styles.adaptiveModeButtonTextActive,
+                      ]}
+                    >
+                      {button.label}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
+
+            <View style={styles.adaptiveControlChip}>
+              <Text style={styles.adaptiveControlChipMuted}>Color</Text>
+              <Text style={styles.adaptiveControlChipText}>By Category</Text>
+            </View>
+
+            <View style={styles.adaptiveZoomGroup}>
+              <TouchableOpacity
+                style={styles.adaptiveZoomButton}
+                onPress={() => setZoomLevel((current) => Math.max(0.7, Number((current - 0.1).toFixed(2))))}
+                accessibilityLabel="Zoom out"
+              >
+                <Icon name="minus" size={13} color={colors.mutedForeground} />
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={styles.adaptiveZoomCenter}
+                onPress={() => setZoomLevel(1)}
+                accessibilityLabel="Reset zoom"
+              >
+                <Text style={styles.adaptiveZoomText}>{zoomPercentage}%</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={styles.adaptiveZoomButton}
+                onPress={() => setZoomLevel((current) => Math.min(1.5, Number((current + 0.1).toFixed(2))))}
+                accessibilityLabel="Zoom in"
+              >
+                <Icon name="plus" size={13} color={colors.mutedForeground} />
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+
+        <View style={styles.adaptiveGraphViewport}>
+          <ScrollView horizontal showsHorizontalScrollIndicator={false}>
+            <ScrollView
+              nestedScrollEnabled
+              showsVerticalScrollIndicator={false}
+              style={{ width: graph.graphWidth }}
+              contentContainerStyle={{
+                width: graph.graphWidth,
+                height: Math.max(graph.graphHeight, 430),
+              }}
+            >
+              <View
+                style={[
+                  styles.adaptiveGraphContent,
+                  { width: graph.graphWidth, height: Math.max(graph.graphHeight, 430) },
+                ]}
+              >
+                <View style={[styles.adaptiveGraphColumnHeaderRow, { height: graph.headerHeight }]}>
+                  {graph.grouped.map((group, index) => (
+                    <View
+                      key={group.column}
+                      style={[
+                        styles.adaptiveGraphColumnHeader,
+                        {
+                          left: graph.padding + index * (graph.nodeWidth + Math.round(34 * zoomLevel)),
+                          width: graph.nodeWidth,
+                        },
+                      ]}
+                    >
+                      <Text style={styles.adaptiveGraphColumnLabel}>{ADAPTIVE_COLUMN_LABELS[group.column]}</Text>
+                      <Text style={styles.adaptiveGraphColumnCount}>{group.nodes.length}</Text>
+                    </View>
+                  ))}
+                </View>
+
+                <Svg
+                  width={graph.graphWidth}
+                  height={Math.max(graph.graphHeight, 430)}
+                  style={styles.adaptiveGraphEdges}
+                >
+                  {graph.visibleEdges.map((edge) => {
+                    const source = graph.positions.get(edge.source);
+                    const target = graph.positions.get(edge.target);
+                    if (!source || !target) return null;
+                    const startX = source.x + graph.nodeWidth - 8;
+                    const startY = source.y + graph.nodeHeight / 2;
+                    const endX = target.x + 8;
+                    const endY = target.y + graph.nodeHeight / 2;
+                    const controlOffset = Math.max(34, Math.abs(endX - startX) * 0.42);
+                    const path = `M ${startX} ${startY} C ${startX + controlOffset} ${startY}, ${endX - controlOffset} ${endY}, ${endX} ${endY}`;
+                    return (
+                      <Path
+                        key={`${edge.source}-${edge.target}-${edge.label || ''}`}
+                        d={path}
+                        stroke={colors.border}
+                        strokeWidth={1.2}
+                        fill="none"
+                      />
+                    );
+                  })}
+                </Svg>
+
+                {graph.positioned.map((node) => {
+                  const bucket = adaptiveStatusBucket(node.status);
+                  const subtitle = adaptiveNodeSubtitle(node);
+                  return (
+                    <View
+                      key={node.id}
+                      style={[
+                        styles.adaptiveGraphNode,
+                        {
+                          left: node.x,
+                          top: node.y,
+                          width: graph.nodeWidth,
+                          minHeight: graph.nodeHeight,
+                          borderColor: adaptiveStatusSoftColor(node.status),
+                        },
+                      ]}
+                    >
+                      <View style={styles.adaptiveGraphNodeTopRow}>
+                        <View style={[styles.adaptiveGraphNodeDot, { backgroundColor: adaptiveNodeAccentColor(node.kind) }]} />
+                        <View style={styles.adaptiveGraphNodeTextWrap}>
+                          <Text style={styles.adaptiveGraphNodeKind} numberOfLines={1}>
+                            {adaptiveKindLabel(node.kind)}
+                          </Text>
+                          {subtitle ? (
+                            <Text style={styles.adaptiveGraphNodeSubtitle} numberOfLines={1}>
+                              {adaptiveShortText(subtitle, 28)}
+                            </Text>
+                          ) : null}
+                        </View>
+                        <View style={[styles.adaptiveGraphStatusBadge, { backgroundColor: adaptiveStatusSoftColor(node.status) }]}>
+                          <Text style={[styles.adaptiveGraphStatusText, { color: adaptiveStatusColor(node.status) }]}>
+                            {bucket === 'neutral' ? String(node.status || 'recorded') : bucket}
+                          </Text>
+                        </View>
+                      </View>
+                      <Text style={styles.adaptiveGraphNodeLabel} numberOfLines={2}>
+                        {adaptiveShortText(adaptiveNodeLabel(node), 50)}
+                      </Text>
+                      <Text style={styles.adaptiveGraphNodeTime} numberOfLines={1}>
+                        {formatAdaptiveTimestamp(node.timestamp)}
+                      </Text>
+                    </View>
+                  );
+                })}
+              </View>
+            </ScrollView>
+          </ScrollView>
+
+          <View pointerEvents="none" style={styles.adaptiveGraphLegend}>
+            <Text style={styles.adaptiveLegendText}>Legend:</Text>
+            {[
+              ['Adaptation', colors.primary],
+              ['Adapter Pack', '#0ea5e9'],
+              ['Adapter', '#f97316'],
+              ['Policy', '#f59e0b'],
+              ['Runtime', '#10b981'],
+            ].map(([label, color]) => (
+              <View key={label} style={styles.adaptiveLegendItem}>
+                <View style={[styles.adaptiveLegendDot, { backgroundColor: color }]} />
+                <Text style={styles.adaptiveLegendText}>{String(label).toLowerCase()}</Text>
+              </View>
+            ))}
+          </View>
+        </View>
+      </View>
+
+      <View style={styles.adaptiveEventsCard}>
+        <View style={styles.adaptiveEventsHeader}>
+          <Text style={styles.adaptiveSectionTitle}>Recent Adaptive Events</Text>
+          <Text style={styles.adaptiveTopologyMeta}>
+            {allEvents.length} shown · {failureCount} failing
+          </Text>
+        </View>
+        <View style={styles.adaptiveSearchWrap}>
+          <Icon name="search" size={13} color={colors.mutedForeground} />
+          <TextInput
+            value={eventQuery}
+            onChangeText={setEventQuery}
+            placeholder="Filter by label or node"
+            placeholderTextColor={colors.mutedForeground}
+            style={styles.adaptiveSearchInput}
+          />
+        </View>
+        <ScrollView horizontal showsHorizontalScrollIndicator={false}>
+          <View style={styles.adaptiveEventFilterRow}>
+            {ADAPTIVE_EVENT_FILTERS.map((filter) => {
+              const active = eventFilter === filter.key;
+              const count = eventStatusCounts[filter.key];
+              return (
+                <TouchableOpacity
+                  key={filter.key}
+                  style={[styles.adaptiveFilterPill, active && styles.adaptiveFilterPillActive]}
+                  onPress={() => setEventFilter(filter.key)}
+                >
+                  <Text style={[styles.adaptiveFilterText, active && styles.adaptiveFilterTextActive]}>
+                    {filter.label}
+                    {filter.key === 'all' ? '' : ` ${count}`}
+                  </Text>
+                </TouchableOpacity>
+              );
+            })}
+          </View>
+        </ScrollView>
+
+        <View style={styles.adaptiveEventTableHeader}>
+          <Text style={styles.adaptiveEventTableHeaderText}>Event · Node</Text>
+        </View>
+        <View style={styles.adaptiveEventList}>
+          {filteredEvents.length > 0 ? (
+            filteredEvents.slice(0, 8).map((event) => {
+              const relatedNode = event.related_node_id ? nodeMap.get(event.related_node_id) : null;
+              return (
+                <View key={event.id} style={styles.adaptiveEventRow}>
+                  <View style={[styles.adaptiveEventDot, { backgroundColor: adaptiveStatusColor(event.status) }]} />
+                  <View style={styles.adaptiveEventTextWrap}>
+                    <Text style={styles.adaptiveEventTitle} numberOfLines={1}>
+                      {adaptiveShortText(event.title || event.kind, 54)}
+                    </Text>
+                    <Text style={styles.adaptiveEventDetail} numberOfLines={1}>
+                      {event.detail || relatedNode?.label || adaptiveKindLabel(event.kind)}
+                    </Text>
+                  </View>
+                  <Text style={styles.adaptiveEventTime} numberOfLines={1}>
+                    {formatAdaptiveTimestamp(event.timestamp)}
+                  </Text>
+                </View>
+              );
+            })
+          ) : (
+            <Text style={styles.overviewEmptyText}>No matching adaptive events.</Text>
+          )}
+        </View>
+      </View>
+    </View>
+  );
+}
+
 function BusinessProfileOverviewPanel({
   profile,
+  adaptiveMemoryVisible,
+  adaptiveMemoryPreview,
+  adaptiveLineage,
+  adaptiveLineageLoading,
+  availableWorkspaces,
+  defaultWorkspace,
   onEditProfile,
 }: {
   profile: BusinessProfile;
+  adaptiveMemoryVisible: boolean;
+  adaptiveMemoryPreview: boolean;
+  adaptiveLineage: BusinessAdaptiveExecutionLineage | null;
+  adaptiveLineageLoading: boolean;
+  availableWorkspaces: OpsWorkspace[];
+  defaultWorkspace: OpsWorkspace;
   onEditProfile: () => void;
 }) {
   const profileId = String(profile.id || '').trim();
@@ -1582,6 +2417,26 @@ function BusinessProfileOverviewPanel({
   const verificationRate = stats ? `${Math.round(Number(stats.verification_rate || 0) * 100)}%` : '—';
   const activeIntegrations = getActiveProfileIntegrations(profile);
   const activeSummary = activeIntegrations.map(getProfileIntegrationDisplayName).join(' · ');
+  const profileLocation = String(profile.metadata?.location || '').trim();
+  const profileSize = String(profile.metadata?.size || '').trim();
+  const companyRecord = resolveCompanyRecord(profile);
+  const workspaceLabels =
+    availableWorkspaces.length > 0
+      ? availableWorkspaces.map(formatOpsDomainLabel)
+      : [formatOpsDomainLabel(defaultWorkspace)];
+  const integrationLabels = activeIntegrations.map(getProfileIntegrationDisplayName);
+  const activeAdapterCount = adaptiveLineage?.summary?.active_manifests ?? 0;
+  const activePolicyCount = adaptiveLineage?.summary?.active_policies ?? 0;
+  const browserContextValue = contextLoading
+    ? 'Loading'
+    : contextRequests.length > 0
+      ? `${contextRequests.length} pending`
+      : 'Clear';
+  const browserContextDetail = contextRequests.some((request) => request.needs_reauth)
+    ? 'reauth required'
+    : contextRequests.length > 0
+      ? 'awaiting browser context'
+      : undefined;
 
   const safeTotal = Math.max(totalTasks, 0);
   const segments =
@@ -1597,9 +2452,6 @@ function BusinessProfileOverviewPanel({
         }))
       : [];
 
-  const topVendors = stats?.top_vendors || [];
-  const topCategories = stats?.top_categories || [];
-
   const handleRefreshContext = async () => {
     if (!profileId) return;
     setContextLoading(true);
@@ -1611,16 +2463,6 @@ function BusinessProfileOverviewPanel({
       Alert.alert('Browser Context', 'Failed to refresh browser context.');
     } finally {
       setContextLoading(false);
-    }
-  };
-
-  const handleMarkReauth = async (requestId: string) => {
-    try {
-      await markBrowserContextNeedsReauth(requestId);
-      Alert.alert('Browser Context', 'Marked request for re-authentication.');
-      await handleRefreshContext();
-    } catch (error) {
-      Alert.alert('Browser Context', extractApiErrorMessage(error, 'Failed to mark request for re-authentication.'));
     }
   };
 
@@ -1665,37 +2507,90 @@ function BusinessProfileOverviewPanel({
         />
       </View>
 
-      <View style={styles.overviewSectionCard}>
-        <Text style={styles.overviewSectionTitle}>Top Vendors</Text>
-        {topVendors.length > 0 ? (
-          <View style={styles.overviewListStack}>
-            {topVendors.map((vendor) => (
-              <View key={vendor.name} style={styles.overviewListRow}>
-                <Text style={styles.overviewListName}>{vendor.name}</Text>
-                <Text style={styles.overviewListCount}>{vendor.count} tasks</Text>
-              </View>
-            ))}
-          </View>
-        ) : (
-          <Text style={styles.overviewEmptyText}>No vendors yet</Text>
-        )}
-      </View>
+      <ProfileOverviewPanel title="Operating Context" icon="clipboard">
+        <ProfileOverviewRow
+          icon="building-2"
+          label="Industry"
+          value={profile.industry || 'Not set'}
+          tone={profile.industry ? 'default' : 'muted'}
+        />
+        <ProfileOverviewRow
+          icon="globe"
+          label="Location"
+          value={profileLocation || 'Not set'}
+          tone={profileLocation ? 'default' : 'muted'}
+        />
+        <ProfileOverviewRow
+          icon="layers"
+          label="Team Size"
+          value={profileSize || 'Not set'}
+          tone={profileSize ? 'default' : 'muted'}
+        />
+        <ProfileOverviewRow
+          icon="file-text"
+          label="Company Record"
+          value={companyRecord.value}
+          meta={companyRecord.meta}
+          detail={companyRecord.detail}
+          tone={companyRecord.tone}
+        />
+        <ProfileOverviewRow
+          icon="clock"
+          label="Profile Updated"
+          value={formatProfileDate(profile.updated_at)}
+        />
+      </ProfileOverviewPanel>
 
-      <View style={styles.overviewSectionCard}>
-        <Text style={styles.overviewSectionTitle}>Top Categories</Text>
-        {topCategories.length > 0 ? (
-          <View style={styles.overviewListStack}>
-            {topCategories.map((category) => (
-              <View key={category.name} style={styles.overviewListRow}>
-                <Text style={styles.overviewListName}>{category.name}</Text>
-                <Text style={styles.overviewListCount}>{category.count} tasks</Text>
-              </View>
-            ))}
-          </View>
-        ) : (
-          <Text style={styles.overviewEmptyText}>No categories yet</Text>
-        )}
-      </View>
+      <ProfileOverviewPanel title="Stimulir Setup" icon="layers">
+        <ProfileOverviewRow
+          icon="grid"
+          label="Enabled Domains"
+          value={workspaceLabels.join(', ')}
+          meta={`${workspaceLabels.length} domain${workspaceLabels.length === 1 ? '' : 's'}`}
+        />
+        <ProfileOverviewRow
+          icon="link"
+          label="Connected Apps"
+          value={
+            activeIntegrations.length === 1
+              ? '1 integration'
+              : `${activeIntegrations.length} integrations`
+          }
+          meta={integrationLabels.length > 0 ? integrationLabels.join(', ') : undefined}
+          detail={activeSummary || undefined}
+          tone={activeIntegrations.length > 0 ? 'default' : 'muted'}
+          onPress={onEditProfile}
+        />
+        <ProfileOverviewRow
+          icon="eye"
+          label="Browser Context"
+          value={browserContextValue}
+          detail={browserContextDetail}
+          tone={contextRequests.length > 0 ? 'default' : 'muted'}
+          onPress={() => void handleRefreshContext()}
+        />
+        <ProfileOverviewRow
+          icon="settings"
+          label="Govern Mode"
+          value={isGovernModeEnabled(profile) ? 'On' : 'Off'}
+          detail={isGovernModeEnabled(profile) ? 'manual route controls enabled' : undefined}
+          tone={isGovernModeEnabled(profile) ? 'default' : 'muted'}
+        />
+        {adaptiveMemoryVisible ? (
+          <ProfileOverviewRow
+            icon="zap"
+            label="Adaptive Memory"
+            value={
+              adaptiveLineageLoading
+                ? 'Loading'
+                : `${activeAdapterCount} active adapter${activeAdapterCount === 1 ? '' : 's'}`
+            }
+            metaPreview={adaptiveMemoryPreview}
+            detail={`${activePolicyCount} polic${activePolicyCount === 1 ? 'y' : 'ies'}`}
+            tone={activeAdapterCount > 0 ? 'default' : 'muted'}
+          />
+        ) : null}
+      </ProfileOverviewPanel>
 
       <View style={styles.overviewSectionCard}>
         <Text style={styles.overviewSectionTitle}>Task Distribution</Text>
@@ -1735,94 +2630,6 @@ function BusinessProfileOverviewPanel({
           </View>
         </View>
       </View>
-
-      <View style={styles.overviewSectionCard}>
-        <View style={styles.overviewSectionHeaderRow}>
-          <Text style={styles.overviewSectionTitle}>Integrations</Text>
-          <TouchableOpacity onPress={onEditProfile}>
-            <Text style={styles.overviewSectionAction}>Manage →</Text>
-          </TouchableOpacity>
-        </View>
-
-        {activeIntegrations.length > 0 ? (
-          <View style={[styles.integrationRow, integrationStyleForStatus('active')]}>
-            <ConnectedIntegrationStack integrations={activeIntegrations} />
-            <View style={styles.integrationSummaryTextWrap}>
-              <Text style={styles.integrationProvider} numberOfLines={1}>
-                {activeIntegrations.length === 1
-                  ? getProfileIntegrationDisplayName(activeIntegrations[0])
-                  : `${activeIntegrations.length} connected integrations`}
-              </Text>
-              <Text style={styles.integrationState} numberOfLines={1}>
-                {activeIntegrations.length === 1 ? 'Connected' : activeSummary}
-              </Text>
-            </View>
-            <Icon name="check" size={14} color={colors.success} />
-          </View>
-        ) : profile.integration ? (
-          <View style={[styles.integrationRow, integrationStyleForStatus(profile.integration.status)]}>
-            <View style={styles.integrationLeft}>
-              <Text style={styles.integrationProvider} numberOfLines={1}>
-                {getProfileIntegrationDisplayName(profile.integration)}
-              </Text>
-              <Text style={styles.integrationState}>
-                {profile.integration.status === 'active'
-                  ? 'Connected'
-                  : titleCase(profile.integration.status)}
-              </Text>
-            </View>
-            {profile.integration.status === 'active' ? (
-              <Icon name="check" size={14} color={colors.success} />
-            ) : (
-              <Icon name="clock" size={14} color={colors.mutedForeground} />
-            )}
-          </View>
-        ) : (
-          <View style={styles.overviewEmptyStateRow}>
-            <Icon name="link-off" size={16} color={colors.mutedForeground} />
-            <Text style={styles.overviewEmptyText}>No integration connected</Text>
-          </View>
-        )}
-      </View>
-
-      <View style={styles.overviewSectionCard}>
-        <View style={styles.overviewSectionHeaderRow}>
-          <Text style={styles.overviewSectionTitle}>Browser Context</Text>
-          <TouchableOpacity onPress={() => void handleRefreshContext()}>
-            <Text style={styles.overviewSectionAction}>Refresh →</Text>
-          </TouchableOpacity>
-        </View>
-        {contextLoading ? (
-          <Text style={styles.overviewEmptyText}>Loading browser context…</Text>
-        ) : contextRequests.length > 0 ? (
-          <View style={styles.browserContextStack}>
-            {contextRequests.map((req) => (
-              <View key={req.id} style={styles.browserContextRow}>
-                <View style={styles.browserContextTextWrap}>
-                  <Text style={styles.browserContextTitle}>
-                    {req.needs_reauth ? 'Needs reauth' : 'Pending context'}
-                  </Text>
-                  <Text style={styles.browserContextMeta}>Domains: {(req.domains || []).join(', ') || '—'}</Text>
-                  <Text style={styles.browserContextMeta}>
-                    Expires: {req.expires_at ? new Date(req.expires_at).toLocaleString() : '—'}
-                  </Text>
-                  {req.reauth_message ? (
-                    <Text style={styles.browserContextWarn}>{req.reauth_message}</Text>
-                  ) : null}
-                </View>
-                <TouchableOpacity
-                  style={styles.browserContextActionBtn}
-                  onPress={() => void handleMarkReauth(req.id)}
-                >
-                  <Text style={styles.browserContextActionText}>Mark reauth</Text>
-                </TouchableOpacity>
-              </View>
-            ))}
-          </View>
-        ) : (
-          <Text style={styles.overviewEmptyText}>No active context requests.</Text>
-        )}
-      </View>
     </View>
   );
 }
@@ -1847,6 +2654,103 @@ function OverviewStatTile({
       </View>
       <Text style={styles.overviewStatValue}>{value}</Text>
       <Text style={styles.overviewStatLabel}>{label}</Text>
+    </View>
+  );
+}
+
+function ProfileOverviewPanel({
+  title,
+  icon,
+  children,
+}: {
+  title: string;
+  icon: MobileIconName;
+  children: React.ReactNode;
+}) {
+  return (
+    <View style={styles.overviewSectionCard}>
+      <View style={styles.profileOverviewPanelHeader}>
+        <View style={styles.profileOverviewPanelIcon}>
+          <Icon name={icon} size={14} color={colors.primary} strokeWidth={1.75} />
+        </View>
+        <Text style={styles.overviewSectionTitle}>{title}</Text>
+      </View>
+      <View style={styles.profileOverviewRows}>{children}</View>
+    </View>
+  );
+}
+
+function ProfileOverviewRow({
+  icon,
+  label,
+  value,
+  meta,
+  metaPreview,
+  detail,
+  tone = 'default',
+  onPress,
+}: {
+  icon: MobileIconName;
+  label: string;
+  value: string;
+  meta?: string;
+  metaPreview?: boolean;
+  detail?: string;
+  tone?: ProfileOverviewTone;
+  onPress?: () => void;
+}) {
+  const rowContent = (
+    <>
+      <View style={styles.profileOverviewRowIcon}>
+        <Icon name={icon} size={13} color={colors.mutedForeground} strokeWidth={1.8} />
+      </View>
+      <View style={styles.profileOverviewRowText}>
+        <View style={styles.profileOverviewRowLabelLine}>
+          <Text style={styles.profileOverviewRowLabel} numberOfLines={1}>
+            {label}
+          </Text>
+          {metaPreview ? (
+            <PreviewIndicator style={styles.profileOverviewRowMetaIcon} />
+          ) : meta ? (
+            <Text style={styles.profileOverviewRowMeta} numberOfLines={1}>
+              {meta}
+            </Text>
+          ) : null}
+        </View>
+        <Text
+          style={[
+            styles.profileOverviewRowValue,
+            tone === 'muted' && styles.profileOverviewRowValueMuted,
+          ]}
+          numberOfLines={1}
+        >
+          {value}
+        </Text>
+        {detail ? (
+          <Text style={styles.profileOverviewRowDetail} numberOfLines={1}>
+            {detail}
+          </Text>
+        ) : null}
+      </View>
+      {onPress ? <Icon name="chevron-right" size={13} color={colors.mutedForeground} /> : null}
+    </>
+  );
+
+  if (onPress) {
+    return (
+      <TouchableOpacity
+        style={[styles.profileOverviewRow, tone === 'muted' && styles.profileOverviewRowMuted]}
+        activeOpacity={0.88}
+        onPress={onPress}
+      >
+        {rowContent}
+      </TouchableOpacity>
+    );
+  }
+
+  return (
+    <View style={[styles.profileOverviewRow, tone === 'muted' && styles.profileOverviewRowMuted]}>
+      {rowContent}
     </View>
   );
 }
@@ -1919,10 +2823,8 @@ function BusinessProfileEditorModal({
   const [location, setLocation] = useState('');
   const [saving, setSaving] = useState(false);
   const [optionPicker, setOptionPicker] = useState<'industry' | 'size' | null>(null);
-  const [stats, setStats] = useState<BusinessProfileStats | null>(null);
   const [members, setMembers] = useState<BusinessProfileMember[]>([]);
   const [currentMemberRole, setCurrentMemberRole] = useState<string | null>(null);
-  const [loadingStats, setLoadingStats] = useState(false);
   const [loadingMembers, setLoadingMembers] = useState(false);
   const [inviteEmail, setInviteEmail] = useState('');
   const [inviteRole, setInviteRole] = useState<'owner' | 'accountant' | 'staff' | 'viewer'>('staff');
@@ -2046,9 +2948,7 @@ function BusinessProfileEditorModal({
     if (visible) return;
     setOptionPicker(null);
     setSaving(false);
-    setStats(null);
     setMembers([]);
-    setLoadingStats(false);
     setLoadingMembers(false);
     setCurrentMemberRole(null);
     setLoadingAuditSettings(false);
@@ -2107,31 +3007,6 @@ function BusinessProfileEditorModal({
         .finally(() => setLoadingMembers(false));
     }
 
-    if (activeTab === 'patterns' && !stats) {
-      if (fixturesEnabled) {
-        setStats({
-          total_tasks: 12,
-          pending_tasks: 3,
-          approved_tasks: 8,
-          rejected_tasks: 1,
-          needs_context_tasks: 0,
-          avg_confidence: 0.74,
-          top_vendors: [{ name: 'AWS', count: 5 }],
-          top_categories: [{ name: 'Cloud Infrastructure', count: 4 }],
-          verification_rate: 0.67,
-        });
-        return;
-      }
-      setLoadingStats(true);
-      void fetchBusinessProfileStats(profile.id)
-        .then((result) => setStats(result))
-        .catch((error: any) => {
-          const message = typeof error?.message === 'string' ? error.message : 'Unable to load profile statistics';
-          Alert.alert('Unable to load statistics', message);
-        })
-        .finally(() => setLoadingStats(false));
-    }
-
     if (activeTab === 'integrations' || activeTab === 'workflows') {
       void loadCurrentMemberRole();
     }
@@ -2139,7 +3014,7 @@ function BusinessProfileEditorModal({
     if (activeTab === 'workflows') {
       void loadWorkflowTabData();
     }
-  }, [activeTab, isCreating, profile?.id, stats, user?.email, user?.id, visible]);
+  }, [activeTab, isCreating, profile?.id, user?.email, user?.id, visible]);
 
   const loadIntegrationData = async (): Promise<IntegrationConnection[]> => {
     if (!profile?.id) return [];
@@ -4238,9 +5113,7 @@ function BusinessProfileEditorModal({
                                     ]}
                                   />
                                   {isPreview ? (
-                                    <View style={styles.integrationPreviewBadge}>
-                                      <Text style={styles.integrationPreviewBadgeText}>Preview</Text>
-                                    </View>
+                                    <PreviewIndicator />
                                   ) : null}
                                   {superadminOnly ? (
                                     <View style={styles.integrationPreviewBadge}>
@@ -4402,9 +5275,7 @@ function BusinessProfileEditorModal({
                                   <Text style={styles.integrationProviderName}>{provider.display_name}</Text>
                                   <View style={[styles.integrationStatusDot, { backgroundColor: status.dotColor }]} />
                                   {isPreview ? (
-                                    <View style={styles.integrationPreviewBadge}>
-                                      <Text style={styles.integrationPreviewBadgeText}>Preview</Text>
-                                    </View>
+                                    <PreviewIndicator />
                                   ) : null}
                                   {superadminOnly ? (
                                     <View style={styles.integrationPreviewBadge}>
@@ -4584,9 +5455,7 @@ function BusinessProfileEditorModal({
                                   <Text style={styles.integrationProviderName}>{provider.display_name}</Text>
                                   <View style={[styles.integrationStatusDot, { backgroundColor: status.dotColor }]} />
                                   {isPreview ? (
-                                    <View style={styles.integrationPreviewBadge}>
-                                      <Text style={styles.integrationPreviewBadgeText}>Preview</Text>
-                                    </View>
+                                    <PreviewIndicator />
                                   ) : null}
                                   {superadminOnly ? (
                                     <View style={styles.integrationPreviewBadge}>
@@ -4845,9 +5714,7 @@ function BusinessProfileEditorModal({
                                   ]}
                                 />
                                 {isPreview ? (
-                                  <View style={styles.integrationPreviewBadge}>
-                                    <Text style={styles.integrationPreviewBadgeText}>Preview</Text>
-                                  </View>
+                                  <PreviewIndicator />
                                 ) : null}
                                 {superadminOnly ? (
                                   <View style={styles.integrationPreviewBadge}>
@@ -4964,9 +5831,7 @@ function BusinessProfileEditorModal({
                                   ]}
                                 />
                                 {isPreview ? (
-                                  <View style={styles.integrationPreviewBadge}>
-                                    <Text style={styles.integrationPreviewBadgeText}>Preview</Text>
-                                  </View>
+                                  <PreviewIndicator />
                                 ) : null}
                                 {superadminOnly ? (
                                   <View style={styles.integrationPreviewBadge}>
@@ -5276,11 +6141,7 @@ function BusinessProfileEditorModal({
                 <View style={styles.inlineSection}>
                   <View style={styles.inlineSectionTitleRow}>
                     <Text style={styles.inlineSectionTitle}>Audit Mode by Domain</Text>
-                    {workspaceAuditFeature?.is_preview ? (
-                      <View style={styles.inlinePreviewBadge}>
-                        <Text style={styles.inlinePreviewBadgeText}>Preview</Text>
-                      </View>
-                    ) : null}
+                    {workspaceAuditFeature?.is_preview ? <PreviewIndicator /> : null}
                   </View>
                   <Text style={styles.tabPlaceholderBody}>
                     Choose whether new tasks default to timeline audit or retro video audit.
@@ -5363,11 +6224,7 @@ function BusinessProfileEditorModal({
                             <View style={styles.rowWithActionText}>
                               <View style={styles.inlineSectionTitleRow}>
                                 <Text style={styles.rowPrimaryText}>{row.label}</Text>
-                                {row.is_preview ? (
-                                  <View style={styles.inlinePreviewBadge}>
-                                    <Text style={styles.inlinePreviewBadgeText}>Preview</Text>
-                                  </View>
-                                ) : null}
+                                {row.is_preview ? <PreviewIndicator /> : null}
                               </View>
                               <Text style={styles.rowSecondaryText}>{statusLabel}</Text>
                             </View>
@@ -5431,11 +6288,7 @@ function BusinessProfileEditorModal({
                             <View style={styles.rowWithActionText}>
                               <View style={styles.inlineSectionTitleRow}>
                                 <Text style={styles.rowPrimaryText}>{row.label}</Text>
-                                {row.is_preview ? (
-                                  <View style={styles.inlinePreviewBadge}>
-                                    <Text style={styles.inlinePreviewBadgeText}>Preview</Text>
-                                  </View>
-                                ) : null}
+                                {row.is_preview ? <PreviewIndicator /> : null}
                               </View>
                               <Text style={styles.rowSecondaryText}>{statusLabel}</Text>
                             </View>
@@ -5470,49 +6323,6 @@ function BusinessProfileEditorModal({
               </>
             ) : null}
 
-            {activeTab === 'patterns' ? (
-              <View style={styles.inlineSection}>
-                <Text style={styles.inlineSectionTitle}>Profile Statistics</Text>
-                {loadingStats ? (
-                  <Text style={styles.tabPlaceholderBody}>Loading statistics...</Text>
-                ) : stats ? (
-                  <>
-                    <View style={styles.statsRow}>
-                      <View style={styles.statsCell}>
-                        <Text style={styles.statsValue}>{stats.total_tasks}</Text>
-                        <Text style={styles.statsLabel}>Tasks</Text>
-                      </View>
-                      <View style={styles.statsCell}>
-                        <Text style={styles.statsValue}>{stats.pending_tasks}</Text>
-                        <Text style={styles.statsLabel}>Pending</Text>
-                      </View>
-                      <View style={styles.statsCell}>
-                        <Text style={styles.statsValue}>{Math.round((stats.verification_rate || 0) * 100)}%</Text>
-                        <Text style={styles.statsLabel}>Verification</Text>
-                      </View>
-                    </View>
-                    <View style={styles.rowWithAction}>
-                      <View style={styles.rowWithActionText}>
-                        <Text style={styles.rowPrimaryText}>Top Vendor</Text>
-                        <Text style={styles.rowSecondaryText}>
-                          {stats.top_vendors?.[0]?.name || 'None'} ({stats.top_vendors?.[0]?.count || 0})
-                        </Text>
-                      </View>
-                    </View>
-                    <View style={styles.rowWithAction}>
-                      <View style={styles.rowWithActionText}>
-                        <Text style={styles.rowPrimaryText}>Top Category</Text>
-                        <Text style={styles.rowSecondaryText}>
-                          {stats.top_categories?.[0]?.name || 'None'} ({stats.top_categories?.[0]?.count || 0})
-                        </Text>
-                      </View>
-                    </View>
-                  </>
-                ) : (
-                  <Text style={styles.tabPlaceholderBody}>No statistics available yet.</Text>
-                )}
-              </View>
-            ) : null}
           </ScrollView>
 
           <View style={styles.editorFooter}>
@@ -6292,6 +7102,94 @@ const styles = StyleSheet.create({
     textTransform: 'uppercase',
     letterSpacing: 0.4,
   },
+  profileOverviewPanelHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+  },
+  profileOverviewPanelIcon: {
+    width: 26,
+    height: 26,
+    borderRadius: radii.sm,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  profileOverviewRows: {
+    gap: spacing.xs,
+  },
+  profileOverviewRow: {
+    minHeight: 54,
+    borderRadius: radii.sm,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.cardSoft,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: spacing.xs,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+  },
+  profileOverviewRowMuted: {
+    backgroundColor: colors.card,
+  },
+  profileOverviewRowIcon: {
+    width: 22,
+    height: 22,
+    borderRadius: radii.xs,
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
+  },
+  profileOverviewRowText: {
+    flex: 1,
+    minWidth: 0,
+  },
+  profileOverviewRowLabelLine: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs,
+  },
+  profileOverviewRowLabel: {
+    ...typography.mono,
+    color: colors.mutedForeground,
+    fontSize: 10,
+    lineHeight: 13,
+    fontWeight: '700',
+    textTransform: 'uppercase',
+    letterSpacing: 1,
+  },
+  profileOverviewRowMeta: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    fontSize: 10,
+    lineHeight: 13,
+    fontWeight: '500',
+    marginLeft: 'auto',
+  },
+  profileOverviewRowMetaIcon: {
+    marginLeft: 'auto',
+  },
+  profileOverviewRowValue: {
+    ...typography.bodyStrong,
+    color: colors.foreground,
+    fontSize: 13,
+    lineHeight: 18,
+    marginTop: 1,
+  },
+  profileOverviewRowValueMuted: {
+    color: colors.mutedForeground,
+  },
+  profileOverviewRowDetail: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    fontSize: 10,
+    lineHeight: 13,
+    fontWeight: '500',
+    marginTop: 1,
+  },
   overviewSectionAction: {
     ...typography.caption,
     color: colors.primary,
@@ -6469,12 +7367,13 @@ const styles = StyleSheet.create({
     gap: spacing.sm,
   },
   profileTabBtn: {
+    flex: 1,
     minHeight: 30,
     borderRadius: radii.md,
     borderWidth: 1,
     borderColor: colors.border,
     backgroundColor: colors.card,
-    paddingHorizontal: spacing.md,
+    paddingHorizontal: spacing.xs,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -6490,6 +7389,485 @@ const styles = StyleSheet.create({
   profileTabTextActive: {
     color: colors.foreground,
     fontWeight: '700',
+  },
+  profileTabTextRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: spacing.xs,
+    maxWidth: '100%',
+  },
+  adaptiveMemoryWrap: {
+    gap: spacing.sm,
+  },
+  adaptiveLoadingCard: {
+    borderRadius: radii.lg,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.xl,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: spacing.xs,
+  },
+  adaptiveMetricsCard: {
+    borderRadius: radii.lg,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    overflow: 'hidden',
+  },
+  adaptiveMetricRow: {
+    minHeight: 72,
+    borderBottomWidth: 1,
+    borderBottomColor: colors.border,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm,
+    justifyContent: 'center',
+    gap: spacing.xs,
+  },
+  adaptiveMetricRowLast: {
+    borderBottomWidth: 0,
+  },
+  adaptiveMetricLabelRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs,
+  },
+  adaptiveMetricLabel: {
+    ...typography.mono,
+    color: colors.mutedForeground,
+    fontSize: 10,
+    lineHeight: 13,
+    fontWeight: '700',
+    textTransform: 'uppercase',
+    letterSpacing: 1.4,
+  },
+  adaptiveMetricValue: {
+    ...typography.h3,
+    color: colors.foreground,
+    fontSize: 28,
+    lineHeight: 31,
+    fontWeight: '700',
+  },
+  adaptiveMetricHint: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    fontWeight: '500',
+  },
+  adaptiveTopologyCard: {
+    borderRadius: radii.lg,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    overflow: 'hidden',
+  },
+  adaptiveTopologyHeader: {
+    borderBottomWidth: 1,
+    borderBottomColor: colors.border,
+    padding: spacing.md,
+    gap: spacing.sm,
+  },
+  adaptiveTopologyTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: spacing.sm,
+  },
+  adaptiveSectionTitle: {
+    ...typography.mono,
+    color: colors.mutedForeground,
+    fontSize: 10,
+    lineHeight: 13,
+    fontWeight: '700',
+    textTransform: 'uppercase',
+    letterSpacing: 1.4,
+  },
+  adaptiveTopologyMeta: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    fontSize: 11,
+    lineHeight: 14,
+    fontWeight: '500',
+  },
+  adaptiveSearchWrap: {
+    minHeight: 34,
+    borderRadius: radii.sm,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs,
+    paddingHorizontal: spacing.sm,
+  },
+  adaptiveSearchInput: {
+    flex: 1,
+    ...typography.caption,
+    color: colors.foreground,
+    paddingVertical: spacing.xs,
+  },
+  adaptiveControlWrap: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: spacing.xs,
+  },
+  adaptiveModeGroup: {
+    flexDirection: 'row',
+    borderRadius: radii.sm,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    padding: 2,
+  },
+  adaptiveModeButton: {
+    minHeight: 26,
+    borderRadius: radii.xs,
+    paddingHorizontal: spacing.sm,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  adaptiveModeButtonActive: {
+    backgroundColor: colors.accent,
+  },
+  adaptiveModeButtonDisabled: {
+    opacity: 0.45,
+  },
+  adaptiveModeButtonText: {
+    ...typography.mono,
+    color: colors.mutedForeground,
+    fontSize: 9,
+    lineHeight: 12,
+    fontWeight: '700',
+    textTransform: 'uppercase',
+    letterSpacing: 1,
+  },
+  adaptiveModeButtonTextActive: {
+    color: colors.primary,
+  },
+  adaptiveControlChip: {
+    minHeight: 30,
+    borderRadius: radii.sm,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    paddingHorizontal: spacing.sm,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs,
+  },
+  adaptiveControlChipMuted: {
+    ...typography.mono,
+    color: colors.mutedForeground,
+    fontSize: 9,
+    lineHeight: 12,
+    fontWeight: '700',
+    textTransform: 'uppercase',
+    letterSpacing: 1,
+  },
+  adaptiveControlChipText: {
+    ...typography.mono,
+    color: colors.foreground,
+    fontSize: 9,
+    lineHeight: 12,
+    fontWeight: '700',
+    textTransform: 'uppercase',
+    letterSpacing: 1,
+  },
+  adaptiveZoomGroup: {
+    minHeight: 30,
+    borderRadius: radii.sm,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    flexDirection: 'row',
+    alignItems: 'center',
+    overflow: 'hidden',
+  },
+  adaptiveZoomButton: {
+    width: 30,
+    minHeight: 30,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  adaptiveZoomCenter: {
+    minWidth: 48,
+    minHeight: 30,
+    borderLeftWidth: 1,
+    borderRightWidth: 1,
+    borderColor: colors.border,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  adaptiveZoomText: {
+    ...typography.mono,
+    color: colors.foreground,
+    fontSize: 10,
+    lineHeight: 13,
+    fontWeight: '700',
+    textTransform: 'uppercase',
+    letterSpacing: 1,
+  },
+  adaptiveGraphViewport: {
+    position: 'relative',
+    minHeight: 430,
+    maxHeight: 520,
+    overflow: 'hidden',
+    backgroundColor: colors.cardSoft,
+  },
+  adaptiveGraphContent: {
+    position: 'relative',
+    backgroundColor: colors.cardSoft,
+  },
+  adaptiveGraphEdges: {
+    position: 'absolute',
+    left: 0,
+    top: 0,
+  },
+  adaptiveGraphColumnHeaderRow: {
+    position: 'absolute',
+    left: 0,
+    top: 0,
+    right: 0,
+    borderBottomWidth: 1,
+    borderBottomColor: colors.border,
+    backgroundColor: colors.card,
+    zIndex: 2,
+  },
+  adaptiveGraphColumnHeader: {
+    position: 'absolute',
+    top: spacing.xs,
+    alignItems: 'center',
+  },
+  adaptiveGraphColumnLabel: {
+    ...typography.mono,
+    color: colors.mutedForeground,
+    fontSize: 9,
+    lineHeight: 12,
+    fontWeight: '700',
+    textTransform: 'uppercase',
+    letterSpacing: 1.3,
+  },
+  adaptiveGraphColumnCount: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    fontSize: 10,
+    lineHeight: 12,
+    fontWeight: '500',
+  },
+  adaptiveGraphNode: {
+    position: 'absolute',
+    borderRadius: radii.sm,
+    borderWidth: 1,
+    backgroundColor: colors.card,
+    padding: spacing.sm,
+    gap: spacing.xs,
+  },
+  adaptiveGraphNodeTopRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: spacing.xs,
+  },
+  adaptiveGraphNodeDot: {
+    width: 8,
+    height: 8,
+    borderRadius: radii.pill,
+    marginTop: 4,
+    flexShrink: 0,
+  },
+  adaptiveGraphNodeTextWrap: {
+    flex: 1,
+    minWidth: 0,
+  },
+  adaptiveGraphNodeKind: {
+    ...typography.mono,
+    color: colors.mutedForeground,
+    fontSize: 9,
+    lineHeight: 12,
+    fontWeight: '700',
+    textTransform: 'uppercase',
+    letterSpacing: 1.1,
+  },
+  adaptiveGraphNodeSubtitle: {
+    ...typography.mono,
+    color: colors.mutedForegroundSoft,
+    fontSize: 9,
+    lineHeight: 12,
+    fontWeight: '600',
+    textTransform: 'uppercase',
+    letterSpacing: 0.9,
+    marginTop: 1,
+  },
+  adaptiveGraphStatusBadge: {
+    borderRadius: radii.pill,
+    paddingHorizontal: spacing.xs,
+    paddingVertical: 2,
+    flexShrink: 0,
+  },
+  adaptiveGraphStatusText: {
+    ...typography.mono,
+    fontSize: 8,
+    lineHeight: 11,
+    fontWeight: '700',
+    textTransform: 'uppercase',
+    letterSpacing: 0.8,
+  },
+  adaptiveGraphNodeLabel: {
+    ...typography.mono,
+    color: colors.foreground,
+    fontSize: 11,
+    lineHeight: 16,
+    fontWeight: '600',
+  },
+  adaptiveGraphNodeTime: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    fontSize: 10,
+    lineHeight: 12,
+    fontWeight: '500',
+  },
+  adaptiveGraphLegend: {
+    position: 'absolute',
+    right: spacing.sm,
+    bottom: spacing.sm,
+    maxWidth: '86%',
+    borderRadius: radii.sm,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: spacing.xs,
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    justifyContent: 'flex-end',
+    gap: spacing.xs,
+    zIndex: 5,
+  },
+  adaptiveLegendItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs,
+  },
+  adaptiveLegendDot: {
+    width: 7,
+    height: 7,
+    borderRadius: radii.pill,
+  },
+  adaptiveLegendText: {
+    ...typography.mono,
+    color: colors.mutedForeground,
+    fontSize: 9,
+    lineHeight: 12,
+    fontWeight: '700',
+    textTransform: 'uppercase',
+    letterSpacing: 0.8,
+  },
+  adaptiveEventsCard: {
+    borderRadius: radii.lg,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    padding: spacing.md,
+    gap: spacing.sm,
+  },
+  adaptiveEventsHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+  },
+  adaptiveEventFilterRow: {
+    flexDirection: 'row',
+    gap: spacing.xs,
+    paddingRight: spacing.md,
+  },
+  adaptiveFilterPill: {
+    minHeight: 28,
+    borderRadius: radii.sm,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    paddingHorizontal: spacing.sm,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  adaptiveFilterPillActive: {
+    borderColor: colors.primary,
+    backgroundColor: colors.accent,
+  },
+  adaptiveFilterText: {
+    ...typography.mono,
+    color: colors.mutedForeground,
+    fontSize: 9,
+    lineHeight: 12,
+    fontWeight: '700',
+    textTransform: 'uppercase',
+    letterSpacing: 1,
+  },
+  adaptiveFilterTextActive: {
+    color: colors.foreground,
+  },
+  adaptiveEventTableHeader: {
+    minHeight: 30,
+    borderBottomWidth: 1,
+    borderBottomColor: colors.border,
+    justifyContent: 'center',
+  },
+  adaptiveEventTableHeaderText: {
+    ...typography.mono,
+    color: colors.mutedForeground,
+    fontSize: 10,
+    lineHeight: 13,
+    fontWeight: '700',
+    textTransform: 'uppercase',
+    letterSpacing: 1.1,
+  },
+  adaptiveEventList: {
+    gap: spacing.xs,
+  },
+  adaptiveEventRow: {
+    minHeight: 54,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    borderBottomWidth: 1,
+    borderBottomColor: colors.borderSoft,
+    paddingVertical: spacing.xs,
+  },
+  adaptiveEventDot: {
+    width: 8,
+    height: 8,
+    borderRadius: radii.pill,
+    flexShrink: 0,
+  },
+  adaptiveEventTextWrap: {
+    flex: 1,
+    minWidth: 0,
+  },
+  adaptiveEventTitle: {
+    ...typography.mono,
+    color: colors.foreground,
+    fontSize: 11,
+    lineHeight: 15,
+    fontWeight: '600',
+  },
+  adaptiveEventDetail: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    fontSize: 10,
+    lineHeight: 13,
+    fontWeight: '500',
+    marginTop: 1,
+  },
+  adaptiveEventTime: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    fontSize: 9,
+    lineHeight: 12,
+    fontWeight: '500',
+    maxWidth: 72,
   },
   billingPanelWrap: {
     gap: spacing.sm,
@@ -6968,21 +8346,6 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.xs,
-  },
-  inlinePreviewBadge: {
-    borderWidth: 1,
-    borderColor: colors.border,
-    backgroundColor: colors.secondarySoft,
-    borderRadius: radii.pill,
-    paddingHorizontal: spacing.xs + 2,
-    paddingVertical: 2,
-  },
-  inlinePreviewBadgeText: {
-    ...typography.caption,
-    color: colors.mutedForeground,
-    fontSize: 10,
-    lineHeight: 12,
-    fontWeight: '700',
   },
   auditModeRow: {
     flexDirection: 'row',

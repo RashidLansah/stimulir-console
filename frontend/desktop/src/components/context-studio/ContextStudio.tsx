@@ -67,6 +67,7 @@ import { useAuth } from '@/lib/auth/auth-context';
 import { StimulirLogo } from '@/components/brand/StimulirLogo';
 import { useToast } from '@/components/ui/toaster';
 import { HoverTooltip } from '@/components/ui/hover-tooltip';
+import { PreviewIndicator } from '@/components/ui/preview-indicator';
 import { AgentInputForm } from '@/components/context/AgentInputForm';
 import { useAppDialog } from '@/components/ui/app-dialog';
 import { formatNotionTargetScope, notionToolsApi, type NotionTarget, type OpsDomainTag } from '@/lib/api/notion-tools';
@@ -2050,9 +2051,10 @@ function ChatInputArea({
                   <div className="flex items-center justify-between gap-2">
                     <div className="truncate text-sm font-semibold text-foreground">{option.label}</div>
                     {option.preview ? (
-                      <div className="rounded-full border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-bg,30_25%_98%))] px-2 py-0.5 text-[10px] font-semibold text-[hsl(var(--chat-muted,30_10%_55%))]">
-                        Preview
-                      </div>
+                      <PreviewIndicator
+                        responsive
+                        className="rounded-full border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-bg,30_25%_98%))] px-2 text-[hsl(var(--chat-muted,30_10%_55%))]"
+                      />
                     ) : null}
                   </div>
                   <div className="mt-0.5 truncate text-xs text-[hsl(var(--chat-muted,30_10%_55%))]/75">

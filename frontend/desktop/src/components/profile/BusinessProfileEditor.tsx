@@ -5,6 +5,7 @@ import apiClient from '@/lib/api/client';
 import { useToast } from '@/components/ui/toaster';
 import { useAppDialog } from '@/components/ui/app-dialog';
 import { Badge } from '@/components/ui/badge';
+import { PreviewIndicator } from '@/components/ui/preview-indicator';
 import { useAuth } from '@/lib/auth/auth-context';
 import {
   agentPingChatApi,
@@ -3931,9 +3932,7 @@ export function BusinessProfileEditor({
                     aria-label={status.label}
                   />
                   {isPreview ? (
-                    <span className="rounded-md border border-border bg-secondary/50 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
-                      Preview
-                    </span>
+                    <PreviewIndicator responsive className="bg-secondary/50 px-2 text-[11px]" />
                   ) : null}
                   {superadminOnly ? (
                     <span className="rounded-md border border-border bg-secondary/50 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
@@ -4530,9 +4529,7 @@ export function BusinessProfileEditor({
                                           aria-label={availabilityLabel}
                                         />
                                         {isPreview ? (
-                                          <span className="rounded-md border border-border bg-secondary/50 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
-                                            Preview
-                                          </span>
+                                          <PreviewIndicator responsive className="bg-secondary/50 px-2 text-[11px]" />
                                         ) : null}
                                         {superadminOnly ? (
                                           <span className="rounded-md border border-border bg-secondary/50 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
@@ -4716,9 +4713,7 @@ export function BusinessProfileEditor({
                                       )}
                                     />
                                     {isPreview ? (
-                                      <span className="rounded-md border border-border bg-secondary/50 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
-                                        Preview
-                                      </span>
+                                      <PreviewIndicator responsive className="bg-secondary/50 px-2 text-[11px]" />
                                     ) : null}
                                     {superadminOnly ? (
                                       <span className="rounded-md border border-border bg-secondary/50 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
@@ -4946,9 +4941,7 @@ export function BusinessProfileEditor({
                                       )}
                                     />
                                     {isPreview ? (
-                                      <span className="rounded-md border border-border bg-secondary/50 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
-                                        Preview
-                                      </span>
+                                      <PreviewIndicator responsive className="bg-secondary/50 px-2 text-[11px]" />
                                     ) : null}
                                     {superadminOnly ? (
                                       <span className="rounded-md border border-border bg-secondary/50 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
@@ -5427,9 +5420,7 @@ export function BusinessProfileEditor({
                                         aria-label={loadingMcpIntegrations ? 'Loading…' : statusLabel}
                                       />
                                       {isPreview ? (
-                                        <span className="rounded-md border border-border bg-secondary/50 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
-                                          Preview
-                                        </span>
+                                        <PreviewIndicator responsive className="bg-secondary/50 px-2 text-[11px]" />
                                       ) : null}
                                     </div>
                                     <p className="text-xs text-muted-foreground">
@@ -5653,12 +5644,7 @@ export function BusinessProfileEditor({
                       <div className="flex items-center gap-2">
                         <p className="font-medium">Audit Mode by Domain</p>
                         {workspaceAuditFeature?.is_preview ? (
-                          <Badge
-                            variant="secondary"
-                            className="border-border bg-secondary/50 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground"
-                          >
-                            Preview
-                          </Badge>
+                          <PreviewIndicator responsive className="bg-secondary/50" />
                         ) : null}
                       </div>
                       <p className="text-sm text-muted-foreground">
@@ -5760,9 +5746,7 @@ export function BusinessProfileEditor({
                                       <div className="flex items-center gap-2">
                                         <p className="text-sm font-medium text-foreground">{row.label}</p>
                                         {row.is_preview ? (
-                                          <span className="rounded-md border border-border bg-secondary/50 px-2 py-0.5 text-[10px] font-medium text-muted-foreground">
-                                            Preview
-                                          </span>
+                                          <PreviewIndicator responsive className="bg-secondary/50" />
                                         ) : null}
                                       </div>
                                       <p className="text-xs text-muted-foreground">{statusLabel}</p>
@@ -5836,9 +5820,7 @@ export function BusinessProfileEditor({
                                       <div className="flex items-center gap-2">
                                         <p className="text-sm font-medium text-foreground">{row.label}</p>
                                         {row.is_preview ? (
-                                          <span className="rounded-md border border-border bg-secondary/50 px-2 py-0.5 text-[10px] font-medium text-muted-foreground">
-                                            Preview
-                                          </span>
+                                          <PreviewIndicator responsive className="bg-secondary/50" />
                                         ) : null}
                                       </div>
                                       <p className="text-xs text-muted-foreground">{statusLabel}</p>

@@ -656,6 +656,52 @@ export interface BusinessAiAccess {
   features: BusinessAiAccessToggle[];
 }
 
+export interface AdaptiveExecutionLineageSummary {
+  active_patterns: number;
+  internalization_packs: number;
+  active_manifests: number;
+  active_policies: number;
+  runtime_activations: number;
+  failed_activations: number;
+}
+
+export interface AdaptiveExecutionLineageNode {
+  id: string;
+  column: string;
+  kind: string;
+  label: string;
+  status?: string | null;
+  health?: string | null;
+  timestamp?: string | null;
+  meta?: Record<string, unknown>;
+}
+
+export interface AdaptiveExecutionLineageEdge {
+  source: string;
+  target: string;
+  label?: string | null;
+}
+
+export interface AdaptiveExecutionLineageEvent {
+  id: string;
+  kind: string;
+  title: string;
+  status?: string | null;
+  severity?: string | null;
+  timestamp?: string | null;
+  related_node_id?: string | null;
+  duration_ms?: number | null;
+  detail?: string | null;
+}
+
+export interface BusinessAdaptiveExecutionLineage {
+  business_id: string;
+  summary: AdaptiveExecutionLineageSummary;
+  nodes: AdaptiveExecutionLineageNode[];
+  edges: AdaptiveExecutionLineageEdge[];
+  events: AdaptiveExecutionLineageEvent[];
+}
+
 export interface OpsBootstrapTaskPage {
   skip: number;
   limit: number;
