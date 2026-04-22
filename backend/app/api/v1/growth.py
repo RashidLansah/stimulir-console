@@ -10831,7 +10831,7 @@ async def toggle_auto_execute(
 # =============================================================================
 
 CODE_MODEL_OPTIONS = {
-    "minimax-m2.5-fast": {
+    "MiniMaxAI/MiniMax-M2.5": {
         "id": "MiniMaxAI/MiniMax-M2.5",
         "name": "MiniMax M2.5",
         "description": "Default",

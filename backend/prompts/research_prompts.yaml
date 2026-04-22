@@ -1,5 +1,5 @@
 # Research Prompts - Browser-use research task prompts
-# Optimized for fast, tool-capable models (default: Kimi-K2.5) - concise, directive, minimal deliberation.
+# Optimized for fast, tool-capable models (default: MiniMax M2.5) - concise, directive, minimal deliberation.
 # Variables use {{variable_name}} syntax and are escaped before injection.
 
 - key: gmail_invoice_search

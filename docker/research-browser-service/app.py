@@ -96,11 +96,10 @@ class Config:
 
     # Model (HybrIE OpenAI-compatible)
     # Prefer DEFAULT_AGENT_MODEL for consistency with other services; keep LLM_MODEL for override.
-    _raw_model = os.getenv("LLM_MODEL") or os.getenv("DEFAULT_AGENT_MODEL") or "moonshotai/Kimi-K2.5"
+    _raw_model = os.getenv("LLM_MODEL") or os.getenv("DEFAULT_AGENT_MODEL") or "MiniMaxAI/MiniMax-M2.5"
     _model_aliases = {
         "kimi-k2.5": "moonshotai/Kimi-K2.5",
         "kimi-k2": "moonshotai/Kimi-K2.5",
-        "minimax-m2.5-fast": "MiniMaxAI/MiniMax-M2.5",
         "minimax-m2.1": "MiniMaxAI/MiniMax-M2.1",
         "glm-4.7": "THUDM/GLM-4.7",
     }
@@ -149,7 +148,7 @@ class ExecuteRequest(BaseModel):
     record_session: bool = Field(True, description="Whether to record the session")
     include_branding: bool = Field(False, description="Include browser-use branding")
     platform: Optional[str] = Field(None, description="Platform context (e.g., 'linkedin', 'gmail')")
-    model: Optional[str] = Field(None, description="Model key: minimax-m2.1 (default), kimi-k2, glm-4.7")
+    model: Optional[str] = Field(None, description="Model key: MiniMaxAI/MiniMax-M2.5 (default), kimi-k2, glm-4.7")
 
 
 class ExecuteResponse(BaseModel):

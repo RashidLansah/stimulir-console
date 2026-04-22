@@ -643,7 +643,7 @@ class Settings(BaseSettings):
     # Unified Agent Container Configuration
     # ============================================
     # Default model for agent tasks (browser + code modes)
-    DEFAULT_AGENT_MODEL: str = "minimax-m2.5-fast"
+    DEFAULT_AGENT_MODEL: str = "MiniMaxAI/MiniMax-M2.5"
     # All models accessed via HybrIE
     AGENT_MODEL_BASE_URL: str = "http://localhost:9090"
 

@@ -151,7 +151,7 @@ locals {
     TRUELAYER_CONSENT_REMINDER_ENABLED            = var.enable_truelayer_consent_reminder ? "true" : "false"
     ENGINEERING_OPS_ENABLED                       = "true"
     CODE_RUNTIME_DEFAULT_AGENT                    = "opencode"
-    CODE_RUNTIME_DEFAULT_MODEL                    = "hybrie-token-factory/moonshotai/Kimi-K2.5"
+    CODE_RUNTIME_DEFAULT_MODEL                    = "hybrie-token-factory/MiniMaxAI/MiniMax-M2.5"
     CODE_RUNTIME_DEFAULT_PERMISSION_MODE          = "bypass"
     CODE_RUNTIME_DEFAULT_AGENT_MODE               = "build"
     CODE_RUNTIME_TIMEOUT_SECONDS                  = "90"
@@ -286,7 +286,7 @@ locals {
       desired_count = var.code_runtime_desired_count
       environment = merge(local.runtime_env_base, {
         APP_ROLE                           = "api"
-        CODING_RUNTIME_MODEL               = "moonshotai/Kimi-K2.5"
+        CODING_RUNTIME_MODEL               = "MiniMaxAI/MiniMax-M2.5"
         OPENAI_BASE_URL                    = "${local.hybrie_internal_url}/v1"
         STIMULIR_BACKEND_INTERNAL_BASE_URL = local.api_internal_url
       })
@@ -324,9 +324,9 @@ locals {
               WORKER_POOL_MAX                        = "10"
               WORKER_IDLE_TIMEOUT                    = "300"
               VNC_ENABLED                            = "false"
-              DEFAULT_AGENT_MODEL                    = "minimax-m2.1"
-              BOOKKEEPER_AGENT_1_MODEL               = "zai-org/GLM-5"
-              BOOKKEEPER_AGENT_2_MODEL               = "zai-org/GLM-5"
+              DEFAULT_AGENT_MODEL                    = "MiniMaxAI/MiniMax-M2.5"
+              BOOKKEEPER_AGENT_1_MODEL               = "MiniMaxAI/MiniMax-M2.5"
+              BOOKKEEPER_AGENT_2_MODEL               = "MiniMaxAI/MiniMax-M2.5"
               RUST_LOG                               = "info"
               AGENT_PING_SQLITE_PATH                 = "/tmp/agent-ping.sqlite"
               AGENT_PING_DATABASE_URL                = "sqlite:///tmp/agent-ping.sqlite"

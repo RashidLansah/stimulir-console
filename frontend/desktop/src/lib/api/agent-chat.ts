@@ -1063,7 +1063,7 @@ export interface CodeExecuteRequest {
   language?: string; // python, javascript, shell
   show_in_terminal?: boolean;
   timeout?: number;
-  model?: string; // minimax-m2.5-fast, minimax-m2.1, kimi-k2.5(alias), kimi-k2(alias), glm-4.7
+  model?: string; // MiniMaxAI/MiniMax-M2.5, minimax-m2.1, kimi-k2.5(alias), kimi-k2(alias), glm-4.7
 }
 
 export interface CodeGenerateRequest {

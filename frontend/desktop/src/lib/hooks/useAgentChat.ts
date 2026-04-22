@@ -1340,7 +1340,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
   const [isCodeExecuting, setIsCodeExecuting] = useState(false);
   const [codeExecutionId, setCodeExecutionId] = useState<string | null>(null);
   const [lastGeneratedCode, setLastGeneratedCode] = useState<string | null>(null);
-  const [selectedModel, setSelectedModel] = useState<string>('minimax-m2.5-fast');
+  const [selectedModel, setSelectedModel] = useState<string>('MiniMaxAI/MiniMax-M2.5');
 
   useEffect(() => {
     if (!sessionRef.current) return;

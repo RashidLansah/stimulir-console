@@ -19,10 +19,9 @@ except Exception:  # pragma: no cover - optional in newer versions
 logger = logging.getLogger(__name__)
 
 MODEL_ALIASES: Dict[str, str] = {
-    "minimax-m2.5-fast": "MiniMaxAI/MiniMax-M2.5",
     "minimax-m2.1": "MiniMaxAI/MiniMax-M2.1",
     "minimaxai/minimax-m2.1": "MiniMaxAI/MiniMax-M2.1",
-    # Kimi (HybrIE). Prefer K2.5 as the default; keep older aliases for compatibility.
+    # Kimi (HybrIE). Keep older aliases for compatibility, but do not use them as defaults.
     "kimi-k2.5": "moonshotai/Kimi-K2.5",
     "kimi-k2": "moonshotai/Kimi-K2.5",
     "moonshotai/kimi-k2.5": "moonshotai/Kimi-K2.5",
@@ -32,7 +31,7 @@ MODEL_ALIASES: Dict[str, str] = {
     "thudm/glm-4.7": "THUDM/GLM-4.7",
 }
 
-DEFAULT_FALLBACK_MODEL = "MiniMaxAI/MiniMax-M2.1"
+DEFAULT_FALLBACK_MODEL = "MiniMaxAI/MiniMax-M2.5"
 BOOKKEEPER_AGENT_1 = "bookkeeper-agent-1"
 BOOKKEEPER_AGENT_2 = "bookkeeper-agent-2"
 
@@ -55,11 +54,10 @@ class WorkerRuntimeConfig:
         self.llm_timeout_seconds = float(os.getenv("LLM_TIMEOUT_SECONDS", "180"))
         self.fallback_llm_model = self._resolve_model(os.getenv("FALLBACK_LLM_MODEL", DEFAULT_FALLBACK_MODEL))
 
-        # Keep backward-compat defaults, but normalize alias to a HybrIE-valid model id.
         requested_model = (
             os.getenv("LLM_MODEL")
             or os.getenv("DEFAULT_AGENT_MODEL")
-            or "moonshotai/Kimi-K2.5"
+            or "MiniMaxAI/MiniMax-M2.5"
         )
         self.llm_model = self._resolve_model(requested_model)
         self.bookkeeper_agent_1_model = self._resolve_model(
@@ -127,7 +125,7 @@ class WorkerRuntimeConfig:
     def _resolve_model(self, value: str) -> str:
         key = (value or "").strip()
         if not key:
-            return "moonshotai/Kimi-K2.5"
+            return "MiniMaxAI/MiniMax-M2.5"
         return MODEL_ALIASES.get(key.lower(), key)
 
     def resolve_model(self, override: Optional[str], *, agent_name: Optional[str] = None) -> str:

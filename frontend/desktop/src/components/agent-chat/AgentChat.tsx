@@ -107,7 +107,7 @@ const MODE_CONFIG = {
 
 // Model configuration for HybrIE AI models
 const MODEL_CONFIG = {
-  'minimax-m2.5-fast': {
+  'MiniMaxAI/MiniMax-M2.5': {
     label: 'MiniMax M2.5',
     description: 'Default',
     color: 'blue',
