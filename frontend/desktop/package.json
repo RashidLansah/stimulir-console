@@ -36,6 +36,13 @@
         "filter": [
           "**/*"
         ]
+      },
+      {
+        "from": "electron/hybrie-runtime",
+        "to": "hybrie-runtime",
+        "filter": [
+          "**/*"
+        ]
       }
     ],
     "mac": {

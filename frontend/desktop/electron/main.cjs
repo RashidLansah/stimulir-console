@@ -311,6 +311,35 @@ function getHybrieHfBucket() {
   return String(process.env.HYBRIE_HF_BUCKET || 'tosi-n/hybrie-mount').trim();
 }
 
+function buildDesktopRuntimePath() {
+  const entries = [
+    path.join(os.homedir(), '.local', 'bin'),
+    path.join(os.homedir(), '.cargo', 'bin'),
+    '/opt/homebrew/bin',
+    '/usr/local/bin',
+    '/usr/bin',
+    '/bin',
+    '/usr/sbin',
+    '/sbin',
+    process.env.PATH || '',
+  ]
+    .flatMap((entry) => String(entry || '').split(path.delimiter))
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+
+  return Array.from(new Set(entries)).join(path.delimiter);
+}
+
+function buildHybrieProcessEnv(extra = {}) {
+  return {
+    ...process.env,
+    PATH: buildDesktopRuntimePath(),
+    HYBRIE_HF_TOKEN_FILE:
+      process.env.HYBRIE_HF_TOKEN_FILE || path.join(getHybrieRuntimeRoot(), 'hf-token'),
+    ...extra,
+  };
+}
+
 function getHybrieModelsCacheDir() {
   return path.join(getHybrieMountRoot(), 'models', 'public');
 }
@@ -379,17 +408,43 @@ function resolveHybrieWorkspaceRoot() {
   }) || null;
 }
 
+function findExistingFile(candidates) {
+  for (const candidate of candidates) {
+    try {
+      if (Boolean(candidate) && fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+        return candidate;
+      }
+    } catch (_error) {
+      // Ignore unreadable candidates and keep searching.
+    }
+  }
+  return null;
+}
+
+function resolveHybrieRuntimeResourcePath(resourceName, options = {}) {
+  const candidates = [];
+  const configuredRuntimeDir = String(process.env.STIMULIR_HYBRIE_RUNTIME_RESOURCE_DIR || '').trim();
+  if (configuredRuntimeDir) {
+    candidates.push(path.join(configuredRuntimeDir, resourceName));
+  }
+
+  if (process.resourcesPath) {
+    candidates.push(path.join(process.resourcesPath, 'hybrie-runtime', resourceName));
+  }
+  candidates.push(path.join(app.getAppPath(), 'electron', 'hybrie-runtime', resourceName));
+
+  if (options.includeWorkspaceScripts) {
+    const workspaceRoot = resolveHybrieWorkspaceRoot();
+    if (workspaceRoot) {
+      candidates.push(path.join(workspaceRoot, 'scripts', resourceName));
+    }
+  }
+
+  return findExistingFile(candidates);
+}
+
 function resolveHybrieScriptPath(scriptName) {
-  const workspaceRoot = resolveHybrieWorkspaceRoot();
-  if (!workspaceRoot) {
-    return null;
-  }
-  const candidate = path.join(workspaceRoot, 'scripts', scriptName);
-  try {
-    return fs.existsSync(candidate) ? candidate : null;
-  } catch (_error) {
-    return null;
-  }
+  return resolveHybrieRuntimeResourcePath(scriptName, { includeWorkspaceScripts: true });
 }
 
 function getDefaultLocalWorkspacePath() {
@@ -1624,17 +1679,12 @@ function resolveHybrieInstallerPath() {
     candidates.push(configured);
   }
 
-  const packagedCandidate = path.join(process.resourcesPath, 'hybrie-runtime', 'install.sh');
-  const devCandidate = path.join(app.getAppPath(), 'electron', 'hybrie-runtime', 'install.sh');
-  candidates.push(packagedCandidate, devCandidate);
+  const bundledInstaller = resolveHybrieRuntimeResourcePath('install.sh');
+  if (bundledInstaller) {
+    candidates.push(bundledInstaller);
+  }
 
-  return candidates.find((candidate) => {
-    try {
-      return Boolean(candidate) && fs.existsSync(candidate);
-    } catch (_error) {
-      return false;
-    }
-  }) || null;
+  return findExistingFile(candidates);
 }
 
 async function readHybrieRuntimeState() {
@@ -2053,11 +2103,10 @@ async function ensureHybrieMountReady() {
 
     await runBashScript(scriptPath, [], {
       timeout: 120_000,
-      env: {
-        ...process.env,
+      env: buildHybrieProcessEnv({
         HYBRIE_MOUNT_ROOT: mountRoot,
         HYBRIE_HF_BUCKET: getHybrieHfBucket(),
-      },
+      }),
     });
 
     if (!(await isMountActive(mountRoot))) {
@@ -2425,10 +2474,9 @@ async function runHybrieInstaller(installerPath) {
     const child = spawn(installerPath, [getHybrieRuntimeRoot()], {
       stdio: ['ignore', 'pipe', 'pipe'],
       shell: process.platform === 'win32',
-      env: {
-        ...process.env,
+      env: buildHybrieProcessEnv({
         STIMULIR_HYBRIE_RUNTIME_ROOT: getHybrieRuntimeRoot(),
-      },
+      }),
     });
 
     let stderr = '';
@@ -2744,13 +2792,12 @@ async function startHybrieServer(options = {}) {
     '--grpc-enabled',
   ], {
     cwd: getHybrieRuntimeRoot(),
-    env: {
-      ...process.env,
+    env: buildHybrieProcessEnv({
       HYBRIE_LOG: process.env.HYBRIE_LOG || 'info',
       HYBRIE_REQUIRE_BUCKET_MOUNT: '1',
       HYBRIE_MOUNT_ROOT: getHybrieMountRoot(),
       HYBRIE_HF_BUCKET: getHybrieHfBucket(),
-    },
+    }),
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 
