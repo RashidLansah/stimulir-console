@@ -888,28 +888,28 @@ export function AdaptiveExecutionLineageCard({
                     </button>
                   );
                 })}
-
-                <div className="absolute bottom-0 right-0 inline-flex items-center gap-3 rounded-md border border-border bg-background/95 px-3 py-1.5 font-mono text-[10px] uppercase tracking-[0.14em] text-muted-foreground">
-                  <span>legend:</span>
-                  {[
-                    ['Adaptation', 'bg-primary'],
-                    ['Adapter pack', 'bg-sky-500'],
-                    ['Adapter', 'bg-orange-500'],
-                    ['Policy', 'bg-amber-500'],
-                    ['Runtime', 'bg-emerald-500'],
-                  ].map(([label, dotClass]) => (
-                    <span key={label} className="inline-flex items-center gap-1.5">
-                      <span className={cn('h-2 w-2 rounded-full', dotClass)} />
-                      <span>{label.toLowerCase()}</span>
-                    </span>
-                  ))}
-                </div>
               </div>
             </div>
           </div>
 
+          <div className="pointer-events-none absolute bottom-3 right-3 z-20 flex max-w-[calc(100%-1.5rem)] flex-wrap items-center justify-end gap-x-3 gap-y-1 rounded-md border border-border bg-background/95 px-3 py-1.5 font-mono text-[10px] uppercase tracking-[0.14em] text-muted-foreground shadow-sm backdrop-blur-sm">
+            <span>legend:</span>
+            {[
+              ['Adaptation', 'bg-primary'],
+              ['Adapter pack', 'bg-sky-500'],
+              ['Adapter', 'bg-orange-500'],
+              ['Policy', 'bg-amber-500'],
+              ['Runtime', 'bg-emerald-500'],
+            ].map(([label, dotClass]) => (
+              <span key={label} className="inline-flex items-center gap-1.5">
+                <span className={cn('h-2 w-2 rounded-full', dotClass)} />
+                <span>{label.toLowerCase()}</span>
+              </span>
+            ))}
+          </div>
+
           {selectedNode ? (
-            <div className="pointer-events-none absolute inset-y-0 right-0 z-10 flex w-full justify-end p-3 sm:p-4">
+            <div className="pointer-events-none absolute inset-y-0 right-0 z-30 flex w-full justify-end p-3 sm:p-4">
               <div className="pointer-events-auto flex max-h-full w-full max-w-[320px] min-h-0 flex-col overflow-hidden rounded-2xl border border-border bg-background/98 shadow-[0_24px_80px_hsl(var(--foreground)/0.18)] backdrop-blur-sm sm:max-w-[340px]">
                 <div className="sticky top-0 z-10 border-b border-border/70 bg-background/98 px-4 py-3">
                   <div className="flex items-start justify-between gap-3">

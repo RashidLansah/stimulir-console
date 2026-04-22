@@ -21,14 +21,14 @@ command_exists() {
 
 load_hf_token_from_file() {
   local file="$1"
-  [[ -f "${file}" ]] || return
+  [[ -f "${file}" ]] || return 0
 
   local line=""
   line="$(grep -E '^(HF_TOKEN|HUGGING_FACE_HUB_TOKEN)=' "${file}" | tail -n1 || true)"
   if [[ -n "${line}" ]]; then
     export HF_TOKEN="${line#*=}"
     log "Loaded HF token from ${file}"
-    return
+    return 0
   fi
 
   line="$(head -n1 "${file}" | tr -d '\r\n' || true)"
@@ -36,6 +36,8 @@ load_hf_token_from_file() {
     export HF_TOKEN="${line}"
     log "Loaded HF token from ${file}"
   fi
+
+  return 0
 }
 
 load_hf_token_from_known_env() {

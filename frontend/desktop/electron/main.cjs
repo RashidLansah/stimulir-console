@@ -1743,8 +1743,40 @@ async function writeHybrieRuntimeLastError(error, fallbackMessage = 'HybrIE runt
   const state = await readHybrieRuntimeState();
   return await writeHybrieRuntimeState({
     ...state,
-    lastError: error instanceof Error ? error.message : fallbackMessage,
+    lastError: formatRuntimeError(error, fallbackMessage),
   });
+}
+
+function redactRuntimeErrorText(value) {
+  return String(value || '')
+    .replace(/hf_[A-Za-z0-9_-]+/g, '[HF_TOKEN_REDACTED]')
+    .replace(/gh[pousr]_[A-Za-z0-9_]+/g, '[GITHUB_TOKEN_REDACTED]')
+    .replace(/(Authorization:\s*Bearer\s+)[^\s]+/gi, '$1[REDACTED]');
+}
+
+function compactRuntimeErrorText(value) {
+  const normalized = redactRuntimeErrorText(value)
+    .split('\n')
+    .map((line) => line.trimEnd())
+    .filter(Boolean)
+    .join('\n')
+    .trim();
+  if (normalized.length <= 2000) {
+    return normalized;
+  }
+  return `...${normalized.slice(-2000)}`;
+}
+
+function formatRuntimeError(error, fallbackMessage = 'Runtime failed') {
+  const message = error instanceof Error ? error.message : fallbackMessage;
+  const details = [
+    error && typeof error.stderr === 'string' ? error.stderr : '',
+    error && typeof error.stdout === 'string' ? error.stdout : '',
+  ]
+    .map((part) => compactRuntimeErrorText(part))
+    .filter(Boolean);
+
+  return compactRuntimeErrorText([message, ...details].join('\n'));
 }
 
 function readHybrieManifestVersion() {
@@ -2699,6 +2731,56 @@ async function stopHybriePortListeners(options = {}) {
   return stoppedAny;
 }
 
+async function stopOrphanedHybrieServerProcesses() {
+  const binaryPath = getHybrieBinaryPath();
+  let stdout = '';
+  try {
+    const result = await runExecFile('ps', ['ax', '-o', 'pid=', '-o', 'stat=', '-o', 'command='], { timeout: 5_000 });
+    stdout = result.stdout;
+  } catch (_error) {
+    return false;
+  }
+
+  const pids = [];
+  for (const rawLine of stdout.split('\n')) {
+    const match = rawLine.match(/^\s*(\d+)\s+(\S+)\s+(.+)$/);
+    if (!match) continue;
+    const pid = Number(match[1]);
+    const command = match[3] || '';
+    if (!Number.isFinite(pid) || pid <= 0) continue;
+    if (pid === hybrieServerProcess?.pid && !hybrieServerProcess.killed) continue;
+    if (!command.includes(binaryPath)) continue;
+    pids.push(pid);
+  }
+
+  let stoppedAny = false;
+  for (const pid of pids) {
+    try {
+      process.kill(pid, 'SIGTERM');
+      stoppedAny = true;
+    } catch (error) {
+      if (error?.code !== 'ESRCH') {
+        continue;
+      }
+    }
+  }
+
+  for (const pid of pids) {
+    const exited = await waitForProcessExit(pid, 2_000);
+    if (!exited) {
+      try {
+        process.kill(pid, 'SIGKILL');
+        stoppedAny = true;
+      } catch (_error) {
+        // Best-effort cleanup only.
+      }
+      await waitForProcessExit(pid, 500);
+    }
+  }
+
+  return stoppedAny;
+}
+
 async function stopLikelyHybrieListenersOnPort(port) {
   const listeners = await listTcpPortListeners(port);
   let stoppedAny = false;
@@ -2764,6 +2846,7 @@ async function startHybrieServer(options = {}) {
   }
 
   await stopLegacyHybrieListeners();
+  await stopOrphanedHybrieServerProcesses();
 
   const listeners = await listHybriePortListeners();
   if (listeners.length > 0) {
@@ -2837,7 +2920,8 @@ async function stopHybrieServer(options = {}) {
     }
   }
   const stoppedListeners = await stopHybriePortListeners({ ignoreForeignListeners });
-  return stopped || stoppedListeners;
+  const stoppedOrphans = await stopOrphanedHybrieServerProcesses();
+  return stopped || stoppedListeners || stoppedOrphans;
 }
 
 async function registerHybrieDevice() {
