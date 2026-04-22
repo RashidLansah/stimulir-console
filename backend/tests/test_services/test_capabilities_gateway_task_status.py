@@ -1180,9 +1180,9 @@ async def test_handle_create_google_calendar_event_normalizes_attendee_draft_val
         request=SimpleNamespace(headers={}),
         args={
             "title": "Weekly sync",
-            "start": "2026-04-14T09:00:00+01:00",
-            "end": "2026-04-14T09:30:00+01:00",
-            "timezone": "Europe/London",
+            "start": "2026-04-14T09:00+01:00",
+            "end": "2026-04-14 09:30+01:00",
+            "timezone": "europe/london",
             "description": "Agenda here",
             "location": "Meet",
             "attendees": "alex@example.com, sam@example.com\nalex@example.com",
@@ -1192,6 +1192,9 @@ async def test_handle_create_google_calendar_event_normalizes_attendee_draft_val
     )
 
     assert captured["title"] == "Weekly sync"
+    assert captured["start"] == "2026-04-14T09:00:00+01:00"
+    assert captured["end"] == "2026-04-14T09:30:00+01:00"
+    assert captured["timezone_name"] == "Europe/London"
     assert captured["attendees"] == ["alex@example.com", "sam@example.com"]
     assert result["success"] is True
     assert result["data"]["event"]["id"] == "evt_123"

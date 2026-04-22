@@ -100,6 +100,7 @@ class Config:
     _model_aliases = {
         "kimi-k2.5": "moonshotai/Kimi-K2.5",
         "kimi-k2": "moonshotai/Kimi-K2.5",
+        "minimax-m2.5-fast": "MiniMaxAI/MiniMax-M2.5",
         "minimax-m2.1": "MiniMaxAI/MiniMax-M2.1",
         "glm-4.7": "THUDM/GLM-4.7",
     }

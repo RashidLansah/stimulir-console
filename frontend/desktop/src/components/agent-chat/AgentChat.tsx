@@ -108,7 +108,7 @@ const MODE_CONFIG = {
 // Model configuration for HybrIE AI models
 const MODEL_CONFIG = {
   'minimax-m2.5-fast': {
-    label: 'MiniMax M2.5 Fast',
+    label: 'MiniMax M2.5',
     description: 'Default',
     color: 'blue',
     hidden: false,
@@ -120,13 +120,13 @@ const MODEL_CONFIG = {
     hidden: false,
   },
   'kimi-k2.5': {
-    label: 'MiniMax M2.5 Fast',
+    label: 'MiniMax M2.5',
     description: 'Legacy alias',
     color: 'blue',
     hidden: true,
   },
   'kimi-k2': {
-    label: 'MiniMax M2.5 Fast',
+    label: 'MiniMax M2.5',
     description: 'Legacy alias',
     color: 'blue',
     hidden: true,

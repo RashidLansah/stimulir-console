@@ -4,7 +4,7 @@ OpenCode Adapter for Analysis Worker
 Python wrapper for the OpenCode CLI that enables:
 - Running analysis prompts via subprocess
 - Streaming JSON output parsing
-- Model selection (default: HybrIE MiniMax M2.5 Fast via Token Factory)
+- Model selection (default: HybrIE MiniMax M2.5 via Token Factory)
 - Session management for multi-turn conversations
 - Dynamic config generation for HybrIE provider
 - Configurable execution modes (subprocess/docker) for cloud vs desktop
@@ -16,7 +16,7 @@ Execution Modes:
 
 Usage:
     # Cloud backend (default)
-    adapter = OpenCodeAdapter(model="hybrie-token-factory/MiniMaxAI/MiniMax-M2.5-fast")
+    adapter = OpenCodeAdapter(model="hybrie-token-factory/MiniMaxAI/MiniMax-M2.5")
     result = await adapter.run("Analyze this signal: ...")
 
     # With Docker isolation
@@ -111,7 +111,7 @@ class OpenCodeAdapter:
 
     def __init__(
         self,
-        model: str = None,  # Default to HybrIE MiniMax M2.5 Fast
+        model: str = None,  # Default to HybrIE MiniMax M2.5
         timeout: float = 120.0,
         working_dir: Optional[str] = None,
         use_hybrie: bool = True,
@@ -122,7 +122,7 @@ class OpenCodeAdapter:
         Initialize OpenCode adapter.
 
         Args:
-            model: Model to use in provider/model format. If None, uses HybrIE MiniMax M2.5 Fast.
+            model: Model to use in provider/model format. If None, uses HybrIE MiniMax M2.5.
             timeout: Timeout in seconds for command execution
             working_dir: Working directory for opencode (defaults to temp dir)
             use_hybrie: If True and model is None, use the default HybrIE text model

@@ -34,8 +34,8 @@ HYBRIE_API_URL = settings.HYBRIE_API_URL.rstrip("/")
 
 # Available HybrIE models (via Token Factory)
 HYBRIE_MODELS = {
-    "MiniMaxAI/MiniMax-M2.5-fast": {
-        "name": "MiniMax M2.5 Fast",
+    "MiniMaxAI/MiniMax-M2.5": {
+        "name": "MiniMax M2.5",
         "limit": {
             "context": 131072,
             "output": 8192,
@@ -58,7 +58,7 @@ HYBRIE_MODELS = {
 }
 
 # Default model for analysis
-DEFAULT_HYBRIE_MODEL = "MiniMaxAI/MiniMax-M2.5-fast"
+DEFAULT_HYBRIE_MODEL = "MiniMaxAI/MiniMax-M2.5"
 
 
 def get_config_dir() -> Path:

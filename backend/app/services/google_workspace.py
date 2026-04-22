@@ -7,10 +7,12 @@ import os
 import re
 from datetime import datetime, timezone
 from email.message import EmailMessage
+from functools import lru_cache
 from html import escape as html_escape
-from typing import Any, Optional
+from typing import Any, Mapping, Optional
 from urllib.parse import urlencode
 from uuid import UUID
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 from sqlalchemy import select
@@ -76,6 +78,86 @@ class GoogleWorkspaceError(Exception):
         super().__init__(message)
         self.message = message
         self.status_code = status_code
+
+
+@lru_cache(maxsize=1)
+def _iana_timezone_lookup() -> dict[str, str]:
+    from zoneinfo import available_timezones
+
+    return {name.lower(): name for name in available_timezones()}
+
+
+def _normalize_google_calendar_timezone(timezone_name: str | None) -> str | None:
+    timezone_value = str(timezone_name or "").strip()
+    if not timezone_value:
+        return None
+    canonical = _iana_timezone_lookup().get(timezone_value.lower())
+    if canonical:
+        return canonical
+    try:
+        return ZoneInfo(timezone_value).key
+    except ZoneInfoNotFoundError:
+        raise GoogleWorkspaceError(
+            "Timezone must be a valid IANA timezone, for example Europe/London.",
+            status_code=422,
+        )
+
+
+def _normalize_google_calendar_datetime(
+    value: str,
+    *,
+    field_name: str,
+    timezone_name: str | None,
+) -> str:
+    text = str(value or "").strip()
+    if not text:
+        raise GoogleWorkspaceError(
+            f"{field_name} is required to create a calendar event.",
+            status_code=422,
+        )
+    if "T" not in text and " " not in text:
+        raise GoogleWorkspaceError(
+            f"{field_name} must be an ISO datetime, for example 2026-04-22T17:00:00+01:00.",
+            status_code=422,
+        )
+    parse_text = f"{text[:-1]}+00:00" if text.endswith("Z") else text
+    try:
+        parsed = datetime.fromisoformat(parse_text)
+    except ValueError as exc:
+        raise GoogleWorkspaceError(
+            f"{field_name} must be an ISO datetime, for example 2026-04-22T17:00:00+01:00.",
+            status_code=422,
+        ) from exc
+    if parsed.tzinfo is None and not timezone_name:
+        raise GoogleWorkspaceError(
+            f"{field_name} must include a timezone offset or the event timezone must be set.",
+            status_code=422,
+        )
+    return parsed.isoformat(timespec="seconds")
+
+
+def normalize_google_calendar_event_args(raw_args: Mapping[str, Any] | None) -> dict[str, Any]:
+    args = dict(raw_args or {})
+    timezone_value: str | None = None
+    if args.get("timezone"):
+        try:
+            timezone_value = _normalize_google_calendar_timezone(str(args.get("timezone") or ""))
+        except GoogleWorkspaceError:
+            timezone_value = None
+        if timezone_value:
+            args["timezone"] = timezone_value
+    for field_name in ("start", "end"):
+        if not args.get(field_name):
+            continue
+        try:
+            args[field_name] = _normalize_google_calendar_datetime(
+                str(args[field_name]),
+                field_name=field_name.title(),
+                timezone_name=timezone_value,
+            )
+        except GoogleWorkspaceError:
+            pass
+    return args
 
 
 def google_oauth_client_id() -> str:
@@ -709,16 +791,27 @@ async def create_google_calendar_event(
         business_profile_id=business_profile_id,
         owner_user_id=owner_user_id,
     )
+    timezone_value = _normalize_google_calendar_timezone(timezone_name)
+    start_value = _normalize_google_calendar_datetime(
+        start,
+        field_name="Start",
+        timezone_name=timezone_value,
+    )
+    end_value = _normalize_google_calendar_datetime(
+        end,
+        field_name="End",
+        timezone_name=timezone_value,
+    )
+
     payload: dict[str, Any] = {
         "summary": str(title or "").strip(),
         "start": {
-            "dateTime": str(start or "").strip(),
+            "dateTime": start_value,
         },
         "end": {
-            "dateTime": str(end or "").strip(),
+            "dateTime": end_value,
         },
     }
-    timezone_value = str(timezone_name or "").strip()
     if timezone_value:
         payload["start"]["timeZone"] = timezone_value
         payload["end"]["timeZone"] = timezone_value

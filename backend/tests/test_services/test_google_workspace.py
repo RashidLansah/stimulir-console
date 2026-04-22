@@ -1,5 +1,6 @@
 import json
 from types import SimpleNamespace
+from uuid import uuid4
 
 from app.services import google_workspace
 
@@ -208,6 +209,41 @@ async def test_backfill_google_workspace_oauth_metadata_replaces_config_object(m
 
     assert updated.config is not original_config
     assert updated.config["oauth"]["connected_email"] == "hello@example.com"
+
+
+async def test_create_google_calendar_event_normalizes_datetime_and_timezone(monkeypatch):
+    captured: dict[str, object] = {}
+
+    async def fake_access_token(*args, **kwargs):
+        return "access-token", SimpleNamespace()
+
+    async def fake_google_api_request(method, url, *, access_token, params=None, json_body=None):
+        captured["method"] = method
+        captured["url"] = url
+        captured["access_token"] = access_token
+        captured["params"] = params
+        captured["json_body"] = json_body
+        return {"id": "evt_123", "htmlLink": "https://calendar.google.com/event?eid=evt_123"}
+
+    monkeypatch.setattr(google_workspace, "ensure_google_workspace_access_token", fake_access_token)
+    monkeypatch.setattr(google_workspace, "_google_api_request", fake_google_api_request)
+
+    result = await google_workspace.create_google_calendar_event(
+        None,
+        business_profile_id=uuid4(),
+        owner_user_id=uuid4(),
+        title="Meeting",
+        start="2026-04-22T17:00+01:00",
+        end="2026-04-22 17:30+01:00",
+        timezone_name="europe/london",
+        attendees=["lansah@stimulir.com", "support@stimulir.com"],
+    )
+
+    payload = captured["json_body"]
+    assert payload["start"] == {"dateTime": "2026-04-22T17:00:00+01:00", "timeZone": "Europe/London"}
+    assert payload["end"] == {"dateTime": "2026-04-22T17:30:00+01:00", "timeZone": "Europe/London"}
+    assert payload["attendees"] == [{"email": "lansah@stimulir.com"}, {"email": "support@stimulir.com"}]
+    assert result["id"] == "evt_123"
 
 
 def test_grid_artifact_to_sheet_payloads_converts_record_grids():

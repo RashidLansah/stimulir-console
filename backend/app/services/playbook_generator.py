@@ -31,7 +31,7 @@ logger = logging.getLogger(__name__)
 
 # HybrIE inference (OpenAI-compatible) configuration
 HYBRIE_API_URL = settings.HYBRIE_API_URL.rstrip("/")
-HYBRIE_PRIMARY_MODEL = "MiniMaxAI/MiniMax-M2.5-fast"
+HYBRIE_PRIMARY_MODEL = "MiniMaxAI/MiniMax-M2.5"
 
 # Trace context type
 GROWTH_PLAYBOOK_CONTEXT = "growth_playbook"

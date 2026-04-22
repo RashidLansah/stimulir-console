@@ -128,8 +128,8 @@ class Settings(BaseSettings):
     # Bookkeeper browser model retry policy:
     # - Use the primary model for early attempts to maximize repeatability.
     # - Switch to the secondary model only on tail retries for model diversity.
-    BOOKKEEPER_RETRY_PRIMARY_MODEL: str = "MiniMaxAI/MiniMax-M2.5-fast"
-    BOOKKEEPER_RETRY_SECONDARY_MODEL: str = "MiniMaxAI/MiniMax-M2.5-fast"
+    BOOKKEEPER_RETRY_PRIMARY_MODEL: str = "MiniMaxAI/MiniMax-M2.5"
+    BOOKKEEPER_RETRY_SECONDARY_MODEL: str = "MiniMaxAI/MiniMax-M2.5"
     BOOKKEEPER_RETRY_SECONDARY_START_ATTEMPT: int = 5
     BOOKKEEPER_PAID_MATCH_V2_ENABLED: bool = True
     BOOKKEEPER_PAID_MATCH_V2_MODEL: str = ""
@@ -598,7 +598,7 @@ class Settings(BaseSettings):
     CODE_RUNTIME_BASE_URL: str = ""
     CODE_RUNTIME_API_KEY: str = ""
     CODE_RUNTIME_DEFAULT_AGENT: str = "opencode"
-    CODE_RUNTIME_DEFAULT_MODEL: str = "hybrie-token-factory/MiniMaxAI/MiniMax-M2.5-fast"
+    CODE_RUNTIME_DEFAULT_MODEL: str = "hybrie-token-factory/MiniMaxAI/MiniMax-M2.5"
     CODE_RUNTIME_DEFAULT_PERMISSION_MODE: str = "bypass"
     CODE_RUNTIME_USE_REST_API: bool = True  # REST API is the default for code-runtime.
     CODE_RUNTIME_DEFAULT_AGENT_MODE: str = "build"

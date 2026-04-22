@@ -26,7 +26,7 @@ logger = logging.getLogger(__name__)
 
 # HybrIE-compatible OpenAI-style endpoint
 HYBRIE_API_URL = settings.HYBRIE_API_URL.rstrip("/")
-HYBRIE_MODEL = "MiniMaxAI/MiniMax-M2.5-fast"
+HYBRIE_MODEL = "MiniMaxAI/MiniMax-M2.5"
 
 # Limits based on intuition
 MAX_STEPS_DEFAULT = 30  # Reasonable for most Xero tasks

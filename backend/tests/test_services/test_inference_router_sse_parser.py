@@ -142,7 +142,7 @@ async def test_post_chat_completion_retries_transient_unexpected_eof(monkeypatch
                 200,
                 payload={
                     "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
-                    "model": "MiniMaxAI/MiniMax-M2.5-fast",
+                    "model": "MiniMaxAI/MiniMax-M2.5",
                     "usage": {"total_tokens": 3},
                 },
             )
@@ -153,7 +153,7 @@ async def test_post_chat_completion_retries_transient_unexpected_eof(monkeypatch
     ok, payload, error = await provider._post_chat_completion(
         base_urls=["http://hybrie.test/v1"],
         api_key="test",
-        model="MiniMaxAI/MiniMax-M2.5-fast",
+        model="MiniMaxAI/MiniMax-M2.5",
         messages=[{"role": "user", "content": "Reply with ok"}],
     )
 
@@ -175,7 +175,7 @@ async def test_post_chat_completion_falls_back_to_second_base_url_on_connect_err
         def json(self):
             return {
                 "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
-                "model": "MiniMaxAI/MiniMax-M2.5-fast",
+                "model": "MiniMaxAI/MiniMax-M2.5",
                 "usage": {"total_tokens": 3},
             }
 
@@ -201,7 +201,7 @@ async def test_post_chat_completion_falls_back_to_second_base_url_on_connect_err
     ok, payload, error = await provider._post_chat_completion(
         base_urls=["http://primary.test/v1", "http://fallback.test/v1"],
         api_key="test",
-        model="MiniMaxAI/MiniMax-M2.5-fast",
+        model="MiniMaxAI/MiniMax-M2.5",
         messages=[{"role": "user", "content": "Reply with ok"}],
     )
 

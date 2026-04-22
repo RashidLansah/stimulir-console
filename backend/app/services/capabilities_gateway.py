@@ -49,6 +49,7 @@ from app.services.google_workspace import (
     google_missing_scopes,
     google_workspace_status_payload,
     list_google_calendar_events,
+    normalize_google_calendar_event_args,
     publish_document_artifact_to_google_doc,
     publish_grid_artifact_to_google_sheet,
     search_google_emails,
@@ -5398,9 +5399,10 @@ async def _handle_create_google_calendar_event(
         raise CapabilityExecutionError("Invalid authenticated user id", status_code=401) from exc
 
     try:
-        title = str(args.get("title") or "").strip()
-        start = str(args.get("start") or "").strip()
-        end = str(args.get("end") or "").strip()
+        calendar_args = normalize_google_calendar_event_args(args)
+        title = str(calendar_args.get("title") or "").strip()
+        start = str(calendar_args.get("start") or "").strip()
+        end = str(calendar_args.get("end") or "").strip()
         if not title or not start or not end:
             raise CapabilityExecutionError("Title, start, and end are required to create a calendar event.", status_code=400)
         connect_result = await _ensure_google_workspace_calendar_ready_or_connect(
@@ -5421,10 +5423,10 @@ async def _handle_create_google_calendar_event(
             title=title,
             start=start,
             end=end,
-            timezone_name=str(args.get("timezone") or "").strip() or None,
-            description=str(args.get("description") or "").strip() or None,
-            location=str(args.get("location") or "").strip() or None,
-            attendees=_normalize_google_calendar_attendees(args.get("attendees")),
+            timezone_name=str(calendar_args.get("timezone") or "").strip() or None,
+            description=str(calendar_args.get("description") or "").strip() or None,
+            location=str(calendar_args.get("location") or "").strip() or None,
+            attendees=_normalize_google_calendar_attendees(calendar_args.get("attendees")),
         )
     except GoogleWorkspaceError as exc:
         if (
@@ -8813,6 +8815,8 @@ async def execute_capability(
     definition = get_capability_definition(key)
     normalized_scope = _normalize_scope(scope)
     normalized_args = dict(args or {})
+    if definition.key == "create_google_calendar_event":
+        normalized_args = normalize_google_calendar_event_args(normalized_args)
 
     # Skip invocation record for capabilities with audit_level="none" to avoid
     # DB bloat from high-frequency polling (e.g., get_notification_unread_count).

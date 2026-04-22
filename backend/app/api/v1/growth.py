@@ -10832,8 +10832,8 @@ async def toggle_auto_execute(
 
 CODE_MODEL_OPTIONS = {
     "minimax-m2.5-fast": {
-        "id": "MiniMaxAI/MiniMax-M2.5-fast",
-        "name": "MiniMax M2.5 Fast",
+        "id": "MiniMaxAI/MiniMax-M2.5",
+        "name": "MiniMax M2.5",
         "description": "Default",
     },
     "minimax-m2.1": {
@@ -10847,13 +10847,13 @@ CODE_MODEL_OPTIONS = {
         "description": "Alternative reasoning",
     },
     "kimi-k2.5": {
-        "id": "MiniMaxAI/MiniMax-M2.5-fast",
-        "name": "MiniMax M2.5 Fast",
+        "id": "MiniMaxAI/MiniMax-M2.5",
+        "name": "MiniMax M2.5",
         "description": "Legacy alias for the default model",
     },
     "kimi-k2": {
-        "id": "MiniMaxAI/MiniMax-M2.5-fast",
-        "name": "MiniMax M2.5 Fast",
+        "id": "MiniMaxAI/MiniMax-M2.5",
+        "name": "MiniMax M2.5",
         "description": "Legacy alias for the default model",
     },
 }

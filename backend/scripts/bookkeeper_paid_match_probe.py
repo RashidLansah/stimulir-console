@@ -22,7 +22,7 @@ Examples:
 
   python scripts/bookkeeper_paid_match_probe.py run \\
     --cookies-file /tmp/xero-cookies.json \\
-    --model MiniMaxAI/MiniMax-M2.5-fast
+    --model MiniMaxAI/MiniMax-M2.5
 """
 
 from __future__ import annotations

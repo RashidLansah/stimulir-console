@@ -2130,7 +2130,7 @@ async def _engineering_chat_stream_impl(
         )
         trace = await trace_cm.__aenter__()
         trace.set_model(
-            getattr(settings, "CODE_RUNTIME_DEFAULT_MODEL", "hybrie-token-factory/MiniMaxAI/MiniMax-M2.5-fast"),
+            getattr(settings, "CODE_RUNTIME_DEFAULT_MODEL", "hybrie-token-factory/MiniMaxAI/MiniMax-M2.5"),
             "code-runtime/opencode",
         )
         trace.set_title("EngineeringOps Chat")

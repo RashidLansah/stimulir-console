@@ -19,6 +19,7 @@ except Exception:  # pragma: no cover - optional in newer versions
 logger = logging.getLogger(__name__)
 
 MODEL_ALIASES: Dict[str, str] = {
+    "minimax-m2.5-fast": "MiniMaxAI/MiniMax-M2.5",
     "minimax-m2.1": "MiniMaxAI/MiniMax-M2.1",
     "minimaxai/minimax-m2.1": "MiniMaxAI/MiniMax-M2.1",
     # Kimi (HybrIE). Prefer K2.5 as the default; keep older aliases for compatibility.

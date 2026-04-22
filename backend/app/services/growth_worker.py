@@ -1114,7 +1114,7 @@ async def generate_artifact_content(
         if trace:
             await trace.log_info(f"Calling LLM for {llm_artifact_type}", {
                 "llm_artifact_type": llm_artifact_type,
-                "model": "MiniMaxAI/MiniMax-M2.5-fast",
+                "model": "MiniMaxAI/MiniMax-M2.5",
                 "has_lead_context": lead_context is not None,
             })
 

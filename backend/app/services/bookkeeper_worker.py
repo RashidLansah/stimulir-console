@@ -303,7 +303,7 @@ def _select_bookkeeper_retry_model(
     *,
     phase: str = "execute",
 ) -> str:
-    fallback_primary = "MiniMaxAI/MiniMax-M2.5-fast"
+    fallback_primary = "MiniMaxAI/MiniMax-M2.5"
     primary = (_to_text(getattr(settings, "BOOKKEEPER_RETRY_PRIMARY_MODEL", "")) or fallback_primary).strip()
     secondary = (_to_text(getattr(settings, "BOOKKEEPER_RETRY_SECONDARY_MODEL", "")) or primary).strip()
 

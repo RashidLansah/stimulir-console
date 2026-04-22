@@ -433,7 +433,7 @@ async def test_execute_prefers_takeover_storage_state_over_cookie_fallback(monke
 
     assert out["success"] is True
     assert seen["source"] == "takeover"
-    assert seen["execute_model"] == "MiniMaxAI/MiniMax-M2.5-fast"
+    assert seen["execute_model"] == "MiniMaxAI/MiniMax-M2.5"
     assert isinstance(seen["probe_storage_state"].get("origins"), list)
     assert isinstance(seen["execute_storage_state"].get("origins"), list)
 

@@ -380,7 +380,7 @@ def _extract_model_provider_hint(model_hint: Optional[str]) -> Optional[str]:
     if "/" in model_hint:
         head, _ = model_hint.split("/", 1)
         # Only treat the prefix as a provider if it's a known provider alias.
-        # Many model ids also contain "/" (e.g. "MiniMaxAI/MiniMax-M2.5-fast"),
+        # Many model ids also contain "/" (e.g. "MiniMaxAI/MiniMax-M2.5"),
         # which must NOT be interpreted as "provider/model".
         normalized = _normalize_provider_hint(head.strip())
         if normalized in {"hybrie"}:
@@ -633,7 +633,7 @@ class HybrIEProvider(_OpenAICompatMixin, IInferenceProvider):
     @staticmethod
     def _resolve_default_model() -> str:
         if any(str(os.getenv(key) or "").strip() for key in ("NEBIUS_API_KEY", "HYBRIE_CLOUD_API_KEY")):
-            return "MiniMaxAI/MiniMax-M2.5-fast"
+            return "MiniMaxAI/MiniMax-M2.5"
         configured_base = str(getattr(settings, "ADAPTIVE_EXECUTION_BASE_MODEL_ID", "") or "").strip()
         return configured_base or "Qwen/Qwen3-4B-Instruct-2507"
 

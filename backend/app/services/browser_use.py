@@ -5,7 +5,7 @@ Self-hosted browser-use with storage_state injection for executing browser mode 
 
 Key features:
 - Uses browser-use library for browser automation
-- Uses HybrIE AI Studio with MiniMax M2.5 Fast model (default)
+- Uses HybrIE AI Studio with MiniMax M2.5 model (default)
 - Injects storage_state (cookies + localStorage) from extension
 - Runs headed browser with Xvfb for noVNC live view
 - Disables highlight elements for cleaner UX
@@ -35,7 +35,7 @@ _BROWSER_USE_BRANDING_PATCHED = False
 
 # HybrIE inference endpoint (OpenAI-compatible)
 HYBRIE_API_URL = settings.HYBRIE_API_URL
-HYBRIE_MODEL = "MiniMaxAI/MiniMax-M2.5-fast"
+HYBRIE_MODEL = "MiniMaxAI/MiniMax-M2.5"
 
 # Agent GUI Protocol: System prompt for dynamic input requests
 # The agent can request user input by outputting a special JSON structure
@@ -511,7 +511,7 @@ class BrowserUseService:
         """
         Internal method to execute task with browser-use.
 
-        Uses HybrIE AI Studio with MiniMax M2.5 Fast.
+        Uses HybrIE AI Studio with MiniMax M2.5.
         Supports Agent GUI Protocol for dynamic user input requests.
 
         Args:
