@@ -1193,7 +1193,7 @@ async def test_ensure_workspace_exists_calls_runtime_fs_endpoint(monkeypatch):
 @pytest.mark.asyncio
 async def test_clone_repo_for_session_calls_runtime_git_clone_endpoint(monkeypatch):
     service = CodeRuntimeService()
-    request_json = AsyncMock(return_value={"ok": True})
+    request_json = AsyncMock(return_value={"ok": True, "clonePath": "/workspace/testbp/smart-form"})
     monkeypatch.setattr(service, "_request_json", request_json)
 
     result = await service.clone_repo_for_session(
@@ -1204,7 +1204,7 @@ async def test_clone_repo_for_session_calls_runtime_git_clone_endpoint(monkeypat
         access_token=None,
     )
 
-    assert result == {"ok": True}
+    assert result == {"ok": True, "clonePath": "/workspace/testbp/smart-form"}
     request_json.assert_awaited_once_with(
         method="POST",
         path="/v1/git/clone",
@@ -1243,6 +1243,38 @@ async def test_clone_repo_for_session_rejects_empty_runtime_metadata(monkeypatch
     monkeypatch.setattr(service, "_request_json", request_json)
 
     with pytest.raises(ValueError, match="no workspace metadata"):
+        await service.clone_repo_for_session(
+            "chat-local-repo-session",
+            owner="tosi-n",
+            name="smart-form",
+            clone_path="/workspace/testbp/smart-form",
+            access_token=None,
+        )
+
+
+@pytest.mark.asyncio
+async def test_clone_repo_for_session_rejects_incomplete_runtime_metadata(monkeypatch):
+    service = CodeRuntimeService()
+    request_json = AsyncMock(return_value={"unexpected": True})
+    monkeypatch.setattr(service, "_request_json", request_json)
+
+    with pytest.raises(ValueError, match="incomplete workspace metadata"):
+        await service.clone_repo_for_session(
+            "chat-local-repo-session",
+            owner="tosi-n",
+            name="smart-form",
+            clone_path="/workspace/testbp/smart-form",
+            access_token=None,
+        )
+
+
+@pytest.mark.asyncio
+async def test_clone_repo_for_session_rejects_runtime_clone_failure(monkeypatch):
+    service = CodeRuntimeService()
+    request_json = AsyncMock(return_value={"ok": False, "error": "clone failed"})
+    monkeypatch.setattr(service, "_request_json", request_json)
+
+    with pytest.raises(ValueError, match="reported failure"):
         await service.clone_repo_for_session(
             "chat-local-repo-session",
             owner="tosi-n",

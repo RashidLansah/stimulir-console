@@ -366,6 +366,33 @@ def _to_frontend_session(chat: AgentChat, *, session_key: str) -> FrontendChatSe
     )
 
 
+def _frontend_session_owner_ids(chat: AgentChat) -> set[str]:
+    owners: set[str] = set()
+
+    operation = getattr(chat, "business_operation", None)
+    op_created_by = getattr(operation, "created_by", None)
+    if op_created_by:
+        owners.add(str(op_created_by))
+
+    internal_key = str(chat.communication_session_key or "").strip()
+    if ":" in internal_key:
+        owners.add(internal_key.split(":", 1)[0])
+
+    for message in list(chat.messages or []):
+        payload = message.json_response if isinstance(message.json_response, dict) else {}
+        for key in ("route_owner_user_id", "owner_user_id", "created_by", "createdBy"):
+            value = str(payload.get(key) or "").strip()
+            if value:
+                owners.add(value)
+
+    return owners
+
+
+def _frontend_session_belongs_to_user(chat: AgentChat, user_id: UUID) -> bool:
+    user_value = str(user_id)
+    return user_value in _frontend_session_owner_ids(chat)
+
+
 async def _member_profile_ids(db: AsyncSession, user_id: UUID) -> List[UUID]:
     result = await db.execute(select(ProfileMember.profile_id).where(ProfileMember.user_id == user_id))
     return list(result.scalars().all())
@@ -537,13 +564,15 @@ async def get_frontend_chat_session_by_id(
     if chat is None:
         raise HTTPException(status_code=404, detail="Chat session not found")
 
-    if chat.business_profile_id:
-        user_id = UUID(current_user["id"])
-        is_superadmin = bool(getattr(db_user, "is_superadmin", False))
-        if not is_superadmin:
+    user_id = UUID(current_user["id"])
+    is_superadmin = bool(getattr(db_user, "is_superadmin", False))
+    if not is_superadmin:
+        if chat.business_profile_id:
             memberships = await _member_profile_ids(db, user_id)
             if chat.business_profile_id not in memberships:
                 raise HTTPException(status_code=403, detail="Not a member of this business profile")
+        if not _frontend_session_belongs_to_user(chat, user_id):
+            raise HTTPException(status_code=403, detail="Not allowed to restore this chat session")
 
     return _to_frontend_session(chat, session_key=str(chat.id))
 

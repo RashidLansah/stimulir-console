@@ -1437,8 +1437,13 @@ class CodeRuntimeService:
             allow_empty=False,
             timeout_seconds=float(timeout_seconds),
         )
-        if not isinstance(result, dict):
+        if not isinstance(result, dict) or not result:
             raise ValueError("Code Runtime clone returned no workspace metadata")
+        if result.get("ok") is False:
+            raise ValueError("Code Runtime clone reported failure")
+        expected_keys = {"clonePath", "repoPath", "importedToWorkspaceFs", "importedFileCount"}
+        if not expected_keys.intersection(result):
+            raise ValueError("Code Runtime clone returned incomplete workspace metadata")
         return result
 
     def _hydrate_action_result(self, action: DevActionState) -> None:

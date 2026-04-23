@@ -898,6 +898,12 @@ def _is_engineering_slack_channel_mention(
     route_has_domain: bool,
     mentioned_domain: str | None = None,
 ) -> bool:
+    """Return true when a Slack channel mention should enter EngineeringOps.
+
+    Precedence is deliberate: an explicit non-engineering domain wins, then
+    Engineering-scoped routes or mentions win, then unscoped routes may use
+    repo/code/task wording as an Engineering hint.
+    """
     raw_text = str(text or "")
     if not _is_slack_channel_mention(
         provider=provider,
@@ -1199,6 +1205,9 @@ async def _handle_engineering_slack_mention(
         session_key=session_key,
     )
     coding_intent = infer_engineering_coding_intent(cleaned_text)
+    # Slack app mentions are explicit user handoffs. Runtime bypass skips
+    # per-tool confirmation prompts, while route owner and business-profile
+    # authorization still scope repo selection and persisted session access.
     runtime_context: Dict[str, Any] = {
         "business_profile_id": str(business_profile_id),
         "chat_mode": "workspace",
