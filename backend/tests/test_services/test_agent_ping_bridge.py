@@ -75,6 +75,38 @@ class _FakeTraceLogger:
         return SimpleNamespace(json_response=None)
 
 
+@pytest.mark.parametrize(
+    ("raw_text", "expected"),
+    [
+        ("<@U999> <!channel> fix the failing build", "fix the failing build"),
+        ("<@U999|stimulir> <!here> finance review invoice", "finance review invoice"),
+        (" <!everyone> growth pipeline update ", "growth pipeline update"),
+    ],
+)
+def test_strip_slack_user_mentions_removes_special_broadcast_mentions(raw_text, expected):
+    from app.services import agent_ping_bridge
+
+    assert agent_ping_bridge._strip_slack_user_mentions(raw_text) == expected
+
+
+@pytest.mark.parametrize(
+    ("raw_text", "expected_domain"),
+    [
+        (None, None),
+        ("", None),
+        ("pick up this task in the repo", None),
+        ("finance fix the invoice task", "finance_ops"),
+        ("growth check the current pipeline", "growth_ops"),
+        ("engineering review the PR", "engineering_ops"),
+        ("finance then engineering task", "finance_ops"),
+    ],
+)
+def test_domain_from_message_text_handles_empty_and_explicit_domains(raw_text, expected_domain):
+    from app.services import agent_ping_bridge
+
+    assert agent_ping_bridge._domain_from_message_text(raw_text) == expected_domain
+
+
 @pytest.mark.asyncio
 async def test_handle_inbound_derives_slack_dm_session_key_and_replies(monkeypatch):
     from app.services import agent_ping_bridge

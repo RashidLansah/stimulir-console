@@ -1424,7 +1424,7 @@ class CodeRuntimeService:
         tools with an empty workspace while native git commands still appear healthy.
         """
         clone_url = f"https://github.com/{owner}/{name}.git"
-        return await self._request_json(
+        result = await self._request_json(
             method="POST",
             path="/v1/git/clone",
             payload={
@@ -1437,6 +1437,9 @@ class CodeRuntimeService:
             allow_empty=False,
             timeout_seconds=float(timeout_seconds),
         )
+        if not isinstance(result, dict):
+            raise ValueError("Code Runtime clone returned no workspace metadata")
+        return result
 
     def _hydrate_action_result(self, action: DevActionState) -> None:
         raw = action.output or ""

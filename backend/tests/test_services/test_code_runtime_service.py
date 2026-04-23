@@ -1196,7 +1196,7 @@ async def test_clone_repo_for_session_calls_runtime_git_clone_endpoint(monkeypat
     request_json = AsyncMock(return_value={"ok": True})
     monkeypatch.setattr(service, "_request_json", request_json)
 
-    await service.clone_repo_for_session(
+    result = await service.clone_repo_for_session(
         "chat-local-repo-session",
         owner="tosi-n",
         name="smart-form",
@@ -1204,6 +1204,7 @@ async def test_clone_repo_for_session_calls_runtime_git_clone_endpoint(monkeypat
         access_token=None,
     )
 
+    assert result == {"ok": True}
     request_json.assert_awaited_once_with(
         method="POST",
         path="/v1/git/clone",
@@ -1226,6 +1227,22 @@ async def test_clone_repo_for_session_propagates_runtime_failure(monkeypatch):
     monkeypatch.setattr(service, "_request_json", request_json)
 
     with pytest.raises(RuntimeError, match="workspace import failed"):
+        await service.clone_repo_for_session(
+            "chat-local-repo-session",
+            owner="tosi-n",
+            name="smart-form",
+            clone_path="/workspace/testbp/smart-form",
+            access_token=None,
+        )
+
+
+@pytest.mark.asyncio
+async def test_clone_repo_for_session_rejects_empty_runtime_metadata(monkeypatch):
+    service = CodeRuntimeService()
+    request_json = AsyncMock(return_value=None)
+    monkeypatch.setattr(service, "_request_json", request_json)
+
+    with pytest.raises(ValueError, match="no workspace metadata"):
         await service.clone_repo_for_session(
             "chat-local-repo-session",
             owner="tosi-n",

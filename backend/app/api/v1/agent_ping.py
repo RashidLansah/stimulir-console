@@ -54,6 +54,16 @@ from app.services.communication_channels import (
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
+HISTORY_DOMAIN_ALIASES = {
+    "finance": "finance_ops",
+    "finance_ops": "finance_ops",
+    "finance_accounting": "finance_ops",
+    "engineering": "engineering_ops",
+    "engineering_ops": "engineering_ops",
+    "growth": "growth_ops",
+    "growth_ops": "growth_ops",
+}
+
 
 def _require_token(request: Request):
     token = request.headers.get("X-Agent-Ping-Token")
@@ -79,6 +89,11 @@ def _has_slack_runtime_config() -> bool:
     bot_token = str(os.getenv("SLACK_BOT_TOKEN", "")).strip()
     has_oauth_client = bool(settings.SLACK_CLIENT_ID and settings.SLACK_CLIENT_SECRET)
     return bool(signing_secret and (bot_token or has_oauth_client))
+
+
+def _normalize_history_domain(value: Optional[str]) -> Optional[str]:
+    raw = str(value or "").strip().lower()
+    return HISTORY_DOMAIN_ALIASES.get(raw)
 
 
 def _has_telegram_runtime_config() -> bool:
@@ -781,19 +796,6 @@ async def list_communication_session_history(
 
     from app.models.agent_trace import AgentChat, AgentMessage
 
-    def _normalize_history_domain(value: Optional[str]) -> Optional[str]:
-        raw = str(value or "").strip().lower()
-        aliases = {
-            "finance": "finance_ops",
-            "finance_ops": "finance_ops",
-            "finance_accounting": "finance_ops",
-            "engineering": "engineering_ops",
-            "engineering_ops": "engineering_ops",
-            "growth": "growth_ops",
-            "growth_ops": "growth_ops",
-        }
-        return aliases.get(raw)
-
     def _chat_history_domain(chat: AgentChat) -> str:
         ctx = str(chat.context_type or "").strip().lower()
         title = str(chat.title or "").strip().lower()
@@ -805,9 +807,25 @@ async def list_communication_session_history(
             return "growth_ops"
         return "finance_ops"
 
+    message_stats = (
+        select(
+            AgentMessage.chat_id.label("chat_id"),
+            func.count(AgentMessage.id).label("message_count"),
+            func.max(AgentMessage.created_at).label("last_message_at"),
+        )
+        .group_by(AgentMessage.chat_id)
+        .subquery()
+    )
+
     normalized_domain = _normalize_history_domain(domain)
-    query = select(AgentChat).where(
-        AgentChat.communication_session_key.isnot(None),
+    query = (
+        select(
+            AgentChat,
+            message_stats.c.message_count,
+            message_stats.c.last_message_at,
+        )
+        .outerjoin(message_stats, message_stats.c.chat_id == AgentChat.id)
+        .where(AgentChat.communication_session_key.isnot(None))
     )
     if bp_id:
         query = query.where(AgentChat.business_profile_id == bp_id)
@@ -841,17 +859,10 @@ async def list_communication_session_history(
 
     query = query.order_by(AgentChat.created_at.desc()).limit(min(limit, 50))
     result = await db.execute(query)
-    chats = result.scalars().all()
+    rows = result.all()
 
     sessions = []
-    for chat in chats:
-        msg_result = await db.execute(
-            select(
-                func.count(AgentMessage.id),
-                func.max(AgentMessage.created_at),
-            ).where(AgentMessage.chat_id == chat.id)
-        )
-        message_count, last_message_at = msg_result.one()
+    for chat, message_count, last_message_at in rows:
         message_count = int(message_count or 0)
         updated_at = last_message_at or chat.completed_at or chat.created_at
         chat_domain = _chat_history_domain(chat)

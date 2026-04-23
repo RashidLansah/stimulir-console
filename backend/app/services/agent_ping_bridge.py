@@ -29,6 +29,7 @@ logger = logging.getLogger(__name__)
 _THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 _OPEN_THINK_TAG_RE = re.compile(r"<think>.*$", re.DOTALL | re.IGNORECASE)
 _SLACK_USER_MENTION_RE = re.compile(r"<@[A-Z0-9][A-Z0-9._-]*(?:\|[^>]+)?>")
+_SLACK_SPECIAL_MENTION_RE = re.compile(r"<!(?:channel|here|everyone)(?:\|[^>]+)?>", re.IGNORECASE)
 _ENGINEERING_WORKSPACE_HINT_RE = re.compile(
     r"\b("
     r"repo|repository|codebase|code|branch|commit|pull request|pr|diff|tests?|"
@@ -880,6 +881,7 @@ def _payload_has_slack_app_mention(payload: Dict[str, Any]) -> bool:
 
 def _strip_slack_user_mentions(text: str | None) -> str:
     cleaned = _SLACK_USER_MENTION_RE.sub("", str(text or ""))
+    cleaned = _SLACK_SPECIAL_MENTION_RE.sub("", cleaned)
     cleaned = re.sub(r"^[\s:,\-–—]+", "", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned)
     return cleaned.strip()
