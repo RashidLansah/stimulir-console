@@ -1357,7 +1357,10 @@ async def _handle_engineering_slack_mention(
         **send_route,
     )
 
-    current_user = {"id": str(owner_user_id), "email": str(getattr(resolved_route, "user_email", "") or "")}
+    current_user = {
+        "id": str(sender_profile_member_user_id),
+        "email": str(getattr(resolved_route, "user_email", "") or ""),
+    }
     delta_parts: list[str] = []
     completed_parts: list[str] = []
     progress_keys: set[str] = set()

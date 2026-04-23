@@ -811,6 +811,7 @@ async def test_engineering_slack_mention_streams_runtime_progress_and_final(monk
     )
 
     db = _FakeDb()
+    route_owner_id = "55555555-5555-5555-5555-555555555555"
     await agent_ping_bridge._handle_engineering_slack_mention(
         db,
         payload={"provider": "slack", "team_id": "T999", "user": "U999", "event_ts": "171111.222"},
@@ -828,8 +829,8 @@ async def test_engineering_slack_mention_streams_runtime_progress_and_final(monk
         text="<@U999> in site repo implement quick actions",
         attachments=[],
         business_profile_id=UUID(TEST_BP_ID),
-        resolved_route=SimpleNamespace(user_id=TEST_USER_ID, user_email="eric@example.com"),
-        route_link=SimpleNamespace(user_id=UUID(TEST_USER_ID)),
+        resolved_route=SimpleNamespace(user_id=route_owner_id, user_email="eric@example.com"),
+        route_link=SimpleNamespace(user_id=UUID(route_owner_id)),
         comm_chat=SimpleNamespace(id=UUID("33333333-3333-3333-3333-333333333333")),
     )
 
