@@ -150,7 +150,10 @@ export function getHistoryTags(session: LocalChatHistorySession): string[] {
   if (session.metadata?.threadType === 'task_thread') tags.push('Task Thread');
   if (session.metadata?.threadType === 'month_workspace') tags.push('Month Workspace');
   if (session.metadata?.threadType === 'setup_thread') tags.push('Setup Thread');
-  if (session.metadata?.operationType) tags.push(session.metadata.operationType.replaceAll('_', ' '));
+  if (session.metadata?.operationType) {
+    const operationType = session.metadata.operationType;
+    tags.push(operationType === 'slack' ? 'Slack' : operationType.replaceAll('_', ' '));
+  }
   if (session.metadata?.modeContext) tags.push(session.metadata.modeContext);
   if (session.metadata?.monthKey) tags.push(session.metadata.monthKey);
   if (typeof session.metadata?.taskCount === 'number') tags.push(`${session.metadata.taskCount} tasks`);
@@ -166,6 +169,7 @@ export function getHistoryTagClass(tag: string): string {
   if (normalized === 'swipe') return 'bg-indigo-100 text-indigo-700 border-indigo-200';
   if (normalized === 'list') return 'bg-violet-100 text-violet-700 border-violet-200';
   if (normalized === 'kanban') return 'bg-cyan-100 text-cyan-700 border-cyan-200';
+  if (normalized === 'slack') return 'bg-emerald-100 text-emerald-700 border-emerald-200';
   if (normalized === 'month end close') return 'bg-amber-100 text-amber-700 border-amber-200';
   if (normalized === 'reporting') return 'bg-sky-100 text-sky-700 border-sky-200';
   if (normalized === 'forecasting') return 'bg-purple-100 text-purple-700 border-purple-200';

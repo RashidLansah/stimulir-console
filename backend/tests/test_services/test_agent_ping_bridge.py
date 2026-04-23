@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import UUID
@@ -68,10 +69,10 @@ class _FakeTraceLogger:
         return False
 
     async def log_user_message(self, _text: str):
-        return None
+        return SimpleNamespace(json_response=None)
 
     async def log_assistant_message(self, _text: str):
-        return None
+        return SimpleNamespace(json_response=None)
 
 
 @pytest.mark.asyncio
@@ -345,3 +346,325 @@ async def test_handle_inbound_domain_command_creates_scoped_route_and_replies(mo
             "blocks": None,
         }
     ]
+
+
+@pytest.mark.asyncio
+async def test_handle_inbound_routes_engineering_slack_channel_mentions_to_runtime(monkeypatch):
+    from app.services import agent_ping_bridge
+
+    fake_client = _FakeAgentPingClient()
+    existing_chat = SimpleNamespace(id=UUID("33333333-3333-3333-3333-333333333333"))
+    runtime_handler = AsyncMock()
+    monkeypatch.setattr(agent_ping_bridge, "AgentPingClient", lambda: fake_client)
+    monkeypatch.setattr(agent_ping_bridge, "_find_or_create_comm_session", AsyncMock(return_value=existing_chat))
+    monkeypatch.setattr(agent_ping_bridge, "_handle_engineering_slack_mention", runtime_handler)
+    monkeypatch.setattr(
+        agent_ping_bridge,
+        "_resolve_inbound_route_context",
+        AsyncMock(
+            return_value=(
+                SimpleNamespace(
+                    business_profile_id=TEST_BP_ID,
+                    user_id=TEST_USER_ID,
+                    agent_id="main",
+                    route_link_id=None,
+                ),
+                SimpleNamespace(
+                    ops_domain="engineering_ops",
+                    metadata_json={},
+                    user_id=UUID(TEST_USER_ID),
+                    agent_id="main",
+                    priority=25,
+                ),
+                UUID(TEST_BP_ID),
+            )
+        ),
+    )
+
+    db = _FakeDb()
+    await agent_ping_bridge.handle_inbound(
+        db,
+        {
+            "provider": "slack",
+            "account_id": "T999",
+            "peer_id": "C123",
+            "peer_kind": "channel",
+            "thread_id": "171111.222",
+            "event_type": "app_mention",
+            "text": "<@U999> in site repo implement quick actions",
+        },
+    )
+
+    assert runtime_handler.await_count == 1
+    kwargs = runtime_handler.await_args.kwargs
+    assert kwargs["session_key"] == "agent:main:slack:channel:C123:thread:171111.222"
+    assert kwargs["provider"] == "slack"
+    assert kwargs["peer_id"] == "C123"
+    assert kwargs["business_profile_id"] == UUID(TEST_BP_ID)
+    assert fake_client.sent == []
+
+
+@pytest.mark.asyncio
+async def test_handle_inbound_slack_channel_mentions_include_continue_button(monkeypatch):
+    from app.services import agent_ping_bridge
+
+    _FakeTraceLogger.instances.clear()
+    fake_client = _FakeAgentPingClient()
+    existing_chat = SimpleNamespace(
+        id=UUID("33333333-3333-3333-3333-333333333333"),
+        title=None,
+        context_type="agent_ping",
+    )
+    monkeypatch.setattr(agent_ping_bridge, "AgentPingClient", lambda: fake_client)
+    monkeypatch.setattr(agent_ping_bridge, "ChatTraceLogger", _FakeTraceLogger)
+    monkeypatch.setattr(
+        agent_ping_bridge,
+        "GrowthLLMClient",
+        lambda: SimpleNamespace(
+            generate=AsyncMock(return_value={"success": True, "content": "Growth reply"})
+        ),
+    )
+    monkeypatch.setattr(agent_ping_bridge, "_find_or_create_comm_session", AsyncMock(return_value=existing_chat))
+    monkeypatch.setattr(
+        agent_ping_bridge,
+        "_resolve_inbound_route_context",
+        AsyncMock(
+            return_value=(
+                SimpleNamespace(
+                    business_profile_id=TEST_BP_ID,
+                    user_id=TEST_USER_ID,
+                    agent_id="main",
+                    route_link_id=None,
+                ),
+                SimpleNamespace(
+                    ops_domain="growth_ops",
+                    metadata_json={},
+                    user_id=UUID(TEST_USER_ID),
+                    agent_id="main",
+                    priority=25,
+                ),
+                UUID(TEST_BP_ID),
+            )
+        ),
+    )
+
+    db = _FakeDb()
+    await agent_ping_bridge.handle_inbound(
+        db,
+        {
+            "provider": "slack",
+            "account_id": "T999",
+            "peer_id": "C123",
+            "peer_kind": "channel",
+            "thread_id": "171111.222",
+            "event_type": "app_mention",
+            "text": "<@U999> growth summarize current pipeline",
+        },
+    )
+
+    assert fake_client.sent[0]["text"] == "Growth reply"
+    blocks = fake_client.sent[0]["blocks"]
+    assert blocks
+    button = blocks[1]["elements"][0]
+    assert button["text"]["text"] == "Continue in Stimulir"
+    assert button["url"].startswith("http://localhost:5174/ops/growth/chat?")
+    assert "session=33333333-3333-3333-3333-333333333333" in button["url"]
+    assert existing_chat.context_type == "agent_ping_growth"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route_link", "text", "expected_path", "expected_context_type", "response_text"),
+    [
+        (
+            SimpleNamespace(
+                id=UUID("44444444-4444-4444-4444-444444444444"),
+                ops_domain="growth_ops",
+                metadata_json={},
+                user_id=UUID(TEST_USER_ID),
+                agent_id="main",
+                priority=25,
+            ),
+            "<@U999> pick up this task for the pipeline",
+            "/ops/growth/chat?",
+            "agent_ping_growth",
+            "Growth task reply",
+        ),
+        (
+            None,
+            "<@U999> finance fix this invoice task",
+            "/ops/finance/chat?",
+            "agent_ping_finance",
+            "Finance task reply",
+        ),
+    ],
+)
+async def test_handle_inbound_slack_channel_mentions_respect_non_engineering_domains(
+    monkeypatch,
+    route_link,
+    text,
+    expected_path,
+    expected_context_type,
+    response_text,
+):
+    from app.services import agent_ping_bridge
+
+    _FakeTraceLogger.instances.clear()
+    fake_client = _FakeAgentPingClient()
+    existing_chat = SimpleNamespace(
+        id=UUID("33333333-3333-3333-3333-333333333333"),
+        title=None,
+        context_type="agent_ping",
+    )
+    runtime_handler = AsyncMock()
+    monkeypatch.setattr(agent_ping_bridge, "AgentPingClient", lambda: fake_client)
+    monkeypatch.setattr(agent_ping_bridge, "ChatTraceLogger", _FakeTraceLogger)
+    monkeypatch.setattr(agent_ping_bridge, "_handle_engineering_slack_mention", runtime_handler)
+    monkeypatch.setattr(
+        agent_ping_bridge,
+        "GrowthLLMClient",
+        lambda: SimpleNamespace(
+            generate=AsyncMock(return_value={"success": True, "content": response_text})
+        ),
+    )
+    monkeypatch.setattr(agent_ping_bridge, "_find_or_create_comm_session", AsyncMock(return_value=existing_chat))
+    monkeypatch.setattr(
+        agent_ping_bridge,
+        "_resolve_inbound_route_context",
+        AsyncMock(
+            return_value=(
+                SimpleNamespace(
+                    business_profile_id=TEST_BP_ID,
+                    user_id=TEST_USER_ID,
+                    agent_id="main",
+                    route_link_id=getattr(route_link, "id", None),
+                ),
+                route_link,
+                UUID(TEST_BP_ID),
+            )
+        ),
+    )
+
+    db = _FakeDb()
+    await agent_ping_bridge.handle_inbound(
+        db,
+        {
+            "provider": "slack",
+            "account_id": "T999",
+            "peer_id": "C123",
+            "peer_kind": "channel",
+            "thread_id": "171111.222",
+            "event_type": "app_mention",
+            "text": text,
+        },
+    )
+
+    assert runtime_handler.await_count == 0
+    assert fake_client.sent[0]["text"] == response_text
+    button = fake_client.sent[0]["blocks"][1]["elements"][0]
+    assert button["text"]["text"] == "Continue in Stimulir"
+    assert expected_path in button["url"]
+    assert "session=33333333-3333-3333-3333-333333333333" in button["url"]
+    assert existing_chat.context_type == expected_context_type
+
+
+@pytest.mark.asyncio
+async def test_engineering_slack_mention_streams_runtime_progress_and_final(monkeypatch):
+    from app.services import agent_ping_bridge
+
+    _FakeTraceLogger.instances.clear()
+    fake_client = _FakeAgentPingClient()
+    captured: dict[str, object] = {}
+
+    async def fake_stream_chat_turn(**kwargs):
+        captured.update(kwargs)
+        events = [
+            {"type": "runtime_selected", "runtime_label": "Code Runtime"},
+            {"type": "runtime_checkpoint", "checkpoint": {"cwd": "/workspace/site"}},
+            {"type": "tool_call_start", "tool_name": "read_file"},
+            {"type": "item.delta", "data": {"delta": "STATUS: completed\n"}},
+            {
+                "type": "item.completed",
+                "data": {
+                    "item": {
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": (
+                                    "STATUS: completed\n"
+                                    "CHANGED_FILES:\n"
+                                    "- docs/search-modal.tsx\n"
+                                    "VERIFICATION:\n"
+                                    "- npm test => passed"
+                                ),
+                            }
+                        ]
+                    }
+                },
+            },
+            {"type": "done"},
+        ]
+        for event in events:
+            yield f"data: {json.dumps(event)}\n\n"
+
+    monkeypatch.setattr(agent_ping_bridge, "AgentPingClient", lambda: fake_client)
+    monkeypatch.setattr(agent_ping_bridge, "ChatTraceLogger", _FakeTraceLogger)
+    monkeypatch.setattr(
+        agent_ping_bridge,
+        "_resolve_slack_engineering_repo_hint",
+        AsyncMock(return_value="Stimulir resolved the Slack repository reference to https://github.com/acme/site."),
+    )
+    monkeypatch.setattr(
+        agent_ping_bridge.workspace_tool_runtime_orchestrator,
+        "stream_chat_turn",
+        fake_stream_chat_turn,
+    )
+
+    db = _FakeDb()
+    await agent_ping_bridge._handle_engineering_slack_mention(
+        db,
+        payload={"provider": "slack", "event_ts": "171111.222"},
+        session_key="agent:main:slack:channel:C123:thread:171111.222",
+        send_route={
+            "channel": "slack",
+            "account_id": "T999",
+            "peer_id": "C123",
+            "thread_id": "171111.222",
+        },
+        provider="slack",
+        account_id="T999",
+        peer_id="C123",
+        thread_id="171111.222",
+        text="<@U999> in site repo implement quick actions",
+        attachments=[],
+        business_profile_id=UUID(TEST_BP_ID),
+        resolved_route=SimpleNamespace(user_id=TEST_USER_ID, user_email="eric@example.com"),
+        route_link=SimpleNamespace(user_id=UUID(TEST_USER_ID)),
+        comm_chat=SimpleNamespace(id=UUID("33333333-3333-3333-3333-333333333333")),
+    )
+
+    sent_texts = [str(message["text"]) for message in fake_client.sent]
+    assert sent_texts[0].startswith("Starting an EngineeringOps code-runtime session")
+    assert "Selected Code Runtime" in sent_texts[1]
+    assert "Code-runtime session is ready" in sent_texts[2]
+    assert "Running `read_file`" in sent_texts[3]
+    assert "CHANGED_FILES" in sent_texts[-1]
+    assert "docs/search-modal.tsx" in sent_texts[-1]
+    assert fake_client.sent[0]["blocks"][1]["elements"][0]["text"]["text"] == "Continue in Stimulir"
+    assert "session=33333333-3333-3333-3333-333333333333" in fake_client.sent[0]["blocks"][1]["elements"][0]["url"]
+    assert fake_client.sent[-1]["blocks"][1]["elements"][0]["text"]["text"] == "Continue in Stimulir"
+
+    assert captured["domain"] == "engineering"
+    assert captured["current_user"] == {"id": TEST_USER_ID, "email": "eric@example.com"}
+    context = captured["context"]
+    assert isinstance(context, dict)
+    assert context["chat_mode"] == "workspace"
+    assert context["surface_mode"] == "slack"
+    assert context["permission_mode"] == "bypass"
+    assert str(context["sessionId"]).startswith("slack-eng:")
+    prompt = captured["messages"][0]["content"]
+    assert "<@U999>" not in prompt
+    assert "Slack request: in site repo implement quick actions" in prompt
+    assert "https://github.com/acme/site" in prompt
+    assert "Developer Worker Runtime" in str(captured["system_prompt"])
+    assert _FakeTraceLogger.instances

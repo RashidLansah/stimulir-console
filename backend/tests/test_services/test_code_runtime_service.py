@@ -182,8 +182,8 @@ async def test_task_handoff_action_executes_and_completes(monkeypatch):
 
     async def fake_stream_events(_sandbox_session_id: str, _prompt: str, timeout_seconds=None):
         yield {"type": "turn.started", "data": {}}
-        yield {"type": "item.delta", "data": {"item_id": "item-1", "delta": "HANDOFF_ACK: accepted\n"}}
-        yield {"type": "item.delta", "data": {"item_id": "item-1", "delta": "NEXT_STEPS:\n- inspect repo\n"}}
+        yield {"type": "item.delta", "data": {"item_id": "item-1", "delta": "CHECKPOINT:\n- task: task-123\n"}}
+        yield {"type": "item.delta", "data": {"item_id": "item-1", "delta": "STATUS: in_progress\n"}}
         yield {"type": "turn.ended", "data": {}}
 
     monkeypatch.setattr(service, "_check_upstream_health", fake_health)
@@ -218,7 +218,28 @@ async def test_task_handoff_action_executes_and_completes(monkeypatch):
 
     final_action = await service.get_action("user-1", action_id)
     assert final_action["status"] == "completed"
-    assert "HANDOFF_ACK" in (final_action.get("output") or "")
+    assert "CHECKPOINT" in (final_action.get("output") or "")
+
+
+def test_task_handoff_prompt_requires_runtime_execution_contract():
+    service = CodeRuntimeService()
+
+    prompt = service._build_task_handoff_prompt(
+        {
+            "task_id": "STM-12",
+            "summary": "Implement task execution",
+            "status": "leased",
+            "lane": "executing",
+            "github_repo": {"owner": "acme", "name": "app", "clone_path": "/workspace/app"},
+        }
+    )
+
+    assert "Use TodoWrite first" in prompt
+    assert "Do not stop at a plan" in prompt
+    assert "CHECKPOINT:" in prompt
+    assert "STATUS: <completed|blocked|failed|in_progress>" in prompt
+    assert "VERIFICATION:" in prompt
+    assert "DELIVERY:" in prompt
 
 
 @pytest.mark.asyncio
@@ -1190,11 +1211,28 @@ async def test_clone_repo_for_session_calls_runtime_git_clone_endpoint(monkeypat
             "repoUrl": "https://github.com/tosi-n/smart-form.git",
             "clonePath": "/workspace/testbp/smart-form",
             "accessToken": None,
+            "sessionId": "chat-local-repo-session",
         },
         expected_statuses={200},
         allow_empty=False,
         timeout_seconds=60.0,
     )
+
+
+@pytest.mark.asyncio
+async def test_clone_repo_for_session_propagates_runtime_failure(monkeypatch):
+    service = CodeRuntimeService()
+    request_json = AsyncMock(side_effect=RuntimeError("workspace import failed"))
+    monkeypatch.setattr(service, "_request_json", request_json)
+
+    with pytest.raises(RuntimeError, match="workspace import failed"):
+        await service.clone_repo_for_session(
+            "chat-local-repo-session",
+            owner="tosi-n",
+            name="smart-form",
+            clone_path="/workspace/testbp/smart-form",
+            access_token=None,
+        )
 
 
 @pytest.mark.asyncio

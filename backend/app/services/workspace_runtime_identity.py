@@ -25,6 +25,8 @@ _DIRECT_CODING_TERMS = {
     "fix this bug",
     "run tests",
     "typecheck",
+    "work on this",
+    "work on this task",
     "trace the pipeline",
     "explain by file",
     "read the context studio chat pipeline",
@@ -70,6 +72,16 @@ _IMPLEMENTATION_PATTERNS = (
     re.compile(r"\b(implement|build|add|wire|integrate|patch|fix)\b", re.IGNORECASE),
     re.compile(r"\b(create|update)\b.*\b(component|hook|service|endpoint|route|test)\b", re.IGNORECASE),
     re.compile(r"\b(start|continue)\b.*\b(cod(?:e|ing)|implement(?:ing)?|building)\b", re.IGNORECASE),
+    re.compile(r"\bwork on this(?:\s+(task|ticket|issue))?\b", re.IGNORECASE),
+    re.compile(r"\bwork on\b.*\b(task|ticket|issue|linear)\b", re.IGNORECASE),
+)
+
+_EXPLICIT_IMPLEMENTATION_PATTERNS = (
+    re.compile(r"\b(implement|build|add|wire|integrate|patch|modify|update|edit)\b", re.IGNORECASE),
+    re.compile(r"\b(create|update)\b.*\b(component|hook|service|endpoint|route|test)\b", re.IGNORECASE),
+    re.compile(r"\b(start|continue)\b.*\b(cod(?:e|ing)|implement(?:ing)?|building)\b", re.IGNORECASE),
+    re.compile(r"\bwork on this(?:\s+(task|ticket|issue))?\b", re.IGNORECASE),
+    re.compile(r"\bwork on\b.*\b(task|ticket|issue|linear)\b", re.IGNORECASE),
 )
 
 _ROOT_CAUSE_PATTERNS = (
@@ -83,6 +95,7 @@ _REPO_ORIENTATION_PATTERNS = (
 )
 
 _WORKSPACE_SKILLS_DIR = Path(__file__).resolve().parent.parent.parent / "skills"
+_DEVELOPER_WORKER_RUNTIME_SKILL_ID = "developer_worker_runtime"
 
 _DEFAULT_WORKSPACE_CODING_PROMPT_PACKS: dict[CodingIntent, str] = {
     "repo_orientation": (
@@ -192,6 +205,9 @@ def infer_engineering_coding_intent(user_message: str) -> CodingIntent:
     has_test_verify = any(pattern.search(text) for pattern in _TEST_VERIFY_PATTERNS)
     has_refactor = any(pattern.search(text) for pattern in _REFACTOR_PATTERNS)
     has_implementation = any(pattern.search(text) for pattern in _IMPLEMENTATION_PATTERNS)
+    has_explicit_implementation = any(
+        pattern.search(text) for pattern in _EXPLICIT_IMPLEMENTATION_PATTERNS
+    )
     has_review = any(pattern.search(text) for pattern in _REVIEW_PATTERNS)
     has_repo_orientation = any(pattern.search(text) for pattern in _REPO_ORIENTATION_PATTERNS)
     has_root_cause = any(pattern.search(text) for pattern in _ROOT_CAUSE_PATTERNS)
@@ -215,6 +231,8 @@ def infer_engineering_coding_intent(user_message: str) -> CodingIntent:
             return "connector_use"
         return "git_delivery"
     if has_test_verify:
+        if has_explicit_implementation or (has_implementation and has_file_hint):
+            return "implementation"
         return "test_and_verify"
     if has_refactor:
         return "refactor"
@@ -240,12 +258,31 @@ def _load_workspace_prompt_pack(intent: CodingIntent) -> str:
     return _DEFAULT_WORKSPACE_CODING_PROMPT_PACKS[intent]
 
 
+def _load_developer_worker_runtime_pack() -> str:
+    skill_md_path = _WORKSPACE_SKILLS_DIR / _DEVELOPER_WORKER_RUNTIME_SKILL_ID / "SKILL.md"
+    if skill_md_path.exists():
+        text = skill_md_path.read_text(encoding="utf-8").strip()
+        if text:
+            return text
+    return (
+        "# Developer Worker Runtime\n\n"
+        "- Use TodoWrite first, execute with file/search/command tools, checkpoint progress, verify changes, and finish with STATUS: completed, STATUS: blocked, or STATUS: failed.\n"
+        "- Do not fabricate tool output or claim delivery without successful git/GitHub tool evidence."
+    )
+
+
 def build_workspace_coding_prompt_pack(coding_intent: CodingIntent | None) -> str:
     resolved_intent: CodingIntent = coding_intent or "root_cause_analysis"
     if resolved_intent not in _DEFAULT_WORKSPACE_CODING_PROMPT_PACKS:
         resolved_intent = "root_cause_analysis"
+    runtime_body = _load_developer_worker_runtime_pack()
     body = _load_workspace_prompt_pack(resolved_intent)
-    return f"<workspace_prompt_pack name=\"{resolved_intent}\">\n{body}\n</workspace_prompt_pack>"
+    return (
+        f"<workspace_prompt_pack name=\"{_DEVELOPER_WORKER_RUNTIME_SKILL_ID}\">\n"
+        f"{runtime_body}\n"
+        "</workspace_prompt_pack>\n\n"
+        f"<workspace_prompt_pack name=\"{resolved_intent}\">\n{body}\n</workspace_prompt_pack>"
+    )
 
 
 def resolve_workspace_root(context: Dict[str, Any] | None = None) -> Path:

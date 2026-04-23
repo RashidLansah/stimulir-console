@@ -38,9 +38,17 @@ DOMAIN_ALIASES = {
 FINANCE_CONTEXT_TYPES = {
     "finance_chat",
     "finance_chat_stream",
+    "agent_ping",
+    "agent_ping_finance",
+    "agent_ping_receipt",
 }
 ENGINEERING_CONTEXT_TYPES = {
     "engineering_ops_chat",
+    "agent_ping_engineering",
+    "agent_ping_engineering_workspace",
+}
+GROWTH_CONTEXT_TYPES = {
+    "agent_ping_growth",
 }
 LEGAL_CONTEXT_TYPES = {
     "legal_ops_chat",
@@ -140,7 +148,7 @@ def _infer_domain(chat: AgentChat) -> str:
         return "finance_ops"
     if ctx in ENGINEERING_CONTEXT_TYPES or "engineering" in ctx:
         return "engineering_ops"
-    if ctx.startswith("growth") or ctx.startswith("agent_chat"):
+    if ctx in GROWTH_CONTEXT_TYPES or ctx.startswith("growth") or ctx.startswith("agent_chat"):
         return "growth_ops"
     if ctx in LEGAL_CONTEXT_TYPES or "legal" in ctx:
         return "legal_ops"
@@ -450,6 +458,7 @@ async def list_chat_sessions(
         filters.append(
             or_(
                 BusinessOperation.domain == "growth_ops",
+                AgentChat.context_type.in_(GROWTH_CONTEXT_TYPES),
                 AgentChat.context_type.like("growth%"),
                 AgentChat.context_type.like("agent_chat%"),
             )
@@ -507,6 +516,36 @@ async def list_chat_sessions(
         )
         summaries.append(summary)
     return summaries
+
+
+@router.get("/frontend/{session_id}", response_model=FrontendChatSessionOut)
+async def get_frontend_chat_session_by_id(
+    session_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+    db_user=Depends(rbac.get_db_user),
+):
+    stmt = (
+        select(AgentChat)
+        .where(AgentChat.id == session_id)
+        .options(
+            selectinload(AgentChat.messages).selectinload(AgentMessage.tool_calls),
+            selectinload(AgentChat.business_operation),
+        )
+    )
+    chat = (await db.execute(stmt)).scalar_one_or_none()
+    if chat is None:
+        raise HTTPException(status_code=404, detail="Chat session not found")
+
+    if chat.business_profile_id:
+        user_id = UUID(current_user["id"])
+        is_superadmin = bool(getattr(db_user, "is_superadmin", False))
+        if not is_superadmin:
+            memberships = await _member_profile_ids(db, user_id)
+            if chat.business_profile_id not in memberships:
+                raise HTTPException(status_code=403, detail="Not a member of this business profile")
+
+    return _to_frontend_session(chat, session_key=str(chat.id))
 
 
 @router.get("/{session_id}", response_model=ChatSessionDetailOut)

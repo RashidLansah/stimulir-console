@@ -59,6 +59,25 @@ describe('chat history helpers', () => {
     expect(sessions[0].id).toBe('2');
   });
 
+  it('labels Slack communication history sessions', () => {
+    const tags = getHistoryTags({
+      id: 'slack-session',
+      mode: 'chat',
+      title: 'Engineering - Slack',
+      createdAt: '2026-01-01',
+      updatedAt: '2026-01-01',
+      messageCount: 2,
+      metadata: {
+        domain: 'engineering_ops',
+        threadType: 'month_workspace',
+        operationType: 'slack',
+      },
+    });
+
+    expect(tags).toContain('Slack');
+    expect(getHistoryTagClass('Slack')).toContain('emerald');
+  });
+
   it('keeps all chat sessions visible before workspace access resolves', () => {
     localStorage.setItem(
       'stimulir_chat_sessions',

@@ -13,7 +13,6 @@ import type {
   ChatSession,
   ChatSessionSummary,
   ChatMessage,
-  ChatAttachment,
   SendMessageRequest,
   SendMessageResponse,
   CreateSessionRequest,
@@ -30,6 +29,11 @@ const FINANCE_CHAT_BASE = '/api/v1/finance-chat';
 const ENGINEERING_CHAT_BASE = '/api/v1/engineering-chat';
 const CHAT_SESSIONS_BASE = '/api/v1/chat-sessions';
 const CHAT_SESSION_RESTORE_TIMEOUT_MS = 4_000;
+const UUID_SESSION_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+function isPersistedChatUuid(value: string): boolean {
+  return UUID_SESSION_RE.test(String(value || '').trim());
+}
 
 // =============================================================================
 // SIMPLE CHAT API (uses /api/v1/finance-chat/chat)
@@ -519,6 +523,9 @@ export const chatSessionsApi = {
    */
   getByKey: async (sessionKey: string): Promise<ChatSession> => {
     const encoded = encodeURIComponent(sessionKey);
+    const restorePath = isPersistedChatUuid(sessionKey)
+      ? `/api/v1/chat-sessions/frontend/${encoded}`
+      : `/api/v1/chat-sessions/by-key/${encoded}`;
     const session = getRuntimeSession() ?? await getSessionSafely(1_500);
     const accessToken = String(session?.access_token || '').trim();
     if (!accessToken) {
@@ -532,7 +539,7 @@ export const chatSessionsApi = {
 
     try {
       return await fetchStartupJson<ChatSession>({
-        path: `/api/v1/chat-sessions/by-key/${encoded}`,
+        path: restorePath,
         accessToken,
         signal: controller?.signal,
       });
@@ -571,7 +578,10 @@ export const chatSessionsApi = {
    */
   get: async (sessionId: string): Promise<ChatSession> => {
     const encoded = encodeURIComponent(sessionId);
-    const res = await apiClient.get(`${CHAT_SESSIONS_BASE}/by-key/${encoded}`);
+    const path = isPersistedChatUuid(sessionId)
+      ? `${CHAT_SESSIONS_BASE}/frontend/${encoded}`
+      : `${CHAT_SESSIONS_BASE}/by-key/${encoded}`;
+    const res = await apiClient.get(path);
     return res.data;
   },
 

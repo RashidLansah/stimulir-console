@@ -1,0 +1,20 @@
+{
+  "id": "developer_worker_runtime",
+  "name": "Developer Worker Runtime",
+  "domain": "engineering_ops",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "@developer",
+    "Developer Worker",
+    "work on this task",
+    "work on this ticket",
+    "pinned engineering task",
+    "code runtime"
+  ],
+  "output_format": "structured_status",
+  "requires_data": [
+    "task_context",
+    "repo_context"
+  ],
+  "inline": true
+}

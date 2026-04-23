@@ -1336,20 +1336,30 @@ class CodeRuntimeService:
             + "  <instructions>\n"
             "    <instruction>You are the EngineeringOps Developer Worker.</instruction>\n"
             + repo_instruction
-            + "    <instruction>Start executing this task in the code runtime and propose the first concrete steps.</instruction>\n"
-            "    <instruction>If details are missing, ask concise clarifying questions tied to the task id.</instruction>\n"
+            + "    <instruction>Execute this task in code-runtime. Do not stop at a plan when repo, file, command, and git tools are available.</instruction>\n"
+            "    <instruction>Use TodoWrite first, then inspect the repo, implement the smallest coherent change, run relevant verification, and prepare git delivery when requested or when the task handoff includes a repository.</instruction>\n"
+            "    <instruction>If details are missing, return STATUS: blocked with exact evidence and the minimal required input. Do not ask broad or speculative questions.</instruction>\n"
+            "    <instruction>For multi-turn continuation, recover the current checkpoint, todo state, changed files, verification state, and delivery state before continuing.</instruction>\n"
             "    <instruction>Keep the response concise and terminal-friendly.</instruction>\n"
             "  </instructions>\n"
             "  <response_format>\n"
-            "HANDOFF_ACK: <one short line>\n"
-            "NEXT_STEPS:\n"
-            "- <step 1>\n"
-            "- <step 2>\n"
-            "- <step 3>\n"
-            "BLOCKERS:\n"
-            "- <or 'none'>\n"
-            "RESULT:\n"
-            "- <pr_url or 'in_progress'>\n"
+            "CHECKPOINT:\n"
+            "- task: <task id/key>\n"
+            "- session: <fresh|resumed>\n"
+            "- repo: <owner/name or path>\n"
+            "- phase: <orienting|implementing|verifying|delivering|blocked>\n"
+            "- completed: <evidence-backed bullets>\n"
+            "- next: <next tool/action>\n"
+            "- blockers: <none or concrete blocker>\n"
+            "STATUS: <completed|blocked|failed|in_progress>\n"
+            "CHANGED_FILES:\n"
+            "- <path or none>\n"
+            "VERIFICATION:\n"
+            "- <command => passed|failed|not_run with evidence>\n"
+            "DELIVERY:\n"
+            "- branch: <name or not_created>\n"
+            "- commit: <sha or not_committed>\n"
+            "- pr: <url or not_opened>\n"
             "  </response_format>\n"
             "</developer_task_handoff>"
         )
@@ -1405,33 +1415,28 @@ class CodeRuntimeService:
         clone_path: str,
         access_token: str | None = None,
         timeout_seconds: int = 60,
-    ) -> None:
+    ) -> Dict[str, Any]:
         """
-        Best-effort: clone or fast-forward pull the GitHub repo into the code runtime workspace.
-        Failures are logged but do not raise — the handoff continues regardless.
+        Clone or fast-forward pull the GitHub repo into the code runtime workspace and import it
+        into the session filesystem.
+
+        This must fail closed: continuing after a clone/import failure leaves Agent OS S3 file
+        tools with an empty workspace while native git commands still appear healthy.
         """
         clone_url = f"https://github.com/{owner}/{name}.git"
-        try:
-            await self._request_json(
-                method="POST",
-                path="/v1/git/clone",
-                payload={
-                    "repoUrl": clone_url,
-                    "clonePath": clone_path,
-                    "accessToken": access_token,
-                },
-                expected_statuses={200},
-                allow_empty=False,
-                timeout_seconds=float(timeout_seconds),
-            )
-        except Exception as exc:
-            logger.warning(
-                "clone_repo_for_session failed for session %s repo %s/%s: %s",
-                sandbox_session_id,
-                owner,
-                name,
-                exc,
-            )
+        return await self._request_json(
+            method="POST",
+            path="/v1/git/clone",
+            payload={
+                "repoUrl": clone_url,
+                "clonePath": clone_path,
+                "accessToken": access_token,
+                "sessionId": sandbox_session_id,
+            },
+            expected_statuses={200},
+            allow_empty=False,
+            timeout_seconds=float(timeout_seconds),
+        )
 
     def _hydrate_action_result(self, action: DevActionState) -> None:
         raw = action.output or ""

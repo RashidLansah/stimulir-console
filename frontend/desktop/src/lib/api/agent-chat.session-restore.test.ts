@@ -35,6 +35,23 @@ describe('chatSessionsApi.getByKey', () => {
     });
   });
 
+  it('restores persisted backend chat UUID sessions by id', async () => {
+    vi.mocked(getRuntimeSession).mockReturnValue({ access_token: 'token-123' } as any);
+    vi.mocked(getSessionSafely).mockResolvedValue(null as any);
+
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: '33333333-3333-4333-8333-333333333333', messages: [] }),
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await chatSessionsApi.getByKey('33333333-3333-4333-8333-333333333333');
+
+    const [url] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toContain('/api/v1/chat-sessions/frontend/33333333-3333-4333-8333-333333333333');
+    expect(url).not.toContain('/by-key/');
+  });
+
   it('fails fast when there is no auth session', async () => {
     vi.mocked(getRuntimeSession).mockReturnValue(null as any);
     vi.mocked(getSessionSafely).mockResolvedValue(null as any);

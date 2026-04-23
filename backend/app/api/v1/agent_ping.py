@@ -27,7 +27,7 @@ from uuid import UUID
 import secrets
 
 import httpx
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from pydantic import BaseModel, Field
@@ -779,20 +779,65 @@ async def list_communication_session_history(
     )
     bp_id = scope.business_profile_id if scope else None
 
-    from sqlalchemy import select
     from app.models.agent_trace import AgentChat, AgentMessage
 
+    def _normalize_history_domain(value: Optional[str]) -> Optional[str]:
+        raw = str(value or "").strip().lower()
+        aliases = {
+            "finance": "finance_ops",
+            "finance_ops": "finance_ops",
+            "finance_accounting": "finance_ops",
+            "engineering": "engineering_ops",
+            "engineering_ops": "engineering_ops",
+            "growth": "growth_ops",
+            "growth_ops": "growth_ops",
+        }
+        return aliases.get(raw)
+
+    def _chat_history_domain(chat: AgentChat) -> str:
+        ctx = str(chat.context_type or "").strip().lower()
+        title = str(chat.title or "").strip().lower()
+        op = getattr(chat, "business_operation", None)
+        op_domain = str(getattr(op, "domain", "") or "").strip().lower()
+        if op_domain in {"engineering", "engineering_ops"} or "engineering" in ctx or title.startswith("engineering"):
+            return "engineering_ops"
+        if op_domain == "growth_ops" or "growth" in ctx or title.startswith("growth"):
+            return "growth_ops"
+        return "finance_ops"
+
+    normalized_domain = _normalize_history_domain(domain)
     query = select(AgentChat).where(
         AgentChat.communication_session_key.isnot(None),
     )
     if bp_id:
         query = query.where(AgentChat.business_profile_id == bp_id)
-    if domain:
-        # Filter by domain via business_operation join
+    if normalized_domain:
         from app.models.business_operation import BusinessOperation
-        query = query.join(BusinessOperation, AgentChat.business_operation_id == BusinessOperation.id, isouter=True).where(
-            BusinessOperation.domain.ilike(f"%{domain}%")
-        )
+        query = query.join(BusinessOperation, AgentChat.business_operation_id == BusinessOperation.id, isouter=True)
+        if normalized_domain == "engineering_ops":
+            query = query.where(
+                or_(
+                    BusinessOperation.domain.in_(["engineering", "engineering_ops"]),
+                    AgentChat.context_type.ilike("%engineering%"),
+                    AgentChat.title.ilike("Engineering%"),
+                )
+            )
+        elif normalized_domain == "growth_ops":
+            query = query.where(
+                or_(
+                    BusinessOperation.domain == "growth_ops",
+                    AgentChat.context_type.ilike("%growth%"),
+                    AgentChat.title.ilike("Growth%"),
+                )
+            )
+        else:
+            query = query.where(
+                or_(
+                    BusinessOperation.domain.in_(["finance_accounting", "finance_ops"]),
+                    AgentChat.context_type.in_(["agent_ping", "agent_ping_finance", "agent_ping_receipt"]),
+                    AgentChat.title.ilike("Finance%"),
+                )
+            )
 
     query = query.order_by(AgentChat.created_at.desc()).limit(min(limit, 50))
     result = await db.execute(query)
@@ -800,22 +845,40 @@ async def list_communication_session_history(
 
     sessions = []
     for chat in chats:
-        # Count messages
         msg_result = await db.execute(
-            select(AgentMessage).where(AgentMessage.chat_id == chat.id).limit(1)
+            select(
+                func.count(AgentMessage.id),
+                func.max(AgentMessage.created_at),
+            ).where(AgentMessage.chat_id == chat.id)
         )
-        has_messages = msg_result.scalar_one_or_none() is not None
+        message_count, last_message_at = msg_result.one()
+        message_count = int(message_count or 0)
+        updated_at = last_message_at or chat.completed_at or chat.created_at
+        chat_domain = _chat_history_domain(chat)
+        base = (getattr(settings, "CONSOLE_PUBLIC_ORIGIN", "") or "http://localhost:5174").rstrip("/")
+        domain_path = (
+            "/ops/engineering"
+            if chat_domain == "engineering_ops"
+            else "/ops/growth"
+            if chat_domain == "growth_ops"
+            else "/ops/finance"
+        )
+        continue_url = f"{base}{domain_path}/chat?{urlencode({'thread': 'workspace', 'session': str(chat.id), 'source': 'slack'})}"
 
         sessions.append({
             "id": str(chat.id),
             "title": chat.title or f"{(chat.communication_provider or 'chat').title()} conversation",
+            "domain": chat_domain,
             "provider": chat.communication_provider,
             "communication_session_key": chat.communication_session_key,
             "status": chat.status,
             "context_type": chat.context_type,
-            "has_messages": has_messages,
+            "has_messages": message_count > 0,
+            "message_count": message_count,
             "created_at": chat.created_at.isoformat() if chat.created_at else None,
+            "updated_at": updated_at.isoformat() if updated_at else None,
             "completed_at": chat.completed_at.isoformat() if chat.completed_at else None,
+            "continue_url": continue_url,
         })
 
     return {"sessions": sessions, "count": len(sessions)}

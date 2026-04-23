@@ -140,7 +140,7 @@ _SEND_EMAIL_FOLLOW_THROUGH_RE = re.compile(
     r")\b",
     re.IGNORECASE,
 )
-_ENGINEERING_WORKSPACE_SESSION_SCHEMA_VERSION = "wsrepo-v2"
+_ENGINEERING_WORKSPACE_SESSION_SCHEMA_VERSION = "wsrepo-v3"
 _WORKSPACE_QUERY_STOPWORDS = {
     "the",
     "and",
@@ -2071,13 +2071,43 @@ class WorkspaceToolRuntimeOrchestrator:
                 except Exception as exc:
                     logger.warning("coding runtime MCP bootstrap failed for %s: %s", session_id, exc)
                 if repo_context is not None:
-                    await code_runtime_service.clone_repo_for_session(
-                        session_id,
-                        owner=repo_context.owner,
-                        name=repo_context.name,
-                        clone_path=repo_context.clone_path,
-                        access_token=repo_context.access_token,
-                    )
+                    try:
+                        clone_result = await code_runtime_service.clone_repo_for_session(
+                            session_id,
+                            owner=repo_context.owner,
+                            name=repo_context.name,
+                            clone_path=repo_context.clone_path,
+                            access_token=repo_context.access_token,
+                        )
+                    except Exception as exc:
+                        yield {
+                            "type": "error",
+                            "data": {
+                                "message": (
+                                    "Workspace repo bootstrap failed: could not import the GitHub repo "
+                                    f"into the Agent OS S3 session filesystem ({exc})"
+                                )
+                            },
+                        }
+                        return
+                    yield {
+                        "type": "status_update",
+                        "data": {
+                            "label": "Workspace FS Ready",
+                            "detail": (
+                                "Agent OS S3 repo import completed"
+                                if clone_result.get("importedToWorkspaceFs")
+                                else "Repo clone completed without S3 import metadata"
+                            ),
+                        },
+                    }
+            yield {
+                "type": "status_update",
+                "data": {
+                    "label": "Skill Loaded",
+                    "detail": f"Developer Worker Runtime + {coding_intent or 'repo_orientation'}",
+                },
+            }
             yield {
                 "type": "runtime_checkpoint",
                 "data": {

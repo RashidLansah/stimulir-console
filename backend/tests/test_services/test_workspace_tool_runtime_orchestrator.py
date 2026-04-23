@@ -604,7 +604,7 @@ async def test_stream_chat_turn_uses_coding_runtime_for_workspace_mode(monkeypat
     )
     monkeypatch.setattr(
         "app.services.workspace_tool_runtime_orchestrator.code_runtime_service.clone_repo_for_session",
-        AsyncMock(return_value=None),
+        AsyncMock(return_value={"importedToWorkspaceFs": True, "importedFileCount": 42}),
     )
     monkeypatch.setattr("app.services.mcp_bootstrap.bootstrap_engineering_ops_mcp_files", AsyncMock(return_value=None))
 
@@ -647,12 +647,24 @@ async def test_stream_chat_turn_uses_coding_runtime_for_workspace_mode(monkeypat
         for p in payloads
     )
     assert any(
+        p.get("type") == "status_update"
+        and p.get("label") == "Workspace FS Ready"
+        and p.get("detail") == "Agent OS S3 repo import completed"
+        for p in payloads
+    )
+    assert any(
+        p.get("type") == "status_update"
+        and p.get("label") == "Skill Loaded"
+        and str(p.get("detail") or "").startswith("Developer Worker Runtime")
+        for p in payloads
+    )
+    assert any(
         p.get("type") == "tool_call_start"
         and p.get("tool_call_id") == "functions.grep_search:0"
         and p.get("tool_name") == "grep_search"
         for p in payloads
     )
-    assert session_request.session_id.endswith(":repo:tosi-n--smart-form:schema:wsrepo-v2")
+    assert session_request.session_id.endswith(":repo:tosi-n--smart-form:schema:wsrepo-v3")
     assert session_request.cwd == "/workspace/bp123/smart-form"
     send_message_call = next(call for call in call_order if call[0] == "send_message")
     stream_events_call = next(call for call in call_order if call[0] == "stream_events")
@@ -740,7 +752,7 @@ async def test_stream_chat_turn_uses_coding_runtime_for_non_engineering_workspac
 @pytest.mark.asyncio
 async def test_stream_chat_turn_reuses_existing_runtime_session_without_recreating(monkeypatch):
     orchestrator = WorkspaceToolRuntimeOrchestrator()
-    runtime_session_id = "engineering:workspace:repo:tosi-n--smart-form:schema:wsrepo-v2"
+    runtime_session_id = "engineering:workspace:repo:tosi-n--smart-form:schema:wsrepo-v3"
 
     async def fake_stream_events(_session_id: str, *, offset: int = 0):
         assert _session_id == runtime_session_id
@@ -1100,7 +1112,7 @@ async def test_workspace_coding_runtime_bootstraps_repo_before_first_message(mon
     get_session = AsyncMock(side_effect=[_runtime_not_found(), {"eventCount": 4}])
     send_message = AsyncMock(return_value={"accepted": True})
     ensure_workspace_exists = AsyncMock(return_value=None)
-    clone_repo_for_session = AsyncMock(return_value=None)
+    clone_repo_for_session = AsyncMock(return_value={"importedToWorkspaceFs": True, "importedFileCount": 42})
     mcp_bootstrap = AsyncMock(return_value=None)
     resolve_repo_context = AsyncMock(return_value=repo_context)
 
@@ -1138,7 +1150,7 @@ async def test_workspace_coding_runtime_bootstraps_repo_before_first_message(mon
 
     request = create_session.await_args.args[0]
     assert request.cwd == "/workspace/bp123/smart-form"
-    assert request.session_id == "engineering:workspace:repo:tosi-n--smart-form:schema:wsrepo-v2"
+    assert request.session_id == "engineering:workspace:repo:tosi-n--smart-form:schema:wsrepo-v3"
     assert any(
         p.get("type") == "runtime_checkpoint"
         and _checkpoint_payload(p).get("session_id") == request.session_id
@@ -1146,21 +1158,21 @@ async def test_workspace_coding_runtime_bootstraps_repo_before_first_message(mon
         for p in payloads
     )
     ensure_workspace_exists.assert_awaited_once_with(
-        "engineering:workspace:repo:tosi-n--smart-form:schema:wsrepo-v2",
+        "engineering:workspace:repo:tosi-n--smart-form:schema:wsrepo-v3",
         workspace_path="/workspace/bp123",
     )
     mcp_bootstrap.assert_awaited_once()
     clone_repo_for_session.assert_awaited_once_with(
-        "engineering:workspace:repo:tosi-n--smart-form:schema:wsrepo-v2",
+        "engineering:workspace:repo:tosi-n--smart-form:schema:wsrepo-v3",
         owner="tosi-n",
         name="smart-form",
         clone_path="/workspace/bp123/smart-form",
         access_token="ghs_test_token",
     )
-    assert get_session.await_args_list[0].args == ("engineering:workspace:repo:tosi-n--smart-form:schema:wsrepo-v2",)
-    assert get_session.await_args_list[1].args == ("engineering:workspace:repo:tosi-n--smart-form:schema:wsrepo-v2",)
+    assert get_session.await_args_list[0].args == ("engineering:workspace:repo:tosi-n--smart-form:schema:wsrepo-v3",)
+    assert get_session.await_args_list[1].args == ("engineering:workspace:repo:tosi-n--smart-form:schema:wsrepo-v3",)
     send_message.assert_awaited_once()
-    assert stream_event_calls == [("engineering:workspace:repo:tosi-n--smart-form:schema:wsrepo-v2", 4)]
+    assert stream_event_calls == [("engineering:workspace:repo:tosi-n--smart-form:schema:wsrepo-v3", 4)]
     assert any(p.get("type") == "content" and p.get("content") == "Repo ready" for p in payloads)
 
 
