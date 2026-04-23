@@ -527,6 +527,69 @@ async def test_handle_inbound_unscoped_slack_route_uses_engineering_hint(monkeyp
 
 
 @pytest.mark.asyncio
+async def test_handle_inbound_engineering_slack_requires_linked_sender(monkeypatch):
+    from app.services import agent_ping_bridge
+
+    fake_client = _FakeAgentPingClient()
+    existing_chat = SimpleNamespace(
+        id=UUID("33333333-3333-3333-3333-333333333333"),
+        title=None,
+        context_type="agent_ping",
+    )
+    monkeypatch.setattr(agent_ping_bridge, "AgentPingClient", lambda: fake_client)
+    monkeypatch.setattr(agent_ping_bridge, "_find_or_create_comm_session", AsyncMock(return_value=existing_chat))
+    monkeypatch.setattr(agent_ping_bridge, "_slack_sender_profile_member_user_id", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        agent_ping_bridge.workspace_tool_runtime_orchestrator,
+        "stream_chat_turn",
+        AsyncMock(side_effect=AssertionError("runtime should not start for an unlinked Slack sender")),
+    )
+    monkeypatch.setattr(
+        agent_ping_bridge,
+        "_resolve_inbound_route_context",
+        AsyncMock(
+            return_value=(
+                SimpleNamespace(
+                    business_profile_id=TEST_BP_ID,
+                    user_id=TEST_USER_ID,
+                    agent_id="main",
+                    route_link_id=None,
+                ),
+                SimpleNamespace(
+                    ops_domain="engineering_ops",
+                    metadata_json={},
+                    user_id=UUID(TEST_USER_ID),
+                    agent_id="main",
+                    priority=25,
+                ),
+                UUID(TEST_BP_ID),
+            )
+        ),
+    )
+
+    db = _FakeDb()
+    await agent_ping_bridge.handle_inbound(
+        db,
+        {
+            "provider": "slack",
+            "account_id": "T999",
+            "team_id": "T999",
+            "peer_id": "C123",
+            "peer_kind": "channel",
+            "thread_id": "171111.222",
+            "event_type": "app_mention",
+            "user": "U999",
+            "text": "<@U999> fix the repository tests",
+        },
+    )
+
+    assert fake_client.sent
+    assert "Slack account is not linked" in str(fake_client.sent[0]["text"])
+    assert existing_chat.context_type == "agent_ping"
+    assert db.flushes == 0
+
+
+@pytest.mark.asyncio
 async def test_handle_inbound_slack_channel_mentions_include_continue_button(monkeypatch):
     from app.services import agent_ping_bridge
 
@@ -737,6 +800,11 @@ async def test_engineering_slack_mention_streams_runtime_progress_and_final(monk
         AsyncMock(return_value="Stimulir resolved the Slack repository reference to https://github.com/acme/site."),
     )
     monkeypatch.setattr(
+        agent_ping_bridge,
+        "_slack_sender_profile_member_user_id",
+        AsyncMock(return_value=UUID(TEST_USER_ID)),
+    )
+    monkeypatch.setattr(
         agent_ping_bridge.workspace_tool_runtime_orchestrator,
         "stream_chat_turn",
         fake_stream_chat_turn,
@@ -745,7 +813,7 @@ async def test_engineering_slack_mention_streams_runtime_progress_and_final(monk
     db = _FakeDb()
     await agent_ping_bridge._handle_engineering_slack_mention(
         db,
-        payload={"provider": "slack", "event_ts": "171111.222"},
+        payload={"provider": "slack", "team_id": "T999", "user": "U999", "event_ts": "171111.222"},
         session_key="agent:main:slack:channel:C123:thread:171111.222",
         send_route={
             "channel": "slack",
@@ -783,6 +851,7 @@ async def test_engineering_slack_mention_streams_runtime_progress_and_final(monk
     assert context["chat_mode"] == "workspace"
     assert context["surface_mode"] == "slack"
     assert context["permission_mode"] == "bypass"
+    assert context["slack_sender_profile_member_user_id"] == TEST_USER_ID
     assert str(context["sessionId"]).startswith("slack-eng:")
     prompt = captured["messages"][0]["content"]
     assert "<@U999>" not in prompt

@@ -8,11 +8,12 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional
 from urllib.parse import urlencode
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import and_, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-from app.models.communication import CommunicationRouteLink
+from app.models.communication import CommunicationRouteLink, SlackWorkspaceMember
+from app.models.user import ProfileMember, User
 from app.services.agent_ping_client import AgentPingClient
 from app.services.communication_channels import resolve_communication_route, upsert_communication_route_link
 from app.services.context_studio_artifacts import normalize_chat_markdown_content, strip_artifact_markup_for_stream
@@ -27,6 +28,7 @@ from app.services.workspace_runtime_identity import (
 from app.services.workspace_tool_runtime_orchestrator import workspace_tool_runtime_orchestrator
 
 logger = logging.getLogger(__name__)
+_MAX_SLACK_PROGRESS_UPDATES = 4
 _THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 _OPEN_THINK_TAG_RE = re.compile(r"<think>.*$", re.DOTALL | re.IGNORECASE)
 _SLACK_USER_MENTION_RE = re.compile(r"<@[A-Z0-9][A-Z0-9._-]*(?:\|[^>]+)?>")
@@ -741,11 +743,14 @@ def _continue_in_stimulir_url(
     ops_domain: str,
     month_key: str | None = None,
 ) -> str:
-    base = (
-        str(getattr(settings, "CONSOLE_PUBLIC_ORIGIN", "") or "")
-        or str(getattr(settings, "APP_BASE_URL", "") or "")
-        or "http://localhost:5174"
-    ).rstrip("/")
+    configured_base = str(getattr(settings, "CONSOLE_PUBLIC_ORIGIN", "") or "") or str(
+        getattr(settings, "APP_BASE_URL", "") or ""
+    )
+    if configured_base:
+        base = configured_base.rstrip("/")
+    else:
+        base = "http://localhost:5174"
+        logger.warning("CONSOLE_PUBLIC_ORIGIN/APP_BASE_URL is not configured; Slack continue URL will use localhost")
     if not chat_id:
         return base
     params = {
@@ -814,15 +819,8 @@ def _slack_audit_metadata(
     ops_domain: str,
     continue_url: str | None = None,
 ) -> Dict[str, Any]:
-    sender_user_id = (
-        payload.get("sender_user_id")
-        or payload.get("slack_user_id")
-        or payload.get("user_id")
-        or payload.get("user")
-    )
-    event = payload.get("event") if isinstance(payload.get("event"), dict) else {}
-    if not sender_user_id:
-        sender_user_id = event.get("user")
+    event = _slack_event(payload)
+    sender_user_id = _slack_sender_user_id(payload)
     return {
         "source": "slack",
         "provider": provider,
@@ -841,6 +839,70 @@ def _slack_audit_metadata(
         "slack_event_ts": payload.get("event_ts") or payload.get("ts") or event.get("event_ts") or event.get("ts"),
         "continue_url": continue_url,
     }
+
+
+def _slack_event(payload: Dict[str, Any]) -> Dict[str, Any]:
+    event = payload.get("event")
+    return event if isinstance(event, dict) else {}
+
+
+def _slack_sender_user_id(payload: Dict[str, Any]) -> str:
+    event = _slack_event(payload)
+    sender_user_id = (
+        payload.get("sender_user_id")
+        or payload.get("slack_user_id")
+        or payload.get("user_id")
+        or payload.get("user")
+        or event.get("user")
+    )
+    return str(sender_user_id or "").strip()
+
+
+def _slack_team_id(payload: Dict[str, Any], account_id: str | None) -> str:
+    event = _slack_event(payload)
+    team_id = (
+        payload.get("team_id")
+        or payload.get("team")
+        or event.get("team_id")
+        or event.get("team")
+        or account_id
+    )
+    return str(team_id or "").strip()
+
+
+async def _slack_sender_profile_member_user_id(
+    db: AsyncSession,
+    *,
+    business_profile_id: UUID,
+    account_id: str | None,
+    payload: Dict[str, Any],
+) -> UUID | None:
+    slack_user_id = _slack_sender_user_id(payload)
+    team_id = _slack_team_id(payload, account_id)
+    if not slack_user_id or not team_id:
+        return None
+
+    result = await db.execute(
+        select(User.id)
+        .join(ProfileMember, ProfileMember.user_id == User.id)
+        .join(
+            SlackWorkspaceMember,
+            and_(
+                SlackWorkspaceMember.business_profile_id == ProfileMember.profile_id,
+                func.lower(SlackWorkspaceMember.email) == func.lower(User.email),
+            ),
+        )
+        .where(
+            ProfileMember.profile_id == business_profile_id,
+            SlackWorkspaceMember.business_profile_id == business_profile_id,
+            SlackWorkspaceMember.team_id == team_id,
+            SlackWorkspaceMember.slack_user_id == slack_user_id,
+            SlackWorkspaceMember.is_bot.is_(False),
+            SlackWorkspaceMember.is_deleted.is_(False),
+        )
+        .limit(1)
+    )
+    return result.scalar_one_or_none()
 
 
 def _payload_has_slack_app_mention(payload: Dict[str, Any]) -> bool:
@@ -1165,6 +1227,28 @@ async def _handle_engineering_slack_mention(
         )
         return
 
+    try:
+        sender_profile_member_user_id = await _slack_sender_profile_member_user_id(
+            db,
+            business_profile_id=business_profile_id,
+            account_id=account_id,
+            payload=payload,
+        )
+    except Exception as exc:
+        logger.warning("Failed to verify Slack sender profile membership: %s", exc)
+        sender_profile_member_user_id = None
+    if sender_profile_member_user_id is None:
+        await client.send_message(
+            session_key=session_key,
+            text=(
+                "I couldn't start the EngineeringOps session because your Slack account is not linked "
+                "to a Stimulir user on this business profile. Ask a profile admin to add you and sync Slack members."
+            ),
+            attachments=[],
+            **send_route,
+        )
+        return
+
     chat_id = getattr(comm_chat, "id", None)
     if chat_id is None:
         await client.send_message(
@@ -1194,9 +1278,9 @@ async def _handle_engineering_slack_mention(
         session_key=session_key,
     )
     coding_intent = infer_engineering_coding_intent(cleaned_text)
-    # Slack app mentions are explicit user handoffs. Runtime bypass skips
-    # per-tool confirmation prompts, while route owner and business-profile
-    # authorization still scope repo selection and persisted session access.
+    # Slack app mentions are explicit user handoffs from a synced Slack member.
+    # Runtime bypass skips per-tool confirmation prompts only after sender
+    # membership is verified; route owner/profile scope repo selection and chat access.
     runtime_context: Dict[str, Any] = {
         "business_profile_id": str(business_profile_id),
         "chat_mode": "workspace",
@@ -1209,6 +1293,7 @@ async def _handle_engineering_slack_mention(
         "sandbox_permission_profile": "full",
         "permission_mode": "bypass",
         "communication_session_key": session_key,
+        "slack_sender_profile_member_user_id": str(sender_profile_member_user_id),
         "slack": {
             "account_id": account_id,
             "peer_id": peer_id,
@@ -1281,7 +1366,7 @@ async def _handle_engineering_slack_mention(
 
     async def send_progress(key: str, message: str) -> None:
         nonlocal progress_count
-        if key in progress_keys or progress_count >= 4:
+        if key in progress_keys or progress_count >= _MAX_SLACK_PROGRESS_UPDATES:
             return
         cleaned = _sanitize_channel_response(provider, message)
         if not cleaned:
@@ -1567,18 +1652,7 @@ async def handle_inbound(db: AsyncSession, payload: Dict[str, Any]) -> None:
         business_profile_id=profile_uuid,
         ops_domain=ops_domain,
     )
-    if slack_channel_mention:
-        label = DOMAIN_LABELS.get(ops_domain, "Ops")
-        comm_chat.title = (getattr(comm_chat, "title", None) or f"{label} — Slack")
-        if ops_domain == "engineering_ops":
-            comm_chat.context_type = "agent_ping_engineering"
-        elif ops_domain == "growth_ops":
-            comm_chat.context_type = "agent_ping_growth"
-        else:
-            comm_chat.context_type = "agent_ping_finance"
-    history = await _load_recent_comm_history(db, comm_chat, session_key=session_key)
-
-    if _is_engineering_slack_channel_mention(
+    should_route_engineering_runtime = _is_engineering_slack_channel_mention(
         provider=provider,
         peer_id=peer_id,
         peer_kind=peer_kind,
@@ -1587,7 +1661,8 @@ async def handle_inbound(db: AsyncSession, payload: Dict[str, Any]) -> None:
         mentioned_domain=mentioned_domain,
         text=text,
         payload=payload,
-    ):
+    )
+    if should_route_engineering_runtime:
         await _handle_engineering_slack_mention(
             db,
             payload=payload,
@@ -1605,6 +1680,17 @@ async def handle_inbound(db: AsyncSession, payload: Dict[str, Any]) -> None:
             comm_chat=comm_chat,
         )
         return
+
+    if slack_channel_mention:
+        label = DOMAIN_LABELS.get(ops_domain, "Ops")
+        comm_chat.title = (getattr(comm_chat, "title", None) or f"{label} — Slack")
+        if ops_domain == "engineering_ops":
+            comm_chat.context_type = "agent_ping_engineering"
+        elif ops_domain == "growth_ops":
+            comm_chat.context_type = "agent_ping_growth"
+        else:
+            comm_chat.context_type = "agent_ping_finance"
+    history = await _load_recent_comm_history(db, comm_chat, session_key=session_key)
 
     # ── Chase session: receipt ingestion + LLM-driven conversation ────
     is_chase = session_key and session_key.startswith("chase:")
