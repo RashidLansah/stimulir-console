@@ -18,6 +18,7 @@ from app.services.communication_channels import resolve_communication_route, ups
 from app.services.context_studio_artifacts import normalize_chat_markdown_content, strip_artifact_markup_for_stream
 from app.services.trace_logger import ChatTraceLogger
 from app.services.growth_llm import GrowthLLMClient
+from app.services.ops_domains import DOMAIN_ALIASES, DOMAIN_LABELS, DOMAIN_SYSTEM_PROMPTS
 from app.services.workspace_runtime_identity import (
     build_workspace_coding_prompt_pack,
     build_workspace_runtime_identity_block,
@@ -29,6 +30,7 @@ logger = logging.getLogger(__name__)
 _THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 _OPEN_THINK_TAG_RE = re.compile(r"<think>.*$", re.DOTALL | re.IGNORECASE)
 _SLACK_USER_MENTION_RE = re.compile(r"<@[A-Z0-9][A-Z0-9._-]*(?:\|[^>]+)?>")
+# Slack special mentions render like user tokens and should not influence domain/runtime routing.
 _SLACK_SPECIAL_MENTION_RE = re.compile(r"<!(?:channel|here|everyone)(?:\|[^>]+)?>", re.IGNORECASE)
 _ENGINEERING_WORKSPACE_HINT_RE = re.compile(
     r"\b("
@@ -404,30 +406,6 @@ async def _handle_receipt_from_slack(
         f"It's now pending approval in Stimulir with {confidence:.0f}% confidence."
     )
 
-
-DOMAIN_ALIASES: Dict[str, str] = {
-    "finance": "finance_ops",
-    "finance_ops": "finance_ops",
-    "accounting": "finance_ops",
-    "engineering": "engineering_ops",
-    "engineering_ops": "engineering_ops",
-    "dev": "engineering_ops",
-    "growth": "growth_ops",
-    "growth_ops": "growth_ops",
-    "sales": "growth_ops",
-}
-
-DOMAIN_LABELS: Dict[str, str] = {
-    "finance_ops": "Finance",
-    "engineering_ops": "Engineering",
-    "growth_ops": "Growth",
-}
-
-DOMAIN_SYSTEM_PROMPTS: Dict[str, str] = {
-    "finance_ops": "You are Stimulir's finance assistant. Focus on accounting, invoices, expenses, reconciliation, and financial reporting.",
-    "engineering_ops": "You are Stimulir's engineering assistant. Focus on code reviews, sprint planning, deployments, and technical tasks.",
-    "growth_ops": "You are Stimulir's growth assistant. Focus on leads, signals, pipeline, outreach, and market intelligence.",
-}
 
 CHANNEL_RESPONSE_CONTRACTS: Dict[str, str] = {
     "slack": (
@@ -1187,9 +1165,19 @@ async def _handle_engineering_slack_mention(
         )
         return
 
+    chat_id = getattr(comm_chat, "id", None)
+    if chat_id is None:
+        await client.send_message(
+            session_key=session_key,
+            text="I couldn't start the EngineeringOps session because the Slack conversation was not persisted yet.",
+            attachments=[],
+            **send_route,
+        )
+        return
+
     current_month_key = datetime.utcnow().strftime("%Y-%m")
     continue_url = _continue_in_stimulir_url(
-        chat_id=getattr(comm_chat, "id", None),
+        chat_id=chat_id,
         ops_domain="engineering_ops",
         month_key=current_month_key,
     )

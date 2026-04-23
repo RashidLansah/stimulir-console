@@ -38,7 +38,10 @@ from app.api import deps
 from app.api.business_scope import resolve_authorized_business_scope
 from app.api.v1.business_settings import check_business_owner_access
 from app.services.agent_ping_client import AgentPingClient
+from app.models.agent_trace import AgentChat, AgentMessage
+from app.models.business_operation import BusinessOperation
 from app.models.communication import CommunicationOAuthState, CommunicationRouteLink
+from app.services.ops_domains import DOMAIN_ALIASES, DOMAIN_LABELS, normalize_ops_domain
 from app.services.supabase_storage import supabase_storage_service
 from app.services.agent_ping_bridge import handle_inbound
 from app.services.communication_channels import (
@@ -53,17 +56,6 @@ from app.services.communication_channels import (
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
-
-HISTORY_DOMAIN_ALIASES = {
-    "finance": "finance_ops",
-    "finance_ops": "finance_ops",
-    "finance_accounting": "finance_ops",
-    "engineering": "engineering_ops",
-    "engineering_ops": "engineering_ops",
-    "growth": "growth_ops",
-    "growth_ops": "growth_ops",
-}
-
 
 def _require_token(request: Request):
     token = request.headers.get("X-Agent-Ping-Token")
@@ -92,8 +84,7 @@ def _has_slack_runtime_config() -> bool:
 
 
 def _normalize_history_domain(value: Optional[str]) -> Optional[str]:
-    raw = str(value or "").strip().lower()
-    return HISTORY_DOMAIN_ALIASES.get(raw)
+    return normalize_ops_domain(value)
 
 
 def _has_telegram_runtime_config() -> bool:
@@ -438,13 +429,7 @@ async def handle_slack_slash_command(
     channel_id = str(form.get("channel_id") or "").strip() or None
     thread_ts = str(form.get("thread_ts") or "").strip() or None
 
-    from app.services.agent_ping_bridge import (
-        DOMAIN_ALIASES,
-        DOMAIN_LABELS,
-        derive_session_key,
-        parse_command,
-        _list_recent_sessions,
-    )
+    from app.services.agent_ping_bridge import derive_session_key, parse_command, _list_recent_sessions
 
     resolved = await resolve_communication_route(
         db,
@@ -534,7 +519,6 @@ async def handle_slack_slash_command(
         # Close the current scoped session only.
         if session_key:
             try:
-                from app.models.agent_trace import AgentChat
                 old_result = await db.execute(
                     select(AgentChat).where(
                         AgentChat.communication_provider == "slack",
@@ -794,8 +778,6 @@ async def list_communication_session_history(
     )
     bp_id = scope.business_profile_id if scope else None
 
-    from app.models.agent_trace import AgentChat, AgentMessage
-
     def _chat_history_domain(chat: AgentChat) -> str:
         ctx = str(chat.context_type or "").strip().lower()
         title = str(chat.title or "").strip().lower()
@@ -830,7 +812,6 @@ async def list_communication_session_history(
     if bp_id:
         query = query.where(AgentChat.business_profile_id == bp_id)
     if normalized_domain:
-        from app.models.business_operation import BusinessOperation
         query = query.join(BusinessOperation, AgentChat.business_operation_id == BusinessOperation.id, isouter=True)
         if normalized_domain == "engineering_ops":
             query = query.where(

@@ -19,21 +19,10 @@ from app.services.context_studio_run_store import (
     build_internal_chat_session_key,
     externalize_chat_session_key,
 )
+from app.services.ops_domains import DOMAIN_ALIASES
 
 router = APIRouter()
 
-
-DOMAIN_ALIASES = {
-    "finance": "finance_ops",
-    "finance_ops": "finance_ops",
-    "finance_accounting": "finance_ops",
-    "engineering": "engineering_ops",
-    "engineering_ops": "engineering_ops",
-    "growth": "growth_ops",
-    "growth_ops": "growth_ops",
-    "legal": "legal_ops",
-    "legal_ops": "legal_ops",
-}
 
 FINANCE_CONTEXT_TYPES = {
     "finance_chat",
@@ -366,24 +355,36 @@ def _to_frontend_session(chat: AgentChat, *, session_key: str) -> FrontendChatSe
     )
 
 
+def _clean_owner_uuid(value: Any) -> Optional[str]:
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    try:
+        return str(UUID(raw))
+    except Exception:
+        return None
+
+
 def _frontend_session_owner_ids(chat: AgentChat) -> set[str]:
     owners: set[str] = set()
 
     operation = getattr(chat, "business_operation", None)
-    op_created_by = getattr(operation, "created_by", None)
+    op_created_by = _clean_owner_uuid(getattr(operation, "created_by", None))
     if op_created_by:
-        owners.add(str(op_created_by))
+        owners.add(op_created_by)
 
     internal_key = str(chat.communication_session_key or "").strip()
     if ":" in internal_key:
-        owners.add(internal_key.split(":", 1)[0])
+        session_owner = _clean_owner_uuid(internal_key.split(":", 1)[0])
+        if session_owner:
+            owners.add(session_owner)
 
     for message in list(chat.messages or []):
         payload = message.json_response if isinstance(message.json_response, dict) else {}
         for key in ("route_owner_user_id", "owner_user_id", "created_by", "createdBy"):
-            value = str(payload.get(key) or "").strip()
-            if value:
-                owners.add(value)
+            owner_value = _clean_owner_uuid(payload.get(key))
+            if owner_value:
+                owners.add(owner_value)
 
     return owners
 
