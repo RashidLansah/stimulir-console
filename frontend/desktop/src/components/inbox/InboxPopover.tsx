@@ -20,13 +20,13 @@ import { AnimatePresence, motion } from 'framer-motion';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { cn } from '@/lib/utils';
 import apiClient from '@/lib/api/client';
+import { agentPingChatApi } from '@/lib/api/agent-ping-chat';
 import {
   clearNotificationsViaCapability,
   deleteNotificationViaCapability,
   getUnreadNotificationCountViaCapability,
   listNotificationsViaCapability,
   markAllNotificationsReadViaCapability,
-  markNotificationReadViaCapability,
   openNotificationViaCapability,
 } from '@/lib/api/notifications';
 import { useBusiness } from '@/lib/business-context';
@@ -389,8 +389,57 @@ export function InboxPopover({
   const badgeCount = unseenChatCount + unreadCount;
 
   const refreshHistorySessions = useCallback(() => {
-    setHistorySessions(getLocalChatHistorySessions({ allowedDomains }).slice(0, 30));
-  }, [allowedDomains]);
+    const localSessions = getLocalChatHistorySessions({ allowedDomains }).slice(0, 30);
+    setHistorySessions(localSessions);
+
+    if (!activeProfile?.id) return;
+    void agentPingChatApi
+      .listCommunicationSessions(activeProfile.id)
+      .then((response) => {
+        const backendSessions: LocalChatHistorySession[] = (response.sessions || [])
+          .map((session) => {
+            const domain = String(session.domain || '').trim();
+            if (!domain || !allowedDomains.includes(domain)) return null;
+            const createdAt = session.created_at || new Date().toISOString();
+            const updatedAt = session.updated_at || session.completed_at || createdAt;
+            const provider = String(session.provider || 'chat').trim();
+            return {
+              id: String(session.id || ''),
+              mode: 'chat',
+              title: session.title || `${provider.toUpperCase()} conversation`,
+              createdAt,
+              updatedAt,
+              messageCount: Number(session.message_count || (session.has_messages ? 1 : 0)),
+              metadata: {
+                domain,
+                threadType: 'month_workspace',
+                operationType: provider === 'slack' ? 'slack' : 'communication',
+                summary: provider === 'slack' ? 'Slack channel conversation' : 'Communication channel conversation',
+                businessProfileId: activeProfile.id,
+                topicId: `communication:${session.id}`,
+              },
+            } satisfies LocalChatHistorySession;
+          })
+          .filter(Boolean) as LocalChatHistorySession[];
+
+        const mergedById = new Map<string, LocalChatHistorySession>();
+        for (const item of [...localSessions, ...backendSessions]) {
+          if (!item.id) continue;
+          const existing = mergedById.get(item.id);
+          if (!existing || new Date(item.updatedAt).getTime() > new Date(existing.updatedAt).getTime()) {
+            mergedById.set(item.id, item);
+          }
+        }
+        setHistorySessions(
+          [...mergedById.values()]
+            .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime())
+            .slice(0, 50)
+        );
+      })
+      .catch((error) => {
+        console.debug('Failed to load communication chat history:', error);
+      });
+  }, [activeProfile?.id, allowedDomains]);
 
   // Close on click outside
   useEffect(() => {
@@ -440,20 +489,6 @@ export function InboxPopover({
       console.log('Failed to fetch notifications:', error);
     } finally {
       setLoading(false);
-    }
-  };
-
-  const markAsRead = async (notificationId: string) => {
-    try {
-      await markNotificationReadViaCapability({
-        notificationId,
-        businessProfileId: activeProfile?.id,
-        opsDomain: currentOpsDomain,
-      });
-      setNotifications((prev) => prev.map((n) => (n.id === notificationId ? { ...n, is_read: true } : n)));
-      setUnreadCount((prev) => Math.max(0, prev - 1));
-    } catch (error) {
-      console.error('Failed to mark notification as read:', error);
     }
   };
 
@@ -891,6 +926,9 @@ export function InboxPopover({
                       const tags = getHistoryTags(sessionItem);
                       const isCurrent = currentChatDescriptor?.session?.id === sessionItem.id;
                       const sessionSummary = sessionItem.metadata?.summary?.trim();
+                      const isCommunicationSession =
+                        sessionItem.metadata?.operationType === 'slack' ||
+                        sessionItem.metadata?.operationType === 'communication';
                       const isUnseen = (() => {
                         const seenAt = seenMap[sessionItem.id];
                         if (!seenAt) return true;
@@ -938,18 +976,20 @@ export function InboxPopover({
                             </div>
                           </button>
 
-                          <button
-                            type="button"
-                            onClick={(event) => {
-                              event.stopPropagation();
-                              deleteChatSession(sessionItem.id);
-                            }}
-                            className="absolute right-1.5 top-1.5 rounded-md p-1 text-muted-foreground opacity-0 transition-opacity hover:bg-destructive/10 hover:text-destructive group-hover:opacity-100"
-                            aria-label={`Delete ${sessionItem.title || 'conversation'}`}
-                            title="Delete conversation"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
+                          {!isCommunicationSession ? (
+                            <button
+                              type="button"
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                deleteChatSession(sessionItem.id);
+                              }}
+                              className="absolute right-1.5 top-1.5 rounded-md p-1 text-muted-foreground opacity-0 transition-opacity hover:bg-destructive/10 hover:text-destructive group-hover:opacity-100"
+                              aria-label={`Delete ${sessionItem.title || 'conversation'}`}
+                              title="Delete conversation"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          ) : null}
                         </div>
                       );
                     })}

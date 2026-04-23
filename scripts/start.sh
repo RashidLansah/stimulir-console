@@ -583,7 +583,7 @@ load_env() {
             export CODE_RUNTIME_IMAGE_TAG="$resolved_code_runtime_tag"
             log_info "Resolved CODE_RUNTIME_IMAGE_TAG=${CODE_RUNTIME_IMAGE_TAG} from GitHub releases"
         else
-            export CODE_RUNTIME_IMAGE_TAG="${CODE_RUNTIME_IMAGE_TAG_FALLBACK:-0.1.6}"
+            export CODE_RUNTIME_IMAGE_TAG="${CODE_RUNTIME_IMAGE_TAG_FALLBACK:-0.1.22}"
             log_info "Defaulting CODE_RUNTIME_IMAGE_TAG=${CODE_RUNTIME_IMAGE_TAG}"
         fi
     fi

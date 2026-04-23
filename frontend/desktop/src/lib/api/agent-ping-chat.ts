@@ -135,13 +135,17 @@ export const agentPingChatApi = {
 export interface CommunicationSessionSummary {
   id: string;
   title: string;
+  domain?: string;
   provider?: string;
   communication_session_key?: string;
   status: string;
   context_type?: string;
   has_messages: boolean;
+  message_count?: number;
   created_at?: string;
+  updated_at?: string;
   completed_at?: string;
+  continue_url?: string;
 }
 
 export interface CommunicationSessionHistory {

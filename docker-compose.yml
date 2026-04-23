@@ -255,7 +255,7 @@ services:
 
   # Optional Code Runtime (EngineeringOps developer worker)
   code-runtime:
-    image: ghcr.io/tosi-n/code-runtime:${CODE_RUNTIME_IMAGE_TAG:-0.1.14}
+    image: ghcr.io/tosi-n/code-runtime:${CODE_RUNTIME_IMAGE_TAG:-0.1.22}
     platform: linux/amd64
     environment:
       - CODE_RUNTIME_API_KEY=${CODE_RUNTIME_API_KEY:-code-runtime-dev-token}

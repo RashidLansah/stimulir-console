@@ -19,28 +19,25 @@ from app.services.context_studio_run_store import (
     build_internal_chat_session_key,
     externalize_chat_session_key,
 )
+from app.services.ops_domains import DOMAIN_ALIASES
 
 router = APIRouter()
 
 
-DOMAIN_ALIASES = {
-    "finance": "finance_ops",
-    "finance_ops": "finance_ops",
-    "finance_accounting": "finance_ops",
-    "engineering": "engineering_ops",
-    "engineering_ops": "engineering_ops",
-    "growth": "growth_ops",
-    "growth_ops": "growth_ops",
-    "legal": "legal_ops",
-    "legal_ops": "legal_ops",
-}
-
 FINANCE_CONTEXT_TYPES = {
     "finance_chat",
     "finance_chat_stream",
+    "agent_ping",
+    "agent_ping_finance",
+    "agent_ping_receipt",
 }
 ENGINEERING_CONTEXT_TYPES = {
     "engineering_ops_chat",
+    "agent_ping_engineering",
+    "agent_ping_engineering_workspace",
+}
+GROWTH_CONTEXT_TYPES = {
+    "agent_ping_growth",
 }
 LEGAL_CONTEXT_TYPES = {
     "legal_ops_chat",
@@ -140,7 +137,7 @@ def _infer_domain(chat: AgentChat) -> str:
         return "finance_ops"
     if ctx in ENGINEERING_CONTEXT_TYPES or "engineering" in ctx:
         return "engineering_ops"
-    if ctx.startswith("growth") or ctx.startswith("agent_chat"):
+    if ctx in GROWTH_CONTEXT_TYPES or ctx.startswith("growth") or ctx.startswith("agent_chat"):
         return "growth_ops"
     if ctx in LEGAL_CONTEXT_TYPES or "legal" in ctx:
         return "legal_ops"
@@ -358,6 +355,45 @@ def _to_frontend_session(chat: AgentChat, *, session_key: str) -> FrontendChatSe
     )
 
 
+def _clean_owner_uuid(value: Any) -> Optional[str]:
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    try:
+        return str(UUID(raw))
+    except ValueError:
+        return None
+
+
+def _frontend_session_owner_ids(chat: AgentChat) -> set[str]:
+    owners: set[str] = set()
+
+    operation = getattr(chat, "business_operation", None)
+    op_created_by = _clean_owner_uuid(getattr(operation, "created_by", None))
+    if op_created_by:
+        owners.add(op_created_by)
+
+    internal_key = str(chat.communication_session_key or "").strip()
+    if ":" in internal_key:
+        session_owner = _clean_owner_uuid(internal_key.split(":", 1)[0])
+        if session_owner:
+            owners.add(session_owner)
+
+    for message in list(chat.messages or []):
+        payload = message.json_response if isinstance(message.json_response, dict) else {}
+        for key in ("route_owner_user_id", "owner_user_id", "created_by", "createdBy"):
+            owner_value = _clean_owner_uuid(payload.get(key))
+            if owner_value:
+                owners.add(owner_value)
+
+    return owners
+
+
+def _frontend_session_belongs_to_user(chat: AgentChat, user_id: UUID) -> bool:
+    user_value = str(user_id)
+    return user_value in _frontend_session_owner_ids(chat)
+
+
 async def _member_profile_ids(db: AsyncSession, user_id: UUID) -> List[UUID]:
     result = await db.execute(select(ProfileMember.profile_id).where(ProfileMember.user_id == user_id))
     return list(result.scalars().all())
@@ -435,8 +471,11 @@ async def list_chat_sessions(
     if normalized_domain == "finance_ops":
         filters.append(
             or_(
-                BusinessOperation.domain == "finance_accounting",
+                BusinessOperation.domain.in_(["finance", "finance_accounting", "finance_ops"]),
                 AgentChat.context_type.in_(FINANCE_CONTEXT_TYPES),
+                AgentChat.context_type.ilike("%finance%"),
+                AgentChat.context_type.ilike("%account%"),
+                AgentChat.context_type == "agent_chat_browser",
             )
         )
     elif normalized_domain == "engineering_ops":
@@ -450,8 +489,9 @@ async def list_chat_sessions(
         filters.append(
             or_(
                 BusinessOperation.domain == "growth_ops",
-                AgentChat.context_type.like("growth%"),
-                AgentChat.context_type.like("agent_chat%"),
+                AgentChat.context_type.in_(GROWTH_CONTEXT_TYPES),
+                AgentChat.context_type.ilike("%growth%"),
+                AgentChat.context_type.ilike("agent_chat%"),
             )
         )
     elif normalized_domain == "legal_ops":
@@ -507,6 +547,38 @@ async def list_chat_sessions(
         )
         summaries.append(summary)
     return summaries
+
+
+@router.get("/frontend/{session_id}", response_model=FrontendChatSessionOut)
+async def get_frontend_chat_session_by_id(
+    session_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+    db_user=Depends(rbac.get_db_user),
+):
+    stmt = (
+        select(AgentChat)
+        .where(AgentChat.id == session_id)
+        .options(
+            selectinload(AgentChat.messages).selectinload(AgentMessage.tool_calls),
+            selectinload(AgentChat.business_operation),
+        )
+    )
+    chat = (await db.execute(stmt)).scalar_one_or_none()
+    if chat is None:
+        raise HTTPException(status_code=404, detail="Chat session not found")
+
+    user_id = UUID(current_user["id"])
+    is_superadmin = bool(getattr(db_user, "is_superadmin", False))
+    if not is_superadmin:
+        if chat.business_profile_id:
+            memberships = await _member_profile_ids(db, user_id)
+            if chat.business_profile_id not in memberships:
+                raise HTTPException(status_code=403, detail="Not a member of this business profile")
+        if not _frontend_session_belongs_to_user(chat, user_id):
+            raise HTTPException(status_code=403, detail="Not allowed to restore this chat session")
+
+    return _to_frontend_session(chat, session_key=str(chat.id))
 
 
 @router.get("/{session_id}", response_model=ChatSessionDetailOut)
