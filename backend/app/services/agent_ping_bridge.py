@@ -3,7 +3,7 @@ import re
 import html
 import hashlib
 import json
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 from urllib.parse import urlencode
 from uuid import UUID
@@ -352,7 +352,7 @@ async def _handle_receipt_from_slack(
         "receipt_image_url": image_url,
         "receipt_image_name": image_name,
         "receipt_source": "slack_dm",
-        "receipt_matched_at": datetime.utcnow().isoformat(),
+        "receipt_matched_at": datetime.now(timezone.utc).isoformat(),
         "receipt_user_note": text or "",
         "needs_context": False,
         "needs_context_reason": None,
@@ -1175,7 +1175,7 @@ async def _handle_engineering_slack_mention(
         )
         return
 
-    current_month_key = datetime.utcnow().strftime("%Y-%m")
+    current_month_key = datetime.now(timezone.utc).strftime("%Y-%m")
     continue_url = _continue_in_stimulir_url(
         chat_id=chat_id,
         ops_domain="engineering_ops",
@@ -1583,7 +1583,7 @@ async def handle_inbound(db: AsyncSession, payload: Dict[str, Any]) -> None:
         peer_id=peer_id,
         peer_kind=peer_kind,
         ops_domain=ops_domain,
-        route_has_domain=route_link is not None,
+        route_has_domain=bool(getattr(route_link, "ops_domain", None)),
         mentioned_domain=mentioned_domain,
         text=text,
         payload=payload,
@@ -1648,7 +1648,7 @@ async def handle_inbound(db: AsyncSession, payload: Dict[str, Any]) -> None:
             response.get("content") if response.get("success") else "I ran into an error processing that."
         )
 
-        current_month_key = datetime.utcnow().strftime("%Y-%m")
+        current_month_key = datetime.now(timezone.utc).strftime("%Y-%m")
         async with ChatTraceLogger(
             db,
             existing_chat=comm_chat,
@@ -1724,7 +1724,7 @@ async def handle_inbound(db: AsyncSession, payload: Dict[str, Any]) -> None:
         "growth_ops": "growth",
     }.get(ops_domain, "finance_accounting")
 
-    current_month_key = datetime.utcnow().strftime("%Y-%m")
+    current_month_key = datetime.now(timezone.utc).strftime("%Y-%m")
     continue_url = (
         _continue_in_stimulir_url(
             chat_id=getattr(comm_chat, "id", None),

@@ -140,6 +140,8 @@ _SEND_EMAIL_FOLLOW_THROUGH_RE = re.compile(
     r")\b",
     re.IGNORECASE,
 )
+# v3 starts fresh repo sessions after Agent OS S3 import metadata became part
+# of the bootstrap contract; older v2 sessions may lack the imported workspace.
 _ENGINEERING_WORKSPACE_SESSION_SCHEMA_VERSION = "wsrepo-v3"
 _WORKSPACE_QUERY_STOPWORDS = {
     "the",

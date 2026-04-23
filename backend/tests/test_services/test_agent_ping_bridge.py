@@ -476,6 +476,57 @@ async def test_handle_inbound_routes_engineering_slack_channel_mentions_to_runti
 
 
 @pytest.mark.asyncio
+async def test_handle_inbound_unscoped_slack_route_uses_engineering_hint(monkeypatch):
+    from app.services import agent_ping_bridge
+
+    fake_client = _FakeAgentPingClient()
+    existing_chat = SimpleNamespace(id=UUID("33333333-3333-3333-3333-333333333333"))
+    runtime_handler = AsyncMock()
+    monkeypatch.setattr(agent_ping_bridge, "AgentPingClient", lambda: fake_client)
+    monkeypatch.setattr(agent_ping_bridge, "_find_or_create_comm_session", AsyncMock(return_value=existing_chat))
+    monkeypatch.setattr(agent_ping_bridge, "_handle_engineering_slack_mention", runtime_handler)
+    monkeypatch.setattr(
+        agent_ping_bridge,
+        "_resolve_inbound_route_context",
+        AsyncMock(
+            return_value=(
+                SimpleNamespace(
+                    business_profile_id=TEST_BP_ID,
+                    user_id=TEST_USER_ID,
+                    agent_id="main",
+                    route_link_id=None,
+                ),
+                SimpleNamespace(
+                    ops_domain=None,
+                    metadata_json={},
+                    user_id=UUID(TEST_USER_ID),
+                    agent_id="main",
+                    priority=25,
+                ),
+                UUID(TEST_BP_ID),
+            )
+        ),
+    )
+
+    await agent_ping_bridge.handle_inbound(
+        _FakeDb(),
+        {
+            "provider": "slack",
+            "account_id": "T999",
+            "peer_id": "C123",
+            "peer_kind": "channel",
+            "thread_id": "171111.222",
+            "event_type": "app_mention",
+            "text": "<@U999> fix the repository tests",
+        },
+    )
+
+    assert runtime_handler.await_count == 1
+    assert runtime_handler.await_args.kwargs["business_profile_id"] == UUID(TEST_BP_ID)
+    assert fake_client.sent == []
+
+
+@pytest.mark.asyncio
 async def test_handle_inbound_slack_channel_mentions_include_continue_button(monkeypatch):
     from app.services import agent_ping_bridge
 
