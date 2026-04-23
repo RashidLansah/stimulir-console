@@ -361,7 +361,7 @@ def _clean_owner_uuid(value: Any) -> Optional[str]:
         return None
     try:
         return str(UUID(raw))
-    except Exception:
+    except ValueError:
         return None
 
 
@@ -471,8 +471,11 @@ async def list_chat_sessions(
     if normalized_domain == "finance_ops":
         filters.append(
             or_(
-                BusinessOperation.domain == "finance_accounting",
+                BusinessOperation.domain.in_(["finance", "finance_accounting", "finance_ops"]),
                 AgentChat.context_type.in_(FINANCE_CONTEXT_TYPES),
+                AgentChat.context_type.ilike("%finance%"),
+                AgentChat.context_type.ilike("%account%"),
+                AgentChat.context_type == "agent_chat_browser",
             )
         )
     elif normalized_domain == "engineering_ops":
@@ -487,8 +490,8 @@ async def list_chat_sessions(
             or_(
                 BusinessOperation.domain == "growth_ops",
                 AgentChat.context_type.in_(GROWTH_CONTEXT_TYPES),
-                AgentChat.context_type.like("growth%"),
-                AgentChat.context_type.like("agent_chat%"),
+                AgentChat.context_type.ilike("%growth%"),
+                AgentChat.context_type.ilike("agent_chat%"),
             )
         )
     elif normalized_domain == "legal_ops":

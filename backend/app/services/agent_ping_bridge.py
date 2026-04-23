@@ -1184,6 +1184,7 @@ async def _handle_engineering_slack_mention(
     if comm_chat is not None:
         comm_chat.context_type = "agent_ping_engineering_workspace"
         comm_chat.title = (getattr(comm_chat, "title", None) or "Engineering — Slack")
+        await db.flush()
 
     chat_session_id = _slack_engineering_chat_session_id(
         business_profile_id=business_profile_id,

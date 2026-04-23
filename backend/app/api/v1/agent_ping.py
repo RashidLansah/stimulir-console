@@ -83,10 +83,6 @@ def _has_slack_runtime_config() -> bool:
     return bool(signing_secret and (bot_token or has_oauth_client))
 
 
-def _normalize_history_domain(value: Optional[str]) -> Optional[str]:
-    return normalize_ops_domain(value)
-
-
 def _has_telegram_runtime_config() -> bool:
     return bool(str(os.getenv("TELEGRAM_BOT_TOKEN", "")).strip())
 
@@ -799,7 +795,7 @@ async def list_communication_session_history(
         .subquery()
     )
 
-    normalized_domain = _normalize_history_domain(domain)
+    normalized_domain = normalize_ops_domain(domain)
     query = (
         select(
             AgentChat,
@@ -832,8 +828,11 @@ async def list_communication_session_history(
         else:
             query = query.where(
                 or_(
-                    BusinessOperation.domain.in_(["finance_accounting", "finance_ops"]),
+                    BusinessOperation.domain.in_(["finance", "finance_accounting", "finance_ops"]),
                     AgentChat.context_type.in_(["agent_ping", "agent_ping_finance", "agent_ping_receipt"]),
+                    AgentChat.context_type.ilike("%finance%"),
+                    AgentChat.context_type.ilike("%account%"),
+                    AgentChat.context_type == "agent_chat_browser",
                     AgentChat.title.ilike("Finance%"),
                 )
             )

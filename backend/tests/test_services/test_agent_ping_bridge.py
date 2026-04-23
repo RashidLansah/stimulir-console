@@ -15,9 +15,13 @@ TEST_BP_ID = "22222222-2222-2222-2222-222222222222"
 class _FakeDb:
     def __init__(self):
         self.commits = 0
+        self.flushes = 0
 
     async def commit(self):
         self.commits += 1
+
+    async def flush(self):
+        self.flushes += 1
 
 
 class _FakeAgentPingClient:
@@ -105,6 +109,41 @@ def test_domain_from_message_text_handles_empty_and_explicit_domains(raw_text, e
     from app.services import agent_ping_bridge
 
     assert agent_ping_bridge._domain_from_message_text(raw_text) == expected_domain
+
+
+@pytest.mark.parametrize(
+    ("ops_domain", "route_has_domain", "mentioned_domain", "text", "expected"),
+    [
+        ("engineering_ops", True, None, "<@U999> status update", True),
+        ("finance_ops", True, None, "<@U999> fix the repo tests", False),
+        ("finance_ops", True, "finance_ops", "<@U999> engineering fix the repo tests", False),
+        ("finance_ops", False, None, "<@U999> fix the repo tests", True),
+        ("finance_ops", False, "engineering_ops", "<@U999> review the PR", True),
+        ("finance_ops", False, None, "<@U999> review the invoice", False),
+    ],
+)
+def test_engineering_slack_channel_mention_precedence(
+    ops_domain,
+    route_has_domain,
+    mentioned_domain,
+    text,
+    expected,
+):
+    from app.services import agent_ping_bridge
+
+    assert (
+        agent_ping_bridge._is_engineering_slack_channel_mention(
+            provider="slack",
+            peer_id="C123",
+            peer_kind="channel",
+            ops_domain=ops_domain,
+            text=text,
+            payload={"event_type": "app_mention"},
+            route_has_domain=route_has_domain,
+            mentioned_domain=mentioned_domain,
+        )
+        is expected
+    )
 
 
 @pytest.mark.asyncio
@@ -700,3 +739,4 @@ async def test_engineering_slack_mention_streams_runtime_progress_and_final(monk
     assert "https://github.com/acme/site" in prompt
     assert "Developer Worker Runtime" in str(captured["system_prompt"])
     assert _FakeTraceLogger.instances
+    assert db.flushes == 1
